@@ -3143,6 +3143,11 @@ class Visdom(object):
             svgstr = loadfile(svgfile).decode("utf-8")
 
         assert svgstr is not None, "should specify SVG string or filename"
+        # The svgfile path decodes bytes; a direct ``svgstr=b"<svg ...>"``
+        # otherwise fell straight into the parser and raised
+        # ``TypeError: cannot use a string pattern on a bytes-like object``.
+        if isinstance(svgstr, bytes):
+            svgstr = svgstr.decode("utf-8")
         svg = _extract_svg(svgstr)
         assert svg is not None, "could not parse SVG string"
         return self.text(text=svg, win=win, env=env, opts=opts)
