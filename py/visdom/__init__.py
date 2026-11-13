@@ -2680,7 +2680,7 @@ class Visdom(object):
         :meth:`update_hparams` remains the way to change the selection, or to
         refresh a pane the server has not loaded.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -3104,7 +3104,7 @@ class Visdom(object):
 
         No specific `opts` are currently supported.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _assert_opts(opts)
         data = [{"content": data, "type": "properties"}]
 
@@ -4855,7 +4855,7 @@ class Visdom(object):
         - `opts.ylabel`     : y-axis label (`string`; default = `True Positive Rate`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4948,7 +4948,7 @@ class Visdom(object):
         - `opts.ylabel`     : y-axis label (`string`; default = `Precision`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5636,6 +5636,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
+        opts = {} if opts is None else dict(opts)
         opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
@@ -6000,7 +6001,7 @@ class Visdom(object):
                                     `values` are interpreted relative to
                                     children (`string`; default = `'remainder'`)
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
         _assert_sunburst_opts(opts)
@@ -6093,7 +6094,7 @@ class Visdom(object):
         assert X.ndim == 1, "X should be one-dimensional"
         assert np.all(np.greater_equal(X, 0)), "X cannot contain negative values"
 
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -6147,7 +6148,7 @@ class Visdom(object):
           `'manual'` (`string`; default = `'auto'`; 3D mesh only)
         - `opts.aspectratio`: `{'x', 'y', 'z'}` scale dict for `'manual'` mode
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -6799,6 +6800,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
+        opts = {} if opts is None else dict(opts)
         opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
@@ -6900,7 +6902,7 @@ class Visdom(object):
 
         - `opts.title`: title for the window (`string`; optional)
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
