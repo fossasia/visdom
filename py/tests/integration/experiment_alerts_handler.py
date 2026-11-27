@@ -613,7 +613,9 @@ class TestAWriteThatFails(AlertsTestCase):
         retried = self.log_metric(2.5, step=1)
 
         self.assertEqual(retried.code, 200)
-        self.assertEqual(len(self.notifications(sub)), 1)
+        self.assertEqual(
+            self.notifications(sub), ["main: loss is 2.5, > 2.0 at step 1"]
+        )
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
 
     def test_a_failed_first_rule_is_not_left_on_the_environment(self):
