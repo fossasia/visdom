@@ -255,11 +255,12 @@ def _video_fps(fps):
     if fps <= 0:
         raise AssertionError("fps must be greater than 0")
 
-    rate = (
-        fractions.Fraction(int(fps))
-        if isinstance(fps, numbers.Integral)
-        else fractions.Fraction(str(fps))
-    )
+    if isinstance(fps, fractions.Fraction):
+        rate = fps
+    elif isinstance(fps, numbers.Integral):
+        rate = fractions.Fraction(int(fps))
+    else:
+        rate = fractions.Fraction(str(fps))
     if (
         rate.numerator <= _MAX_VIDEO_RATE_COMPONENT
         and rate.denominator <= _MAX_VIDEO_RATE_COMPONENT
@@ -269,10 +270,15 @@ def _video_fps(fps):
         raise AssertionError("fps is outside the supported encoding range")
 
     max_denominator = _MAX_VIDEO_RATE_COMPONENT // math.ceil(rate)
-    rate = rate.limit_denominator(max_denominator)
-    if rate <= 0:
+    bounded_rate = rate.limit_denominator(max_denominator)
+    # Float inputs may use a compact rational only if it round-trips unchanged.
+    if (
+        bounded_rate <= 0
+        or isinstance(fps, numbers.Rational)
+        or float(bounded_rate) != fps
+    ):
         raise AssertionError("fps is outside the supported encoding range")
-    return rate
+    return bounded_rate
 
 
 def _audio_sample_rate(rate, channels):

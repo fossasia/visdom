@@ -768,6 +768,19 @@ def test_assert_opts_accepts_scalar_and_sequence_marker_sizes(markersize):
         ({"fps": np.float64("nan")}, "fps must be greater than 0"),
         ({"fps": np.float64("inf")}, "fps must be greater than 0"),
         ({"fps": 1 + 0j}, "fps should be a number"),
+        ({"fps": 3e-10}, "fps is outside the supported encoding range"),
+        (
+            {"fps": fractions.Fraction(10**5000, 3)},
+            "fps is outside the supported encoding range",
+        ),
+        (
+            {"fps": fractions.Fraction(1, 2**40)},
+            "fps is outside the supported encoding range",
+        ),
+        (
+            {"fps": 123456789.12345679},
+            "fps is outside the supported encoding range",
+        ),
         (
             {"fps": 10**1000},
             "fps is outside the supported encoding range",
