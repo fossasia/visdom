@@ -52,6 +52,7 @@ def _encoded_video_rate(sent):
     [
         (29.97, fractions.Fraction(2997, 100)),
         (np.float64(29.97), fractions.Fraction(2997, 100)),
+        (30000 / 1001, fractions.Fraction(30000, 1001)),
         (fractions.Fraction(30000, 1001), fractions.Fraction(30000, 1001)),
         (0.5, fractions.Fraction(1, 2)),
     ],

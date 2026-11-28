@@ -236,19 +236,43 @@ def isnum(n):
     return isinstance(n, numbers.Number) and not isinstance(n, bool)
 
 
+_MAX_VIDEO_RATE_COMPONENT = (1 << 31) - 1
+
+
 def _video_fps(fps):
     """Validate and normalize a video frame rate for PyAV."""
     if isinstance(fps, bool) or not isinstance(fps, numbers.Real):
         raise AssertionError("fps should be a number")
-    if not math.isfinite(fps) or fps <= 0:
+    if not isinstance(fps, (numbers.Integral, fractions.Fraction)):
+        try:
+            finite = math.isfinite(fps)
+        except OverflowError:
+            raise AssertionError(
+                "fps is outside the supported encoding range"
+            ) from None
+        if not finite:
+            raise AssertionError("fps must be greater than 0")
+    if fps <= 0:
         raise AssertionError("fps must be greater than 0")
 
-    # PyAV accepts rational frame rates. Constructing the fraction from the
-    # displayed value preserves common capture rates such as 29.97 instead of
-    # exposing the binary representation of a float to the encoder.
-    if isinstance(fps, numbers.Integral):
-        return fractions.Fraction(int(fps))
-    return fractions.Fraction(str(fps))
+    rate = (
+        fractions.Fraction(int(fps))
+        if isinstance(fps, numbers.Integral)
+        else fractions.Fraction(str(fps))
+    )
+    if (
+        rate.numerator <= _MAX_VIDEO_RATE_COMPONENT
+        and rate.denominator <= _MAX_VIDEO_RATE_COMPONENT
+    ):
+        return rate
+    if rate > _MAX_VIDEO_RATE_COMPONENT:
+        raise AssertionError("fps is outside the supported encoding range")
+
+    max_denominator = _MAX_VIDEO_RATE_COMPONENT // math.ceil(rate)
+    rate = rate.limit_denominator(max_denominator)
+    if rate <= 0:
+        raise AssertionError("fps is outside the supported encoding range")
+    return rate
 
 
 def _audio_sample_rate(rate, channels):
