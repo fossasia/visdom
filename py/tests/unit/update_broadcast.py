@@ -1117,3 +1117,45 @@ def test_rolling_implicit_zero_step_uses_plotly_unit_step():
     trace = dict(type="scatter", y=[1, 2, 3], x0=10, dx=0)
     window(window_args(data=[trace], opts={"max_points": 2}))
     assert trace == dict(type="scatter", y=[2, 3], x0=11, dx=0)
+
+
+def test_rolling_limit_trims_multicategory_samples_within_rows():
+    trace = plot_data(
+        x=[["A", "A", "B", "B"], ["a", "b", "c", "d"]], y=[10, 11, 12, 13]
+    )
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["x"] == [["B", "B"], ["c", "d"]]
+    assert trace["y"] == [12, 13]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_trims_every_per_point_attribute():
+    trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
+    trace.update(
+        textposition=["top center", "bottom center", "middle right"],
+        hovertemplate=["h0", "h1", "h2"],
+        textfont={"size": [8, 9, 10], "family": "serif"},
+        marker={
+            "symbol": ["circle", "square", "x"],
+            "opacity": 0.5,
+            "line": {"width": [1, 2, 3]},
+        },
+    )
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["textposition"] == ["bottom center", "middle right"]
+    assert trace["hovertemplate"] == ["h1", "h2"]
+    assert trace["textfont"] == {"size": [9, 10], "family": "serif"}
+    assert trace["marker"] == {
+        "symbol": ["square", "x"],
+        "opacity": 0.5,
+        "line": {"width": [2, 3]},
+    }
+    assert jsonpatch.apply_patch(before, ops) == pane

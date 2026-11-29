@@ -758,6 +758,52 @@ def check_max_points(opts):
         raise tornado.web.HTTPError(400, reason="max_points must be a positive integer")
 
 
+# Per-point trace attributes that Plotly maps by sample index, as
+# ``(path, ...)`` key paths relative to the trace.
+POINT_ARRAY_PATHS = (
+    ("text",),
+    ("texttemplate",),
+    ("textposition",),
+    ("hovertext",),
+    ("hovertemplate",),
+    ("customdata",),
+    ("ids",),
+    ("textfont", "color"),
+    ("textfont", "size"),
+    ("textfont", "family"),
+    ("marker", "color"),
+    ("marker", "size"),
+    ("marker", "symbol"),
+    ("marker", "opacity"),
+    ("marker", "angle"),
+    ("marker", "line", "color"),
+    ("marker", "line", "width"),
+)
+
+
+def _coordinate_rows(trace, axis):
+    """Return ``(path, samples)`` rows for a coordinate axis.
+
+    A multicategory axis is a list of category rows, each holding one entry
+    per sample, so its samples are trimmed within every row.
+    """
+    values = trace.get(axis)
+    if not isinstance(values, list):
+        return []
+    if values and all(isinstance(row, list) for row in values):
+        return [(f"{axis}/{i}", row) for i, row in enumerate(values)]
+    return [(axis, values)]
+
+
+def _point_array(trace, path):
+    node = trace
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, list) else None
+
+
 def trim_plot_points(pane, ops=None):
     """Evict the same leading samples from coordinates and point attributes."""
     limit = pane.get("max_points")
@@ -772,17 +818,21 @@ def trim_plot_points(pane, ops=None):
             continue
         if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
             continue
-        xs = trace.get("x")
-        ys = trace.get("y")
-        axes = (xs, ys, trace.get("z")) if trace["type"] == "scatter3d" else (xs, ys)
-        lengths = [len(axis) for axis in axes if isinstance(axis, list)]
+        is_3d = trace["type"] == "scatter3d"
+        coordinates = [
+            row
+            for axis in (("x", "y", "z") if is_3d else ("x", "y"))
+            for row in _coordinate_rows(trace, axis)
+        ]
+        lengths = [len(values) for _, values in coordinates]
         if not lengths or max(lengths) <= limit:
             continue
         plotted = min(lengths)
         expired = max(0, plotted - limit)
+        xs, ys = trace.get("x"), trace.get("y")
         # Plotly derives a missing axis from its origin and step. Preserve
         # the coordinates of the retained samples as the oldest ones expire.
-        if trace["type"] != "scatter3d" and (xs is None or ys is None):
+        if not is_3d and (xs is None or ys is None):
             axis = "x" if xs is None else "y"
             origin_key = axis + "0"
             origin = trace.get(origin_key, 0)
@@ -800,34 +850,22 @@ def trim_plot_points(pane, ops=None):
                         "value": trace[origin_key],
                     }
                 )
-        marker = trace.get("marker")
-        arrays = [
-            (key, trace.get(key))
-            for key in ("x", "y", "z", "text", "hovertext", "customdata")
+        arrays = coordinates + [
+            ("/".join(path), _point_array(trace, path)) for path in POINT_ARRAY_PATHS
         ]
-        if isinstance(marker, dict):
-            arrays.extend(
-                ("marker/" + key, marker.get(key)) for key in ("color", "size")
-            )
         for key, values in arrays:
-            if not isinstance(values, list):
+            if values is None:
                 continue
+            path = f"/content/data/{idx}/{key}"
             if len(values) > plotted:
                 # Drop the unplotted suffix as well as expired leading samples.
                 values[:] = values[expired:plotted]
                 if ops is not None:
-                    ops.append(
-                        {
-                            "op": "replace",
-                            "path": f"/content/data/{idx}/{key}",
-                            "value": values[:],
-                        }
-                    )
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
                 continue
             count = min(expired, len(values))
             del values[:count]
             if ops is not None and count:
-                path = f"/content/data/{idx}/{key}"
                 if count > len(values):
                     ops.append({"op": "replace", "path": path, "value": values[:]})
                 else:
