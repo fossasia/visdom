@@ -228,8 +228,14 @@ class TestAsyncVisdomBackchannel(AsyncClientTestCase):
         assert seen[0]["event_type"] == "Click"
 
     async def assert_scoped_callback_with_normalized_env(self, use_polling):
-        client = await self.connect(use_incoming_socket=True, use_polling=use_polling)
+        client = await self.connect(
+            use_incoming_socket=not use_polling, use_polling=use_polling
+        )
         await client.text("hello", win="w1", env=" run/fold ")
+        await wait_for(lambda: self._app.sources)
+        assert len(self._app.sources) == 1
+        source = next(iter(self._app.sources.values()))
+        assert source.polling is use_polling
         assert "w1" in self.panes("run_fold")
         scoped = []
         global_events = []
