@@ -39,6 +39,81 @@ def test_shared_incoming_handler_accepts_alive_handshake():
     assert client.socket_connection_achieved
 
 
+@pytest.mark.parametrize(
+    "env, eid",
+    [
+        ("train", "train"),
+        ("run/fold", "run_fold"),
+        ("run\\fold", "run_fold"),
+        (" run ", "run"),
+        ("run\nfold", "run-fold"),
+        ("run\rfold", "run-fold"),
+        ("実験/fold", "実験_fold"),
+        ("", ""),
+    ],
+)
+def test_scoped_callbacks_use_the_server_environment_id(offline_client, env, eid):
+    client = offline_client
+    client.use_socket = True
+    seen = []
+    other_env = mock.Mock()
+    other_window = mock.Mock()
+    client.register_event_handler(seen.append, "pane", env=env)
+    client.register_event_handler(other_env, "pane", env="other")
+    client.register_event_handler(other_window, "other-pane", env=env)
+    message = {"target": "pane", "eid": eid, "event_type": "KeyPress"}
+
+    client._handle_incoming_message(json.dumps(message))
+
+    assert seen == [message]
+    other_env.assert_not_called()
+    other_window.assert_not_called()
+
+
+@pytest.mark.parametrize("registered_env", ["run/fold", "run_fold"])
+@pytest.mark.parametrize("cleared_env", ["run/fold", "run_fold"])
+def test_clear_scoped_callbacks_accepts_raw_or_normalized_environment(
+    offline_client, registered_env, cleared_env
+):
+    client = offline_client
+    client.use_socket = True
+    scoped = mock.Mock()
+    other_env = mock.Mock()
+    global_handler = mock.Mock()
+    client.register_event_handler(scoped, "pane", env=registered_env)
+    client.register_event_handler(other_env, "pane", env="other")
+    client.register_event_handler(global_handler, "pane")
+
+    client.clear_event_handlers("pane", env=cleared_env)
+    message = {"target": "pane", "eid": "run_fold", "event_type": "Click"}
+    client._handle_incoming_message(json.dumps(message))
+    other_message = dict(message, eid="other")
+    client._handle_incoming_message(json.dumps(other_message))
+
+    scoped.assert_not_called()
+    other_env.assert_called_once_with(other_message)
+    assert global_handler.call_args_list == [
+        mock.call(message),
+        mock.call(other_message),
+    ]
+
+
+def test_clearing_global_callbacks_keeps_scoped_callbacks(offline_client):
+    client = offline_client
+    client.use_socket = True
+    scoped = mock.Mock()
+    global_handler = mock.Mock()
+    client.register_event_handler(scoped, "pane", env="run/fold")
+    client.register_event_handler(global_handler, "pane")
+
+    client.clear_event_handlers("pane")
+    message = {"target": "pane", "eid": "run_fold", "event_type": "Click"}
+    client._handle_incoming_message(json.dumps(message))
+
+    scoped.assert_called_once_with(message)
+    global_handler.assert_not_called()
+
+
 def test_shared_incoming_handler_isolates_callback_failures():
     client = _client()
     calls = []

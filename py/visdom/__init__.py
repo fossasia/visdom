@@ -1055,7 +1055,7 @@ def _without_userinfo(url):
 
 
 def _url_eid(eid):
-    """An env id as the server keys it, for building a dashboard URL.
+    """An env id as the server keys it, for URLs and callback lookup.
 
     ``escape_eid`` is the server's own choke point for this, but it lives in
     ``visdom.utils.server_utils`` and the client deliberately does not import
@@ -1369,13 +1369,14 @@ class Visdom(object):
             self.use_socket
         ), "Must be using the incoming socket to register events to web actions"
 
-        key = (env, target)
+        key = (_url_eid(env) if env is not None else None, target)
         if key not in self.event_handlers:
             self.event_handlers[key] = []
         self.event_handlers[key].append(handler)
 
     def clear_event_handlers(self, target, env=None):
-        self.event_handlers.pop((env, target), None)
+        key = (_url_eid(env) if env is not None else None, target)
+        self.event_handlers.pop(key, None)
 
     def _handle_incoming_message(self, raw_message):
         try:
