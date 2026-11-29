@@ -27,6 +27,7 @@ import types
 
 import jsonpatch
 import pytest
+from tornado.web import HTTPError
 
 from visdom.server.handlers import web_handlers
 from visdom.server.handlers.web_handlers import UpdateHandler
@@ -1025,3 +1026,44 @@ def test_rolling_points_survive_creation_and_incremental_updates():
     pane, ops = UpdateHandler.update_packet(pane, append_args(x=3, y=3), 500, 50, 4, 4)
     assert pane["content"]["data"][0]["x"] == [2, 3]
     assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5, "3"])
+def test_invalid_rolling_limit_rejected_before_mutation(limit):
+    opts = {"max_points": limit}
+    pane = window(window_args())
+    before = copy.deepcopy(pane)
+    with pytest.raises(HTTPError) as creation:
+        window(window_args(opts=opts))
+    with pytest.raises(HTTPError) as update:
+        UpdateHandler.update_packet(pane, {"opts": opts}, 500, 50, 4, 4)
+    assert creation.value.status_code == update.value.status_code == 400
+    assert pane == before
+
+
+def test_lowering_limit_trims_each_scatter_trace_and_point_attributes():
+    large = dict(type="scatter3d", marker={"size": [1, 2, 3], "color": ["a", "b", "c"]})
+    for axis in ("x", "y", "z", "text"):
+        large[axis] = [1, 2, 3]
+    small = dict(type="scattergl", x=[9], y=[8])
+    other = dict(type="bar", x=[1, 2], y=[0, 1])
+    pane = window(window_args(data=[large, small, other], opts={"max_points": None}))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 1}}, 500, 50, 4, 4
+    )
+    assert jsonpatch.apply_patch(before, ops) == pane
+    assert all(large[key] == [3] for key in ("x", "y", "z", "text"))
+    assert large["marker"] == {"size": [3], "color": ["c"]}
+    assert pane["content"]["data"][1:] == before["content"]["data"][1:]
+
+
+def test_oversized_rolling_batch_then_empty_batch():
+    pane = window(window_args(data=[plot_data(x=[0], y=[0])], opts={"max_points": 2}))
+    for batch in ([1, 2, 3, 4, 5], []):
+        before = copy.deepcopy(pane)
+        args = dict(append_args(), data=[dict(type="scatter", x=batch[:], y=batch[:])])
+        pane, ops = UpdateHandler.update_packet(pane, args, 500, 50, 4, 4)
+        assert pane["content"]["data"][0]["x"] == [4, 5]
+        assert jsonpatch.apply_patch(before, ops) == pane
+        assert bool(ops) == bool(batch)

@@ -763,16 +763,25 @@ def trim_plot_points(pane, ops=None):
     limit = pane.get("max_points")
     if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
         return
-    for idx, trace in enumerate(pane["content"]["data"]):
+    content = pane.get("content")
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(data, list):
+        return
+    for idx, trace in enumerate(data):
+        if not isinstance(trace, dict):
+            continue
         if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
             continue
         xs = trace.get("x")
         if not isinstance(xs, list) or len(xs) <= limit:
             continue
         expired = len(xs) - limit
-        marker = trace.get("marker") or {}
+        marker = trace.get("marker")
         arrays = [(key, trace.get(key)) for key in ("x", "y", "z", "text")]
-        arrays.extend(("marker/" + key, marker.get(key)) for key in ("color", "size"))
+        if isinstance(marker, dict):
+            arrays.extend(
+                ("marker/" + key, marker.get(key)) for key in ("color", "size")
+            )
         for key, values in arrays:
             if not isinstance(values, list):
                 continue
