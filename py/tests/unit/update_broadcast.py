@@ -1067,3 +1067,25 @@ def test_oversized_rolling_batch_then_empty_batch():
         assert pane["content"]["data"][0]["x"] == [4, 5]
         assert jsonpatch.apply_patch(before, ops) == pane
         assert bool(ops) == bool(batch)
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("labels", [["a", "b", "c"], "shared"])
+def test_rolling_implicit_axis_keeps_coordinates_and_hover_labels(axis, labels):
+    values = "y" if axis == "x" else "x"
+    trace = {
+        "type": "scatter",
+        values: [1, 2, 3],
+        axis + "0": 10,
+        "d" + axis: 2,
+        "hovertext": copy.copy(labels),
+    }
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace[values] == [2, 3]
+    assert trace[axis + "0"] == 12
+    assert trace["hovertext"] == (["b", "c"] if isinstance(labels, list) else "shared")
+    assert jsonpatch.apply_patch(before, ops) == pane

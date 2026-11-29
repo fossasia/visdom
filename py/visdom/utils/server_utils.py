@@ -773,11 +773,33 @@ def trim_plot_points(pane, ops=None):
         if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
             continue
         xs = trace.get("x")
-        if not isinstance(xs, list) or len(xs) <= limit:
+        ys = trace.get("y")
+        coordinates = xs if isinstance(xs, list) else ys
+        if not isinstance(coordinates, list) or len(coordinates) <= limit:
             continue
-        expired = len(xs) - limit
+        expired = len(coordinates) - limit
+        # Plotly derives a missing axis from its origin and step. Preserve
+        # the coordinates of the retained samples as the oldest ones expire.
+        if trace["type"] != "scatter3d" and (xs is None or ys is None):
+            axis = "x" if xs is None else "y"
+            origin_key = axis + "0"
+            origin = trace.get(origin_key, 0)
+            step = trace.get("d" + axis, 1)
+            if not isinstance(origin, (int, float)) or not isinstance(
+                step, (int, float)
+            ):
+                continue
+            trace[origin_key] = origin + expired * step
+            if ops is not None:
+                ops.append(
+                    {
+                        "op": "add",
+                        "path": f"/content/data/{idx}/{origin_key}",
+                        "value": trace[origin_key],
+                    }
+                )
         marker = trace.get("marker")
-        arrays = [(key, trace.get(key)) for key in ("x", "y", "z", "text")]
+        arrays = [(key, trace.get(key)) for key in ("x", "y", "z", "text", "hovertext")]
         if isinstance(marker, dict):
             arrays.extend(
                 ("marker/" + key, marker.get(key)) for key in ("color", "size")
