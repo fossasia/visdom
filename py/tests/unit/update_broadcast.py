@@ -1159,3 +1159,16 @@ def test_rolling_limit_trims_every_per_point_attribute():
         "line": {"width": [2, 3]},
     }
     assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_rebases_selected_point_indices():
+    trace = plot_data(x=[0, 1, 2, 3], y=[0, 1, 2, 3])
+    trace["selectedpoints"] = [0, 1, 3]
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["x"] == [2, 3]
+    assert trace["selectedpoints"] == [1]
+    assert jsonpatch.apply_patch(before, ops) == pane

@@ -850,6 +850,25 @@ def trim_plot_points(pane, ops=None):
                         "value": trace[origin_key],
                     }
                 )
+        # ``selectedpoints`` holds sample indices rather than one entry per
+        # sample: keep the retained ones and shift them to the new origin.
+        selected = trace.get("selectedpoints")
+        if isinstance(selected, list):
+            rebased = [
+                i - expired
+                for i in selected
+                if type(i) is int and expired <= i < plotted
+            ]
+            if rebased != selected:
+                selected[:] = rebased
+                if ops is not None:
+                    ops.append(
+                        {
+                            "op": "replace",
+                            "path": f"/content/data/{idx}/selectedpoints",
+                            "value": rebased[:],
+                        }
+                    )
         arrays = coordinates + [
             ("/".join(path), _point_array(trace, path)) for path in POINT_ARRAY_PATHS
         ]
