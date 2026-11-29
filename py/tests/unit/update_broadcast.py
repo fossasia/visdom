@@ -1015,3 +1015,13 @@ def test_a_non_empty_append_in_the_same_loop_still_broadcasts():
     assert sub.commands() == ["window_update", "window_update"]
     assert pane["version"] == version + 2
     assert pane["content"]["data"][0]["x"][-2:] == [1.0, 3.0]
+
+
+def test_rolling_points_survive_creation_and_incremental_updates():
+    trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    assert pane["content"]["data"][0]["x"] == [1, 2]
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(pane, append_args(x=3, y=3), 500, 50, 4, 4)
+    assert pane["content"]["data"][0]["x"] == [2, 3]
+    assert jsonpatch.apply_patch(before, ops) == pane

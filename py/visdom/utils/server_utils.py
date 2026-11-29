@@ -27,6 +27,7 @@ from collections import OrderedDict
 
 import tornado.escape
 import tornado.ioloop
+import tornado.web
 
 MAX_ENV_NAME_LEN = 25
 from collections.abc import Mapping, Sequence
@@ -751,6 +752,42 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def check_max_points(opts):
+    limit = opts.get("max_points")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise tornado.web.HTTPError(400, reason="max_points must be a positive integer")
+
+
+def trim_plot_points(pane, ops=None):
+    """Evict the same leading samples from coordinates and point attributes."""
+    limit = pane.get("max_points")
+    if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
+        return
+    for idx, trace in enumerate(pane["content"]["data"]):
+        if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
+            continue
+        xs = trace.get("x")
+        if not isinstance(xs, list) or len(xs) <= limit:
+            continue
+        expired = len(xs) - limit
+        marker = trace.get("marker") or {}
+        arrays = [(key, trace.get(key)) for key in ("x", "y", "z", "text")]
+        arrays.extend(("marker/" + key, marker.get(key)) for key in ("color", "size"))
+        for key, values in arrays:
+            if not isinstance(values, list):
+                continue
+            count = min(expired, len(values))
+            del values[:count]
+            if ops is not None and count:
+                path = f"/content/data/{idx}/{key}"
+                if count > len(values):
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                else:
+                    ops.extend(
+                        {"op": "remove", "path": path + "/0"} for _ in range(count)
+                    )
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -896,6 +933,10 @@ def window(args):
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
+        if opts.get("max_points") is not None:
+            check_max_points(opts)
+            p["max_points"] = opts["max_points"]
+            trim_plot_points(p)
 
     return p
 
