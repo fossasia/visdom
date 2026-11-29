@@ -774,10 +774,12 @@ def trim_plot_points(pane, ops=None):
             continue
         xs = trace.get("x")
         ys = trace.get("y")
-        coordinates = xs if isinstance(xs, list) else ys
-        if not isinstance(coordinates, list) or len(coordinates) <= limit:
+        axes = (xs, ys, trace.get("z")) if trace["type"] == "scatter3d" else (xs, ys)
+        lengths = [len(axis) for axis in axes if isinstance(axis, list)]
+        if not lengths or max(lengths) <= limit:
             continue
-        expired = len(coordinates) - limit
+        plotted = min(lengths)
+        expired = max(0, plotted - limit)
         # Plotly derives a missing axis from its origin and step. Preserve
         # the coordinates of the retained samples as the oldest ones expire.
         if trace["type"] != "scatter3d" and (xs is None or ys is None):
@@ -789,7 +791,7 @@ def trim_plot_points(pane, ops=None):
                 step, (int, float)
             ):
                 continue
-            trace[origin_key] = origin + expired * step
+            trace[origin_key] = origin + expired * (step or 1)
             if ops is not None:
                 ops.append(
                     {
@@ -799,13 +801,28 @@ def trim_plot_points(pane, ops=None):
                     }
                 )
         marker = trace.get("marker")
-        arrays = [(key, trace.get(key)) for key in ("x", "y", "z", "text", "hovertext")]
+        arrays = [
+            (key, trace.get(key))
+            for key in ("x", "y", "z", "text", "hovertext", "customdata")
+        ]
         if isinstance(marker, dict):
             arrays.extend(
                 ("marker/" + key, marker.get(key)) for key in ("color", "size")
             )
         for key, values in arrays:
             if not isinstance(values, list):
+                continue
+            if len(values) > plotted:
+                # Drop the unplotted suffix as well as expired leading samples.
+                values[:] = values[expired:plotted]
+                if ops is not None:
+                    ops.append(
+                        {
+                            "op": "replace",
+                            "path": f"/content/data/{idx}/{key}",
+                            "value": values[:],
+                        }
+                    )
                 continue
             count = min(expired, len(values))
             del values[:count]

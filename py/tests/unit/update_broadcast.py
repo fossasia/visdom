@@ -1089,3 +1089,31 @@ def test_rolling_implicit_axis_keeps_coordinates_and_hover_labels(axis, labels):
     assert trace[axis + "0"] == 12
     assert trace["hovertext"] == (["b", "c"] if isinstance(labels, list) else "shared")
     assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_keeps_plotted_pairs_and_customdata():
+    trace = plot_data(x=[0, 1, 2, 3], y=[10, 11, 12])
+    trace["customdata"] = ["a", "b", "c"]
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    assert (trace["x"], trace["y"], trace["customdata"]) == (
+        [1, 2],
+        [11, 12],
+        ["b", "c"],
+    )
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane,
+        dict(append_args(), data=[dict(type="scatter", x=[3, 4], y=[13])]),
+        500,
+        50,
+        4,
+        4,
+    )
+    assert (trace["x"], trace["y"], trace["customdata"]) == ([2, 3], [12, 13], ["c"])
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_implicit_zero_step_uses_plotly_unit_step():
+    trace = dict(type="scatter", y=[1, 2, 3], x0=10, dx=0)
+    window(window_args(data=[trace], opts={"max_points": 2}))
+    assert trace == dict(type="scatter", y=[2, 3], x0=11, dx=0)
