@@ -22,7 +22,10 @@ evaluated inside the one read-append-write ``log_metrics`` already makes, so
 the datastore handed to it here raises on every call it could make.
 """
 
+import builtins
+import json
 import math
+import sys
 
 import pytest
 
@@ -42,7 +45,7 @@ from visdom.experiments.alerts import (
     observe,
     parse_condition,
 )
-from visdom.experiments.models import Experiment, STATUS_FINISHED
+from visdom.experiments.models import Experiment, Metric, STATUS_FINISHED
 
 pytestmark = pytest.mark.unit
 
@@ -97,6 +100,35 @@ def live_store(env):
     return store, written
 
 
+# CPython's own default. Pinned by the fixture below rather than assumed,
+# because it is settable per interpreter -- PYTHONINTMAXSTRDIGITS=0 removes the
+# limit outright -- and two tests here are about what happens when an operand
+# runs past it. Without the pin they would pass or fail on the environment
+# rather than on the code, and a build that removed the limit would read the
+# padded operand exactly and report a bug that is not there.
+DEFAULT_INT_MAX_STR_DIGITS = 4300
+
+
+@pytest.fixture
+def int_digit_limit():
+    """Pin the integer string conversion limit, and yield what it was pinned to.
+
+    Yielded rather than hardcoded at the call site so the padding a test builds
+    is always one digit past the limit actually in force. The limit is a
+    CPython facility, so a build without it skips the two tests that read it --
+    they are about that limit's interaction with ``float()``, and there is
+    nothing to assert where it does not exist.
+    """
+    if not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("this interpreter has no integer string conversion limit")
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(DEFAULT_INT_MAX_STR_DIGITS)
+    try:
+        yield DEFAULT_INT_MAX_STR_DIGITS
+    finally:
+        sys.set_int_max_str_digits(previous)
+
+
 # ------------------------------------------------------------------ grammar --
 
 
@@ -140,6 +172,19 @@ class TestParseCondition:
         with pytest.raises(ValueError):
             parse_condition(text)
 
+    def test_a_condition_is_never_evaluated(self, monkeypatch):
+        # The refusal above is necessary but not sufficient: a grammar that
+        # ran the text through eval() and then refused the result would pass
+        # it too. This fails instead, because the probe records being called
+        # and the condition is written as a call to it.
+        called = []
+        monkeypatch.setattr(
+            builtins, "_visdom_alert_probe", called.append, raising=False
+        )
+        with pytest.raises(ValueError):
+            parse_condition("> _visdom_alert_probe(1)")
+        assert called == []
+
     @pytest.mark.parametrize("text", [">= 2.0", "<= 2.0", "!= 2.0"])
     def test_a_rejected_operator_is_named_in_the_message(self, text):
         # '>= 2.0' matches the '>' of a real condition first, which without
@@ -159,6 +204,57 @@ class TestParseCondition:
         # what that caller wanted.
         with pytest.raises(ValueError):
             parse_condition(text)
+
+    def test_an_integer_operand_is_read_as_an_integer(self):
+        # float('9007199254740993') is 9007199254740992.0 -- the integer
+        # below the one written -- so reading every operand as a float would
+        # hand back a rule watching a value its author never typed.
+        condition, threshold = parse_condition("== 9007199254740993")
+        assert (condition, threshold) == ("==", 9007199254740993)
+        assert isinstance(threshold, int)
+
+    @pytest.mark.parametrize("text", ["> 2.0", "< 0.5", "> -1e-3", "== 2."])
+    def test_a_decimal_operand_is_still_read_as_a_float(self, text):
+        assert isinstance(parse_condition(text)[1], float)
+
+    def test_a_digit_padded_integer_is_refused_rather_than_rounded(
+        self, int_digit_limit
+    ):
+        # int() refuses a run of digits longer than CPython's conversion
+        # limit, and float() does not -- so leading zeros alone used to walk
+        # an exact integer operand back into the rounding the test above
+        # exists to prevent.
+        padded = "0" * int_digit_limit + "9007199254740993"
+        assert float(padded) != 9007199254740993
+        with pytest.raises(ValueError):
+            parse_condition("== " + padded)
+
+    def test_a_grouped_integer_too_long_to_read_is_refused_too(self, int_digit_limit):
+        # The same padding written with the digit separators Python allows.
+        # They do not count toward the conversion limit, so int() refuses this
+        # operand as well -- while float() reads it, and str.isdigit() says it
+        # is not a run of digits at all. Recognising the separators is what
+        # keeps the operand off the float path.
+        padded = "0_" * int_digit_limit + "9007199254740993"
+        assert float(padded) != 9007199254740993
+        with pytest.raises(ValueError):
+            parse_condition("== " + padded)
+
+    @pytest.mark.parametrize("text", ["== 1_000", "> -1_000", "< +9_007_199"])
+    def test_a_grouped_integer_short_enough_to_read_stays_exact(self, text):
+        # The separators are part of the grammar int() reads, not a reason to
+        # refuse: a grouped operand short enough to convert is the integer it
+        # spells, with no rounding on the way in.
+        threshold = parse_condition(text)[1]
+        assert isinstance(threshold, int)
+        assert threshold == int(text.split(" ", 1)[1])
+
+    def test_an_integer_no_observation_could_reach_is_refused(self):
+        # An integer operand is not bounded by float's range the way a
+        # decimal one is -- '1e400' parses as an infinity and is refused
+        # below -- so the width has to be refused rather than overflowed.
+        with pytest.raises(ValueError):
+            parse_condition("== {0}".format(10**400))
 
     @pytest.mark.parametrize("text", [None, 2.0, [">", 2.0], True])
     def test_a_condition_has_to_be_text(self, text):
@@ -197,8 +293,9 @@ class TestAlertValidation:
         with pytest.raises(ValueError):
             Alert(key=key, condition="nan")
 
-    def test_the_metric_name_is_stripped(self):
-        assert Alert(key="  val_loss  ", condition="nan").key == "val_loss"
+    def test_the_metric_name_is_kept_exactly_as_supplied(self):
+        # A trimmed key would watch a name the series does not have.
+        assert Alert(key="  val_loss  ", condition="nan").key == "  val_loss  "
 
     @pytest.mark.parametrize("for_steps", [0, -1, 1.5, True, "3"])
     def test_for_steps_must_be_a_positive_integer(self, for_steps):
@@ -266,10 +363,76 @@ class TestAlertValidation:
         assert restored.to_dict() == alert.to_dict()
         assert (restored.streak, restored.fire_count) == (3, 1)
 
+    def test_an_integer_threshold_survives_the_written_rule(self):
+        alert = build_alert("count", "== 9007199254740993")
+        assert alert.threshold == 9007199254740993
+        assert isinstance(alert.threshold, int)
+
+    def test_an_integer_threshold_survives_the_saved_rule(self):
+        # Through JSON, which is what an environment is stored as: the
+        # rounding the grammar avoids would otherwise be reapplied on every
+        # load, so the rule would drift to the neighbouring integer and stay
+        # there.
+        alert = build_alert("count", "== 9007199254740993")
+        restored = Alert.from_dict(json.loads(json.dumps(alert.to_dict())))
+        assert restored.threshold == 9007199254740993
+        assert isinstance(restored.threshold, int)
+        assert restored.to_dict() == alert.to_dict()
+
+    @pytest.mark.parametrize("pad", ["0", "0_"])
+    def test_a_digit_padded_threshold_never_reaches_a_saved_rule(
+        self, pad, int_digit_limit
+    ):
+        # The same operand through the written form a caller sends: refused
+        # at build time, so no rounded threshold is ever stored to be read
+        # back exactly on the next load. Both spellings of the padding, since
+        # only one of them looks like a run of digits.
+        with pytest.raises(ValueError):
+            build_alert("count", "== " + pad * int_digit_limit + "9007199254740993")
+
+    def test_a_remembered_best_is_not_rounded_at_load(self):
+        # 'best' is an observation the record kept, and the stall watch
+        # compares the next one against it.
+        restored = Alert.from_dict(
+            {"key": "count", "condition": "stalled", "best": 9007199254740993}
+        )
+        assert restored.best == 9007199254740993
+
     def test_an_old_record_without_the_new_fields_still_loads(self):
         restored = Alert.from_dict({"key": "loss", "condition": "nan"})
         assert restored.for_steps == 1
         assert restored.fire_count == 0
+
+    @pytest.mark.parametrize("counter", ["streak", "fire_count", "since_best"])
+    @pytest.mark.parametrize("value", ["3", -1, 1.5, True, None, float("nan")])
+    def test_a_counter_has_to_be_a_whole_number_of_observations(self, counter, value):
+        with pytest.raises(ValueError):
+            Alert(key="loss", condition="nan", **{counter: value})
+
+    def test_a_zero_counter_is_legal_where_a_zero_for_steps_is_not(self):
+        assert Alert(key="loss", condition="nan", streak=0).streak == 0
+
+    @pytest.mark.parametrize("field_name", ["best", "last_fired_at", "created_at"])
+    @pytest.mark.parametrize("value", ["2.5", float("inf"), float("nan"), 10**400])
+    def test_a_remembered_number_has_to_be_finite(self, field_name, value):
+        with pytest.raises(ValueError):
+            Alert(key="loss", condition="stalled", **{field_name: value})
+
+    @pytest.mark.parametrize("value", ["42", 1.5, True])
+    def test_the_step_a_rule_fired_at_has_to_be_whole(self, value):
+        with pytest.raises(ValueError):
+            Alert(key="loss", condition="nan", last_fired_step=value)
+
+    def test_a_negative_step_is_the_callers_own_business(self):
+        assert Alert(key="loss", condition="nan", last_fired_step=-5)
+
+    def test_a_corrupted_record_is_refused_at_load(self):
+        # An environment is a JSON file somebody can edit, and the state is
+        # the half of a rule that comes back from it.
+        with pytest.raises(ValueError):
+            Alert.from_dict({"key": "loss", "condition": "nan", "streak": "3"})
+        with pytest.raises(ValueError):
+            Alert.from_dict({"key": "loss", "condition": "nan", "best": "low"})
 
 
 class TestWebhookRules:
@@ -407,10 +570,22 @@ class TestThresholdConditions:
     def test_an_integer_too_wide_for_a_float_is_refused_rather_than_raising(self):
         # JSON puts no bound on integer length, so an observation can hold
         # one. float() and math.isfinite() both raise OverflowError on it,
-        # which would come out of the request that logged the metric.
+        # which would come out of the request that logged the metric. No
+        # threshold can be compared against it, and the stall watch neither
+        # improves on it nor counts it; what catches it is 'nan', because an
+        # integer that wide is a diverging accumulator logged as an int.
         assert feed(build_alert("loss", "> 2.0"), [10**400]) == []
-        assert feed(build_alert("loss", "nan"), [10**400]) == []
+        assert feed(build_alert("loss", "nan"), [10**400]) == [0]
         assert feed(build_alert("loss", "stalled", patience=1), [10**400, 1]) == []
+
+    def test_an_overflowing_integer_does_not_re_arm_a_rule_that_fired(self):
+        # The same rule as the diverged-observation case below, and the same
+        # reason: the run that has gone over its threshold is the one that
+        # starts overflowing, and re-arming on the overflow would spend a
+        # second notification on it.
+        alert = build_alert("loss", "> 2.0")
+        assert feed(alert, [2.5, 10**400, 2.5]) == [0]
+        assert (alert.streak, alert.fire_count) == (2, 1)
 
     def test_a_non_numeric_observation_breaks_a_streak(self):
         alert = build_alert("loss", "> 2.0", for_steps=2)
@@ -524,6 +699,15 @@ class TestDebounce:
         assert alert.last_fired_step == 120
         assert alert.last_fired_at is not None
 
+    def test_a_step_the_record_could_not_read_back_is_not_kept(self):
+        # A step is whatever the request that logged the metric sent, and a
+        # stored rule refuses one that is not a whole number -- so keeping a
+        # float would leave an experiment that raises on its next read.
+        alert = build_alert("loss", "> 2.0")
+        assert feed(alert, [2.5], step=1.5) == [0]
+        assert alert.last_fired_step is None
+        assert Alert.from_dict(alert.to_dict()).last_fired_step is None
+
 
 # ---------------------------------------------------------------- evaluate --
 
@@ -569,12 +753,15 @@ class TestDescribe:
         alert = build_alert("val_loss", "> 2.0", for_steps=3)
         message = describe(AlertEvent(alert, 2.41, 120), env_id="run-7")
         assert message == (
-            "run-7: val_loss is 2.41, > 2 for 3 observations at step 120"
+            "run-7: val_loss is 2.41, > 2.0 for 3 observations at step 120"
         )
 
     def test_a_stall_message_names_the_best_seen(self):
+        # Fired for real rather than assembled: the count in the text is the
+        # one the rule reached, so an event made by hand would prove nothing
+        # about what a notification says.
         alert = build_alert("acc", "stalled", patience=10, goal=GOAL_MAX)
-        feed(alert, [0.91])
+        feed(alert, [0.91] + [0.9] * 10, step=30)
         message = describe(AlertEvent(alert, 0.9, 30), env_id="run-7")
         assert message == (
             "run-7: acc has not improved in 10 observations (best 0.91) at step 30"
@@ -591,6 +778,22 @@ class TestDescribe:
             "run-7: acc has not improved in 1 observations (best 0.9) at step 2"
         )
 
+    def test_a_stall_message_counts_the_observations_it_waited(self):
+        # patience is when the rule starts matching; for_steps is how many
+        # matches it wants before firing. With both over one it fires later
+        # than the patience alone, and the text has to say how long the
+        # metric really sat rather than repeating the setting back.
+        alert = build_alert("acc", "stalled", for_steps=3, patience=2, goal=GOAL_MAX)
+        experiment = Record(alert)
+        evaluate(experiment, [("acc", 0.91)], step=1)
+        fired = []
+        for index in range(5):
+            fired += evaluate(experiment, [("acc", 0.9)], step=index + 2)
+        assert len(fired) == 1
+        assert describe(fired[0]) == (
+            "acc has not improved in 4 observations (best 0.91) at step 5"
+        )
+
     def test_a_message_keeps_the_precision_that_made_the_rule_fire(self):
         # Six significant digits round both sides of this comparison to 1,
         # and "loss is 1, > 1" is worse than no notification at all.
@@ -598,6 +801,29 @@ class TestDescribe:
         assert describe(AlertEvent(alert, 1.00000011)) == (
             "loss is 1.00000011, > 1.0000001"
         )
+
+    def test_no_number_of_digits_is_enough_so_none_is_fixed(self):
+        # Twelve significant digits are enough for the rule above and not for
+        # this one, which is the argument against picking a number at all: a
+        # float is written as the shortest text that reads back as itself.
+        alert = build_alert("loss", "> 1.000000000000001")
+        assert describe(AlertEvent(alert, 1.000000000000002)) == (
+            "loss is 1.000000000000002, > 1.000000000000001"
+        )
+
+    def test_an_integer_threshold_is_written_as_the_integer_it_is(self):
+        # The grammar and the record keep this threshold exact; a message
+        # that rendered it as 9.00719925474e+15 would be the only place the
+        # rule's author ever saw it, rounded.
+        alert = build_alert("count", "== 9007199254740993")
+        assert describe(AlertEvent(alert, 9007199254740993)) == (
+            "count is 9007199254740993, == 9007199254740993"
+        )
+
+    def test_an_overflowing_integer_is_named_rather_than_spelled_out(self):
+        # Four hundred digits in a toast say less than the sentence does.
+        alert = build_alert("loss", "nan")
+        assert describe(AlertEvent(alert, 10**400)) == "loss is not a finite number"
 
     def test_a_nan_message_says_what_arrived(self):
         alert = build_alert("loss", "nan")
@@ -624,7 +850,7 @@ class TestDescribe:
 
     def test_the_step_is_left_out_when_there_was_none(self):
         alert = build_alert("loss", "> 2.0")
-        assert describe(AlertEvent(alert, 2.5)) == "loss is 2.5, > 2"
+        assert describe(AlertEvent(alert, 2.5)) == "loss is 2.5, > 2.0"
 
 
 # ------------------------------------------------------------------ records --
@@ -649,6 +875,84 @@ class TestExperimentRules:
         assert len(experiment.alerts) == 1
         assert experiment.alerts[0].threshold == 9.0
         assert experiment.alerts[0].streak == 0
+
+    def test_a_rule_read_back_and_set_again_is_rearmed_too(self):
+        # Editing a rule means reading it, changing it and setting it again,
+        # so the rule handed in is routinely one that has been folding all
+        # run. Its state cannot be assumed to be clean just because the
+        # docstring says a replacement starts clean.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        stored = experiment.get_alerts("loss")[0]
+        feed(stored, [2.5, 2.5])
+        assert (stored.streak, stored.fire_count) == (2, 1)
+
+        stored.threshold = 1.0
+        replacement = experiment.set_alert(stored)
+        assert replacement.threshold == 1.0
+        assert (replacement.streak, replacement.fire_count) == (0, 0)
+        assert (replacement.best, replacement.since_best) == (None, 0)
+        assert experiment.get_alerts("loss") == [replacement]
+
+    def test_a_first_attachment_is_rearmed_as_well(self):
+        # A rule arrives with state whether it is replacing one or not, and
+        # there is only one place it can be cleared. A rule folded in one
+        # experiment and then set on another used to go in as it stood, so the
+        # second experiment started life holding a spent streak.
+        source = Experiment(env_id="run-7")
+        source.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        folded = source.get_alerts("loss")[0]
+        feed(folded, [2.5, 2.5])
+        assert (folded.streak, folded.fire_count) == (2, 1)
+
+        other = Experiment(env_id="run-8")
+        attached = other.set_alert(folded)
+        assert (attached.streak, attached.fire_count) == (0, 0)
+        assert other.get_alerts("loss") == [attached]
+
+    def test_two_experiments_given_one_rule_do_not_share_its_state(self):
+        # The consequence of storing the caller's own object: the two records
+        # would hold the same rule, so an observation logged against either
+        # run would advance one streak and fire one of the two rules at a
+        # moment that had nothing to do with it.
+        rule = build_alert("loss", "> 2.0")
+        first = Experiment(env_id="run-7")
+        second = Experiment(env_id="run-8")
+        first.set_alert(rule)
+        second.set_alert(rule)
+
+        assert first.get_alerts("loss")[0] is not second.get_alerts("loss")[0]
+        feed(first.get_alerts("loss")[0], [2.5])
+        assert first.get_alerts("loss")[0].fire_count == 1
+        assert second.get_alerts("loss")[0].fire_count == 0
+
+    def test_a_rule_loaded_from_the_record_keeps_the_streak_it_was_saved_with(
+        self,
+    ):
+        # The other half of rearming on attachment: the restore path is
+        # from_dict, not set_alert, so a restarted server picks a streak up
+        # where it left off rather than re-arming every rule it reloads.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        feed(experiment.get_alerts("loss")[0], [2.5])
+
+        restored = Experiment.from_dict(json.loads(json.dumps(experiment.to_dict())))
+        assert restored.get_alerts("loss")[0].streak == 1
+
+    def test_a_replacement_can_fire_where_the_rule_it_replaced_already_had(self):
+        # The consequence of carrying a streak over, and the reason this is
+        # not only tidiness: a rule fires as its streak is completed and not
+        # again until it breaks, so a replacement that inherited a streak
+        # which had already fired would stay silent through a run that went
+        # on matching it -- the one run its author wanted to hear about.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        evaluate(experiment, [("loss", 2.5)], step=1)
+        assert len(evaluate(experiment, [("loss", 2.5)], step=2)) == 1
+
+        experiment.set_alert(experiment.get_alerts("loss")[0])
+        assert evaluate(experiment, [("loss", 2.5)], step=3) == []
+        assert [e.step for e in evaluate(experiment, [("loss", 2.5)], step=4)] == [4]
 
     def test_the_number_of_rules_is_bounded(self):
         experiment = Experiment(env_id="run-7")
@@ -678,6 +982,24 @@ class TestExperimentRules:
         experiment.set_alert(build_alert("loss", "stalled"))
         assert experiment.clear_alerts("loss", ">") == 1
         assert [a.rule_id for a in experiment.alerts] == [("loss", "stalled")]
+
+    def test_a_rule_can_be_cleared_by_the_condition_it_was_written_with(self):
+        # '> 2.0' is the spelling its author has in hand; the stored rule's
+        # condition is '>'. Comparing the two as text clears nothing and
+        # reports that it cleared nothing, which is a rule you can set and
+        # cannot remove.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0"))
+        experiment.set_alert(build_alert("loss", "stalled"))
+        assert experiment.clear_alerts("loss", "> 2.0") == 1
+        assert [a.rule_id for a in experiment.alerts] == [("loss", "stalled")]
+
+    def test_clearing_by_something_that_is_not_a_condition_is_refused(self):
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0"))
+        with pytest.raises(ValueError):
+            experiment.clear_alerts("loss", ">= 2.0")
+        assert len(experiment.alerts) == 1
 
     def test_clearing_nothing_removes_nothing(self):
         experiment = Experiment(env_id="run-7")
@@ -735,14 +1057,32 @@ class TestStoreEvaluation:
         assert stored["streak"] == 1
         assert stored["fire_count"] == 0
 
-    def test_a_caller_that_asks_nothing_pays_for_no_fold(self):
+    def test_the_rules_are_folded_even_when_nobody_collects_the_events(self):
+        # The state belongs to the record, not to the caller. A path that
+        # logs observations without asking what they set off would otherwise
+        # leave the streak counting a series the run never had, and the next
+        # caller that does ask would be answered from it.
+        env = {"jsons": {}, "reload": {}}
+        store, _ = live_store(env)
+        store.set_alert("run-7", build_alert("loss", "> 2.0", for_steps=2))
+
+        store.log_metrics("run-7", {"loss": 2.5})
+        assert env["experiment"]["alerts"][0]["streak"] == 1
+
+        fired = []
+        store.log_metrics("run-7", {"loss": 2.5}, fired=fired)
+        assert [event.alert.key for event in fired] == ["loss"]
+
+    def test_one_observation_is_folded_the_same_way(self):
         env = {"jsons": {}, "reload": {}}
         store, _ = live_store(env)
         store.set_alert("run-7", build_alert("loss", "> 2.0"))
 
-        store.log_metrics("run-7", {"loss": 2.5})
+        fired = []
+        store.log_metric("run-7", "loss", 2.5, fired=fired)
 
-        assert env["experiment"]["alerts"][0]["streak"] == 0
+        assert [event.value for event in fired] == [2.5]
+        assert env["experiment"]["alerts"][0]["fire_count"] == 1
 
     def test_a_rule_can_be_set_before_the_run_logs_anything(self):
         env = {"jsons": {}, "reload": {}}
@@ -793,10 +1133,20 @@ class TestStoreEvaluation:
         store, _ = live_store({"jsons": {}, "reload": {}})
         assert store.get_alerts("run-7") == []
 
-    def test_a_long_history_costs_the_fold_nothing(self):
+    def test_a_long_history_costs_the_fold_nothing(self, monkeypatch):
         # The fold reads the rule, never the series. A record with ten
         # thousand observations behind it is the same work as one on its
         # first step -- which is what lets this run on the event loop.
+        #
+        # Asserting the event alone would not catch a fold that scanned the
+        # history first: it would arrive at the same answer, only Theta(m)
+        # later. So the one thing a scan cannot avoid is taken away instead.
+        # Reading a stored observation back out of a LazyMetricList builds a
+        # Metric from its dict, and iterating the series does it once per
+        # observation, so a from_dict that raises turns a history scan from a
+        # regression nobody measures into a failed test. Nothing else on this
+        # path builds one: the append constructs a Metric directly, and the
+        # write hands the stored dicts back untouched.
         env = {"jsons": {}, "reload": {}}
         store, _ = live_store(env)
         store.set_alert("run-7", build_alert("loss", "> 2.0"))
@@ -806,8 +1156,14 @@ class TestStoreEvaluation:
             for index in range(10000)
         )
 
+        def unread(_data):
+            raise AssertionError("the fold read an observation out of the series")
+
+        monkeypatch.setattr(Metric, "from_dict", staticmethod(unread))
+
         fired = []
         store.log_metrics("run-7", {"loss": 2.5}, fired=fired)
 
         assert len(fired) == 1
         assert math.isclose(fired[0].value, 2.5)
+        assert len(env["experiment"]["metrics"]) == 10011
