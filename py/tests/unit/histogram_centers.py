@@ -29,3 +29,12 @@ def test_bar_positions_match_counted_bin_intervals(capture_send, values, numbins
     assert trace["y"] == counts.tolist()
     assert len(trace["x"]) == numbins
     np.testing.assert_array_equal(x, values)
+
+
+def test_float16_bin_center_keeps_the_midpoint(capture_send):
+    values = np.array([32768, 32800], dtype=np.float16)
+    sent = capture_send(lambda client: client.histogram(values, opts={"numbins": 1}))
+    trace = sent["payload"]["data"][0]
+
+    assert trace["x"] == [32784]
+    assert trace["y"] == [2]
