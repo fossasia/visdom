@@ -40,6 +40,12 @@ def _is_local_address(host):
     POST wherever a rule says is a server that will read its own credentials
     out and hand them to whoever wrote the rule.
 
+    The named predicates miss some of those ranges -- ``100.64.0.0/10``, the
+    carrier-grade NAT space, is neither private nor global -- so anything the
+    ``ipaddress`` module does not call globally reachable is refused too. An
+    IPv4 address written as IPv6 (``::ffff:127.0.0.1``) is judged as the
+    IPv4 address it carries.
+
     A *name* that resolves to one of these is not caught here, because the
     resolution would be a blocking call on the event loop and the answer can
     change between the check and the request anyway. The allowlist is what
@@ -49,6 +55,8 @@ def _is_local_address(host):
         address = ipaddress.ip_address(host)
     except ValueError:
         return host.lower() in LOCAL_NAMES
+    if address.version == 6 and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
     return (
         address.is_loopback
         or address.is_link_local
@@ -56,6 +64,7 @@ def _is_local_address(host):
         or address.is_unspecified
         or address.is_reserved
         or address.is_multicast
+        or not address.is_global
     )
 
 

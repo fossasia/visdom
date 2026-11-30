@@ -28,15 +28,16 @@ _TagMap = Mapping[Text, Text]
 # rather than with an experiment.
 _AlertList = List[Mapping[Text, Any]]
 
-# What an alert call hands back, which is the rule list and two things that are
-# not it: the ``True`` an offline client answers without posting anything (or
-# the ``False`` of a connection failure this client was told to swallow), and
+# What an alert call hands back, which is the rule list and three things that
+# are not it: the ``True`` an offline client answers without posting anything
+# (or the ``False`` of a connection failure this client was told to swallow),
 # the ``{"success": false, "error": ...}`` the server writes into the body of a
-# refusal. Spelled out rather than narrowed to ``_AlertList`` the way
-# ``_SendReturn`` below is narrowed to ``Text``: a window id a caller mostly
-# drops is not a list they iterate, and a checker that blesses iterating this
-# reply is blessing a ``TypeError``.
-_AlertReply = Union[_AlertList, _ExperimentReply, bool]
+# refusal, and the raw text of a reply that is not JSON at all. Spelled out
+# rather than narrowed to ``_AlertList`` the way ``_SendReturn`` below is
+# narrowed to ``Text``: a window id a caller mostly drops is not a list they
+# iterate, and a checker that blesses iterating this reply is blessing a
+# ``TypeError``.
+_AlertReply = Union[_AlertList, _ExperimentReply, bool, Text]
 
 # The reply of the experiment endpoints that only answer questions. An offline
 # client has no server to ask, so those hand back None rather than a reply.

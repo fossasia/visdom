@@ -466,6 +466,14 @@ class TestWebhookRules:
     def test_a_toast_rule_has_an_empty_url(self):
         assert build_alert("loss", "nan").url == ""
         assert build_alert("loss", "nan", url=None).url == ""
+        assert build_alert("loss", "nan", url="").url == ""
+
+    @pytest.mark.parametrize("url", [[], {}, 0, False, ()])
+    def test_a_toast_rule_refuses_a_url_that_is_not_a_string(self, url):
+        # Falsy, so a truth test would wave it through and store a list as the
+        # url of a rule that posts nowhere.
+        with pytest.raises(ValueError):
+            build_alert("loss", "nan", url=url)
 
     @pytest.mark.parametrize(
         "url",

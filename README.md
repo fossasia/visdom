@@ -1870,7 +1870,7 @@ Arguments:
 
 #### vis.clear_alert
 
-This function stops watching a metric and returns the remaining rules. Every rule on `metric` is dropped unless `condition` names one of them, written either as it was set (`"> 2.0"`) or as the bare condition (`">"`). Clearing a rule that was never set is not an error, and is allowed on a finished run.
+This function stops watching a metric and returns the remaining rules. Every rule on `metric` is dropped unless `condition` names one of them, written either as it was set (`"> 2.0"`) or as the bare condition (`">"`). Clearing a rule that was never set is not an error, and is allowed on a finished run. An environment with no experiment at all is different: there is nothing to clear rules from, so the server answers `404` and the call returns its `{"success": false, "error": ...}` body.
 
 Arguments:
 - `metric`: The watched metric to stop watching.

@@ -570,7 +570,10 @@ class Alert:
             self.url = ""
         if self.action == ACTION_WEBHOOK:
             self.url = parse_webhook_url(self.url)
-        elif self.url:
+        elif self.url != "":
+            # Compared with the empty string rather than tested for truth, so
+            # an empty list or a zero is refused instead of being stored as
+            # the url of a rule that posts nowhere.
             raise ValueError(
                 "a url applies to the {0!r} action only; {1!r} posts nowhere".format(
                     ACTION_WEBHOOK, self.action

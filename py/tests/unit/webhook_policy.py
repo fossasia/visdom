@@ -97,8 +97,12 @@ class TestLocalTargets:
             "192.168.1.9",
             "172.16.0.1",
             "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
             "[::1]",
             "[fe80::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
         ],
     )
     def test_an_address_off_the_internet_is_refused_by_default(self, host):
@@ -122,6 +126,12 @@ class TestLocalTargets:
     def test_a_public_address_is_allowed_without_the_local_flag(self):
         policy = allowing(hosts="93.184.216.34")
         assert policy.refusal("https://93.184.216.34/t") is None
+
+    def test_the_operator_can_opt_in_to_a_shared_address(self):
+        # 100.64.0.0/10 is refused for being off the internet, so the same
+        # flag that lets a loopback relay through lets this one through too.
+        policy = allowing(hosts="100.100.100.200", allow_local=True)
+        assert policy.refusal("http://100.100.100.200/t") is None
 
 
 class TestMalformedTargets:

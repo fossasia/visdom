@@ -386,6 +386,50 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         self.assertEqual(response.code, 503)
 
 
+class TestWorkspacesShareTheWebhookPolicy(WorkspaceRoutingCase):
+    """A workspace answers a webhook rule the way the server it runs in does.
+
+    The policy comes from flags the operator started the server with, and a
+    workspace that built its own would hold the refuse-everything default:
+    the same rule would be taken on the global scope and refused with 403
+    inside a workspace.
+    """
+
+    app_kwargs = {"allow_webhooks": True, "webhook_hosts": "hooks.example.com"}
+
+    def set_webhook_rule(self, headers):
+        return self.fetch(
+            "/experiments/alerts",
+            method="POST",
+            body=json.dumps(
+                {
+                    "action": "set",
+                    "eid": "main",
+                    "alert": {
+                        "metric": "loss",
+                        "condition": "nan",
+                        "action": "webhook",
+                        "url": "https://hooks.example.com/t",
+                    },
+                }
+            ),
+            headers={"Content-Type": "application/json", **headers},
+        )
+
+    def test_a_workspace_takes_a_webhook_rule_the_server_allows(self):
+        response = self.set_webhook_rule(
+            {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+        )
+
+        self.assertEqual(response.code, 200, response.body)
+        self.assertIs(
+            self.space("ws-a").webhook_policy, self._app.server_state.webhook_policy
+        )
+
+    def test_the_global_scope_takes_the_same_rule(self):
+        self.assertEqual(self.set_webhook_rule({}).code, 200)
+
+
 class TestWithoutAGateway(VisdomHTTPTestCase):
     def test_plain_visdom_ignores_the_workspace_headers(self):
         self.assertIsNone(self._app.workspace_manager)
