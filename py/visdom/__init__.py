@@ -1064,6 +1064,8 @@ def _url_eid(eid):
     server strips it too, so ``"run 7 "`` is keyed -- and routed -- as
     ``"run 7"``.
     """
+    if not isinstance(eid, str):
+        raise TypeError("env must be a string or None")
     return (
         eid.strip()
         .replace("/", "_")

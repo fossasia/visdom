@@ -70,6 +70,46 @@ def test_scoped_callbacks_use_the_server_environment_id(offline_client, env, eid
     other_window.assert_not_called()
 
 
+@pytest.mark.parametrize("operation", ["register", "clear"])
+@pytest.mark.parametrize(
+    "env",
+    [0, 42, False, 1.5, b"run/fold", ["train"], {"env": "train"}, ("train",), object()],
+    ids=[
+        "zero",
+        "integer",
+        "boolean",
+        "float",
+        "bytes",
+        "list",
+        "dict",
+        "tuple",
+        "object",
+    ],
+)
+def test_callback_methods_reject_non_string_env_without_changing_handlers(
+    offline_client, operation, env
+):
+    client = offline_client
+    client.use_socket = True
+    scoped = mock.Mock()
+    global_handler = mock.Mock()
+    client.register_event_handler(scoped, "pane", env="run/fold")
+    client.register_event_handler(global_handler, "pane")
+    before = {key: list(handlers) for key, handlers in client.event_handlers.items()}
+
+    with pytest.raises(TypeError, match="env must be a string or None"):
+        if operation == "register":
+            client.register_event_handler(mock.Mock(), "pane", env=env)
+        else:
+            client.clear_event_handlers("pane", env=env)
+
+    assert client.event_handlers == before
+    message = {"target": "pane", "eid": "run_fold", "event_type": "Click"}
+    client._handle_incoming_message(json.dumps(message))
+    scoped.assert_called_once_with(message)
+    global_handler.assert_called_once_with(message)
+
+
 @pytest.mark.parametrize("registered_env", ["run/fold", "run_fold"])
 @pytest.mark.parametrize("cleared_env", ["run/fold", "run_fold"])
 def test_clear_scoped_callbacks_accepts_raw_or_normalized_environment(
