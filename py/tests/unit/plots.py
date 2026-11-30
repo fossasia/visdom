@@ -91,6 +91,60 @@ def test_line_y_2d_x_1d_broadcasts(capture_send):
     assert "data" in sent["payload"]
 
 
+def test_line_y_1d_x_column_vector(capture_send):
+    """(N,1) X is flattened even when Y is already 1D."""
+    Y = np.array([1.0, 2.0, 3.0])
+    X = np.array([[0.0], [1.0], [2.0]])
+    sent = capture_send(lambda v: v.line(Y, X=X))
+    (trace,) = sent["payload"]["data"]
+    assert trace["x"] == [0.0, 1.0, 2.0]
+    assert trace["y"] == [1.0, 2.0, 3.0]
+
+
+def test_line_y_2d_x_column_vector_is_shared(capture_send):
+    """(N,1) X is shared by every line of a 2D Y."""
+    Y = np.array([[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]])
+    X = np.array([[0.0], [1.0], [2.0]])
+    sent = capture_send(lambda v: v.line(Y, X=X))
+    traces = sent["payload"]["data"]
+    assert len(traces) == 2
+    assert [t["x"] for t in traces] == [[0.0, 1.0, 2.0]] * 2
+    assert [t["y"] for t in traces] == [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+
+
+def test_line_y_1d_z_column_vector(capture_send):
+    """(N,1) Z is flattened even when Y is already 1D for 3D lines."""
+    Y = np.array([1.0, 2.0, 3.0])
+    X = np.array([0.0, 1.0, 2.0])
+    Z = np.array([[4.0], [5.0], [6.0]])
+    sent = capture_send(lambda v: v.line(Y, X=X, Z=Z, is3d=True))
+    (trace,) = sent["payload"]["data"]
+    assert trace["x"] == [0.0, 1.0, 2.0]
+    assert trace["y"] == [1.0, 2.0, 3.0]
+    assert trace["z"] == [4.0, 5.0, 6.0]
+
+
+def test_line_y_2d_z_column_vector_is_shared(capture_send):
+    """(N,1) Z is shared across every line of a 2D Y for 3D lines."""
+    Y = np.array([[1.0, 7.0], [2.0, 8.0], [3.0, 9.0]])
+    X = np.array([0.0, 1.0, 2.0])
+    Z = np.array([[4.0], [5.0], [6.0]])
+    sent = capture_send(lambda v: v.line(Y, X=X, Z=Z, is3d=True))
+    traces = sent["payload"]["data"]
+    assert len(traces) == 2
+    assert [t["z"] for t in traces] == [[4.0, 5.0, 6.0]] * 2
+
+
+def test_line_matrix_inputs(capture_send):
+    """Matrix inputs for X and Y are converted and handled without error."""
+    Y = np.matrix([[1.0], [2.0], [3.0]])
+    X = np.matrix([[0.0], [1.0], [2.0]])
+    sent = capture_send(lambda v: v.line(Y, X=X))
+    (trace,) = sent["payload"]["data"]
+    assert trace["x"] == [0.0, 1.0, 2.0]
+    assert trace["y"] == [1.0, 2.0, 3.0]
+
+
 def test_line_update_append_requires_x(offline_client):
     """update='append' without X raises before sending."""
     with pytest.raises(AssertionError):
