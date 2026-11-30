@@ -447,10 +447,12 @@ paths:
                 metrics:
                   type: object
                   additionalProperties:
-                    type: number
+                    type: [number, "null"]
                   description: >
                     Metric observations as `{name: value}` (action `metrics`).
-                    Must be a non-empty object.
+                    Must be a non-empty object. `null` is how a NaN or an
+                    infinity reaches the server, and is what a `nan` alert
+                    rule watches for.
                 step:
                   type: integer
                   description: Optional training step for the metrics (action `metrics`).
@@ -1759,6 +1761,14 @@ components:
         no operand -- together with whichever of `for_steps`, `patience`,
         `goal`, `action` and `message` are to be kept. The fold state is not
         sent and could not be: re-stating a rule starts it over.
+
+        An integer `threshold` keeps every digit it was set with, which can be
+        more than a JSON decoder that reads every number as a double can hold:
+        JavaScript's `JSON.parse` reads `9007199254740993` as
+        `9007199254740992`, and a condition re-stated from that would silently
+        watch the neighbouring integer. Re-state such a threshold from the
+        condition string it was originally set with, or decode the reply with
+        a JSON decoder that preserves integers exactly.
       properties:
         key:
           type: string

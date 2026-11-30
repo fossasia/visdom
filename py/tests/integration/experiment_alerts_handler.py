@@ -17,7 +17,9 @@ watches arrive, so what proves the feature works is that logging a metric to
 environment, with the state behind it written to disk.
 """
 
+import asyncio
 import json
+import threading
 from unittest import mock
 
 import pytest
@@ -583,11 +585,9 @@ class TestAWriteThatFails(AlertsTestCase):
     def break_next_save(self, during=lambda: None):
         """Make the next env save raise, running ``during`` just before it does.
 
-        ``during`` stands in for another request changing the same rules while
-        this one is off the loop waiting on its write. It runs on the storage
-        worker rather than on the loop, which is where the loop would be
-        running it from: parked on this very await, with nothing of its own to
-        do until the write comes back.
+        ``during`` runs on the storage worker, inside the save, so it can hold
+        the save there while the loop serves other requests -- see
+        :meth:`race_a_failing_save`.
         """
         self.breaking = during
 
@@ -648,22 +648,98 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(self.live_alerts(), ["loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
 
-    def test_a_failed_save_does_not_revert_a_rule_set_in_the_meantime(self):
+    def race_a_failing_save(self, first, second):
+        """Send ``first`` with its save failing, and ``second`` while it is held.
+
+        Both go through the HTTP handler. ``first`` is held inside its save on
+        the storage worker until ``second`` has been sent, and only then made
+        to fail, so ``second`` is a real request arriving while ``first`` is
+        off the loop waiting on its write. Answers with both responses.
+        """
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            entered.set()
+            release.wait(10)
+
+        self.break_next_save(during=hold)
+
+        def send(path, body):
+            return self.http_client.fetch(
+                self.get_url(path),
+                method="POST",
+                body=json.dumps(body),
+                headers={"Content-Type": "application/json"},
+                raise_error=False,
+            )
+
+        async def race():
+            pending_first = send(*first)
+            for _ in range(1000):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(entered.is_set(), "the first save never started")
+            pending_second = send(*second)
+            # give the second request time to reach the handler before the
+            # first save is let go
+            await asyncio.sleep(0.1)
+            release.set()
+            return await pending_first, await pending_second
+
+        return self.io_loop.run_sync(race, timeout=20)
+
+    @staticmethod
+    def alert_request(metric, condition):
+        return (
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": metric, "condition": condition},
+            },
+        )
+
+    def test_a_rule_set_while_a_metric_save_fails_survives_it(self):
+        sub = self.subscribe()
         self.set_alert(metric="loss", condition="> 2.0")
 
-        def another_request_sets_one():
-            blob = self._app.server_state.state["main"]["experiment"]
-            blob["alerts"] = blob["alerts"] + [
-                {"key": "accuracy", "condition": "<", "threshold": 0.5}
-            ]
+        failed, answered = self.race_a_failing_save(
+            (
+                "/experiments/log",
+                {"action": "metrics", "eid": "main", "metrics": {"loss": 2.5}},
+            ),
+            self.alert_request("accuracy", "< 0.5"),
+        )
 
-        self.break_next_save(during=another_request_sets_one)
-        failed = self.log_metric(2.5, step=1)
-
-        # The other request has already been answered with a 200, so its rule
-        # has to still be there. Rolling back over it would take a stored rule
-        # out of the environment the server is serving to put this request's
-        # streak back, and the next write of that environment would persist
-        # the version without it.
+        # The other request has been answered with a 200, so its rule has to
+        # be there, in memory and on disk, while the failed metric's streak is
+        # put back so the retry it was asked for still fires.
         self.assertEqual(failed.code, 500)
+        self.assertEqual(answered.code, 200)
         self.assertEqual(self.live_alerts(), ["loss", "accuracy"])
+        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss", "accuracy"])
+        self.assertEqual(json.loads(self.fetch_rules().body)[0]["streak"], 0)
+        self.assertEqual(self.notifications(sub), [])
+
+        retried = self.log_metric(2.5)
+
+        self.assertEqual(retried.code, 200)
+        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2.0"])
+        self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+
+    def test_a_failed_rule_is_not_left_live_by_one_set_meanwhile(self):
+        self.set_alert(metric="loss", condition="> 2.0")
+
+        failed, answered = self.race_a_failing_save(
+            self.alert_request("accuracy", "< 0.5"),
+            self.alert_request("lr", "> 1.0"),
+        )
+
+        # The failed rule is gone from memory and from disk, and the rule the
+        # other request set -- answered 200 -- is in both.
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(answered.code, 200)
+        self.assertEqual(self.live_alerts(), ["loss", "lr"])
+        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss", "lr"])

@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import uuid
+import weakref
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
@@ -1278,7 +1279,9 @@ def _decode_json_body(body):
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
+        # a body nested deeper than the decoder can recurse is as unreadable as
+        # a malformed one, and is the caller's error rather than a 500
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
@@ -1554,17 +1557,19 @@ def _restore_alert_state(env, before, after):
     ``for_steps`` exactly, so a streak left standing at ``for_steps`` cannot
     fire again until something breaks it, and the notification for that run is
     gone rather than merely late. Putting the rules back means the retry the
-    500 asks for folds the observation again and fires on it.
+    500 asks for folds the observation again and fires on it. A rule the failed
+    request set is taken back out the same way, so a write answered with a 500
+    never leaves its rule live for the next GET to read or the next write to
+    persist.
 
-    ``after`` is the rules as this request left them, and the rollback happens
-    only while they are still that. The await the write happens in is a window
-    the loop spends on other requests, and a rule another one set or cleared in
-    it has already been answered for with a 200. Writing ``before`` over that
-    would take a stored rule back out of the environment the server is serving
-    and let the next write of it persist the version without that rule --
-    losing somebody else's rule to put this request's streak back. A spent
-    streak is the smaller loss of the two, so where the list has moved on the
-    rollback stands down and leaves it alone.
+    Every metadata write of one environment holds that environment's
+    :func:`_metadata_write_lock` from before ``before`` is read until the save
+    has returned, so no other alert change can land between the two: ``before``
+    is the last committed rule list, and restoring it reverts this request's
+    change and nothing else. ``after`` is checked all the same, for a record
+    replaced wholesale by something outside this path -- an environment
+    reloaded or overwritten while the save was in flight -- where the rules on
+    it are no longer this request's to put back.
     """
     blob = env.get(METADATA_KEY)
     if not isinstance(blob, dict):
@@ -1573,6 +1578,33 @@ def _restore_alert_state(env, before, after):
     if not isinstance(live, list) or live != after:
         return
     blob["alerts"] = before
+
+
+# One lock per environment for the metadata writes, keyed by the state mapping
+# the environment lives in (each workspace has its own) and the env id. Held
+# weakly, so an environment nobody is writing to costs no entry here.
+_METADATA_WRITE_LOCKS = weakref.WeakValueDictionary()
+
+
+def _metadata_write_lock(handler, eid):
+    """The lock serialising ``eid``'s metadata writes, from fold to saved file.
+
+    Without it, a second request can fold its change into the record while the
+    first one's save is still off the loop. If the first save then fails there
+    is no rollback that is right for both: restoring the first request's
+    snapshot would erase the second request's answered change, and declining to
+    restore would leave the first request's failed rule live, or its spent
+    firing unrecoverable. Holding the lock across the save means the second
+    request folds only once the first has either committed or been rolled back.
+    The storage worker already writes one environment at a time, so the wait
+    costs a request no more disk time than it was going to spend anyway.
+    """
+    key = (id(handler.state), eid)
+    lock = _METADATA_WRITE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _METADATA_WRITE_LOCKS[key] = lock
+    return lock
 
 
 async def _write_experiment_metadata(handler, eid, mutate):
@@ -1600,42 +1632,45 @@ async def _write_experiment_metadata(handler, eid, mutate):
     A write that is attempted and *fails* is the other case, and the alert
     rules are the part of the record a retry cannot simply send again: see
     :func:`_restore_alert_state` for what is put back, when it is not, and
-    why it is only them.
+    why it is only them. The whole of it, from the read to the saved file,
+    runs under :func:`_metadata_write_lock`, so writes to one environment
+    commit or roll back one at a time.
     """
-    is_new_env = eid not in handler.state
-    await ensure_env_present(handler, eid)
-    env = handler.state.get(eid)
-    if env is None:
-        env = {"jsons": {}, "reload": {}}
+    async with _metadata_write_lock(handler, eid):
+        is_new_env = eid not in handler.state
+        await ensure_env_present(handler, eid)
+        env = handler.state.get(eid)
+        if env is None:
+            env = {"jsons": {}, "reload": {}}
 
-    # read before the change, so a failed write has something to put back
-    alerts_before = _alert_state_of(env)
+        # read before the change, so a failed write has something to put back
+        alerts_before = _alert_state_of(env)
 
-    # the env is handed over directly rather than through ``state.get``: it has
-    # just been materialised, and a store that went looking for it again would
-    # read the file for an env that has none -- on the loop.
-    experiment = mutate(
-        ExperimentStore(
-            handler.storage,
-            env_provider=lambda _eid, _env=env: _env,
-            persist=_no_write,
+        # the env is handed over directly rather than through ``state.get``: it
+        # has just been materialised, and a store that went looking for it
+        # again would read the file for an env that has none -- on the loop.
+        experiment = mutate(
+            ExperimentStore(
+                handler.storage,
+                env_provider=lambda _eid, _env=env: _env,
+                persist=_no_write,
+            )
         )
-    )
-    if experiment is None:
-        return None, is_new_env
+        if experiment is None:
+            return None, is_new_env
 
-    # and read again after it, so the rollback can tell its own change from one
-    # another request made while this one was off the loop
-    alerts_after = _alert_state_of(env)
+        # and read again after it, so the rollback can tell a record replaced
+        # from outside this path from the one this request left behind
+        alerts_after = _alert_state_of(env)
 
-    if eid not in handler.state:
-        handler.state[eid] = env
-    try:
-        await save_env_off_loop(handler, eid)
-    except Exception:
-        _restore_alert_state(env, alerts_before, alerts_after)
-        raise
-    return experiment, is_new_env
+        if eid not in handler.state:
+            handler.state[eid] = env
+        try:
+            await save_env_off_loop(handler, eid)
+        except Exception:
+            _restore_alert_state(env, alerts_before, alerts_after)
+            raise
+        return experiment, is_new_env
 
 
 # ---- Experiment reads, as they run on the storage worker ---- #
