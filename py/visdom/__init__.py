@@ -310,19 +310,26 @@ def _quiver_tips(grid, vectors):
     """Add integer offsets without wrapping or losing exact cancellation."""
     grid = np.asarray(grid)
     vectors = np.asarray(vectors)
+    dtype = np.result_type(grid, vectors)
+
     if grid.dtype.kind in "iu" and vectors.dtype.kind in "iu":
-        if grid.dtype.kind != vectors.dtype.kind:
-            # NumPy promotes mixed int64/uint64 operands to float64, which can
-            # round away low bits before large opposing values cancel.
+        if dtype.kind not in "iu":
+            # Mixed signed/unsigned operands can promote to float64.
+            # Add as Python integers to preserve exact cancellation.
             exact = np.add(grid.astype(object), vectors.astype(object))
             return np.asarray(exact, dtype=np.float64)
-    dtype = np.result_type(grid, vectors)
-    if dtype.kind not in "iu":
+    else:
         return grid + vectors
 
-    grid = np.asarray(grid, dtype=dtype)
-    vectors = np.asarray(vectors, dtype=dtype)
-    tips = grid + vectors
+    # Keep NumPy's vectorized path for integer-promoting combinations.
+    grid, vectors = np.broadcast_arrays(
+        np.asarray(grid, dtype=dtype),
+        np.asarray(vectors, dtype=dtype),
+    )
+
+    with np.errstate(over="ignore"):
+        tips = grid + vectors
+
     if dtype.kind == "u":
         wrapped = tips < grid
     else:
@@ -330,11 +337,16 @@ def _quiver_tips(grid, vectors):
             (grid < 0) & (vectors < 0) & (tips >= 0)
         )
 
-    # Keep exact integer sums where they fit: converting both operands first
-    # can round away a small endpoint when large opposite values cancel.
-    tips = tips.astype(np.float64)
-    np.add(grid, vectors, dtype=np.float64, out=tips, where=wrapped)
-    return tips
+    result = tips.astype(np.float64)
+
+    if np.any(wrapped):
+        result[wrapped] = np.fromiter(
+            (float(int(a) + int(b)) for a, b in zip(grid[wrapped], vectors[wrapped])),
+            dtype=np.float64,
+            count=int(np.count_nonzero(wrapped)),
+        )
+
+    return result
 
 
 def _title2str(opts):
