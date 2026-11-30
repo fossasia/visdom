@@ -277,6 +277,41 @@ def test_stem_handles_single_timestamp_multi_series_matrix(capture_send):
     assert segments(traces[1]["y"]) == [[0.0, 20.0]]
 
 
+def test_stem_handles_single_timestamp_multi_series_matrix_default_without_opt(
+    capture_send,
+):
+    """A (1, M) matrix with timestamps in Y defaults to 1 timestamp across M series (#2051 reproducer)."""
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=np.array([100.0]),
+            opts={"title": "Test Stem"},
+        )
+    )
+    assert len(sent["payload"]["data"]) == 2
+    traces = sent["payload"]["data"]
+    assert traces[0]["name"] == "1"
+    assert traces[1]["name"] == "2"
+    assert segments(traces[0]["x"]) == [[100.0, 100.0]]
+    assert segments(traces[1]["x"]) == [[100.0, 100.0]]
+    assert segments(traces[0]["y"]) == [[0.0, 10.0]]
+    assert segments(traces[1]["y"]) == [[0.0, 20.0]]
+
+
+def test_stem_handles_row_matrix_with_matching_legend_default(capture_send):
+    """A (1, M) matrix with M legend labels defaults to M series even without explicit multi_series opt."""
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            opts={"legend": ["Alpha", "Beta"]},
+        )
+    )
+    assert len(sent["payload"]["data"]) == 2
+    traces = sent["payload"]["data"]
+    assert traces[0]["name"] == "Alpha"
+    assert traces[1]["name"] == "Beta"
+
+
 def test_stem_handles_numpy_bool_multi_series_opt(capture_send):
     """NumPy boolean scalars (np.bool_ / np.bool) are accepted for multi_series and multiseries."""
     sent_true = capture_send(
