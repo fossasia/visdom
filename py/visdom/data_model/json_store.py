@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 
 from visdom.data_model.base import DataStore, read_json_file, UNREADABLE_JSON
 from visdom.server.defaults import LAYOUT_FILE, UNDO_DIRNAME
@@ -140,6 +141,7 @@ class JSONStore(DataStore):
         it is a constructor argument rather than only a module constant so a
         test can set a budget small enough to evict in a handful of reads.
         """
+        self._directory_names = {}
         self.env_path = env_path
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
@@ -223,15 +225,52 @@ class JSONStore(DataStore):
             return None
         return path
 
-    @staticmethod
-    def _case_conflict(path):
-        """An existing file with different spelling belongs to another env.
+    def _case_conflict(self, path):
+        """Check the stored spelling when the filesystem folds filename case."""
+        if not os.path.exists(path):
+            return False
 
-        Check the directory's actual spelling only when the path exists.
-        On case-sensitive disks two case variants can both use plain files.
-        """
-        return os.path.exists(path) and os.path.basename(path) not in os.listdir(
-            os.path.dirname(path)
+        # All candidates end in .json. If changing just that suffix no longer
+        # finds the file, the directory distinguishes case. This works even
+        # with search permission but no permission to enumerate the directory.
+        try:
+            if not os.path.samefile(path, path[:-5] + ".JSON"):
+                return False
+        except FileNotFoundError:
+            return False
+
+        directory, name = os.path.split(path)
+        if os.name == "nt" and not os.path.islink(path):
+            # Windows returns the stored filename through the file handle,
+            # including when the parent directory cannot be enumerated.
+            try:
+                actual = os.path.basename(os.path.realpath(path, strict=True))
+            except OSError:
+                pass  # Some network shares support listing but not final-path queries.
+            else:
+                return unicodedata.normalize("NFC", actual) != unicodedata.normalize(
+                    "NFC", name
+                )
+
+        stat = os.stat(directory)
+        version = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+        cached = self._directory_names.get(directory)
+        if cached is None or cached[0] != version:
+            # Compare canonical Unicode spellings, retaining letter case.
+            # Let permission errors propagate: guessing here could overwrite
+            # another env, or create a second file for an existing env.
+            names = collections.defaultdict(set)
+            for entry in os.listdir(directory):
+                names[unicodedata.normalize("NFC", entry)].add(entry)
+            self._directory_names[directory] = (version, names)
+        else:
+            names = cached[1]
+        spellings = names.get(unicodedata.normalize("NFC", name), ())
+        if name in spellings:
+            return False
+        return not any(
+            os.path.samefile(path, os.path.join(directory, entry))
+            for entry in spellings
         )
 
     def _hash_path(self, eid):

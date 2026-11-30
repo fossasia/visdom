@@ -132,6 +132,88 @@ def test_case_variants_use_plain_files_on_case_sensitive_disk(store, tmp_path):
     assert store.load_env("train") == _env("second")
 
 
+def test_unicode_filename_round_trip(store, tmp_path):
+    composed = "Café"
+    decomposed = "Cafe\u0301"
+    store.save_env(composed, _env("first"))
+    if (tmp_path / (decomposed + ".json")).exists():
+        assert store.load_env(decomposed) == _env("first")
+        store.save_env(decomposed, _env("updated"))
+        assert JSONStore(store.env_path).load_env(composed) == _env("updated")
+        assert len(store.list_envs()) == 1
+    else:
+        store.save_env(decomposed, _env("second"))
+        reopened = JSONStore(store.env_path)
+        assert reopened.load_env(composed) == _env("first")
+        assert reopened.load_env(decomposed) == _env("second")
+
+
+def test_lookup_without_directory_read_permission(store, tmp_path, monkeypatch):
+    store.save_env("Train", _env())
+    if (tmp_path / "Train.JSON").exists() and os.name != "nt":
+        pytest.skip("stored spelling requires a directory listing on this filesystem")
+
+    def deny_listing(directory):
+        raise PermissionError(directory)
+
+    monkeypatch.setattr(os, "listdir", deny_listing)
+    assert store.load_env("Train") == _env()
+    assert store.save_env("Train", _env("updated"))
+    assert store.delete_env("Train")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows obtains spelling from a handle")
+def test_case_insensitive_lookup_reuses_listing_until_rename(
+    store, tmp_path, monkeypatch
+):
+    for eid in ("one", "two", "three"):
+        store.save_env(eid, _env(eid))
+    listdir = os.listdir
+    listings = []
+
+    def record_listing(directory):
+        listings.append(directory)
+        return listdir(directory)
+
+    # Exercise the case-insensitive branch on Linux CI as well.
+    monkeypatch.setattr(os.path, "samefile", lambda first, second: True)
+    monkeypatch.setattr(os, "listdir", record_listing)
+    for eid in ("one", "two", "three"):
+        assert store.load_env(eid) == _env(eid)
+    assert len(listings) == 1
+    (tmp_path / "one.json").rename(tmp_path / "renamed.json")
+    assert store.load_env("renamed") == _env("one")
+    assert len(listings) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows obtains spelling from a handle")
+def test_normalized_spelling_preserves_case_and_file_identity(store, monkeypatch):
+    # Model a volume returning decomposed names for a composed lookup.
+    monkeypatch.setattr(os, "listdir", lambda directory: ["Cafe\u0301.json"])
+    monkeypatch.setattr(os.path, "exists", lambda path: True)
+    monkeypatch.setattr(os.path, "samefile", lambda first, second: True)
+    assert not store._case_conflict(os.path.join(store.env_path, "Café.json"))
+    assert store._case_conflict(os.path.join(store.env_path, "café.json"))
+
+    monkeypatch.setattr(os.path, "samefile", lambda a, b: b.endswith(".JSON"))
+    assert store._case_conflict(os.path.join(store.env_path, "Café.json"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows obtains spelling from a handle")
+def test_unverifiable_case_cannot_overwrite_plain_env(store, tmp_path, monkeypatch):
+    store.save_env("Train", _env())
+    monkeypatch.setattr(os.path, "samefile", lambda first, second: True)
+
+    def deny_listing(directory):
+        raise PermissionError(directory)
+
+    monkeypatch.setattr(os, "listdir", deny_listing)
+    with pytest.raises(PermissionError):
+        store.save_env("Train", _env("changed"))
+    assert json.loads((tmp_path / "Train.json").read_text()) == _env()
+    assert not os.path.exists(store._hash_path("Train"))
+
+
 def test_save_writes_expected_file(store, env_path):
     """save_env writes the env to <env_path>/<eid>.json on disk."""
     store.save_env("main", _env())
