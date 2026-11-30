@@ -9,18 +9,20 @@
 
 import './EnvModal.css';
 
-import { Folder, Tags, Trash2 } from 'lucide-react';
+import { Folder, LayoutGrid, Tags, Trash2 } from 'lucide-react';
 import React, { useContext, useEffect, useState } from 'react';
 import ReactModal from 'react-modal';
 
 import ApiContext from '../api/ApiContext';
 import { showToast } from '../toasts/toastEvents';
 import EnvDeleteList from './EnvDeleteList';
+import ViewSection from './ViewSection';
 
 const TASKS = [
   { label: 'General', Icon: Folder },
   { label: 'Tags', Icon: Tags },
   { label: 'Delete', Icon: Trash2 },
+  { label: 'Views', Icon: LayoutGrid },
 ];
 
 const MAX_TAG_NAME_LENGTH = 50;
@@ -45,7 +47,12 @@ function EnvModal(props) {
     onEnvDelete,
     onTagsSave,
     tags = {},
-    show,
+    task,
+    onTaskChange,
+    activeLayout,
+    layoutList,
+    onLayoutDelete,
+    onLayoutSave,
   } = props;
   const canWrite = connected && !sessionInfo.readonly;
 
@@ -53,7 +60,7 @@ function EnvModal(props) {
   // -------
 
   // change input / select value when activeEnv changes
-  const [task, setTask] = useState('General');
+  const show = task !== null;
   const [inputText, setInputText] = useState(activeEnv);
   const [tagEnv, setTagEnv] = useState(activeEnv);
   const [tagRows, setTagRows] = useState([]);
@@ -68,7 +75,6 @@ function EnvModal(props) {
   }, [activeEnv, show]);
 
   useEffect(() => {
-    setTask('General');
     setSelectedEnvs([]);
   }, [show]);
 
@@ -141,13 +147,15 @@ function EnvModal(props) {
     <ReactModal
       isOpen={show}
       onRequestClose={onModalClose}
-      contentLabel="Environment Management Modal"
+      aria={{ labelledby: 'env-manager-title' }}
       ariaHideApp={false}
       className="env-manager"
       overlayClassName="env-manager-overlay"
     >
       <header className="env-manager-header">
-        <h2>Manage Environments</h2>
+        <h2 id="env-manager-title">
+          {task === 'Views' ? 'Manage Views' : 'Manage Environments'}
+        </h2>
         <button
           className="env-close"
           type="button"
@@ -164,7 +172,7 @@ function EnvModal(props) {
               key={label}
               type="button"
               aria-current={task === label ? 'page' : undefined}
-              onClick={() => setTask(label)}
+              onClick={() => onTaskChange(label)}
             >
               <Icon size={16} aria-hidden="true" />
               {label}
@@ -351,6 +359,16 @@ function EnvModal(props) {
             </button>
           </div>
         </section>
+        {task === 'Views' && (
+          <ViewSection
+            key={activeEnv}
+            activeLayout={activeLayout}
+            layoutList={layoutList}
+            canWrite={canWrite && !!activeEnv && layoutList.size > 0}
+            onLayoutSave={onLayoutSave}
+            onLayoutDelete={onLayoutDelete}
+          />
+        )}
         <section hidden={task !== 'Delete'} className="env-delete-section">
           <h3>Delete environments</h3>
           <EnvDeleteList
