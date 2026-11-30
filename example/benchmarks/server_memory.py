@@ -246,6 +246,8 @@ def main():
     parser.add_argument("--settle-seconds", type=harness.non_negative_int, default=0)
     parser.add_argument("--env-idle-seconds", type=harness.non_negative_int, default=0)
     args = parser.parse_args()
+    if 0 < args.env_idle_seconds < 10:
+        parser.error("--env-idle-seconds must be 0 (off) or at least 10")
     workloads = {
         "trace": lambda directory: trace_workload(directory, args, stalled=False),
         "dashboards": lambda directory: dashboard_workload(directory, args),

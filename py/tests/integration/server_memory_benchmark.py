@@ -4,7 +4,9 @@
 """Smoke-test the memory benchmark against real server processes."""
 
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -20,7 +22,7 @@ pytestmark = [
 
 def test_memory_benchmark_measures_all_three_workloads():
     root = Path(__file__).resolve().parents[3]
-    output = subprocess.check_output(
+    process = subprocess.Popen(
         [
             sys.executable,
             str(root / "example/benchmarks/server_memory.py"),
@@ -33,8 +35,17 @@ def test_memory_benchmark_measures_all_three_workloads():
             "--dashboards",
             "2",
         ],
-        timeout=60,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
     )
+    try:
+        output, _ = process.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        # The benchmark's server shares its session; kill both.
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+    assert process.returncode == 0
     results = json.loads(output)["results"]
     assert results["trace"]["retained_points"] == 22
     assert results["dashboards"]["dashboards_visited"] == 2
