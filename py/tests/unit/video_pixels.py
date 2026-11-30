@@ -5,7 +5,9 @@
 import base64
 import fractions
 import io
+import json
 import re
+from unittest.mock import patch
 
 import av
 import numpy as np
@@ -44,7 +46,12 @@ def _encoded_video_rate(sent):
     html = sent["payload"]["data"][0]["content"]
     encoded = re.search(r"data:video/mp4;base64,([^\"]+)", html).group(1)
     with av.open(io.BytesIO(base64.b64decode(encoded))) as container:
-        return container.streams.video[0].average_rate
+        rate = container.streams.video[0].average_rate
+        frames = list(container.decode(video=0))
+        assert frames
+        for previous, current in zip(frames, frames[1:]):
+            assert (current.pts - previous.pts) * current.time_base == 1 / rate
+        return rate
 
 
 @pytest.mark.parametrize(
@@ -76,14 +83,42 @@ def test_video_fps_int_works(capture_send):
 def test_video_fps_numpy_float64_works(capture_send):
     """NumPy float64 FPS values should work."""
     tensor = np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
-    sent = capture_send(lambda client: client.video(tensor=tensor, opts={"fps": np.float64(29.97)}))
+    sent = capture_send(
+        lambda client: client.video(tensor=tensor, opts={"fps": np.float64(29.97)})
+    )
     assert _encoded_video_rate(sent) == fractions.Fraction(2997, 100)
+
+
+@pytest.mark.parametrize(
+    "fps", [np.float16(65504), np.float32(29.97), np.float32(2147483520)]
+)
+def test_video_fps_keeps_numpy_float_precision(capture_send, fps):
+    tensor = np.zeros((8, 16, 16, 3), dtype=np.uint8)
+    opts = {"fps": fps}
+    sent = capture_send(lambda client: client.video(tensor=tensor, opts=opts))
+    assert _encoded_video_rate(sent) == fractions.Fraction(float(fps))
+    assert sent["payload"]["opts"]["fps"] == float(fps)
+    assert opts == {"fps": fps}
+
+
+def test_video_fps_rejects_numpy_rate_outside_encoding_range(capture_send):
+    tensor = np.zeros((2, 16, 16, 3), dtype=np.uint8)
+    with pytest.raises(
+        AssertionError, match="fps is outside the supported encoding range"
+    ):
+        capture_send(
+            lambda client: client.video(
+                tensor=tensor, opts={"fps": np.float32(2**31)}
+            )
+        )
 
 
 def test_video_fps_numpy_int32_works(capture_send):
     """NumPy int32 FPS values should work."""
     tensor = np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
-    sent = capture_send(lambda client: client.video(tensor=tensor, opts={"fps": np.int32(30)}))
+    sent = capture_send(
+        lambda client: client.video(tensor=tensor, opts={"fps": np.int32(30)})
+    )
     assert _encoded_video_rate(sent) == 30
 
 
@@ -112,14 +147,18 @@ def test_video_fps_nan_raises(capture_send):
     """NaN FPS should raise AssertionError."""
     tensor = np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
     with pytest.raises(AssertionError, match="fps must be greater than 0"):
-        capture_send(lambda client: client.video(tensor=tensor, opts={"fps": float("nan")}))
+        capture_send(
+            lambda client: client.video(tensor=tensor, opts={"fps": float("nan")})
+        )
 
 
 def test_video_fps_inf_raises(capture_send):
     """Infinite FPS should raise AssertionError."""
     tensor = np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
     with pytest.raises(AssertionError, match="fps must be greater than 0"):
-        capture_send(lambda client: client.video(tensor=tensor, opts={"fps": float("inf")}))
+        capture_send(
+            lambda client: client.video(tensor=tensor, opts={"fps": float("inf")})
+        )
 
 
 def test_video_fps_string_raises(capture_send):
@@ -129,8 +168,44 @@ def test_video_fps_string_raises(capture_send):
         capture_send(lambda client: client.video(tensor=tensor, opts={"fps": "30"}))
 
 
-def test_video_fps_default_when_none(capture_send):
-    """Default FPS of 25 should be used when not specified."""
+@pytest.mark.parametrize("opts", [None, {}, {"fps": None}])
+def test_video_fps_defaults_to_25(capture_send, opts):
     tensor = np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
-    sent = capture_send(lambda client: client.video(tensor=tensor))
+    before = None if opts is None else dict(opts)
+    sent = capture_send(lambda client: client.video(tensor=tensor, opts=opts))
     assert _encoded_video_rate(sent) == 25
+    assert sent["payload"]["opts"]["fps"] == 25
+    assert opts == before
+
+
+def test_video_preserves_exact_fraction_before_serializing_metadata(
+    capture_send, offline_client
+):
+    fps = fractions.Fraction(2147483647, 2147483646)
+    tensor = np.zeros((8, 16, 16, 3), dtype=np.uint8)
+    opts = {"fps": fps}
+    with patch.object(
+        offline_client, "_encode", wraps=offline_client._encode
+    ) as encode:
+        sent = capture_send(lambda client: client.video(tensor=tensor, opts=opts))
+    assert encode.call_args.args[1] == fps
+    assert _encoded_video_rate(sent) == fps
+    metadata = json.loads(json.dumps(sent["payload"]))["opts"]
+    assert type(metadata["fps"]) is float
+    assert metadata["fps"] == float(fps)
+    assert opts == {"fps": fps}
+
+
+@pytest.mark.parametrize(
+    "fps",
+    [
+        fractions.Fraction(1, 1000000),
+        fractions.Fraction(1, 2147483646),
+        fractions.Fraction(7, 429496729),
+        fractions.Fraction(7, 429496730),
+    ],
+)
+def test_video_preserves_large_frame_durations(capture_send, fps):
+    tensor = np.zeros((8, 16, 16, 3), dtype=np.uint8)
+    sent = capture_send(lambda client: client.video(tensor=tensor, opts={"fps": fps}))
+    assert _encoded_video_rate(sent) == fps

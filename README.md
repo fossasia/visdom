@@ -1066,8 +1066,9 @@ function does not support any plot-specific `opts`.
 
 The following `opts` are supported:
 
-- `opts.fps`: FPS for the video (`number` > 0; default = 25). Fractional rates
-  such as OpenCV's `29.97` are preserved during encoding.
+- `opts.fps`: encoding FPS for a `tensor` (`number` > 0; default = 25, also when
+  `None`). Supported fractional rates such as OpenCV's `29.97` are preserved.
+  Ignored for file-only uploads; files play at their own rate.
 
 Note: Using `tensor` input requires that ffmpeg is installed and working.
 Your ability to play video may depend on the browser you use: your browser has

@@ -243,6 +243,8 @@ def _video_fps(fps):
     """Validate and normalize a video frame rate for PyAV."""
     if isinstance(fps, bool) or not isinstance(fps, numbers.Real):
         raise AssertionError("fps should be a number")
+    if isinstance(fps, np.floating):
+        fps = fps.item()
     if not isinstance(fps, (numbers.Integral, fractions.Fraction)):
         try:
             finite = math.isfinite(fps)
@@ -261,15 +263,18 @@ def _video_fps(fps):
         rate = fractions.Fraction(int(fps))
     else:
         rate = fractions.Fraction(str(fps))
+    # MP4 timestamp deltas must stay below the signed 32-bit limit.
     if (
         rate.numerator <= _MAX_VIDEO_RATE_COMPONENT
-        and rate.denominator <= _MAX_VIDEO_RATE_COMPONENT
+        and rate.denominator < _MAX_VIDEO_RATE_COMPONENT
     ):
         return rate
     if rate > _MAX_VIDEO_RATE_COMPONENT:
         raise AssertionError("fps is outside the supported encoding range")
 
-    max_denominator = _MAX_VIDEO_RATE_COMPONENT // math.ceil(rate)
+    max_denominator = min(
+        _MAX_VIDEO_RATE_COMPONENT - 1, _MAX_VIDEO_RATE_COMPONENT // math.ceil(rate)
+    )
     bounded_rate = rate.limit_denominator(max_denominator)
     # Float inputs may use a compact rational only if it round-trips unchanged.
     if (
@@ -2437,6 +2442,10 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        # Keep exact video rates through validation, then serialize the metadata.
+        fps = opts.get("fps")
+        if isinstance(fps, fractions.Fraction):
+            opts["fps"] = int(fps) if fps.denominator == 1 else float(fps)
         if isinstance(text, memoryview) and (
             text.ndim != 1 or text.format not in ("B", "b", "c")
         ):
@@ -3344,12 +3353,18 @@ class Visdom(object):
         pixelformat = pixelformats[tensor.shape[3]]
 
         content = BytesIO()
-        container = av.open(content, "w", "mp4")
+        # Avoid MP4's default timescale multiplying long frame durations.
+        container = av.open(
+            content, "w", "mp4", options={"video_track_timescale": str(fps.numerator)}
+        )
 
         stream = container.add_stream("h264", rate=fps)
         stream.height = tensor.shape[1]
         stream.width = tensor.shape[2]
         stream.pix_fmt = "yuv420p"
+        if fps.denominator > _MAX_VIDEO_RATE_COMPONENT // 5:
+            # Default B-frame offsets span up to five frames and must fit in MP4.
+            stream.codec_context.max_b_frames = 0
 
         for arr in tensor:
             frame = av.VideoFrame.from_ndarray(arr, format=pixelformat)
@@ -3381,15 +3396,16 @@ class Visdom(object):
         The function does not support any plot-specific `opts`. The following
         video `opts` are supported:
 
-        - `opts.fps`: FPS for the video (`number` > 0; default = 25). Fractional
-          values (e.g., OpenCV's 29.97) are preserved during encoding.
+        - `opts.fps`: encoding FPS for a `tensor` (`number` > 0; default = 25,
+          also when `None`). Supported fractional values (e.g., OpenCV's 29.97)
+          are preserved. Ignored for file-only uploads; files play at their own rate.
         - `opts.autoplay`: whether to autoplay the video when ready (`boolean`; default = `false`)
         - `opts.loop`: whether to loop the video (`boolean`; default = `false`)
         - `opts.caption`: caption to display below the player (`string`; optional)
         """
         opts = {} if opts is None else dict(opts)
-        fps = _video_fps(opts.get("fps", 25))
-        opts["fps"] = int(fps) if fps.denominator == 1 else float(fps)
+        fps = opts.get("fps") if tensor is not None else None
+        opts["fps"] = _video_fps(25 if fps is None else fps)
         opts["loop"] = opts.get("loop", False)
         opts["autoplay"] = opts.get("autoplay", False)
         _title2str(opts)
@@ -3416,7 +3432,7 @@ class Visdom(object):
                 raise ValueError(
                     "video tensor's channel dim should be 1 (grayscale) or 3 (bgr)"
                 )
-            bytestr, mimetype = self._encode(tensor, fps)
+            bytestr, mimetype = self._encode(tensor, opts["fps"])
 
         flags = " ".join([k for k in ("autoplay", "loop") if opts[k]])
 
