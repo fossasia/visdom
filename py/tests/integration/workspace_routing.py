@@ -224,16 +224,38 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
 
                 self.assertEqual(response.code, 403)
 
+    def seed_alert_rule(self):
+        """Set one rule in ``ws-a`` and nowhere else; answer with its key.
+
+        A read that comes back with it has read the bound workspace, which an
+        empty list could not tell apart from reading the empty global env.
+        """
+        response = self.post_as(
+            "key-a",
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 2"},
+            },
+        )
+        self.assertEqual(response.code, 200)
+        self.assertNotIn("experiment", self._app.state.get("main", {}))
+        return "loss"
+
     def test_a_viewer_can_read_alert_rules_over_post(self):
         # The endpoint carries its operation in its body, so the path alone
         # says "write" for the read this same handler answers over GET. A
         # viewer watching a run is exactly who reads the rules on it.
+        key = self.seed_alert_rule()
         for body in [{"action": "get", "eid": "main"}, {"eid": "main"}]:
             with self.subTest(body=body):
                 response = self.post_as("key-v", "/experiments/alerts", body)
 
                 self.assertEqual(response.code, 200)
-                self.assertEqual(json.loads(response.body), [])
+                self.assertEqual(
+                    [rule["key"] for rule in json.loads(response.body)], [key]
+                )
 
     def test_an_unreadable_alert_body_is_not_taken_for_a_read(self):
         # A body nobody can decode is not a read anybody can vouch for, so the
@@ -272,6 +294,7 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         # like setting one does, and twenty bounded rules are not what filled
         # the workspace, so it stays behind the same refusal rather than
         # joining close and delete_env in the cleanup exemption.
+        key = self.seed_alert_rule()
         self.gateway.full["ws-a"] = "out of storage"
 
         read = self.post_as("key-a", "/experiments/alerts", {"eid": "main"})
@@ -282,7 +305,7 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         )
 
         self.assertEqual(read.code, 200)
-        self.assertEqual(json.loads(read.body), [])
+        self.assertEqual([rule["key"] for rule in json.loads(read.body)], [key])
         self.assertEqual(cleared.code, 402)
 
     def test_a_viewer_can_open_an_environment_named_like_a_write(self):
