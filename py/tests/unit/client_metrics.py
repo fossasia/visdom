@@ -964,7 +964,11 @@ def test_calibration_curve_skips_empty_bins_and_uses_pos_label():
         ({"y_true": [0, 1], "y_prob": [0.1, float("nan")]}, "finite values"),
         ({"y_true": [0, 1], "y_prob": np.array([0.1 + 0.5j, 0.2])}, "real values"),
         ({"y_true": [0, 1, 2], "y_prob": [0.1, 0.2, 0.3]}, "binary labels only"),
-        ({"y_true": [2, 3], "y_prob": [0.1, 0.2]}, "pos_label is not specified"),
+        ({"y_true": [2, 3], "y_prob": [0.1, 0.2]}, "pos_label=1 is not one of"),
+        (
+            {"y_true": [2, 3], "y_prob": [0.1, 0.2], "pos_label": None},
+            "pos_label is not specified",
+        ),
         (
             {"y_true": [2, 3], "y_prob": [0.1, 0.2], "pos_label": 1},
             "pos_label=1 is not one of",
@@ -1033,6 +1037,43 @@ def test_calibration_curve_allows_a_single_class():
     with pytest.warns(UserWarning, match="no samples of pos_label=1"):
         prob_true, _, _, _ = _compute_calibration_curve([0, 0], [0.2, 0.7])
     assert prob_true.tolist() == [0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "y_true, expected",
+    [
+        ([1, 2, 2, 1], [0.0, 1.0]),
+        ([0, 1, 1, 0], [1.0, 0.0]),
+        ([-1, 1, 1, -1], [1.0, 0.0]),
+        ([1.0, 2.0, 2.0, 1.0], [0.0, 1.0]),
+    ],
+)
+def test_calibration_curve_treats_1_as_positive_by_default(y_true, expected):
+    """pos_label defaults to 1, as in roc_curve and pr_curve."""
+    y_prob = [0.9, 0.1, 0.2, 0.8]
+    default = _compute_calibration_curve(y_true, y_prob, n_bins=2)
+    explicit = _compute_calibration_curve(y_true, y_prob, n_bins=2, pos_label=1)
+    assert default[0].tolist() == expected
+    assert default[0].tolist() == explicit[0].tolist()
+    assert default[3] == explicit[3]
+
+
+def test_calibration_curve_defaults_match_roc_curve():
+    import inspect
+
+    from visdom import Visdom
+
+    params = inspect.signature(Visdom.calibration_curve).parameters
+    assert params["pos_label"].default == 1
+    assert params["n_bins"].default == 10
+    assert params["strategy"].default == "uniform"
+    roc = inspect.signature(Visdom.roc_curve).parameters
+    assert params["pos_label"].default == roc["pos_label"].default
+
+
+def test_calibration_curve_refuses_string_labels_without_pos_label(offline_client):
+    with pytest.raises(ValueError, match="pos_label=1 can't be a label"):
+        offline_client.calibration_curve(["ham", "spam"], [0.2, 0.7])
 
 
 def test_calibration_curve_points_the_warning_at_the_caller(capture_send):

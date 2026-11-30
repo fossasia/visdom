@@ -939,7 +939,7 @@ def _equal_to(values, labels, label):
 def _calibration_pos_label(labels, pos_label):
     """Return the positive class, following sklearn.
 
-    Without ``pos_label`` the labels must be {0, 1} or {-1, 1} (or one of
+    With ``pos_label=None`` the labels must be {0, 1} or {-1, 1} (or one of
     them), and 1 is positive. A given ``pos_label`` must be a value of the
     same kind as the labels, and one of them when both classes are present.
     A single class can't show what the other class is, so there it may be
@@ -972,7 +972,7 @@ def _calibration_pos_label(labels, pos_label):
 
 
 def _compute_calibration_curve(
-    y_true, y_prob, n_bins=10, strategy="uniform", pos_label=None
+    y_true, y_prob, n_bins=10, strategy="uniform", pos_label=1
 ):
     """Bin predicted probabilities and compare them with observed frequencies.
 
@@ -4331,7 +4331,7 @@ class Visdom(object):
         y_prob,
         n_bins=10,
         strategy="uniform",
-        pos_label=None,
+        pos_label=1,
         win=None,
         env=None,
         opts=None,
@@ -4346,11 +4346,10 @@ class Visdom(object):
         `quantile` (bins with about the same number of samples). Empty bins
         are skipped. The title shows the expected calibration error (ECE).
 
-        `pos_label` is the positive class. It can be left out when `y_true`
-        holds {0, 1} or {-1, 1} labels (1 is positive); other labels, such as
-        strings, need it. It must be a value of the same kind as the labels,
-        and one of them when both classes are present. If no sample is
-        positive, a warning says so, since every bin's fraction is then 0.
+        `pos_label` is the positive class (default 1, as in `roc_curve`).
+        `None` infers it as sklearn does, for {0, 1} or {-1, 1} labels. It
+        must be a value of the same kind as the labels, and one of them when
+        both classes are present. If no sample is positive, a warning says so.
 
         The following `opts` are supported:
 
