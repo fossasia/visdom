@@ -308,6 +308,14 @@ def _finite_range(ar, *, as_float=True):
 
 def _quiver_tips(grid, vectors):
     """Add integer offsets without wrapping or losing exact cancellation."""
+    grid = np.asarray(grid)
+    vectors = np.asarray(vectors)
+    if grid.dtype.kind in "iu" and vectors.dtype.kind in "iu":
+        if grid.dtype.kind != vectors.dtype.kind:
+            # NumPy promotes mixed int64/uint64 operands to float64, which can
+            # round away low bits before large opposing values cancel.
+            exact = np.add(grid.astype(object), vectors.astype(object))
+            return np.asarray(exact, dtype=np.float64)
     dtype = np.result_type(grid, vectors)
     if dtype.kind not in "iu":
         return grid + vectors

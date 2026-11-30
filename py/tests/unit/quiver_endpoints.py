@@ -87,3 +87,42 @@ def test_custom_grid_preserves_extended_precision(capture_send):
     )
     trace = sent["payload"]["data"][0]
     assert trace["x"][1] == eps
+
+
+@pytest.mark.parametrize("arrowheads", [False, True])
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize(
+    "grid_dtype,vector_dtype,grid_value,vector_value",
+    [
+        (np.uint64, np.int64, 2**63 + 1, -(2**63)),
+        (np.int64, np.uint64, -(2**63), 2**63 + 1),
+    ],
+)
+def test_mixed_signed_unsigned_endpoints_preserve_cancellation(
+    capture_send, grid_dtype, vector_dtype, grid_value, vector_value, axis, arrowheads
+):
+    """Mixed uint64/int64 operands must be added exactly before float conversion."""
+    zero_grid = np.zeros((1, 1), dtype=grid_dtype)
+    zero_vector = np.zeros((1, 1), dtype=vector_dtype)
+    origin = np.array([[grid_value]], dtype=grid_dtype)
+    vector = np.array([[vector_value]], dtype=vector_dtype)
+    x, y = (vector, zero_vector) if axis == "x" else (zero_vector, vector)
+    grid_x, grid_y = (origin, zero_grid) if axis == "x" else (zero_grid, origin)
+
+    sent = capture_send(
+        lambda client: client.quiver(
+            x,
+            y,
+            gridX=grid_x,
+            gridY=grid_y,
+            opts={"arrowheads": arrowheads},
+        )
+    )
+
+    trace = sent["payload"]["data"][0]
+    other_axis = "y" if axis == "x" else "x"
+    assert trace[axis][:2] == [float(grid_value), 1.0]
+    assert trace[other_axis][:2] == [0.0, 0.0]
+    if arrowheads:
+        assert trace[axis][4] == 1.0
+        assert trace[other_axis][4] == 0.0
