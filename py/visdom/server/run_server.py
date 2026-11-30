@@ -31,6 +31,8 @@ from visdom.server.defaults import (
     DEFAULT_ENV_PATH,
     DEFAULT_HOSTNAME,
     DEFAULT_PORT,
+    DEFAULT_ENV_IDLE_SECONDS,
+    MIN_ENV_IDLE_SECONDS,
     DEFAULT_SAVE_INTERVAL,
     DEFAULT_SAVE_THRESHOLD,
 )
@@ -95,6 +97,7 @@ def start_server(
     allow_webhooks=False,
     webhook_hosts=(),
     allow_local_webhooks=False,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
@@ -118,6 +121,7 @@ def start_server(
             ssl_ctx=ssl_ctx,
             save_interval=save_interval,
             save_threshold=save_threshold,
+            env_idle_seconds=env_idle_seconds,
             internal_port=internal_port,
             internal_ssl_ctx=internal_ssl_ctx,
             allow_webhooks=allow_webhooks,
@@ -222,6 +226,7 @@ async def _serve(
     allow_webhooks=False,
     webhook_hosts=(),
     allow_local_webhooks=False,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 
@@ -244,6 +249,7 @@ async def _serve(
         allow_webhooks=allow_webhooks,
         webhook_hosts=webhook_hosts,
         allow_local_webhooks=allow_local_webhooks,
+        env_idle_seconds=env_idle_seconds,
     )
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
@@ -289,6 +295,7 @@ async def _serve(
     _install_stop_handlers(stop)
 
     app.start_autosave()
+    app.start_env_eviction()
     app.start_ownership_monitor()
 
     if "HOSTNAME" in os.environ and hostname == DEFAULT_HOSTNAME:
@@ -472,6 +479,17 @@ def main(print_func=None):
         "reading a cloud metadata service. Does not skip -webhook_hosts.",
     )
     parser.add_argument(
+        "-env_idle_seconds",
+        metavar="env_idle_seconds",
+        type=int,
+        default=DEFAULT_ENV_IDLE_SECONDS,
+        help="Drop a saved environment from memory once nothing has touched "
+        "it for this many seconds; it is read back from disk on next use. "
+        "Bounds the memory a long-running server holds. 0 (default) keeps "
+        "every environment loaded; otherwise at least %d. Has no effect "
+        "without an env_path." % MIN_ENV_IDLE_SECONDS,
+    )
+    parser.add_argument(
         "-ssl_certfile",
         metavar="ssl_certfile",
         type=str,
@@ -571,6 +589,12 @@ def main(print_func=None):
     else:
         user_credential = None
 
+    if FLAGS.env_idle_seconds < 0 or 0 < FLAGS.env_idle_seconds < MIN_ENV_IDLE_SECONDS:
+        parser.error(
+            "-env_idle_seconds must be 0 (off) or at least %d seconds"
+            % MIN_ENV_IDLE_SECONDS
+        )
+
     start_server(
         port=FLAGS.port,
         hostname=FLAGS.hostname,
@@ -586,6 +610,7 @@ def main(print_func=None):
         ssl_keyfile=FLAGS.ssl_keyfile,
         save_interval=FLAGS.save_interval,
         save_threshold=FLAGS.save_threshold,
+        env_idle_seconds=FLAGS.env_idle_seconds,
         internal_port=FLAGS.internal_port,
         internal_ssl_certfile=FLAGS.internal_ssl_certfile,
         internal_ssl_keyfile=FLAGS.internal_ssl_keyfile,
