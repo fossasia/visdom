@@ -332,8 +332,15 @@ class JSONStore(DataStore):
             payload = env_data
 
         # Keep using a fallback after the conflicting plain file is deleted.
-        primary = self._resolve_existing(eid) or self._primary_path(eid)
+        primary = self._primary_path(eid)
         hashed = self._hash_path(eid)
+        if (
+            primary is not None
+            and not os.path.exists(primary)
+            and os.path.exists(hashed)
+            and self._read_meta(hashed).name == self._safe_eid(eid)
+        ):
+            primary = hashed
         if primary is None or primary == hashed:
             primary = hashed
             payload = copy_json_data(payload)
