@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+"""Measure the resident memory of a fresh Visdom server per workload."""
+
+import argparse
+import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Event
+import time
+
+import requests
+
+import _harness as harness
+
+
+@contextmanager
+def server(env_dir, idle_seconds):
+    """Launch only the HTTP server, without downloading browser assets."""
+    port_file = env_dir.parent / "port"
+    port_file.unlink(missing_ok=True)
+    env_dir.mkdir(exist_ok=True)
+    command = """
+import sys
+from pathlib import Path
+from visdom.server.run_server import start_server
+
+start_server(port=0, bind_local=True, base_url="", env_path=sys.argv[1],
+             env_idle_seconds=int(sys.argv[3]),
+             print_func=lambda port: Path(sys.argv[2]).write_text(str(port)))
+"""
+    with (
+        tempfile.TemporaryFile() as log,
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                command,
+                str(env_dir),
+                str(port_file),
+                str(idle_seconds),
+            ],
+            cwd=harness._PY,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        ) as process,
+        requests.Session() as session,
+    ):
+        session.trust_env = False
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and process.poll() is None:
+                if port_file.exists() and (port := port_file.read_text()):
+                    break
+                time.sleep(0.02)
+            else:
+                log.seek(0)
+                raise RuntimeError(
+                    f"Visdom failed to start: {log.read().decode(errors='replace')}"
+                )
+
+            def call(route, payload=None):
+                url = f"http://127.0.0.1:{port}/{route}"
+                response = (
+                    session.get(url, timeout=30)
+                    if payload is None
+                    else session.post(url, json=payload, timeout=30)
+                )
+                response.raise_for_status()
+                return response
+
+            yield process.pid, call
+        except requests.RequestException as exc:
+            log.seek(0)
+            raise RuntimeError(log.read().decode(errors="replace")) from exc
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def rss_kib(pid):
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)]).strip())
+
+
+def measure(pid, operation, args):
+    """Sample RSS during the operation and optional settle period."""
+    stop = Event()
+    baseline = rss_kib(pid)
+
+    def sample():
+        peak = baseline
+        while not stop.wait(args.sample_interval_ms / 1000):
+            peak = max(peak, rss_kib(pid))
+        return peak
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sampled_peak = pool.submit(sample)
+        try:
+            latencies = operation()
+            after_requests = rss_kib(pid)
+            time.sleep(args.settle_seconds)
+            settled = rss_kib(pid)
+        finally:
+            stop.set()
+    latency = harness.Result(latencies)
+    return {
+        "baseline_rss_kib": baseline,
+        "after_requests_rss_kib": after_requests,
+        "settled_rss_kib": settled,
+        "sampled_peak_rss_kib": max(sampled_peak.result(), after_requests, settled),
+        "requests": len(latencies),
+        "p50_ms": latency.p50,
+        "p95_ms": latency.p95,
+    }
+
+
+def timed_requests(call, route, payloads, expected_window=None):
+    durations = []
+    for payload in payloads:
+        start = time.perf_counter()
+        response = call(route, payload)
+        durations.append((time.perf_counter() - start) * 1000)
+        if expected_window is not None and response.text != expected_window:
+            raise RuntimeError(f"{route} did not acknowledge {expected_window!r}")
+    return durations
+
+
+def poll(call, sid):
+    result = call("socket_wrap", {"sid": sid, "message_type": "query"}).json()
+    if not result["success"]:
+        raise RuntimeError(f"Polling viewer disconnected: {result}")
+    return result["messages"]
+
+
+def trace_workload(env_dir, args, stalled):
+    eid, win = "benchmark", "trace"
+    create, _ = harness.line_payloads(args.points_per_trace, win=win, env=eid)
+    with server(env_dir, args.env_idle_seconds) as (pid, call):
+        call("events", create)
+        if stalled:
+            sid = call("socket_wrap").json()["sid"]
+            call(f"env/{eid}", {"sid": sid})
+            poll(call, sid)
+
+        def updates():
+            for step in range(args.updates):
+                offset = (
+                    args.points_per_trace + step * args.batch_size if not stalled else 0
+                )
+                size = args.batch_size if not stalled else args.points_per_trace
+                x = list(range(offset, offset + size))
+                payload = {
+                    "eid": eid,
+                    "win": win,
+                    "data": [{"type": "scatter", "x": x, "y": [step + 1] * size}],
+                }
+
+                if stalled:
+                    payload["layout"] = {}
+                else:
+                    payload["append"] = True
+                yield payload
+
+        route = "events" if stalled else "update"
+        metrics = measure(
+            pid, lambda: timed_requests(call, route, updates(), win), args
+        )
+        if stalled:
+            messages = poll(call, sid)
+            metrics["queued_messages"] = len(messages)
+            metrics["queued_message_bytes"] = sum(
+                len(msg.encode("utf-8")) for msg in messages
+            )
+            if len(messages) != args.updates:
+                raise RuntimeError(
+                    f"Expected {args.updates} queued updates, got {len(messages)}"
+                )
+
+        pane = call("win_data", {"eid": eid, "win": win}).json()
+        retained = len(pane["content"]["data"][0]["x"])
+        expected = args.points_per_trace + (
+            0 if stalled else args.updates * args.batch_size
+        )
+        if retained != expected:
+            raise RuntimeError(f"Expected {expected} retained points, got {retained}")
+        return dict(metrics, retained_points=retained)
+
+
+def dashboard_workload(env_dir, args):
+    ids = [f"dashboard-{i}" for i in range(args.dashboards)]
+    create, _ = harness.line_payloads(args.points_per_trace)
+    with server(env_dir, args.env_idle_seconds) as (_, call):
+        for eid in ids:
+            call("events", dict(create, eid=eid))
+        saved = call("save", {"data": ids}).json()
+        if set(saved) != set(ids):
+            raise RuntimeError(f"Unexpected saved environments: {saved}")
+
+    with server(env_dir, args.env_idle_seconds) as (pid, call):
+        sid = call("socket_wrap").json()["sid"]
+        poll(call, sid)
+
+        def visit():
+            durations = []
+            for eid in ids:
+                durations.extend(timed_requests(call, f"env/{eid}", [{"sid": sid}]))
+                if not any(
+                    msg.get("command") == "window" and msg.get("eid") == eid
+                    for msg in map(json.loads, poll(call, sid))
+                ):
+                    raise RuntimeError(f"{eid!r} did not send its saved window")
+            return durations
+
+        metrics = measure(pid, visit, args)
+        return dict(
+            metrics,
+            dashboards_visited=len(ids),
+            points_per_dashboard=args.points_per_trace,
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "scenario",
+        choices=("all", "trace", "dashboards", "polling"),
+        nargs="?",
+        default="all",
+    )
+    parser.add_argument("--points-per-trace", type=harness.positive_int, default=5_000)
+    parser.add_argument("--updates", type=harness.positive_int, default=200)
+    parser.add_argument("--batch-size", type=harness.positive_int, default=100)
+    parser.add_argument("--dashboards", type=harness.positive_int, default=12)
+    parser.add_argument("--sample-interval-ms", type=harness.positive_int, default=100)
+    parser.add_argument("--settle-seconds", type=harness.non_negative_int, default=0)
+    parser.add_argument("--env-idle-seconds", type=harness.non_negative_int, default=0)
+    args = parser.parse_args()
+    workloads = {
+        "trace": lambda directory: trace_workload(directory, args, stalled=False),
+        "dashboards": lambda directory: dashboard_workload(directory, args),
+        "polling": lambda directory: trace_workload(directory, args, stalled=True),
+    }
+    results = {}
+    for name in workloads if args.scenario == "all" else [args.scenario]:
+        with tempfile.TemporaryDirectory(prefix="visdom-memory-") as directory:
+            results[name] = workloads[name](Path(directory) / "environments")
+    print(json.dumps({"parameters": vars(args), "results": results}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
