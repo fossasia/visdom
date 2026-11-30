@@ -306,6 +306,29 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _quiver_tips(grid, vectors):
+    """Add integer offsets without wrapping or losing exact cancellation."""
+    dtype = np.result_type(grid, vectors)
+    if dtype.kind not in "iu":
+        return grid + vectors
+
+    grid = np.asarray(grid, dtype=dtype)
+    vectors = np.asarray(vectors, dtype=dtype)
+    tips = grid + vectors
+    if dtype.kind == "u":
+        wrapped = tips < grid
+    else:
+        wrapped = ((grid >= 0) & (vectors >= 0) & (tips < 0)) | (
+            (grid < 0) & (vectors < 0) & (tips >= 0)
+        )
+
+    # Keep exact integer sums where they fit: converting both operands first
+    # can round away a small endpoint when large opposite values cancel.
+    tips = tips.astype(np.float64)
+    np.add(grid, vectors, dtype=np.float64, out=tips, where=wrapped)
+    return tips
+
+
 def _title2str(opts):
     if opts.get("title") is not None:
         if isnum(opts.get("title")):
@@ -4804,8 +4827,8 @@ class Visdom(object):
 
         # interleave X and Y with copies / NaNs to get lines:
         nans = np.full((X.shape[0], X.shape[1]), np.nan).flatten()
-        tipX = gridX + X
-        tipY = gridY + Y
+        tipX = _quiver_tips(gridX, X)
+        tipY = _quiver_tips(gridY, Y)
         dX = np.column_stack((gridX.flatten(), tipX.flatten(), nans))
         dY = np.column_stack((gridY.flatten(), tipY.flatten(), nans))
 
