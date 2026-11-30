@@ -4874,7 +4874,7 @@ class Visdom(object):
 
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.legend`  : `list` containing legend names
-        - `opts.multi_series`: treat row-vector `X` (shape `1xM`) as `M` separate series (`bool`; default = `False`)
+        - `opts.multi_series`: treat row-vector `X` (shape `1xM`) as `M` separate series (`bool`; default = `False`, automatically enabled when single-timestamp `Y` or matching legend is provided)
         """
 
         opts = {} if opts is None else opts.copy()
@@ -4899,7 +4899,6 @@ class Visdom(object):
             ), "multiseries should be a boolean"
 
         val = multi_series_val if multi_series_val is not None else multiseries_val
-        multi_series = bool(val) if val is not None else False
 
         X = np.asarray(X)
         if X.ndim > 2:
@@ -4908,9 +4907,24 @@ class Visdom(object):
             X.ndim == 0 or X.ndim == 1 or X.ndim == 2
         ), "X should be one or two-dimensional"
 
-        # Preserve existing behavior for row-vector X inputs (e.g. shape (1, N)):
-        # Treat as 1D sequence of points unless explicitly opted into multi_series.
-        if X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1 and not multi_series:
+        # Determine multi-series handling for row-vector X inputs (e.g. shape (1, M) with M > 1):
+        # 1. If explicitly specified via opts.multi_series / multiseries, honor that boolean.
+        # 2. Otherwise (default), treat as multi-series when Y has a single timestamp or when
+        #    opts.legend explicitly specifies M labels matching the number of series.
+        # 3. Otherwise, preserve legacy behavior and treat as a 1D sequence of M points.
+        is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
+        if val is not None:
+            multi_series = bool(val)
+        elif is_row_matrix:
+            y_is_single_timestamp = Y is not None and np.asarray(Y).size == 1
+            has_matching_legend = (
+                opts.get("legend") is not None and len(opts["legend"]) == X.shape[1]
+            )
+            multi_series = y_is_single_timestamp or has_matching_legend
+        else:
+            multi_series = False
+
+        if is_row_matrix and not multi_series:
             X = np.squeeze(X)
 
         is_1d_x = X.ndim <= 1
