@@ -1354,12 +1354,20 @@ def test_gif_converts_integer_and_bool_frames(capture_send):
     sent_int = capture_send(lambda v: v.gif(tensor=int_frames))
     with _decode_gif_payload(sent_int) as im:
         assert im.n_frames == 2
+        im.seek(0)
+        assert im.convert("RGB").getpixel((0, 0)) == (255, 0, 10)
+        im.seek(1)
+        assert im.convert("RGB").getpixel((0, 0)) == (10, 20, 30)
 
     bool_frames = np.zeros((2, 2, 3, 1), dtype=np.bool_)
     bool_frames[1] = True
     sent_bool = capture_send(lambda v: v.gif(tensor=bool_frames))
     with _decode_gif_payload(sent_bool) as im:
         assert im.n_frames == 2
+        im.seek(0)
+        assert im.convert("L").getpixel((0, 0)) == 0
+        im.seek(1)
+        assert im.convert("L").getpixel((0, 0)) == 255
 
 
 def test_gif_loop_false_omits_repeat_and_duration_quantizes(capture_send):
