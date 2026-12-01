@@ -106,6 +106,20 @@ def test_column_matrix_x_and_z_are_flattened(capture_send):
     assert actual == expected
 
 
+def test_column_matrix_y_is_flattened(capture_send):
+    """An ``(N, 1)`` ``np.matrix`` Y must plot like the same 1D array."""
+    Y = np.arange(N, dtype=float)
+
+    expected = _traces(capture_send, Y=Y, X=np.arange(N, dtype=float))
+    actual = _traces(
+        capture_send,
+        Y=np.matrix(Y.reshape(-1, 1)),
+        X=np.arange(N, dtype=float),
+    )
+
+    assert actual == expected
+
+
 @pytest.mark.parametrize(
     "X_shape, message",
     [
