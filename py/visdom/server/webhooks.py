@@ -28,9 +28,11 @@ import asyncio
 import ipaddress
 import json
 import logging
+import socket
 from urllib.parse import urlsplit
 
 from tornado.httpclient import AsyncHTTPClient
+from tornado.netutil import Resolver
 
 from visdom.utils.shared_utils import NanSafeEncoder
 
@@ -55,10 +57,10 @@ def _is_local_address(host):
     POST wherever a rule says is a server that will read its own credentials
     out and hand them to whoever wrote the rule.
 
-    A *name* that resolves to one of these is not caught here, because the
-    resolution would be a blocking call on the event loop and the answer can
-    change between the check and the request anyway. The allowlist is what
-    actually bounds where this server posts; this is the floor under it.
+    A *name* is not judged here: it is judged where it resolves, by
+    :class:`_CheckedResolver`, which applies this same test to the addresses
+    the connection would use. The allowlist is what actually bounds where this
+    server posts; this is the floor under it.
     """
     try:
         address = ipaddress.ip_address(host)
@@ -179,7 +181,9 @@ def payload(event, env_id, message):
 
     ``message`` is the sentence the toast would have carried, since a chat
     endpoint renders a body it does not understand as nothing at all; the rest
-    is the firing taken apart for a receiver that is a program.
+    is the firing taken apart for a receiver that is a program. The firing
+    count and time are the event's own, not the rule's: the rule may have fired
+    again while this body was waiting to be sent.
     """
     alert = event.alert
     return {
@@ -190,25 +194,114 @@ def payload(event, env_id, message):
         "value": event.value,
         "step": event.step,
         "message": message,
-        "fire_count": alert.fire_count,
-        "fired_at": alert.last_fired_at,
+        "fire_count": event.fire_count,
+        "fired_at": event.fired_at,
     }
 
 
-async def post(url, body, client=None):
+# The hosts whose incoming-webhook endpoints take a message in a field of their
+# own and reject the generic body. A chat endpoint shows nothing for a body
+# with no field it reads, so these are sent the sentence in the field they use.
+# Every other host -- a custom receiver, or a relay the operator runs -- gets
+# the generic body.
+_SLACK_HOSTS = ("hooks.slack.com",)
+_DISCORD_DOMAINS = ("discord.com", "discordapp.com")
+
+
+def request_body(url, body):
+    """The body to send ``url``: the chat endpoint's field, or the generic body."""
+    host = (urlsplit(url).hostname or "").lower()
+    message = body.get("message", "")
+    if host in _SLACK_HOSTS:
+        return {"text": message}
+    if any(host == d or host.endswith("." + d) for d in _DISCORD_DOMAINS):
+        return {"content": message}
+    return body
+
+
+class DestinationRefused(Exception):
+    """A name that resolved to an address this server does not post to."""
+
+
+class _CheckedResolver(Resolver):
+    """Resolves a webhook host, refusing the answers that are not allowed.
+
+    The check sits where the connection is made, not beside the hostname
+    check. The addresses this returns are the only ones the client connects
+    to, so a name that resolves to an internal address is refused here
+    whatever the name looks like, and a later answer cannot be swapped in
+    between the check and the connection. Literal addresses go through the
+    same resolution, so they are covered too.
+    """
+
+    def initialize(self, allow_local=False):
+        self.allow_local = allow_local
+        self._inner = Resolver()
+
+    async def resolve(self, host, port, family=socket.AF_UNSPEC):
+        answers = await self._inner.resolve(host, port, family)
+        if not self.allow_local:
+            for _family, sockaddr in answers:
+                if _is_local_address(sockaddr[0]):
+                    raise DestinationRefused(
+                        "resolved to an address that is not on the network"
+                    )
+        return answers
+
+
+def _new_client(allow_local):
+    """A client whose connections are checked as the policy says."""
+    return AsyncHTTPClient(
+        force_instance=True, resolver=_CheckedResolver(allow_local=allow_local)
+    )
+
+
+def destination(url):
+    """The host a url posts to, for a log line: never its path or query.
+
+    A Slack or Discord url carries its secret in the path, and the host alone
+    says where the request went without saying what to send to it.
+    """
+    try:
+        return urlsplit(url).hostname or "an unnamed host"
+    except ValueError:
+        return "an unparseable url"
+
+
+def _unreachable(error):
+    """Why a request got no answer, as a sentence that names no url.
+
+    The exception's own text is left out: a client's message can carry the url
+    it was given, and for a chat endpoint that url is the secret.
+    """
+    if isinstance(error, DestinationRefused):
+        return "was refused: {0}".format(error)
+    if error is None:
+        return "could not be reached"
+    return "could not be reached ({0})".format(type(error).__name__)
+
+
+async def post(url, body, client=None, allow_local=False):
     """POST one webhook. Answers with what went wrong, never by raising.
 
     Nothing from the rule reaches the request except its url: the method, the
     headers and the body are the server's own, redirects are not followed so an
     allowlisted host cannot bounce the request elsewhere, and the timeouts are
-    short because nobody is waiting on the answer.
+    short because nobody is waiting on the answer. ``allow_local`` is the
+    policy's answer, and it decides which resolved addresses the connection may
+    use when this function makes its own client.
+
+    The reason it returns names no part of the url and no raw exception text,
+    since either can carry the secret a chat endpoint keeps in its path.
     """
-    client = AsyncHTTPClient() if client is None else client
+    owned = client is None
+    if owned:
+        client = _new_client(allow_local)
     try:
         response = await client.fetch(
             url,
             method="POST",
-            body=json.dumps(body, cls=NanSafeEncoder),
+            body=json.dumps(request_body(url, body), cls=NanSafeEncoder),
             headers={"Content-Type": "application/json"},
             follow_redirects=False,
             connect_timeout=CONNECT_TIMEOUT,
@@ -217,22 +310,28 @@ async def post(url, body, client=None):
         )
     except Exception as error:
         # ``raise_error=False`` covers a refused connection, not a url the
-        # client cannot start on at all.
-        return "could not be reached: {0}".format(error)
-    if 200 <= response.code < 300:
+        # client cannot start on at all, nor a destination the resolver refused.
+        return _unreachable(error)
+    finally:
+        if owned:
+            client.close()
+
+    code = getattr(response, "code", None)
+    if code == 599:
+        # Tornado's code for a request that got no answer at all.
+        return _unreachable(getattr(response, "error", None))
+    if 200 <= code < 300:
         return None
-    if 300 <= response.code < 400:
-        return "answered {0} with a redirect, which is not followed".format(
-            response.code
-        )
-    return "answered {0}".format(response.code)
+    if 300 <= code < 400:
+        return "answered {0} with a redirect, which is not followed".format(code)
+    return "answered {0}".format(code)
 
 
-async def _deliver(url, body, client=None):
+async def _deliver(url, body, client=None, allow_local=False):
     """One delivery attempt, with its failure ending in the log."""
-    refusal = await post(url, body, client=client)
+    refusal = await post(url, body, client=client, allow_local=allow_local)
     if refusal is not None:
-        logging.warning("the alert webhook to %s %s", url, refusal)
+        logging.warning("the alert webhook to %s %s", destination(url), refusal)
 
 
 def dispatch(policy, event, env_id, message, pending, client=None):
@@ -256,7 +355,14 @@ def dispatch(policy, event, env_id, message, pending, client=None):
 
     body = payload(event, env_id, message)
     try:
-        task = asyncio.ensure_future(_deliver(event.alert.url, body, client=client))
+        task = asyncio.ensure_future(
+            _deliver(
+                event.alert.url,
+                body,
+                client=client,
+                allow_local=policy.allow_local,
+            )
+        )
     except RuntimeError:
         # No running loop to attach to, and still not a reason to fail the
         # thing that fired.

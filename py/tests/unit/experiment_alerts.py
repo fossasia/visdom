@@ -197,8 +197,14 @@ class TestAlertValidation:
         with pytest.raises(ValueError):
             Alert(key=key, condition="nan")
 
-    def test_the_metric_name_is_stripped(self):
-        assert Alert(key="  val_loss  ", condition="nan").key == "val_loss"
+    def test_the_metric_name_is_kept_verbatim(self):
+        # The store keys a logged metric exactly as it was logged. A rule that
+        # stripped its name would watch a series that never gets an observation.
+        assert Alert(key="  val_loss  ", condition="nan").key == "  val_loss  "
+
+    def test_a_blank_metric_name_is_still_refused(self):
+        with pytest.raises(ValueError):
+            Alert(key="   ", condition="nan")
 
     @pytest.mark.parametrize("for_steps", [0, -1, 1.5, True, "3"])
     def test_for_steps_must_be_a_positive_integer(self, for_steps):
@@ -588,7 +594,13 @@ class TestDescribe:
         evaluate(experiment, [("acc", 0.90)], step=1)
         fired = evaluate(experiment, [("acc", 0.80), ("acc", 0.95)], step=2)
         assert describe(fired[0], env_id="run-7") == (
-            "run-7: acc has not improved in 1 observations (best 0.9) at step 2"
+            "run-7: acc has not improved in 1 observation (best 0.9) at step 2"
+        )
+
+    def test_a_stall_message_pluralises_only_above_one(self):
+        two = build_alert("acc", "stalled", patience=2)
+        assert describe(AlertEvent(two, 0.5, 9), env_id="run-7") == (
+            "run-7: acc has not improved in 2 observations at step 9"
         )
 
     def test_a_message_keeps_the_precision_that_made_the_rule_fire(self):
@@ -735,14 +747,16 @@ class TestStoreEvaluation:
         assert stored["streak"] == 1
         assert stored["fire_count"] == 0
 
-    def test_a_caller_that_asks_nothing_pays_for_no_fold(self):
+    def test_a_caller_that_collects_no_events_still_advances_the_rules(self):
+        # The streak is part of the record, so it advances on every logging
+        # path. Only the collecting is optional, not the folding.
         env = {"jsons": {}, "reload": {}}
         store, _ = live_store(env)
         store.set_alert("run-7", build_alert("loss", "> 2.0"))
 
         store.log_metrics("run-7", {"loss": 2.5})
 
-        assert env["experiment"]["alerts"][0]["streak"] == 0
+        assert env["experiment"]["alerts"][0]["streak"] == 1
 
     def test_a_rule_can_be_set_before_the_run_logs_anything(self):
         env = {"jsons": {}, "reload": {}}
@@ -794,20 +808,106 @@ class TestStoreEvaluation:
         assert store.get_alerts("run-7") == []
 
     def test_a_long_history_costs_the_fold_nothing(self):
-        # The fold reads the rule, never the series. A record with ten
-        # thousand observations behind it is the same work as one on its
-        # first step -- which is what lets this run on the event loop.
-        env = {"jsons": {}, "reload": {}}
-        store, _ = live_store(env)
-        store.set_alert("run-7", build_alert("loss", "> 2.0"))
-        store.log_metrics("run-7", [("loss", 1.0)] * 10, fired=[])
-        env["experiment"]["metrics"].extend(
-            {"key": "loss", "value": 1.0, "step": index, "timestamp": 0.0}
-            for index in range(10000)
-        )
+        # The fold reads the rule, never the series. A record whose metric
+        # history raises on any access still folds, so the fold cannot be
+        # scanning the ten thousand observations behind it to decide.
+        class UnreadableHistory:
+            def __getattr__(self, name):
+                raise AssertionError("the fold read the metric history")
 
-        fired = []
-        store.log_metrics("run-7", {"loss": 2.5}, fired=fired)
+            def __iter__(self):
+                raise AssertionError("the fold read the metric history")
+
+            def __len__(self):
+                raise AssertionError("the fold read the metric history")
+
+        experiment = Record(build_alert("loss", "> 2.0"))
+        experiment.metrics = UnreadableHistory()
+
+        fired = evaluate(experiment, [("loss", 2.5)], step=7)
 
         assert len(fired) == 1
         assert math.isclose(fired[0].value, 2.5)
+        assert fired[0].step == 7
+
+
+class TestExactObservations:
+    def test_an_integer_observation_keeps_its_precision_against_a_float_threshold(self):
+        # float(9007199254740993) rounds to the threshold, and this rule would
+        # never fire. The integer is compared as it was logged.
+        experiment = Record(build_alert("loss", "> 9007199254740992"))
+        fired = evaluate(experiment, [("loss", 9007199254740993)])
+        assert len(fired) == 1
+
+    def test_an_integer_at_the_threshold_does_not_fire_a_greater_than_rule(self):
+        experiment = Record(build_alert("loss", "> 9007199254740992"))
+        assert evaluate(experiment, [("loss", 9007199254740992)]) == []
+
+    def test_a_message_writes_a_value_in_full_where_twelve_digits_would_hide_it(self):
+        alert = build_alert("loss", "> 1")
+        assert describe(AlertEvent(alert, 1.0000000000000002)) == (
+            "loss is 1.0000000000000002, > 1"
+        )
+
+    def test_a_message_keeps_compact_output_for_ordinary_values(self):
+        alert = build_alert("loss", "> 2")
+        assert describe(AlertEvent(alert, 2.41)) == "loss is 2.41, > 2"
+        assert describe(AlertEvent(alert, 2)) == "loss is 2, > 2"
+
+
+class TestFiringSnapshot:
+    def test_an_event_keeps_the_firing_it_was_made_for(self):
+        # The rule fires again after the first event is made, as it would
+        # while that event's webhook body waits to be sent. The first event
+        # must still report the firing it describes.
+        experiment = Record(build_alert("loss", "> 2.0"))
+        first = evaluate(experiment, [("loss", 2.5)])
+        fired_at_first = experiment.alerts[0].last_fired_at
+
+        evaluate(experiment, [("loss", 1.0), ("loss", 2.5)])
+
+        assert first[0].fire_count == 1
+        assert first[0].fired_at == fired_at_first
+        assert experiment.alerts[0].fire_count == 2
+
+
+class TestFoldOnEveryLoggingPath:
+    def test_a_rule_folds_when_the_caller_collects_no_events(self):
+        # log_metric passes no list. The streak and the fire count are part of
+        # the record, so they advance whether or not anyone collects the event.
+        env = {"jsons": {}, "reload": {}}
+        store, _ = live_store(env)
+        store.set_alert("run-7", build_alert("loss", "nan"))
+
+        store.log_metric("run-7", "loss", None)
+
+        assert store.get_alerts("run-7")[0].fire_count == 1
+
+
+class TestFailedWriteDoesNotSpendAFiring:
+    def test_a_retry_after_a_failed_write_fires_again(self):
+        env = {"jsons": {}, "reload": {}}
+        saves = []
+
+        def persist(eid, env_data):
+            saves.append(eid)
+            if len(saves) == 2:
+                raise OSError("disk full")
+
+        store = ExperimentStore(
+            ExplodingStore(),
+            env_provider=lambda _eid: env,
+            persist=persist,
+        )
+        store.set_alert("run-7", build_alert("loss", "> 2.0"))
+
+        failed = []
+        with pytest.raises(OSError):
+            store.log_metrics("run-7", {"loss": 2.5}, fired=failed)
+        assert failed == []
+        assert store.get_alerts("run-7")[0].fire_count == 0
+
+        retried = []
+        store.log_metrics("run-7", {"loss": 2.5}, fired=retried)
+        assert len(retried) == 1
+        assert store.get_alerts("run-7")[0].fire_count == 1

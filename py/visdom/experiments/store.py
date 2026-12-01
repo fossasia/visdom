@@ -32,6 +32,10 @@ from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
 
 METADATA_KEY = "experiment"
 
+# Marks "no metadata blob was on the env before this write", so a failed write
+# can take the key back out rather than restoring a value that never existed.
+_ABSENT = object()
+
 DEFAULT_SORT_FIELD = "created_at"
 
 _MISSING = object()
@@ -249,12 +253,29 @@ class ExperimentStore:
         return experiment
 
     def _write(self, env_id, env, experiment):
-        """Attach ``experiment`` to ``env`` and persist it; return the experiment."""
+        """Attach ``experiment`` to ``env`` and persist it; return the experiment.
+
+        The env is the one the server is holding, so the new blob is put into
+        it before the save. If the save fails, the blob that was there before
+        is put back: otherwise the live env would carry an advanced alert
+        streak that was never persisted, and a retry would read that streak and
+        never see the firing it had already lost. A failure after the save has
+        been accepted is not undone here, since the record it left is the one
+        the server now holds.
+        """
+        previous = env[METADATA_KEY] if METADATA_KEY in env else _ABSENT
         env[METADATA_KEY] = experiment.to_dict()
-        if self.persist is None:
-            self.datastore.save_env(env_id, env)
-        else:
-            self.persist(env_id, env)
+        try:
+            if self.persist is None:
+                self.datastore.save_env(env_id, env)
+            else:
+                self.persist(env_id, env)
+        except BaseException:
+            if previous is _ABSENT:
+                del env[METADATA_KEY]
+            else:
+                env[METADATA_KEY] = previous
+            raise
         return experiment
 
     @staticmethod
@@ -337,7 +358,9 @@ class ExperimentStore:
         next read; and the fold reads nothing but the rules themselves, so the
         one write this call already makes carries it for free. A caller that
         passes no list asks no questions and pays for none -- an experiment
-        with no rules skips the fold outright.
+        with no rules skips the fold outright. Collecting the events is what
+        ``fired`` is for; the fold itself happens whether or not a list is given,
+        because a rule's streak has to advance with the observations it counts.
         """
         items = list(
             observations.items() if hasattr(observations, "items") else observations
@@ -351,9 +374,18 @@ class ExperimentStore:
             experiment = Experiment(env_id=env_id, name=env_id)
         for key, value in items:
             experiment.add_metric(key, value, step)
+        # The rules are folded whether or not the caller collects the events:
+        # the streak and the fire count are part of the record, and a caller
+        # that passes no list must not leave them behind the observations.
+        # The events are only handed over once the write has succeeded. Until
+        # then they exist only on this call's local experiment, which a failed
+        # write discards, so a retry sees the streak as it was and fires again
+        # rather than finding the event already spent.
+        events = alert_rules.evaluate(experiment, items, step)
+        written = self._write(env_id, env, experiment)
         if fired is not None:
-            fired.extend(alert_rules.evaluate(experiment, items, step))
-        return self._write(env_id, env, experiment)
+            fired.extend(events)
+        return written
 
     def update_tags(self, env_id, tags, append=False, env_data=None):
         """Replace or append organizational tags for ``env_id``.

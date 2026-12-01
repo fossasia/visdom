@@ -83,13 +83,27 @@ def webhook(vis, env, url):
         return
 
     try:
-        vis.set_alert("loss", "> 2.0", action="webhook", url=url, env=env)
-    except Exception as error:
-        print("the server would not take the rule:", error)
+        rules = vis.set_alert("loss", "> 2.0", action="webhook", url=url, env=env)
+    except (TypeError, ValueError) as error:
+        print("the rule is malformed:", error)
+        return
+
+    # A refusal does not raise. The server answers 403 and the client hands
+    # back the reason instead of the rule list, so the success answer is
+    # checked before anything is logged against the rule.
+    if not isinstance(rules, list):
+        print("the server would not take the rule:", rules)
         return
 
     vis.log_metrics({"loss": 2.5}, step=1, env=env)
-    print("posted the firing to", url)
+    # The observation is logged; the server posts to the webhook afterwards,
+    # without holding this request open, so a failed delivery is in the
+    # server's log rather than in this output.
+    print(
+        "logged the observation that fires the rule; the webhook to",
+        url,
+        "is posted by the server, check its log if it does not arrive",
+    )
 
 
 def clear(vis, env):

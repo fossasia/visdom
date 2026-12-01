@@ -905,18 +905,16 @@ paths:
                         fires. It fires on the one that completes the streak
                         and not again until the streak breaks.
                     patience:
-                      type: integer
+                      type: [integer, "null"]
                       minimum: 1
                       default: 10
-                      nullable: true
                       description: >
                         Observations without an improvement before `stalled`
                         fires. Refused on any other condition.
                     goal:
-                      type: string
-                      enum: [min, max]
+                      type: [string, "null"]
+                      enum: [min, max, null]
                       default: min
-                      nullable: true
                       description: >
                         Which direction improves, for `stalled`. Refused on
                         any other condition.
@@ -930,9 +928,8 @@ paths:
                         firing as JSON to `url` instead, and is refused with
                         403 unless the server allows it.
                     url:
-                      type: string
+                      type: [string, "null"]
                       maxLength: 2000
-                      nullable: true
                       description: >
                         Where a `webhook` rule posts to, `http` or `https`.
                         Required by that action and refused on `toast`, which
@@ -946,9 +943,8 @@ paths:
                         refused on top of that without
                         `-allow_local_webhooks`.
                     message:
-                      type: string
+                      type: [string, "null"]
                       maxLength: 200
-                      nullable: true
                       description: >
                         Replaces the generated notification text.
       responses:

@@ -28,10 +28,16 @@ _TagMap = Mapping[Text, Text]
 # rather than with an experiment.
 _AlertList = List[Mapping[Text, Any]]
 
+# What an alert call can answer with. A successful call answers with the rule
+# list. A refused one answers with the decoded error body or the raw text of
+# the reply, an offline client answers True, and a suppressed transport error
+# answers False, so the rule list is not the only shape the caller can get.
+_AlertReply = Union[_AlertList, _ExperimentReply, Text, bool, None]
+
 # The reply of the experiment endpoints that only answer questions. An offline
 # client has no server to ask, so those hand back None rather than a reply.
 _ExperimentQueryReply = Optional[_ExperimentReply]
-_AlertQueryReply = Optional[_AlertList]
+_AlertQueryReply = _AlertReply
 
 # No widely-deployed stubs exist at the moment for torch or numpy. When they are available, the correct type of the tensor-like inputs
 # to the plotting commands should be
@@ -167,11 +173,11 @@ class Visdom:
         message: _OptStr = ...,
         url: _OptStr = ...,
         env: _OptStr = ...,
-    ) -> _AlertList: ...
+    ) -> _AlertReply: ...
     def list_alerts(self, env: _OptStr = ...) -> _AlertQueryReply: ...
     def clear_alert(
         self, metric: Text, condition: _OptStr = ..., env: _OptStr = ...
-    ) -> _AlertList: ...
+    ) -> _AlertReply: ...
     def search_experiments(
         self,
         query: _OptStr = ...,

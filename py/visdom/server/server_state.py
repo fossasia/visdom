@@ -170,6 +170,7 @@ class ServerState:
         save_interval,
         save_threshold,
         webhook_policy=None,
+        pending_webhooks=None,
         env_idle_seconds=0,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
@@ -201,8 +202,9 @@ class ServerState:
         )
         # Webhook deliveries in flight. Nothing waits on these, but a task
         # with no reference held to it can be garbage-collected mid-flight. On
-        # the state rather than the module so each application drains its own.
-        self.pending_webhooks = set()
+        # the state rather than the module so each application drains its own;
+        # a workspace is handed its server's set, so one drain covers them all.
+        self.pending_webhooks = set() if pending_webhooks is None else pending_webhooks
         if env_idle_seconds < 0 or 0 < env_idle_seconds < MIN_ENV_IDLE_SECONDS:
             raise ValueError(
                 "env_idle_seconds must be 0 (off) or at least %d seconds"

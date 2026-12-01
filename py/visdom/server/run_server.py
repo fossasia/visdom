@@ -94,10 +94,11 @@ def start_server(
     internal_port=None,
     internal_ssl_certfile=None,
     internal_ssl_keyfile=None,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+    *,
     allow_webhooks=False,
     webhook_hosts=(),
     allow_local_webhooks=False,
-    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
@@ -223,10 +224,11 @@ async def _serve(
     save_threshold,
     internal_port=None,
     internal_ssl_ctx=None,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+    *,
     allow_webhooks=False,
     webhook_hosts=(),
     allow_local_webhooks=False,
-    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 

@@ -41,7 +41,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Union
 from urllib.parse import urlsplit
 
 CONDITION_GT = ">"
@@ -107,8 +107,14 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
-def _as_number(value: Any) -> Optional[float]:
-    """``value`` as a float, or ``None`` if it is not a finite number.
+def _as_number(value: Any) -> Optional[Union[int, float]]:
+    """``value`` as it was logged, or ``None`` if it is not a finite number.
+
+    The value is returned unchanged rather than converted to a float. Python
+    compares an int with a float exactly, so an integer observation keeps its
+    precision against a float threshold: ``9007199254740993 > 9007199254740992.0``
+    is true, where ``float(9007199254740993)`` would round to the threshold and
+    never fire.
 
     A metric logged as a string, a ``None`` or a ``NaN`` cannot be over or
     under a threshold, and saying so here keeps every condition free of the
@@ -116,10 +122,7 @@ def _as_number(value: Any) -> Optional[float]:
     """
     if not _is_finite_number(value):
         return None
-    try:
-        return float(value)
-    except OverflowError:  # pragma: no cover - _is_finite_number refuses these
-        return None
+    return value
 
 
 def _is_diverged(value: Any) -> bool:
@@ -326,9 +329,12 @@ class Alert:
     since_best: int = 0
 
     def __post_init__(self):
+        # Checked for blankness but kept verbatim. Metric names are stored as
+        # they were logged, so a rule on " loss " has to match " loss ": the
+        # store does not normalise keys, and stripping one here would leave
+        # the rule watching a series that never receives an observation.
         if not isinstance(self.key, str) or not self.key.strip():
             raise ValueError("an alert needs the name of the metric to watch")
-        self.key = self.key.strip()
 
         if self.condition not in VALID_CONDITIONS:
             raise ValueError(
@@ -469,16 +475,27 @@ class AlertEvent:
     folding, and a later observation -- in the batch this event came out of,
     even -- can improve it, leaving the notification quoting a best that was
     never the one the rule stalled against.
+
+    ``fire_count`` and ``fired_at`` are read off the rule for the same reason:
+    the webhook body reports the firing this event is, and the rule may have
+    fired again -- on another request, while this one was waiting to be
+    written -- by the time that body is built.
     """
 
     alert: Alert
     value: Any
     step: Optional[int] = None
     best: Optional[float] = None
+    fire_count: Optional[int] = None
+    fired_at: Optional[float] = None
 
     def __post_init__(self):
         if self.best is None:
             object.__setattr__(self, "best", self.alert.best)
+        if self.fire_count is None:
+            object.__setattr__(self, "fire_count", self.alert.fire_count)
+        if self.fired_at is None:
+            object.__setattr__(self, "fired_at", self.alert.last_fired_at)
 
 
 def build_alert(
@@ -606,6 +623,23 @@ def evaluate(experiment, observations, step: Optional[int] = None) -> list:
     return fired
 
 
+def _render(number: Any) -> str:
+    """A number as a notification writes it: compact, unless compact would lie.
+
+    Twelve significant digits are enough for the values people write by hand,
+    and ``2.41`` and ``2`` stay as they are. A value that twelve digits round
+    to something else -- ``1.0000000000000002`` against ``> 1`` -- is written
+    in full, because the notification exists to show the comparison that fired
+    and a rounded value would show it as a tie. An integer is written exactly.
+    """
+    if isinstance(number, int) and not isinstance(number, bool):
+        return str(number)
+    compact = "{0:.12g}".format(number)
+    if float(compact) == float(number):
+        return compact
+    return repr(float(number))
+
+
 def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
     """The notification text for a fired rule.
 
@@ -616,9 +650,9 @@ def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
     arrives with none of that context around it.
 
     Numbers are written to twelve significant digits rather than the six
-    ``:g`` defaults to, which is what keeps the crossing visible: a rule on
-    ``> 1.0000001`` that fired on ``1.00000011`` would otherwise report that
-    "loss is 1, > 1".
+    ``:g`` defaults to, and in full where twelve would hide the comparison (see
+    :func:`_render`): a rule on ``> 1.0000001`` that fired on ``1.00000011``
+    would otherwise report that "loss is 1, > 1".
     """
     alert = event.alert
     where = "" if not env_id else "{0}: ".format(env_id)
@@ -634,20 +668,21 @@ def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
         return "{0}{1} is {2}{3}".format(where, alert.key, arrived, at)
 
     if alert.condition == CONDITION_STALLED:
-        best = "" if event.best is None else " (best {0:.12g})".format(event.best)
-        return "{0}{1} has not improved in {2} observations{3}{4}".format(
-            where, alert.key, alert.patience, best, at
+        best = "" if event.best is None else " (best {0})".format(_render(event.best))
+        unit = "observation" if alert.patience == 1 else "observations"
+        return "{0}{1} has not improved in {2} {3}{4}{5}".format(
+            where, alert.key, alert.patience, unit, best, at
         )
 
     held = (
         "" if alert.for_steps == 1 else " for {0} observations".format(alert.for_steps)
     )
-    return "{0}{1} is {2:.12g}, {3} {4:.12g}{5}{6}".format(
+    return "{0}{1} is {2}, {3} {4}{5}{6}".format(
         where,
         alert.key,
-        event.value,
+        _render(event.value),
         alert.condition,
-        alert.threshold,
+        _render(alert.threshold),
         held,
         at,
     )

@@ -76,14 +76,97 @@ class TestPayload:
         body = webhooks.payload(firing(), "run-7", "the loss diverged")
         assert body["message"] == "the loss diverged"
 
-    def test_the_body_is_json_a_standard_parser_can_read(self):
-        # A receiver using a standard parser chokes on a NaN.
-        event = AlertEvent(alert=firing().alert, value=None, step=None)
-        raw = json.dumps(webhooks.payload(event, "main", "diverged"))
-        assert json.loads(raw)["value"] is None
+    def test_the_firing_count_and_time_are_the_events_own(self):
+        # The rule fired again after this event was made, while its body was
+        # waiting. The body must still carry the firing it was made for.
+        event = firing()
+        event.alert.fire_count = 5
+        event.alert.last_fired_at = 1800000000.0
+
+        body = webhooks.payload(event, "run-7", "loss is 2.5")
+
+        assert body["fire_count"] == 1
+        assert body["fired_at"] == 1700000000.0
+
+
+class TestRequestBody:
+    def test_a_slack_endpoint_is_sent_the_text_field_it_reads(self):
+        url = "https://hooks.slack.com/services/T000/B000/SECRET"
+        body = {"message": "loss is 2.5, > 2", "value": 2.5}
+        assert webhooks.request_body(url, body) == {"text": "loss is 2.5, > 2"}
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://discord.com/api/webhooks/1/SECRET",
+            "https://canary.discord.com/api/webhooks/1/SECRET",
+            "https://discordapp.com/api/webhooks/1/SECRET",
+        ],
+    )
+    def test_a_discord_endpoint_is_sent_the_content_field_it_reads(self, url):
+        body = {"message": "loss is 2.5, > 2"}
+        assert webhooks.request_body(url, body) == {"content": "loss is 2.5, > 2"}
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            URL,
+            "https://hooks.slack.com.attacker.example/x",
+            "https://notdiscord.com/api/webhooks/1/x",
+        ],
+    )
+    def test_any_other_host_gets_the_generic_body(self, url):
+        body = {"message": "m", "value": 2.5}
+        assert webhooks.request_body(url, body) is body
+
+
+class TestDestination:
+    def test_a_log_names_the_host_and_never_the_secret_in_the_path(self):
+        url = "https://hooks.slack.com/services/T000/B000/SECRET?token=also"
+        assert webhooks.destination(url) == "hooks.slack.com"
 
 
 class TestPost(tornado.testing.AsyncTestCase):
+    @gen_test
+    async def test_a_nan_value_is_posted_as_null(self):
+        # The NaN is what the rule saw. The body that reaches the wire must
+        # parse with a standard parser, so it goes out as null.
+        client = Answering()
+        event = AlertEvent(alert=firing().alert, value=float("nan"), step=None)
+        body = webhooks.payload(event, "main", "diverged")
+
+        await webhooks.post(URL, body, client=client)
+
+        raw = client.calls[0][1]["body"]
+        assert "NaN" not in raw
+        assert json.loads(raw)["value"] is None
+
+    @gen_test
+    async def test_a_slack_rule_is_posted_in_the_field_slack_reads(self):
+        client = Answering()
+        url = "https://hooks.slack.com/services/T000/B000/SECRET"
+        await webhooks.post(url, {"message": "fired"}, client=client)
+        assert json.loads(client.calls[0][1]["body"]) == {"text": "fired"}
+
+    @gen_test
+    async def test_a_failure_reason_names_no_part_of_the_url(self):
+        url = "https://hooks.slack.com/services/T000/B000/SECRET"
+        client = Answering(raises=OSError("failed reaching " + url))
+
+        reason = await webhooks.post(url, {"message": "fired"}, client=client)
+
+        assert reason == "could not be reached (OSError)"
+        assert "SECRET" not in reason
+        assert "hooks.slack.com" not in reason
+
+    @gen_test
+    async def test_a_name_that_resolves_to_loopback_is_refused_when_local_is_off(self):
+        # No socket is opened: the resolver refuses before any connection is
+        # made, which is the point of checking there.
+        reason = await webhooks.post("http://127.0.0.1:9/hook", {}, allow_local=False)
+        assert reason is not None
+        assert "not on the network" in reason
+
     @gen_test
     async def test_a_2xx_is_a_delivery(self):
         for code in (200, 201, 204):
@@ -114,7 +197,9 @@ class TestPost(tornado.testing.AsyncTestCase):
         assert "500" in await webhooks.post(URL, {}, client=Answering(500))
         assert "404" in await webhooks.post(URL, {}, client=Answering(404))
         # Tornado's code for a connection that never got anywhere.
-        assert "599" in await webhooks.post(URL, {}, client=Answering(599))
+        assert "could not be reached" in await webhooks.post(
+            URL, {}, client=Answering(599)
+        )
 
     @gen_test
     async def test_a_client_that_raises_is_reported_rather_than_raised(self):
@@ -122,7 +207,22 @@ class TestPost(tornado.testing.AsyncTestCase):
             URL, {}, client=Answering(raises=OSError("no route to host"))
         )
         assert "could not be reached" in refusal
-        assert "no route to host" in refusal
+        assert "OSError" in refusal
+        assert "no route to host" not in refusal
+
+
+class TestCheckedResolver(tornado.testing.AsyncTestCase):
+    @gen_test
+    async def test_a_loopback_answer_is_refused_unless_local_is_allowed(self):
+        with pytest.raises(webhooks.DestinationRefused):
+            await webhooks._CheckedResolver(allow_local=False).resolve("127.0.0.1", 80)
+
+    @gen_test
+    async def test_a_loopback_answer_passes_when_local_is_allowed(self):
+        answers = await webhooks._CheckedResolver(allow_local=True).resolve(
+            "127.0.0.1", 80
+        )
+        assert answers
 
 
 class TestDispatch(tornado.testing.AsyncTestCase):

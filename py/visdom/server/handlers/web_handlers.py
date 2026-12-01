@@ -2351,11 +2351,13 @@ class AlertsHandler(BaseHandler):
         metric = args.get("metric")
         if not isinstance(metric, str) or not metric.strip():
             return None, "'metric' is required to clear an alert"
+        # Verbatim, like the rule it names: the rule keeps the metric name as it
+        # was set, so stripping it here would clear nothing.
         condition = args.get("condition")
         if condition is None:
-            return (metric.strip(), None), None
+            return (metric, None), None
         try:
-            return (metric.strip(), alert_rules.condition_name(condition)), None
+            return (metric, alert_rules.condition_name(condition)), None
         except ValueError as error:
             return None, str(error)
 
