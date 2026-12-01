@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 
 import tornado.escape
+from tornado.ioloop import IOLoop
 from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
@@ -67,6 +68,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
 )
 from visdom.server import internal, metrics
+from visdom.server.webhooks import post_alert
 from visdom.server.handlers.base_handlers import BaseHandler
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -1583,6 +1585,40 @@ def _restore_alert_state(env, before, after):
     blob["alerts"] = before
 
 
+def _metadata_snapshot(env):
+    """``env``'s metadata blob, and a copy of the metric series it holds.
+
+    The series has to be copied, not referenced: an experiment read from the
+    blob wraps the very list the blob holds, so the observations a request
+    appends go into that list in place, and the blob it came from is changed
+    by the request even though the request replaces the blob itself.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return blob, None
+    metrics = blob.get("metrics")
+    return blob, (list(metrics) if isinstance(metrics, list) else None)
+
+
+def _restore_metadata(env, written, snapshot):
+    """Put back the metadata blob a failed save left behind, observations and all.
+
+    ``written`` is the blob the request installed on ``env``. It is restored
+    only while it is still the one installed, so a record replaced from outside
+    this path is left as it is, as :func:`_restore_alert_state` leaves it.
+    """
+    blob, metrics = snapshot
+    if env.get(METADATA_KEY) is not written:
+        return
+    if not isinstance(blob, dict):
+        if METADATA_KEY in env:
+            del env[METADATA_KEY]
+        return
+    if metrics is not None and isinstance(blob.get("metrics"), list):
+        blob["metrics"][:] = metrics
+    env[METADATA_KEY] = blob
+
+
 # One lock per environment for the metadata writes, keyed by the state mapping
 # the environment lives in (each workspace has its own) and the env id. Held
 # weakly, so an environment nobody is writing to costs no entry here.
@@ -1648,6 +1684,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         # read before the change, so a failed write has something to put back
         alerts_before = _alert_state_of(env)
+        metadata_before = _metadata_snapshot(env)
 
         # the env is handed over directly rather than through ``state.get``: it
         # has just been materialised, and a store that went looking for it
@@ -1665,6 +1702,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
         # and read again after it, so the rollback can tell a record replaced
         # from outside this path from the one this request left behind
         alerts_after = _alert_state_of(env)
+        metadata_after = env.get(METADATA_KEY)
 
         if eid not in handler.state:
             handler.state[eid] = env
@@ -1672,6 +1710,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
             await save_env_off_loop(handler, eid)
         except Exception:
             _restore_alert_state(env, alerts_before, alerts_after)
+            _restore_metadata(env, metadata_after, metadata_before)
             raise
         return experiment, is_new_env
 
@@ -1890,17 +1929,23 @@ class ExperimentLogHandler(BaseHandler):
         request that is refused after a rule matched sends nothing, and the
         rule's streak goes unwritten with the rest of the refused record.
 
-        ``notify`` already reaches both WebSocket and polling clients, and
-        scoping the broadcast to ``eid`` means the people watching this run
-        hear about it rather than everyone with a browser open. A socket that
-        has gone away between the append and here must not take the request
-        down with it -- the observation is already recorded, and the caller
-        asked for a metric to be logged, not for an audience.
+        A toast rule goes out through ``notify``, which reaches both WebSocket
+        and polling clients, scoped to ``eid`` so the people watching this run
+        hear about it rather than everyone with a browser open. A webhook rule
+        is a different delivery: it is posted to its url, after the policy is
+        asked again whether that url may be posted to, since the rule may have
+        been stored under flags this server no longer runs with. Neither path
+        may fail the request -- the observation is already recorded, and the
+        caller asked for a metric to be logged, not for an audience.
         """
+        policy = handler.webhook_policy
         for event in fired:
             message = alert_rules.describe(event, env_id=eid)
             try:
-                notify(handler, message, type="warning", eid=eid)
+                if event.alert.action == alert_rules.ACTION_WEBHOOK:
+                    ExperimentLogHandler._post_webhook(policy, eid, event, message)
+                else:
+                    notify(handler, message, type="warning", eid=eid)
             except Exception:
                 logger.warning(
                     "could not deliver the alert %r for env %r",
@@ -1908,6 +1953,27 @@ class ExperimentLogHandler(BaseHandler):
                     eid,
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _post_webhook(policy, eid, event, message):
+        """Post one fired webhook rule to its url, if the policy still allows it."""
+        url = event.alert.url
+        refusal = policy.refusal(url)
+        if refusal is not None:
+            logger.warning(
+                "not posting the alert %r for env %r: %s", message, eid, refusal
+            )
+            return
+        payload = {
+            "env": eid,
+            "metric": event.alert.key,
+            "condition": event.alert.condition,
+            "threshold": event.alert.threshold,
+            "value": event.value,
+            "step": event.step,
+            "message": message,
+        }
+        IOLoop.current().spawn_callback(post_alert, url, payload)
 
     @check_auth
     @check_readonly_message(

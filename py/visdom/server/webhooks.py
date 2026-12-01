@@ -25,10 +25,44 @@ out.
 """
 
 import ipaddress
+import json
+import logging
 from urllib.parse import urlsplit
+
+from tornado.httpclient import AsyncHTTPClient, HTTPRequest
+
+from visdom.utils.shared_utils import NanSafeEncoder
+
+logger = logging.getLogger(__name__)
 
 # Hostnames that name this machine without being an address.
 LOCAL_NAMES = ("localhost", "localhost.localdomain", "ip6-localhost")
+
+# Seconds a webhook post may take before it is given up on. A rule fires on
+# the loop's clock, so a slow receiver must not hold anything open for it.
+WEBHOOK_TIMEOUT = 10.0
+
+
+async def post_alert(url, payload):
+    """POST ``payload`` to ``url`` as JSON; a failure is logged, never raised.
+
+    The caller has already committed the observation that fired the rule, so
+    a receiver that is down or refuses the post cannot fail the request that
+    logged it. Redirects are not followed: a redirect would send the payload
+    to a destination the policy never looked at.
+    """
+    request = HTTPRequest(
+        url,
+        method="POST",
+        body=json.dumps(payload, cls=NanSafeEncoder),
+        headers={"Content-Type": "application/json"},
+        request_timeout=WEBHOOK_TIMEOUT,
+        follow_redirects=False,
+    )
+    try:
+        await AsyncHTTPClient().fetch(request)
+    except Exception:
+        logger.warning("could not deliver the webhook alert to %r", url, exc_info=True)
 
 
 def _is_local_address(host):

@@ -26,6 +26,7 @@ import pytest
 
 from visdom.data_model import JSONStore
 from visdom.experiments import ExperimentStore
+from visdom.server.handlers import web_handlers
 
 from testutils.fakes import FakeSocket, SpyStore
 from testutils.http import VisdomHTTPTestCase
@@ -214,6 +215,22 @@ class TestAlertsEndpoint(AlertsTestCase):
                 self.assertEqual(response.code, 400)
         self.assertEqual(self.stored_alerts(), [])
 
+    def test_a_refused_condition_keeps_a_non_latin1_character_in_its_error(self):
+        # U+4E2D is outside Latin-1, which is what a status line can carry; the
+        # error has to reach the body whole for the caller to read it.
+        response = self.post_json(
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 中"},
+            },
+        )
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("中", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
     def test_a_set_without_a_rule_object_is_400(self):
         for body in (
             {"action": "set", "eid": "main"},
@@ -309,6 +326,28 @@ class TestWebhookRulesAreRefusedByDefault(AlertsTestCase):
         self.assertNotIn("-allow_webhooks", json.loads(response.body)["error"])
 
 
+class TestAWebhookTargetInTheSharedRange(AlertsTestCase):
+    """A shared-range address is refused even when the allowlist names it.
+
+    The allowlist is named here on purpose, and ``-allow_local_webhooks`` is
+    left off: 100.64.0.0/10 is carrier-grade NAT space, which Python does not
+    call private and which is not on the internet either, so only the address
+    check can refuse it.
+    """
+
+    app_kwargs = {
+        "allow_webhooks": True,
+        "webhook_hosts": ["100.100.100.200"],
+    }
+
+    def test_a_shared_address_is_403_even_when_named(self):
+        response = self.set_alert(action="webhook", url="http://100.100.100.200/t")
+
+        self.assertEqual(response.code, 403)
+        self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
+
 class TestWebhookRulesWithTheFlags(AlertsTestCase):
     app_kwargs = {
         "allow_webhooks": True,
@@ -329,6 +368,26 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
             metric="acc", action="webhook", url="https://eu.relay.example/t"
         )
         self.assertEqual(response.code, 200)
+
+    def test_a_webhook_rule_is_posted_and_never_toasted(self):
+        posted = []
+
+        async def post_alert(url, payload):
+            posted.append((url, payload))
+
+        sub = self.subscribe()
+        with mock.patch.object(web_handlers, "post_alert", post_alert):
+            self.set_alert(action="webhook", url="https://hooks.example.com/t")
+            self.log_metric(2.5, step=1)
+            # the post is spawned on the loop, so let it run before looking
+            self.io_loop.run_sync(lambda: asyncio.sleep(0.05))
+
+        self.assertEqual(self.notifications(sub), [])
+        self.assertEqual(len(posted), 1)
+        url, payload = posted[0]
+        self.assertEqual(url, "https://hooks.example.com/t")
+        self.assertEqual(payload["metric"], "loss")
+        self.assertEqual(payload["value"], 2.5)
 
     def test_a_host_nobody_named_is_403(self):
         response = self.set_alert(action="webhook", url="https://attacker.example/t")
@@ -352,26 +411,6 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
         # Refused by the address check, not only by the allowlist that does
         # not name it either: without this the local check could go and the
         # status alone would not notice.
-        self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
-
-    def test_a_shared_address_is_403_even_when_named(self):
-        # 100.64.0.0/10 is carrier-grade NAT space: not private by Python's
-        # reckoning, and not on the internet either.
-        response = self.post_json(
-            "/experiments/alerts",
-            {
-                "action": "set",
-                "eid": "main",
-                "alert": {
-                    "metric": "loss",
-                    "condition": "nan",
-                    "action": "webhook",
-                    "url": "http://100.100.100.200/t",
-                },
-            },
-        )
-
-        self.assertEqual(response.code, 403)
         self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
 
     def test_a_scheme_this_server_does_not_speak_is_400(self):
@@ -597,12 +636,11 @@ class TestAlertNotifications(AlertsTestCase):
 
         self.assertEqual(self.notifications(sub), ["main: the loss diverged"])
 
-    def test_both_transports_get_the_same_notification(self):
-        # Every socket feature has to work in polling mode too, and this one
-        # gets that for free: ``notify`` writes one message to whatever is
-        # subscribed, so there is nothing transport-shaped in the path.
+    def test_a_websocket_subscriber_gets_the_notification(self):
+        # The polling transport is not faked here: it is exercised through the
+        # real polling wrapper in ``TestAlertNotificationsOverPolling``, which
+        # asserts the same message for a polling subscriber.
         websocket = self.subscribe(sid="websocket")
-        polling = self.subscribe(sid="polling")
         self.set_alert(condition="> 2.0")
 
         self.log_metric(2.5, step=1)
@@ -615,7 +653,6 @@ class TestAlertNotifications(AlertsTestCase):
             },
         }
         self.assertEqual(websocket.last("notification"), expected)
-        self.assertEqual(polling.last("notification"), expected)
 
     def test_only_the_environment_being_watched_hears_about_it(self):
         watching = self.subscribe(eid="main", sid="watching")
@@ -769,6 +806,11 @@ class TestAWriteThatFails(AlertsTestCase):
             self.notifications(sub), ["main: loss is 2.5, > 2.0 at step 1"]
         )
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+        # the observation the failed request appended must not survive it, or
+        # the retry would store the same observation twice
+        experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        stored = [m for m in experiment.metrics if m.key == "loss"]
+        self.assertEqual(len(stored), 1)
 
     def test_a_failed_first_rule_is_not_left_on_the_environment(self):
         # The environment had no record at all, so there is no earlier rule
@@ -827,17 +869,35 @@ class TestAWriteThatFails(AlertsTestCase):
             )
 
         async def race():
-            pending_first = send(*first)
-            for _ in range(1000):
-                if entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            self.assertTrue(entered.is_set(), "the first save never started")
-            pending_second = send(*second)
-            # give the second request time to reach the handler before the
-            # first save is let go
-            await asyncio.sleep(0.1)
-            release.set()
+            # Set on the loop the moment the second request asks for the
+            # metadata write lock, which is before it can wait on the first
+            # one: the first request is the only one to have asked until then.
+            reached = asyncio.Event()
+            requests = []
+            real_lock = web_handlers._metadata_write_lock
+
+            def signalling_lock(handler, eid):
+                requests.append(eid)
+                if len(requests) == 2:
+                    reached.set()
+                return real_lock(handler, eid)
+
+            with mock.patch.object(
+                web_handlers, "_metadata_write_lock", signalling_lock
+            ):
+                pending_first = send(*first)
+                for _ in range(1000):
+                    if entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertTrue(entered.is_set(), "the first save never started")
+                pending_second = send(*second)
+                try:
+                    await asyncio.wait_for(reached.wait(), timeout=10)
+                finally:
+                    # let the held save go whether or not the second request
+                    # arrived, so a failure here does not leave the worker stuck
+                    release.set()
             return await pending_first, await pending_second
 
         return self.io_loop.run_sync(race, timeout=20)

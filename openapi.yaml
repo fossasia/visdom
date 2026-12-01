@@ -982,6 +982,19 @@ paths:
                       maxLength: 200
                       description: >
                         Replaces the generated notification text.
+              allOf:
+                - if:
+                    properties:
+                      action: {const: set}
+                    required: [action]
+                  then:
+                    required: [alert]
+                - if:
+                    properties:
+                      action: {const: clear}
+                    required: [action]
+                  then:
+                    required: [metric]
       responses:
         "200":
           description: The environment's alert rules after the change.
@@ -1744,7 +1757,10 @@ components:
               key:
                 type: string
               value:
-                type: number
+                type: [number, "null"]
+                description: >-
+                  `null` for an observation that was not a finite number, such
+                  as a NaN or an infinity, as the JSON encoding writes it.
               step:
                 type: [integer, "null"]
               timestamp:
@@ -1782,8 +1798,10 @@ components:
         send `metric` as its `key` and `condition` as `"<condition>
         <threshold>"` -- just `condition` for `nan` and `stalled`, which have
         no operand -- together with whichever of `for_steps`, `patience`,
-        `goal`, `action` and `message` are to be kept. The fold state is not
-        sent and could not be: re-stating a rule starts it over.
+        `goal`, `action` and `message` are to be kept. A `webhook` rule is
+        re-stated with its stored `url` as well, since that is where it posts;
+        a `toast` rule has no url to send. The fold state is not sent and could
+        not be: re-stating a rule starts it over.
 
         An integer `threshold` keeps every digit it was set with, which can be
         more than a JSON decoder that reads every number as a double can hold:
@@ -1824,8 +1842,13 @@ components:
           description: Which direction improves; `stalled` only.
         action:
           type: string
-          enum: [toast]
+          enum: [toast, webhook]
           description: How a firing is delivered.
+        url:
+          type: string
+          description: >-
+            Where a `webhook` rule posts to. Empty for a `toast` rule, which
+            posts nowhere.
         message:
           type: string
           description: The caller's own notification text, or empty.

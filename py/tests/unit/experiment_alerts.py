@@ -929,10 +929,30 @@ class TestExperimentRules:
         first.set_alert(rule)
         second.set_alert(rule)
 
-        assert first.get_alerts("loss")[0] is not second.get_alerts("loss")[0]
-        feed(first.get_alerts("loss")[0], [2.5])
-        assert first.get_alerts("loss")[0].fire_count == 1
-        assert second.get_alerts("loss")[0].fire_count == 0
+        # the attached rules themselves are what observations fold into
+        assert first.alerts[0] is not second.alerts[0]
+        feed(first.alerts[0], [2.5])
+        assert first.alerts[0].fire_count == 1
+        assert second.alerts[0].fire_count == 0
+
+    def test_get_alerts_hands_back_detached_copies(self):
+        # Editing a rule read with get_alerts must not reach the attached one,
+        # and an edit that is refused leaves the attached rule as it was.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        feed(experiment.alerts[0], [2.5])
+
+        read = experiment.get_alerts("loss")[0]
+        assert read is not experiment.alerts[0]
+        assert read.streak == 1
+        read.threshold = 9.0
+        read.for_steps = 0
+        assert experiment.alerts[0].threshold == 2.0
+        with pytest.raises(ValueError):
+            experiment.set_alert(read)
+        assert experiment.alerts[0].threshold == 2.0
+        assert experiment.alerts[0].streak == 1
+        assert experiment.alerts[0].for_steps == 2
 
     def test_a_rule_loaded_from_the_record_keeps_the_streak_it_was_saved_with(
         self,
@@ -942,7 +962,7 @@ class TestExperimentRules:
         # where it left off rather than re-arming every rule it reloads.
         experiment = Experiment(env_id="run-7")
         experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
-        feed(experiment.get_alerts("loss")[0], [2.5])
+        feed(experiment.alerts[0], [2.5])
 
         restored = Experiment.from_dict(json.loads(json.dumps(experiment.to_dict())))
         assert restored.get_alerts("loss")[0].streak == 1
