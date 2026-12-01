@@ -34,9 +34,11 @@ from visdom.experiments.alerts import (
     describe,
     evaluate,
     GOAL_MAX,
+    MAX_KEY_LENGTH,
     observe,
     parse_condition,
 )
+from visdom.experiments.models import Experiment
 
 pytestmark = pytest.mark.unit
 
@@ -334,8 +336,15 @@ class TestThresholdConditions:
         # one. float() and math.isfinite() both raise OverflowError on it,
         # which would come out of the request that logged the metric.
         assert feed(build_alert("loss", "> 2.0"), [10**400]) == []
-        assert feed(build_alert("loss", "nan"), [10**400]) == []
         assert feed(build_alert("loss", "stalled", patience=1), [10**400, 1]) == []
+
+    def test_an_integer_too_wide_for_a_float_is_a_diverged_observation(self):
+        # It is arithmetic that ran past the finite range, the same as an
+        # infinity: the nan watch catches it, and it does not break a streak.
+        assert feed(build_alert("loss", "nan"), [10**400]) == [0]
+        rule = build_alert("loss", "> 2.0")
+        assert feed(rule, [3.0, 3.0, 10**400, 3.0]) == [0]
+        assert rule.fire_count == 1
 
     @pytest.mark.parametrize(
         "value,crosses",
@@ -528,13 +537,13 @@ class TestDescribe:
         alert = build_alert("val_loss", "> 2.0", for_steps=3)
         message = describe(AlertEvent(alert, 2.41, 120), env_id="run-7")
         assert message == (
-            "run-7: val_loss is 2.41, > 2 for 3 observations at step 120"
+            "run-7: val_loss is 2.41, > 2.0 for 3 observations at step 120"
         )
 
     def test_a_stall_message_names_the_best_seen(self):
         alert = build_alert("acc", "stalled", patience=10, goal=GOAL_MAX)
         feed(alert, [0.91])
-        message = describe(AlertEvent(alert, 0.9, 30), env_id="run-7")
+        message = describe(AlertEvent(alert, 0.9, 30, since_best=10), env_id="run-7")
         assert message == (
             "run-7: acc has not improved in 10 observations (best 0.91) at step 30"
         )
@@ -571,7 +580,7 @@ class TestDescribe:
     def test_a_stall_message_names_an_integer_best_in_full(self):
         alert = build_alert("count", "stalled", patience=1, goal=GOAL_MAX)
         feed(alert, [9007199254740993])
-        assert describe(AlertEvent(alert, 9007199254740992, 2)) == (
+        assert describe(AlertEvent(alert, 9007199254740992, 2, since_best=1)) == (
             "count has not improved in 1 observations "
             "(best 9007199254740993) at step 2"
         )
@@ -601,4 +610,152 @@ class TestDescribe:
 
     def test_the_step_is_left_out_when_there_was_none(self):
         alert = build_alert("loss", "> 2.0")
-        assert describe(AlertEvent(alert, 2.5)) == "loss is 2.5, > 2"
+        assert describe(AlertEvent(alert, 2.5)) == "loss is 2.5, > 2.0"
+
+
+# ------------------------------------------------- review follow-ups --
+
+
+class TestStepIsKeptAsAWholeNumber:
+    @pytest.mark.parametrize("step", [1.5, "3", True])
+    def test_a_step_that_is_not_a_whole_number_is_not_written(self, step):
+        rule = build_alert("loss", "> 2.0")
+        fired = evaluate(Record(rule), [("loss", 3.0)], step=step)
+        assert fired[0].step is None
+        assert rule.last_fired_step is None
+
+    def test_a_float_step_round_trips_through_the_record(self):
+        # The regression: a rule that fired at 1.5 was written, then refused
+        # on every read of the record that held it.
+        rule = build_alert("loss", "> 2.0")
+        evaluate(Record(rule), [("loss", 3.0)], step=1.5)
+        assert Alert.from_dict(rule.to_dict()).last_fired_step is None
+
+    def test_a_whole_step_is_kept(self):
+        rule = build_alert("loss", "> 2.0")
+        evaluate(Record(rule), [("loss", 3.0)], step=7)
+        assert rule.last_fired_step == 7
+
+
+class TestStallCountIsWhatWasCounted:
+    def test_for_steps_on_a_stall_reports_the_observations_it_waited_for(self):
+        # patience 2 and for_steps 3: the streak only starts once the count is
+        # past patience, so it fires after patience + for_steps - 1 unimproved
+        # observations, and the text has to say that many.
+        rule = build_alert("loss", "stalled", patience=2, for_steps=3)
+        fired = evaluate(Record(rule), [("loss", v) for v in (1.0, 1.0, 1.0, 1.0, 1.0)])
+        assert len(fired) == 1
+        assert fired[0].since_best == 2 + 3 - 1
+        assert describe(fired[0], env_id="run-7") == (
+            "run-7: loss has not improved in 4 observations (best 1.0)"
+        )
+
+    def test_the_event_keeps_the_count_it_fired_with(self):
+        # The rule keeps folding after the event comes out, so the count the
+        # event reports must not follow it.
+        rule = build_alert("loss", "stalled", patience=1)
+        evaluate(Record(rule), [("loss", 1.0)])
+        fired = evaluate(Record(rule), [("loss", 2.0)])
+        assert fired[0].since_best == 1
+        assert evaluate(Record(rule), [("loss", 3.0)]) == []
+        assert rule.since_best == 2
+        assert fired[0].since_best == 1
+
+
+class TestEventIsASnapshot:
+    def test_the_event_does_not_share_the_rule_it_came_from(self):
+        rule = build_alert("loss", "> 2.0")
+        fired = evaluate(Record(rule), [("loss", 3.0)])
+        assert fired[0].alert is not rule
+        assert fired[0].alert == rule
+
+    def test_a_later_fold_does_not_change_an_earlier_event(self):
+        rule = build_alert("loss", "> 2.0")
+        fired = evaluate(Record(rule), [("loss", 3.0)], step=1)
+        before = fired[0]
+        evaluate(Record(rule), [("loss", 1.0), ("loss", 3.0)], step=2)
+        assert rule.fire_count == 2
+        assert before.alert.fire_count == 1
+        assert before.alert.streak == 1
+        assert before.step == 1
+
+
+class TestEvaluateTakesARealExperiment:
+    def test_a_real_experiment_with_rules_attached_fires(self):
+        experiment = Experiment(env_id="run-7")
+        experiment.alerts = [build_alert("loss", "> 2.0")]
+        fired = evaluate(experiment, [("loss", 3.0)], step=4)
+        assert [event.value for event in fired] == [3.0]
+
+    def test_a_real_experiment_without_rules_is_an_error_not_an_empty_answer(self):
+        # Experiment carries no alerts until a caller attaches them. A missed
+        # attachment must read as an error, not as a rule set that never fires.
+        with pytest.raises(AttributeError):
+            evaluate(Experiment(env_id="run-7"), [("loss", 3.0)])
+
+
+class TestEvaluateTakesEitherBatchShape:
+    def test_a_mapping_is_judged_the_same_as_its_pairs(self):
+        rule = build_alert("loss", "> 2.0")
+        fired = evaluate(Record(rule), {"loss": 3.0, "acc": 0.1})
+        assert [event.value for event in fired] == [3.0]
+
+    def test_judging_a_batch_leaves_it_as_it_was(self):
+        # The same batch goes to every rule that watches it, and to the record
+        # write after it, so the fold must not consume or change it.
+        batch = {"loss": 3.0}
+        assert len(evaluate(Record(build_alert("loss", "> 2.0")), batch)) == 1
+        assert batch == {"loss": 3.0}
+
+
+class TestDuplicateRulesAreRefused:
+    def test_two_rules_on_one_metric_and_condition_are_refused(self):
+        first = build_alert("loss", "> 2.0")
+        second = build_alert("loss", "> 5.0")
+        with pytest.raises(ValueError, match="names 'loss' '>'"):
+            evaluate(Record(first, second), [("loss", 3.0)])
+
+    def test_nothing_is_folded_when_the_record_is_refused(self):
+        first = build_alert("loss", "> 2.0")
+        second = build_alert("loss", "> 5.0")
+        with pytest.raises(ValueError):
+            evaluate(Record(first, second), [("loss", 3.0)])
+        assert first.streak == 0
+        assert second.streak == 0
+
+    def test_one_metric_with_two_conditions_is_two_rules(self):
+        fired = evaluate(
+            Record(build_alert("loss", "> 2.0"), build_alert("loss", "nan")),
+            [("loss", float("nan"))],
+        )
+        assert [event.alert.condition for event in fired] == ["nan"]
+
+
+class TestStoredRecordIsRefusedAsAValueError:
+    @pytest.mark.parametrize(
+        "data",
+        [{"condition": "nan"}, {"key": "loss"}, {}, ["loss", "nan"], None],
+    )
+    def test_a_missing_or_malformed_record_is_a_value_error(self, data):
+        with pytest.raises(ValueError):
+            Alert.from_dict(data)
+
+
+class TestMetricNameIsBounded:
+    def test_a_name_at_the_limit_is_kept(self):
+        key = "k" * MAX_KEY_LENGTH
+        assert build_alert(key, "nan").key == key
+
+    def test_a_name_past_the_limit_is_refused(self):
+        with pytest.raises(ValueError):
+            build_alert("k" * (MAX_KEY_LENGTH + 1), "nan")
+
+
+class TestConditionRejectionsSayWhatToWriteInstead:
+    def test_an_inclusive_comparison_is_pointed_at_the_strict_one(self):
+        with pytest.raises(ValueError, match="'>' against a threshold"):
+            parse_condition(">= 2.0")
+
+    def test_a_negation_is_pointed_at_the_exact_comparison(self):
+        with pytest.raises(ValueError, match="'=='"):
+            parse_condition("!= 2.0")
