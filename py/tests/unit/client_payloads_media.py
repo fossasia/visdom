@@ -1333,3 +1333,52 @@ def test_gif_rejects_unsupported_channels(offline_client):
 def test_gif_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.gif(**kwargs)
+
+
+def test_gif_rejects_invalid_or_non_gif_file(offline_client, tmp_path):
+    bad_file = tmp_path / "corrupt.gif"
+    bad_file.write_bytes(b"not a gif at all")
+    with pytest.raises(Exception):
+        offline_client.gif(giffile=bad_file)
+
+    png_file = tmp_path / "not_a_gif.png"
+    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(png_file, format="PNG")
+    with pytest.raises(ValueError, match="Expected a GIF file"):
+        offline_client.gif(giffile=png_file)
+
+
+def test_gif_converts_integer_and_bool_frames(capture_send):
+    int_frames = np.array(
+        [[[[300, -5, 10]] * 3] * 2, [[[10, 20, 30]] * 3] * 2], dtype=np.int64
+    )
+    sent_int = capture_send(lambda v: v.gif(tensor=int_frames))
+    with _decode_gif_payload(sent_int) as im:
+        assert im.n_frames == 2
+
+    bool_frames = np.zeros((2, 2, 3, 1), dtype=np.bool_)
+    bool_frames[1] = True
+    sent_bool = capture_send(lambda v: v.gif(tensor=bool_frames))
+    with _decode_gif_payload(sent_bool) as im:
+        assert im.n_frames == 2
+
+
+def test_gif_loop_false_omits_repeat_and_duration_quantizes(capture_send):
+    frames = np.zeros((2, 3, 4, 3), dtype=np.uint8)
+    frames[1] = 255
+
+    sent_no_loop = capture_send(
+        lambda v: v.gif(tensor=frames, opts={"loop": False, "duration": 17})
+    )
+    with _decode_gif_payload(sent_no_loop) as im:
+        assert "loop" not in im.info
+        assert im.info["duration"] == 20
+
+    sent_sub_10 = capture_send(lambda v: v.gif(tensor=frames, opts={"duration": 3}))
+    with _decode_gif_payload(sent_sub_10) as im:
+        assert im.info["duration"] == 10
+
+
+def test_async_visdom_exposes_gif_in_proxied():
+    from visdom.async_client import _PROXIED
+
+    assert "gif" in _PROXIED

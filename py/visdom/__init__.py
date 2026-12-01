@@ -3430,13 +3430,13 @@ class Visdom(object):
         if tensor is None:
             giffile = os.fsdecode(giffile)
             bytestr = loadfile(giffile)
-            if "width" not in opts or "height" not in opts:
-                try:
-                    with Image.open(BytesIO(bytestr)) as im:
-                        opts["width"] = opts.get("width", im.size[0])
-                        opts["height"] = opts.get("height", im.size[1])
-                except Exception:
-                    pass
+            with Image.open(BytesIO(bytestr)) as im:
+                if im.format != "GIF":
+                    raise ValueError(
+                        f"Expected a GIF file, got {im.format or 'unknown format'}"
+                    )
+                opts["width"] = opts.get("width", im.size[0])
+                opts["height"] = opts.get("height", im.size[1])
         else:
             assert tensor.ndim == 4, "gif should be in 4D tensor"
             assert tensor.shape[0] > 0, "gif tensor must contain at least one frame"
@@ -3456,6 +3456,15 @@ class Visdom(object):
             tensor = self._float_to_uint8(
                 tensor, normalize=opts.get("normalize", False)
             )
+            if tensor.dtype == np.bool_:
+                tensor = tensor.astype(np.uint8) * 255
+            elif np.issubdtype(tensor.dtype, np.integer) and tensor.dtype != np.uint8:
+                tensor = np.uint8(np.clip(tensor, 0, 255))
+            elif tensor.dtype != np.uint8:
+                raise TypeError(
+                    f"Unsupported tensor dtype for gif: {tensor.dtype}. "
+                    "Expected uint8, integer, bool, or float."
+                )
             opts["width"] = opts.get("width", tensor.shape[2])
             opts["height"] = opts.get("height", tensor.shape[1])
 
@@ -3469,29 +3478,32 @@ class Visdom(object):
             ]
 
             if "duration" in opts and opts["duration"] is not None:
-                duration = int(opts["duration"])
-                assert duration > 0, "duration should be positive"
+                duration_ms = float(opts["duration"])
+                assert duration_ms > 0, "duration should be positive"
             else:
                 fps = opts.get("fps", 10)
                 assert fps > 0, "fps should be positive"
-                duration = max(1, int(round(1000.0 / fps)))
+                duration_ms = 1000.0 / fps
+            duration = max(10, int(round(duration_ms / 10.0)) * 10)
 
             loop_opt = opts.get("loop", 0)
             if isinstance(loop_opt, bool):
-                loop = 0 if loop_opt else 1
+                loop = 0 if loop_opt else None
             else:
                 loop = int(loop_opt)
                 assert loop >= 0, "loop count should be >= 0"
 
+            save_kwargs = {
+                "format": "GIF",
+                "save_all": True,
+                "append_images": frames[1:],
+                "duration": duration,
+            }
+            if loop is not None:
+                save_kwargs["loop"] = loop
+
             buf = BytesIO()
-            frames[0].save(
-                buf,
-                format="GIF",
-                save_all=True,
-                append_images=frames[1:],
-                duration=duration,
-                loop=loop,
-            )
+            frames[0].save(buf, **save_kwargs)
             bytestr = buf.getvalue()
 
         b64encoded = b64.b64encode(bytestr).decode("utf-8")
