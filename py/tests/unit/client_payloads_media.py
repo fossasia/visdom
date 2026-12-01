@@ -1192,7 +1192,9 @@ def test_svg_reads_a_file(capture_send, tmp_path):
     assert content(sent) == "<svg width='2'><rect/></svg>"
 
 
-@pytest.mark.parametrize("text", ["line one\nline two", "研究 café", r"literal \n path"])
+@pytest.mark.parametrize(
+    "text", ["line one\nline two", "研究 café", r"literal \n path"]
+)
 def test_svg_file_preserves_text(capture_send, tmp_path, text):
     """File input must produce the same SVG text as the string API."""
     markup = "<svg width='2'>\n<text>{}</text>\n</svg>".format(text)
@@ -1228,3 +1230,106 @@ def test_histogram_boolean_range_keeps_float_endpoints(capture_send):
             lambda viz: viz.histogram(np.array([False, True]), opts={"numbins": 3})
         )
     assert sent["payload"]["data"][0]["y"] == [1, 0, 1]
+
+
+# ------------------------------------------------------------------- gif ----
+
+
+def _decode_gif_payload(sent):
+    src = content(sent)["src"]
+    assert src.startswith("data:image/gif;base64,")
+    raw = base64.b64decode(src.split(",", 1)[1])
+    return Image.open(io.BytesIO(raw))
+
+
+def test_gif_encodes_tensor_as_animated_gif_data_uri(capture_send):
+    frames = np.zeros((3, 4, 5, 3), dtype=np.uint8)
+    frames[1, :, :, 0] = 255
+    sent = capture_send(lambda v: v.gif(tensor=frames))
+    assert sent["endpoint"] == "events"
+    assert sent["payload"]["data"][0]["type"] == "image"
+    assert sent["payload"]["opts"]["width"] == 5
+    assert sent["payload"]["opts"]["height"] == 4
+    with _decode_gif_payload(sent) as im:
+        assert im.format == "GIF"
+        assert im.n_frames == 3
+        assert im.size == (5, 4)
+        assert im.info["duration"] == 100
+        assert im.info["loop"] == 0
+
+
+@pytest.mark.parametrize("nchannels", [1, 3, 4])
+def test_gif_supports_lx_cx_hx_w_and_channels(capture_send, nchannels):
+    frames = np.full((2, nchannels, 6, 7), 128, dtype=np.uint8)
+    frames[1] = 200
+    sent = capture_send(lambda v: v.gif(tensor=frames, dim="LxCxHxW"))
+    with _decode_gif_payload(sent) as im:
+        assert im.n_frames == 2
+        assert im.size == (7, 6)
+
+
+def test_gif_scales_float_tensor_and_does_not_mutate_opts(capture_send):
+    frames = np.ones((2, 3, 4, 3), dtype=np.float32)
+    frames[1] = 0.0
+    caller_opts = {"fps": 20, "loop": 2, "caption": "anim"}
+    sent = capture_send(lambda v: v.gif(tensor=frames, opts=caller_opts))
+    assert caller_opts == {"fps": 20, "loop": 2, "caption": "anim"}
+    assert content(sent)["caption"] == "anim"
+    with _decode_gif_payload(sent) as im:
+        assert im.n_frames == 2
+        assert im.info["duration"] == 50
+        assert im.info["loop"] == 2
+        assert np.array(im.convert("RGB")).mean() > 200
+
+
+def test_gif_reads_giffile_and_pathlike(capture_send, tmp_path):
+    path = tmp_path / "sample.gif"
+    buf = io.BytesIO()
+    f1 = Image.new("RGB", (8, 6), color=(255, 0, 0))
+    f2 = Image.new("RGB", (8, 6), color=(0, 255, 0))
+    f1.save(buf, format="GIF", save_all=True, append_images=[f2], duration=80, loop=0)
+    raw = buf.getvalue()
+    path.write_bytes(raw)
+
+    sent_str = capture_send(lambda v: v.gif(giffile=str(path)))
+    sent_path = capture_send(lambda v: v.gif(giffile=path))
+    assert sent_str["payload"]["opts"]["width"] == 8
+    assert sent_str["payload"]["opts"]["height"] == 6
+    assert content(sent_str)["src"] == "data:image/gif;base64," + base64.b64encode(
+        raw
+    ).decode("utf-8")
+    assert content(sent_path)["src"] == content(sent_str)["src"]
+
+
+def test_gif_store_history_switches_pane_type(capture_send):
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    sent = capture_send(lambda v: v.gif(tensor=frames, opts={"store_history": True}))
+    assert sent["payload"]["data"][0]["type"] == "image_history"
+
+
+def test_gif_rejects_unsupported_channels(offline_client):
+    frames = np.zeros((2, 4, 4, 2), dtype=np.uint8)
+    with pytest.raises(ValueError, match="Unsupported number of image channels: 2"):
+        offline_client.gif(tensor=frames)
+
+
+@requires_assertions
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({}, "should specify gif tensor or file"),
+        (dict(tensor=np.zeros((2, 4, 4))), "gif should be in 4D tensor"),
+        (dict(tensor=np.zeros((0, 4, 4, 3))), "at least one frame"),
+        (
+            dict(tensor=np.zeros((2, 4, 4, 3)), dim="XYZ"),
+            "dimension argument should be LxHxWxC or LxCxHxW",
+        ),
+        (
+            dict(tensor=np.zeros((2, 4, 4, 3)), opts={"fps": 0}),
+            "fps should be positive",
+        ),
+    ],
+)
+def test_gif_rejects_malformed_input(offline_client, kwargs, message):
+    with pytest.raises(AssertionError, match=message):
+        offline_client.gif(**kwargs)

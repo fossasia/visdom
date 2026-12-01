@@ -365,6 +365,7 @@ Visdom offers the following basic visualization functions:
 - [`vis.html_table`](#vishtml_table)     : static styled HTML table
 - [`vis.audio`](#visaudio)    : audio
 - [`vis.video`](#visvideo)    : videos
+- [`vis.gif`](#visgif)      : animated GIFs
 - [`vis.svg`](#vissvg)      : SVG object
 - [`vis.matplot`](#vismatplot)  : matplotlib plot
 - [`vis.plotlyplot`](#visplotlyplot)  : arbitrary Plotly figure
@@ -1071,6 +1072,20 @@ The following `opts` are supported:
 Note: Using `tensor` input requires that ffmpeg is installed and working.
 Your ability to play video may depend on the browser you use: your browser has
 to support the Theano codec in an OGG container (Chrome supports this).
+
+#### vis.gif
+This function displays an animated GIF. It takes as input the filename or `pathlib.Path`
+(`os.PathLike` supported) of an existing GIF `giffile`, or a 4D `LxHxWxC` or `LxCxHxW`
+`tensor` containing all frames in RGB, RGBA, or grayscale order (specified via `dim`).
+
+The following `opts` are supported:
+
+- `opts.fps`: frames per second when encoding a tensor (`number` > 0; default = `10`)
+- `opts.duration`: per-frame duration in milliseconds, overriding `fps` (`integer` > 0)
+- `opts.loop`: number of loops (`integer` >= 0, `0` loops forever; `boolean` also accepted; default = `0`)
+- `opts.normalize`: min-max scale float tensor to `[0, 255]` (`boolean`; default = `False`)
+- `opts.caption`: caption below the GIF (`string`; optional)
+- `opts.store_history`: append to image history pane (`boolean`)
 
 #### vis.svg
 This function draws an SVG object. It takes as input a SVG string `svgstr` or
