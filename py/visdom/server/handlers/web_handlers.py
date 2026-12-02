@@ -24,6 +24,7 @@ import numbers
 import os
 import uuid
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 
 from collections.abc import Mapping, Sequence
 
@@ -100,7 +101,11 @@ def _validate_win(win):
         win is None
         or isinstance(win, (bool, getattr(np, "bool_", bool)))
         or not (isinstance(win, str) or isinstance(win, numbers.Real))
-        or (isinstance(win, numbers.Real) and (math.isnan(win) or math.isinf(win)))
+        or (
+            isinstance(win, numbers.Real)
+            and not isinstance(win, numbers.Integral)
+            and (math.isnan(win) or math.isinf(win))
+        )
         or (isinstance(win, str) and not win.strip())
     ):
         raise tornado.web.HTTPError(400, reason="'win' must be a string or number")
@@ -117,31 +122,42 @@ def _resolve_win_key(env_jsons, win):
     if win_str in env_jsons:
         return win_str
 
-    if isinstance(win, numbers.Real) and not isinstance(win, bool):
+    if isinstance(win, numbers.Integral) and not isinstance(win, bool):
+        int_val = int(win)
+        int_str = str(int_val)
+        if int_str in env_jsons:
+            return int_str
+        if int_val in env_jsons:
+            return int_val
+    elif isinstance(win, numbers.Real) and not isinstance(win, bool):
         try:
             f = float(win)
             if math.isfinite(f) and f.is_integer():
-                int_str = str(int(f))
+                int_val = int(f)
+                int_str = str(int_val)
                 if int_str in env_jsons:
                     return int_str
-                if int(f) in env_jsons:
-                    return int(f)
+                if int_val in env_jsons:
+                    return int_val
         except (ValueError, OverflowError):
             pass
 
     if isinstance(win, str):
         try:
-            f = float(win)
-            if math.isfinite(f):
-                if f.is_integer():
-                    int_str = str(int(f))
+            d = Decimal(win.strip())
+            if d.is_finite() and (d == 0 or abs(d.adjusted()) <= 1000):
+                if d == d.to_integral_value():
+                    int_val = int(d)
+                    int_str = str(int_val)
                     if int_str in env_jsons:
                         return int_str
-                    if int(f) in env_jsons:
-                        return int(f)
-                elif f in env_jsons:
-                    return f
-        except (ValueError, OverflowError):
+                    if int_val in env_jsons:
+                        return int_val
+                else:
+                    f = float(d)
+                    if math.isfinite(f) and f in env_jsons:
+                        return f
+        except (InvalidOperation, ValueError, OverflowError):
             pass
 
     return win
@@ -897,12 +913,13 @@ class UpdateHandler(BaseHandler):
             )
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
+        win = args["win"]
+        _validate_win(win)
         eid = extract_eid(args)
 
         if eid not in handler.state:
             handler.state[eid] = {"jsons": {}, "reload": {}}
 
-        win = args["win"]
         win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
         if win_key in handler.state[eid]["jsons"]:
             args["win"] = win_key
@@ -1022,9 +1039,7 @@ class UpdateHandler(BaseHandler):
         if self.login_enabled and not self.current_user:
             self.set_status(400)
             return
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         await ensure_env_loaded(self, extract_eid(args))
         self.wrap_func(self, args)
 
@@ -1133,9 +1148,7 @@ class CloseHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         await ensure_env_loaded(self, extract_eid(args))
         await self.wrap_func(self, args)
 
@@ -1414,21 +1427,30 @@ class DataHandler(BaseHandler):
                 reject_readonly(handler)
                 return
 
-            data = json.loads(args["data"])
+            if "win" not in args:
+                raise tornado.web.HTTPError(400, reason="missing required field: win")
 
-            if eid not in handler.state:
-                handler.state[eid] = {"jsons": {}, "reload": {}}
+            try:
+                data = json.loads(args["data"])
+            except (TypeError, ValueError) as error:
+                raise tornado.web.HTTPError(
+                    400, reason="data must be valid JSON"
+                ) from error
 
             if win is None:
                 if not isinstance(data, Mapping):
                     raise tornado.web.HTTPError(
                         400, reason="environment data must be an object"
                     )
+                if eid not in handler.state:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.state[eid]["jsons"] = data
             else:
                 _validate_win(win)
+                if eid not in handler.state:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
-                handler.state[eid]["jsons"][str(win_key)] = data
+                handler.state[eid]["jsons"][win_key] = data
 
             handler.mark_dirty(eid)
             broadcast_envs(handler)

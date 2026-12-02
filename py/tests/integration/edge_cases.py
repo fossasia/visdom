@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import unittest
+from unittest import mock
 
 try:
     import numpy as np
@@ -26,6 +27,7 @@ except ImportError:
     np = None
 
 import pytest
+import visdom
 
 from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
@@ -355,15 +357,18 @@ class TestDeleteEnvEndpoint(VisdomHTTPTestCase):
 
     def test_empty_string_or_whitespace_eid_deletes_empty_env(self):
         """A delete_env request with empty or whitespace-only 'eid' deletes an empty env."""
+        self.create_text_window(eid="main", content="keep main")
         self.create_text_window(eid="", content="in empty eid")
         self.assertIn("", self.get_envs())
         resp = self.post_json("/delete_env", {"eid": ""})
         self.assertEqual(resp.code, 200)
         self.assertNotIn("", self.get_envs())
+        self.assertIn("main", self.get_envs())
 
         # Also when not present, whitespace eid is a safe no-op returning 200
         resp2 = self.post_json("/delete_env", {"eid": "   "})
         self.assertEqual(resp2.code, 200)
+        self.assertIn("main", self.get_envs())
 
     def test_valid_eid_deletes_env(self):
         """A valid delete_env request deletes the environment."""
@@ -417,9 +422,15 @@ class TestEnvStateEndpoint(VisdomHTTPTestCase):
 
     def test_numeric_eid_is_coerced_before_lookup(self):
         """An env_state request with numeric 'eid' is coerced to string before lookup."""
+        resp_missing = self.post_json("/env_state", {"eid": 123})
+        self.assertEqual(resp_missing.code, 404)
+        self.assertIn("123", json.loads(resp_missing.body)["error"])
+
+        win = self.create_text_window(eid="123", content="numeric env")
         resp = self.post_json("/env_state", {"eid": 123})
-        self.assertEqual(resp.code, 404)
-        self.assertIn("123", json.loads(resp.body)["error"])
+        self.assertEqual(resp.code, 200)
+        panes = json.loads(resp.body.decode())
+        self.assertIn(win, panes)
 
     def test_boolean_eid_returns_400(self):
         """An env_state request with boolean 'eid' returns HTTP 400."""
@@ -434,19 +445,25 @@ class TestEnvStateEndpoint(VisdomHTTPTestCase):
         self.assertIn("'eid' must be a string or number", resp.reason)
 
     def test_empty_body_returns_all_envs(self):
-        """An env_state request with an empty object returns all environment IDs."""
-        resp = self.post_json("/env_state", {})
-        self.assertEqual(resp.code, 200)
-        self.assertEqual(
-            resp.headers.get("Content-Type"), "application/json; charset=UTF-8"
-        )
-        self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
-        envs = json.loads(resp.body.decode())
-        self.assertIn("main", envs)
+        """An env_state request with an empty body or empty object returns all environment IDs."""
+        for body in (json.dumps({}), ""):
+            resp = self.fetch(
+                "/env_state",
+                method="POST",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp.code, 200)
+            self.assertEqual(
+                resp.headers.get("Content-Type"), "application/json; charset=UTF-8"
+            )
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            envs = json.loads(resp.body.decode())
+            self.assertIn("main", envs)
 
     def test_known_eid_success_uses_write_json_headers(self):
         """A known env_state request returns panes with write_json headers."""
-        self.create_text_window(eid="main", content="hello")
+        win = self.create_text_window(eid="main", content="hello")
         resp = self.post_json("/env_state", {"eid": "main"})
         self.assertEqual(resp.code, 200)
         self.assertEqual(
@@ -455,6 +472,7 @@ class TestEnvStateEndpoint(VisdomHTTPTestCase):
         self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
         panes = json.loads(resp.body.decode())
         self.assertIsInstance(panes, dict)
+        self.assertIn(win, panes)
 
     def test_all_envs_success_escapes_html_in_eid(self):
         """All-envs list escapes HTML in environment IDs via write_json."""
@@ -641,6 +659,85 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         resp2 = self.post_json("/close", {"eid": "nonexistent_env", "win": ""})
         self.assertEqual(resp2.code, 400)
         self.assertIn("'win' must be a string or number", resp2.reason)
+
+    def test_client_check_connection_succeeds_against_validated_server(self):
+        """Visdom.check_connection() succeeds against /win_exists validation."""
+        with (
+            mock.patch.object(visdom.Visdom, "_handle_post", return_value=True),
+            mock.patch.object(visdom.Visdom, "_start_session_reaper"),
+            mock.patch.object(visdom.logger, "warning"),
+        ):
+            client = visdom.Visdom(use_incoming_socket=False, raise_exceptions=False)
+
+        def post(url, data=None):
+            endpoint = url.rsplit("/", 1)[1]
+            resp = self.fetch("/" + endpoint, method="POST", body=data)
+            if resp.code != 200:
+                return False
+            return resp.body.decode()
+
+        client._handle_post = post
+        self.assertTrue(client.check_connection())
+
+    def test_update_and_close_reject_malformed_or_null_win_without_creating_env(self):
+        """/update and /close reject malformed JSON and null win without leaving empty envs."""
+        for path in ("/update", "/close"):
+            resp_bad_json = self.fetch(
+                path,
+                method="POST",
+                body="{bad-json",
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp_bad_json.code, 400)
+
+            resp_list = self.fetch(
+                path,
+                method="POST",
+                body="[1, 2]",
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp_list.code, 400)
+
+        resp_null_win = self.post_json(
+            "/update",
+            {"eid": "ghost_update_env", "win": None, "opts": {"title": "t"}},
+        )
+        self.assertEqual(resp_null_win.code, 400)
+        self.assertNotIn("ghost_update_env", self.get_envs())
+
+    def test_win_data_write_validation_and_integer_key_preservation(self):
+        """/win_data writes reject omitted win/invalid data without orphan envs and preserve int keys."""
+        resp_missing_win = self.post_json(
+            "/win_data",
+            {"eid": "ghost_data_env", "data": json.dumps({"w1": {}})},
+        )
+        self.assertEqual(resp_missing_win.code, 400)
+        self.assertNotIn("ghost_data_env", self.get_envs())
+
+        resp_bad_env_data = self.post_json(
+            "/win_data",
+            {"eid": "ghost_data_env", "win": None, "data": json.dumps([1, 2])},
+        )
+        self.assertEqual(resp_bad_env_data.code, 400)
+        self.assertNotIn("ghost_data_env", self.get_envs())
+
+        self._app.state["main"]["jsons"][100] = {
+            "id": 100,
+            "type": "text",
+            "content": "old",
+        }
+        resp_int_update = self.post_json(
+            "/win_data",
+            {
+                "eid": "main",
+                "win": 100,
+                "data": json.dumps({"id": 100, "type": "text", "content": "new"}),
+            },
+        )
+        self.assertEqual(resp_int_update.code, 200)
+        self.assertIn(100, self.panes("main"))
+        self.assertNotIn("100", self.panes("main"))
+        self.assertEqual(self.panes("main")[100]["content"], "new")
 
 
 if __name__ == "__main__":
