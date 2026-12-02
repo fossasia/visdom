@@ -298,6 +298,52 @@ class TestLayoutAndOptsUpdates(PlotUpdateTestCase):
         self.update(win, None, opts={"legend": ["renamed_trace"]})
         self.assertEqual(self.traces(win)[0]["name"], "renamed_trace")
 
+    def test_null_opts_still_applies_the_layout(self):
+        win = self.create_scatter()
+        response = self.update(win, None, layout={"title": "new title"}, opts=None)
+        self.assertEqual(response.code, 200)
+        pane = self.get_win_data(win)
+        self.assertEqual(pane["content"]["layout"]["title"], "new title")
+
+    def test_null_layout_still_applies_the_opts(self):
+        win = self.create_scatter()
+        response = self.update(win, None, layout=None, opts={"title": "new title"})
+        self.assertEqual(response.code, 200)
+        self.assertEqual(self.get_win_data(win)["title"], "new title")
+
+    def test_non_dict_opts_and_layout_are_ignored(self):
+        win = self.create_scatter()
+        response = self.update(win, None, layout="oops", opts=["oops"])
+        self.assertEqual(response.code, 200)
+        pane = self.get_win_data(win)
+        self.assertEqual(pane["content"]["layout"]["title"], "scatter")
+
+
+class TestNullOptsAndLayoutOnCreate(PlotUpdateTestCase):
+    """``POST /events`` with ``"opts": null`` or ``"layout": null``."""
+
+    def create_raw(self, **fields):
+        payload = {"data": [{"type": "scatter", "x": [1], "y": [2]}], "eid": "main"}
+        payload.update(fields)
+        return self.post_json("/events", payload)
+
+    def test_null_opts_creates_the_window(self):
+        response = self.create_raw(layout={"title": "t"}, opts=None)
+        self.assertEqual(response.code, 200)
+        self.assertTrue(self.win_exists(response.body.decode()))
+
+    def test_null_layout_is_stored_as_an_empty_layout(self):
+        response = self.create_raw(layout=None)
+        self.assertEqual(response.code, 200)
+        win = response.body.decode()
+        self.assertEqual(self.get_win_data(win)["content"]["layout"], {})
+
+    def test_layout_update_lands_on_a_window_created_with_null_layout(self):
+        win = self.create_raw(layout=None).body.decode()
+        self.update(win, None, layout={"title": "later"})
+        pane = self.get_win_data(win)
+        self.assertEqual(pane["content"]["layout"]["title"], "later")
+
 
 class TestCategoricalXUpdate(PlotUpdateTestCase):
     """A categorical x axis must survive the all-missing-points check.

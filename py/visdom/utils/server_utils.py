@@ -751,6 +751,17 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def _dict_arg(args, key):
+    """``args[key]`` if it is a dict, else ``{}``.
+
+    ``args.get(key, {})`` only covers a missing key: a request that sends
+    ``"opts": null`` (or any non-object) would otherwise reach ``.items()`` /
+    ``.get()`` and fail the whole request with an ``AttributeError``.
+    """
+    value = args.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -762,12 +773,12 @@ def update_window(p, args):
     """
     content = p["content"]
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
-    layout_update = args.get("layout", {})
+    layout_update = _dict_arg(args, "layout")
     if has_layout:
         for layout_name, layout_val in layout_update.items():
             if layout_val is not None:
                 content["layout"][layout_name] = layout_val
-    opts = args.get("opts", {})
+    opts = _dict_arg(args, "opts")
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
             if opt_name == "caption":
@@ -834,7 +845,7 @@ def window(args):
     version = args.get("version", 1)
     if uid is None:
         uid = get_new_window_id()
-    opts = args.get("opts", {})
+    opts = _dict_arg(args, "opts")
 
     ptype = args["data"][0]["type"]
     is_visdom_type = "content" in args["data"][0]
@@ -892,7 +903,7 @@ def window(args):
     else:
         p["content"] = {
             "data": args["data"],
-            "layout": args["layout"],
+            "layout": _dict_arg(args, "layout"),
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
