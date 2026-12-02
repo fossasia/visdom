@@ -112,6 +112,9 @@ class VisdomKerasLogger(Callback):
         # Trace names ("train"/"val") drawn on each epoch window, so a new
         # run can remove the ones its own epoch 0 does not redraw.
         self._traces = {}
+        # (window, trace) pairs whose removal has not reached the server
+        # yet, so they are retried before that trace is appended to.
+        self._pending_removals = set()
         self._step_wins = {}
         self._step = 0
 
@@ -170,6 +173,16 @@ class VisdomKerasLogger(Callback):
                     win_name = key
                     trace_name = "train"
                 stale.get(win_name, set()).discard(trace_name)
+                pending = (win_name, trace_name)
+                if pending in self._pending_removals:
+                    if epoch == 0:
+                        # The replace below resets the old trace anyway.
+                        self._pending_removals.discard(pending)
+                    elif not self._remove_trace(win_name, trace_name):
+                        # Appending now would extend the previous run's
+                        # trace, so skip this point until the removal
+                        # gets through.
+                        continue
                 self._traces.setdefault(win_name, set()).add(trace_name)
                 if win_name not in self._wins:
                     win = self.viz.line(
@@ -211,19 +224,13 @@ class VisdomKerasLogger(Callback):
             # previous run's others (e.g. "val" under validation_freq > 1 or
             # with no validation data) so its points are not shown alongside,
             # or appended onto, this run's. A later append recreates them.
+            # Every removal is marked pending first, so one that fails, or
+            # is never tried because an earlier one raised, is retried.
             for win_name, traces in stale.items():
-                win = self._wins.get(win_name)
+                self._pending_removals.update((win_name, t) for t in traces)
+            for win_name, traces in stale.items():
                 for trace_name in sorted(traces):
-                    if win:
-                        self.viz.line(
-                            X=None,
-                            Y=None,
-                            win=win,
-                            env=self.env,
-                            name=trace_name,
-                            update="remove",
-                        )
-                    self._traces[win_name].discard(trace_name)
+                    self._remove_trace(win_name, trace_name)
         except Exception as e:
             warnings.warn(
                 "VisdomKerasLogger failed to log epoch {}: {}".format(epoch, e)
@@ -250,6 +257,32 @@ class VisdomKerasLogger(Callback):
                     "VisdomKerasLogger failed to finish experiment "
                     "tracking: {}".format(e)
                 )
+
+    def _remove_trace(self, win_name, trace_name):
+        """Remove a previous run's trace from its epoch window.
+
+        Returns True once the trace is gone, or when its window was never
+        created. A send that fails without raising returns False, and the
+        removal stays pending so it is tried again before the trace is
+        appended to. A raising send also leaves it pending.
+        """
+        pending = (win_name, trace_name)
+        self._pending_removals.add(pending)
+        win = self._wins.get(win_name)
+        if win:
+            reply = self.viz.line(
+                X=None,
+                Y=None,
+                win=win,
+                env=self.env,
+                name=trace_name,
+                update="remove",
+            )
+            if not reply:
+                return False
+        self._pending_removals.discard(pending)
+        self._traces.get(win_name, set()).discard(trace_name)
+        return True
 
     def _plot_step(self, win_name, value, replace):
         if win_name not in self._step_wins:

@@ -175,6 +175,69 @@ class TestReusedAcrossRuns(unittest.TestCase):
         self.logger.on_epoch_end(2, logs={"loss": 0.7})
         self.assertEqual(self._removes(), [])
 
+    def _fail_removes(self, how):
+        """Make remove sends fail: how is False (returned) or an exception."""
+
+        def line(*a, **kw):
+            if kw.get("update") == "remove":
+                if isinstance(how, Exception):
+                    raise how
+                return how
+            return Mock()
+
+        self.logger.viz.line.side_effect = line
+
+    def _calls(self):
+        return [
+            (c.kwargs.get("name"), c.kwargs.get("update"))
+            for c in self.logger.viz.line.call_args_list
+        ]
+
+    def test_failed_removal_is_retried_before_the_next_append(self):
+        self._first_run()
+        self._fail_removes(False)
+        self.logger.on_train_begin()
+        self.logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.assertIn(("loss", "val"), self.logger._pending_removals)
+        self.logger.viz.line.side_effect = lambda *a, **kw: Mock()
+        self.logger.viz.line.reset_mock()
+        self.logger.on_epoch_end(1, logs={"loss": 0.6, "val_loss": 0.9})
+        self.assertEqual(
+            self._calls(), [("train", "append"), ("val", "remove"), ("val", "append")]
+        )
+        self.assertEqual(self.logger._pending_removals, set())
+
+    def test_point_is_skipped_while_the_removal_keeps_failing(self):
+        """Appending before the old trace is gone would extend it."""
+        self._first_run()
+        self._fail_removes(False)
+        self.logger.on_train_begin()
+        self.logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.logger.viz.line.reset_mock()
+        self.logger.on_epoch_end(1, logs={"loss": 0.6, "val_loss": 0.9})
+        self.assertEqual(self._calls(), [("train", "append"), ("val", "remove")])
+        self.assertIn(("loss", "val"), self.logger._pending_removals)
+
+    def test_raising_removal_is_warned_and_kept_pending(self):
+        self._first_run()
+        self._fail_removes(RuntimeError("boom"))
+        self.logger.on_train_begin()
+        with self.assertWarns(UserWarning):
+            self.logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.assertIn(("loss", "val"), self.logger._pending_removals)
+
+    def test_pending_removal_is_dropped_when_epoch_zero_replaces_the_trace(self):
+        self._first_run()
+        self._fail_removes(False)
+        self.logger.on_train_begin()
+        self.logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.logger.viz.line.side_effect = lambda *a, **kw: Mock()
+        self.logger.viz.line.reset_mock()
+        self.logger.on_train_begin()
+        self.logger.on_epoch_end(0, logs={"loss": 0.5, "val_loss": 0.8})
+        self.assertEqual(self._calls(), [("train", "replace"), ("val", "replace")])
+        self.assertEqual(self.logger._pending_removals, set())
+
     def test_no_remove_sent_for_a_window_that_was_never_created(self):
         self.logger.viz.line.side_effect = lambda *a, **kw: False
         self.logger.on_epoch_end(0, logs={"loss": 0.9})
