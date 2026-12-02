@@ -31,3 +31,10 @@ try:
     __all__.append("VisdomLightningLogger")
 except ImportError:
     pass
+
+try:
+    from visdom.loggers.transformers import VisdomCallback
+
+    __all__.append("VisdomCallback")
+except ImportError:
+    pass
