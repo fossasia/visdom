@@ -6,6 +6,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+from enum import Enum
+import json
+import math
+from pathlib import PurePath
 import warnings
 
 try:
@@ -57,8 +61,16 @@ class VisdomLightningLogger(Logger):
     Lightning computes the norms with its own utility and they arrive
     through ``log_metrics`` like any other metric.
 
-    When training ends (success or failure) ``finalize`` saves the env on
-    the server so the run can be reloaded later.
+    When training ends (success or failure) ``finalize`` marks the
+    experiment ``"finished"`` or ``"failed"`` (when experiment tracking is
+    active) and saves the env on the server so the run can be reloaded
+    later.
+
+    Experiment tracking via Visdom's Experiments API (``viz.experiment``,
+    ``viz.log_metrics``, ``viz.finish_experiment``) is enabled by default
+    (``track_experiment=True``) so Lightning runs are queryable via
+    ``viz.search_experiments()`` / ``viz.compare_experiments()``. Pass
+    ``track_experiment=False`` to log only charts and properties panes.
 
     Multi-GPU: ``log_metrics``, ``log_hyperparams`` and ``finalize`` run
     on rank zero only. Use one logger instance per ``Trainer`` run. Not
@@ -78,8 +90,12 @@ class VisdomLightningLogger(Logger):
         trainer.fit(model, train_loader, val_loader)
     """
 
-    def __init__(self, viz, env=None):
+    def __init__(self, viz, env=None, track_experiment=True):
         super().__init__()
+        if not isinstance(track_experiment, bool):
+            raise TypeError(
+                "track_experiment must be a bool, got {!r}".format(track_experiment)
+            )
         self.viz = viz
         _viz_env = getattr(viz, "env", None)
         self.env = (
@@ -87,6 +103,9 @@ class VisdomLightningLogger(Logger):
             or (_viz_env if _viz_env and _viz_env != "main" else None)
             or "lightning_{}".format(datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
         )
+        self.track_experiment = track_experiment
+        self._tracking = track_experiment
+        self._experiment_started = False
         self._wins = {}
         self._hparam_win = None
         self._step = 0
@@ -103,6 +122,48 @@ class VisdomLightningLogger(Logger):
     @rank_zero_experiment
     def experiment(self):
         return self.viz
+
+    @staticmethod
+    def _check_experiment_reply(reply, action):
+        """Warn if the server rejected an experiment-tracking call."""
+        if reply is True:
+            return True
+        if not isinstance(reply, dict) or "env_id" not in reply:
+            warnings.warn(
+                "VisdomLightningLogger failed to {}: {}".format(action, reply)
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _sanitize_param_value(value):
+        """Convert a hyperparameter value into a JSON-safe scalar, or None."""
+        if value is None:
+            return None
+        if isinstance(value, Enum):
+            value = value.value
+        if isinstance(value, PurePath):
+            return str(value)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return value if math.isfinite(value) else None
+        if isinstance(value, str):
+            return value
+        item = getattr(value, "item", None)
+        if callable(item):
+            try:
+                return VisdomLightningLogger._sanitize_param_value(item())
+            except Exception:
+                return str(value)
+        if isinstance(value, (list, tuple, dict, set)):
+            try:
+                return json.dumps(value, default=str, sort_keys=True)
+            except TypeError:
+                return str(value)
+        return str(value)
 
     @staticmethod
     def _to_float(value):
@@ -146,6 +207,7 @@ class VisdomLightningLogger(Logger):
             except (TypeError, ValueError):
                 x = self._step
                 self._step += 1
+        numeric_logs = {}
         for key, value in metrics.items():
             if key == "epoch":
                 continue
@@ -155,12 +217,29 @@ class VisdomLightningLogger(Logger):
                     "VisdomLightningLogger skipping non-numeric metric {}".format(key)
                 )
                 continue
+            if math.isfinite(y):
+                numeric_logs[key] = y
             try:
                 self._plot(key, x, y)
             except Exception as e:
                 warnings.warn(
                     "VisdomLightningLogger failed to log {}: {}".format(key, e)
                 )
+        if self._tracking and numeric_logs:
+            try:
+                reply = self.viz.log_metrics(numeric_logs, step=x, env=self.env)
+                if self._check_experiment_reply(
+                    reply, "log step {} metrics to experiment tracking".format(x)
+                ):
+                    self._experiment_started = True
+                else:
+                    self._tracking = False
+            except Exception as e:
+                warnings.warn(
+                    "VisdomLightningLogger failed to log step {} metrics to "
+                    "experiment tracking: {}".format(x, e)
+                )
+                self._tracking = False
 
     @rank_zero_only
     def log_hyperparams(self, params, *args, **kwargs):
@@ -191,9 +270,39 @@ class VisdomLightningLogger(Logger):
             warnings.warn(
                 "VisdomLightningLogger failed to log hyperparameters: {}".format(e)
             )
+        if self._tracking:
+            sanitized = {
+                str(k): self._sanitize_param_value(v) for k, v in params.items()
+            }
+            try:
+                reply = self.viz.experiment(params=sanitized, env=self.env)
+                if self._check_experiment_reply(
+                    reply, "record hyperparameters to experiment tracking"
+                ):
+                    self._experiment_started = True
+                else:
+                    self._tracking = False
+            except Exception as e:
+                warnings.warn(
+                    "VisdomLightningLogger failed to record hyperparameters to "
+                    "experiment tracking: {}".format(e)
+                )
+                self._tracking = False
 
     @rank_zero_only
     def finalize(self, status):
+        if self._tracking and self._experiment_started:
+            exp_status = "finished" if status in ("success", "finished") else "failed"
+            try:
+                reply = self.viz.finish_experiment(status=exp_status, env=self.env)
+                self._check_experiment_reply(reply, "finish experiment tracking")
+            except Exception as e:
+                warnings.warn(
+                    "VisdomLightningLogger failed to finish experiment "
+                    "tracking: {}".format(e)
+                )
+            self._tracking = False
+            self._experiment_started = False
         try:
             self.viz.save([self.env])
         except Exception as e:

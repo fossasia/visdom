@@ -529,7 +529,7 @@ trainer.fit(model, train_loader, val_loader)
 
 Each metric key gets its own window — one key, one line chart, with no train/val name parsing. The `epoch` key Lightning mixes into the metrics dict is not plotted. How often the logger is called is controlled by Lightning (`Trainer(log_every_n_steps=...)` for step metrics, once per epoch for epoch metrics).
 
-Hyperparameters passed to `self.save_hyperparameters()` are rendered once as a properties pane via `viz.properties()`.
+Hyperparameters passed to `self.save_hyperparameters()` are rendered once as a properties pane via `viz.properties()` and recorded in the `ExperimentStore` alongside logged metrics so runs appear in [`vis.search_experiments`](#vissearch_experiments) / [`vis.compare_experiments`](#viscompare_experiments). On `finalize()`, the experiment is marked `finished` (on `"success"`) or `failed` and the environment is saved. Pass `track_experiment=False` to disable experiment tracking and log only charts and properties panes.
 
 **Gradient norms** come from Lightning, not the logger. Add to your `LightningModule` and they arrive through the logger like any other metric:
 
@@ -543,6 +543,7 @@ def on_before_optimizer_step(self, optimizer):
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
 - `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
+- `track_experiment`: record hyperparameters, metrics, and final run status in Visdom's `ExperimentStore` (default: `True`)
 
 **Note:** each call to `viz.line()` is a synchronous network request made on the thread Lightning calls from, so a very small `log_every_n_steps` with many metrics can stall training while it waits on the server.
 

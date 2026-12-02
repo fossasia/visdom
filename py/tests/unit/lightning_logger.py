@@ -15,11 +15,13 @@ Trainer or training loop. viz.line / viz.properties return a fresh handle
 per call so window bookkeeping can be asserted.
 """
 
-import unittest
-import warnings
+from enum import Enum
 from importlib.util import find_spec
+from pathlib import Path
 from types import SimpleNamespace
+import unittest
 from unittest.mock import Mock
+import warnings
 
 import pytest
 
@@ -35,6 +37,12 @@ def _mock_viz():
     viz = Mock()
     viz.line.side_effect = lambda *a, **kw: Mock()
     viz.properties.side_effect = lambda *a, **kw: Mock()
+    viz.experiment.side_effect = lambda *a, **kw: {"env_id": kw.get("env", "test")}
+    viz.log_metrics.side_effect = lambda *a, **kw: {"env_id": kw.get("env", "test")}
+    viz.finish_experiment.side_effect = lambda *a, **kw: {
+        "env_id": kw.get("env", "test"),
+        "status": kw.get("status", "finished"),
+    }
     return viz
 
 
@@ -64,6 +72,13 @@ class TestInit(unittest.TestCase):
         self.assertEqual(logger._wins, {})
         self.assertIsNone(logger._hparam_win)
         self.assertEqual(logger._step, 0)
+        self.assertTrue(logger.track_experiment)
+        self.assertTrue(logger._tracking)
+        self.assertFalse(logger._experiment_started)
+
+    def test_non_bool_track_experiment_raises(self):
+        with self.assertRaises(TypeError):
+            _logger(track_experiment="yes")
 
 
 class TestProperties(unittest.TestCase):
@@ -269,12 +284,120 @@ class TestFinalize(unittest.TestCase):
 
     def test_finalize_saves_the_env(self):
         self.logger.finalize("success")
+        self.viz.finish_experiment.assert_not_called()
         self.viz.save.assert_called_once_with(["run_x"])
 
     def test_finalize_failure_warns_instead_of_raising(self):
         self.viz.save.side_effect = RuntimeError("boom")
         with self.assertWarns(UserWarning):
             self.logger.finalize("failed")
+
+
+class _DummyEnum(Enum):
+    ADAM = "adam"
+
+
+class TestExperimentTracking(unittest.TestCase):
+    def setUp(self):
+        self.logger = _logger(env="exp_run")
+        self.viz = self.logger.viz
+
+    def test_hyperparams_and_metrics_record_experiment_and_finalize_finishes(self):
+        self.logger.log_hyperparams(
+            {
+                "lr": 1e-3,
+                "opt": _DummyEnum.ADAM,
+                "dir": Path("/tmp/ckpt"),
+                "layers": [64, 32],
+                "unused": None,
+            }
+        )
+        self.viz.experiment.assert_called_once_with(
+            params={
+                "lr": 1e-3,
+                "opt": "adam",
+                "dir": str(Path("/tmp/ckpt")),
+                "layers": "[64, 32]",
+                "unused": None,
+            },
+            env="exp_run",
+        )
+        self.logger.log_metrics({"epoch": 0, "loss": 0.5, "acc": 0.8}, step=3)
+        self.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.5, "acc": 0.8},
+            step=3,
+            env="exp_run",
+        )
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="exp_run"
+        )
+        self.viz.save.assert_called_once_with(["exp_run"])
+
+    def test_finalize_maps_non_success_status_to_failed(self):
+        self.logger.log_metrics({"loss": 0.5}, step=1)
+        self.logger.finalize("failed")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="failed", env="exp_run"
+        )
+
+    def test_track_experiment_false_skips_experiments_api(self):
+        logger = _logger(env="no_exp", track_experiment=False)
+        logger.log_hyperparams({"lr": 0.1})
+        logger.log_metrics({"loss": 0.5}, step=1)
+        logger.finalize("success")
+        logger.viz.experiment.assert_not_called()
+        logger.viz.log_metrics.assert_not_called()
+        logger.viz.finish_experiment.assert_not_called()
+        logger.viz.properties.assert_called_once()
+        logger.viz.line.assert_called_once()
+        logger.viz.save.assert_called_once_with(["no_exp"])
+
+    def test_offline_true_reply_keeps_tracking_active(self):
+        self.viz.experiment.side_effect = None
+        self.viz.experiment.return_value = True
+        self.viz.log_metrics.side_effect = None
+        self.viz.log_metrics.return_value = True
+        self.viz.finish_experiment.side_effect = None
+        self.viz.finish_experiment.return_value = True
+        self.logger.log_hyperparams({"lr": 0.1})
+        self.logger.log_metrics({"loss": 0.4}, step=2)
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_called_once()
+
+    def test_server_rejection_warns_and_disables_further_tracking(self):
+        self.viz.experiment.side_effect = None
+        self.viz.experiment.return_value = "readonly"
+        with self.assertWarns(UserWarning):
+            self.logger.log_hyperparams({"lr": 0.1})
+        self.assertFalse(self.logger._tracking)
+        self.logger.log_metrics({"loss": 0.4}, step=1)
+        self.logger.finalize("success")
+        self.viz.log_metrics.assert_not_called()
+        self.viz.finish_experiment.assert_not_called()
+
+    def test_experiment_exceptions_warn_without_raising(self):
+        self.viz.experiment.side_effect = RuntimeError("exp fail")
+        with self.assertWarns(UserWarning):
+            self.logger.log_hyperparams({"lr": 0.1})
+        self.assertFalse(self.logger._tracking)
+
+        logger2 = _logger(env="exp_run_2")
+        logger2.viz.log_metrics.side_effect = RuntimeError("metrics fail")
+        with self.assertWarns(UserWarning):
+            logger2.log_metrics({"loss": 0.5}, step=1)
+        self.assertFalse(logger2._tracking)
+
+        logger3 = _logger(env="exp_run_3")
+        logger3.log_metrics({"loss": 0.5}, step=1)
+        logger3.viz.finish_experiment.side_effect = RuntimeError("finish fail")
+        with self.assertWarns(UserWarning):
+            logger3.finalize("success")
+        logger3.viz.save.assert_called_once_with(["exp_run_3"])
+
+    def test_non_finite_metric_is_not_sent_to_experiment_log_metrics(self):
+        self.logger.log_metrics({"loss": float("nan")}, step=1)
+        self.viz.log_metrics.assert_not_called()
 
 
 if __name__ == "__main__":
