@@ -246,8 +246,16 @@ var PlotPane = (props) => {
       let new_x = content.layout.xaxis;
       let new_range_set = new_x !== undefined && new_x.autorange === false;
       if (old_x !== undefined && old_x.autorange === false && !new_range_set) {
-        // Take the old x axis layout if changed
-        content.layout.xaxis = old_x;
+        // Take the old x axis layout if changed while preserving new axis type
+        content.layout.xaxis =
+          new_x !== undefined && new_x.type !== undefined
+            ? {
+                ...old_x,
+                ...new_x,
+                autorange: old_x.autorange,
+                range: old_x.range,
+              }
+            : old_x;
       }
       let old_y = previousContent.layout.yaxis;
       let new_y = content.layout.yaxis;

@@ -32,6 +32,7 @@ import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
+from decimal import Decimal
 import numbers
 from urllib.parse import quote, urlparse, urlunparse
 import logging
@@ -5267,7 +5268,6 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
     def dual_axis_lines(self, X=None, Y1=None, Y2=None, opts=None, win=None, env=None):
         """
         This function will create a line plot using plotly with different Y-Axis.
@@ -5307,9 +5307,12 @@ class Visdom(object):
         if opts.get("xtype") is not None:
             assert isstr(opts.get("xtype")), "xtype should be a string"
 
-        X = np.asarray(X)
-        Y1 = np.asarray(Y1)
-        Y2 = np.asarray(Y2)
+        # Convert after preserving the raw sequence so mixed inputs like
+        # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
+        raw_X = X
+        X = np.asarray(_to_numpy(X))
+        Y1 = np.asarray(_to_numpy(Y1))
+        Y2 = np.asarray(_to_numpy(Y2))
 
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
@@ -5320,6 +5323,17 @@ class Visdom(object):
             # assertion below.
             X, Y1, Y2 = X.reshape(-1), Y1.reshape(-1), Y2.reshape(-1)
         assert X.ndim == 1, "values of X should be one-dimensional"
+
+        if isinstance(raw_X, (list, tuple)) and any(
+            isinstance(
+                row[0] if isinstance(row, (list, tuple)) else row,
+                (bool, np.bool_),
+            )
+            for row in raw_X
+        ):
+            raise TypeError(
+                "values of X must be numeric, datetime, or string categories"
+            )
 
         inferred_xtype = None
         if hasattr(X, "dtype") and np.issubdtype(X.dtype, np.number):
@@ -5344,13 +5358,13 @@ class Visdom(object):
             X = [str(val) for val in X]
             inferred_xtype = "category"
         elif all(
-            isinstance(val, (int, float, np.number))
+            isinstance(val, (numbers.Real, np.number, Decimal))
             and not isinstance(val, (bool, np.bool_))
             for val in X
         ):
             X = [float(val) for val in X]
         elif all(
-            isinstance(val, (str, int, float, np.number))
+            isinstance(val, (str, numbers.Real, np.number, Decimal))
             and not isinstance(val, (bool, np.bool_))
             for val in X
         ) and any(isinstance(val, str) for val in X):
