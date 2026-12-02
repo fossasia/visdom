@@ -109,6 +109,9 @@ class VisdomKerasLogger(Callback):
             raise TypeError("params must be a dict of {name: value}")
         self._params = params
         self._wins = {}
+        # Trace names ("train"/"val") drawn on each epoch window, so a new
+        # run can remove the ones its own epoch 0 does not redraw.
+        self._traces = {}
         self._step_wins = {}
         self._step = 0
 
@@ -152,6 +155,12 @@ class VisdomKerasLogger(Callback):
     def on_epoch_end(self, epoch, logs=None):
         if not logs:
             return
+        # Traces drawn by the previous run, before this epoch adds any.
+        stale = (
+            {name: set(traces) for name, traces in self._traces.items()}
+            if epoch == 0
+            else {}
+        )
         try:
             for key, value in logs.items():
                 if key.startswith("val_"):
@@ -160,6 +169,8 @@ class VisdomKerasLogger(Callback):
                 else:
                     win_name = key
                     trace_name = "train"
+                stale.get(win_name, set()).discard(trace_name)
+                self._traces.setdefault(win_name, set()).add(trace_name)
                 if win_name not in self._wins:
                     win = self.viz.line(
                         X=[epoch],
@@ -196,6 +207,23 @@ class VisdomKerasLogger(Callback):
                         name=trace_name,
                         update="append",
                     )
+            # A new run seeds only the traces logged at epoch 0. Remove the
+            # previous run's others (e.g. "val" under validation_freq > 1 or
+            # with no validation data) so its points are not shown alongside,
+            # or appended onto, this run's. A later append recreates them.
+            for win_name, traces in stale.items():
+                win = self._wins.get(win_name)
+                for trace_name in sorted(traces):
+                    if win:
+                        self.viz.line(
+                            X=None,
+                            Y=None,
+                            win=win,
+                            env=self.env,
+                            name=trace_name,
+                            update="remove",
+                        )
+                    self._traces[win_name].discard(trace_name)
         except Exception as e:
             warnings.warn(
                 "VisdomKerasLogger failed to log epoch {}: {}".format(epoch, e)
