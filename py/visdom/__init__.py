@@ -223,10 +223,6 @@ class _KeySession(requests.Session):
         super().rebuild_auth(prepared_request, response)
 
 
-def get_rand_id():
-    return str(hex(int(time.time() * 10000000))[2:])
-
-
 def isstr(s):
     return isinstance(s, (str,))
 
@@ -1682,7 +1678,7 @@ class Visdom(object):
             self.env_list.add(msg["eid"])
 
         if "win" in msg and msg["win"] is None and create:
-            msg["win"] = "window_" + get_rand_id()
+            msg["win"] = get_new_window_id()
 
         if not from_log:
             self._log(msg, endpoint)
