@@ -536,6 +536,7 @@ def test_send_to_sources_with_no_sources_does_not_encode():
         42.5,
         0,
         -1,
+        10**400,
         *(
             [np.int64(42), np.int32(10), np.float64(3.14), np.float32(2.5)]
             if np is not None
@@ -599,3 +600,11 @@ def test_resolve_win_key_symmetric_numeric_matching():
     if np is not None:
         assert _resolve_win_key(env_jsons, np.int64(42)) == "42"
         assert _resolve_win_key(env_jsons, np.float64(42.0)) == "42"
+
+
+def test_resolve_win_key_avoids_float_precision_aliasing():
+    env_jsons = {"9007199254740992": "even_pane", 9007199254740993: "odd_int_pane"}
+    assert _resolve_win_key(env_jsons, 9007199254740993) == 9007199254740993
+    assert _resolve_win_key(env_jsons, "9007199254740993") == 9007199254740993
+    assert _resolve_win_key(env_jsons, "9007199254740993.0") == 9007199254740993
+    assert _resolve_win_key(env_jsons, "1e10000000") == "1e10000000"
