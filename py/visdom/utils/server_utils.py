@@ -781,8 +781,8 @@ def update_window(p, args):
         and isinstance(content, dict)
         and isinstance(content.get("data"), list)
     )
-    if "legend" in opts and has_traces:
-        legend = opts["legend"]
+    legend = opts.get("legend")
+    if isinstance(legend, (list, tuple)) and has_traces:
         pdata = p["content"]["data"]
         name = args.get("name")
         if name is not None:
