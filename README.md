@@ -1493,6 +1493,7 @@ The following `opts` are supported:
 - `opts.bottom` :  Set the bottom margin of the plot
 - `opts.right` :  Set the right margin of the plot
 - `opts.left` :  Set the left margin of the plot
+- `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`). Inferred automatically when `X` contains datetime (`'date'`) or string/categorical (`'category'`) values.
 
 This is the image of the output:
 <p align="center"><img align="center" src="https://user-images.githubusercontent.com/19650074/198822367-666cc42e-4354-4a7a-8dd3-d8ff143f885d.gif" width="400" /></p>

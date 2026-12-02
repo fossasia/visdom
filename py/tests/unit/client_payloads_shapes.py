@@ -20,6 +20,8 @@ on an ``offline_client`` — no server, no I/O, no sockets.
 """
 
 import datetime
+from decimal import Decimal
+from fractions import Fraction
 import math
 
 import numpy as np
@@ -729,3 +731,64 @@ def test_dual_axis_lines_accepts_object_array_of_numbers(capture_send):
     )
     assert sent["payload"]["data"][0]["x"] == [1.0, 2.0]
     assert "xaxis" not in sent["payload"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "bad_x",
+    [
+        [1, True],
+        ["Jan", True],
+        [[1], [True]],
+    ],
+)
+def test_dual_axis_lines_rejects_booleans_in_lists(capture_send, bad_x):
+    y1 = (
+        np.array([[10.0], [20.0]])
+        if isinstance(bad_x[0], list)
+        else np.array([10.0, 20.0])
+    )
+    y2 = (
+        np.array([[100.0], [200.0]])
+        if isinstance(bad_x[0], list)
+        else np.array([100.0, 200.0])
+    )
+    with pytest.raises(TypeError, match="numeric, datetime, or string categories"):
+        capture_send(lambda vis: vis.dual_axis_lines(X=bad_x, Y1=y1, Y2=y2))
+
+
+@pytest.mark.parametrize(
+    "x_values",
+    [
+        [Decimal("1.5"), Fraction(5, 2)],
+        np.array([Decimal("1.5"), Fraction(5, 2)], dtype=object),
+    ],
+)
+def test_dual_axis_lines_accepts_decimal_and_fraction_x(capture_send, x_values):
+    sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=x_values,
+            Y1=[10.0, 20.0],
+            Y2=[100.0, 200.0],
+        )
+    )
+    assert sent["payload"]["data"][0]["x"] == [1.5, 2.5]
+    assert "xaxis" not in sent["payload"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "x_values",
+    [
+        ["Jan", Decimal("2.5")],
+        np.array(["Jan", Decimal("2.5")], dtype=object),
+    ],
+)
+def test_dual_axis_lines_accepts_decimal_in_mixed_categories(capture_send, x_values):
+    sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=x_values,
+            Y1=[10.0, 20.0],
+            Y2=[100.0, 200.0],
+        )
+    )
+    assert sent["payload"]["data"][0]["x"] == ["Jan", "2.5"]
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
