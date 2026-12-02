@@ -114,6 +114,22 @@ class TestAfterIteration(unittest.TestCase):
             with self.assertWarns(UserWarning):
                 self.logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
 
+    def test_failed_window_creation_is_not_tracked(self):
+        with patch.object(self.viz, "line", return_value=False):
+            self.logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+        self.assertNotIn("rmse", self.logger._wins)
+
+    def test_window_is_created_again_once_the_server_recovers(self):
+        with patch.object(self.viz, "line", return_value=False):
+            self.logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+        sent = _capture(
+            self.viz,
+            lambda: self.logger.after_iteration(None, 1, {"train": {"rmse": [0.4]}}),
+        )
+        self.assertEqual(sent["endpoint"], "events")
+        self.assertIsNone(sent["payload"].get("win"))
+        self.assertEqual(self.logger._wins["rmse"], "win1")
+
 
 class TestAfterTraining(unittest.TestCase):
     def setUp(self):
@@ -144,6 +160,21 @@ class TestAfterTraining(unittest.TestCase):
         model = Mock(best_iteration=None, best_score=None)
         result = self.logger.after_training(model)
         self.assertIs(result, model)
+
+    def test_failed_summary_creation_is_not_tracked(self):
+        model = Mock(best_iteration=1, best_score=0.5)
+        with patch.object(self.viz, "text", return_value=False):
+            self.logger.after_training(model)
+        self.assertNotIn("__summary__", self.logger._wins)
+
+    def test_summary_window_is_created_again_once_the_server_recovers(self):
+        model = Mock(best_iteration=1, best_score=0.5)
+        with patch.object(self.viz, "text", return_value=False):
+            self.logger.after_training(model)
+        sent = _capture(self.viz, lambda: self.logger.after_training(model))
+        self.assertEqual(sent["endpoint"], "events")
+        self.assertIsNone(sent["payload"].get("win"))
+        self.assertEqual(self.logger._wins["__summary__"], "win1")
 
 
 class TestAutolog(unittest.TestCase):
