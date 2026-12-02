@@ -17,6 +17,7 @@ import importlib
 import json
 import math
 import numbers
+import threading
 import uuid
 import warnings
 import os
@@ -24,16 +25,25 @@ import os
 import numpy as np
 
 _seen_warnings = set()
+_seen_warnings_lock = threading.Lock()
 
 
 def warn_once(msg, warningtype=None):
     """
-    Raise a warning, but only once.
+    Raise a warning, but only once. Safe to call from any thread: the
+    decision of whether a message is new is made while holding a lock, so
+    two threads racing on the same message cannot both warn.
     :param str msg: Message to display
     :param Warning warningtype: Type of warning, e.g. DeprecationWarning
     """
-    if msg not in _seen_warnings:
-        _seen_warnings.add(msg)
+    with _seen_warnings_lock:
+        first_time = msg not in _seen_warnings
+        if first_time:
+            _seen_warnings.add(msg)
+    if first_time:
+        # Warned outside the lock: the warnings machinery may run arbitrary
+        # filter callbacks, and holding the lock through it would serialize
+        # every thread that warns on that machinery.
         warnings.warn(msg, warningtype, stacklevel=2)
 
 

@@ -24,6 +24,7 @@ import io
 import json
 import math
 import os
+import threading
 import uuid
 import warnings
 
@@ -493,6 +494,60 @@ def test_warn_once_honours_the_warning_type():
     """The requested category reaches the warnings machinery."""
     with pytest.warns(DeprecationWarning, match="going away"):
         warn_once("going away", DeprecationWarning)
+
+
+class _RendezvousSet(set):
+    """A seen-set whose membership test waits until its friends arrive.
+
+    The answer is read *before* parking, then returned after the barrier
+    releases — otherwise the thread that resumes first could add the
+    message and the others would evaluate against a set that already
+    holds it, quietly hiding the race. As written, every caller holds an
+    answer decided when it walked in, and parks before any of them can
+    proceed to the add, so concurrent callers collide on the same
+    "never seen" result deterministically.
+    """
+
+    def __init__(self, parties):
+        super().__init__()
+        self._barrier = threading.Barrier(parties)
+
+    def __contains__(self, item):
+        result = set.__contains__(self, item)
+        try:
+            self._barrier.wait(timeout=0.5)
+        except threading.BrokenBarrierError:
+            # Only one thread at a time is inside the check when the
+            # decision is made under a lock: nobody comes to meet it,
+            # the barrier breaks, and the caller proceeds alone.
+            pass
+        return result
+
+
+def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
+    """Concurrent first calls with the same message warn exactly once.
+
+    The check-then-add on the module set used to be unlocked, so two
+    threads could each decide the same message was new and both warn.
+    """
+    thread_count = 4
+    monkeypatch.setattr(shared_utils, "_seen_warnings", _RendezvousSet(thread_count))
+    start = threading.Event()
+
+    def racer():
+        start.wait()
+        warn_once("raced message")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        workers = [threading.Thread(target=racer) for _ in range(thread_count)]
+        for worker in workers:
+            worker.start()
+        start.set()
+        for worker in workers:
+            worker.join()
+
+    assert len(caught) == 1
 
 
 def test_reset_fixture_isolates_a_message_part_one():
