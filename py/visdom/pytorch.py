@@ -6,6 +6,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+import math
 import warnings
 
 from visdom.utils import rank_utils
@@ -76,6 +77,7 @@ class VisdomLogger:
             raise ValueError("log_every must be >= 1, got {}".format(log_every))
         self._params = params
         self._tracking = params is not None
+        self._metric_tracking = params is not None
         self._wins = {}
         self._step = {}
         self._counter = {}
@@ -111,17 +113,20 @@ class VisdomLogger:
 
     def __enter__(self):
         self._tracking = self._params is not None and self._is_main
+        self._metric_tracking = self._tracking
         if self._tracking:
             try:
                 reply = self.viz.experiment(params=self._params, env=self.env)
                 self._tracking = self._check_experiment_reply(
                     reply, "start experiment tracking"
                 )
+                self._metric_tracking = self._tracking
             except Exception as e:
                 warnings.warn(
                     "VisdomLogger failed to start experiment tracking: {}".format(e)
                 )
                 self._tracking = False
+                self._metric_tracking = False
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -138,6 +143,8 @@ class VisdomLogger:
                 warnings.warn(
                     "VisdomLogger failed to finish experiment tracking: {}".format(e)
                 )
+            self._tracking = False
+            self._metric_tracking = False
         return False
 
     def _plot(self, name, x_val, value, xlabel):
@@ -160,11 +167,18 @@ class VisdomLogger:
                     env=self.env,
                     update="append",
                 )
-            if self._tracking:
-                reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
-                self._check_experiment_reply(reply, "log metric {!r}".format(name))
         except Exception as e:
             warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
+        if self._metric_tracking and math.isfinite(value):
+            try:
+                reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
+                if not self._check_experiment_reply(
+                    reply, "log metric {!r}".format(name)
+                ):
+                    self._metric_tracking = False
+            except Exception as e:
+                warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
+                self._metric_tracking = False
         return bool(win)
 
     def log(self, name, value, x=None, xlabel="epoch"):
@@ -194,7 +208,7 @@ class VisdomLogger:
 
         if hasattr(value, "item"):
             value = value.item()
-        if not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(
                 "value must be a number, got {!r}".format(type(value).__name__)
             )
