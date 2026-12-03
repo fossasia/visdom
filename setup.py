@@ -78,7 +78,7 @@ setup(
     include_package_data=True,
     zip_safe=False,
     install_requires=requirements,
-    extras_require={"mcp": ["mcp>=1.15,<2"]},
+    extras_require={"mcp": ["mcp>=1.22,<2"]},
     entry_points={
         "console_scripts": [
             "visdom=visdom.server.run_server:download_scripts_and_run",

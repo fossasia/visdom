@@ -1746,8 +1746,9 @@ connection reads one configured server and workspace.
   Select a window and trace index to page through its x/y coordinates.
 
 List and history calls return `next_offset` when another page is available.
-The first call checks server compatibility. Tool discovery and idle connections
-generate no Visdom requests.
+The first call checks server compatibility. Each hosted result confirms the
+workspace that served it. Tool discovery and idle connections generate no
+Visdom requests.
 
 #### vis.experiment
 

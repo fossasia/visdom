@@ -1,16 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2017-present, The Visdom Authors
 
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 
+from integration import auth
 from integration.workspace_routing import Gateway, with_gateway
 from testutils.http import VisdomHTTPTestCase
 from visdom.experiments import ExperimentStore
+from visdom.mcp.reader import Reader, ReaderError
 
 pytestmark = pytest.mark.integration
+
+
+class TestStandaloneRead(auth.LoginTestCase):
+    def test_keyed_read_requires_workspace_routing(self):
+        response = self.fetch(
+            "/env_state",
+            method="POST",
+            body='{"view":"summary"}',
+            headers={
+                **self.session_headers(),
+                "X-Visdom-Workspace": "alpha",
+                "X-API-KEY": "viewer",
+            },
+        )
+        assert response.code == 403 and b"environments" not in response.body
+
+    def test_cookie_authentication_on_a_real_server(self):
+        async def exercise():
+            for password in ("incorrect", auth.PASSWORD):
+                reader = Reader(
+                    self.get_url("/"), username=auth.USERNAME, password=password
+                )
+                try:
+                    if password == auth.PASSWORD:
+                        reply = await asyncio.to_thread(reader.read, "env_state", {})
+                        assert "main" in reply["environments"]
+                    else:
+                        with pytest.raises(ReaderError, match="username or password"):
+                            await asyncio.to_thread(reader.read, "env_state", {})
+                finally:
+                    reader.close()
+
+        self.io_loop.run_sync(exercise, timeout=10)
 
 
 class TestWorkspaceReads(VisdomHTTPTestCase):
@@ -161,3 +197,180 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
             )
             == 1
         )
+
+    def test_reads_an_evicted_plot_without_rewriting_the_file(self):
+        from visdom.utils.server_utils import LazyEnvData
+
+        space = self._app.workspace_env_manager.space("ws-a")
+        env = {
+            "jsons": {"line": {"type": "plot", "content": {"data": [{"y": [4, 2]}]}}},
+            "reload": {},
+        }
+        space.storage.save_env("saved", env)
+        lazy = LazyEnvData(space.storage, "saved")
+        space.state["saved"] = lazy
+        lazy.prime(env)
+        lazy.unload()
+        file = Path(space.storage.env_path) / "saved.json"
+        modified = file.stat().st_mtime_ns
+        points = self.read(
+            "/env_state",
+            {"view": "summary", "eid": "saved", "win": "line", "trace_index": 0},
+        )
+        assert [p["y"] for p in points["points"]] == [4, 2]
+        assert lazy.is_loaded
+        assert file.stat().st_mtime_ns == modified
+
+    def test_plot_metadata_survives_unreadable_traces(self):
+        space = self._app.workspace_env_manager.space("ws-a")
+        space.state["charts"] = {
+            "jsons": {
+                "empty": {"type": "plot", "content": None},
+                "mixed": {
+                    "type": "plot",
+                    "content": {
+                        "data": [None, {"name": "line", "x": {"legacy": 0}, "y": [3]}]
+                    },
+                },
+            },
+            "reload": {},
+        }
+
+        def inspect(win, **args):
+            return self.read(
+                "/env_state", {"view": "summary", "eid": "charts", "win": win, **args}
+            )
+
+        assert inspect("empty")["traces"] == []
+        assert [trace["index"] for trace in inspect("mixed")["traces"]] == [0, 1]
+        assert inspect("mixed", trace_index=1)["points"] == [{"x": None, "y": 3}]
+        self.read(
+            "/env_state",
+            {"view": "summary", "eid": "charts", "win": "mixed", "trace_index": 0},
+            status=400,
+        )
+
+    def test_limits_and_errors_on_the_wire(self):
+        storage = self._app.workspace_env_manager.workspace_storage("ws-a")
+        store = ExperimentStore(storage)
+        store.log_experiment("large", params={"large": "Ω" * 66000})
+        store.log_metric("large", "loss", 1.0, step=1)
+        self.read(
+            "/experiments/compare",
+            {"view": "summary", "env_ids": ["large", "absent"]},
+            status=404,
+        )
+        self.read(
+            "/experiments/compare",
+            {"view": "summary", "env_ids": ["large"]},
+            status=422,
+        )
+        self.read("/experiments/search", {"view": "summary", "limit": 51}, status=400)
+        self.read(
+            "/experiments/history",
+            {"eid": "large", "metric": "loss", "limit": 501},
+            status=400,
+        )
+        self.read(
+            "/experiments/history", {"eid": "large", "metric": "missing"}, status=404
+        )
+
+    def test_counts_samples_for_3d_scatter_and_histograms(self):
+        space = self._app.workspace_env_manager.space("ws-a")
+        traces = [
+            {"type": "scatter3d", "x": [1, 2], "y": [3, 4], "z": [5, 6]},
+            {"type": "histogram", "x": [1, 2, 3]},
+            {"type": "surface", "z": [[1, 2]]},
+        ]
+        space.state["panes"] = {
+            "jsons": {"w": {"type": "plot", "content": {"data": traces}}},
+            "reload": {},
+        }
+        response = self.read(
+            "/env_state", {"view": "summary", "eid": "panes", "win": "w"}
+        )
+        assert [r["point_count"] for r in response["traces"]] == [2, 3, None]
+
+    def test_unreadable_saved_plot_is_distinct_from_an_empty_plot(self):
+        manager = self._app.workspace_env_manager
+        storage = manager.workspace_storage("ws-a")
+        storage.save_env("empty", {"jsons": {}, "reload": {}})
+        directory = Path(storage.env_path)
+        (directory / "damaged.json").write_text("incomplete")
+        (directory / "bad-panes.json").write_text('{"jsons":[],"reload":{}}')
+        for loaded in (False, True):
+            if loaded:
+                manager.space("ws-a")
+            assert (
+                self.read("/env_state", {"view": "summary", "eid": "empty"})["windows"]
+                == []
+            )
+            for eid in ("damaged", "bad-panes"):
+                self.read("/env_state", {"view": "summary", "eid": eid}, status=400)
+
+    def test_first_read_can_overlap_an_ordinary_write(self):
+        from threading import Event
+        from unittest.mock import patch
+        from visdom.server.handlers import compact_reads
+
+        started, release = Event(), Event()
+        manager = self._app.workspace_env_manager
+        open_space = manager.space
+        read_env = compact_reads._saved_environment
+
+        async def exercise():
+            writer_bound = asyncio.Event()
+
+            def slow_read(*args):
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("The ordinary writer did not start")
+                return read_env(*args)
+
+            def writer_space(*args, **kwargs):
+                space = open_space(*args, **kwargs)
+                writer_bound.set()
+                return space
+
+            def post(path, key, body):
+                return self.http_client.fetch(
+                    self.get_url(path),
+                    method="POST",
+                    body=json.dumps(body),
+                    headers={"X-API-KEY": key, "X-Visdom-Workspace": "alpha"},
+                )
+
+            with patch.object(
+                compact_reads, "_saved_environment", slow_read
+            ), patch.object(manager, "space", writer_space):
+                reader = post("/env_state", "key-v", {"view": "summary"})
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    writer = post(
+                        "/experiments/log", "key-a", {"eid": "new", "name": "new"}
+                    )
+                    await asyncio.wait_for(writer_bound.wait(), 5)
+                finally:
+                    release.set()
+                await asyncio.gather(reader, writer)
+
+        self.io_loop.run_sync(exercise, timeout=12)
+        result = self.read("/experiments/search", {"view": "summary"})
+        assert [run["env_id"] for run in result["runs"]] == ["new"]
+
+    def test_loaded_workspace_includes_new_disk_only_dashboards(self):
+        space = self._app.workspace_env_manager.space("ws-a")
+        space.storage.save_env(
+            "added", {"jsons": {"disk": {"type": "text"}}, "reload": {}}
+        )
+        listing = {"view": "summary"}
+        details = {**listing, "eid": "added"}
+        assert "added" in self.read("/env_state", listing)["environments"]
+        assert self.read("/env_state", details)["windows"][0]["win"] == "disk"
+        assert "added" not in space.state
+        space.deleting_envs["added"] = 1
+        assert "added" not in self.read("/env_state", listing)["environments"]
+        self.read("/env_state", details, status=404)
+        space.deleting_envs.clear()
+        space.state["added"] = {"jsons": {"live": {"type": "text"}}, "reload": {}}
+        assert self.read("/env_state", details)["windows"][0]["win"] == "live"

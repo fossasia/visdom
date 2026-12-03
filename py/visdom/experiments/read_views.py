@@ -13,6 +13,8 @@ from visdom.utils.shared_utils import NanSafeEncoder
 
 
 MAX_BYTES = 64 * 1024
+VERSION_HEADER = "X-Visdom-Read-Version"
+VERSION = "1"
 ROW_DEFAULT, ROW_MAX = 20, 50
 POINT_DEFAULT, POINT_MAX = 100, 500
 
@@ -91,13 +93,13 @@ def detail(run):
     latest = {}
     for sample in _observations(run):
         if sample.get("key") is not None:
-            latest[sample["key"]] = _evidence(sample)
+            latest[sample["key"]] = sample
     return {
         **_identity(run),
         "description": run.description,
         "params": {p.key: p.value for p in run.params},
         "tags": {t.key: t.value for t in run.tags},
-        "metrics": latest,
+        "metrics": {key: _evidence(sample) for key, sample in latest.items()},
     }
 
 

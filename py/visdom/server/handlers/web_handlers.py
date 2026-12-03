@@ -66,6 +66,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
 )
 from visdom.server import internal, metrics
+from visdom.experiments.read_views import VERSION_HEADER, VERSION
 from visdom.server.handlers import compact_reads
 from visdom.server.handlers.compact_reads import (
     CompactReadHandler,
@@ -2171,7 +2172,7 @@ class TagsHandler(BaseHandler):
 
 class HealthHandler(BaseHandler):
     def get(self):
-        self.set_header("X-Visdom-Read-Version", "1")
+        self.set_header(VERSION_HEADER, VERSION)
         self.write({"status": "ok"})
 
 

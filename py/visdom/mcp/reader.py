@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import requests
 
 from visdom import _is_loopback, _KeySession
-from visdom.experiments.read_views import MAX_BYTES
+from visdom.experiments.read_views import MAX_BYTES, VERSION, VERSION_HEADER
 
 
 class ReaderError(RuntimeError):
@@ -68,6 +68,7 @@ class Reader:
         ):
             raise ValueError("Credentials require HTTPS outside loopback")
         self.base = url.rstrip("/") + "/"
+        self.workspace = workspace
         self.session = _KeySession()
         if api_key:
             self.session.headers.update(
@@ -99,6 +100,8 @@ class Reader:
             raise ReaderError(
                 "Visdom returned a redirect. Check the configured base URL."
             )
+        if code == 400 and stage == "login":
+            raise ReaderError("Visdom refused the username or password.")
         if code in (401, 403):
             raise ReaderError(
                 f"Visdom HTTP {code}. Check credentials and workspace access."
@@ -125,17 +128,17 @@ class Reader:
         raise ReaderError(f"Visdom HTTP {code} during {stage}")
 
     def _prepare(self):
+        with self.session.get(self.base + "health", **self.options) as response:
+            self._check(response, "health")
+            if response.headers.get(VERSION_HEADER) != VERSION:
+                raise ReaderError(
+                    "Please upgrade the configured Visdom server to a version with compact reads"
+                )
         if self.username:
             with self.session.login(
                 self.base, self.username, self.password_hash, **self.options
             ) as response:
                 self._check(response, "login")
-        with self.session.get(self.base + "health", **self.options) as response:
-            self._check(response, "health")
-            if response.headers.get("X-Visdom-Read-Version") != "1":
-                raise ReaderError(
-                    "Please upgrade the configured Visdom server to a version with compact reads"
-                )
         self.ready = True
 
     def read(self, route, arguments):
@@ -151,6 +154,17 @@ class Reader:
                     **self.options,
                 ) as response:
                     self._check(response, "read")
+                    if response.headers.get(VERSION_HEADER) != VERSION:
+                        raise ReaderError(
+                            "Visdom did not confirm a compact read. Check the server version."
+                        )
+                    if (
+                        self.workspace
+                        and response.headers.get("X-Visdom-Workspace") != self.workspace
+                    ):
+                        raise ReaderError(
+                            "Visdom did not confirm the configured workspace."
+                        )
                     body = bytearray()
                     for chunk in response.iter_content(16384):
                         if len(body) + len(chunk) > MAX_BYTES:

@@ -16,6 +16,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     escape_eid,
     run_on_storage_executor,
+    watch_env_deletes,
 )
 
 
@@ -100,15 +101,44 @@ def history(storage, args):
 
 
 def _window(win, pane):
+    if not isinstance(pane, dict):
+        return {"win": win, "title": "", "type": None}
     return {"win": win, "title": pane.get("title", ""), "type": pane.get("type")}
 
 
 def _trace_points(trace):
+    if not isinstance(trace, dict):
+        return None
     values = trace.get("y")
     if trace.get("type", "scatter") in ("scatter", "scattergl", "bar") and isinstance(
         values, list
     ):
         return values
+    return None
+
+
+def _point_count(trace):
+    if not isinstance(trace, dict):
+        return None
+    kind = trace.get("type", "scatter")
+    if kind in (
+        "scatter",
+        "scattergl",
+        "scatter3d",
+        "bar",
+        "histogram",
+        "box",
+        "violin",
+    ):
+        axes = ("y", "x", "z")
+    elif kind in ("pie", "sunburst", "treemap", "funnelarea", "icicle"):
+        axes = ("values", "labels")
+    else:
+        return None
+    for axis in axes:
+        values = trace.get(axis)
+        if isinstance(values, list):
+            return len(values)
     return None
 
 
@@ -127,7 +157,9 @@ def _environment_view(ids, env, args):
         )
     if env is None:
         raise KeyError("Environment not found")
-    panes = env.get("jsons", {})
+    panes = env.get("jsons")
+    if not isinstance(panes, dict):
+        raise ValueError("Invalid environment window data")
     if win is None:
         keys = sorted(panes)
         rows = (_window(key, panes[key]) for key in keys[offset : offset + limit])
@@ -135,26 +167,30 @@ def _environment_view(ids, env, args):
     if win not in panes:
         raise KeyError("Window not found")
     pane = panes[win]
-    traces = (
-        pane.get("content", {}).get("data", []) if pane.get("type") == "plot" else []
-    )
+    window = _window(win, pane)
+    content = pane.get("content") if window["type"] == "plot" else None
+    traces = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(traces, list):
+        traces = []
     if index is None:
         rows = (
             {
                 "index": i,
-                "name": trace.get("name"),
-                "point_count": len(_trace_points(trace) or []),
+                "name": trace.get("name") if isinstance(trace, dict) else None,
+                "point_count": _point_count(trace),
             }
             for i, trace in enumerate(traces[offset : offset + limit], offset)
         )
-        return views.page("traces", rows, len(traces), offset, **_window(win, pane))
+        return views.page("traces", rows, len(traces), offset, **window)
     if index >= len(traces):
         raise KeyError("Trace not found")
     trace = traces[index]
     ys = _trace_points(trace)
     if ys is None:
         raise ValueError("Trace does not contain a numeric curve")
-    xs = trace.get("x") or []
+    xs = trace.get("x")
+    if not isinstance(xs, list):
+        xs = []
     rows = []
     for i in range(offset, min(offset + limit, len(ys))):
         value = ys[i]
@@ -164,13 +200,17 @@ def _environment_view(ids, env, args):
     return views.page("points", rows, len(ys), offset)
 
 
+def _load_saved_environment(storage, eid):
+    env = storage.load_env(eid)
+    if not env and not storage.env_exists(eid):
+        return None
+    return env
+
+
 def _saved_environment(storage, eid, args):
     if eid is None:
         return _environment_view(storage.list_envs(), None, args)
-    env = storage.load_env(eid)
-    if not env and not storage.env_exists(eid):
-        raise KeyError("Environment not found")
-    return _environment_view(None, env, args)
+    return _environment_view(None, _load_saved_environment(storage, eid), args)
 
 
 class CompactReadHandler(BaseHandler):
@@ -183,13 +223,31 @@ class CompactReadHandler(BaseHandler):
     def arguments(self):
         return decode_body(self.request.body)
 
-    def bind_workspace(self, workspace_id, slug=None):
-        compact = self.request.method == "POST" and (
+    @property
+    def is_compact(self):
+        return self.request.method == "POST" and (
             self.always_compact or self.arguments.get("view") == "summary"
         )
-        if not compact:
+
+    async def prepare(self):
+        await super().prepare()
+        if (
+            not self._finished
+            and self.workspace_id is None
+            and self.request.headers.get("X-Visdom-Workspace")
+            and self.is_compact
+        ):
+            self.set_status(403)
+            self.finish(
+                {"error": "This server could not resolve the requested workspace."}
+            )
+
+    def bind_workspace(self, workspace_id, slug=None):
+        if not self.is_compact:
             return super().bind_workspace(workspace_id, slug)
         manager = self.workspace_env_manager
+        if manager is None:
+            raise tornado.web.HTTPError(403, reason="Workspace storage is unavailable")
         self.workspace_id = workspace_id
         loaded = manager.loaded_space(workspace_id)
         if loaded is None:
@@ -211,7 +269,18 @@ class CompactReadHandler(BaseHandler):
                 self, _saved_environment, self.cold_storage, eid, self.arguments
             )
         if eid is None:
-            return _environment_view(self.state.keys(), None, self.arguments)
+            saved = await run_on_storage_executor(self, self.storage.list_envs)
+            ids = (set(saved) | self.state.keys()) - self.deleting_envs.keys()
+            return _environment_view(ids, None, self.arguments)
+        if eid not in self.state:
+            with watch_env_deletes(self, eid) as watch:
+                env = await run_on_storage_executor(
+                    self, _load_saved_environment, self.storage, eid
+                )
+            if watch.deleted:
+                raise KeyError("Environment not found")
+            if eid not in self.state:
+                return _environment_view(None, env, self.arguments)
         env = await ensure_env_loaded(self, eid)
         return _environment_view(None, env, self.arguments)
 
@@ -228,6 +297,9 @@ class CompactReadHandler(BaseHandler):
             self.set_status(400)
             self.write_json({"error": str(error)})
         else:
+            self.set_header(views.VERSION_HEADER, views.VERSION)
+            if self.workspace_slug is not None:
+                self.set_header("X-Visdom-Workspace", self.workspace_slug)
             self.set_header("Content-Type", "application/json; charset=UTF-8")
             self.set_header("X-Content-Type-Options", "nosniff")
             self.finish(views.encode(result))

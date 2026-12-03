@@ -344,6 +344,9 @@ paths:
       responses:
         "200":
           description: Environment IDs, a pane map, or a compact page.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
           content:
             application/json:
               schema:
@@ -575,6 +578,9 @@ paths:
       responses:
         "200":
           description: The matching page of experiments.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
           content:
             application/json:
               schema:
@@ -670,6 +676,9 @@ paths:
       responses:
         "200":
           description: The comparison of the selected experiments.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
           content:
             application/json:
               schema:
@@ -726,6 +735,9 @@ paths:
       responses:
         "200":
           description: Samples and a cursor within the selected metric.
+          headers:
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
+            X-Visdom-Workspace: {$ref: "#/components/headers/ReadWorkspace"}
           content:
             application/json:
               schema:
@@ -1268,9 +1280,7 @@ paths:
         "200":
           description: Server is healthy.
           headers:
-            X-Visdom-Read-Version:
-              description: Version of the compact read endpoints.
-              schema: {type: string, const: "1"}
+            X-Visdom-Read-Version: {$ref: "#/components/headers/CompactReadVersion"}
           content:
             application/json:
               schema:
@@ -1491,6 +1501,13 @@ paths:
                 $ref: "#/components/schemas/SocketWrapResponse"
 
 components:
+  headers:
+    CompactReadVersion:
+      description: Advertised on health checks and successful compact reads.
+      schema: {type: string, const: "1"}
+    ReadWorkspace:
+      description: Resolved workspace slug on a successful workspace-scoped compact read.
+      schema: {type: string}
   securitySchemes:
     cookieAuth:
       type: apiKey

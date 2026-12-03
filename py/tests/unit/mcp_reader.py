@@ -32,12 +32,16 @@ class Recorded(requests.adapters.BaseAdapter):
         pass
 
 
-OK = (200, {"X-Visdom-Read-Version": "1"}, {"status": "ok"})
+VERSION = {"X-Visdom-Read-Version": "1"}
+OK = (200, VERSION, {"status": "ok"})
 
 
 def test_discovery_is_lazy_and_hosted_requests_keep_scope():
     reader = Reader("https://example.test/vis/", api_key="key", workspace="alpha")
-    wire = Recorded([OK, (200, {}, {"runs": []}), (200, {}, {"environments": []})])
+    scope = {**VERSION, "X-Visdom-Workspace": "alpha"}
+    wire = Recorded(
+        [OK, (200, scope, {"runs": []}), (200, scope, {"environments": []})]
+    )
     reader.session.mount("https://", wire)
     assert wire.calls == []
     reader.read("experiments/search", {})
@@ -77,15 +81,25 @@ def test_cookie_login_uses_existing_password_format():
     reader = Reader(
         "http://localhost:8097/vis/", username="tester", password="local-pass"
     )
-    wire = Recorded([(200, {}, {}), OK, (404, {}, {"error": "Run not found"})])
+    wire = Recorded([OK, (200, {}, {}), (404, {}, {"error": "Run not found"})])
     reader.session.mount("http://", wire)
     with pytest.raises(ReaderError, match="404"):
         reader.read("experiments/history", {"eid": "no", "metric": "loss"})
-    assert json.loads(wire.calls[0].body) == {
+    assert wire.calls[0].method == "GET" and wire.calls[0].url.endswith("/health")
+    assert json.loads(wire.calls[1].body) == {
         "username": "tester",
         "password": hashlib.sha256(b"local-pass").hexdigest(),
     }
-    assert wire.calls[0].url == "http://localhost:8097/vis/"
+    assert wire.calls[1].url == "http://localhost:8097/vis/"
+
+
+def test_rejected_password_returns_a_login_error():
+    reader = Reader("http://localhost", username="tester", password="incorrect")
+    wire = Recorded([OK, (400, {}, {})])
+    reader.session.mount("http://", wire)
+    with pytest.raises(ReaderError, match="username or password"):
+        reader.read("env_state", {})
+    assert len(wire.calls) == 2
 
 
 @pytest.mark.parametrize(
@@ -114,7 +128,7 @@ def test_size_errors_and_scope_refusals_are_reported():
             OK,
             (422, {}, {"error": "result_too_large"}),
             (403, {}, {}),
-            (200, {}, {"rows": ["x" * 68000]}),
+            (200, {**VERSION, "X-Visdom-Workspace": "w"}, {"rows": ["x" * 68000]}),
         ]
     )
     reader.session.mount("https://", wire)
@@ -122,3 +136,23 @@ def test_size_errors_and_scope_refusals_are_reported():
         with pytest.raises(ReaderError, match=message):
             reader.read("experiments/compare", {"env_ids": ["a", "b"]})
     assert all(request.headers["X-Visdom-Workspace"] == "w" for request in wire.calls)
+
+
+@pytest.mark.parametrize(
+    "headers, error",
+    [
+        ({}, "compact"),
+        (VERSION, "confirm the configured workspace"),
+        (
+            {**VERSION, "X-Visdom-Workspace": "other"},
+            "confirm the configured workspace",
+        ),
+    ],
+)
+def test_unconfirmed_read_never_returns_an_unscoped_or_legacy_body(headers, error):
+    reader = Reader("https://example.test/vis/", api_key="key", workspace="alpha")
+    reader.session.mount(
+        "https://", Recorded([OK, (200, headers, {"experiments": ["other"]})])
+    )
+    with pytest.raises(ReaderError, match=error):
+        reader.read("experiments/search", {})

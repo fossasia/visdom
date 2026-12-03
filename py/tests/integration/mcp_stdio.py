@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2017-present, The Visdom Authors
 
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -40,6 +41,8 @@ class TestReadTools(VisdomHTTPTestCase):
         self.io_loop.run_sync(self.exercise, timeout=30)
 
     async def exercise(self):
+        requests = []
+        self._app.log_request = lambda handler: requests.append(handler.request.path)
         command = shutil.which("visdom-mcp") or str(
             Path(sys.executable).with_name("visdom-mcp")
         )
@@ -58,11 +61,15 @@ class TestReadTools(VisdomHTTPTestCase):
                 "inspect_environment",
             }
             assert all(t.annotations.readOnlyHint for t in tools)
+            assert requests == []
 
             async def call(name, **arguments):
                 result = await client.call_tool(name, arguments)
                 assert not result.isError, result.content
                 assert result.content
+                assert result.content[0].text == json.dumps(
+                    result.structuredContent, ensure_ascii=False, separators=(",", ":")
+                )
                 return result.structuredContent
 
             assert (await call("search_runs", sort_by="metric.loss", descending=False))[
@@ -98,3 +105,4 @@ class TestReadTools(VisdomHTTPTestCase):
             assert (
                 await client.call_tool("compare_runs", {"env_ids": ["base"]})
             ).isError
+            assert requests[0] == "/health" and requests.count("/health") == 1
