@@ -142,6 +142,7 @@ class TestReusedAcrossRuns(unittest.TestCase):
         self.assertEqual(len(removes), 1)
         self.assertEqual(removes[0]["win"], win)
         self.assertEqual(removes[0]["name"], "val")
+        self.assertEqual(removes[0]["env"], "test_env")
 
     def test_later_val_points_start_a_fresh_trace(self):
         self._first_run()
@@ -149,7 +150,10 @@ class TestReusedAcrossRuns(unittest.TestCase):
         self.logger.on_epoch_end(0, logs={"loss": 0.7})
         self.logger.viz.line.reset_mock()
         self.logger.on_epoch_end(1, logs={"loss": 0.6, "val_loss": 0.9})
-        self.assertEqual(self._removes(), [])
+        self.assertEqual(self._calls(), [("train", "append"), ("val", "append")])
+        val = self.logger.viz.line.call_args_list[1].kwargs
+        self.assertEqual(val["win"], self.logger._wins["loss"])
+        self.assertEqual(val["Y"], [0.9])
         self.assertIn("val", self.logger._traces["loss"])
 
     def test_run_without_validation_removes_old_val_trace_once(self):
@@ -163,9 +167,8 @@ class TestReusedAcrossRuns(unittest.TestCase):
         self._first_run()
         self.logger.on_train_begin()
         self.logger.on_epoch_end(0, logs={"loss": 0.7, "val_loss": 0.9})
-        self.assertEqual(self._removes(), [])
-        updates = [c.kwargs.get("update") for c in self.logger.viz.line.call_args_list]
-        self.assertEqual(updates, ["replace", "replace"])
+        self.assertEqual(self._calls(), [("train", "replace"), ("val", "replace")])
+        self.assertEqual(self.logger._pending_removals, set())
 
     def test_resumed_run_without_epoch_zero_removes_nothing(self):
         """fit(initial_epoch=...) continues the curves rather than
@@ -236,6 +239,68 @@ class TestReusedAcrossRuns(unittest.TestCase):
         self.logger.on_train_begin()
         self.logger.on_epoch_end(0, logs={"loss": 0.5, "val_loss": 0.8})
         self.assertEqual(self._calls(), [("train", "replace"), ("val", "replace")])
+        self.assertEqual(self.logger._pending_removals, set())
+
+    def test_failed_removal_is_retried_when_the_trace_is_never_logged_again(self):
+        """A run with no validation never logs val, so the retry cannot
+        wait for a val point."""
+        self._first_run()
+        self._fail_removes(False)
+        self.logger.on_train_begin()
+        self.logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.logger.viz.line.side_effect = lambda *a, **kw: Mock()
+        self.logger.viz.line.reset_mock()
+        self.logger.on_epoch_end(1, logs={"loss": 0.6})
+        self.assertEqual(self._calls(), [("train", "append"), ("val", "remove")])
+        self.assertEqual(self.logger._pending_removals, set())
+
+    def test_removal_stays_pending_when_the_epoch_zero_replace_fails(self):
+        self._first_run()
+        self._fail_removes(False)
+        self.logger.on_train_begin()
+        self.logger.on_epoch_end(0, logs={"loss": 0.7})  # val removal fails
+
+        def line(*a, **kw):  # third run: val's replace fails
+            if kw.get("update") == "replace" and kw.get("name") == "val":
+                return False
+            return Mock()
+
+        self.logger.viz.line.side_effect = line
+        self.logger.on_train_begin()
+        self.logger.on_epoch_end(0, logs={"loss": 0.5, "val_loss": 0.8})
+        self.assertIn(("loss", "val"), self.logger._pending_removals)
+        self.logger.viz.line.side_effect = lambda *a, **kw: Mock()
+        self.logger.viz.line.reset_mock()
+        self.logger.on_epoch_end(1, logs={"loss": 0.4, "val_loss": 0.7})
+        self.assertEqual(
+            self._calls(), [("train", "append"), ("val", "remove"), ("val", "append")]
+        )
+
+    def test_cleanup_survives_an_epoch_zero_send_that_raises(self):
+        self._first_run()
+
+        def line(*a, **kw):
+            if kw.get("update") == "replace":
+                raise RuntimeError("boom")
+            return Mock()
+
+        self.logger.viz.line.side_effect = line
+        self.logger.on_train_begin()
+        with self.assertWarns(UserWarning):
+            self.logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.assertIn(("loss", "val"), self.logger._pending_removals)
+        self.logger.viz.line.side_effect = lambda *a, **kw: Mock()
+        self.logger.viz.line.reset_mock()
+        self.logger.on_epoch_end(1, logs={"loss": 0.6, "val_loss": 0.9})
+        self.assertEqual(
+            self._calls(),
+            [
+                ("train", "remove"),
+                ("train", "append"),
+                ("val", "remove"),
+                ("val", "append"),
+            ],
+        )
         self.assertEqual(self.logger._pending_removals, set())
 
     def test_no_remove_sent_for_a_window_that_was_never_created(self):
