@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import tornado.ioloop
 
+from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT
 from visdom.utils.server_utils import run_on_storage_executor, snapshot_env
 from visdom.utils.shared_utils import warn_once
@@ -305,6 +306,9 @@ class ServerState:
         self.saving_envs.difference_update(pending)
         try:
             written = future.result()
+        except EnvSaveError as error:
+            logging.error("%s; will retry", error)
+            written = error.written
         except Exception:
             logging.exception("Automatic environment save failed; will retry")
             return
@@ -314,17 +318,6 @@ class ServerState:
                 self.dirty_envs[eid] = remaining
             else:
                 self.dirty_envs.pop(eid, None)
-
-    def check_final_save(self, written):
-        if written is None or self.env_path is None:
-            return
-        for eid in written:
-            self.dirty_envs.pop(eid, None)
-        unsaved = [eid for eid in self.dirty_envs if eid in self.state]
-        if unsaved:
-            raise OSError(
-                "Could not save environments: %s" % ", ".join(map(repr, unsaved))
-            )
 
     def flush_dirty(self):
         """Persist every environment changed since the last save."""
@@ -383,7 +376,7 @@ class ServerState:
                 return
             self.stop_autosave()
             self.storage_executor.shutdown(wait=True)
-            self.check_final_save(self.storage.save_all(self.state))
+            self.storage.save_all(self.state)
             self._storage_shut_down = True
             self.dirty_envs.clear()
             self.saving_envs.clear()

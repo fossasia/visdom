@@ -34,7 +34,7 @@ from unittest import mock
 import pytest
 import tornado.web
 
-from visdom.data_model.base import DataStore
+from visdom.data_model.base import DataStore, EnvSaveError
 from visdom.data_model.json_store import JSONStore
 from visdom.server.defaults import DEFAULT_MAX_UNDO_HISTORY
 from visdom.server.handlers.socket_handlers import AnySocketHandlerOrWrapper
@@ -104,6 +104,17 @@ def test_save_routes_through_storage(app, spy_store):
 
     assert spy_store.calls["save_envs"] == [["main"]]
     assert "main" in handler.json_body()
+
+
+def test_save_reports_an_env_it_could_not_write(app, spy_store):
+    bad = "bad\x00name"
+    app.state[bad] = {"jsons": {}, "reload": {}}
+    handler = FakeHandler(state=app.state, storage=spy_store)
+
+    with pytest.raises(EnvSaveError):
+        asyncio.run(SaveHandler.wrap_func(handler, {"data": ["main", bad]}))
+
+    assert spy_store.env_exists("main")
 
 
 # -- load_state ---------------------------------------------------------------

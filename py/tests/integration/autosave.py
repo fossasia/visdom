@@ -34,6 +34,7 @@ from unittest import mock
 import pytest
 import tornado.ioloop
 
+from visdom.data_model.base import EnvSaveError
 from visdom.server.app import Application, _combine_written
 from visdom.server.handlers.socket_handlers import AnySocketHandlerOrWrapper
 from visdom.server.handlers.web_handlers import (
@@ -164,7 +165,8 @@ class TestDirtyTracking(AutosaveTestCase):
             self.app.state[eid] = {"jsons": {}, "reload": {}}
             self.app.mark_dirty(eid)
 
-        self.assertEqual(self.flush_dirty(), ["alpha", "zeta"])
+        with self.assertRaises(EnvSaveError):
+            self.flush_dirty()
 
         self.assertIn("zeta", self.app.storage.list_envs())
         self.assertEqual(self.dirty_count("zeta"), 0)
@@ -354,15 +356,21 @@ class TestShutdown(AutosaveTestCase):
             self.app.state[eid] = {"jsons": {}, "reload": {}}
             self.app.mark_dirty(eid)
 
-        with self.assertRaises(OSError):
+        with self.assertRaises(EnvSaveError):
             self.app.shutdown_storage()
 
         self.assertIn("alpha", self.app.storage.list_envs())
         self.assertIn("zeta", self.app.storage.list_envs())
-        self.assertEqual(self.dirty_count("zeta"), 0)
         self.assertEqual(self.dirty_count(bad), 1)
 
-        with self.assertRaises(OSError):
+        with self.assertRaises(EnvSaveError):
+            self.app.shutdown_storage()
+
+    def test_an_unmarked_environment_that_fails_still_fails_the_shutdown(self):
+        bad = "bad\x00name"
+        self.app.state[bad] = {"jsons": {"w": {"id": "w"}}, "reload": {}}
+
+        with self.assertRaises(EnvSaveError):
             self.app.shutdown_storage()
 
     def test_an_environment_that_failed_is_saved_by_the_next_shutdown(self):
