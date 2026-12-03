@@ -20,6 +20,7 @@ them. A number produced here can be re-run on any two commits.
 | `payload_build.py` | What does the Python client spend building one payload? |
 | `encode.py` | What do `NanSafeEncoder` and `stringify` cost over `json.dumps`? |
 | `experiment_scan.py` | What does a search over every environment on disk cost? |
+| `read_requests.py` | How much CPU, bandwidth and peak memory do full and compact HTTP reads use with one or four readers? |
 | `env_snapshot.py` | What does the copy an environment save starts from cost? |
 | `media_encode.py` | What does sending an image cost, and what does the PNG level trade? |
 
@@ -29,11 +30,14 @@ python example/benchmarks/update_append.py --breakdown
 python example/benchmarks/payload_build.py
 python example/benchmarks/encode.py
 python example/benchmarks/experiment_scan.py
+python example/benchmarks/read_requests.py
 python example/benchmarks/env_snapshot.py
 python example/benchmarks/media_encode.py
 ```
 
-Each accepts `--sizes` (comma-separated workload sizes), `--repeat` (timed
+The HTTP read benchmark takes `--runs`, `--points` per run and `--repeat` batches. Each row starts a fresh local server, warms it once and measures median server CPU per request, uncompressed reply bytes and absolute peak resident memory. The full curve uses the original one-run comparison. The compact curve requests its first 100 observations.
+
+The other benchmarks accept `--sizes` (comma-separated workload sizes), `--repeat` (timed
 calls per size) and `--warmup` (untimed calls first). `--breakdown` re-runs the
 append with the operations on the update path wrapped in timers, for a tenth
 of `--repeat`. `experiment_scan.py` also takes `--envs`, how many environments

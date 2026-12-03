@@ -22,7 +22,7 @@ The reader shares the existing HTTP login and session rules, including certifica
 | `get_metric_history` | Take an environment ID, metric name, offset and limit. Return that metric's samples in logging order, each with its value, recorded timestamp and optional step. |
 | `compare_runs` | Take 2–10 distinct `env_ids`. Return shared and differing settings, tags and latest metric values. For ranking, provide `metric`, `statistic` (`last`, `min` or `max`) and `order` (`ascending` or `descending`) together. Return the value, step and timestamp supporting each rank. |
 | `list_environments` | Page through the workspace's environment IDs in name order. This includes dashboards containing only plots. |
-| `inspect_environment` | Take an environment ID to list its window IDs, titles and types. Add a window ID for its trace names, indices and point counts. Add a trace index to page through a numeric curve's x/y points. Media and other pane types return identifying metadata. |
+| `inspect_environment` | Take an environment ID to list its window IDs, titles and types. Add a window ID for its trace names, indices and point counts. Add a trace index to page through a numeric curve's x/y points. Media and other pane types return identifying metadata. A trace with no known sample count returns null for `point_count`. |
 
 For comparisons, `last` means the last logged sample. `min` and `max` consider finite values across the whole recorded history of the named runs. Include those IDs in the result. A historical winner across a sweep requires examining every eligible run, including runs outside the latest-value shortlist. Equal scores share a rank, with ties displayed in input order. For a repeated extreme, return its first occurrence. Identify missing or unusable metrics as unranked. A missing run makes the comparison fail as a whole. Preserve missing steps or timestamps as null. Plot coordinates retain their recorded x value, or null if absent.
 
@@ -34,7 +34,7 @@ For comparisons, `last` means the last logged sample. `min` and `max` consider f
 | `POST /experiments/history` | An authenticated read taking `eid`, `metric`, `offset` and `limit`. Count offsets within that metric so later appends preserve earlier page positions. |
 | `POST /env_state` | Add `view="summary"` to list environments or inspect an existing environment, window or trace. Return only the selected page. Keep the bridge's request bodies limited to these read operations. |
 
-On the first tool call, check the existing `GET /health` at the configured base URL for a proposed `X-Visdom-Read-Version: 1` response header. This route checks the server build before opening a workspace. A healthy response without the header asks the user to upgrade. A 404 at this stage asks them to check the base URL. Cache only a successful check. Every data request still resolves the configured workspace and enforces authorization. Preserve 401 and 403 as access errors. A missing workspace or run at this stage is a data-access error.
+On the first tool call, check the existing `GET /health` at the configured base URL for the `X-Visdom-Read-Version: 1` response header. This route checks the server build before opening a workspace. A healthy response without the header asks the user to upgrade. A 404 at this stage asks them to check the base URL. Cache only a successful check. Each successful compact reply repeats the version header. A workspace-scoped reply also carries the resolved `X-Visdom-Workspace` slug. The reader verifies both before using the reply. Preserve 401 and 403 as access errors. A missing workspace or run at this stage is a data-access error.
 
 The first compact read of a dormant workspace must leave its environment files untouched. Normal workspace initialization can create a directory and save `main`. After resolving the caller, bind compact reads to `loaded_space()` when present, or read from `workspace_storage()` on the storage worker. A fresh workspace lists zero environments. A disk-only read must leave the next ordinary writer free to initialize the workspace normally.
 
@@ -44,6 +44,17 @@ Use 20 rows by default, up to 50, for lists of runs, environments, windows and t
 
 Search still visits every saved environment in the chosen workspace. Compact output saves serialization and bandwidth. A named comparison only loads its selected runs. Use the existing workspace store and storage worker for file or history scans. Read unsaved pane state through the existing window-loading path.
 
-On a local instance with 100 synthetic runs and 1,000 points per run, the existing two-run comparison used about 1.1 ms of server CPU and returned 149 kB. A top-ten search used about 45 ms and returned 740 kB. These are reference measurements for the existing endpoints. Repeat them with compact reads and record server CPU, response bytes and peak memory under overlapping requests.
+A local run of `python example/benchmarks/read_requests.py` used 100 saved experiments with 1,000 observations each. Each figure below gives the full response followed by the compact response. CPU is median server time per request over three warmed batches. Peak memory is the highest resident size of a fresh server process for each measurement.
+
+| Read | Simultaneous readers | Reply bytes | Server CPU (ms) | Peak memory (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Top ten by latest loss | 1 | 739,890 → 1,324 | 45.10 → 41.59 | 87.9 → 86.5 |
+| Top ten by latest loss | 4 | 739,890 → 1,324 | 45.41 → 42.58 | 88.2 → 86.5 |
+| Compare two runs | 1 | 148,768 → 664 | 1.19 → 0.39 | 66.3 → 66.3 |
+| Compare two runs | 4 | 148,768 → 664 | 1.07 → 0.27 | 66.5 → 66.4 |
+| Read the first 100 loss samples | 1 | 74,621 → 5,206 | 0.72 → 0.56 | 66.3 → 66.3 |
+| Read the first 100 loss samples | 4 | 74,621 → 5,206 | 0.60 → 0.47 | 66.3 → 66.3 |
+
+The full response for a curve uses the existing one-run comparison, which sends all 1,000 samples. Search CPU still includes reading each saved experiment.
 
 The first release covers a local connection and a workspace-key connection through the existing hosted gateway. One test uses the same environment ID with different values in two workspaces. Another reads a plot-only dashboard. A directly hosted MCP endpoint would serve clients that require a URL and would need its own per-user sign-in design.
