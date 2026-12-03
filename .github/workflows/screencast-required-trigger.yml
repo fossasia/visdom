@@ -1,0 +1,26 @@
+name: Screencast required trigger
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  trigger:
+    if: github.event.label.name == 'needs-screencast'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p .pr
+          printf '%s\n' "${PR_NUMBER}" > .pr/NR
+
+      - name: Upload PR number
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-number
+          path: .pr/NR
+          retention-days: 1

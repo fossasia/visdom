@@ -3,24 +3,32 @@ name: Thank contributor on merge
 # Posts a thank-you comment with an OpenTechSummit ticket invite
 # whenever a pull request is merged.
 #
-# Uses pull_request_target so it can comment on PRs from forks.
-# This is safe here because the workflow never checks out or runs PR code.
+# Uses workflow_run triggered by "Thank contributor on merge trigger" so it can
+# comment on PRs from forks without pull_request_target.
 
 on:
-  pull_request_target:
-    types: [closed]
+  workflow_run:
+    workflows: ["Thank contributor on merge trigger"]
+    types: [completed]
 
 permissions:
   pull-requests: write
+  actions: read
 
 jobs:
   thank-you:
-    # Only merged PRs, and skip bots like dependabot
-    if: >
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.user.type != 'Bot'
+    if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
+      - name: Download PR number artifact
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: pr-number
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: .pr
+
       - name: Post thank-you comment
         uses: actions/github-script@v9
         env:
@@ -36,7 +44,30 @@ jobs:
               return;
             }
 
-            const author = context.payload.pull_request.user.login;
+            const { existsSync, readFileSync } = await import('node:fs');
+            const raw = existsSync('.pr/NR') ? readFileSync('.pr/NR', 'utf8').trim() : '';
+            const prNumber = Number(raw || context.payload.workflow_run?.pull_requests?.[0]?.number);
+            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+              core.info('Could not determine a valid pull request number; skipping.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const run = context.payload.workflow_run;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+
+            const shaMatches = Boolean(run.head_sha && pr.head?.sha === run.head_sha);
+            const branchMatches = Boolean(run.head_branch && pr.head?.ref === run.head_branch);
+            if (!shaMatches && !branchMatches) {
+              core.warning(`PR #${prNumber} does not match workflow_run head; skipping.`);
+              return;
+            }
+            if (!pr.merged || pr.user?.type === 'Bot') {
+              core.info(`#${prNumber}: skipping (merged=${pr.merged}, bot=${pr.user?.type === 'Bot'}).`);
+              return;
+            }
+
+            const author = pr.user.login;
             const body = [
               `Thank you for your contribution, @${author}! The FOSSASIA team will be at **OpenTechSummit India** in Mumbai on **5 November 2026**, and if you're around, we'd love to connect with you in person.`,
               ``,
@@ -44,8 +75,8 @@ jobs:
             ].join('\n');
 
             await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
+              owner,
+              repo,
+              issue_number: prNumber,
               body
             });

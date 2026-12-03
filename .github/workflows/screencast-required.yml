@@ -2,7 +2,7 @@
 #
 # How maintainers use it:
 #   1. Add the label "needs-screencast" to a pull request.
-#      The author is asked for a short video straight away.
+#      The author is asked for a short video straight away (via Screencast required trigger).
 #   2. Nothing else. Every hour each open pull request with that label is checked:
 #      - The author added a video, in the description or in a comment made after
 #        the request: the labels are removed and the pull request is back with
@@ -21,14 +21,13 @@
 # not count, and neither do comments and commits without a video.
 #
 # Setup: create the labels "needs-screencast" and "on hold" in the repository.
-# The first name is also written out in the `if` of the request job, because
-# `env` cannot be read there.
 
 name: Screencast required
 
 on:
-  pull_request_target:
-    types: [labeled]
+  workflow_run:
+    workflows: ["Screencast required trigger"]
+    types: [completed]
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
@@ -40,6 +39,8 @@ on:
 
 permissions:
   pull-requests: write
+  issues: write
+  actions: read
 
 env:
   LABEL: needs-screencast
@@ -49,15 +50,46 @@ env:
 
 jobs:
   request:
-    if: github.event_name == 'pull_request_target' && github.event.label.name == 'needs-screencast'
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Download PR number artifact
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: pr-number
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: .pr
+
       - name: Ask the author for a screencast
         uses: actions/github-script@v9
         with:
           script: |
-            const pr = context.payload.pull_request;
+            const { existsSync, readFileSync } = await import('node:fs');
+            const raw = existsSync('.pr/NR') ? readFileSync('.pr/NR', 'utf8').trim() : '';
+            const prNumber = Number(raw || context.payload.workflow_run?.pull_requests?.[0]?.number);
+            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+              core.info('Could not determine a valid pull request number; skipping.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const run = context.payload.workflow_run;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+
+            const shaMatches = Boolean(run.head_sha && pr.head?.sha === run.head_sha);
+            const branchMatches = Boolean(run.head_branch && pr.head?.ref === run.head_branch);
+            if (!shaMatches && !branchMatches) {
+              core.warning(`PR #${prNumber} does not match workflow_run head; skipping.`);
+              return;
+            }
+            if (pr.state !== 'open' || !(pr.labels ?? []).some(l => l.name === process.env.LABEL)) {
+              core.info(`#${prNumber}: skipping (state=${pr.state}, missing ${process.env.LABEL} label).`);
+              return;
+            }
+
             const days = Math.round(Number(process.env.HOLD_AFTER_HOURS) / 24);
             await github.rest.issues.createComment({
               ...context.repo,
@@ -72,7 +104,7 @@ jobs:
             });
 
   enforce:
-    if: github.event_name != 'pull_request_target'
+    if: github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -109,7 +141,8 @@ jobs:
               }
               return false;
             };
-
+            const botSaid = (events, marker) => events.some(e =>
+              e.event === 'commented' && e.actor?.login === BOT && (e.body ?? '').includes(marker));
             const act = async (msg, fn) => {
               core.info((DRY_RUN ? '[dry-run] ' : '') + msg);
               if (!DRY_RUN) await fn();
@@ -134,13 +167,11 @@ jobs:
                 if (!labelled.length) continue;
                 const requestedAt = new Date(labelled[labelled.length - 1].created_at).getTime();
                 const after = ts => ts && new Date(ts).getTime() > requestedAt;
-                const botSaid = marker => events.some(e =>
-                  e.event === 'commented' && (e.user?.login ?? e.actor?.login) === BOT
-                  && after(e.created_at) && (e.body ?? '').includes(marker));
 
                 const inline = await github.paginate(github.rest.pulls.listReviewComments, {
                   owner, repo, pull_number: n, per_page: 100,
                 });
+
                 const videoInComments = events.some(e => {
                   switch (e.event) {
                     case 'commented':
@@ -170,7 +201,7 @@ jobs:
                 const hoursWaiting = (now - requestedAt) / HOUR;
 
                 if (hoursWaiting >= HOLD_HOURS) {
-                  if (botSaid(HOLD_MARKER)) {
+                  if (botSaid(events, HOLD_MARKER)) {
                     core.info(`#${n}: on hold, waiting for a video`);
                     continue;
                   }
@@ -190,7 +221,7 @@ jobs:
                   continue;
                 }
 
-                if (hoursWaiting >= REMIND_HOURS && !botSaid(REMIND_MARKER)) {
+                if (hoursWaiting >= REMIND_HOURS && !botSaid(events, REMIND_MARKER)) {
                   const left = Math.max(1, Math.ceil((HOLD_HOURS - hoursWaiting) / 24));
                   await act(`#${n}: posting reminder (${left} day(s) left)`, () =>
                     github.rest.issues.createComment({
