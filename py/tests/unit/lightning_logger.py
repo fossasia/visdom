@@ -75,6 +75,7 @@ class TestInit(unittest.TestCase):
         self.assertTrue(logger.track_experiment)
         self.assertTrue(logger._tracking)
         self.assertFalse(logger._experiment_started)
+        self.assertFalse(logger._experiment_start_attempted)
 
     def test_non_bool_track_experiment_raises(self):
         with self.assertRaises(TypeError):
@@ -398,6 +399,8 @@ class TestExperimentTracking(unittest.TestCase):
     def test_non_finite_metric_is_not_sent_to_experiment_log_metrics(self):
         self.logger.log_metrics({"loss": float("nan")}, step=1)
         self.viz.log_metrics.assert_not_called()
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_not_called()
 
     def test_finalize_still_finishes_after_later_log_metrics_rejection(self):
         self.logger.log_hyperparams({"lr": 0.1})
@@ -441,6 +444,101 @@ class TestExperimentTracking(unittest.TestCase):
         self.viz.experiment.assert_called_once_with(
             params={"cyclic": str(cyclic)}, env="exp_run"
         )
+
+    def test_finalize_finishes_after_first_log_metrics_exception(self):
+        self.viz.log_metrics.side_effect = RuntimeError("metrics fail")
+        with self.assertWarns(UserWarning):
+            self.logger.log_metrics({"loss": 0.5}, step=1)
+        self.assertFalse(self.logger._tracking)
+        self.assertFalse(self.logger._experiment_started)
+        self.assertTrue(self.logger._experiment_start_attempted)
+
+        self.logger.log_metrics({"loss": 0.4}, step=2)
+        self.assertEqual(self.viz.log_metrics.call_count, 1)
+
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="exp_run"
+        )
+        self.assertFalse(self.logger._experiment_start_attempted)
+        self.viz.save.assert_called_once_with(["exp_run"])
+
+        self.logger.finalize("success")
+        self.assertEqual(self.viz.finish_experiment.call_count, 1)
+
+    def test_finalize_finishes_after_first_log_metrics_lost_reply(self):
+        self.viz.log_metrics.side_effect = None
+        self.viz.log_metrics.return_value = False
+        with self.assertWarns(UserWarning):
+            self.logger.log_metrics({"loss": 0.5}, step=1)
+        self.assertFalse(self.logger._tracking)
+        self.assertFalse(self.logger._experiment_started)
+        self.assertTrue(self.logger._experiment_start_attempted)
+
+        self.logger.log_metrics({"loss": 0.4}, step=2)
+        self.assertEqual(self.viz.log_metrics.call_count, 1)
+
+        self.logger.finalize("failed")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="failed", env="exp_run"
+        )
+        self.assertFalse(self.logger._experiment_start_attempted)
+
+    def test_finalize_finishes_after_first_log_hyperparams_exception(self):
+        self.viz.experiment.side_effect = RuntimeError("exp fail")
+        with self.assertWarns(UserWarning):
+            self.logger.log_hyperparams({"lr": 0.1})
+        self.assertFalse(self.logger._tracking)
+        self.assertFalse(self.logger._experiment_started)
+        self.assertTrue(self.logger._experiment_start_attempted)
+
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="exp_run"
+        )
+        self.assertFalse(self.logger._experiment_start_attempted)
+
+    def test_finalize_finishes_after_first_log_hyperparams_lost_reply(self):
+        self.viz.experiment.side_effect = None
+        self.viz.experiment.return_value = False
+        with self.assertWarns(UserWarning):
+            self.logger.log_hyperparams({"lr": 0.1})
+        self.assertFalse(self.logger._tracking)
+        self.assertFalse(self.logger._experiment_started)
+        self.assertTrue(self.logger._experiment_start_attempted)
+
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="exp_run"
+        )
+        self.assertFalse(self.logger._experiment_start_attempted)
+
+    def test_finalize_warns_when_best_effort_finish_is_rejected(self):
+        self.viz.log_metrics.side_effect = RuntimeError("metrics fail")
+        with self.assertWarns(UserWarning):
+            self.logger.log_metrics({"loss": 0.5}, step=1)
+
+        self.viz.finish_experiment.side_effect = None
+        self.viz.finish_experiment.return_value = "no experiment logged"
+        with self.assertWarns(UserWarning):
+            self.logger.finalize("success")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="exp_run"
+        )
+        self.assertFalse(self.logger._experiment_start_attempted)
+        self.viz.save.assert_called_once_with(["exp_run"])
+
+    def test_first_log_metrics_rejection_disables_tracking_without_finishing(self):
+        self.viz.log_metrics.side_effect = None
+        self.viz.log_metrics.return_value = "readonly"
+        with self.assertWarns(UserWarning):
+            self.logger.log_metrics({"loss": 0.5}, step=1)
+        self.assertFalse(self.logger._tracking)
+        self.assertFalse(self.logger._experiment_started)
+        self.assertFalse(self.logger._experiment_start_attempted)
+
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_not_called()
 
 
 if __name__ == "__main__":
