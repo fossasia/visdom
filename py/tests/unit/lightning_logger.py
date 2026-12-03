@@ -15,12 +15,13 @@ Trainer or training loop. viz.line / viz.properties return a fresh handle
 per call so window bookkeeping can be asserted.
 """
 
+import datetime
 from enum import Enum
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import warnings
 
 import pytest
@@ -66,6 +67,16 @@ class TestInit(unittest.TestCase):
     def test_default_env_has_lightning_prefix(self):
         viz = SimpleNamespace(env=None)
         self.assertTrue(VisdomLightningLogger(viz).env.startswith("lightning_"))
+
+    def test_auto_generated_envs_are_distinct_within_same_second(self):
+        fixed = datetime.datetime(2026, 12, 4, 0, 0, 0)
+        with patch("visdom.loggers.lightning.datetime") as mock_dt:
+            mock_dt.datetime.now.return_value = fixed
+            logger1 = VisdomLightningLogger(SimpleNamespace(env="main"))
+            logger2 = VisdomLightningLogger(SimpleNamespace(env="main"))
+        self.assertTrue(logger1.env.startswith("lightning_20261204_000000_"))
+        self.assertTrue(logger2.env.startswith("lightning_20261204_000000_"))
+        self.assertNotEqual(logger1.env, logger2.env)
 
     def test_initial_state(self):
         logger = _logger()

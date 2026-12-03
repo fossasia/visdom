@@ -10,6 +10,7 @@ from enum import Enum
 import json
 import math
 from pathlib import PurePath
+import uuid
 import warnings
 
 try:
@@ -61,20 +62,26 @@ class VisdomLightningLogger(Logger):
     Lightning computes the norms with its own utility and they arrive
     through ``log_metrics`` like any other metric.
 
-    When training ends (success or failure) ``finalize`` marks the
-    experiment ``"finished"`` or ``"failed"`` (when experiment tracking is
-    active) and saves the env on the server so the run can be reloaded
-    later.
+    When training ends (success or failure) ``finalize`` makes one
+    best-effort request to mark the experiment ``"finished"`` or
+    ``"failed"`` (when tracking started or was attempted without a
+    confirmed pre-write server refusal) and saves the env on the server
+    so the run can be reloaded later. If tracking was refused pre-write or
+    finishing fails, the saved env may remain without a terminal status.
 
     Experiment tracking via Visdom's Experiments API (``viz.experiment``,
     ``viz.log_metrics``, ``viz.finish_experiment``) is enabled by default
     (``track_experiment=True``) so Lightning runs are queryable via
-    ``viz.search_experiments()`` / ``viz.compare_experiments()``. Pass
-    ``track_experiment=False`` to log only charts and properties panes.
+    ``viz.search_experiments()`` / ``viz.compare_experiments()``. Only
+    finite numeric metrics are recorded to experiment tracking (``NaN``
+    and ``inf`` values may still plot to charts, but are excluded from
+    experiment metrics and comparisons). Pass ``track_experiment=False``
+    to log only charts and properties panes.
 
     Multi-GPU: ``log_metrics``, ``log_hyperparams`` and ``finalize`` run
-    on rank zero only. Use one logger instance per ``Trainer`` run. Not
-    thread-safe: ``_wins``/``_step`` have no locking.
+    on rank zero only. Use one logger instance and a distinct ``env``
+    per tracked ``Trainer`` run. Not thread-safe: ``_wins``/``_step``
+    have no locking.
 
     Usage::
 
@@ -101,7 +108,10 @@ class VisdomLightningLogger(Logger):
         self.env = (
             env
             or (_viz_env if _viz_env and _viz_env != "main" else None)
-            or "lightning_{}".format(datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+            or "lightning_{}_{}".format(
+                datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+                uuid.uuid4().hex[:8],
+            )
         )
         self.track_experiment = track_experiment
         self._tracking = track_experiment
