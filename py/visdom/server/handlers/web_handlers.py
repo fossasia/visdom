@@ -66,6 +66,11 @@ from visdom.utils.server_utils import (
     LazyEnvData,
 )
 from visdom.server import internal, metrics
+from visdom.server.handlers import compact_reads
+from visdom.server.handlers.compact_reads import (
+    CompactReadHandler,
+    decode_body as _decode_json_body,
+)
 from visdom.server.handlers.base_handlers import BaseHandler
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
@@ -1064,7 +1069,7 @@ class DeleteEnvHandler(BaseHandler):
             await removal
 
 
-class EnvStateHandler(BaseHandler):
+class EnvStateHandler(CompactReadHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = args.get("eid")
@@ -1081,9 +1086,9 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        if self.arguments.get("view") == "summary":
+            return await self.compact_environment()
+        args = self.arguments
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))
@@ -1262,30 +1267,6 @@ class CompareHandler(BaseHandler):
                     target_subs=[self.subs[sid]],
                 )
                 return
-
-
-def _decode_json_body(body):
-    """Return a request body decoded into a dict of arguments.
-
-    Shared by handlers whose bodies are JSON objects, so an empty body is read
-    as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
-    """
-    try:
-        text = tornado.escape.to_basestring(body).strip()
-        if not text:
-            return {}
-        args = tornado.escape.json_decode(text)
-    except ValueError as error:
-        raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
-        ) from error
-    if not isinstance(args, Mapping):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    return args
 
 
 class SaveHandler(BaseHandler):
@@ -1766,7 +1747,7 @@ class ExperimentLogHandler(BaseHandler):
         await self.wrap_func(self, args)
 
 
-class ExperimentSearchHandler(BaseHandler):
+class ExperimentSearchHandler(CompactReadHandler):
     """POST ``/experiments/search`` — find experiments across all environments.
 
     The JSON body carries a ``query`` in the syntax of
@@ -1923,10 +1904,12 @@ class ExperimentSearchHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.search, self.MAX_WINDOW)
+        await self.wrap_func(self, self.arguments)
 
 
-class ExperimentCompareHandler(BaseHandler):
+class ExperimentCompareHandler(CompactReadHandler):
     """POST ``/experiments/compare`` — diff the named experiments field by field.
 
     The JSON body names the runs to compare::
@@ -2014,7 +1997,9 @@ class ExperimentCompareHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.compare)
+        await self.wrap_func(self, self.arguments)
 
 
 class ExperimentSuggestHandler(BaseHandler):
@@ -2186,6 +2171,7 @@ class TagsHandler(BaseHandler):
 
 class HealthHandler(BaseHandler):
     def get(self):
+        self.set_header("X-Visdom-Read-Version", "1")
         self.write({"status": "ok"})
 
 

@@ -192,12 +192,18 @@ def build_comparison(experiments: Iterable[ComparableExperiment]) -> dict:
     ``shared``; comparing none yields empty sections.
     """
     ordered: Sequence[ComparableExperiment] = list(experiments)
-    comparison = {
+    return {
         "env_ids": [experiment.env_id for experiment in ordered],
         "experiments": [experiment.to_dict() for experiment in ordered],
+        **comparison_sections(ordered),
     }
-    for section, read in _SECTION_READERS.items():
-        comparison[section] = _compare_section(
-            {experiment.env_id: read(experiment) for experiment in ordered}
+
+
+def comparison_sections(experiments):
+    """Compare settings, latest values and tags without exporting histories."""
+    return {
+        section: _compare_section(
+            {experiment.env_id: read(experiment) for experiment in experiments}
         )
-    return comparison
+        for section, read in _SECTION_READERS.items()
+    }
