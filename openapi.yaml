@@ -323,31 +323,44 @@ paths:
     post:
       operationId: listEnvironments
       tags: [Environment]
-      summary: List all available environments
+      summary: List environments or read an environment's windows
       description: >
-        Returns a JSON array of all environment IDs currently loaded in
-        the server state. The request body is ignored but must be valid
-        JSON (an empty object `{}` is sufficient).
+        An empty object lists environment IDs. An eid alone returns its pane data.
+        Summary mode pages through IDs, windows, traces or numeric points.
+        Include eid to list windows, win to list traces, and trace_index to read points.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              description: Request body is ignored. Send an empty object.
+              properties:
+                view: {type: string, enum: [summary]}
+                eid: {type: string}
+                win: {type: string}
+                trace_index: {type: integer, minimum: 0}
+                offset: {type: integer, minimum: 0}
+                limit: {type: integer, minimum: 1, description: Up to 50 rows or 500 points.}
       responses:
         "200":
-          description: JSON array of environment IDs.
+          description: Environment IDs, a pane map, or a compact page.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  type: string
-                examples:
-                  - ["main", "experiment_1", "experiment_2"]
+                anyOf:
+                  - {type: array, items: {type: string}}
+                  - {type: object}
+                  - $ref: "#/components/schemas/EnvironmentPage"
         "400":
-          description: Authentication required but not provided (when login is enabled).
+          description: Invalid read arguments.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
+        "404":
+          description: Environment, window or trace not found.
+        "422":
+          description: An indivisible result exceeds 64 KiB.
 
   /fork_env:
     post:
@@ -509,6 +522,7 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to search.
+        Summary mode accepts 1–50 rows, defaults to 20, and returns only run metadata and the sort value.
       requestBody:
         required: false
         content:
@@ -516,6 +530,7 @@ paths:
             schema:
               type: object
               properties:
+                view: {type: string, enum: [summary], description: Use the compact response.}
                 query:
                   type: string
                   nullable: true
@@ -563,30 +578,35 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [experiments, total, limit, offset, query]
-                properties:
-                  experiments:
-                    type: array
-                    description: One page of matching experiments.
-                    items:
-                      $ref: "#/components/schemas/Experiment"
-                  total:
-                    type: integer
-                    description: >
-                      Total matches for the query, ignoring `limit`/`offset`.
-                  limit:
-                    type: integer
-                    description: >
-                      The limit actually applied to this reply, after the cap.
-                      Never `null`: a request that asked for everything is
-                      answered with the number it was given.
-                  offset:
-                    type: integer
-                    description: The offset applied to this reply.
-                  query:
-                    type: string
-                    description: The query used, `""` if none was given.
+                oneOf:
+                  -
+                    type: object
+                    required: [experiments, total, limit, offset, query]
+                    properties:
+                      experiments:
+                        type: array
+                        description: One page of matching experiments.
+                        items:
+                          $ref: "#/components/schemas/Experiment"
+                      total:
+                        type: integer
+                        description: >
+                          Total matches for the query, ignoring `limit`/`offset`.
+                      limit:
+                        type: integer
+                        description: >
+                          The limit actually applied to this reply, after the cap.
+                          Never `null`: a request that asked for everything is
+                          answered with the number it was given.
+                      offset:
+                        type: integer
+                        description: The offset applied to this reply.
+                      query:
+                        type: string
+                        description: The query used, `""` if none was given.
+                  - $ref: "#/components/schemas/RunPage"
+        "422":
+          description: A compact result exceeds the 64 KiB limit.
         "400":
           description: >
             Invalid request — a body that is not a JSON object, malformed
@@ -621,6 +641,7 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to compare.
+        Summary mode accepts 1–10 distinct IDs. One ID returns its details. Supply metric, statistic and order together to rank a comparison.
       requestBody:
         required: true
         content:
@@ -629,6 +650,10 @@ paths:
               type: object
               required: [env_ids]
               properties:
+                view: {type: string, enum: [summary], description: Use the compact response.}
+                metric: {type: string, description: Metric to rank in compact mode.}
+                statistic: {type: string, enum: [last, min, max]}
+                order: {type: string, enum: [ascending, descending]}
                 env_ids:
                   type: array
                   minItems: 1
@@ -648,25 +673,30 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [env_ids, experiments, params, metrics, tags]
-                properties:
-                  env_ids:
-                    type: array
-                    description: The runs compared, in the order compared.
-                    items:
-                      type: string
-                  experiments:
-                    type: array
-                    description: The compared experiments, in full.
-                    items:
-                      $ref: "#/components/schemas/Experiment"
-                  params:
-                    $ref: "#/components/schemas/ExperimentComparisonSection"
-                  metrics:
-                    $ref: "#/components/schemas/ExperimentComparisonSection"
-                  tags:
-                    $ref: "#/components/schemas/ExperimentComparisonSection"
+                oneOf:
+                  -
+                    type: object
+                    required: [env_ids, experiments, params, metrics, tags]
+                    properties:
+                      env_ids:
+                        type: array
+                        description: The runs compared, in the order compared.
+                        items:
+                          type: string
+                      experiments:
+                        type: array
+                        description: The compared experiments, in full.
+                        items:
+                          $ref: "#/components/schemas/Experiment"
+                      params:
+                        $ref: "#/components/schemas/ExperimentComparisonSection"
+                      metrics:
+                        $ref: "#/components/schemas/ExperimentComparisonSection"
+                      tags:
+                        $ref: "#/components/schemas/ExperimentComparisonSection"
+                  - $ref: "#/components/schemas/CompactComparison"
+        "422":
+          description: A compact result exceeds the 64 KiB limit.
         "400":
           description: >
             Invalid request — the body is not a JSON object, or `env_ids` is
@@ -675,6 +705,41 @@ paths:
             Also returned when authentication is required but not provided.
         "404":
           description: One or more of the given `env_ids` has no experiment.
+
+  /experiments/history:
+    post:
+      operationId: readMetricHistory
+      tags: [Experiments]
+      summary: Read one page of a metric in logging order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eid, metric]
+              properties:
+                eid: {type: string}
+                metric: {type: string}
+                offset: {type: integer, minimum: 0, default: 0}
+                limit: {type: integer, minimum: 1, maximum: 500, default: 100}
+      responses:
+        "200":
+          description: Samples and a cursor within the selected metric.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HistoryPage"
+        "400":
+          description: Invalid read arguments.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
+        "404":
+          description: Run or metric not found.
+        "422":
+          description: An indivisible result exceeds 64 KiB.
 
   /experiments/suggest:
     post:
@@ -1202,6 +1267,10 @@ paths:
       responses:
         "200":
           description: Server is healthy.
+          headers:
+            X-Visdom-Read-Version:
+              description: Version of the compact read endpoints.
+              schema: {type: string, const: "1"}
           content:
             application/json:
               schema:
@@ -1432,6 +1501,67 @@ components:
         the server is started with `--enable_login`.
 
   schemas:
+    ReadPage:
+      type: object
+      required: [total, next_offset]
+      properties:
+        total: {type: integer, minimum: 0}
+        next_offset: {type: [integer, "null"], minimum: 0}
+    RunPage:
+      allOf:
+        - $ref: "#/components/schemas/ReadPage"
+        - type: object
+          required: [runs]
+          properties:
+            runs:
+              type: array
+              items:
+                type: object
+                required: [env_id, name, status, created_at, finished_at, sort_value]
+    CompactComparison:
+      type: object
+      required: [env_ids]
+      properties:
+        env_ids: {type: array, items: {type: string}}
+        run: {type: object, description: Details of a single named run.}
+        params: {$ref: "#/components/schemas/ExperimentComparisonSection"}
+        metrics: {$ref: "#/components/schemas/ExperimentComparisonSection"}
+        tags: {$ref: "#/components/schemas/ExperimentComparisonSection"}
+        ranking: {type: array, items: {type: object, required: [env_id, rank, value, step, timestamp]}}
+        unranked: {type: array, items: {type: string}}
+      oneOf:
+        - required: [run]
+        - required: [params, metrics, tags]
+          not: {required: [experiments]}
+    HistoryPage:
+      allOf:
+        - $ref: "#/components/schemas/ReadPage"
+        - type: object
+          required: [points]
+          properties:
+            points:
+              type: array
+              items:
+                type: object
+                required: [value, step, timestamp]
+                properties:
+                  value: {type: [number, "null"]}
+                  step: {type: [integer, "null"]}
+                  timestamp: {type: [number, "null"]}
+    EnvironmentPage:
+      allOf:
+        - $ref: "#/components/schemas/ReadPage"
+        - type: object
+          oneOf:
+            - required: [environments]
+            - required: [windows]
+            - required: [traces]
+            - required: [points]
+          properties:
+            environments: {type: array, items: {type: string}}
+            windows: {type: array, items: {type: object, required: [win, title, type]}}
+            traces: {type: array, items: {type: object, required: [index, name, point_count]}}
+            points: {type: array, items: {type: object, required: [x, y]}}
 
     ExperimentComparisonSection:
       type: object

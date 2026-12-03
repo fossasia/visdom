@@ -216,6 +216,11 @@ def _is_loopback(host):
 
 
 class _KeySession(requests.Session):
+    def login(self, url, username, password_hash, **options):
+        return self.post(
+            url, json=dict(username=username, password=password_hash), **options
+        )
+
     def rebuild_auth(self, prepared_request, response):
         if self.should_strip_auth(response.request.url, prepared_request.url):
             for name in KEY_HEADERS:
@@ -1324,9 +1329,10 @@ class Visdom(object):
                     {"X-API-KEY": self.api_key, "X-Visdom-Workspace": self.workspace}
                 )
             if self.username:
-                resp = sess.post(
+                resp = sess.login(
                     "%s:%s%s" % (self.server, self.port, self.base_url),
-                    json=dict(username=self.username, password=self.password),
+                    self.username,
+                    self.password,
                 )
                 if resp.status_code != requests.codes.ok:
                     raise RuntimeError("Authentication failed")
