@@ -26,9 +26,11 @@ race a thread pool.
 
 import asyncio
 import json
+from unittest import mock
 
 import pytest
 
+from visdom.server.handlers import socket_handlers
 from visdom.server.defaults import DEFAULT_MAX_UNDO_HISTORY
 from visdom.utils.server_utils import count_deleted, push_deleted
 
@@ -225,6 +227,48 @@ def test_undo_of_an_unknown_environment_is_a_noop(env):
     send(sub, cmd="undo", eid="ghost")
 
     assert commands(sub) == ["register", "layout_update", "env_update"]
+
+
+def reopen(env):
+    """A window created under ``win_0`` after it was closed, as an append does."""
+    reopened = pane(content={"data": [{"x": [3], "y": [3]}], "layout": {}})
+    env.state["expt"]["jsons"]["win_0"] = reopened
+    return reopened
+
+
+def test_undo_leaves_a_reopened_pane_alone(env):
+    sub = open_sub(env)
+    send(sub, cmd="close", eid="expt", data="win_0")
+    reopened = reopen(env)
+
+    send(sub, cmd="undo", eid="expt")
+
+    assert env.state["expt"]["jsons"]["win_0"] is reopened
+
+
+def test_undo_restores_the_pane_under_a_new_id_when_its_id_is_taken(env):
+    sub = open_sub(env)
+    send(sub, cmd="close", eid="expt", data="win_0")
+    reopen(env)
+
+    send(sub, cmd="undo", eid="expt")
+
+    [restored] = [p for w, p in env.state["expt"]["jsons"].items() if w != "win_0"]
+    assert restored["content"] == pane()["content"]
+    assert env.state["expt"]["jsons"][restored["id"]] is restored
+
+
+def test_a_taken_id_does_not_block_older_closes(env):
+    env.state["expt"]["jsons"]["win_1"] = pane("win_1")
+    sub = open_sub(env)
+    send(sub, cmd="close", eid="expt", data="win_1")
+    send(sub, cmd="close", eid="expt", data="win_0")
+    reopen(env)
+
+    send(sub, cmd="undo", eid="expt")
+    send(sub, cmd="undo", eid="expt")
+
+    assert "win_1" in env.state["expt"]["jsons"]
 
 
 # -- delete_env --------------------------------------------------------------
@@ -849,6 +893,29 @@ def test_echo_reaches_every_source(env):
     send(first, cmd="echo", data="ping")
 
     assert sent(second)[-1]["data"] == "ping"
+
+
+def test_echo_encodes_once_for_every_source(env):
+    """Two sources, one encode of the echoed payload -- not one per source."""
+    first = open_source(env)
+    second = open_source(env)
+
+    calls = []
+    real = socket_handlers.json.dumps
+
+    def counted(*args, **kwargs):
+        calls.append(args[0] if args else None)
+        return real(*args, **kwargs)
+
+    # Encoded before the patch goes up: ``send`` would otherwise be counted
+    # too, since it builds its frame with the same ``json`` module.
+    frame = json.dumps({"cmd": "echo", "data": "ping"})
+    with mock.patch.object(socket_handlers.json, "dumps", counted):
+        send_raw(first, frame)
+
+    assert len(calls) == 1
+    assert first.messages[-1] == second.messages[-1]
+    assert sent(second)[-1] == {"cmd": "echo", "data": "ping"}
 
 
 def test_echo_does_not_fall_through_to_the_base_commands(env):

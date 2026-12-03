@@ -58,6 +58,7 @@ from visdom.utils.server_utils import (
     ensure_env_present,
     env_is_deleting,
     extract_eid,
+    hold_envs,
     register_window,
     check_readonly_message,
     run_on_storage_executor,
@@ -117,8 +118,12 @@ def _resident_experiments(state, env_ids=None):
     never edited in place once it is stored: :class:`ExperimentStore` writes one
     by rebinding ``env["experiment"]`` to a freshly built ``to_dict``, and
     ``retarget_experiment`` only ever rewrites one belonging to an env that was
-    just deep-copied. The worker therefore reads a blob the loop can replace
-    but cannot alter, so the most it can see is a slightly older experiment.
+    just deep-copied. That rebound dict is shallow, so it can share the metric
+    series of the blob it replaced; the series is append-only and copied before
+    it is appended to (:class:`~visdom.experiments.models.LazyMetricList`), so a
+    list reachable from a stored blob never grows underneath a reader either.
+    The worker therefore reads a blob the loop can replace but cannot alter, so
+    the most it can see is a slightly older experiment.
 
     ``env_ids`` bounds the walk to the ids a selection can reach: an
     ``env_ids`` spec names its destinations up front, so there is no reason to
@@ -126,7 +131,7 @@ def _resident_experiments(state, env_ids=None):
     since it is the scan that decides which ones match.
     """
     if env_ids is None:
-        items = list(state.items())
+        items = state.items()
     else:
         items = [(eid, state[eid]) for eid in dict.fromkeys(env_ids) if eid in state]
     resident = {}
@@ -316,6 +321,10 @@ class ExperimentHparamsHandler(BaseHandler):
         metadata of every environment the store knows, and an ``env_ids`` one a
         file per id; on the loop, either would stall every other request for
         the whole of it.
+
+        The snapshot the worker reads resident envs from is narrowed to match:
+        an ``env_ids`` selection only ever asks for the ids it names, so only
+        those are named in it.
         """
         wanted = spec["env_ids"] if spec.get("mode") == "env_ids" else None
         return await run_on_storage_executor(
@@ -494,7 +503,10 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
                 )
 
         rebuilt_from = existing.get("contentID")
-        content = await ExperimentHparamsHandler._build_content_off_loop(handler, spec)
+        with hold_envs(handler, [eid]):
+            content = await ExperimentHparamsHandler._build_content_off_loop(
+                handler, spec
+            )
 
         # the loop kept serving while the selection was read, so the pane may be
         # gone, retyped, or rebuilt by another update since it was looked up.
