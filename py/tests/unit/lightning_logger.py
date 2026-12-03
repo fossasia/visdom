@@ -399,6 +399,49 @@ class TestExperimentTracking(unittest.TestCase):
         self.logger.log_metrics({"loss": float("nan")}, step=1)
         self.viz.log_metrics.assert_not_called()
 
+    def test_finalize_still_finishes_after_later_log_metrics_rejection(self):
+        self.logger.log_hyperparams({"lr": 0.1})
+        self.assertTrue(self.logger._experiment_started)
+
+        self.viz.log_metrics.side_effect = None
+        self.viz.log_metrics.return_value = "rejected"
+        with self.assertWarns(UserWarning):
+            self.logger.log_metrics({"loss": 0.5}, step=1)
+        self.assertFalse(self.logger._tracking)
+        self.assertTrue(self.logger._experiment_started)
+
+        self.viz.log_metrics.reset_mock()
+        self.logger.log_metrics({"loss": 0.4}, step=2)
+        self.viz.log_metrics.assert_not_called()
+
+        self.logger.finalize("success")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="exp_run"
+        )
+        self.assertFalse(self.logger._experiment_started)
+
+    def test_finalize_still_finishes_after_later_log_metrics_exception(self):
+        self.logger.log_hyperparams({"lr": 0.1})
+        self.viz.log_metrics.side_effect = RuntimeError("metrics fail")
+        with self.assertWarns(UserWarning):
+            self.logger.log_metrics({"loss": 0.5}, step=1)
+        self.assertFalse(self.logger._tracking)
+        self.assertTrue(self.logger._experiment_started)
+
+        self.logger.finalize("failed")
+        self.viz.finish_experiment.assert_called_once_with(
+            status="failed", env="exp_run"
+        )
+        self.assertFalse(self.logger._experiment_started)
+
+    def test_circular_hyperparameter_falls_back_to_str(self):
+        cyclic = []
+        cyclic.append(cyclic)
+        self.logger.log_hyperparams({"cyclic": cyclic})
+        self.viz.experiment.assert_called_once_with(
+            params={"cyclic": str(cyclic)}, env="exp_run"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -161,7 +161,7 @@ class VisdomLightningLogger(Logger):
         if isinstance(value, (list, tuple, dict, set)):
             try:
                 return json.dumps(value, default=str, sort_keys=True)
-            except TypeError:
+            except (TypeError, ValueError):
                 return str(value)
         return str(value)
 
@@ -291,7 +291,7 @@ class VisdomLightningLogger(Logger):
 
     @rank_zero_only
     def finalize(self, status):
-        if self._tracking and self._experiment_started:
+        if self._experiment_started:
             exp_status = "finished" if status in ("success", "finished") else "failed"
             try:
                 reply = self.viz.finish_experiment(status=exp_status, env=self.env)
