@@ -12,14 +12,22 @@ on:
     types: [completed]
 
 permissions:
+  contents: read
   pull-requests: write
   actions: read
 
 jobs:
   thank-you:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: |
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
       - name: Download PR number artifact
         uses: actions/download-artifact@v8
         continue-on-error: true
@@ -44,29 +52,23 @@ jobs:
               return;
             }
 
-            const { existsSync, readFileSync } = await import('node:fs');
-            const raw = existsSync('.pr/NR') ? readFileSync('.pr/NR', 'utf8').trim() : '';
-            const prNumber = Number(raw || context.payload.workflow_run?.pull_requests?.[0]?.number);
-            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
-              core.info('Could not determine a valid pull request number; skipping.');
+            const { resolveWorkflowRunPr } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
+            );
+            const resolved = await resolveWorkflowRunPr({ github, context, core });
+            if (resolved.status === 'skipped') return;
+            if (resolved.status !== 'resolved') {
+              core.setFailed('Could not resolve pull request for workflow_run.');
+              return;
+            }
+
+            const pr = resolved.pr;
+            if (!pr.merged || pr.user?.type === 'Bot') {
+              core.info(`#${pr.number}: skipping (merged=${pr.merged}, bot=${pr.user?.type === 'Bot'}).`);
               return;
             }
 
             const { owner, repo } = context.repo;
-            const run = context.payload.workflow_run;
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-
-            const shaMatches = Boolean(run.head_sha && pr.head?.sha === run.head_sha);
-            const branchMatches = Boolean(run.head_branch && pr.head?.ref === run.head_branch);
-            if (!shaMatches && !branchMatches) {
-              core.warning(`PR #${prNumber} does not match workflow_run head; skipping.`);
-              return;
-            }
-            if (!pr.merged || pr.user?.type === 'Bot') {
-              core.info(`#${prNumber}: skipping (merged=${pr.merged}, bot=${pr.user?.type === 'Bot'}).`);
-              return;
-            }
-
             const author = pr.user.login;
             const body = [
               `Thank you for your contribution, @${author}! The FOSSASIA team will be at **OpenTechSummit India** in Mumbai on **5 November 2026**, and if you're around, we'd love to connect with you in person.`,
@@ -77,6 +79,6 @@ jobs:
             await github.rest.issues.createComment({
               owner,
               repo,
-              issue_number: prNumber,
+              issue_number: pr.number,
               body
             });

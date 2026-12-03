@@ -38,6 +38,7 @@ on:
         default: true
 
 permissions:
+  contents: read
   pull-requests: write
   issues: write
   actions: read
@@ -50,10 +51,18 @@ env:
 
 jobs:
   request:
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    if: |
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
       - name: Download PR number artifact
         uses: actions/download-artifact@v8
         continue-on-error: true
@@ -67,26 +76,37 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            const { existsSync, readFileSync } = await import('node:fs');
-            const raw = existsSync('.pr/NR') ? readFileSync('.pr/NR', 'utf8').trim() : '';
-            const prNumber = Number(raw || context.payload.workflow_run?.pull_requests?.[0]?.number);
-            if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
-              core.info('Could not determine a valid pull request number; skipping.');
+            const { resolveWorkflowRunPr } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
+            );
+            const resolved = await resolveWorkflowRunPr({ github, context, core });
+            if (resolved.status === 'skipped') return;
+            if (resolved.status !== 'resolved') {
+              core.setFailed('Could not resolve pull request for workflow_run.');
+              return;
+            }
+
+            const pr = resolved.pr;
+            if (pr.state !== 'open' || !(pr.labels ?? []).some(l => l.name === process.env.LABEL)) {
+              core.info(`#${pr.number}: skipping (state=${pr.state}, missing ${process.env.LABEL} label).`);
               return;
             }
 
             const { owner, repo } = context.repo;
-            const run = context.payload.workflow_run;
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-
-            const shaMatches = Boolean(run.head_sha && pr.head?.sha === run.head_sha);
-            const branchMatches = Boolean(run.head_branch && pr.head?.ref === run.head_branch);
-            if (!shaMatches && !branchMatches) {
-              core.warning(`PR #${prNumber} does not match workflow_run head; skipping.`);
-              return;
-            }
-            if (pr.state !== 'open' || !(pr.labels ?? []).some(l => l.name === process.env.LABEL)) {
-              core.info(`#${prNumber}: skipping (state=${pr.state}, missing ${process.env.LABEL} label).`);
+            const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+              owner, repo, issue_number: pr.number, per_page: 100,
+            });
+            const labelled = events.filter(e => e.event === 'labeled' && e.label?.name === process.env.LABEL);
+            const requestedAt = labelled.length
+              ? new Date(labelled[labelled.length - 1].created_at).getTime()
+              : 0;
+            const alreadyRequested = events.some(e =>
+              e.event === 'commented' &&
+              (e.user?.login ?? e.actor?.login) === 'github-actions[bot]' &&
+              new Date(e.created_at).getTime() >= requestedAt - 60000 &&
+              (e.body ?? '').includes('please add a **short screencast video**'));
+            if (alreadyRequested) {
+              core.info(`#${pr.number}: screencast request already posted for this label cycle.`);
               return;
             }
 
@@ -141,8 +161,7 @@ jobs:
               }
               return false;
             };
-            const botSaid = (events, marker) => events.some(e =>
-              e.event === 'commented' && e.actor?.login === BOT && (e.body ?? '').includes(marker));
+
             const act = async (msg, fn) => {
               core.info((DRY_RUN ? '[dry-run] ' : '') + msg);
               if (!DRY_RUN) await fn();
@@ -167,6 +186,9 @@ jobs:
                 if (!labelled.length) continue;
                 const requestedAt = new Date(labelled[labelled.length - 1].created_at).getTime();
                 const after = ts => ts && new Date(ts).getTime() > requestedAt;
+                const botSaid = marker => events.some(e =>
+                  e.event === 'commented' && (e.user?.login ?? e.actor?.login) === BOT
+                  && after(e.created_at) && (e.body ?? '').includes(marker));
 
                 const inline = await github.paginate(github.rest.pulls.listReviewComments, {
                   owner, repo, pull_number: n, per_page: 100,
@@ -201,7 +223,7 @@ jobs:
                 const hoursWaiting = (now - requestedAt) / HOUR;
 
                 if (hoursWaiting >= HOLD_HOURS) {
-                  if (botSaid(events, HOLD_MARKER)) {
+                  if (botSaid(HOLD_MARKER)) {
                     core.info(`#${n}: on hold, waiting for a video`);
                     continue;
                   }
@@ -221,7 +243,27 @@ jobs:
                   continue;
                 }
 
-                if (hoursWaiting >= REMIND_HOURS && !botSaid(events, REMIND_MARKER)) {
+                const hasInitialRequest = events.some(e =>
+                  e.event === 'commented' && (e.user?.login ?? e.actor?.login) === BOT
+                  && new Date(e.created_at).getTime() >= requestedAt - 60000
+                  && (e.body ?? '').includes('please add a **short screencast video**'));
+                if (!hasInitialRequest) {
+                  const days = Math.round(HOLD_HOURS / 24);
+                  await act(`#${n}: posting missing initial screencast request`, () =>
+                    github.rest.issues.createComment({
+                      owner, repo, issue_number: n,
+                      body: [
+                        `Hi @${author}, thanks for your contribution!`,
+                        ``,
+                        `Before we can review this pull request, please add a **short screencast video** showing the change working (before and after where relevant). You can put it in the description or in a comment.`,
+                        ``,
+                        `If no video is added within **${days} days**, the pull request is put on hold until one is added. Nothing is closed.`,
+                      ].join('\n'),
+                    }));
+                  continue;
+                }
+
+                if (hoursWaiting >= REMIND_HOURS && !botSaid(REMIND_MARKER)) {
                   const left = Math.max(1, Math.ceil((HOLD_HOURS - hoursWaiting) / 24));
                   await act(`#${n}: posting reminder (${left} day(s) left)`, () =>
                     github.rest.issues.createComment({
