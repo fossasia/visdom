@@ -137,9 +137,14 @@ class VisdomLightningLogger(Logger):
         return True
 
     @staticmethod
-    def _is_lost_reply(reply):
-        """Return True when an unaccepted reply carries no server refusal."""
-        return reply is False or reply is None or reply == ""
+    def _is_confirmed_refusal(reply):
+        """Return True only for server replies guaranteed to precede any write."""
+        if reply == "readonly":
+            return True
+        if isinstance(reply, dict):
+            error = reply.get("error")
+            return isinstance(error, str) and bool(error.strip())
+        return False
 
     def _call_tracking(self, call, action):
         """Send an experiment-tracking request and update lifecycle state."""
@@ -154,7 +159,7 @@ class VisdomLightningLogger(Logger):
             self._experiment_started = True
             self._experiment_start_attempted = True
         else:
-            if self._is_lost_reply(reply):
+            if not self._is_confirmed_refusal(reply):
                 self._experiment_start_attempted = True
             self._tracking = False
 

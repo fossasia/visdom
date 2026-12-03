@@ -540,6 +540,47 @@ class TestExperimentTracking(unittest.TestCase):
         self.logger.finalize("success")
         self.viz.finish_experiment.assert_not_called()
 
+    def test_confirmed_json_refusal_disables_tracking_without_finishing(self):
+        refusals = (
+            {
+                "success": False,
+                "error": "Experiment logging is disabled while the server is in "
+                "readonly mode",
+            },
+            {"error": "Your role is read-only in this workspace."},
+        )
+        for idx, refusal in enumerate(refusals):
+            with self.subTest(refusal=refusal):
+                logger = _logger(env="refused_{}".format(idx))
+                logger.viz.log_metrics.side_effect = None
+                logger.viz.log_metrics.return_value = refusal
+                with self.assertWarns(UserWarning):
+                    logger.log_metrics({"loss": 0.5}, step=1)
+                self.assertFalse(logger._tracking)
+                self.assertFalse(logger._experiment_started)
+                self.assertFalse(logger._experiment_start_attempted)
+                logger.finalize("success")
+                logger.viz.finish_experiment.assert_not_called()
+
+    def test_finalize_finishes_after_unrecognized_error_response(self):
+        for idx, reply in enumerate(("<h1>500 - Internal Server Error</h1>", "", None)):
+            with self.subTest(reply=reply):
+                logger = _logger(env="uncertain_{}".format(idx))
+                logger.viz.log_metrics.side_effect = None
+                logger.viz.log_metrics.return_value = reply
+                with self.assertWarns(UserWarning):
+                    logger.log_metrics({"loss": 0.5}, step=1)
+                self.assertFalse(logger._tracking)
+                self.assertFalse(logger._experiment_started)
+                self.assertTrue(logger._experiment_start_attempted)
+
+                logger.finalize("success")
+                logger.viz.finish_experiment.assert_called_once_with(
+                    status="finished", env="uncertain_{}".format(idx)
+                )
+                self.assertFalse(logger._experiment_start_attempted)
+                logger.viz.save.assert_called_once_with(["uncertain_{}".format(idx)])
+
 
 if __name__ == "__main__":
     unittest.main()
