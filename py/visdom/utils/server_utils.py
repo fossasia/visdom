@@ -27,6 +27,7 @@ from collections import OrderedDict
 
 import tornado.escape
 import tornado.ioloop
+import tornado.web
 
 MAX_ENV_NAME_LEN = 25
 from collections.abc import Mapping, Sequence
@@ -836,6 +837,147 @@ def pair_by_label(labels, entry_labels, names=None, new_names=None):
     return idxs
 
 
+def check_max_points(opts):
+    limit = opts.get("max_points")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise tornado.web.HTTPError(400, reason="max_points must be a positive integer")
+
+
+# Per-point trace attributes that Plotly maps by sample index, as
+# ``(path, ...)`` key paths relative to the trace.
+POINT_ARRAY_PATHS = (
+    ("text",),
+    ("texttemplate",),
+    ("textposition",),
+    ("hovertext",),
+    ("hovertemplate",),
+    ("customdata",),
+    ("ids",),
+    ("textfont", "color"),
+    ("textfont", "size"),
+    ("textfont", "family"),
+    ("marker", "color"),
+    ("marker", "size"),
+    ("marker", "symbol"),
+    ("marker", "opacity"),
+    ("marker", "angle"),
+    ("marker", "line", "color"),
+    ("marker", "line", "width"),
+)
+
+
+def _coordinate_rows(trace, axis):
+    """Return ``(path, samples)`` rows for a coordinate axis.
+
+    A multicategory axis is a list of category rows, each holding one entry
+    per sample, so its samples are trimmed within every row.
+    """
+    values = trace.get(axis)
+    if not isinstance(values, list):
+        return []
+    if values and all(isinstance(row, list) for row in values):
+        return [(f"{axis}/{i}", row) for i, row in enumerate(values)]
+    return [(axis, values)]
+
+
+def _point_array(trace, path):
+    node = trace
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, list) else None
+
+
+def trim_plot_points(pane, ops=None):
+    """Evict the same leading samples from coordinates and point attributes."""
+    limit = pane.get("max_points")
+    if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
+        return
+    content = pane.get("content")
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(data, list):
+        return
+    for idx, trace in enumerate(data):
+        if not isinstance(trace, dict):
+            continue
+        if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
+            continue
+        is_3d = trace["type"] == "scatter3d"
+        coordinates = [
+            row
+            for axis in (("x", "y", "z") if is_3d else ("x", "y"))
+            for row in _coordinate_rows(trace, axis)
+        ]
+        lengths = [len(values) for _, values in coordinates]
+        if not lengths or max(lengths) <= limit:
+            continue
+        plotted = min(lengths)
+        expired = max(0, plotted - limit)
+        xs, ys = trace.get("x"), trace.get("y")
+        # Plotly derives a missing axis from its origin and step. Preserve
+        # the coordinates of the retained samples as the oldest ones expire.
+        if not is_3d and (xs is None or ys is None):
+            axis = "x" if xs is None else "y"
+            origin_key = axis + "0"
+            origin = trace.get(origin_key, 0)
+            step = trace.get("d" + axis, 1)
+            if not isinstance(origin, (int, float)) or not isinstance(
+                step, (int, float)
+            ):
+                continue
+            trace[origin_key] = origin + expired * (step or 1)
+            if ops is not None:
+                ops.append(
+                    {
+                        "op": "add",
+                        "path": f"/content/data/{idx}/{origin_key}",
+                        "value": trace[origin_key],
+                    }
+                )
+        # ``selectedpoints`` holds sample indices rather than one entry per
+        # sample: keep the retained ones and shift them to the new origin.
+        selected = trace.get("selectedpoints")
+        if isinstance(selected, list):
+            rebased = [
+                i - expired
+                for i in selected
+                if type(i) is int and expired <= i < plotted
+            ]
+            if rebased != selected:
+                selected[:] = rebased
+                if ops is not None:
+                    ops.append(
+                        {
+                            "op": "replace",
+                            "path": f"/content/data/{idx}/selectedpoints",
+                            "value": rebased[:],
+                        }
+                    )
+        arrays = coordinates + [
+            ("/".join(path), _point_array(trace, path)) for path in POINT_ARRAY_PATHS
+        ]
+        for key, values in arrays:
+            if values is None:
+                continue
+            path = f"/content/data/{idx}/{key}"
+            if len(values) > plotted:
+                # Drop the unplotted suffix as well as expired leading samples.
+                values[:] = values[expired:plotted]
+                if ops is not None:
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                continue
+            count = min(expired, len(values))
+            del values[:count]
+            if ops is not None and count:
+                if count > len(values):
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                else:
+                    ops.extend(
+                        {"op": "remove", "path": path + "/0"} for _ in range(count)
+                    )
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -993,6 +1135,10 @@ def window(args):
             # Names the traces of labels the first call didn't have.
             if isinstance(opts.get("legend"), (list, tuple)):
                 p["legend"] = list(opts["legend"])
+        if opts.get("max_points") is not None:
+            check_max_points(opts)
+            p["max_points"] = opts["max_points"]
+            trim_plot_points(p)
 
     return p
 
