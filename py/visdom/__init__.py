@@ -18,6 +18,7 @@ import requests
 import ssl
 import traceback
 import threading
+import weakref
 import websocket  # type: ignore
 import json
 import hashlib
@@ -1351,28 +1352,42 @@ class Visdom(object):
             return sess
 
     def _start_session_reaper(self):
+        client_ref = weakref.ref(self)
+
         def run_reaper():
             while True:
-                time.sleep(self.session_idle_check_interval)
-                idle_for = time.time() - self._last_post_time
-                if idle_for <= self.session_idle_timeout:
-                    continue
-                with self._session_lock:
-                    if (
-                        self._session is not None
-                        and time.time() - self._last_post_time
-                        > self.session_idle_timeout
-                    ):
-                        logger.info(
-                            "Closing idle visdom HTTP session after %ds of "
-                            "inactivity; it will be recreated on the next send.",
-                            int(idle_for),
-                        )
-                        try:
-                            self._session.close()
-                        except Exception:
-                            pass
-                        self._session = None
+                client = client_ref()
+                if client is None:
+                    return
+                interval = client.session_idle_check_interval
+                # The worker must not keep the client alive while sleeping.
+                del client
+                time.sleep(interval)
+                client = client_ref()
+                if client is None:
+                    return
+                try:
+                    idle_for = time.time() - client._last_post_time
+                    if idle_for <= client.session_idle_timeout:
+                        continue
+                    with client._session_lock:
+                        if (
+                            client._session is not None
+                            and time.time() - client._last_post_time
+                            > client.session_idle_timeout
+                        ):
+                            logger.info(
+                                "Closing idle visdom HTTP session after %ds of "
+                                "inactivity; it will be recreated on the next send.",
+                                int(idle_for),
+                            )
+                            try:
+                                client._session.close()
+                            except Exception:
+                                pass
+                            client._session = None
+                finally:
+                    del client
 
         self.session_reaper_thread = threading.Thread(
             target=run_reaper, name="Visdom-Session-Reaper", daemon=True

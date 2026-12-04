@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+
+# Copyright 2017-present, The Visdom Authors
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Control the worker's waits without depending on wall-clock sleeps."""
+
+import gc
+from queue import Queue
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+import weakref
+
+import pytest
+
+import visdom
+from visdom import Visdom
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def reaper_clock(monkeypatch):
+    class StopReaper(Exception):
+        pass
+
+    waits = Queue()
+    resume = threading.Semaphore(0)
+    stopped = threading.Event()
+    workers = []
+    clock = SimpleNamespace(now=100)
+
+    def sleep(interval):
+        waits.put(interval)
+        resume.acquire()
+        if stopped.is_set():
+            raise StopReaper
+
+    class ReaperThread(threading.Thread):
+        def __init__(self, *, target, **kwargs):
+            def run():
+                try:
+                    target()
+                except StopReaper:
+                    pass
+
+            super().__init__(target=run, **kwargs)
+            workers.append(self)
+
+    monkeypatch.setattr(
+        visdom, "time", SimpleNamespace(time=lambda: clock.now, sleep=sleep)
+    )
+    monkeypatch.setattr(
+        visdom, "threading", SimpleNamespace(Thread=ReaperThread, Lock=threading.Lock)
+    )
+    monkeypatch.setattr(Visdom, "_handle_post", lambda *args, **kwargs: True)
+    clock.wait = lambda: waits.get(timeout=3)
+    clock.resume = resume.release
+    yield clock
+    stopped.set()
+    for worker in workers:
+        resume.release()
+        worker.join(timeout=3)
+        assert not worker.is_alive(), "test left a session reaper running"
+
+
+@pytest.mark.parametrize("completed_check", [False, True])
+def test_discarded_client_is_collected_and_worker_exits(reaper_clock, completed_check):
+    client = Visdom(
+        use_incoming_socket=False,
+        session_idle_timeout=20,
+        session_idle_check_interval=5,
+    )
+    worker = client.session_reaper_thread
+    reference = weakref.ref(client)
+    assert reaper_clock.wait() == 5
+    if completed_check:
+        reaper_clock.now = 105
+        reaper_clock.resume()
+        assert reaper_clock.wait() == 5
+
+    del client
+    gc.collect()
+
+    assert reference() is None
+    reaper_clock.resume()
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_idle_session_is_closed_and_client_can_create_another(
+    reaper_clock, close_fails
+):
+    client = Visdom(use_incoming_socket=False, session_idle_timeout=20)
+    session = Mock()
+    if close_fails:
+        session.close.side_effect = RuntimeError("close failed")
+    client._session = session
+    assert reaper_clock.wait() == visdom.SESSION_IDLE_CHECK_INTERVAL
+
+    reaper_clock.now = 121
+    reaper_clock.resume()
+    reaper_clock.wait()
+
+    session.close.assert_called_once_with()
+    assert client._session is None
+    replacement = client.session
+    assert replacement is not session
+    assert client.session is replacement
+    replacement.close()
+
+
+def test_recent_session_is_kept_and_updated_check_interval_is_used(reaper_clock):
+    client = Visdom(use_incoming_socket=False, session_idle_timeout=20)
+    session = Mock()
+    client._session = session
+    reaper_clock.wait()
+    client.session_idle_check_interval = 7
+    reaper_clock.now = 120
+    reaper_clock.resume()
+
+    assert reaper_clock.wait() == 7
+    session.close.assert_not_called()
+    assert client._session is session
+
+
+def test_idle_check_rechecks_activity_after_acquiring_the_lock(reaper_clock):
+    client = Visdom(use_incoming_socket=False, session_idle_timeout=20)
+    session = Mock()
+    client._session = session
+    reaper_clock.wait()
+
+    class ActiveOnLock:
+        def __enter__(self):
+            # A send completed while the reaper was waiting for this lock.
+            client._last_post_time = reaper_clock.now
+
+        def __exit__(self, *args):
+            pass
+
+    client._session_lock = ActiveOnLock()
+    reaper_clock.now = 121
+    reaper_clock.resume()
+    reaper_clock.wait()
+
+    session.close.assert_not_called()
+    assert client._session is session
+
+
+def test_reaped_client_is_collected_while_worker_waits(reaper_clock):
+    client = Visdom(use_incoming_socket=False, session_idle_timeout=20)
+    client._session = Mock()
+    reaper_clock.wait()
+    reaper_clock.now = 121
+    reaper_clock.resume()
+    reaper_clock.wait()
+    assert client._session is None
+    worker = client.session_reaper_thread
+    reference = weakref.ref(client)
+
+    del client
+    gc.collect()
+
+    assert reference() is None
+    reaper_clock.resume()
+    worker.join(timeout=3)
+    assert not worker.is_alive()
