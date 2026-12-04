@@ -235,3 +235,29 @@ test.describe('plot redraws', () => {
     expect(shared.sourceY).toEqual(before);
   });
 });
+
+test('a live rolling trace keeps its newest samples', async ({
+  page,
+  request,
+}) => {
+  const eid = 'rolling-' + Date.now();
+  const trace = (x) => ({ type: 'scatter', name: 'loss', x, y: x });
+  const win = 'loss';
+  const post = async (route, data) => {
+    const response = await request.post(route, { data: { eid, win, ...data } });
+    expect(response.ok()).toBeTruthy();
+  };
+  await post('/events', {
+    opts: { max_points: 3 },
+    layout: {},
+    data: [trace([0, 1, 2, 3])],
+  });
+  await page.goto('/env/' + eid);
+  const xs = () =>
+    page.locator(plotSelector).evaluate((graph) => graph.data[0].x);
+  await expect.poll(xs).toEqual([1, 2, 3]);
+  await post('/update', { append: true, data: [trace([4, 5])] });
+  await expect.poll(xs).toEqual([3, 4, 5]);
+  await page.reload();
+  await expect.poll(xs).toEqual([3, 4, 5]);
+});
