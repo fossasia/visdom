@@ -62,12 +62,18 @@ class VisdomLightningLogger(Logger):
     Lightning computes the norms with its own utility and they arrive
     through ``log_metrics`` like any other metric.
 
-    When training ends (success or failure) ``finalize`` makes one
+    When training ends (success or failure) ``finalize`` makes a
     best-effort request to mark the experiment ``"finished"`` or
     ``"failed"`` (when tracking started or was attempted without a
     confirmed pre-write server refusal) and saves the env on the server
-    so the run can be reloaded later. If tracking was refused pre-write or
-    finishing fails, the saved env may remain without a terminal status.
+    so the run can be reloaded later. The pending-finish state is
+    retained until a terminal reply is confirmed so a subsequent
+    ``finalize`` call can retry if an earlier finish failed (for example,
+    before a delayed first write committed). Note that Lightning calls
+    ``finalize("success")`` before profiler reporting, and
+    ``ExperimentStore`` treats terminal statuses as immutable, so a
+    failure raised during profiler teardown after ``"finished"`` is
+    already confirmed cannot overwrite that status.
 
     Experiment tracking via Visdom's Experiments API (``viz.experiment``,
     ``viz.log_metrics``, ``viz.finish_experiment``) is enabled by default
@@ -318,18 +324,22 @@ class VisdomLightningLogger(Logger):
     @rank_zero_only
     def finalize(self, status):
         if self._experiment_started or self._experiment_start_attempted:
+            self._tracking = False
             exp_status = "finished" if status in ("success", "finished") else "failed"
+            confirmed = False
             try:
                 reply = self.viz.finish_experiment(status=exp_status, env=self.env)
-                self._check_experiment_reply(reply, "finish experiment tracking")
+                confirmed = self._check_experiment_reply(
+                    reply, "finish experiment tracking"
+                )
             except Exception as e:
                 warnings.warn(
                     "VisdomLightningLogger failed to finish experiment "
                     "tracking: {}".format(e)
                 )
-            self._tracking = False
-            self._experiment_started = False
-            self._experiment_start_attempted = False
+            if confirmed:
+                self._experiment_started = False
+                self._experiment_start_attempted = False
         try:
             self.viz.save([self.env])
         except Exception as e:

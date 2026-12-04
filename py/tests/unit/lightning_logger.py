@@ -536,8 +536,45 @@ class TestExperimentTracking(unittest.TestCase):
         self.viz.finish_experiment.assert_called_once_with(
             status="finished", env="exp_run"
         )
-        self.assertFalse(self.logger._experiment_start_attempted)
+        self.assertTrue(self.logger._experiment_start_attempted)
         self.viz.save.assert_called_once_with(["exp_run"])
+
+        self.viz.finish_experiment.return_value = {
+            "env_id": "exp_run",
+            "status": "finished",
+        }
+        self.logger.finalize("success")
+        self.assertEqual(self.viz.finish_experiment.call_count, 2)
+        self.assertFalse(self.logger._experiment_start_attempted)
+
+        self.logger.finalize("success")
+        self.assertEqual(self.viz.finish_experiment.call_count, 2)
+
+    def test_finalize_retains_start_state_when_finish_raises_and_retries(self):
+        self.logger.log_hyperparams({"lr": 0.1})
+        self.assertTrue(self.logger._experiment_started)
+        self.assertTrue(self.logger._experiment_start_attempted)
+
+        self.viz.finish_experiment.side_effect = RuntimeError("finish fail")
+        with self.assertWarns(UserWarning):
+            self.logger.finalize("success")
+        self.assertFalse(self.logger._tracking)
+        self.assertTrue(self.logger._experiment_started)
+        self.assertTrue(self.logger._experiment_start_attempted)
+
+        self.viz.finish_experiment.side_effect = None
+        self.viz.finish_experiment.return_value = {
+            "env_id": "exp_run",
+            "status": "failed",
+        }
+        self.logger.finalize("failed")
+        self.assertEqual(self.viz.finish_experiment.call_count, 2)
+        self.assertEqual(
+            self.viz.finish_experiment.call_args.kwargs,
+            {"status": "failed", "env": "exp_run"},
+        )
+        self.assertFalse(self.logger._experiment_started)
+        self.assertFalse(self.logger._experiment_start_attempted)
 
     def test_first_log_metrics_rejection_disables_tracking_without_finishing(self):
         self.viz.log_metrics.side_effect = None
