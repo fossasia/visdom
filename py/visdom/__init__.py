@@ -4518,11 +4518,12 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns in X"
 
+        positions = Y.tolist() if rownames is None else rownames
         data = []
         for k in range(X.shape[1]):
             _data = {
                 "y": X.take(k, 1).tolist(),
-                "x": opts.get("rownames", Y.tolist()),
+                "x": positions,
                 "type": "bar",
             }
             if opts.get("legend"):

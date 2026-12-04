@@ -762,6 +762,7 @@ def test_bar_2d_row_vector_still_squeezes(capture_send):
     "kwargs, positions, heights",
     [
         ({"Y": [10]}, [10], [[1], [2]]),
+        ({"Y": [10], "opts": {"rownames": None}}, [10], [[1], [2]]),
         ({"opts": {"rownames": ["run"]}}, ["run"], [[1], [2]]),
         ({"Y": [10, 20]}, [10, 20], [[1, 2]]),
         ({"opts": {"rownames": ["a", "b"]}}, ["a", "b"], [[1, 2]]),
