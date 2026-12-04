@@ -242,6 +242,22 @@ class TestDispatch(tornado.testing.AsyncTestCase):
         assert pending == set()
 
     @gen_test
+    async def test_a_full_pending_set_skips_the_delivery(self):
+        # A receiver that hangs holds each delivery for the request timeout,
+        # so the number in flight is bounded rather than growing with the
+        # logging rate.
+        pending = {object() for _ in range(webhooks.MAX_PENDING)}
+        client = Answering()
+
+        task = webhooks.dispatch(
+            allowing(), firing(), "main", "fired", pending, client=client
+        )
+
+        assert task is None
+        assert client.calls == []
+        assert len(pending) == webhooks.MAX_PENDING
+
+    @gen_test
     async def test_the_policy_is_asked_again_here(self):
         # A rule outlives the flags it was set under.
         pending = set()

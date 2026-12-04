@@ -184,10 +184,11 @@ class Application(tornado.web.Application):
         eager_data_loading=False,
         save_interval=DEFAULT_SAVE_INTERVAL,
         save_threshold=DEFAULT_SAVE_THRESHOLD,
+        env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+        *,
         allow_webhooks=False,
         webhook_hosts=(),
         allow_local_webhooks=False,
-        env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
     ):
         self.eager_data_loading = eager_data_loading
         self.max_image_history = DEFAULT_MAX_IMAGE_HISTORY

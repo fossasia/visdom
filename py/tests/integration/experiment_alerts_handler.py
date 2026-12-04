@@ -238,6 +238,28 @@ class TestAlertsEndpoint(AlertsTestCase):
         )
         self.assertEqual(response.code, 400)
 
+    def test_an_unknown_key_in_the_alert_is_400_and_named(self):
+        response = self.set_alert(for_step=3)
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("for_step", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_an_unknown_key_in_the_request_is_400_and_named(self):
+        response = self.post_json(
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 2.0"},
+                "bogus": 1,
+            },
+        )
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("bogus", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
     def test_an_unknown_action_is_400(self):
         response = self.post_json("/experiments/alerts", {"action": "fire"})
         self.assertEqual(response.code, 400)
@@ -293,8 +315,21 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
         self.assertEqual(response.code, 200)
         rules = json.loads(response.body)
         self.assertEqual(rules[0]["action"], "webhook")
-        self.assertEqual(rules[0]["url"], "https://hooks.example.com/t")
-        self.assertEqual(self.stored_alerts(), rules)
+        self.assertEqual(rules[0]["url"], "https://hooks.example.com")
+        self.assertEqual(
+            self.stored_alerts()[0]["url"], "https://hooks.example.com/t"
+        )
+
+    def test_a_read_never_returns_the_path_of_a_webhook_url(self):
+        # For Slack and Discord the path is the secret, so a reader who can
+        # see the rules must not be able to copy it.
+        secret = "https://hooks.example.com/services/T0/B0/SECRET?token=abc"
+        self.set_alert(action="webhook", url=secret)
+
+        read = json.loads(self.fetch("/experiments/alerts?eid=main").body)
+        self.assertEqual(read[0]["url"], "https://hooks.example.com")
+        self.assertNotIn("SECRET", json.dumps(read))
+        self.assertEqual(self.stored_alerts()[0]["url"], secret)
 
     def test_a_subdomain_of_a_dotted_entry_is_allowed(self):
         response = self.set_alert(

@@ -1862,9 +1862,9 @@ Arguments:
 - `message`: Replaces the generated text with one of your own, in the toast and in the webhook body alike.
 - `env`: Environment whose metrics to watch. Defaults to the client's env.
 
-Setting the same metric and condition again replaces that rule and resets its streak; a metric may carry several rules of different conditions at once. An environment is limited to 20 rules. Returns the environment's complete rule list.
+Setting the same metric and condition again replaces that rule and resets its streak; a metric may carry several rules of different conditions at once. An environment is limited to 20 rules. Returns the environment's complete rule list. A webhook `url` comes back cut to its scheme and host: the path of a Slack or Discord URL is the secret that posts to the channel, so a read never returns it.
 
-Rules live on the experiment record, so they are persisted, forked and restored with the environment, and a restarted server picks up a streak where it left off. A finished experiment refuses a new rule — it will record no further observations, so the rule could never fire.
+Rules live on the experiment record, so they are persisted with the environment and a restarted server picks up a streak where it left off. Uploading an environment JSON file restores the windows and layout only; the rules on its experiment record are not carried over by that upload. A finished experiment refuses a new rule — it will record no further observations, so the rule could never fire.
 
 A `"webhook"` rule POSTs one JSON body per firing:
 

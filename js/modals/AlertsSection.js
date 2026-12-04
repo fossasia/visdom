@@ -7,7 +7,7 @@
  *
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import { fetchMetricAlerts, updateMetricAlerts } from '../api/experimentsApi';
 
@@ -49,6 +49,18 @@ function AlertsSection({ activeEnv, canWrite, envList, show }) {
     threshold: '',
   });
 
+  // The environment selected now, read when a write resolves, so an answer
+  // for one environment is never shown under another.
+  const eidRef = useRef(eid);
+  useEffect(() => {
+    eidRef.current = eid;
+  }, [eid]);
+
+  // Counts the writes that have succeeded. A read started before a write
+  // can resolve after it; its list predates the write and must not replace
+  // the list the write returned.
+  const writes = useRef(0);
+
   useEffect(() => {
     setEid(activeEnv || envList[0] || 'main');
   }, [activeEnv, show]);
@@ -57,23 +69,34 @@ function AlertsSection({ activeEnv, canWrite, envList, show }) {
   useEffect(() => {
     if (!show) return undefined;
     let current = true;
+    const readStartedAt = writes.current;
     setRules(null);
     setError('');
     fetchMetricAlerts(eid)
-      .then((list) => current && setRules(list))
+      .then(
+        (list) => current && readStartedAt === writes.current && setRules(list)
+      )
       .catch((err) => current && setError(err.message));
     return () => {
       current = false;
     };
   }, [eid, show]);
 
-  // Every write answers with the environment's rules after the change.
+  // Every write answers with the environment's rules after the change. The
+  // answer is applied only while that environment is still the one shown.
   const send = (body) => {
+    const target = eid;
     setPending(true);
     setError('');
-    updateMetricAlerts({ ...body, eid })
-      .then(setRules)
-      .catch((err) => setError(err.message))
+    updateMetricAlerts({ ...body, eid: target })
+      .then((list) => {
+        if (eidRef.current !== target) return;
+        writes.current += 1;
+        setRules(list);
+      })
+      .catch((err) => {
+        if (eidRef.current === target) setError(err.message);
+      })
       .finally(() => setPending(false));
   };
 
