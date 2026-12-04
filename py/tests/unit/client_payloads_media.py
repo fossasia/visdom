@@ -294,9 +294,11 @@ def test_image_points_a_channels_last_array_to_transpose(offline_client, shape):
     with pytest.raises(ValueError) as error:
         offline_client.image(np.zeros(shape, dtype=np.uint8))
     message = str(error.value)
-    assert message.startswith("Shape {} looks like HxWxC".format(shape))
+    assert message.startswith(
+        "Unsupported number of image channels: {}.".format(shape[0])
+    )
+    assert "If shape {} is HxWxC (channels last)".format(shape) in message
     assert "use np.transpose(img, (2, 0, 1))" in message
-    assert "number of image channels" not in message
 
 
 def _follow_hint(draw, pattern, **names):
@@ -393,8 +395,11 @@ def test_images_points_a_channels_last_batch_to_transpose(offline_client, batch)
     with pytest.raises(ValueError) as error:
         offline_client.images(batch)
     message = str(error.value)
-    assert message.startswith("Shape {} looks like NxHxWxC".format(np.shape(batch)))
-    assert "number of image channels" not in message
+    channels = np.shape(batch)[1]
+    assert message.startswith(
+        "Unsupported number of image channels: {}.".format(channels)
+    )
+    assert "If shape {} is NxHxWxC".format(np.shape(batch)) in message
     assert "use np.transpose(batch, (0, 3, 1, 2))" in message
 
 
@@ -426,7 +431,53 @@ def test_images_never_hints_about_its_own_grid(offline_client, shape, padding):
 
 def test_images_still_tiles_a_chw_batch_whose_width_is_three(capture_send):
     """(N, 3, H, 3) is a valid CHW batch, not channels last."""
-    sent = capture_send(lambda v: v.images(np.zeros((2, 3, 4, 3)), padding=0))
+    batch = np.random.RandomState(3).randint(2, 256, (2, 3, 4, 3)).astype(np.uint8)
+    shown = decode(capture_send(lambda v: v.images(batch, padding=0)))[1]
+    assert shown.shape == (4, 6, 3)
+    np.testing.assert_array_equal(shown[:, :3], batch[0].transpose(1, 2, 0))
+    np.testing.assert_array_equal(shown[:, 3:], batch[1].transpose(1, 2, 0))
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(8, 8, 3), (8, 8, 4), (16, 9, 1)],
+    ids=["8ch_width3", "8ch_width4", "16ch_width1"],
+)
+def test_image_names_the_channel_count_of_an_ambiguous_shape(offline_client, shape):
+    """A feature map can look channels last; the transpose is only offered."""
+    with pytest.raises(ValueError) as error:
+        offline_client.image(np.zeros(shape))
+    message = str(error.value)
+    assert message.startswith(
+        "Unsupported number of image channels: {}.".format(shape[0])
+    )
+    assert "If shape {} is HxWxC".format(shape) in message
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(0, 2, 8, 8), (0, 8, 8, 3), (0, 5, 4, 4)],
+    ids=["2ch", "channels_last", "5ch"],
+)
+def test_images_checks_channels_before_an_empty_grid(offline_client, shape):
+    with pytest.raises(ValueError, match="Unsupported number of image channels"):
+        offline_client.images(np.zeros(shape))
+
+
+@pytest.mark.parametrize("shape", [(0, 3, 8, 8), (0, 1, 8, 8), (0, 4, 2, 2)])
+def test_images_refuses_an_empty_batch(offline_client, shape):
+    with pytest.raises(ValueError, match="needs at least one image"):
+        offline_client.images(np.zeros(shape))
+
+
+@pytest.mark.parametrize("nrow", [0, -1, 2.0, True, None])
+def test_images_refuses_a_bad_nrow(offline_client, nrow):
+    with pytest.raises(ValueError, match="nrow should be a positive integer"):
+        offline_client.images(np.zeros((2, 3, 4, 4)), nrow=nrow)
+
+
+def test_images_takes_a_numpy_nrow(capture_send):
+    sent = capture_send(lambda v: v.images(np.zeros((4, 3, 4, 4)), nrow=np.int64(2)))
     assert sent["payload"]["data"][0]["type"] == "image"
 
 
