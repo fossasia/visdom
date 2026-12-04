@@ -629,6 +629,60 @@ class TestExperimentTracking(unittest.TestCase):
                 self.assertFalse(logger._experiment_start_attempted)
                 logger.viz.save.assert_called_once_with(["uncertain_{}".format(idx)])
 
+    def test_set_hyperparameters_are_serialized_deterministically(self):
+        top = VisdomLightningLogger._sanitize_param_value({"b", "a", "c"})
+        self.assertEqual(top, '["a", "b", "c"]')
+        self.assertEqual(
+            VisdomLightningLogger._sanitize_param_value(frozenset({"c", "a", "b"})),
+            top,
+        )
+        self.assertEqual(
+            VisdomLightningLogger._sanitize_param_value({1, "a", 2}),
+            '[1, 2, "a"]',
+        )
+        nested = {"tags": {"b", "a"}, "frozen": frozenset({2, 1})}
+        self.assertEqual(
+            VisdomLightningLogger._sanitize_param_value(nested),
+            '{"frozen": [1, 2], "tags": ["a", "b"]}',
+        )
+
+        logger = _logger(env="set_hparams")
+        logger.log_hyperparams({"tags": {"b", "a"}})
+        logger.viz.experiment.assert_called_once_with(
+            params={"tags": '["a", "b"]'}, env="set_hparams"
+        )
+
+    def test_finalize_clears_flags_when_experiment_is_already_terminal(self):
+        terminal_replies = (
+            "<title>Visdom - Error 409</title>",
+            "<h1>409 - Conflict</h1>",
+            "experiment is already finished",
+            {"error": "already failed"},
+        )
+        for idx, terminal_reply in enumerate(terminal_replies):
+            env = "terminal_{}".format(idx)
+            with self.subTest(terminal_reply=terminal_reply):
+                logger = _logger(env=env)
+                logger.log_metrics({"loss": 0.5}, step=1)
+                logger.viz.finish_experiment.side_effect = None
+                logger.viz.finish_experiment.return_value = False
+                with self.assertWarns(UserWarning):
+                    logger.finalize("success")
+                self.assertTrue(logger._experiment_started)
+                self.assertTrue(logger._experiment_start_attempted)
+
+                logger.viz.finish_experiment.return_value = terminal_reply
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    logger.finalize("success")
+                self.assertEqual(caught, [])
+                self.assertFalse(logger._tracking)
+                self.assertFalse(logger._experiment_started)
+                self.assertFalse(logger._experiment_start_attempted)
+
+                logger.finalize("success")
+                self.assertEqual(logger.viz.finish_experiment.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

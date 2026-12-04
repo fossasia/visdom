@@ -180,6 +180,28 @@ class VisdomLightningLogger(Logger):
             self._tracking = False
 
     @staticmethod
+    def _is_already_terminal_reply(reply):
+        """Return True when a finish reply indicates the run is already terminal."""
+        if isinstance(reply, dict):
+            reply = reply.get("error", "")
+        if not isinstance(reply, str):
+            return False
+        text = reply.lower()
+        return (
+            "visdom - error 409" in text
+            or "409 - conflict" in text
+            or "409 conflict" in text
+            or "already finished" in text
+            or "already failed" in text
+        )
+
+    @staticmethod
+    def _json_default(value):
+        if isinstance(value, (set, frozenset)):
+            return sorted(value, key=lambda item: (type(item).__qualname__, str(item)))
+        return str(value)
+
+    @staticmethod
     def _sanitize_param_value(value):
         """Convert a hyperparameter value into a JSON-safe scalar, or None."""
         if value is None:
@@ -202,9 +224,13 @@ class VisdomLightningLogger(Logger):
                 return VisdomLightningLogger._sanitize_param_value(item())
             except Exception:
                 return str(value)
-        if isinstance(value, (list, tuple, dict, set)):
+        if isinstance(value, (list, tuple, dict, set, frozenset)):
             try:
-                return json.dumps(value, default=str, sort_keys=True)
+                return json.dumps(
+                    value,
+                    default=VisdomLightningLogger._json_default,
+                    sort_keys=True,
+                )
             except (TypeError, ValueError):
                 return str(value)
         return str(value)
@@ -329,9 +355,12 @@ class VisdomLightningLogger(Logger):
             confirmed = False
             try:
                 reply = self.viz.finish_experiment(status=exp_status, env=self.env)
-                confirmed = self._check_experiment_reply(
-                    reply, "finish experiment tracking"
-                )
+                if self._is_already_terminal_reply(reply):
+                    confirmed = True
+                else:
+                    confirmed = self._check_experiment_reply(
+                        reply, "finish experiment tracking"
+                    )
             except Exception as e:
                 warnings.warn(
                     "VisdomLightningLogger failed to finish experiment "
