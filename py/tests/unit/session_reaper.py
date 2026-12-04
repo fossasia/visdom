@@ -3,6 +3,9 @@
 # Copyright 2017-present, The Visdom Authors
 # All rights reserved.
 #
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+#
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -170,3 +173,46 @@ def test_reaped_client_is_collected_while_worker_waits(reaper_clock):
     reaper_clock.resume()
     worker.join(timeout=3)
     assert not worker.is_alive()
+
+
+def test_client_is_collected_after_incoming_worker_stops(reaper_clock, monkeypatch):
+    connected = threading.Event()
+    disconnect = threading.Event()
+
+    class WebSocketApp:
+        def __init__(self, address, *, on_message, on_error, on_close, header):
+            self.on_message = on_message
+
+        def run_forever(self, **kwargs):
+            self.on_message(self, '{"command":"alive","data":"vis_alive"}')
+            connected.set()
+            assert disconnect.wait(timeout=3)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(visdom.websocket, "WebSocketApp", WebSocketApp)
+    client = Visdom(use_incoming_socket=False)
+    reaper_clock.wait()
+    client.use_socket = True
+    client.setup_socket()
+    socket_worker = client.socket_thread
+    reaper_worker = client.session_reaper_thread
+    reference = weakref.ref(client)
+
+    try:
+        assert connected.wait(timeout=3)
+        assert client.socket_connection_achieved
+    finally:
+        client.use_socket = False
+        disconnect.set()
+        socket_worker.join(timeout=3)
+    assert not socket_worker.is_alive()
+
+    del client
+    gc.collect()
+
+    assert reference() is None
+    reaper_clock.resume()
+    reaper_worker.join(timeout=3)
+    assert not reaper_worker.is_alive()
