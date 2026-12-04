@@ -17,6 +17,7 @@ import {
   downloadJpegWithDpi,
   downloadPngWithDpi,
 } from './utils/Embeddpimetadata';
+import { clampFrame } from './utils/historyFrame';
 import { copyLatexToClipboard } from './utils/LatexExport';
 import { typesetMathJax } from './utils/mathjaxHelpers';
 import { downloadImageAsPdf } from './utils/pdfExport';
@@ -374,6 +375,8 @@ var ImagePane = function (props) {
 
   // add image slider as widget
   if (type === 'image_history') {
+    // `actualSelected` comes from stored state that may not name a frame.
+    const frame = clampFrame(actualSelected, content.length);
     if (props.show_slider) {
       widgets.push(
         <div className="widget" key="image_slider">
@@ -383,17 +386,17 @@ var ImagePane = function (props) {
               type="range"
               min="0"
               max={content.length - 1}
-              value={actualSelected}
+              value={frame}
               onChange={updateSlider}
               onPointerUp={finalizeSlider}
               onKeyUp={finalizeSlider}
             />
-            <span>&nbsp;&nbsp;{actualSelected}&nbsp;&nbsp;</span>
+            <span>&nbsp;&nbsp;{frame}&nbsp;&nbsp;</span>
           </div>
         </div>
       );
     }
-    content = content[actualSelected];
+    content = content[frame];
   }
 
   useEffect(() => {

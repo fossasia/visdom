@@ -2952,9 +2952,14 @@ class Visdom(object):
         This function updates which frame is currently displayed in a window
         that was created with ``opts=dict(store_history=True)`` via the
         `image` function.
+
+        ``selected`` accepts the same values as `update_image_slider`: Python
+        integers, integral floats, and NumPy integer scalars or 0-d arrays.
+        Booleans, fractional, non-finite and non-numeric values raise
+        ``TypeError`` or ``ValueError``.
         """
         assert win is not None, "Must specify a window"
-        assert isinstance(selected, int), "selected must be an integer"
+        selected = _coerce_image_slider_index(selected)
 
         data = [{"type": "image_update_selected", "selected": selected}]
         return self._send(

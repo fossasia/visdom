@@ -225,10 +225,11 @@ h1 {
   border-radius: var(--vis-radius-3) var(--vis-radius-3) 0 0;
 }
 
+/* The focused pane keeps its normal border: no accent ring around it, only a
+   slightly deeper shadow to show which pane is active. */
 .window.focus {
-  border-color: var(--vis-accent);
   outline: none;
-  box-shadow: 0 0 0 2px var(--vis-accent), var(--vis-shadow-2);
+  box-shadow: var(--vis-shadow-2);
 }
 
 .bar.focus {
