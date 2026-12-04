@@ -8,6 +8,7 @@
 
 from visdom.utils.shared_utils import (
     get_new_window_id,
+    get_rand_id,
     _coerce_image_slider_index,
     _normalize_table_data,
 )

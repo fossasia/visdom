@@ -50,6 +50,19 @@ def test_auto_window_ids_carry_the_prefix_over_a_uuid(offline_client, monkeypatc
     uuid.UUID(win[len("window_") :])
 
 
+def test_get_rand_id_remains_importable_from_the_client_module():
+    """``visdom.get_rand_id`` stays a top-level export.
+
+    The name predates the consolidation and downstream code imports it
+    directly, so removing it raised ``ImportError`` for callers. It now
+    re-exports the uuid-based helper from ``shared_utils`` instead of
+    the wall-clock hex it started as.
+    """
+    from visdom import get_rand_id
+
+    uuid.UUID(get_rand_id())
+
+
 def test_auto_window_ids_do_not_collide_within_a_clock_tick(
     offline_client, monkeypatch
 ):
