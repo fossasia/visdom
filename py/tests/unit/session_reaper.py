@@ -12,6 +12,7 @@
 """Control the worker's waits without depending on wall-clock sleeps."""
 
 import gc
+import json
 from queue import Queue
 import threading
 from types import SimpleNamespace
@@ -45,9 +46,9 @@ def reaper_clock(monkeypatch):
 
     class ReaperThread(threading.Thread):
         def __init__(self, *, target, **kwargs):
-            def run():
+            def run(*args):
                 try:
-                    target()
+                    target(*args)
                 except StopReaper:
                     pass
 
@@ -58,7 +59,11 @@ def reaper_clock(monkeypatch):
         visdom, "time", SimpleNamespace(time=lambda: clock.now, sleep=sleep)
     )
     monkeypatch.setattr(
-        visdom, "threading", SimpleNamespace(Thread=ReaperThread, Lock=threading.Lock)
+        visdom,
+        "threading",
+        SimpleNamespace(
+            Thread=ReaperThread, Lock=threading.Lock, Event=threading.Event
+        ),
     )
     monkeypatch.setattr(Visdom, "_handle_post", lambda *args, **kwargs: True)
     clock.wait = lambda: waits.get(timeout=3)
@@ -180,7 +185,7 @@ def test_client_is_collected_after_incoming_worker_stops(reaper_clock, monkeypat
     disconnect = threading.Event()
 
     class WebSocketApp:
-        def __init__(self, address, *, on_message, on_error, on_close, header):
+        def __init__(self, address, *, on_message, on_error, on_close, on_open, header):
             self.on_message = on_message
 
         def run_forever(self, **kwargs):
@@ -216,3 +221,194 @@ def test_client_is_collected_after_incoming_worker_stops(reaper_clock, monkeypat
     reaper_clock.resume()
     reaper_worker.join(timeout=3)
     assert not reaper_worker.is_alive()
+
+
+@pytest.mark.parametrize("mode", ["connected", "keyed", "starting", "constructing"])
+def test_connected_client_is_collected_and_both_workers_exit(
+    reaper_clock, monkeypatch, mode
+):
+    connected = threading.Event()
+    closed = threading.Event()
+    start = threading.Event()
+    connections = []
+    close_options = []
+
+    class WebSocketApp:
+        def __init__(self, address, **callbacks):
+            self.on_message = callbacks["on_message"]
+            self.on_error = callbacks["on_error"]
+            self.on_close = callbacks["on_close"]
+            self.on_open = callbacks.get("on_open")
+            connections.append(self)
+            if mode == "constructing":
+                connected.set()
+                assert start.wait(timeout=3)
+
+        def run_forever(self, **kwargs):
+            if mode == "starting":
+                connected.set()
+                assert start.wait(timeout=3)
+                # WebSocketApp resets its running flag when run_forever starts.
+                closed.clear()
+            if self.on_open is not None:
+                self.on_open(self)
+            self.on_message(self, '{"command":"alive","data":"vis_alive"}')
+            connected.set()
+            assert closed.wait(timeout=3)
+            self.on_close(self)
+
+        def close(self, **kwargs):
+            close_options.append(kwargs)
+            closed.set()
+
+    class KeyedSocket:
+        def getstatus(self):
+            return 101
+
+        def recv(self):
+            connected.set()
+            assert closed.wait(timeout=3)
+            raise visdom.websocket.WebSocketConnectionClosedException()
+
+        def close(self, **kwargs):
+            close_options.append(kwargs)
+            closed.set()
+
+    def create_connection(*args, **kwargs):
+        connection = KeyedSocket()
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(visdom.websocket, "WebSocketApp", WebSocketApp)
+    monkeypatch.setattr(visdom.websocket, "create_connection", create_connection)
+    client = Visdom(
+        use_incoming_socket=False,
+        api_key="test-key" if mode == "keyed" else None,
+        workspace="test-workspace" if mode == "keyed" else None,
+    )
+    reaper_clock.wait()
+    client.use_socket = True
+    client.register_event_handler(client.close, "pane")
+    client.setup_socket()
+    socket_worker = client.socket_thread
+    reaper_worker = client.session_reaper_thread
+    reference = weakref.ref(client)
+
+    try:
+        assert connected.wait(timeout=3)
+        del client
+        gc.collect()
+        assert reference() is None
+        start.set()
+        assert closed.wait(timeout=3)
+        assert close_options[0] == {"timeout": 0}
+        socket_worker.join(timeout=3)
+        assert not socket_worker.is_alive()
+        reaper_clock.resume()
+        reaper_worker.join(timeout=3)
+        assert not reaper_worker.is_alive()
+        # Keep the transport and its callbacks alive beyond client collection.
+        assert len(connections) == 1
+        if mode != "keyed":
+            connection = connections[0]
+            connection.on_message(connection, '{"target":"pane"}')
+            connection.on_error(connection, RuntimeError("closed"))
+            connection.on_close(connection)
+    finally:
+        remaining = reference()
+        if remaining is not None:
+            remaining.use_socket = False
+        del remaining
+        start.set()
+        closed.set()
+        socket_worker.join(timeout=3)
+
+
+@pytest.mark.parametrize("polling", [False, True])
+def test_client_is_collected_during_incoming_retry_wait(
+    reaper_clock, monkeypatch, polling
+):
+    class WebSocketApp:
+        def __init__(self, address, **callbacks):
+            self.callbacks = callbacks
+
+        def run_forever(self, **kwargs):
+            self.callbacks["on_message"](self, '{"command":"alive","data":"vis_alive"}')
+            self.callbacks["on_close"](self)
+
+        def close(self):
+            pass
+
+    client = Visdom(use_incoming_socket=False)
+    reaper_clock.wait()
+
+    def handle_post(self, url, data=None):
+        raise RuntimeError("server unavailable")
+
+    monkeypatch.setattr(visdom.websocket, "WebSocketApp", WebSocketApp)
+    monkeypatch.setattr(Visdom, "_handle_post", handle_post)
+    client.use_socket = True
+    client.setup_socket(polling=polling)
+    socket_worker = client.socket_thread
+    reaper_worker = client.session_reaper_thread
+    reference = weakref.ref(client)
+    assert reaper_clock.wait() == 3
+    del client
+
+    try:
+        gc.collect()
+        assert reference() is None
+        reaper_clock.resume()
+        reaper_clock.resume()
+        socket_worker.join(timeout=3)
+        reaper_worker.join(timeout=3)
+        assert not socket_worker.is_alive()
+        assert not reaper_worker.is_alive()
+    finally:
+        remaining = reference()
+        if remaining is not None:
+            remaining.use_socket = False
+        del remaining
+        reaper_clock.resume()
+        reaper_clock.resume()
+        socket_worker.join(timeout=3)
+
+
+def test_polling_client_is_collected_between_requests(reaper_clock, monkeypatch):
+    client = Visdom(use_incoming_socket=False)
+    reaper_clock.wait()
+
+    def handle_post(self, url, data=None):
+        if json.loads(data)["message_type"] == "init":
+            return json.dumps({"sid": "source-1"})
+        return json.dumps(
+            {"messages": [json.dumps({"command": "alive", "data": "vis_alive"})]}
+        )
+
+    monkeypatch.setattr(Visdom, "_handle_post", handle_post)
+    client.use_socket = True
+    client.setup_socket(polling=True)
+    socket_worker = client.socket_thread
+    reaper_worker = client.session_reaper_thread
+    reference = weakref.ref(client)
+    assert reaper_clock.wait() == 0.1
+    assert client.socket_alive
+    del client
+
+    try:
+        gc.collect()
+        assert reference() is None
+        reaper_clock.resume()
+        reaper_clock.resume()
+        socket_worker.join(timeout=3)
+        reaper_worker.join(timeout=3)
+        assert not socket_worker.is_alive()
+        assert not reaper_worker.is_alive()
+    finally:
+        remaining = reference()
+        if remaining is not None:
+            remaining.use_socket = False
+        del remaining
+        reaper_clock.resume()
+        reaper_clock.resume()
+        socket_worker.join(timeout=3)

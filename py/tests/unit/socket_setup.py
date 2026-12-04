@@ -253,19 +253,27 @@ def test_setup_polling_uses_merged_socket_setup():
         (True, "_run_polling"),
     ],
 )
-def test_setup_socket_selects_daemon_runner(polling, runner_name):
+def test_setup_socket_selects_daemon_runner(polling, runner_name, monkeypatch):
     client = _client()
     thread = mock.Mock()
+    calls = []
+    monkeypatch.setattr(
+        Visdom, "_run_websocket", lambda self: calls.append("_run_websocket")
+    )
+    monkeypatch.setattr(
+        Visdom, "_run_polling", lambda self: calls.append("_run_polling")
+    )
 
     with mock.patch.object(
         visdom.threading, "Thread", return_value=thread
     ) as thread_class:
         client.setup_socket(polling=polling)
 
-    thread_class.assert_called_once_with(
-        target=getattr(client, runner_name),
-        name="Visdom-Socket-Thread",
-        daemon=True,
-    )
+    thread_class.assert_called_once()
+    options = thread_class.call_args.kwargs
+    assert options["name"] == "Visdom-Socket-Thread"
+    assert options["daemon"] is True
+    options["target"](*options.get("args", ()))
+    assert calls == [runner_name]
     thread.start.assert_called_once_with()
     assert client.socket_thread is thread

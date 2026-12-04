@@ -1150,6 +1150,56 @@ class _NotebookEmbed:
         )
 
 
+class _IncomingSocketState:
+    """Own the transport without keeping its Visdom client alive."""
+
+    def __init__(self, client):
+        self.stopped = threading.Event()
+        self.connection = None
+        self.client_ref = weakref.ref(client, self.close)
+        self.client_proxy = weakref.proxy(client)
+
+    def close(self, reference=None):
+        self.stopped.set()
+        connection = self.connection
+        if connection is not None:
+            try:
+                # Collection can run on the peer's I/O thread. Do not wait for
+                # a close handshake that would need that same thread to run.
+                connection.close(timeout=0)
+            except Exception as error:
+                logger.warning("Failed to close incoming socket: %s", error)
+
+    def set_connection(self, connection):
+        self.connection = connection
+        if self.stopped.is_set():
+            self.close()
+            return False
+        return True
+
+    def call(self, name, *args, **kwargs):
+        client = self.client_ref()
+        if client is None:
+            raise ReferenceError("Visdom client has been collected")
+        method = getattr(client, name)
+        if getattr(method, "__self__", None) is client:
+            function = method.__func__
+            # A bound method would retain the client for the worker's lifetime.
+            del method, client
+            return function(self.client_proxy, *args, **kwargs)
+        del client
+        return method(*args, **kwargs)
+
+    def run(self, name):
+        try:
+            self.call(name)
+        except ReferenceError:
+            if self.client_ref() is not None:
+                raise
+        finally:
+            self.close()
+
+
 class Visdom(object):
     def __init__(
         self,
@@ -1454,9 +1504,14 @@ class Visdom(object):
                     traceback.print_exc()
 
     def _run_polling(self):
-        while self.use_socket:
+        state = getattr(self, "_incoming_socket_state", None)
+        if state is None:
+            state = _IncomingSocketState(self)
+            self._incoming_socket_state = state
+        while not state.stopped.is_set() and self.use_socket:
             try:
-                resp_json = self._handle_post(
+                resp_json = state.call(
+                    "_handle_post",
                     "{0}:{1}{2}/vis_socket_wrap".format(
                         self.server, self.port, self.base_url
                     ),
@@ -1464,8 +1519,9 @@ class Visdom(object):
                 )
                 resp = json.loads(resp_json)
                 self.vis_sid = resp["sid"]
-                while self.use_socket:
-                    resp_json = self._handle_post(
+                while not state.stopped.is_set() and self.use_socket:
+                    resp_json = state.call(
+                        "_handle_post",
                         "{0}:{1}{2}/vis_socket_wrap".format(
                             self.server, self.port, self.base_url
                         ),
@@ -1475,46 +1531,72 @@ class Visdom(object):
                     for msg in resp["messages"]:
                         self._handle_incoming_message(msg)
                     time.sleep(0.1)
+            except ReferenceError:
+                raise
             except Exception as e:
                 logger.error("Polling had error {}, attempting restart".format(e))
             finally:
-                self.socket_alive = False
-            if self.use_socket:
+                client = state.client_ref()
+                if client is not None:
+                    client.socket_alive = False
+                del client
+            if not state.stopped.is_set() and self.use_socket:
                 time.sleep(3)
 
     def _run_websocket(self):
+        state = getattr(self, "_incoming_socket_state", None)
+        if state is None:
+            state = _IncomingSocketState(self)
+            self._incoming_socket_state = state
+        client_ref = state.client_ref
+
+        def on_open(ws):
+            # Collection may race with run_forever starting a new connection.
+            if state.stopped.is_set():
+                ws.close(timeout=0)
+
         def on_message(ws, message):
-            self._handle_incoming_message(message)
+            client = client_ref()
+            if client is not None:
+                client._handle_incoming_message(message)
 
         def on_error(ws, error):
+            client = client_ref()
+            if client is None:
+                ws.close()
+                return
             if hasattr(error, "errno") and error.errno == errno.ECONNREFUSED:
-                if not self.socket_connection_achieved:
+                if not client.socket_connection_achieved:
                     #
                     # Visdom will stop trying to use the socket only if it
                     # never succeeded in acquiring it.
                     #
                     logger.info("Socket refused connection, running socketless")
-                    self.use_socket = False
+                    client.use_socket = False
             logger.error(error)
             ws.close()
 
         def on_close(ws, close_status_code=None, close_msg=None):
-            self.socket_alive = False
-            if not self.socket_connection_achieved:
+            client = client_ref()
+            if client is None:
+                return
+            client.socket_alive = False
+            if not client.socket_connection_achieved:
                 logger.warning(
                     "WebSocket closed before connection achieved "
                     "(close_status_code=%s). If login is enabled, "
                     "pass username/password to Visdom().",
                     close_status_code,
                 )
-                self.use_socket = False
+                client.use_socket = False
 
         host_scheme = urlparse(self.server).scheme
         if host_scheme == "https":
             ws_scheme = "wss"
         else:
             ws_scheme = "ws"
-        while self.use_socket:
+        while not state.stopped.is_set() and self.use_socket:
+            ws = None
             try:
                 sock_addr = "{}://{}:{}{}/vis_socket".format(
                     ws_scheme, self.server_base_name, self.port, self.base_url
@@ -1540,7 +1622,8 @@ class Visdom(object):
                 if self.api_key:
                     ws_header["X-API-KEY"] = self.api_key
                     ws_header["X-Visdom-Workspace"] = self.workspace
-                    self._run_keyed_websocket(
+                    state.call(
+                        "_run_keyed_websocket",
                         sock_addr,
                         ws_header,
                         connect_kwargs,
@@ -1551,44 +1634,60 @@ class Visdom(object):
                 else:
                     ws = websocket.WebSocketApp(
                         sock_addr,
+                        on_open=on_open,
                         on_message=on_message,
                         on_error=on_error,
                         on_close=on_close,
                         header=ws_header,
                     )
-                    ws.run_forever(ping_timeout=100.0, **connect_kwargs)
-                    ws.close()
+                    if state.set_connection(ws):
+                        ws.run_forever(ping_timeout=100.0, **connect_kwargs)
+            except ReferenceError:
+                raise
             except Exception as e:
                 logger.error("Socket had error {}, attempting restart".format(e))
-            if self.use_socket:
+            finally:
+                if ws is not None:
+                    state.connection = None
+                    ws.close()
+            if not state.stopped.is_set() and self.use_socket:
                 time.sleep(3)
 
     def _run_keyed_websocket(
         self, sock_addr, header, connect_kwargs, on_message, on_error, on_close
     ):
+        state = getattr(self, "_incoming_socket_state", None)
+        if state is None:
+            state = _IncomingSocketState(self)
+            self._incoming_socket_state = state
         ws = None
         try:
             ws = websocket.create_connection(
                 sock_addr, header=header, redirect_limit=0, **connect_kwargs
             )
+            if not state.set_connection(ws):
+                return
             if ws.getstatus() != 101:
                 location = (ws.getheaders() or {}).get("location")
                 raise websocket.WebSocketException(
                     "Refused to follow the socket to {}, which would hand it "
                     "the API key".format(location)
                 )
-            while self.use_socket:
+            while not state.stopped.is_set() and self.use_socket:
                 message = ws.recv()
                 if not message:
                     break
                 on_message(ws, message)
         except websocket.WebSocketConnectionClosedException:
             pass
+        except ReferenceError:
+            raise
         except Exception as error:
             if ws is None:
                 ws = websocket.WebSocket()
             on_error(ws, error)
         finally:
+            state.connection = None
             if ws is not None:
                 ws.close()
             on_close(ws)
@@ -1597,9 +1696,11 @@ class Visdom(object):
         self.setup_socket(polling=True)
 
     def setup_socket(self, polling=False):
-        run_socket = self._run_polling if polling else self._run_websocket
+        state = _IncomingSocketState(self)
+        self._incoming_socket_state = state
         self.socket_thread = threading.Thread(
-            target=run_socket,
+            target=state.run,
+            args=("_run_polling" if polling else "_run_websocket",),
             name="Visdom-Socket-Thread",
             daemon=True,
         )
