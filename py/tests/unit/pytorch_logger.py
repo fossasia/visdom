@@ -79,6 +79,12 @@ class TestLogValidation(unittest.TestCase):
         self.logger.log("acc", 1)
         self.assertEqual(self.logger.viz.line.call_args.kwargs["Y"], [1])
 
+    def test_bool_value_raises_type_error(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    self.logger.log("flag", value)
+
 
 class TestPlotting(unittest.TestCase):
     def setUp(self):
@@ -433,6 +439,75 @@ class TestRank(unittest.TestCase):
             logger.log("loss", 1.0)
         logger.viz.line.assert_not_called()
         dist.get_rank.assert_not_called()
+
+
+class TestExperimentTracking(unittest.TestCase):
+    def test_rejected_log_metrics_stops_further_writes_but_exit_still_finishes(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.return_value = {"env_id": "test_env"}
+        logger.viz.log_metrics.return_value = "readonly"
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+        with self.assertWarns(UserWarning):
+            with logger as tracker:
+                tracker.log("loss", 0.5)
+                tracker.log("loss", 0.4)
+                tracker.log("loss", 0.3)
+
+        self.assertEqual(logger.viz.line.call_count, 3)
+        logger.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.5}, step=1, env="test_env"
+        )
+        logger.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="test_env"
+        )
+
+    def test_log_metrics_exception_stops_further_writes_and_exit_still_finishes(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.return_value = {"env_id": "test_env"}
+        logger.viz.log_metrics.side_effect = RuntimeError("boom")
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+        with self.assertWarns(UserWarning):
+            with logger as tracker:
+                tracker.log("loss", 0.5)
+                tracker.log("loss", 0.4)
+
+        self.assertEqual(logger.viz.line.call_count, 2)
+        logger.viz.log_metrics.assert_called_once()
+        logger.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="test_env"
+        )
+
+    def test_non_finite_values_are_not_sent_to_log_metrics(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.return_value = {"env_id": "test_env"}
+        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+        with logger as tracker:
+            tracker.log("loss", float("nan"))
+            tracker.log("loss", float("inf"))
+            tracker.log("loss", float("-inf"))
+            tracker.log("loss", 0.25)
+
+        self.assertEqual(logger.viz.line.call_count, 4)
+        logger.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.25}, step=4, env="test_env"
+        )
+
+    def test_offline_true_reply_keeps_metric_tracking_active(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.return_value = True
+        logger.viz.log_metrics.return_value = True
+        logger.viz.finish_experiment.return_value = True
+
+        with logger as tracker:
+            tracker.log("loss", 0.5)
+            tracker.log("loss", 0.4)
+
+        self.assertEqual(logger.viz.log_metrics.call_count, 2)
+        logger.viz.finish_experiment.assert_called_once()
 
 
 if __name__ == "__main__":
