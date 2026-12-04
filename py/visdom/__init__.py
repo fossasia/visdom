@@ -861,9 +861,12 @@ def _compute_pr_curve(y_true, y_score, pos_label=1):
 
 
 def _squeeze_vector(x):
-    """Turn a single row or column into 1-D; other shapes are left as they are."""
+    """Turn an (n, 1) column into 1-D; other shapes are left as they are.
+
+    A (1, k) row is not flattened: it may be one sample's class scores.
+    """
     x = np.asarray(x)
-    if x.ndim > 1 and max(x.shape) == x.size:
+    if x.ndim == 2 and x.shape[1] == 1:
         x = x.reshape(-1)
     return x
 
@@ -877,6 +880,9 @@ def _is_missing(value):
         return True  # pandas NA can't be compared
 
 
+_LABEL_KINDS = "y_true should hold only numbers or only strings, with no missing values"
+
+
 def _label_vector(y_true):
     """Return labels as a typed 1-D array, refusing missing or mixed values.
 
@@ -888,6 +894,8 @@ def _label_vector(y_true):
     if isinstance(y_true, (list, tuple)):
         y_true = np.array(y_true, dtype=object)
     y_true = _squeeze_vector(y_true)
+    if y_true.dtype.kind not in "biufUSO":
+        raise ValueError(_LABEL_KINDS)  # complex, datetime (NaT), ...
     if y_true.dtype != object or y_true.ndim != 1:
         return y_true
     values = y_true.tolist()
@@ -898,10 +906,10 @@ def _label_vector(y_true):
         for value in values
     }
     if len(kinds) > 1 or any(_is_missing(v) for v in values):
-        raise ValueError(
-            "y_true should hold only numbers or only strings, with no " "missing values"
-        )
+        raise ValueError(_LABEL_KINDS)
     values = [_plain_label(value) for value in values]
+    if not all(isinstance(v, (str, bytes, numbers.Real)) for v in values):
+        raise ValueError(_LABEL_KINDS)
     if any(isinstance(v, float) and not math.isfinite(v) for v in values):
         raise ValueError("y_true should only contain finite values")
     typed = np.array(values)
@@ -925,7 +933,7 @@ def _could_be_label(labels, pos_label):
         return isinstance(pos_label, str)
     if kind == "S":
         return isinstance(pos_label, bytes)
-    return True
+    return False
 
 
 def _plain_label(value):
@@ -987,6 +995,11 @@ def _calibration_pos_label(labels, pos_label):
     return pos_label
 
 
+# Each bin costs a few arrays of n_bins floats, so a huge count would only
+# exhaust memory; no reliability diagram needs more bins than this.
+_MAX_CALIBRATION_BINS = 10**6
+
+
 def _compute_calibration_curve(
     y_true, y_prob, n_bins=10, strategy="uniform", pos_label=1
 ):
@@ -1025,8 +1038,10 @@ def _compute_calibration_curve(
     pos_label = _calibration_pos_label(labels, pos_label)
     if isinstance(n_bins, bool) or not isinstance(n_bins, (int, np.integer)):
         raise ValueError("n_bins should be a positive integer")
-    if n_bins < 1:
-        raise ValueError("n_bins should be a positive integer")
+    if not 1 <= n_bins <= _MAX_CALIBRATION_BINS:
+        raise ValueError(
+            "n_bins should be a positive integer up to {}".format(_MAX_CALIBRATION_BINS)
+        )
 
     if strategy == "uniform":
         bins = np.linspace(0.0, 1.0, n_bins + 1)
@@ -4367,12 +4382,15 @@ class Visdom(object):
         each bin's mean predicted probability is plotted against the fraction
         of positives in it. `strategy` is `uniform` (equal-width bins) or
         `quantile` (bins with about the same number of samples). Empty bins
-        are skipped. The title shows the expected calibration error (ECE).
+        are skipped, and `n_bins` can be up to 1,000,000. The title shows the
+        expected calibration error (ECE).
 
-        `pos_label` is the positive class (default 1, as in `roc_curve`).
-        `None` infers it as sklearn does, for {0, 1} or {-1, 1} labels. It
-        must be a value of the same kind as the labels, and one of them when
-        both classes are present. If no sample is positive, a warning says so.
+        `y_true` and `y_prob` are 1-D, or `(n, 1)` columns. Labels are numbers
+        or strings. `pos_label` is the positive class (default 1, as in
+        `roc_curve`). `None` infers it as sklearn does, for {0, 1} or {-1, 1}
+        labels. It must be a value of the same kind as the labels, and one of
+        them when both classes are present. If no sample is positive, a
+        warning says so.
 
         The following `opts` are supported:
 
@@ -4386,7 +4404,7 @@ class Visdom(object):
         if not isinstance(y_true, (list, tuple)):
             y_true = _to_numpy(y_true)
         y_prob = _to_numpy(y_prob)
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 

@@ -1248,8 +1248,9 @@ The following `opts` are supported:
 This function draws a calibration curve (reliability diagram) for binary
 classification from labels `y_true` and predicted probabilities `y_prob`.
 
-The probabilities are grouped into `n_bins` bins (default `10`), and each
-bin's mean predicted probability is plotted against the fraction of positives
+`y_true` and `y_prob` are 1-D, or `(n, 1)` columns, and the labels are
+numbers or strings. The probabilities are grouped into `n_bins` bins (default
+`10`, up to 1,000,000), and each bin's mean predicted probability is plotted against the fraction of positives
 in it, next to a dashed "perfectly calibrated" diagonal. `strategy` is
 `uniform` (equal-width bins, the default) or `quantile` (bins with about the
 same number of samples); empty bins are skipped. The binning is the same as

@@ -25,7 +25,9 @@ Two conventions worth knowing before editing this file:
   deliberately asymmetric one.
 """
 
+import datetime
 import warnings
+from decimal import Decimal
 from unittest.mock import patch
 
 import numpy as np
@@ -932,7 +934,19 @@ def test_calibration_curve_matches_sklearn(strategy):
             )
             np.testing.assert_allclose(prob_true, expected_true)
             np.testing.assert_allclose(prob_pred, expected_pred)
-            assert counts.sum() == y_prob.size
+            assert counts.tolist() == _counts_by_hand(y_prob, n_bins, strategy)
+
+
+def _counts_by_hand(y_prob, n_bins, strategy):
+    """Samples per non-empty bin, in bin order, one sample at a time."""
+    if strategy == "uniform":
+        edges = np.linspace(0.0, 1.0, n_bins + 1)
+    else:
+        edges = np.percentile(y_prob, np.linspace(0, 1, n_bins + 1) * 100)
+    per_bin = [0] * n_bins
+    for p in y_prob:
+        per_bin[sum(1 for edge in edges[1:-1] if edge < p)] += 1
+    return [c for c in per_bin if c]
 
 
 def test_calibration_curve_ece_by_hand():
@@ -1000,6 +1014,8 @@ def test_calibration_curve_sends_curve_and_diagonal(capture_send):
     model, diagonal = sent["payload"]["data"]
     assert model["mode"] == "lines+markers"
     assert model["text"] == ["n=2", "n=3"]
+    np.testing.assert_allclose(model["x"], [0.2, 2.3 / 3])
+    np.testing.assert_allclose(model["y"], [0.5, 2 / 3])
     assert diagonal["x"] == [0.0, 1.0] and diagonal["y"] == [0.0, 1.0]
     assert diagonal["line"]["dash"] == "dash"
     opts = sent["payload"]["opts"]
@@ -1007,6 +1023,8 @@ def test_calibration_curve_sends_curve_and_diagonal(capture_send):
     # (2 * |0.5 - 0.2| + 3 * |2/3 - 2.3/3|) / 5 = 0.18
     assert opts["title"] == "Calibration Curve (ECE=0.1800)"
     assert opts["xlabel"] == "Mean predicted probability"
+    layout = sent["payload"]["layout"]
+    assert layout["title"]["text"] == "Calibration Curve (ECE=0.1800)"
 
 
 def test_calibration_curve_keeps_a_custom_title_and_legend(capture_send):
@@ -1019,7 +1037,96 @@ def test_calibration_curve_keeps_a_custom_title_and_legend(capture_send):
         )
     )
     assert sent["payload"]["opts"]["title"] == "Calib"
+    assert sent["payload"]["layout"]["title"]["text"] == "Calib"
     assert [d["name"] for d in sent["payload"]["data"]] == ["Net", "Ideal"]
+
+
+@pytest.mark.parametrize(
+    "y_true, y_prob",
+    [
+        ([[0, 1]], [[0.3, 0.7]]),
+        ([[1, 0]], [0.2, 0.8]),
+        ([0, 1], [[0.2, 0.8]]),
+        (np.zeros((3, 1, 1)), np.full((3, 1, 1), 0.5)),
+    ],
+    ids=["row-and-row", "row-labels", "row-probs", "3d"],
+)
+def test_calibration_curve_refuses_a_row_or_matrix(y_true, y_prob):
+    """A (1, k) row may be one sample's class scores, so it is not flattened."""
+    with pytest.raises(ValueError, match="1 dim"):
+        _compute_calibration_curve(y_true, y_prob, n_bins=2)
+
+
+@pytest.mark.parametrize(
+    "y_true, pos_label",
+    [
+        (np.array(["2024-01-01", "NaT"], dtype="datetime64[D]"), None),
+        (np.array(["2024-01-01", "2024-01-02"], dtype="datetime64[D]"), None),
+        (np.array([1, "NaT"], dtype="timedelta64[s]"), None),
+        (np.array([1 + 0j, complex(np.inf, 0)]), 1 + 0j),
+        (np.array([1 + 0j, 0j]), 1),
+        ([1 + 0j, 0j], 1),
+        (np.array([b"\x00", b"\x01"], dtype="V1"), None),
+        ([Decimal(1), Decimal(0)], 1),
+        ([object(), object()], 1),
+        ([datetime.date(2024, 1, 1), datetime.date(2024, 1, 2)], 1),
+    ],
+    ids=[
+        "datetime-nat",
+        "datetime",
+        "timedelta-nat",
+        "complex-inf",
+        "complex",
+        "complex-list",
+        "void",
+        "decimal",
+        "objects",
+        "dates",
+    ],
+)
+def test_calibration_curve_refuses_labels_that_are_not_numbers_or_strings(
+    y_true, pos_label
+):
+    with pytest.raises(ValueError, match="only numbers or only strings"):
+        _compute_calibration_curve(y_true, [0.2, 0.7], pos_label=pos_label)
+
+
+@pytest.mark.parametrize(
+    "y_true, pos_label",
+    [
+        ([0, 0], "0"),
+        ([0, 0], b"0"),
+        (["a", "a"], 0),
+        (["a", "a"], b"a"),
+        ([b"a", b"a"], "a"),
+        ([True, True], "True"),
+        ([0.5, 0.5], "0.5"),
+    ],
+)
+def test_calibration_curve_checks_pos_label_against_one_class(y_true, pos_label):
+    """With one class, pos_label must still be a value of its kind."""
+    with pytest.raises(ValueError, match="can't be a label"):
+        _compute_calibration_curve(y_true, [0.2, 0.7], pos_label=pos_label)
+
+
+@pytest.mark.parametrize("n_bins", [10**6 + 1, 10**12, np.int64(2**62)])
+def test_calibration_curve_refuses_a_huge_n_bins(n_bins):
+    """Refused up front, before any array of n_bins is made."""
+    with pytest.raises(ValueError, match="up to 1000000"):
+        _compute_calibration_curve([0, 1], [0.2, 0.7], n_bins=n_bins)
+
+
+def test_calibration_curve_takes_the_largest_n_bins():
+    prob_true, _, counts, _ = _compute_calibration_curve(
+        [0, 1], [0.2, 0.7], n_bins=10**6
+    )
+    assert counts.tolist() == [1, 1] and prob_true.tolist() == [0.0, 1.0]
+
+
+def test_calibration_curve_leaves_the_callers_opts_alone(capture_send):
+    opts = {"title": 5, "legend": ("A", "B")}
+    capture_send(lambda v: v.calibration_curve([0, 1], [0.2, 0.7], opts=opts))
+    assert opts == {"title": 5, "legend": ("A", "B")}
 
 
 def test_calibration_curve_accepts_a_single_column(capture_send):

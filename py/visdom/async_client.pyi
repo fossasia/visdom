@@ -494,7 +494,7 @@ class AsyncVisdom:
         y_prob: Tensor,
         n_bins: int = ...,
         strategy: Text = ...,
-        pos_label: Optional[Union[int, float, str]] = ...,
+        pos_label: Optional[Union[int, float, str, bytes]] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
