@@ -23,7 +23,7 @@ import pytest
 
 from visdom.data_model import JSONStore, DataStore
 from visdom.data_model import base as data_model_base
-from visdom.data_model.base import read_json_file, UNREADABLE_JSON
+from visdom.data_model.base import EnvSaveError, read_json_file, UNREADABLE_JSON
 from visdom.data_model import json_store as json_store_module
 from visdom.utils.server_utils import LazyEnvData, extract_eid
 
@@ -107,6 +107,25 @@ def test_save_envs_saves_named_subset(store):
 def test_save_envs_drops_unknown_ids(store):
     """save_envs ignores ids that aren't present in state."""
     assert store.save_envs({"main": _env()}, ["main", "ghost"]) == ["main"]
+
+
+def test_save_envs_keeps_going_past_an_env_it_cannot_write(store):
+    bad = "bad\x00name"
+    state = {"alpha": _env("a"), bad: _env("b"), "zeta": _env("z")}
+    with pytest.raises(EnvSaveError) as caught:
+        store.save_envs(state, ["alpha", bad, "zeta"])
+    assert caught.value.written == ["alpha", "zeta"]
+    assert caught.value.failed == [bad]
+    assert store.load_env("alpha") == _env("a")
+    assert store.load_env("zeta") == _env("z")
+    state = {"alpha": _env("a2"), bad: _env("b"), "zeta": _env("z2")}
+    with pytest.raises(EnvSaveError) as caught:
+        store.save_all(state)
+    assert caught.value.written == ["alpha", "zeta"]
+    assert store.load_env("alpha") == _env("a2")
+    assert store.load_env("zeta") == _env("z2")
+    with pytest.raises(ValueError):
+        store.save_env(bad, _env("b"))
 
 
 def test_save_all_saves_everything(store):

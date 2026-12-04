@@ -16,7 +16,12 @@ import os
 import re
 import threading
 
-from visdom.data_model.base import DataStore, read_json_file, UNREADABLE_JSON
+from visdom.data_model.base import (
+    DataStore,
+    EnvSaveError,
+    read_json_file,
+    UNREADABLE_JSON,
+)
 from visdom.server.defaults import LAYOUT_FILE, UNDO_DIRNAME
 from visdom.utils.server_utils import escape_eid, LazyEnvData
 from visdom.utils.shared_utils import copy_json_data, ensure_dir_exists, NanSafeEncoder
@@ -263,11 +268,22 @@ class JSONStore(DataStore):
             return []
         os.makedirs(os.path.abspath(self.env_path), exist_ok=True)
         written = []
+        failed = {}
         for eid in eids:
             if eid not in state:
                 continue
-            if self.serialize_env(eid, state[eid]):
+            try:
+                saved = self.serialize_env(eid, state[eid])
+            except Exception as error:
+                logging.exception("Could not save environment %r", eid)
+                failed[eid] = error
+                continue
+            if saved:
                 written.append(eid)
+        if len(failed) == 1 and not written:
+            raise next(iter(failed.values()))
+        if failed:
+            raise EnvSaveError(written, failed) from next(iter(failed.values()))
         return written
 
     def _atomic_write(self, path, payload):
