@@ -1563,6 +1563,8 @@ class Visdom(object):
             # Collection may race with run_forever starting a new connection.
             if state.stopped.is_set():
                 state.close()
+            else:
+                ws.sock.settimeout(None)
 
         def on_message(ws, message):
             client = client_ref()
@@ -1641,13 +1643,23 @@ class Visdom(object):
                         on_close,
                     )
                 else:
+
+                    def connect_headers(headers=ws_header):
+                        if state.stopped.is_set():
+                            raise websocket.WebSocketConnectionClosedException(
+                                "Visdom client has been collected"
+                            )
+                        # Callable headers run after socket creation, before connect.
+                        state.connection.sock.settimeout(_SOCKET_CONNECT_TIMEOUT)
+                        return headers
+
                     ws = websocket.WebSocketApp(
                         sock_addr,
                         on_open=on_open,
                         on_message=on_message,
                         on_error=on_error,
                         on_close=on_close,
-                        header=ws_header,
+                        header=connect_headers,
                     )
                     if state.set_connection(ws):
                         ws.run_forever(ping_timeout=100.0, **connect_kwargs)

@@ -272,6 +272,98 @@ def test_client_is_collected_after_incoming_worker_stops(reaper_clock, monkeypat
     assert not reaper_worker.is_alive()
 
 
+@pytest.mark.parametrize("discarded", [False, True])
+def test_non_keyed_startup_is_guarded_before_transport_creation(
+    reaper_clock, monkeypatch, discarded
+):
+    import websocket._app as websocket_app
+
+    creating = threading.Event()
+    create = threading.Event()
+    decided = threading.Event()
+    release_upgrade = threading.Event()
+    attempts = []
+    idle_timeouts = []
+    cores = []
+    default_timeout = visdom.websocket.getdefaulttimeout()
+
+    class Socket(visdom.websocket.WebSocket):
+        def connect(self, url, **options):
+            attempts.append({"timeout": self.gettimeout(), "header": options["header"]})
+            decided.set()
+            if discarded:
+                assert release_upgrade.wait(timeout=3)
+                raise visdom.websocket.WebSocketConnectionClosedException()
+            self.sock = SimpleNamespace(settimeout=lambda timeout: None)
+            self.connected = True
+
+        def close(self, **kwargs):
+            self.connected = False
+            self.sock = None
+            decided.set()
+
+    def delayed_socket(*args, **kwargs):
+        # Pause inside real run_forever, before it assigns WebSocketApp.sock.
+        creating.set()
+        assert create.wait(timeout=3)
+        core = Socket(*args, **kwargs)
+        cores.append(core)
+        return core
+
+    def read(*args):
+        idle_timeouts.append(cores[0].gettimeout())
+        reference().use_socket = False
+
+    monkeypatch.setattr(websocket_app, "WebSocket", delayed_socket)
+    monkeypatch.setattr(
+        visdom.websocket.WebSocketApp,
+        "create_dispatcher",
+        lambda *args: SimpleNamespace(read=read),
+    )
+    client = Visdom(use_incoming_socket=False)
+    reaper_clock.wait()
+    client.session.cookies.set("user_password", "test-cookie")
+    client.use_socket = True
+    client.setup_socket()
+    socket_worker = client.socket_thread
+    reaper_worker = client.session_reaper_thread
+    reference = weakref.ref(client)
+
+    try:
+        assert creating.wait(timeout=3)
+        assert client._incoming_socket_state.connection.sock is None
+        if discarded:
+            del client
+            gc.collect()
+            assert reference() is None
+        create.set()
+        assert decided.wait(timeout=3)
+        if discarded:
+            assert not attempts
+        else:
+            assert len(attempts) == 1
+            assert 0 < attempts[0]["timeout"] <= 5
+            assert attempts[0]["header"] == {"Cookie": "user_password=test-cookie"}
+        socket_worker.join(timeout=3)
+        assert not socket_worker.is_alive()
+        if not discarded:
+            assert idle_timeouts == [None]
+            del client
+            gc.collect()
+        reaper_clock.resume()
+        reaper_worker.join(timeout=3)
+        assert not reaper_worker.is_alive()
+        assert visdom.websocket.getdefaulttimeout() == default_timeout
+    finally:
+        remaining = reference()
+        if remaining is not None:
+            remaining.use_socket = False
+        del remaining
+        create.set()
+        release_upgrade.set()
+        socket_worker.join(timeout=3)
+
+
 @pytest.mark.parametrize("mode", ["connected", "keyed", "starting", "constructing"])
 def test_connected_client_is_collected_and_both_workers_exit(
     reaper_clock, monkeypatch, mode
@@ -295,7 +387,7 @@ def test_connected_client_is_collected_and_both_workers_exit(
             self.on_error = callbacks["on_error"]
             self.on_close = callbacks["on_close"]
             self.on_open = callbacks.get("on_open")
-            self.sock = SimpleNamespace(sock=transport)
+            self.sock = SimpleNamespace(sock=transport, settimeout=lambda timeout: None)
             self.keep_running = True
             connections.append(self)
             if mode == "constructing":
