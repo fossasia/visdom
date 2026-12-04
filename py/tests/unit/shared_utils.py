@@ -21,10 +21,12 @@ Two of them are subtle enough to be worth pinning down explicitly:
 
 import copy
 import io
+import itertools
 import json
 import math
 import os
 import threading
+import time
 import uuid
 import warnings
 
@@ -497,28 +499,49 @@ def test_warn_once_honours_the_warning_type():
 
 
 class _ParkedCheckSet(set):
-    """A seen-set whose *first* membership check parks until released.
+    """A seen-set whose checks park, each in its own numbered slot.
 
-    Thread A parks inside its ``__contains__`` with the answer recorded
-    but not yet acted on, and the test knows A is parked there before it
-    lets thread B check the same message. The two code paths then differ
-    in what B can conclude, with no reliance on either thread winning a
-    scheduling race: without a lock, B walks in while A is still parked
-    and records the same ``never seen`` answer; under the lock, B cannot
-    reach the set until A has finished the check *and* the add.
+    Every membership check records its answer *before* parking, and
+    the caller cannot leave until the test releases its slot — so the
+    test controls exactly when recorded answers turn into adds.
+    ``itertools.count`` hands out slot numbers atomically, which is
+    what lets two threads claim slots without their own lock.
     """
 
     def __init__(self):
         super().__init__()
-        self.check_in_flight = threading.Event()
-        self.release = threading.Event()
+        self._slots = itertools.count()
+        self.parked = {}
+        self.release = {}
 
     def __contains__(self, item):
         result = set.__contains__(self, item)
-        if not result and not self.release.is_set():
-            self.check_in_flight.set()
-            self.release.wait(timeout=10)
+        slot = next(self._slots)
+        parked, release = threading.Event(), threading.Event()
+        self.parked[slot], self.release[slot] = parked, release
+        parked.set()
+        # Safety valve only: the test releases the slot, and a wait
+        # that outlives it means the test itself is broken — better a
+        # wrong warning count (and a failed assert) than a hang.
+        release.wait(timeout=10)
         return result
+
+
+def _await_park(seen, slot, timeout=10):
+    """Block until the slot's owner parks — its answer is then on record.
+
+    The slot appears in ``parked`` only once its thread reaches the
+    check, so waiting for the key (then the event, already set) is
+    proof the thread got there; indexing the dict directly would race
+    a thread that is still on its way.
+    """
+    deadline = time.monotonic() + timeout
+    while slot not in seen.parked:
+        assert time.monotonic() < deadline, "thread in slot {0} never parked".format(
+            slot
+        )
+        time.sleep(0.001)
+    assert seen.parked[slot].wait(timeout=timeout)
 
 
 def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
@@ -526,10 +549,16 @@ def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
 
     The check-then-add on the module set used to be unlocked, so two
     threads could each decide the same message was new and both warn.
-    Here thread A is parked *inside* its membership check when thread B
-    calls, so on the unlocked code both provably record ``never seen``
-    before either adds; under the lock B cannot even reach the set
-    until A has recorded the message.
+    Thread A is parked inside its membership check, answer recorded,
+    before thread B runs at all; the test then proves where B is
+    *before releasing anyone*, so no schedule can produce a false
+    pass:
+
+    * unlocked code: B parks in its own slot with its own answer on
+      record, and only then is either thread released — both
+      provably warn, and the assert fails.
+    * locked code: B is queued on the lock A holds while parked, so
+      B cannot even check until A has added; exactly one warning.
     """
     seen = _ParkedCheckSet()
     monkeypatch.setattr(shared_utils, "_seen_warnings", seen)
@@ -541,16 +570,37 @@ def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
         warnings.simplefilter("always")
         first = threading.Thread(target=racer)
         first.start()
-        # A is now parked inside its check, the answer decided but unacted on.
-        assert seen.check_in_flight.wait(timeout=10), "thread A never got started"
+        # A is parked inside its check, the answer decided but unacted on.
+        _await_park(seen, 0)
 
         second = threading.Thread(target=racer)
         second.start()
-        seen.release.set()  # let the parked check proceed
+
+        # Which implementation is under test? A holds the lock across
+        # its check if and only if the code takes one: probing it from
+        # here cannot race B, which cannot pass A in either case.
+        lock = shared_utils._seen_warnings_lock
+        if lock.acquire(blocking=False):
+            try:
+                # Nothing holds the lock: the unlocked code. B is free
+                # to park in its own check, and its answer is already
+                # recorded by the time it does.
+                _await_park(seen, 1)
+            finally:
+                lock.release()
+            seen.release[0].set()
+            seen.release[1].set()
+        else:
+            # Parked A holds the lock: B can only be queued on it, so
+            # mutual exclusion already orders A's add before B's check.
+            seen.release[0].set()
+            # B gets the slot once A lets the lock go; park proof
+            # before it is released, same as above.
+            _await_park(seen, 1)
+            seen.release[1].set()
 
         first.join(timeout=10)
         second.join(timeout=10)
-
         caught = list(recorder)
 
     assert len(caught) == 1
@@ -562,7 +612,10 @@ def test_warn_once_after_fork_handler_replaces_a_held_lock():
     Simulate the fork moment: the lock is held (by this "vanishing"
     thread), then the ``after_in_child`` handler runs, then the child's
     first ``warn_once`` must go through on the rebound lock instead of
-    blocking forever on the stale one.
+    blocking forever on the stale one. Every step is probed *before*
+    ``warn_once`` is called, so a handler regression fails an assert
+    here rather than deadlocking on the stale lock this very thread
+    holds.
     """
     if not hasattr(os, "register_at_fork"):
         pytest.skip("no fork support on this platform (e.g. Windows)")
@@ -570,6 +623,12 @@ def test_warn_once_after_fork_handler_replaces_a_held_lock():
     assert stale.acquire(timeout=5), "another test left the lock held"
     try:
         shared_utils._reinit_warn_once_lock_after_fork()
+        replacement = shared_utils._seen_warnings_lock
+        assert replacement is not stale, "handler left the stale lock in place"
+        assert replacement.acquire(
+            timeout=5
+        ), "handler installed a lock somebody else holds"
+        replacement.release()
         with pytest.warns(UserWarning, match="fresh lock message"):
             warn_once("fresh lock message")
     finally:
