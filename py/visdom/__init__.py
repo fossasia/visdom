@@ -3569,7 +3569,9 @@ class Visdom(object):
             )
 
         send_layout_create = False
-        create_defaults = {}
+        # Set by learning_curve on an append: the defaults it would create
+        # the window with, which it leaves out of opts so as not to rename it.
+        create_defaults = None
         if opts and "_create_defaults" in opts:
             opts = dict(opts)
             create_defaults = opts.pop("_create_defaults")
@@ -3599,7 +3601,11 @@ class Visdom(object):
                     exists = self.win_exists(win, env)
                     if exists is False:
                         update = None
-                        opts = dict(create_defaults, **(opts or {}))
+                        opts = dict(create_defaults or {}, **(opts or {}))
+                    elif exists is None or create_defaults is not None:
+                        # The probe failed, or the window may be closed before
+                        # the append lands: say how to create it, just in case.
+                        send_layout_create = True
             # case when X is 1 dimensional and corresponding values on y-axis
             # are passed in parameter Y
             if name:
@@ -3823,7 +3829,7 @@ class Visdom(object):
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
             if send_layout_create:
-                create_opts = dict(create_defaults, **opts)
+                create_opts = dict(create_defaults or {}, **opts)
                 data_to_send["layout_create"] = _opts2layout(create_opts, is3d)
                 if create_defaults:
                     # The pane title too, as if the window were created first.

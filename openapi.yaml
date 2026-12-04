@@ -107,8 +107,8 @@ paths:
         embeddings selections, adding/removing traces, and modifying plot
         options or layout properties. If `append` is true and the window does
         not exist, a new window is created -- laid out with `layout_create`
-        when the request carries it, since an append itself sends an empty
-        `layout` by design.
+        and named with `opts_create` when the request carries them, since an
+        append itself sends an empty `layout` by design.
       requestBody:
         required: true
         content:
@@ -1682,6 +1682,15 @@ components:
             lets a client append and create in one call instead of asking
             `/win_exists` first. Ignored when the window already exists, and
             ignored when a non-empty `layout` is also present.
+        opts_create:
+          allOf:
+            - $ref: "#/components/schemas/WindowOptions"
+          description: >
+            Options to use only if this request has to create the window, as
+            `layout_create` is for the layout: defaults such as a pane title,
+            which an append leaves out of `opts` so that it never renames a
+            window that is already there. Keys in `opts` win over them.
+            Ignored when the window already exists.
 
     GetWindowDataRequest:
       type: object

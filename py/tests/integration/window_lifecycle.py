@@ -349,6 +349,26 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         self.assertEqual(layout["yaxis"]["title"], {"text": "metric"})
         self.assertSamePane(probed, direct)
 
+    def test_learning_curve_append_after_the_window_closed_creates_the_same_pane(
+        self,
+    ):
+        """The probe saw the window, then it closed: the append still names it."""
+        probed, _ = self.created_by(
+            lambda vis, win: vis.learning_curve(
+                {"loss": [0.9]}, step=[1], win=win, update="append"
+            ),
+            "lc_gone",
+        )
+        vis = self.client(True)
+        with mock.patch.object(vis, "win_exists", return_value=True):
+            vis.learning_curve(
+                {"loss": [0.9]}, step=[1], win="lc_gone_raced", update="append"
+            )
+        raced = self.get_win_data("lc_gone_raced")
+        self.assertEqual(raced["title"], "Learning Curve")
+        self.assertEqual(raced["content"]["layout"]["xaxis"]["title"], {"text": "step"})
+        self.assertSamePane(probed, raced)
+
     def test_learning_curve_append_with_a_plotly_title_creates_the_same_pane(self):
         """The layout is titled by layoutopts, the pane by opts, either way."""
         opts = {"layoutopts": {"plotly": {"title": {"text": "Inner plot"}}}}
