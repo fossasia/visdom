@@ -100,10 +100,15 @@ jobs:
             const requestedAt = labelled.length
               ? new Date(labelled[labelled.length - 1].created_at).getTime()
               : 0;
+            const unlabelled = events.filter(e => e.event === 'unlabeled' && e.label?.name === process.env.LABEL);
+            const lastUnlabelledAt = unlabelled.length
+              ? new Date(unlabelled[unlabelled.length - 1].created_at).getTime()
+              : 0;
+            const minRequestAt = Math.max(lastUnlabelledAt, requestedAt - 60000);
             const alreadyRequested = events.some(e =>
               e.event === 'commented' &&
               (e.user?.login ?? e.actor?.login) === 'github-actions[bot]' &&
-              new Date(e.created_at).getTime() >= requestedAt - 60000 &&
+              new Date(e.created_at).getTime() >= minRequestAt &&
               (e.body ?? '').includes('please add a **short screencast video**'));
             if (alreadyRequested) {
               core.info(`#${pr.number}: screencast request already posted for this label cycle.`);
@@ -243,13 +248,19 @@ jobs:
                   continue;
                 }
 
+                const unlabelled = events.filter(e => e.event === 'unlabeled' && e.label?.name === LABEL);
+                const lastUnlabelledAt = unlabelled.length
+                  ? new Date(unlabelled[unlabelled.length - 1].created_at).getTime()
+                  : 0;
+                const minRequestAt = Math.max(lastUnlabelledAt, requestedAt - 60000);
                 const hasInitialRequest = events.some(e =>
                   e.event === 'commented' && (e.user?.login ?? e.actor?.login) === BOT
-                  && new Date(e.created_at).getTime() >= requestedAt - 60000
+                  && new Date(e.created_at).getTime() >= minRequestAt
                   && (e.body ?? '').includes('please add a **short screencast video**'));
                 if (!hasInitialRequest) {
-                  const days = Math.round(HOLD_HOURS / 24);
-                  await act(`#${n}: posting missing initial screencast request`, () =>
+                  const remainingDays = Math.max(1, Math.ceil((HOLD_HOURS - hoursWaiting) / 24));
+                  const dayUnit = remainingDays === 1 ? 'day' : 'days';
+                  await act(`#${n}: posting missing initial screencast request (${remainingDays} ${dayUnit} left)`, () =>
                     github.rest.issues.createComment({
                       owner, repo, issue_number: n,
                       body: [
@@ -257,7 +268,7 @@ jobs:
                         ``,
                         `Before we can review this pull request, please add a **short screencast video** showing the change working (before and after where relevant). You can put it in the description or in a comment.`,
                         ``,
-                        `If no video is added within **${days} days**, the pull request is put on hold until one is added. Nothing is closed.`,
+                        `If no video is added within **${remainingDays} ${dayUnit}**, the pull request is put on hold until one is added. Nothing is closed.`,
                       ].join('\n'),
                     }));
                   continue;

@@ -154,6 +154,35 @@ test('resolveWorkflowRunPr rejects spoofed artifact PR sharing a branch name and
   }
 });
 
+test('resolveWorkflowRunPr refuses ambiguous fallback when multiple PRs share the same head', async () => {
+  const prMain = { number: 11, base: { ref: 'main' }, head: { sha: 'sharedsha', ref: 'fix', repo: { id: 200 } } };
+  const prDev = { number: 12, base: { ref: 'dev' }, head: { sha: 'sharedsha', ref: 'fix', repo: { id: 200 } } };
+  const warnings = [];
+  const github = makeFakeGithub({
+    prs: { 11: prMain, 12: prDev },
+    listed: [prDev, prMain],
+  });
+  const res = await resolveWorkflowRunPr({
+    github,
+    context: makeContext({
+      run: {
+        id: 504,
+        conclusion: 'failure',
+        head_sha: 'sharedsha',
+        head_branch: 'fix',
+        repository: { id: 1 },
+        head_repository: { id: 200, owner: { login: 'forkuser' } },
+        pull_requests: [],
+      },
+    }),
+    core: { warning: (m) => warnings.push(m), info: () => {} },
+    prFile: '/nonexistent/NR',
+  });
+  assert.equal(res.status, 'ambiguous');
+  assert.equal(res.pr, null);
+  assert.equal(warnings.length, 1);
+});
+
 test('resolveWorkflowRunPr recovers missing artifact via commit lookup for fork PRs', async () => {
   const forkPr = { number: 77, merged: true, head: { sha: 'mergedsha', ref: 'patch-1', repo: { id: 400 } } };
   const github = makeFakeGithub({
@@ -201,7 +230,7 @@ test('resolveWorkflowRunPr returns unresolved when no matching PR exists', async
   assert.equal(res.pr, null);
 });
 
-test('isTrustedReadyForReview grants exemption only for genuine recent ready_for_review transitions', () => {
+test('isTrustedReadyForReview grants exemption for genuine ready_for_review even when opened failed to label', () => {
   const basePr = {
     draft: false,
     created_at: '2026-12-03T10:00:00Z',
@@ -218,6 +247,16 @@ test('isTrustedReadyForReview grants exemption only for genuine recent ready_for
     true,
   );
 
+  // Failed earlier opened run left PR without new-contributor label; genuine ready_for_review still exempts
+  assert.equal(
+    isTrustedReadyForReview({
+      events: [{ event: 'ready_for_review', created_at: '2026-12-03T12:00:30Z' }],
+      pr: { ...basePr, labels: [] },
+      run,
+    }),
+    true,
+  );
+
   // Spoofed/missing ready_for_review on newly opened PR
   assert.equal(isTrustedReadyForReview({ events: [], pr: basePr, run }), false);
 
@@ -229,16 +268,6 @@ test('isTrustedReadyForReview grants exemption only for genuine recent ready_for
         { event: 'reopened', created_at: '2026-12-03T12:00:00Z' },
       ],
       pr: basePr,
-      run,
-    }),
-    false,
-  );
-
-  // Missing new-contributor label (opened run was skipped/evaded)
-  assert.equal(
-    isTrustedReadyForReview({
-      events: [{ event: 'ready_for_review', created_at: '2026-12-03T12:00:30Z' }],
-      pr: { ...basePr, labels: [] },
       run,
     }),
     false,

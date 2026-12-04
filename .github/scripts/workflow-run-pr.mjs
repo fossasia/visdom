@@ -71,9 +71,10 @@ export async function triggerRunWasSkipped({ github, owner, repo, run }) {
  * Resolves and verifies the PR for a `workflow_run` event using trusted GitHub
  * API metadata. An artifact PR number is used only as a hint that must pass
  * `prMatchesWorkflowRun`; missing, expired, or mismatched artifacts fall back
- * to API discovery by commit SHA / head ref.
+ * to API discovery by commit SHA / head ref. Ambiguous fallback matches are
+ * rejected instead of guessing.
  *
- * @returns {Promise<{status: 'resolved'|'skipped'|'unresolved', pr: any|null, source?: string}>}
+ * @returns {Promise<{status: 'resolved'|'skipped'|'ambiguous'|'unresolved', pr: any|null, source?: string}>}
  */
 export async function resolveWorkflowRunPr({ github, context, core, prFile = '.pr/NR' }) {
   const { owner, repo } = context.repo;
@@ -94,6 +95,27 @@ export async function resolveWorkflowRunPr({ github, context, core, prFile = '.p
     }
   };
 
+  const resolveUnique = async (candidates, source) => {
+    const uniqueNumbers = [...new Set(candidates.map((c) => c?.number).filter(Boolean))];
+    const verified = [];
+    for (const num of uniqueNumbers) {
+      const full = await fetchFullPr(num);
+      if (full && prMatchesWorkflowRun(full, run)) {
+        verified.push(full);
+      }
+    }
+    if (verified.length === 1) {
+      return { status: 'resolved', pr: verified[0], source };
+    }
+    if (verified.length > 1) {
+      core?.warning?.(
+        `Multiple PRs (${verified.map((p) => `#${p.number}`).join(', ')}) match workflow_run head (${run?.head_branch} / ${run?.head_sha}); refusing ambiguous match.`,
+      );
+      return { status: 'ambiguous', pr: null };
+    }
+    return null;
+  };
+
   const artifactPr = readArtifactPrNumber(prFile);
   if (artifactPr) {
     const candidate = await fetchFullPr(artifactPr);
@@ -106,13 +128,12 @@ export async function resolveWorkflowRunPr({ github, context, core, prFile = '.p
   }
 
   const baseRepoId = run?.repository?.id;
-  for (const p of run?.pull_requests ?? []) {
-    if (!p?.number) continue;
-    if (p.base?.repo?.id && baseRepoId && p.base.repo.id !== baseRepoId) continue;
-    const candidate = await fetchFullPr(p.number);
-    if (candidate && prMatchesWorkflowRun(candidate, run)) {
-      return { status: 'resolved', pr: candidate, source: 'workflow_run.pull_requests' };
-    }
+  const sameRepoCandidates = (run?.pull_requests ?? []).filter(
+    (p) => p?.number && (!p.base?.repo?.id || !baseRepoId || p.base.repo.id === baseRepoId),
+  );
+  if (sameRepoCandidates.length > 0) {
+    const res = await resolveUnique(sameRepoCandidates, 'workflow_run.pull_requests');
+    if (res) return res;
   }
 
   const headOwner = run?.head_repository?.owner?.login;
@@ -124,12 +145,10 @@ export async function resolveWorkflowRunPr({ github, context, core, prFile = '.p
       head: `${headOwner}:${run.head_branch}`,
       per_page: 100,
     });
-    for (const item of listed) {
-      if (!prMatchesWorkflowRun(item, run)) continue;
-      const full = await fetchFullPr(item.number);
-      if (full && prMatchesWorkflowRun(full, run)) {
-        return { status: 'resolved', pr: full, source: 'pulls.list' };
-      }
+    const matching = listed.filter((item) => prMatchesWorkflowRun(item, run));
+    if (matching.length > 0) {
+      const res = await resolveUnique(matching, 'pulls.list');
+      if (res) return res;
     }
   }
 
@@ -140,12 +159,10 @@ export async function resolveWorkflowRunPr({ github, context, core, prFile = '.p
       commit_sha: run.head_sha,
       per_page: 100,
     });
-    for (const item of associated ?? []) {
-      if (!prMatchesWorkflowRun(item, run)) continue;
-      const full = await fetchFullPr(item.number);
-      if (full && prMatchesWorkflowRun(full, run)) {
-        return { status: 'resolved', pr: full, source: 'commit_prs' };
-      }
+    const matching = (associated ?? []).filter((item) => prMatchesWorkflowRun(item, run));
+    if (matching.length > 0) {
+      const res = await resolveUnique(matching, 'commit_prs');
+      if (res) return res;
     }
   }
 
@@ -155,18 +172,16 @@ export async function resolveWorkflowRunPr({ github, context, core, prFile = '.p
 /**
  * Determines from trusted GitHub timeline events and live PR state whether a
  * `new-contributor-guard` run corresponds to a genuine `ready_for_review`
- * transition rather than an initial open or reopen.
+ * transition rather than an initial open or reopen. Does not require an
+ * earlier `opened` run to have succeeded in adding `new-contributor`.
  */
 export function isTrustedReadyForReview({
   events,
   pr,
   run,
-  newContributorLabel = 'new-contributor',
   windowMs = 10 * 60 * 1000,
 }) {
   if (!pr || pr.draft) return false;
-  const labels = (pr.labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name));
-  if (!labels.includes(newContributorLabel)) return false;
 
   const readyEvents = (events ?? []).filter((e) => e?.event === 'ready_for_review' && e?.created_at);
   if (readyEvents.length === 0) return false;
@@ -183,7 +198,8 @@ export function isTrustedReadyForReview({
 
   if (run?.created_at) {
     const runCreatedMs = new Date(run.created_at).getTime();
-    if (Math.abs(runCreatedMs - latestReadyMs) > windowMs) return false;
+    if (latestReadyMs > runCreatedMs + 60_000) return false;
+    if (runCreatedMs - latestReadyMs > windowMs) return false;
   }
 
   return true;
