@@ -1167,7 +1167,7 @@ class EnvHandler(BaseHandler):
         # Check both fields before acting on either: a sid loads an environment
         # and an eid creates one, so a bad eid must not slip in after a good sid.
         sid = msg_args.get("sid")
-        if sid is not None and not isinstance(sid, str):
+        if "sid" in msg_args and not isinstance(sid, str):
             raise tornado.web.HTTPError(400, reason="sid must be a string")
         if "eid" in msg_args:
             new_eid = msg_args["eid"]
@@ -1175,7 +1175,7 @@ class EnvHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="eid must be a non-empty string"
                 )
-        if sid is not None:
+        if "sid" in msg_args:
             if sid in self.subs:
                 eid = escape_eid(args)
                 try:
