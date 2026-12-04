@@ -1028,6 +1028,96 @@ def test_rolling_points_survive_creation_and_incremental_updates():
     assert jsonpatch.apply_patch(before, ops) == pane
 
 
+ERROR_BAR_TRACES = [
+    ("scatter", "x"),
+    ("scatter", "y"),
+    ("scattergl", "x"),
+    ("scattergl", "y"),
+    ("scatter3d", "x"),
+    ("scatter3d", "y"),
+    ("scatter3d", "z"),
+]
+
+
+def _trace_with_error_bars(trace_type, axis):
+    trace = plot_data(trace_type=trace_type, x=[0, 1, 2, 3], y=[10, 20, 30, 40])
+    if trace_type == "scatter3d":
+        trace["z"] = [100, 200, 300, 400]
+    trace["error_" + axis] = {
+        "type": "data",
+        "symmetric": False,
+        "array": [1, 2, 8, 12],
+        "arrayminus": [0.5, 1, 4, 6],
+        "visible": True,
+        "color": "red",
+        "thickness": 2,
+    }
+    return trace
+
+
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+@pytest.mark.parametrize("lower_limit", [False, True])
+def test_rolling_error_bars_stay_aligned_on_creation_and_limit_changes(
+    trace_type, axis, lower_limit
+):
+    trace = _trace_with_error_bars(trace_type, axis)
+    expected_errors = dict(trace["error_" + axis], array=[8, 12], arrayminus=[4, 6])
+    pane = window(
+        window_args(data=[trace], opts={"max_points": None if lower_limit else 2})
+    )
+    if lower_limit:
+        before = copy.deepcopy(pane)
+        pane, ops = UpdateHandler.update_packet(
+            pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+        )
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [2, 3]
+    assert actual["y"] == [30, 40]
+    if trace_type == "scatter3d":
+        assert actual["z"] == [300, 400]
+    assert actual["error_" + axis] == expected_errors
+
+
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+def test_rolling_append_patch_expires_errors_with_their_points(trace_type, axis):
+    pane = window(
+        window_args(
+            data=[_trace_with_error_bars(trace_type, axis)], opts={"max_points": 2}
+        )
+    )
+    for point, expected_upper, expected_lower in [(4, [12], [6]), (5, [], [])]:
+        before = copy.deepcopy(pane)
+        new_trace = plot_data(trace_type=trace_type, x=[point], y=[point * 10])
+        if trace_type == "scatter3d":
+            new_trace["z"] = [point * 100]
+        args = dict(append_args(), data=[new_trace])
+        pane, ops = UpdateHandler.update_packet(pane, args, 500, 50, 4, 4)
+        actual = pane["content"]["data"][0]
+        assert actual["x"] == [point - 1, point]
+        assert actual["error_" + axis]["array"] == expected_upper
+        assert actual["error_" + axis]["arrayminus"] == expected_lower
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("limit", [None, 4, 5])
+def test_error_bars_are_unchanged_without_expired_points(limit):
+    trace = _trace_with_error_bars("scatter", "y")
+    before = copy.deepcopy(trace)
+    pane = window(window_args(data=[trace], opts={"max_points": limit}))
+    assert pane["content"]["data"][0] == before
+
+
+@pytest.mark.parametrize("error_type", ["constant", "percent", "sqrt"])
+def test_rolling_points_preserve_scalar_error_settings(error_type):
+    trace = plot_data(x=[0, 1, 2], y=[10, 20, 30])
+    errors = {"type": error_type, "value": 5, "valueminus": 2, "symmetric": False}
+    trace["error_y"] = copy.deepcopy(errors)
+    pane = window(window_args(data=[trace], opts={"max_points": 1}))
+    assert pane["content"]["data"][0]["error_y"] == errors
+
+
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5, "3"])
 def test_invalid_rolling_limit_rejected_before_mutation(limit):
     opts = {"max_points": limit}
