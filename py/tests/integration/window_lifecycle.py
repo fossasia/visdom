@@ -376,6 +376,75 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         self.assertNotEqual(pane["content"][0]["src"], pane["content"][1]["src"])
 
 
+class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
+    client = TestClientCreatesWithoutPreflight.client
+
+    def traces(self, win):
+        data = self.get_win_data(win)["content"]["data"]
+        return sorted((trace["name"], trace["y"]) for trace in data)
+
+    def test_each_name_appends_to_its_own_trace(self):
+        for preflight in (True, False):
+            with self.subTest(preflight=preflight):
+                vis = self.client(preflight)
+                win = "loss_{}".format(preflight)
+                opts = dict(title="Loss", legend=["train", "val"])
+                for step in range(3):
+                    for name, sign in (("val", -1.0), ("train", 1.0)):
+                        vis.line(
+                            X=np.array([step]),
+                            Y=np.array([sign * (step + 1)]),
+                            win=win,
+                            update="append",
+                            name=name,
+                            opts=opts,
+                        )
+                self.assertEqual(
+                    self.traces(win),
+                    [("train", [1.0, 2.0, 3.0]), ("val", [-1.0, -2.0, -3.0])],
+                )
+                self.assertEqual(opts, dict(title="Loss", legend=["train", "val"]))
+
+    def test_appends_to_a_plot_created_with_the_legend(self):
+        vis = self.client(True)
+        opts = dict(legend=["train", "val"])
+        vis.line(X=np.array([0]), Y=np.array([[1.0, -1.0]]), win="acc", opts=opts)
+        for step in (1, 2):
+            vis.line(
+                X=np.array([step]),
+                Y=np.array([1.0 + step]),
+                win="acc",
+                update="append",
+                name="train",
+                opts=opts,
+            )
+            vis.line(
+                X=np.array([step]),
+                Y=np.array([-1.0 - step]),
+                win="acc",
+                update="append",
+                name="val",
+                opts=opts,
+            )
+        self.assertEqual(
+            self.traces("acc"),
+            [("train", [1.0, 2.0, 3.0]), ("val", [-1.0, -2.0, -3.0])],
+        )
+
+    def test_a_single_entry_legend_still_renames_the_trace(self):
+        vis = self.client(True)
+        vis.line(X=np.array([0, 1]), Y=np.array([1.0, 2.0]), win="r", name="first")
+        vis.line(
+            X=np.array([2]),
+            Y=np.array([3.0]),
+            win="r",
+            update="append",
+            name="first",
+            opts=dict(legend=["renamed"]),
+        )
+        self.assertIn("renamed", [name for name, _ in self.traces("r")])
+
+
 class TestWindowOrdering(VisdomHTTPTestCase):
     def test_windows_are_indexed_in_creation_order(self):
         wins = [self.create_text_window(content=str(n)) for n in range(3)]
