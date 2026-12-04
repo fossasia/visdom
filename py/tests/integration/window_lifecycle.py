@@ -442,7 +442,18 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
             name="first",
             opts=dict(legend=["renamed"]),
         )
-        self.assertIn("renamed", [name for name, _ in self.traces("r")])
+        self.assertEqual(self.traces("r"), [("first", [3.0]), ("renamed", [1.0, 2.0])])
+
+    def test_a_new_plot_keeps_the_legend_entry_of_its_label(self):
+        vis = self.client(True)
+        vis.scatter(
+            X=np.array([[0.0, 1.0]]),
+            Y=np.array([2]),
+            win="s",
+            name="train",
+            opts=dict(legend=["train", "val"]),
+        )
+        self.assertEqual([name for name, _ in self.traces("s")], ["val"])
 
 
 class TestWindowOrdering(VisdomHTTPTestCase):

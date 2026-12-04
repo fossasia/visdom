@@ -3564,6 +3564,7 @@ class Visdom(object):
             )
 
         send_layout_create = False
+        named_update = update is not None and name is not None
 
         if update == "remove":
             assert win is not None
@@ -3703,7 +3704,7 @@ class Visdom(object):
         for position, k in enumerate(labels):
             ind = runs[position]
             if run_lengths[position]:
-                if name is not None and name in (opts.get("legend") or ()):
+                if named_update and name in (opts.get("legend") or ()):
                     trace_name = name
                 elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
