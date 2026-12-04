@@ -35,7 +35,7 @@ vis.text('<br>Epoch 3: loss=0.28', win='log', append=True)
 
 ### Single image
 
-Display a single image with `vis.image()`. The input must be a `CxHxW` tensor (channels first):
+Display a single image with `vis.image()`. The input is a `CxHxW` tensor (channels first) or a PIL image:
 
 ```python
 import numpy as np
@@ -43,15 +43,13 @@ import numpy as np
 # Random RGB image
 vis.image(np.random.rand(3, 256, 256), opts=dict(title='Random'))
 
-# From a file using PIL
+# A PIL image can be passed as it is
 from PIL import Image
-img = np.array(Image.open('photo.jpg'))  # HxWxC
-img = img.transpose(2, 0, 1)            # Convert to CxHxW
-vis.image(img, opts=dict(title='Photo'))
+vis.image(Image.open('photo.jpg'), opts=dict(title='Photo'))
 ```
 
 :::tip Image format
-Most libraries (OpenCV, PIL, matplotlib) return images in `HxWxC` format. Always transpose to `CxHxW` before passing to `vis.image()`:
+OpenCV, matplotlib and `np.array(pil_image)` give arrays in `HxWxC` format. Transpose them to `CxHxW` before passing them to `vis.image()`:
 ```python
 img = img.transpose(2, 0, 1)   # NumPy
 img = img.permute(2, 0, 1)     # PyTorch

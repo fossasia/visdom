@@ -600,6 +600,21 @@ def test_images_scales_32_bit_pil_images_to_fit(capture_send, count):
         np.testing.assert_array_equal(grid[:, 9 * k : 9 * (k + 1), 0], tile)
 
 
+@pytest.mark.parametrize(
+    "value, shade",
+    [(-1, 0), (-1000, 0), (-(2**31), 0), (0, 0), (128, 128), (300, 255)],
+)
+def test_a_flat_mode_i_image_is_read_by_value(capture_send, value, shade):
+    """A flat image has no range to scale, so values past a byte clip."""
+    img = Image.fromarray(np.full((6, 9), value, dtype=np.int32))
+    assert img.mode == "I"
+    for opts in ({}, {"normalize": False}):
+        shown = _shown(capture_send, lambda v: v.image(img, opts=opts))
+        assert np.all(shown == shade)
+    grid = _shown(capture_send, lambda v: v.images([img, img], padding=0))
+    assert np.all(grid == shade)
+
+
 _RNG = np.random.RandomState(7)
 _TILES = {
     "pil_rgb": Image.fromarray(_RNG.randint(0, 256, (6, 9, 3), dtype=np.uint8)),
