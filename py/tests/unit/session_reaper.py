@@ -14,6 +14,7 @@
 import gc
 import json
 from queue import Queue
+import socket
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,6 +26,54 @@ import visdom
 from visdom import Visdom
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("app_wrapper", [False, True])
+@pytest.mark.parametrize("upgraded", [False, True])
+def test_collection_interrupts_transport_without_waiting_for_send_lock(
+    app_wrapper, upgraded
+):
+    interrupted = threading.Event()
+    collected = threading.Event()
+    transport = Mock()
+    transport.shutdown.side_effect = lambda direction: interrupted.set()
+    connection = visdom.websocket.WebSocket()
+    connection.sock = transport
+    connection.connected = upgraded
+    connection._send = Mock(side_effect=lambda data: len(data))
+    if app_wrapper:
+        app = visdom.websocket.WebSocketApp("ws://localhost/vis_socket")
+        app.sock = connection
+        app.keep_running = True
+    client = Visdom.__new__(Visdom)
+    state = visdom._IncomingSocketState(client)
+    state.set_connection(app if app_wrapper else connection)
+    clients = [client]
+    reference = weakref.ref(client)
+    del client
+
+    def discard():
+        clients.clear()
+        collected.set()
+
+    collector = threading.Thread(target=discard, daemon=True)
+    try:
+        with connection.lock:
+            # A sender owns the protocol lock: cleanup must bypass it.
+            collector.start()
+            did_interrupt = interrupted.wait(timeout=1)
+            did_collect = collected.wait(timeout=1) if did_interrupt else False
+    finally:
+        collector.join(timeout=3)
+
+    assert did_interrupt
+    assert did_collect
+    assert not collector.is_alive()
+    assert reference() is None
+    transport.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    connection._send.assert_not_called()
+    if app_wrapper:
+        assert app.keep_running is False
 
 
 @pytest.fixture
@@ -232,6 +281,13 @@ def test_connected_client_is_collected_and_both_workers_exit(
     start = threading.Event()
     connections = []
     close_options = []
+    shutdown_calls = []
+
+    def shutdown(direction):
+        shutdown_calls.append(direction)
+        closed.set()
+
+    transport = SimpleNamespace(shutdown=shutdown)
 
     class WebSocketApp:
         def __init__(self, address, **callbacks):
@@ -239,6 +295,8 @@ def test_connected_client_is_collected_and_both_workers_exit(
             self.on_error = callbacks["on_error"]
             self.on_close = callbacks["on_close"]
             self.on_open = callbacks.get("on_open")
+            self.sock = SimpleNamespace(sock=transport)
+            self.keep_running = True
             connections.append(self)
             if mode == "constructing":
                 connected.set()
@@ -262,10 +320,18 @@ def test_connected_client_is_collected_and_both_workers_exit(
             closed.set()
 
     class KeyedSocket:
+        def __init__(self):
+            self.sock = transport
+            self.timeout = "not configured"
+
         def getstatus(self):
             return 101
 
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
         def recv(self):
+            assert self.timeout is None
             connected.set()
             assert closed.wait(timeout=3)
             raise visdom.websocket.WebSocketConnectionClosedException()
@@ -301,9 +367,12 @@ def test_connected_client_is_collected_and_both_workers_exit(
         assert reference() is None
         start.set()
         assert closed.wait(timeout=3)
-        assert close_options[0] == {"timeout": 0}
         socket_worker.join(timeout=3)
         assert not socket_worker.is_alive()
+        assert shutdown_calls and all(
+            value == socket.SHUT_RDWR for value in shutdown_calls
+        )
+        assert close_options[0] == {}
         reaper_clock.resume()
         reaper_worker.join(timeout=3)
         assert not reaper_worker.is_alive()

@@ -18,6 +18,7 @@ import requests
 import ssl
 import traceback
 import threading
+import socket
 import weakref
 import websocket  # type: ignore
 import json
@@ -200,6 +201,7 @@ def _refusal_reason(body):
 
 SESSION_IDLE_TIMEOUT = 600
 SESSION_IDLE_CHECK_INTERVAL = 60
+_SOCKET_CONNECT_TIMEOUT = 5.0
 
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
 
@@ -1164,9 +1166,16 @@ class _IncomingSocketState:
         connection = self.connection
         if connection is not None:
             try:
-                # Collection can run on the peer's I/O thread. Do not wait for
-                # a close handshake that would need that same thread to run.
-                connection.close(timeout=0)
+                if isinstance(connection, websocket.WebSocketApp):
+                    connection.keep_running = False
+                    connection = connection.sock
+                transport = None if connection is None else connection.sock
+                if transport is not None:
+                    # No protocol frame or send lock on the collecting thread.
+                    # The worker closes the connection after this wakes its I/O.
+                    transport.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The worker may already have closed the transport.
             except Exception as error:
                 logger.warning("Failed to close incoming socket: %s", error)
 
@@ -1553,7 +1562,7 @@ class Visdom(object):
         def on_open(ws):
             # Collection may race with run_forever starting a new connection.
             if state.stopped.is_set():
-                ws.close(timeout=0)
+                state.close()
 
         def on_message(ws, message):
             client = client_ref()
@@ -1663,7 +1672,11 @@ class Visdom(object):
         ws = None
         try:
             ws = websocket.create_connection(
-                sock_addr, header=header, redirect_limit=0, **connect_kwargs
+                sock_addr,
+                header=header,
+                redirect_limit=0,
+                timeout=_SOCKET_CONNECT_TIMEOUT,
+                **connect_kwargs,
             )
             if not state.set_connection(ws):
                 return
@@ -1673,6 +1686,8 @@ class Visdom(object):
                     "Refused to follow the socket to {}, which would hand it "
                     "the API key".format(location)
                 )
+            # Bound startup, but keep the established backchannel's idle reads.
+            ws.settimeout(None)
             while not state.stopped.is_set() and self.use_socket:
                 message = ws.recv()
                 if not message:

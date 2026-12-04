@@ -12,10 +12,12 @@ import logging
 import socket
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
 
+import visdom
 from visdom import Visdom
 from visdom.async_client import _AsyncTransport
 
@@ -293,3 +295,48 @@ def test_a_socket_with_a_key_waits_before_it_reconnects(monkeypatch):
 
     assert len(attempts) == 2
     assert waits == [3, 3]
+
+
+def test_keyed_socket_bounds_handshake_and_restores_unlimited_idle_reads(monkeypatch):
+    connection = Mock()
+    connection.getstatus.return_value = 101
+    connection.recv.side_effect = visdom.websocket.WebSocketConnectionClosedException()
+    connect = Mock(return_value=connection)
+    monkeypatch.setattr(visdom.websocket, "create_connection", connect)
+    client = _socket_client(1)
+    client._run_keyed_websocket(
+        "ws://localhost:1/vis_socket",
+        {"X-API-KEY": "test-key", "X-Visdom-Workspace": "lab"},
+        {},
+        Mock(),
+        Mock(),
+        Mock(),
+    )
+
+    options = connect.call_args.kwargs
+    assert 0 < options.get("timeout", 0) <= 5
+    assert options["redirect_limit"] == 0
+    assert options["header"]["X-API-KEY"] == "test-key"
+    connection.settimeout.assert_called_once_with(None)
+    connection.recv.assert_called_once_with()
+    connection.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("status", [200, 302])
+def test_keyed_socket_checks_upgrade_before_enabling_idle_reads(monkeypatch, status):
+    connection = Mock()
+    connection.getstatus.return_value = status
+    connection.getheaders.return_value = {"location": "ws://elsewhere/vis_socket"}
+    monkeypatch.setattr(
+        visdom.websocket, "create_connection", Mock(return_value=connection)
+    )
+    client = _socket_client(1)
+    on_error = Mock()
+    client._run_keyed_websocket(
+        "ws://localhost:1/vis_socket", {}, {}, Mock(), on_error, Mock()
+    )
+
+    on_error.assert_called_once()
+    connection.settimeout.assert_not_called()
+    connection.recv.assert_not_called()
+    connection.close.assert_called_once_with()
