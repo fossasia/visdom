@@ -28,6 +28,24 @@ _seen_warnings = set()
 _seen_warnings_lock = threading.Lock()
 
 
+def _reinit_warn_once_lock_after_fork():
+    """Hand a forked child a fresh lock (registered via ``register_at_fork``).
+
+    A child forked while some thread holds ``_seen_warnings_lock``
+    inherits the lock as held by a thread that does not exist in the
+    child, so its first ``warn_once`` would block forever. Rebinding the
+    module global here drops the stale lock. The seen-message set is
+    inherited on purpose: a message the parent already suppressed stays
+    suppressed in the child.
+    """
+    global _seen_warnings_lock
+    _seen_warnings_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # POSIX only; Windows cannot fork
+    os.register_at_fork(after_in_child=_reinit_warn_once_lock_after_fork)
+
+
 def warn_once(msg, warningtype=None):
     """
     Raise a warning, but only once. Safe to call from any thread: the

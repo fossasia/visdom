@@ -496,31 +496,28 @@ def test_warn_once_honours_the_warning_type():
         warn_once("going away", DeprecationWarning)
 
 
-class _RendezvousSet(set):
-    """A seen-set whose membership test waits until its friends arrive.
+class _ParkedCheckSet(set):
+    """A seen-set whose *first* membership check parks until released.
 
-    The answer is read *before* parking, then returned after the barrier
-    releases — otherwise the thread that resumes first could add the
-    message and the others would evaluate against a set that already
-    holds it, quietly hiding the race. As written, every caller holds an
-    answer decided when it walked in, and parks before any of them can
-    proceed to the add, so concurrent callers collide on the same
-    "never seen" result deterministically.
+    Thread A parks inside its ``__contains__`` with the answer recorded
+    but not yet acted on, and the test knows A is parked there before it
+    lets thread B check the same message. The two code paths then differ
+    in what B can conclude, with no reliance on either thread winning a
+    scheduling race: without a lock, B walks in while A is still parked
+    and records the same ``never seen`` answer; under the lock, B cannot
+    reach the set until A has finished the check *and* the add.
     """
 
-    def __init__(self, parties):
+    def __init__(self):
         super().__init__()
-        self._barrier = threading.Barrier(parties)
+        self.check_in_flight = threading.Event()
+        self.release = threading.Event()
 
     def __contains__(self, item):
         result = set.__contains__(self, item)
-        try:
-            self._barrier.wait(timeout=0.5)
-        except threading.BrokenBarrierError:
-            # Only one thread at a time is inside the check when the
-            # decision is made under a lock: nobody comes to meet it,
-            # the barrier breaks, and the caller proceeds alone.
-            pass
+        if not result and not self.release.is_set():
+            self.check_in_flight.set()
+            self.release.wait(timeout=10)
         return result
 
 
@@ -529,25 +526,54 @@ def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
 
     The check-then-add on the module set used to be unlocked, so two
     threads could each decide the same message was new and both warn.
+    Here thread A is parked *inside* its membership check when thread B
+    calls, so on the unlocked code both provably record ``never seen``
+    before either adds; under the lock B cannot even reach the set
+    until A has recorded the message.
     """
-    thread_count = 4
-    monkeypatch.setattr(shared_utils, "_seen_warnings", _RendezvousSet(thread_count))
-    start = threading.Event()
+    seen = _ParkedCheckSet()
+    monkeypatch.setattr(shared_utils, "_seen_warnings", seen)
 
     def racer():
-        start.wait()
         warn_once("raced message")
 
-    with warnings.catch_warnings(record=True) as caught:
+    with warnings.catch_warnings(record=True) as recorder:
         warnings.simplefilter("always")
-        workers = [threading.Thread(target=racer) for _ in range(thread_count)]
-        for worker in workers:
-            worker.start()
-        start.set()
-        for worker in workers:
-            worker.join()
+        first = threading.Thread(target=racer)
+        first.start()
+        # A is now parked inside its check, the answer decided but unacted on.
+        assert seen.check_in_flight.wait(timeout=10), "thread A never got started"
+
+        second = threading.Thread(target=racer)
+        second.start()
+        seen.release.set()  # let the parked check proceed
+
+        first.join(timeout=10)
+        second.join(timeout=10)
+
+        caught = list(recorder)
 
     assert len(caught) == 1
+
+
+def test_warn_once_after_fork_handler_replaces_a_held_lock():
+    """A forked child must not inherit a lock held by a vanished thread.
+
+    Simulate the fork moment: the lock is held (by this "vanishing"
+    thread), then the ``after_in_child`` handler runs, then the child's
+    first ``warn_once`` must go through on the rebound lock instead of
+    blocking forever on the stale one.
+    """
+    if not hasattr(os, "register_at_fork"):
+        pytest.skip("no fork support on this platform (e.g. Windows)")
+    stale = shared_utils._seen_warnings_lock
+    assert stale.acquire(timeout=5), "another test left the lock held"
+    try:
+        shared_utils._reinit_warn_once_lock_after_fork()
+        with pytest.warns(UserWarning, match="fresh lock message"):
+            warn_once("fresh lock message")
+    finally:
+        stale.release()
 
 
 def test_reset_fixture_isolates_a_message_part_one():
