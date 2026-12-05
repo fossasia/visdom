@@ -316,9 +316,7 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
         rules = json.loads(response.body)
         self.assertEqual(rules[0]["action"], "webhook")
         self.assertEqual(rules[0]["url"], "https://hooks.example.com")
-        self.assertEqual(
-            self.stored_alerts()[0]["url"], "https://hooks.example.com/t"
-        )
+        self.assertEqual(self.stored_alerts()[0]["url"], "https://hooks.example.com/t")
 
     def test_a_read_never_returns_the_path_of_a_webhook_url(self):
         # For Slack and Discord the path is the secret, so a reader who can

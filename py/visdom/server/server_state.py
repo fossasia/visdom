@@ -179,6 +179,10 @@ class ServerState:
         self.sources = sources
         self.storage = storage
 
+        # One lock per environment, held by a metadata write from the moment it
+        # reads the env until its save has finished or been rolled back.
+        self.metadata_locks = {}
+
         # Startup configuration (effectively immutable after construction).
         self.env_path = env_path
         self.port = port
