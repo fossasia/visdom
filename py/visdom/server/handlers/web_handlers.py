@@ -1544,6 +1544,19 @@ async def _write_experiment_metadata(handler, eid, mutate):
     filed under ``state`` and before anything is queued, so a change the store
     rejects leaves behind neither a new environment nor a write.
     """
+    # One writer per environment from the read to the end of its save. A second
+    # write that began while the first waited on its save would be undone by
+    # the first one's rollback, and its save would have reported success for a
+    # change that is then gone from the live env.
+    locks = handler.server_state.metadata_locks
+    lock = locks.get(eid)
+    if lock is None:
+        lock = locks[eid] = asyncio.Lock()
+    async with lock:
+        return await _write_experiment_metadata_locked(handler, eid, mutate)
+
+
+async def _write_experiment_metadata_locked(handler, eid, mutate):
     is_new_env = eid not in handler.state
     await ensure_env_present(handler, eid)
     env = handler.state.get(eid)
@@ -1582,7 +1595,13 @@ async def _write_experiment_metadata(handler, eid, mutate):
             env[METADATA_KEY] = previous_metadata
         else:
             env.pop(METADATA_KEY, None)
-        if filed_here:
+        # Only an env this request filed and nothing else has put a window in.
+        if (
+            filed_here
+            and handler.state.get(eid) is env
+            and not env.get("jsons")
+            and not env.get("reload")
+        ):
             handler.state.pop(eid, None)
         raise
     return experiment, is_new_env
