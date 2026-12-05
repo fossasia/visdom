@@ -329,6 +329,22 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
         self.assertNotIn("SECRET", json.dumps(read))
         self.assertEqual(self.stored_alerts()[0]["url"], secret)
 
+    def test_log_search_and_compare_never_return_the_path_of_a_webhook_url(self):
+        secret = "https://hooks.example.com/services/T0/B0/SECRET?token=abc"
+        self.set_alert(action="webhook", url=secret)
+
+        responses = [
+            self.log_metric(1.0),
+            self.post_json("/experiments/search", {"query": ""}),
+            self.post_json("/experiments/compare", {"env_ids": ["main"]}),
+        ]
+
+        for response in responses:
+            self.assertEqual(response.code, 200)
+            self.assertNotIn("SECRET", response.body.decode())
+            self.assertIn("https://hooks.example.com", response.body.decode())
+        self.assertEqual(self.stored_alerts()[0]["url"], secret)
+
     def test_a_subdomain_of_a_dotted_entry_is_allowed(self):
         response = self.set_alert(
             metric="acc", action="webhook", url="https://eu.relay.example/t"
