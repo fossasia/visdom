@@ -51,7 +51,7 @@
     "fast-json-patch": "^3.1.2",
     "https-browserify": "^1.0.0",
     "jquery": "^4.1.0",
-    "lucide-react": "^1.82.0",
+    "lucide-react": "^1.84.0",
     "ml-savitzky-golay-generalized": "^5.1.0",
     "rc-slider": "^11.1.9",
     "rc-tree-select": "^5.27.0",
