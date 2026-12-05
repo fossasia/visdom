@@ -69,8 +69,11 @@ from visdom.utils.server_utils import (
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.experiments import alerts as alert_rules
+from visdom.server import webhooks
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
+    METADATA_KEY,
     Experiment,
     ExperimentStore,
     ExperimentFinishedError,
@@ -1546,11 +1549,43 @@ async def _write_experiment_metadata(handler, eid, mutate):
     filed under ``state`` and before anything is queued, so a change the store
     rejects leaves behind neither a new environment nor a write.
     """
+    # One writer per environment from the read to the end of its save. A second
+    # write that began while the first waited on its save would be undone by
+    # the first one's rollback, and its save would have reported success for a
+    # change that is then gone from the live env.
+    #
+    # Each entry counts the requests holding or waiting on its lock, and the
+    # last of them to leave drops it, so a request for an env that does not
+    # exist, or one since deleted, leaves nothing behind in the registry.
+    locks = handler.server_state.metadata_locks
+    entry = locks.get(eid)
+    if entry is None:
+        entry = locks[eid] = [asyncio.Lock(), 0]
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            return await _write_experiment_metadata_locked(handler, eid, mutate)
+    finally:
+        entry[1] -= 1
+        if entry[1] == 0 and locks.get(eid) is entry:
+            del locks[eid]
+
+
+async def _write_experiment_metadata_locked(handler, eid, mutate):
     is_new_env = eid not in handler.state
     await ensure_env_present(handler, eid)
     env = handler.state.get(eid)
     if env is None:
         env = {"jsons": {}, "reload": {}}
+
+    # what the env held before this request, kept so a save that fails can put
+    # it back. The store restores its own blob on a failed write, but this
+    # save is made here, after the store has returned, so it is undone here.
+    # Without this the live env keeps the alert streak and fire count of a
+    # firing that was never persisted or delivered, and a retry sees the
+    # streak already advanced and never fires.
+    had_metadata = METADATA_KEY in env
+    previous_metadata = env.get(METADATA_KEY)
 
     # the env is handed over directly rather than through ``state.get``: it has
     # just been materialised, and a store that went looking for it again would
@@ -1565,9 +1600,49 @@ async def _write_experiment_metadata(handler, eid, mutate):
     if experiment is None:
         return None, is_new_env
 
-    if eid not in handler.state:
+    filed_here = eid not in handler.state
+    if filed_here:
         handler.state[eid] = env
-    await save_env_off_loop(handler, eid)
+
+    # Until this save succeeds the change can still be rolled back, so every
+    # other save of this env made meanwhile -- the autosave, a full save_all --
+    # writes the metadata as it was before. The snapshot for this save is taken
+    # as it is queued, before the rewind is registered, so it alone carries
+    # the change. A save that was rewound may land after this one, so the env
+    # is marked dirty once the change is safe, and the next save rewrites it.
+    rewound = []
+
+    def rewind(copied):
+        rewound.append(True)
+        if had_metadata:
+            copied[METADATA_KEY] = copy_json_data(previous_metadata)
+        else:
+            copied.pop(METADATA_KEY, None)
+
+    provisional = handler.server_state.provisional_metadata
+    saving = save_env_off_loop(handler, eid)
+    provisional[eid] = rewind
+    try:
+        await saving
+    except BaseException:
+        if had_metadata:
+            env[METADATA_KEY] = previous_metadata
+        else:
+            env.pop(METADATA_KEY, None)
+        # Only an env this request filed and nothing else has put a window in.
+        if (
+            filed_here
+            and handler.state.get(eid) is env
+            and not env.get("jsons")
+            and not env.get("reload")
+        ):
+            handler.state.pop(eid, None)
+        raise
+    finally:
+        if provisional.get(eid) is rewind:
+            del provisional[eid]
+    if rewound and handler.state.get(eid) is env:
+        handler.mark_dirty(eid)
     return experiment, is_new_env
 
 
@@ -1675,6 +1750,11 @@ class ExperimentLogHandler(BaseHandler):
 
         eid = extract_eid(args)
 
+        # The alert rules these observations set off, collected by the mutation
+        # below and dispatched once the record carrying their new state is on
+        # its way to disk.
+        fired = []
+
         if action == "metrics":
             metrics = ExperimentLogHandler._require_mapping(args, "metrics")
             if not metrics:
@@ -1714,9 +1794,18 @@ class ExperimentLogHandler(BaseHandler):
                     so that a refused request leaves the environment exactly
                     as every other refused write leaves it: unfiled, unqueued,
                     and answered from the one place that chooses a status.
+
+                    The alert rules watching these metrics are folded in by
+                    the same call, which is what keeps their state in the
+                    write this request was already making. ``fired`` collects
+                    what went off; nothing is dispatched from in here, because
+                    a notification sent from inside the mutation would have
+                    announced a record that a later rejection never stored.
                     """
                     try:
-                        return store.log_metrics(eid, metrics, args.get("step"))
+                        return store.log_metrics(
+                            eid, metrics, args.get("step"), fired=fired
+                        )
                     except (
                         ExperimentFinishedError,
                         TypeError,
@@ -1758,7 +1847,51 @@ class ExperimentLogHandler(BaseHandler):
         if live_updates is not None:
             live_updates.mark(eid)
 
-        handler.write_json(experiment.to_dict())
+        ExperimentLogHandler._dispatch_alerts(handler, eid, fired)
+
+        handler.write_json(experiment.to_dict(public=True))
+
+    @staticmethod
+    def _dispatch_alerts(handler, eid, fired):
+        """Deliver the notifications for the rules that just fired.
+
+        Dispatched here rather than from inside the mutation so that a toast
+        is only ever sent for a record the server has committed to writing: a
+        request that is refused after a rule matched sends nothing, and the
+        rule's streak goes unwritten with the rest of the refused record.
+
+        ``notify`` already reaches both WebSocket and polling clients, and
+        scoping the broadcast to ``eid`` means the people watching this run
+        hear about it rather than everyone with a browser open. A socket that
+        has gone away between the append and here must not take the request
+        down with it -- the observation is already recorded, and the caller
+        asked for a metric to be logged, not for an audience.
+
+        A webhook rule is handed to the dispatch instead, which starts the
+        request and does not wait for it.
+        """
+        for event in fired:
+            message = alert_rules.describe(event, env_id=eid)
+
+            if event.alert.action == alert_rules.ACTION_WEBHOOK:
+                webhooks.dispatch(
+                    handler.webhook_policy,
+                    event,
+                    eid,
+                    message,
+                    handler.pending_webhooks,
+                )
+                continue
+
+            try:
+                notify(handler, message, type="warning", eid=eid)
+            except Exception:
+                logger.warning(
+                    "could not deliver the alert %r for env %r",
+                    message,
+                    eid,
+                    exc_info=True,
+                )
 
     @check_auth
     @check_readonly_message(
@@ -1918,7 +2051,7 @@ class ExperimentSearchHandler(BaseHandler):
 
         handler.write_json(
             {
-                "experiments": [e.to_dict() for e in page],
+                "experiments": [e.to_dict(public=True) for e in page],
                 "total": total,
                 "limit": limit,
                 "offset": offset,
@@ -2063,38 +2196,42 @@ class ExperimentSuggestHandler(BaseHandler):
         self.wrap_func(self, _decode_json_body(self.request.body))
 
 
+def _experiment_from_env(eid, env):
+    """Return an experiment from one materialized in-memory environment."""
+    blob = env.get("experiment")
+    if not isinstance(blob, Mapping):
+        return None
+    experiment = Experiment.from_dict(blob)
+    experiment.env_id = eid
+    return experiment
+
+
+async def _read_one_experiment(handler, eid):
+    """Read one experiment without materializing unrelated environments.
+
+    An env the server is already holding answers from memory, on the loop,
+    for nothing. Only the fall-through goes to disk, and it goes there on
+    the storage worker: reading it here would park the loop behind a file
+    read for the whole of every other request the server has in flight.
+
+    Shared by the two endpoints that read one environment's metadata without
+    writing it -- its tags and its alert rules -- because both want exactly
+    this: the live env when there is one, and the worker otherwise.
+    """
+    env = handler.state.get(eid)
+    if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
+        experiment = _experiment_from_env(eid, env)
+        if experiment is not None:
+            return experiment
+    return await run_on_storage_executor(
+        handler, _read_stored_experiment, handler.storage, eid
+    )
+
+
 class TagsHandler(BaseHandler):
     """Read and update environment tags backed by experiment metadata."""
 
     VALID_ACTIONS = ("get", "set")
-
-    @staticmethod
-    def _experiment_from_env(eid, env):
-        """Return an experiment from one materialized in-memory environment."""
-        blob = env.get("experiment")
-        if not isinstance(blob, Mapping):
-            return None
-        experiment = Experiment.from_dict(blob)
-        experiment.env_id = eid
-        return experiment
-
-    @staticmethod
-    async def _read_experiment(handler, eid):
-        """Read one experiment without materializing unrelated environments.
-
-        An env the server is already holding answers from memory, on the loop,
-        for nothing. Only the fall-through goes to disk, and it goes there on
-        the storage worker: reading it here would park the loop behind a file
-        read for the whole of every other request the server has in flight.
-        """
-        env = handler.state.get(eid)
-        if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
-            experiment = TagsHandler._experiment_from_env(eid, env)
-            if experiment is not None:
-                return experiment
-        return await run_on_storage_executor(
-            handler, _read_stored_experiment, handler.storage, eid
-        )
 
     @staticmethod
     async def _experiment_map(handler):
@@ -2111,7 +2248,7 @@ class TagsHandler(BaseHandler):
         for eid, env in handler.state.items():
             if isinstance(env, LazyEnvData) and not env.is_loaded:
                 continue
-            experiment = TagsHandler._experiment_from_env(eid, env)
+            experiment = _experiment_from_env(eid, env)
             if experiment is not None:
                 experiments[eid] = experiment
         return experiments
@@ -2119,7 +2256,7 @@ class TagsHandler(BaseHandler):
     @staticmethod
     async def _write_tags(handler, eid=None):
         if eid is not None:
-            experiment = await TagsHandler._read_experiment(handler, eid)
+            experiment = await _read_one_experiment(handler, eid)
             tags = tags_to_mapping(experiment.tags) if experiment else {}
             handler.write_json(tags)
             return
@@ -2178,6 +2315,237 @@ class TagsHandler(BaseHandler):
             broadcast_envs(handler)
         broadcast_tags(handler, eid, tags)
         handler.write_json(tags)
+
+    @check_auth
+    async def get(self):
+        eid = self.get_query_argument("eid", default=None)
+        await self.wrap_func(self, {"action": "get", "eid": eid})
+
+    @check_auth
+    async def post(self):
+        await self.wrap_func(self, _decode_json_body(self.request.body))
+
+
+class AlertsHandler(BaseHandler):
+    """Read, set and clear the metric alert rules attached to an environment.
+
+    The JSON body carries an ``action``:
+
+    * ``"get"`` (the default) -- this environment's rules, as a list.
+    * ``"set"`` -- define one rule, given as the ``alert`` object. A repeat of
+      the same metric and condition replaces that rule rather than adding a
+      second one.
+    * ``"clear"`` -- drop the rules watching ``metric``, or only the one whose
+      ``condition`` is named.
+
+    Rules live on the experiment record, so they are written through the same
+    single writer as every other change to an environment and are persisted,
+    forked and restored with it. Reading them is allowed on a readonly server
+    -- it is a read -- while defining and dropping them are not.
+
+    A rule is evaluated where the metrics it watches arrive, in
+    :class:`ExperimentLogHandler`; nothing here fires one.
+
+    A rule whose ``action`` is ``"webhook"`` is refused with 403 unless the
+    server was started with the flags that allow one and with its host named
+    among them. That is checked here, at set time, rather than where the
+    request would be made: a rule this server will not post is a rule that
+    would sit on the record looking armed and deliver nothing, and the person
+    who set it is here now with a response to read.
+    """
+
+    VALID_ACTIONS = ("get", "set", "clear")
+
+    # The keys each request may carry. A key that is not listed is refused
+    # rather than ignored: a misspelt ``for_steps`` would otherwise be dropped
+    # and the rule would fire on the first matching observation instead.
+    REQUEST_KEYS = {
+        "get": frozenset({"action", "eid"}),
+        "set": frozenset({"action", "eid", "alert"}),
+        "clear": frozenset({"action", "eid", "metric", "condition"}),
+    }
+    ALERT_KEYS = frozenset(
+        {
+            "metric",
+            "condition",
+            "for_steps",
+            "patience",
+            "goal",
+            "action",
+            "message",
+            "url",
+        }
+    )
+
+    @staticmethod
+    def _as_list(alerts):
+        return [alert.to_public_dict() for alert in alerts]
+
+    @staticmethod
+    def _unknown_key(allowed, mapping):
+        """The first key in ``mapping`` that is not in ``allowed``, or ``None``."""
+        for key in mapping:
+            if key not in allowed:
+                return key
+        return None
+
+    @staticmethod
+    def _refuse(handler, status, error):
+        """Answer ``status`` with the explanation in the body, not the reason.
+
+        Every refusal here names what the caller sent -- the condition it
+        could not read, the metric it asked to clear, the environment holding
+        a finished run -- and all three are free-form unicode. Tornado puts
+        ``HTTPError(reason=...)`` on the HTTP status line, which is latin-1
+        and cannot carry a newline, so a condition written with a degree sign
+        in it would turn a clean 400 into an encoding failure. The body has
+        no such limit, and ``reject_readonly`` already answers in this shape.
+        """
+        handler.set_status(status)
+        handler.write_json({"success": False, "error": str(error)})
+
+    @staticmethod
+    async def _write_alerts(handler, eid):
+        """Answer with ``eid``'s rules, reading no environment it need not."""
+        experiment = await _read_one_experiment(handler, eid)
+        alerts = [] if experiment is None else experiment.get_alerts()
+        handler.write_json(AlertsHandler._as_list(alerts))
+
+    @staticmethod
+    def _build(args):
+        """The rule the request describes, as ``(alert, error)``."""
+        spec = args.get("alert")
+        if not isinstance(spec, Mapping):
+            return None, "'alert' must be an object describing the rule"
+        unknown = AlertsHandler._unknown_key(AlertsHandler.ALERT_KEYS, spec)
+        if unknown is not None:
+            return None, "unknown field {0!r} in 'alert'".format(unknown)
+        try:
+            return (
+                alert_rules.build_alert(
+                    key=spec.get("metric"),
+                    condition=spec.get("condition"),
+                    for_steps=spec.get("for_steps"),
+                    patience=spec.get("patience"),
+                    goal=spec.get("goal"),
+                    action=spec.get("action"),
+                    message=spec.get("message"),
+                    url=spec.get("url"),
+                ),
+                None,
+            )
+        except (TypeError, ValueError) as error:
+            return None, str(error)
+
+    @staticmethod
+    def _webhook_refusal(handler, alert):
+        """Why this server will not take this rule, or ``None`` when it will.
+
+        Only a webhook rule has anywhere to be refused from -- a toast is
+        delivered over a socket the browser already opened, which is why it
+        needs no flag and no allowlist. The policy is asked again where the
+        request is actually made, because a rule outlives the flags it was set
+        under: it is on the experiment record, and the record is reloaded and
+        forked long after this process is gone.
+        """
+        if alert.action != alert_rules.ACTION_WEBHOOK:
+            return None
+        return handler.webhook_policy.refusal(alert.url)
+
+    @staticmethod
+    def _target(args):
+        """What a clear names, as ``((metric, condition), error)``.
+
+        The condition may be absent, which names every rule on the metric.
+        """
+        metric = args.get("metric")
+        if not isinstance(metric, str) or not metric.strip():
+            return None, "'metric' is required to clear an alert"
+        # Verbatim, like the rule it names: the rule keeps the metric name as it
+        # was set, so stripping it here would clear nothing.
+        condition = args.get("condition")
+        if condition is None:
+            return (metric, None), None
+        try:
+            return (metric, alert_rules.condition_name(condition)), None
+        except ValueError as error:
+            return None, str(error)
+
+    @staticmethod
+    async def wrap_func(handler, args):
+        action = args.get("action", "get")
+        if action not in AlertsHandler.VALID_ACTIONS:
+            AlertsHandler._refuse(handler, 400, "unknown action {0!r}".format(action))
+            return
+
+        unknown = AlertsHandler._unknown_key(AlertsHandler.REQUEST_KEYS[action], args)
+        if unknown is not None:
+            AlertsHandler._refuse(
+                handler, 400, "unknown field {0!r} in the request".format(unknown)
+            )
+            return
+
+        eid = extract_eid(args)
+
+        if action == "get":
+            await AlertsHandler._write_alerts(handler, eid)
+            return
+
+        if handler.readonly:
+            reject_readonly(
+                handler,
+                "Alert rules are disabled while the server is in readonly mode",
+            )
+            return
+
+        if action == "set":
+            alert, error = AlertsHandler._build(args)
+            if error is not None:
+                AlertsHandler._refuse(handler, 400, error)
+                return
+
+            refusal = AlertsHandler._webhook_refusal(handler, alert)
+            if refusal is not None:
+                AlertsHandler._refuse(handler, 403, refusal)
+                return
+
+            def mutate(store):
+                return store.set_alert(eid, alert)
+
+        else:
+            target, error = AlertsHandler._target(args)
+            if error is not None:
+                AlertsHandler._refuse(handler, 400, error)
+                return
+            metric, condition = target
+
+            def mutate(store):
+                return store.clear_alerts(eid, metric, condition)
+
+        try:
+            # A rule shares the environment file with the experiment it watches
+            # and with every window in it, so it goes through the same single
+            # writer as the rest: applied to the live env on the loop, with the
+            # file write queued onto the storage worker behind it.
+            experiment, is_new_env = await _write_experiment_metadata(
+                handler, eid, mutate
+            )
+        except ExperimentFinishedError as error:
+            AlertsHandler._refuse(handler, 409, error)
+            return
+        except KeyError:
+            AlertsHandler._refuse(
+                handler, 404, "no experiment is logged for this environment"
+            )
+            return
+        except (TypeError, ValueError) as error:
+            AlertsHandler._refuse(handler, 400, error)
+            return
+
+        handler.mark_dirty(eid)
+        if is_new_env:
+            broadcast_envs(handler)
+        handler.write_json(AlertsHandler._as_list(experiment.get_alerts()))
 
     @check_auth
     async def get(self):

@@ -15,6 +15,7 @@ import ReactModal from 'react-modal';
 import ApiContext from '../api/ApiContext';
 import { MODAL_STYLE } from '../settings';
 import { showToast } from '../toasts/toastEvents';
+import AlertsSection from './AlertsSection';
 import EnvSelectDropdown from './EnvSelectDropdown';
 
 const MAX_TAG_NAME_LENGTH = 50;
@@ -382,6 +383,12 @@ function EnvModal(props) {
           </div>
         )}
       </div>
+      <AlertsSection
+        activeEnv={activeEnv}
+        canWrite={canWrite}
+        envList={envList}
+        show={show}
+      />
     </ReactModal>
   );
 }

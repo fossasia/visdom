@@ -316,20 +316,37 @@ def snapshot_env(env):
     return copy_json_data(dict(env))
 
 
-def snapshot_envs(state, eids):
-    """Deep-copy the named envs, dropping the unknown and the still-cold ones."""
+def rewind_provisional(provisional, eid, copied):
+    """Put ``eid``'s last persisted metadata back into ``copied``.
+
+    ``provisional`` holds the envs whose metadata write is still waiting on its
+    own save. Until that save succeeds the change may yet be rolled back, so a
+    copy taken by any other save must not carry it to disk.
+    """
+    rewind = provisional.get(eid) if provisional else None
+    if rewind is not None:
+        rewind(copied)
+    return copied
+
+
+def snapshot_envs(state, eids, provisional=None):
+    """Deep-copy the named envs, dropping the unknown and the still-cold ones.
+
+    Metadata listed in ``provisional`` is left out of the copies; see
+    :func:`rewind_provisional`.
+    """
     snapshot = {}
     for eid in eids:
         env = state.get(eid)
         copied = None if env is None else snapshot_env(env)
         if copied is not None:
-            snapshot[eid] = copied
+            snapshot[eid] = rewind_provisional(provisional, eid, copied)
     return snapshot
 
 
-def snapshot_state(state):
+def snapshot_state(state, provisional=None):
     """Deep-copy every materialised env, dropping the ones still cold."""
-    return snapshot_envs(state, list(state))
+    return snapshot_envs(state, list(state), provisional)
 
 
 def run_on_storage_executor(handler, func, *args):
@@ -408,6 +425,7 @@ def save_env_off_loop(handler, eid):
     snapshot = snapshot_env(handler.state[eid])
     if snapshot is None:
         return None
+    rewind_provisional(getattr(handler, "provisional_metadata", None), eid, snapshot)
     release = _hold_unsaved(handler, [eid])
     covered = _covered_dirty_counts(handler, [eid])
     future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
@@ -426,7 +444,9 @@ def save_envs_off_loop(handler, eids):
     save ran inline.
     """
     eids = list(eids)
-    snapshots = snapshot_envs(handler.state, eids)
+    snapshots = snapshot_envs(
+        handler.state, eids, getattr(handler, "provisional_metadata", None)
+    )
     release = _hold_unsaved(handler, list(snapshots))
     covered = _covered_dirty_counts(handler, snapshots)
     future = run_on_storage_executor(
@@ -440,7 +460,9 @@ def save_envs_off_loop(handler, eids):
 
 def save_all_off_loop(handler):
     """Persist every materialised env off the loop."""
-    snapshots = snapshot_state(handler.state)
+    snapshots = snapshot_state(
+        handler.state, getattr(handler, "provisional_metadata", None)
+    )
     covered = _covered_dirty_counts(handler, snapshots)
     future = run_on_storage_executor(handler, handler.storage.save_all, snapshots)
     if covered:
