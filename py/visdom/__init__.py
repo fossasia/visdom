@@ -306,6 +306,30 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _split_i64_u64_to_f64_parts(array):
+    """Split integer values into exact float64 high and low 32-bit parts."""
+    integer = np.uint64 if array.dtype.kind == "u" else np.int64
+    values = array.astype(integer, copy=False)
+    high = (values >> integer(32)).astype(np.float64)
+    high *= 4294967296.0
+    low = (values & integer(0xFFFFFFFF)).astype(np.float64)
+    return high, low
+
+
+def _exact_64bit_sum_to_f64(grid, vectors):
+    """Add integer operands exactly before a single float64 rounding."""
+    grid, vectors = np.broadcast_arrays(grid, vectors)
+    high, low = _split_i64_u64_to_f64_parts(grid)
+    vector_high, vector_low = _split_i64_u64_to_f64_parts(vectors)
+    # Each component sum has at most 33 significant bits, so these additions
+    # are exact in float64. High parts remain multiples of 2**32; only the
+    # final addition rounds, including when opposing integers nearly cancel.
+    high += vector_high
+    low += vector_low
+    high += low
+    return high
+
+
 def _quiver_tips(grid, vectors):
     """Add integer offsets without wrapping or losing exact cancellation."""
     grid = np.asarray(grid)
@@ -315,9 +339,7 @@ def _quiver_tips(grid, vectors):
     if grid.dtype.kind in "iu" and vectors.dtype.kind in "iu":
         if dtype.kind not in "iu":
             # Mixed signed/unsigned operands can promote to float64.
-            # Add as Python integers to preserve exact cancellation.
-            exact = np.add(grid.astype(object), vectors.astype(object))
-            return np.asarray(exact, dtype=np.float64)
+            return _exact_64bit_sum_to_f64(grid, vectors)
     else:
         return grid + vectors
 
@@ -337,15 +359,19 @@ def _quiver_tips(grid, vectors):
             (grid < 0) & (vectors < 0) & (tips >= 0)
         )
 
-    result = tips.astype(np.float64)
+    if not np.any(wrapped):
+        return tips
+    if dtype.itemsize == 8 and np.all(wrapped):
+        return _exact_64bit_sum_to_f64(grid, vectors)
 
-    if np.any(wrapped):
-        result[wrapped] = np.fromiter(
-            (float(int(a) + int(b)) for a, b in zip(grid[wrapped], vectors[wrapped])),
-            dtype=np.float64,
-            count=int(np.count_nonzero(wrapped)),
-        )
-
+    result = np.asarray(tips, dtype=np.float64)
+    if dtype.itemsize < 8:
+        # Even the sum of two uint32 values fits exactly in int64 and float64.
+        result[wrapped] = (
+            grid[wrapped].astype(np.int64) + vectors[wrapped].astype(np.int64)
+        ).astype(np.float64)
+    else:
+        result[wrapped] = _exact_64bit_sum_to_f64(grid[wrapped], vectors[wrapped])
     return result
 
 
