@@ -19,10 +19,13 @@ Every test runs through the ``capture_send`` fixture, which patches ``_send``
 on an ``offline_client`` — no server, no I/O, no sockets.
 """
 
+import json
 import math
 
 import numpy as np
 import pytest
+
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -291,6 +294,16 @@ def test_pie_sends_an_ndarray_legend_as_a_list(capture_send):
         lambda v: v.pie(X=np.array([1, 2]), opts=dict(legend=np.array(["a", "b"])))
     )
     assert trace(sent)["labels"] == ["a", "b"]
+    assert sent["payload"]["opts"]["legend"] == ["a", "b"]
+    # _send encodes the whole message, opts included.
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+def test_pie_leaves_the_callers_legend_untouched(capture_send):
+    legend = np.array(["a", "b"])
+    opts = dict(legend=legend)
+    capture_send(lambda v: v.pie(X=np.array([1, 2]), opts=opts))
+    assert opts["legend"] is legend
 
 
 def test_pie_leaves_labels_unset_without_a_legend(capture_send):

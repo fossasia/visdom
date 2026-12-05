@@ -5047,6 +5047,7 @@ class Visdom(object):
             assert len(labels) == len(
                 X
             ), "number of legend labels must match number of values in X"
+            opts = {**opts, "legend": labels}
 
         data = [
             {
