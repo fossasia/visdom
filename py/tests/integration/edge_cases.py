@@ -15,6 +15,7 @@ missing envs and windows, twenty creations in a row, empty and enormous and
 markup-bearing content, and the pages that render straight from state.
 """
 
+import json
 import logging
 import os
 import unittest
@@ -76,6 +77,28 @@ class TestMalformedRequests(VisdomHTTPTestCase):
         resp = self.post_json("/win_data", {"eid": "main", "win": "nonexistent"})
         self.assertEqual(resp.code, 400)
         self.assertIn("window doesn't exist", resp.reason)
+
+    def test_reading_without_a_win_field_is_a_bad_request(self):
+        resp = self.post_json("/win_data", {"eid": "main"})
+        self.assertEqual(resp.code, 400)
+        self.assertIn("missing required field: win", resp.reason)
+
+    def test_reading_with_an_empty_body_is_a_bad_request(self):
+        resp = self.post_json("/win_data", {})
+        self.assertEqual(resp.code, 400)
+        self.assertIn("missing required field: win", resp.reason)
+
+    def test_writing_without_a_win_field_is_a_bad_request(self):
+        resp = self.post_json("/win_data", {"eid": "main", "data": "{}"})
+        self.assertEqual(resp.code, 400)
+        self.assertIn("missing required field: win", resp.reason)
+        self.assertEqual(self.get_win_data(), {})
+
+    def test_null_win_still_reads_the_whole_env(self):
+        win = self.create_text_window(content="hi")
+        resp = self.post_json("/win_data", {"eid": "main", "win": None})
+        self.assertEqual(resp.code, 200)
+        self.assertIn(win, json.loads(resp.body))
 
     def test_naming_a_trace_while_sending_several_is_a_bad_request(self):
         trace = {"type": "scatter", "x": [1, 2], "y": [3, 4], "name": "t1"}
