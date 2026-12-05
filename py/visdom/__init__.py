@@ -279,6 +279,22 @@ def loadfile(filename):
         return fileobj.read()
 
 
+# Anything not 'append' replaces the data, so a typo such as 'apend' would
+# silently wipe the plot. 'insert' and 'new' are kept because the examples
+# use them to add a trace.
+LINE_UPDATES = (None, "append", "replace", "remove", "insert", "new")
+
+
+def _check_line_update(update):
+    """Raise for an ``update`` that line/scatter/learning_curve don't know."""
+    # A str check first: a list reaches here as a numpy array, whose `in`
+    # compares element by element and would let ['append'] through.
+    if not (update is None or isinstance(update, str)) or update not in LINE_UPDATES:
+        raise ValueError(
+            "update must be one of {}, got {!r}".format(LINE_UPDATES, update)
+        )
+
+
 def _finite_range(ar, *, as_float=True):
     """Smallest and largest finite value in `ar`, or `None` if it has none.
 
@@ -3247,11 +3263,7 @@ class Visdom(object):
 
         if tensor is not None:
             import scipy.io.wavfile  # type: ignore
-            import tempfile
 
-            audiofile = os.path.join(
-                tempfile.gettempdir(), "%s.wav" % next(tempfile._get_candidate_names())
-            )
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
             tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
@@ -3261,15 +3273,17 @@ class Visdom(object):
                 tensor = np.zeros_like(tensor, dtype=np.int16)
             else:
                 tensor = np.int16(tensor / max_val * 32767)
-            scipy.io.wavfile.write(audiofile, opts.get("sample_frequency"), tensor)
-
-        audiofile = os.fsdecode(audiofile)
-        extension = audiofile.split(".")[-1].lower()
-        mimetypes = {"wav": "wav", "mp3": "mp3", "ogg": "ogg", "flac": "flac"}
-        mimetype = mimetypes.get(extension)
-        assert mimetype is not None, "unknown audio type: %s" % extension
-
-        bytestr = loadfile(audiofile)
+            with BytesIO() as buffer:
+                scipy.io.wavfile.write(buffer, opts.get("sample_frequency"), tensor)
+                bytestr = buffer.getvalue()
+            mimetype = "wav"
+        else:
+            audiofile = os.fsdecode(audiofile)
+            extension = audiofile.split(".")[-1].lower()
+            mimetypes = {"wav": "wav", "mp3": "mp3", "ogg": "ogg", "flac": "flac"}
+            mimetype = mimetypes.get(extension)
+            assert mimetype is not None, "unknown audio type: %s" % extension
+            bytestr = loadfile(audiofile)
         audiodata = """
             <audio controls>
                 <source type="audio/%s" src="data:audio/%s;base64,%s">
@@ -3429,6 +3443,7 @@ class Visdom(object):
         `update='append'`, `step` must be specified to avoid repeatedly appending
         points at the same x-coordinate.
         """
+        _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
         metric_items = list(metrics.items())
         assert len(metric_items) > 0, "must provide at least one metric"
@@ -3529,6 +3544,9 @@ class Visdom(object):
         Update data that is all NaN is ignored (can be used for masking update).
         Using `update='append'` will create a plot if it doesn't exist
         and append to the existing plot otherwise.
+        'insert' and 'new' are older names kept for compatibility: they act
+        like 'replace' on the trace in `name`, adding it if it is missing.
+        Any other value raises ValueError.
 
         The following `opts` are supported:
 
@@ -3544,6 +3562,7 @@ class Visdom(object):
         - `opts.aspectratio`      : `{'x', 'y', 'z'}` scale dict, applied when
                                     `aspectmode` is `'manual'`
         """
+        _check_line_update(update)
         if opts and opts.get("store_history") and update is not None:
             raise ValueError(
                 "Cannot use store_history=True together with the update parameter"
@@ -3835,6 +3854,9 @@ class Visdom(object):
         Update data that is all NaN is ignored (can be used for masking update).
         Using `update='append'` will create a plot if it doesn't exist
         and append to the existing plot otherwise.
+        'insert' and 'new' are older names kept for compatibility: they act
+        like 'replace' on the trace in `name`, adding it if it is missing.
+        Any other value raises ValueError.
 
         The following `opts` are supported:
 
@@ -3852,6 +3874,7 @@ class Visdom(object):
         If `update` is specified, the figure will be updated without
         creating a new plot -- this can be used for efficient updating.
         """
+        _check_line_update(update)
         if update is not None:
             if update == "remove":
                 return self.scatter(
