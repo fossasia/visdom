@@ -20,6 +20,7 @@ import heapq
 import math
 
 from visdom.data_model.base import DataStore
+from visdom.experiments import alerts as alert_rules
 from visdom.experiments.compare import build_comparison
 from visdom.experiments.models import (
     Experiment,
@@ -30,6 +31,10 @@ from visdom.experiments.query import Query, build_record
 from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
 
 METADATA_KEY = "experiment"
+
+# Marks "no metadata blob was on the env before this write", so a failed write
+# can take the key back out rather than restoring a value that never existed.
+_ABSENT = object()
 
 DEFAULT_SORT_FIELD = "created_at"
 
@@ -248,12 +253,29 @@ class ExperimentStore:
         return experiment
 
     def _write(self, env_id, env, experiment):
-        """Attach ``experiment`` to ``env`` and persist it; return the experiment."""
+        """Attach ``experiment`` to ``env`` and persist it; return the experiment.
+
+        The env is the one the server is holding, so the new blob is put into
+        it before the save. If the save fails, the blob that was there before
+        is put back: otherwise the live env would carry an advanced alert
+        streak that was never persisted, and a retry would read that streak and
+        never see the firing it had already lost. A failure after the save has
+        been accepted is not undone here, since the record it left is the one
+        the server now holds.
+        """
+        previous = env[METADATA_KEY] if METADATA_KEY in env else _ABSENT
         env[METADATA_KEY] = experiment.to_dict()
-        if self.persist is None:
-            self.datastore.save_env(env_id, env)
-        else:
-            self.persist(env_id, env)
+        try:
+            if self.persist is None:
+                self.datastore.save_env(env_id, env)
+            else:
+                self.persist(env_id, env)
+        except BaseException:
+            if previous is _ABSENT:
+                del env[METADATA_KEY]
+            else:
+                env[METADATA_KEY] = previous
+            raise
         return experiment
 
     @staticmethod
@@ -304,7 +326,7 @@ class ExperimentStore:
         """Append a metric to ``env_id``'s experiment, creating it if needed."""
         return self.log_metrics(env_id, ((key, value),), step=step)
 
-    def log_metrics(self, env_id, observations, step=None):
+    def log_metrics(self, env_id, observations, step=None, fired=None):
         """Append several observations in one read-append-write, creating as needed.
 
         ``observations`` is a mapping or an iterable of ``(key, value)`` pairs,
@@ -327,6 +349,18 @@ class ExperimentStore:
         and a run that was never logged to has no business appearing in a
         search. A terminal experiment still refuses the call, because what is
         being refused is the attempt, not the observations it carried.
+
+        ``fired`` is where the alert rules that these observations set off are
+        collected, as :class:`~visdom.experiments.alerts.AlertEvent` objects.
+        The rules are folded here, between the append and the write, for two
+        reasons: a rule's running state is part of the record, so it has to be
+        updated before the record is serialised or the state is lost on the
+        next read; and the fold reads nothing but the rules themselves, so the
+        one write this call already makes carries it for free. A caller that
+        passes no list asks no questions and pays for none -- an experiment
+        with no rules skips the fold outright. Collecting the events is what
+        ``fired`` is for; the fold itself happens whether or not a list is given,
+        because a rule's streak has to advance with the observations it counts.
         """
         items = list(
             observations.items() if hasattr(observations, "items") else observations
@@ -340,7 +374,18 @@ class ExperimentStore:
             experiment = Experiment(env_id=env_id, name=env_id)
         for key, value in items:
             experiment.add_metric(key, value, step)
-        return self._write(env_id, env, experiment)
+        # The rules are folded whether or not the caller collects the events:
+        # the streak and the fire count are part of the record, and a caller
+        # that passes no list must not leave them behind the observations.
+        # The events are only handed over once the write has succeeded. Until
+        # then they exist only on this call's local experiment, which a failed
+        # write discards, so a retry sees the streak as it was and fires again
+        # rather than finding the event already spent.
+        events = alert_rules.evaluate(experiment, items, step)
+        written = self._write(env_id, env, experiment)
+        if fired is not None:
+            fired.extend(events)
+        return written
 
     def update_tags(self, env_id, tags, append=False, env_data=None):
         """Replace or append organizational tags for ``env_id``.
@@ -396,6 +441,54 @@ class ExperimentStore:
         self._reject_if_terminal(env_id, experiment, "finish")
         experiment.finish(status)
         return self._write(env_id, env, experiment)
+
+    def set_alert(self, env_id, alert):
+        """Attach one alert rule to ``env_id``'s experiment and persist it.
+
+        The experiment is created if the environment has none: rules are
+        normally set before the run logs its first observation, which is the
+        order that makes them useful, and refusing that order would mean
+        logging a throwaway metric to have something to attach a rule to.
+
+        A terminal experiment refuses the rule. It will never record another
+        observation, so the rule could not fire -- and a run that has stopped
+        is exactly where a rule added afterwards would look like it had been
+        watching all along.
+        """
+        env, experiment = self._read(env_id)
+        if experiment is not None:
+            self._reject_if_terminal(env_id, experiment, "set an alert on")
+        else:
+            experiment = Experiment(env_id=env_id, name=env_id)
+        experiment.set_alert(alert)
+        return self._write(env_id, env, experiment)
+
+    def clear_alerts(self, env_id, key, condition=None):
+        """Drop ``key``'s alert rules from ``env_id``; raise if it has none.
+
+        Allowed on a terminal experiment, unlike setting one: a rule that can
+        no longer fire is exactly the kind a caller tidies up afterwards, and
+        removing it changes nothing about what the run recorded.
+
+        Nothing is written when nothing matched, so clearing a rule that was
+        never set leaves the environment untouched rather than queueing a
+        write of an unchanged record.
+        """
+        env, experiment = self._read(env_id)
+        if experiment is None:
+            raise KeyError("no experiment logged for env {0!r}".format(env_id))
+        if not experiment.clear_alerts(key, condition):
+            return experiment
+        return self._write(env_id, env, experiment)
+
+    def get_alerts(self, env_id):
+        """Return ``env_id``'s alert rules, or ``[]`` if it has no experiment.
+
+        A pure read, so it answers from the env the provider serves and leaves
+        one that is not already in memory out of it.
+        """
+        experiment = self._read_metadata(env_id)
+        return [] if experiment is None else experiment.get_alerts()
 
     def get_experiment(self, env_id):
         """Return ``env_id``'s :class:`Experiment`, or ``None`` if it has none.
