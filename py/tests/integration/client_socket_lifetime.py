@@ -8,6 +8,7 @@
 import asyncio
 import gc
 import json
+import socket
 import threading
 import time
 from unittest.mock import patch
@@ -15,6 +16,7 @@ import weakref
 
 import pytest
 from tornado.testing import gen_test
+from tornado.web import RequestHandler
 
 import visdom
 from visdom import Visdom
@@ -78,13 +80,118 @@ class TestClientSocketLifetime(VisdomHTTPTestCase):
         self.clients.add(client)
         return client
 
-    def start_socket(self, client):
+    def start_socket(self, client, polling=False):
         client.use_socket = True
-        client.setup_socket()
+        client.setup_socket(polling=polling)
         state, worker = client._incoming_socket_state, client.socket_thread
         self.states.append(state)
         self.workers.append(worker)
         return state, worker
+
+    @gen_test(timeout=10)
+    async def test_stalled_polling_response_releases_discarded_client(self):
+        accepted = threading.Event()
+        disconnected = threading.Event()
+        release = asyncio.Event()
+
+        class StalledPolling(RequestHandler):
+            async def post(self):
+                accepted.set()
+                await release.wait()
+
+            def on_connection_close(self):
+                disconnected.set()
+                release.set()
+
+        self._app.add_handlers(r".*$", [(r"/slow/vis_socket_wrap", StalledPolling)])
+        client = await self.new_client()
+        client.base_url = "/slow"
+        reference = weakref.ref(client)
+        try:
+            with patch.object(visdom, "_POLL_RESPONSE_TIMEOUT", 0.2):
+                state, worker = self.start_socket(client, polling=True)
+                await wait_for(accepted.is_set)
+                del client
+                gc.collect()
+                assert reference() is None
+                await wait_for(lambda: not worker.is_alive())
+                await wait_for(disconnected.is_set)
+                assert state.stopped.is_set()
+        finally:
+            release.set()
+
+    async def check_blocked_dns(self, keyed, discarded):
+        import websocket._handshake as handshake
+
+        client = await self.new_client(keyed=keyed)
+        lookup_started = threading.Event()
+        release_lookup = threading.Event()
+        self.gates.append(release_lookup)
+        original_lookup = socket.getaddrinfo
+        original_send = handshake.send
+        sent_headers = []
+
+        def blocked_lookup(host, *args, **kwargs):
+            if host == "127.0.0.1":
+                lookup_started.set()
+                if not release_lookup.wait(timeout=5):
+                    raise OSError("test lookup was not released")
+            return original_lookup(host, *args, **kwargs)
+
+        def observe_send(*args, **kwargs):
+            sent_headers.append(args[1])
+            return original_send(*args, **kwargs)
+
+        with (
+            patch.object(socket, "getaddrinfo", blocked_lookup),
+            patch.object(handshake, "send", observe_send),
+            patch.object(visdom, "_SOCKET_CONNECT_TIMEOUT", 0.3),
+        ):
+            state, worker = self.start_socket(client)
+            core = None
+            try:
+                await wait_for(lookup_started.is_set)
+                core = state.connection
+                if discarded:
+                    reference = weakref.ref(client)
+                    del client
+
+                    def collected():
+                        gc.collect()
+                        return reference() is None
+
+                    await wait_for(collected)
+                await wait_for(lambda: not worker.is_alive(), timeout=2)
+                assert not release_lookup.is_set()
+                assert state.stopped.is_set()
+                assert not self._app.sources
+            finally:
+                state.close()
+                release_lookup.set()
+                if core is not None:
+                    future = getattr(core, "_startup_future", None)
+                    if future is not None:
+                        await wait_for(future.done)
+                await wait_for(lambda: not worker.is_alive())
+            assert not sent_headers, "a cancelled startup transmitted handshake headers"
+
+    @gen_test(timeout=10)
+    async def test_discarded_keyed_client_cancels_dns_before_sending_credentials(self):
+        await self.check_blocked_dns(keyed=True, discarded=True)
+
+    @gen_test(timeout=10)
+    async def test_discarded_websocket_client_cancels_dns_before_sending_credentials(
+        self,
+    ):
+        await self.check_blocked_dns(keyed=False, discarded=True)
+
+    @gen_test(timeout=10)
+    async def test_keyed_startup_deadline_includes_dns(self):
+        await self.check_blocked_dns(keyed=True, discarded=False)
+
+    @gen_test(timeout=10)
+    async def test_websocket_startup_deadline_includes_dns(self):
+        await self.check_blocked_dns(keyed=False, discarded=False)
 
     @gen_test(timeout=10)
     async def test_real_connection_has_startup_timeout_and_unlimited_idle_reads(self):
@@ -101,8 +208,8 @@ class TestClientSocketLifetime(VisdomHTTPTestCase):
             state, worker = self.start_socket(client)
             await wait_for(lambda: client.socket_alive)
         assert startup_timeouts == [visdom._SOCKET_CONNECT_TIMEOUT]
+        assert state.connection.gettimeout() is None
         assert state.connection.sock.gettimeout() is None
-        assert state.connection.sock.sock.gettimeout() is None
         source = next(iter(self._app.sources.values()))
         assert source.request.headers["Cookie"] == "user_password=test-cookie"
 
@@ -154,6 +261,7 @@ class TestClientSocketLifetime(VisdomHTTPTestCase):
                 lambda: first_state.connection is not None
                 and second_state.connection is not None
             )
+            await wait_for(lambda: first_state.connected and second_state.connected)
         assert first_state.connection is not None
         assert second_state.connection is not None
         assert first_state.connection is not second_state.connection
@@ -162,6 +270,8 @@ class TestClientSocketLifetime(VisdomHTTPTestCase):
         await wait_for(lambda: not first_worker.is_alive())
         assert second_worker.is_alive()
         assert not second_state.stopped.is_set()
+        assert client.socket_alive
+        assert client.use_socket
         await wait_for(lambda: len(self._app.sources) == 1)
 
         reference = weakref.ref(client)

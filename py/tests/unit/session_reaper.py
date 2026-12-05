@@ -28,6 +28,88 @@ from visdom import Visdom
 pytestmark = pytest.mark.unit
 
 
+def test_stopped_keyed_worker_does_not_start_a_connection(monkeypatch):
+    client = Visdom.__new__(Visdom)
+    state = visdom._IncomingSocketState(client)
+    state.close()
+    connect = Mock()
+    monkeypatch.setattr(visdom.websocket, "create_connection", connect)
+    client._run_keyed_websocket(
+        "ws://localhost/vis_socket", {}, {}, Mock(), Mock(), Mock(), state=state
+    )
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["websocket", "keyed", "on_error"])
+def test_collection_interrupts_a_worker_already_in_graceful_close(
+    reaper_clock, monkeypatch, mode
+):
+    keyed = mode == "keyed"
+    closing = threading.Event()
+    interrupted = threading.Event()
+    completed = threading.Event()
+    transport = SimpleNamespace(shutdown=lambda direction: interrupted.set())
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.sock = transport if keyed else SimpleNamespace(sock=transport)
+            self.timeout = None
+            self.on_error = kwargs.get("on_error")
+
+        def getstatus(self):
+            return 101
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def recv(self):
+            return ""
+
+        def run_forever(self, **kwargs):
+            if mode == "on_error":
+                self.on_error(self, RuntimeError("test close after socket error"))
+
+        def close(self):
+            closing.set()
+            if interrupted.wait(timeout=3):
+                completed.set()
+
+    class App(Connection):
+        pass
+
+    monkeypatch.setattr(visdom.websocket, "WebSocketApp", App)
+    monkeypatch.setattr(
+        visdom.websocket, "create_connection", lambda *args, **kwargs: Connection()
+    )
+    client = Visdom(
+        use_incoming_socket=False,
+        api_key="test-key" if keyed else None,
+        workspace="test-workspace" if keyed else None,
+    )
+    reaper_clock.wait()
+    client.use_socket = True
+    client.setup_socket()
+    state, worker = client._incoming_socket_state, client.socket_thread
+    reaper = client.session_reaper_thread
+    reference = weakref.ref(client)
+    try:
+        assert closing.wait(timeout=3)
+        assert state.connection is not None
+        del client
+        gc.collect()
+        assert reference() is None
+        worker.join(timeout=3)
+        assert completed.is_set(), "close did not finish through transport shutdown"
+        assert not worker.is_alive()
+        reaper_clock.resume()
+        reaper.join(timeout=3)
+        assert not reaper.is_alive()
+    finally:
+        interrupted.set()
+        state.close()
+        worker.join(timeout=3)
+
+
 @pytest.mark.parametrize("app_wrapper", [False, True])
 @pytest.mark.parametrize("upgraded", [False, True])
 def test_collection_interrupts_transport_without_waiting_for_send_lock(
@@ -315,6 +397,7 @@ def test_non_keyed_startup_is_guarded_before_transport_creation(
         reference().use_socket = False
 
     monkeypatch.setattr(websocket_app, "WebSocket", delayed_socket)
+    monkeypatch.setattr(visdom, "_StartupWebSocket", lambda **kwargs: cores[0])
     monkeypatch.setattr(
         visdom.websocket.WebSocketApp,
         "create_dispatcher",
@@ -370,6 +453,7 @@ def test_connected_client_is_collected_and_both_workers_exit(
 ):
     connected = threading.Event()
     closed = threading.Event()
+    completed = threading.Event()
     start = threading.Event()
     connections = []
     close_options = []
@@ -399,13 +483,17 @@ def test_connected_client_is_collected_and_both_workers_exit(
                 connected.set()
                 assert start.wait(timeout=3)
                 # WebSocketApp resets its running flag when run_forever starts.
-                closed.clear()
+                self.keep_running = True
+            if closed.is_set():
+                completed.set()
+                return
             if self.on_open is not None:
                 self.on_open(self)
             self.on_message(self, '{"command":"alive","data":"vis_alive"}')
             connected.set()
             assert closed.wait(timeout=3)
             self.on_close(self)
+            completed.set()
 
         def close(self, **kwargs):
             close_options.append(kwargs)
@@ -426,6 +514,7 @@ def test_connected_client_is_collected_and_both_workers_exit(
             assert self.timeout is None
             connected.set()
             assert closed.wait(timeout=3)
+            completed.set()
             raise visdom.websocket.WebSocketConnectionClosedException()
 
         def close(self, **kwargs):
@@ -461,6 +550,8 @@ def test_connected_client_is_collected_and_both_workers_exit(
         assert closed.wait(timeout=3)
         socket_worker.join(timeout=3)
         assert not socket_worker.is_alive()
+        if mode != "constructing":
+            assert completed.is_set(), "transport exited through an exception"
         assert shutdown_calls and all(
             value == socket.SHUT_RDWR for value in shutdown_calls
         )
