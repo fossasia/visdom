@@ -430,3 +430,4 @@ vis.dual_axis_lines(X=X, Y1=Y1, Y2=Y2, opts=dict(
 | `opts.bottom` | Set the bottom margin |
 | `opts.right` | Set the right margin |
 | `opts.left` | Set the left margin |
+| `opts.xtype` | Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`). Inferred automatically when `X` contains datetime (`'date'`) or string/categorical (`'category'`) values |
