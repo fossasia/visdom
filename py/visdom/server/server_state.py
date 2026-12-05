@@ -29,6 +29,7 @@ from visdom.server.webhooks import WebhookPolicy
 from visdom.utils.server_utils import (
     LazyEnvData,
     run_on_storage_executor,
+    rewind_provisional,
     snapshot_env,
 )
 from visdom.utils.shared_utils import warn_once
@@ -131,6 +132,10 @@ class StateAccessorsMixin:
         return self.server_state.held_envs
 
     @property
+    def provisional_metadata(self):
+        return self.server_state.provisional_metadata
+
+    @property
     def deleting_envs(self):
         return self.server_state.deleting_envs
 
@@ -182,6 +187,12 @@ class ServerState:
         # One lock per environment, held by a metadata write from the moment it
         # reads the env until its save has finished or been rolled back.
         self.metadata_locks = {}
+        # Envs whose metadata changed in memory but whose save of that change
+        # has not finished, each with a function that puts the last persisted
+        # metadata back into a copy of the env. Any other snapshot taken in the
+        # meantime is rewound with it, so a write that fails and is rolled back
+        # never reaches disk through some other save.
+        self.provisional_metadata = {}
 
         # Startup configuration (effectively immutable after construction).
         self.env_path = env_path
@@ -338,6 +349,8 @@ class ServerState:
                 continue
             env = self.state.get(eid)
             snapshot = None if env is None else snapshot_env(env)
+            if snapshot is not None:
+                rewind_provisional(self.provisional_metadata, eid, snapshot)
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue

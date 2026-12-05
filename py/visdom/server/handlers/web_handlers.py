@@ -1548,12 +1548,22 @@ async def _write_experiment_metadata(handler, eid, mutate):
     # write that began while the first waited on its save would be undone by
     # the first one's rollback, and its save would have reported success for a
     # change that is then gone from the live env.
+    #
+    # Each entry counts the requests holding or waiting on its lock, and the
+    # last of them to leave drops it, so a request for an env that does not
+    # exist, or one since deleted, leaves nothing behind in the registry.
     locks = handler.server_state.metadata_locks
-    lock = locks.get(eid)
-    if lock is None:
-        lock = locks[eid] = asyncio.Lock()
-    async with lock:
-        return await _write_experiment_metadata_locked(handler, eid, mutate)
+    entry = locks.get(eid)
+    if entry is None:
+        entry = locks[eid] = [asyncio.Lock(), 0]
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            return await _write_experiment_metadata_locked(handler, eid, mutate)
+    finally:
+        entry[1] -= 1
+        if entry[1] == 0 and locks.get(eid) is entry:
+            del locks[eid]
 
 
 async def _write_experiment_metadata_locked(handler, eid, mutate):
@@ -1588,8 +1598,27 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
     filed_here = eid not in handler.state
     if filed_here:
         handler.state[eid] = env
+
+    # Until this save succeeds the change can still be rolled back, so every
+    # other save of this env made meanwhile -- the autosave, a full save_all --
+    # writes the metadata as it was before. The snapshot for this save is taken
+    # as it is queued, before the rewind is registered, so it alone carries
+    # the change. A save that was rewound may land after this one, so the env
+    # is marked dirty once the change is safe, and the next save rewrites it.
+    rewound = []
+
+    def rewind(copied):
+        rewound.append(True)
+        if had_metadata:
+            copied[METADATA_KEY] = copy_json_data(previous_metadata)
+        else:
+            copied.pop(METADATA_KEY, None)
+
+    provisional = handler.server_state.provisional_metadata
+    saving = save_env_off_loop(handler, eid)
+    provisional[eid] = rewind
     try:
-        await save_env_off_loop(handler, eid)
+        await saving
     except BaseException:
         if had_metadata:
             env[METADATA_KEY] = previous_metadata
@@ -1604,6 +1633,11 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
         ):
             handler.state.pop(eid, None)
         raise
+    finally:
+        if provisional.get(eid) is rewind:
+            del provisional[eid]
+    if rewound and handler.state.get(eid) is env:
+        handler.mark_dirty(eid)
     return experiment, is_new_env
 
 
@@ -1810,7 +1844,7 @@ class ExperimentLogHandler(BaseHandler):
 
         ExperimentLogHandler._dispatch_alerts(handler, eid, fired)
 
-        handler.write_json(experiment.to_dict())
+        handler.write_json(experiment.to_dict(public=True))
 
     @staticmethod
     def _dispatch_alerts(handler, eid, fired):
@@ -2012,7 +2046,7 @@ class ExperimentSearchHandler(BaseHandler):
 
         handler.write_json(
             {
-                "experiments": [e.to_dict() for e in page],
+                "experiments": [e.to_dict(public=True) for e in page],
                 "total": total,
                 "limit": limit,
                 "offset": offset,

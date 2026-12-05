@@ -34,7 +34,7 @@ class ComparableExperiment(ExperimentLike, Protocol):
     the query layer's protocol alone does not cover.
     """
 
-    def to_dict(self) -> dict:
+    def to_dict(self, public: bool = False) -> dict:
         ...
 
 
@@ -194,7 +194,7 @@ def build_comparison(experiments: Iterable[ComparableExperiment]) -> dict:
     ordered: Sequence[ComparableExperiment] = list(experiments)
     comparison = {
         "env_ids": [experiment.env_id for experiment in ordered],
-        "experiments": [experiment.to_dict() for experiment in ordered],
+        "experiments": [experiment.to_dict(public=True) for experiment in ordered],
     }
     for section, read in _SECTION_READERS.items():
         comparison[section] = _compare_section(
