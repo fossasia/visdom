@@ -286,6 +286,13 @@ def test_pie_sends_values_and_legend_labels(capture_send):
     assert trace(sent)["labels"] == ["a", "b", "c"]
 
 
+def test_pie_sends_an_ndarray_legend_as_a_list(capture_send):
+    sent = capture_send(
+        lambda v: v.pie(X=np.array([1, 2]), opts=dict(legend=np.array(["a", "b"])))
+    )
+    assert trace(sent)["labels"] == ["a", "b"]
+
+
 def test_pie_leaves_labels_unset_without_a_legend(capture_send):
     """Plotly falls back to numbering the slices itself."""
     sent = capture_send(lambda v: v.pie(X=np.array([1, 2])))
@@ -313,6 +320,13 @@ def test_pie_carries_the_layout_built_from_opts(capture_send):
 def test_pie_rejects_malformed_input(offline_client, X, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.pie(X=X)
+
+
+@requires_assertions
+@pytest.mark.parametrize("legend", [["a"], ["a", "b", "c"], "ab"])
+def test_pie_rejects_a_legend_that_does_not_fit_the_slices(offline_client, legend):
+    with pytest.raises(AssertionError, match="legend"):
+        offline_client.pie(X=np.array([1, 2]), opts=dict(legend=legend))
 
 
 # ------------------------------------------------------------------ mesh ----
