@@ -65,6 +65,7 @@ from visdom.utils.server_utils import (
     notify,
     LazyEnvData,
     check_max_points,
+    dict_arg,
     trim_plot_points,
 )
 from visdom.server import internal, metrics
@@ -166,10 +167,10 @@ class UpdateHandler(BaseHandler):
         content = p.get("content")
         if isinstance(content, dict) and isinstance(content.get("layout"), dict):
             current = content["layout"]
-            for key, val in (args.get("layout") or {}).items():
+            for key, val in dict_arg(args, "layout").items():
                 if val is not None and current.get(key) != val:
                     return False
-        for key, val in (args.get("opts") or {}).items():
+        for key, val in dict_arg(args, "opts").items():
             if val is None:
                 continue
             if key == "caption":
@@ -324,7 +325,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
-        check_max_points(args.get("opts") or {})
+        check_max_points(dict_arg(args, "opts"))
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(

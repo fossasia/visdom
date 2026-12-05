@@ -337,3 +337,30 @@ def test_legend_renames_traces_positionally(two_trace_pane, legend, expected):
 def test_named_update_targets_one_trace(two_trace_pane, name, legend, expected):
     update_window(two_trace_pane, {"name": name, "opts": {"legend": legend}})
     assert trace_names(two_trace_pane) == expected
+
+
+@pytest.mark.parametrize("bad", [None, "x", 3, ["a"]])
+@pytest.mark.parametrize("key", ["opts", "layout"])
+def test_window_treats_non_dict_opts_or_layout_as_empty(key, bad):
+    args = window_args()
+    args[key] = bad
+    p = window(args)
+    assert p["title"] == ""
+    assert p["content"]["layout"] == {}
+
+
+@pytest.mark.parametrize("bad", [None, "x", 3, ["a"]])
+@pytest.mark.parametrize("key", ["opts", "layout"])
+def test_update_ignores_non_dict_opts_or_layout(titled_pane, key, bad):
+    update_window(titled_pane, {key: bad})
+    assert titled_pane["title"] == "old"
+
+
+def test_update_with_null_layout_still_applies_opts(titled_pane):
+    update_window(titled_pane, {"layout": None, "opts": {"title": "new"}})
+    assert titled_pane["title"] == "new"
+
+
+def test_update_with_null_opts_still_applies_layout(titled_pane):
+    update_window(titled_pane, {"layout": {"title": "L"}, "opts": None})
+    assert titled_pane["content"]["layout"]["title"] == "L"
