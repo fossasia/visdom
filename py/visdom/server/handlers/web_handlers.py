@@ -64,6 +64,9 @@ from visdom.utils.server_utils import (
     forget_closed_panes,
     notify,
     LazyEnvData,
+    check_max_points,
+    dict_arg,
+    trim_plot_points,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
@@ -164,10 +167,10 @@ class UpdateHandler(BaseHandler):
         content = p.get("content")
         if isinstance(content, dict) and isinstance(content.get("layout"), dict):
             current = content["layout"]
-            for key, val in (args.get("layout") or {}).items():
+            for key, val in dict_arg(args, "layout").items():
                 if val is not None and current.get(key) != val:
                     return False
-        for key, val in (args.get("opts") or {}).items():
+        for key, val in dict_arg(args, "opts").items():
             if val is None:
                 continue
             if key == "caption":
@@ -322,6 +325,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
+        check_max_points(dict_arg(args, "opts"))
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(
@@ -342,6 +346,7 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
+            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -395,6 +400,7 @@ class UpdateHandler(BaseHandler):
         # a version on a patch that carries no change and rerolls ``contentID``
         # to make the frontend redraw the pane it already has. Leave both alone
         # and hand back an empty patch, which ``wrap_func`` declines to send.
+        trim_plot_points(p)
         if p == old_p:
             return p, []
 
