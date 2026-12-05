@@ -1201,7 +1201,7 @@ class _IncomingSocketState:
 
     def run(self, name):
         try:
-            self.call(name)
+            self.call(name, state=self)
         except ReferenceError:
             if self.client_ref() is not None:
                 raise
@@ -1512,11 +1512,9 @@ class Visdom(object):
                     )
                     traceback.print_exc()
 
-    def _run_polling(self):
-        state = getattr(self, "_incoming_socket_state", None)
+    def _run_polling(self, *, state=None):
         if state is None:
             state = _IncomingSocketState(self)
-            self._incoming_socket_state = state
         while not state.stopped.is_set() and self.use_socket:
             try:
                 resp_json = state.call(
@@ -1552,11 +1550,9 @@ class Visdom(object):
             if not state.stopped.is_set() and self.use_socket:
                 time.sleep(3)
 
-    def _run_websocket(self):
-        state = getattr(self, "_incoming_socket_state", None)
+    def _run_websocket(self, *, state=None):
         if state is None:
             state = _IncomingSocketState(self)
-            self._incoming_socket_state = state
         client_ref = state.client_ref
 
         def on_open(ws):
@@ -1641,6 +1637,7 @@ class Visdom(object):
                         on_message,
                         on_error,
                         on_close,
+                        state=state,
                     )
                 else:
 
@@ -1675,12 +1672,16 @@ class Visdom(object):
                 time.sleep(3)
 
     def _run_keyed_websocket(
-        self, sock_addr, header, connect_kwargs, on_message, on_error, on_close
+        self,
+        sock_addr,
+        header,
+        connect_kwargs,
+        on_message,
+        on_error,
+        on_close,
+        *,
+        state,
     ):
-        state = getattr(self, "_incoming_socket_state", None)
-        if state is None:
-            state = _IncomingSocketState(self)
-            self._incoming_socket_state = state
         ws = None
         try:
             ws = websocket.create_connection(

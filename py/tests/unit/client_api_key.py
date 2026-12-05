@@ -265,6 +265,7 @@ def test_a_socket_with_a_key_still_receives_messages():
             lambda ws, message: received.append(message),
             lambda ws, error: received.append(error),
             lambda ws: None,
+            state=visdom._IncomingSocketState(client),
         )
 
         assert received == ['{"command": "alive", "data": "vis_alive"}']
@@ -284,7 +285,7 @@ def test_a_socket_with_a_key_waits_before_it_reconnects(monkeypatch):
         if len(waits) == 2:
             client.use_socket = False
 
-    def connect(*args):
+    def connect(*args, **kwargs):
         attempts.append(args)
         if len(attempts) == 3:
             client.use_socket = False
@@ -311,6 +312,7 @@ def test_keyed_socket_bounds_handshake_and_restores_unlimited_idle_reads(monkeyp
         Mock(),
         Mock(),
         Mock(),
+        state=visdom._IncomingSocketState(client),
     )
 
     options = connect.call_args.kwargs
@@ -333,7 +335,13 @@ def test_keyed_socket_checks_upgrade_before_enabling_idle_reads(monkeypatch, sta
     client = _socket_client(1)
     on_error = Mock()
     client._run_keyed_websocket(
-        "ws://localhost:1/vis_socket", {}, {}, Mock(), on_error, Mock()
+        "ws://localhost:1/vis_socket",
+        {},
+        {},
+        Mock(),
+        on_error,
+        Mock(),
+        state=visdom._IncomingSocketState(client),
     )
 
     on_error.assert_called_once()

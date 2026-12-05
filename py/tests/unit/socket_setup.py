@@ -258,10 +258,10 @@ def test_setup_socket_selects_daemon_runner(polling, runner_name, monkeypatch):
     thread = mock.Mock()
     calls = []
     monkeypatch.setattr(
-        Visdom, "_run_websocket", lambda self: calls.append("_run_websocket")
+        Visdom, "_run_websocket", lambda self, **kwargs: calls.append("_run_websocket")
     )
     monkeypatch.setattr(
-        Visdom, "_run_polling", lambda self: calls.append("_run_polling")
+        Visdom, "_run_polling", lambda self, **kwargs: calls.append("_run_polling")
     )
 
     with mock.patch.object(
