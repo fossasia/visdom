@@ -15,6 +15,7 @@ missing envs and windows, twenty creations in a row, empty and enormous and
 markup-bearing content, and the pages that render straight from state.
 """
 
+import json
 import logging
 import os
 import unittest
@@ -93,6 +94,42 @@ class TestMalformedRequests(VisdomHTTPTestCase):
         replacement = dict(trace, y=[9, 9])
         self.assertEqual(self.update(win, [replacement], name="t1").code, 200)
         self.assertEqual(self.get_win_data(win)["content"]["data"][0]["y"], [9, 9])
+
+    def test_closing_with_a_list_or_object_as_win_is_a_bad_request(self):
+        win = self.create_text_window(content="kept")
+        for bad in ([win], {"id": win}, []):
+            with self.subTest(win=bad):
+                resp = self.post_json("/close", {"eid": "main", "win": bad})
+                self.assertEqual(resp.code, 400)
+                self.assertIn("win must be a window id", resp.reason)
+        self.assertTrue(self.win_exists(win))
+
+    def test_win_data_with_a_list_or_object_as_win_is_a_bad_request(self):
+        win = self.create_text_window(content="kept")
+        for bad in ([win], {"id": win}):
+            with self.subTest(win=bad, write=False):
+                resp = self.post_json("/win_data", {"eid": "main", "win": bad})
+                self.assertEqual(resp.code, 400)
+            with self.subTest(win=bad, write=True):
+                resp = self.post_json(
+                    "/win_data", {"eid": "main", "win": bad, "data": json.dumps({})}
+                )
+                self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win)["content"], "kept")
+
+    def test_a_null_win_still_closes_every_window(self):
+        self.create_text_window()
+        self.create_text_window()
+        resp = self.post_json("/close", {"eid": "main", "win": None})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.get_win_data(), {})
+
+    def test_a_window_id_still_closes_that_window(self):
+        keep = self.create_text_window()
+        gone = self.create_text_window()
+        self.assertEqual(self.close_window(gone).code, 200)
+        self.assertFalse(self.win_exists(gone))
+        self.assertTrue(self.win_exists(keep))
 
     def test_updating_a_window_in_an_unknown_env_does_not_crash(self):
         resp = self.update(
