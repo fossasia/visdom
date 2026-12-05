@@ -276,7 +276,7 @@ class VisdomXGBLogger(TrainingCallback):
                     win_name = metric_name
                     trace_name = data_name
                     if win_name not in self._wins:
-                        self._wins[win_name] = self.viz.line(
+                        win = self.viz.line(
                             X=[epoch],
                             Y=[value],
                             env=self.env,
@@ -288,6 +288,8 @@ class VisdomXGBLogger(TrainingCallback):
                                 "showlegend": True,
                             },
                         )
+                        if win:
+                            self._wins[win_name] = win
                     elif epoch == 0:
                         # New run reusing an old window (nested fit, or a
                         # manually reused callback) — replace, don't append.
@@ -325,8 +327,10 @@ class VisdomXGBLogger(TrainingCallback):
             )
             try:
                 summary_win = self._wins.get("__summary__")
-                if summary_win is None:
-                    self._wins["__summary__"] = self.viz.text(text, env=self.env)
+                if not summary_win:
+                    summary_win = self.viz.text(text, env=self.env)
+                    if summary_win:
+                        self._wins["__summary__"] = summary_win
                 else:
                     self.viz.text(text, win=summary_win, env=self.env)
             except Exception as e:
