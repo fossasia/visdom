@@ -60,33 +60,29 @@ def get_visdom_path(filename=None):
     return os.path.join(cwd, filename)
 
 
-def _coerce_image_slider_index(index):
+def _coerce_image_slider_index(index, what="image slider index"):
     """Validate and normalize a slider index to a plain Python int."""
     if isinstance(index, np.ndarray):
         if index.size != 1:
-            raise TypeError("image slider index must be a single integer value")
+            raise TypeError("{} must be a single integer value".format(what))
         index = index.item()
     elif isinstance(index, np.generic):
         index = index.item()
 
     if isinstance(index, bool):
-        raise TypeError("image slider index must be an integer, got bool")
+        raise TypeError("{} must be an integer, got bool".format(what))
 
     if isinstance(index, numbers.Integral):
         return int(index)
 
     if isinstance(index, numbers.Real):
         if not math.isfinite(index):
-            raise ValueError("image slider index must be finite")
+            raise ValueError("{} must be finite".format(what))
         if float(index).is_integer():
             return int(index)
-        raise ValueError(
-            "image slider index must be an integer, got {!r}".format(index)
-        )
+        raise ValueError("{} must be an integer, got {!r}".format(what, index))
 
-    raise TypeError(
-        "image slider index must be an integer, got {}".format(type(index).__name__)
-    )
+    raise TypeError("{} must be an integer, got {}".format(what, type(index).__name__))
 
 
 def _table_cell_to_native(cell):
