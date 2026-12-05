@@ -4460,31 +4460,49 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
+        opts = {} if opts is None else opts
+        legend = opts.get("legend")
+        rownames = opts.get("rownames")
+        if Y is not None:
+            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            assert Y.ndim == 1, "Y should be one-dimensional"
+
         X = np.asarray(X)
-        if X.ndim != 2 or opts is None or opts.get("legend") is None:
+        # A single x-axis position or label identifies one group of bars.
+        single_group = (
+            X.ndim == 2
+            and X.shape[0] == 1
+            and (
+                (Y is not None and len(Y) == 1)
+                or (rownames is not None and len(rownames) == 1)
+            )
+        )
+        if X.ndim != 2 or (legend is None and not single_group):
             X = np.atleast_1d(np.squeeze(X))
-        elif X.shape[1] == 1 and X.shape[0] > 1 and len(opts["legend"]) == X.shape[0]:
+        elif (
+            legend is not None
+            and X.shape[1] == 1
+            and X.shape[0] > 1
+            and len(legend) == X.shape[0]
+        ):
             # A label per row retains the legacy column-vector series layout.
             X = X[:, 0]
 
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
-            if opts is not None and opts.get("legend") is not None:
+            if legend is not None:
                 X = X[None, :]
                 assert (
-                    opts.get("rownames") is None
+                    rownames is None
                 ), "both rownames and legend cannot be specified \
                     for one-dimensional X values"
             else:
                 X = X[:, None]
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
-            assert Y.ndim == 1, "Y should be one-dimensional"
             assert len(X) == len(Y), "sizes of X and Y should match"
         else:
             Y = np.arange(1, len(X) + 1)
 
-        opts = {} if opts is None else opts
         opts["stacked"] = opts.get("stacked", False)
 
         _title2str(opts)
@@ -4500,11 +4518,12 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns in X"
 
+        positions = Y.tolist() if rownames is None else rownames
         data = []
         for k in range(X.shape[1]):
             _data = {
                 "y": X.take(k, 1).tolist(),
-                "x": opts.get("rownames", Y.tolist()),
+                "x": positions,
                 "type": "bar",
             }
             if opts.get("legend"):

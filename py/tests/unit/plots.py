@@ -758,6 +758,25 @@ def test_bar_2d_row_vector_still_squeezes(capture_send):
     assert sent["payload"]["data"][0]["y"] == [1.0, 2.0, 3.0, 4.0, 5.0]
 
 
+@pytest.mark.parametrize(
+    "kwargs, positions, heights",
+    [
+        ({"Y": [10]}, [10], [[1], [2]]),
+        ({"Y": [10], "opts": {"rownames": None}}, [10], [[1], [2]]),
+        ({"opts": {"rownames": ["run"]}}, ["run"], [[1], [2]]),
+        ({"Y": [10, 20]}, [10, 20], [[1, 2]]),
+        ({"opts": {"rownames": ["a", "b"]}}, ["a", "b"], [[1, 2]]),
+    ],
+)
+def test_bar_row_vector_uses_explicit_row_coordinates(
+    capture_send, kwargs, positions, heights
+):
+    sent = capture_send(lambda v: v.bar(np.array([[1, 2]]), **kwargs))
+    traces = sent["payload"]["data"]
+    assert [trace["y"] for trace in traces] == heights
+    assert all(trace["x"] == positions for trace in traces)
+
+
 def test_bar_stacked_sets_barmode(capture_send):
     """stacked=True stacks the columns instead of grouping them."""
     X = np.array([[1.0, 2.0], [3.0, 4.0]])
