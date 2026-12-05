@@ -3163,6 +3163,11 @@ class Visdom(object):
         if tensor.ndim == 4 and tensor.shape[1] == 1:  # single-channel images
             tensor = np.repeat(tensor, 3, 1)
 
+        if isinstance(nrow, bool) or not isinstance(nrow, numbers.Integral):
+            raise TypeError("nrow must be an integer, got {!r}".format(nrow))
+        if nrow < 1:
+            raise ValueError("nrow must be at least 1, got {}".format(nrow))
+
         # make 4D tensor of images into a grid
         nmaps = tensor.shape[0]
         xmaps = min(nrow, nmaps)
