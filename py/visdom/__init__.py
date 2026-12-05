@@ -2266,7 +2266,7 @@ class Visdom(object):
         This function returns a bool indicating whether or
         not the server is connected.
         """
-        return (self.win_exists("") is not None) and (
+        return (self.win_exists("__visdom_healthcheck__") is not None) and (
             self.socket_alive or not self.use_socket
         )
 

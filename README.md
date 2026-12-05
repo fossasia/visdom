@@ -1569,7 +1569,7 @@ This function closes a specific window. It takes input window id `win` and envir
 
 #### vis.delete_env
 
-This function deletes a specified env entirely. It takes env id `eid` as input.
+This function deletes a specified env entirely. It takes env id `eid` (string or finite number) as input; invalid payload or `eid` types return HTTP 400.
 
 > **Note**: `delete_env` deletes all data for an environment and is IRREVERSIBLE. Do not use unless you absolutely want to remove an environment.
 
@@ -1586,7 +1586,7 @@ Arguments:
 
 #### vis.win_exists
 
-This function returns a bool indicating whether or not a window `win` exists on the server already. Returns None if something went wrong.
+This function returns a bool indicating whether or not a window `win` (non-empty string or finite number) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
 
 Optional arguments:
 - `env`: Environment to search for the window in. Default is `None`.
