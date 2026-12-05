@@ -3255,6 +3255,10 @@ class Visdom(object):
             opts["sample_frequency"] = _audio_sample_rate(
                 opts["sample_frequency"], channels
             )
+            # Integer samples play like the same samples as float: in int16,
+            # np.abs(-32768) is still -32768, which threw the peak off.
+            if np.issubdtype(tensor.dtype, np.integer):
+                tensor = tensor.astype(np.float64)
 
         if tensor is not None:
             import scipy.io.wavfile  # type: ignore
