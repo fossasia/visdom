@@ -529,7 +529,7 @@ trainer.fit(model, train_loader, val_loader)
 
 Each metric key gets its own window — one key, one line chart, with no train/val name parsing. The `epoch` key Lightning mixes into the metrics dict is not plotted. How often the logger is called is controlled by Lightning (`Trainer(log_every_n_steps=...)` for step metrics, once per epoch for epoch metrics).
 
-Hyperparameters passed to `self.save_hyperparameters()` are rendered once as a properties pane via `viz.properties()`.
+Hyperparameters passed to `self.save_hyperparameters()` are rendered once as a properties pane via `viz.properties()` and recorded in the `ExperimentStore` alongside logged finite numeric metrics (`NaN` and infinity values may still appear in charts, but are excluded from experiment metrics and comparisons) so runs appear in [`vis.search_experiments`](#vissearch_experiments) / [`vis.compare_experiments`](#viscompare_experiments). On `finalize()`, the logger makes a best-effort call to mark the experiment `finished` (on `"success"` or `"finished"`) or `failed` and saves the environment; if tracking was refused pre-write by the server or finishing fails, the saved environment may not have a terminal status (and pending finish flags are retained until a terminal reply is confirmed so a subsequent `finalize()` call can retry). Note that Lightning calls `finalize("success")` before profiler reporting, and `ExperimentStore` treats terminal statuses as immutable, so an error during profiler teardown after `"finished"` is confirmed cannot overwrite that status. Pass `track_experiment=False` to disable experiment tracking and log only charts and properties panes.
 
 **Gradient norms** come from Lightning, not the logger. Add to your `LightningModule` and they arrive through the logger like any other metric:
 
@@ -542,11 +542,12 @@ def on_before_optimizer_step(self, optimizer):
 
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
-- `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
+- `env`: environment name (default: `viz.env` if set and not `"main"`, otherwise auto-generated with a timestamp and unique suffix; pass distinct `env` names when running multiple tracked runs with the same `viz.env`)
+- `track_experiment`: record hyperparameters, finite numeric metrics, and final run status in Visdom's `ExperimentStore` (default: `True`)
 
 **Note:** each call to `viz.line()` is a synchronous network request made on the thread Lightning calls from, so a very small `log_every_n_steps` with many metrics can stall training while it waits on the server.
 
-**Note:** `log_metrics` and `log_hyperparams` run on rank zero only. Use one logger instance per `Trainer` run. Not thread-safe — internal state has no locking.
+**Note:** `log_metrics`, `log_hyperparams`, and `finalize` run on rank zero only. Use one logger instance and a distinct `env` per tracked `Trainer` run. Not thread-safe — internal state has no locking.
 
 **Note:** when the run ends (success or failure) the logger saves the env on the server, so it can be reloaded later.
 
