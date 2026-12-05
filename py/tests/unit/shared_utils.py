@@ -608,6 +608,11 @@ def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
 
         first.join(timeout=10)
         second.join(timeout=10)
+        # A join with a timeout returns silently on expiry — the expired
+        # slots only prove the checks were stuck, this proves the workers
+        # themselves made it out.
+        assert not first.is_alive(), "first racer never finished"
+        assert not second.is_alive(), "second racer never finished"
         caught = list(recorder)
 
     assert not seen.expired, "a parked check outlived the test's release"
