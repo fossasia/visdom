@@ -283,3 +283,44 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         first = self.create_text_window()
         second = self.create_text_window()
         self.assertEqual(sorted(self.get_win_data()), sorted([first, second]))
+
+    def _raw_set(self, data, eid="main", win=None):
+        return self.post_json("/win_data", {"eid": eid, "win": win, "data": data})
+
+    def test_data_that_is_not_a_json_string_is_rejected(self):
+        self.create_text_window(win="w1", content="kept")
+        for data in (5, None, ["w1"], {"w1": {}}, "{oops", ""):
+            for win in (None, "w1"):
+                with self.subTest(data=data, win=win):
+                    self.assertEqual(self._raw_set(data, win=win).code, 400)
+        self.assertEqual(self.get_win_data("w1")["content"], "kept")
+
+    def test_a_whole_environment_must_be_an_object_of_panes(self):
+        self.create_text_window(win="w1", content="kept")
+        for payload in ([1, 2], 5, "text", None, {"w1": 5}, {"w1": [1]}, {"w1": None}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self._set(payload).code, 400)
+        self.assertEqual(self.get_win_data("w1")["content"], "kept")
+
+    def test_a_single_pane_must_be_an_object(self):
+        self.create_text_window(win="w1", content="kept")
+        for payload in (5, [1], "text", None):
+            with self.subTest(payload=payload):
+                self.assertEqual(self._set(payload, win="w1").code, 400)
+        self.assertEqual(self.get_win_data("w1")["content"], "kept")
+
+    def test_a_rejected_write_does_not_create_the_environment(self):
+        resp = self._set([1, 2], eid="never")
+        self.assertEqual(resp.code, 400)
+        self.assertNotIn("never", self.get_envs())
+
+    def test_the_environment_still_takes_new_panes_after_a_rejected_write(self):
+        self._set([1, 2])
+        self.create_text_window(win="w2", content="new")
+        self.assertEqual(self.get_win_data("w2")["content"], "new")
+
+    def test_an_empty_environment_can_still_be_written(self):
+        self.create_text_window(win="w1")
+        resp = self._set({})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.get_win_data(), {})
