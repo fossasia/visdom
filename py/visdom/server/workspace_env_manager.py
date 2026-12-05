@@ -57,6 +57,7 @@ _INHERITED_SETTINGS = (
     "save_interval",
     "save_threshold",
     "env_idle_seconds",
+    "webhook_policy",
 )
 
 

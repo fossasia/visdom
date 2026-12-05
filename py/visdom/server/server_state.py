@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 import tornado.ioloop
 
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
+from visdom.server.webhooks import WebhookPolicy
 from visdom.utils.server_utils import (
     LazyEnvData,
     run_on_storage_executor,
@@ -77,6 +78,10 @@ class StateAccessorsMixin:
     @property
     def readonly(self):
         return self.server_state.readonly
+
+    @property
+    def webhook_policy(self):
+        return self.server_state.webhook_policy
 
     @property
     def wrap_socket(self):
@@ -160,6 +165,7 @@ class ServerState:
         max_plot_history,
         save_interval,
         save_threshold,
+        webhook_policy=None,
         env_idle_seconds=0,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
@@ -183,6 +189,12 @@ class ServerState:
         self.max_plot_history = max_plot_history
         self.save_interval = save_interval
         self.save_threshold = save_threshold
+        # Defaulted rather than required so that a server built without one
+        # refuses webhooks instead of failing to start: the policy that says
+        # no to everything is the one an operator who set no flags asked for.
+        self.webhook_policy = (
+            WebhookPolicy() if webhook_policy is None else webhook_policy
+        )
         if env_idle_seconds < 0 or 0 < env_idle_seconds < MIN_ENV_IDLE_SECONDS:
             raise ValueError(
                 "env_idle_seconds must be 0 (off) or at least %d seconds"
