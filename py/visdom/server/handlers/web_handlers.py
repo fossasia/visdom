@@ -931,6 +931,18 @@ class UpdateHandler(BaseHandler):
         self.wrap_func(self, args)
 
 
+def _check_win_is_an_id(args):
+    """Answer 400 when ``win`` is a list or an object.
+
+    A window id is used as a key into the env's windows, and Python cannot
+    use a list or a dict as a key, so either one crashed the request with a
+    ``TypeError``. A missing ``win`` and ``null`` are left alone: they mean
+    "every window" to the handlers that call this.
+    """
+    if isinstance(args.get("win"), (list, dict)):
+        raise tornado.web.HTTPError(400, reason="win must be a window id")
+
+
 class CloseHandler(BaseHandler):
     @staticmethod
     async def wrap_func(handler, args):
@@ -956,6 +968,7 @@ class CloseHandler(BaseHandler):
         meantime. Announcing its close would take that new pane off every
         client while the server still holds it.
         """
+        _check_win_is_an_id(args)
         eid = extract_eid(args)
         if eid not in handler.state:
             return
@@ -1321,6 +1334,7 @@ class SaveHandler(BaseHandler):
 class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
+        _check_win_is_an_id(args)
         eid = extract_eid(args)
 
         if "data" in args:
