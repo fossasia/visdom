@@ -443,6 +443,32 @@ class TestAppendWithoutLabels(PlotUpdateTestCase):
         self.assertEqual(resp.code, 400)
         self.assertIn("trace_labels", resp.reason)
 
+    def test_a_label_twice_in_one_append_is_refused(self):
+        """[1, 1] would have paired the second entry with a new trace of label 1."""
+        self.create_pane(["a", "b"], trace_labels=[1, 2])
+        for labels in ([1, 1], [1, "1"], ["2", 2]):
+            with self.subTest(labels=labels):
+                resp = self.append("x", "y", trace_labels=labels)
+                self.assertEqual(resp.code, 400)
+                self.assertIn("distinct", resp.reason)
+        self.assertEqual(self.xs(), [("a", [0]), ("b", [1])])
+        self.assertEqual(self.get_win_data("w")["trace_labels"], [1, 2])
+
+    def test_a_label_twice_is_refused_on_create(self):
+        for labels in ([1, 1], ["a", "a"], [2, "2"]):
+            with self.subTest(labels=labels):
+                resp = self.create_pane(["a", "b"], trace_labels=labels)
+                self.assertEqual(resp.code, 400)
+                self.assertIn("distinct", resp.reason)
+        self.assertFalse(self.win_exists("w"))
+
+    def test_a_pane_saved_with_a_label_twice_is_appended_to_in_order(self):
+        """No new trace for a label it already holds, whatever the env says."""
+        self.create_pane(["a", "b"], trace_labels=[1, 2])
+        self._app.state["main"]["jsons"]["w"]["trace_labels"] = [1, 1]
+        self.append("x", trace_labels=[1])
+        self.assertEqual(self.xs(), [("a", [0, 9]), ("b", [1])])
+
 
 class TestMarkerUpdates(PlotUpdateTestCase):
     """Marker colours concatenate alongside the points they belong to."""

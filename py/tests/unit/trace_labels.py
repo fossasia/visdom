@@ -20,6 +20,7 @@ from visdom.utils.server_utils import (
     label_trace_name,
     labelled_update,
     pair_by_label,
+    pane_labels,
     trace_labels_ok,
     update_window,
     window,
@@ -69,6 +70,12 @@ def names(p):
         ([True, 1], False),
         ([1.0, 2], False),
         ([None, 1], False),
+        ([1, 1], False),
+        (["cat", "cat"], False),
+        ([1, "1"], False),
+        (["2", 2], False),
+        (["1", "01"], True),
+        ([1, "1.0"], True),
         ([[1], 2], False),
         ("12", False),
         ({"a": 1, "b": 2}, False),
@@ -104,8 +111,23 @@ def test_a_trace_without_a_label_is_never_matched():
     assert pair_by_label([None, 1], [1, 2]) == [1, None]
 
 
-def test_repeated_labels_take_their_traces_in_order():
-    assert pair_by_label([1, 1], [1, 1, 1]) == [0, 1, None]
+@pytest.mark.parametrize("labels", [[1, 2, 1], [1, 2, "1"], ["a", None, "a"]])
+def test_a_pane_holding_a_label_twice_is_not_labelled(labels):
+    """A saved env edited by hand: matched by position, never a new trace."""
+    p = pane(["a", "b", "c"])
+    p["trace_labels"] = labels
+    assert pane_labels(p) is None
+
+
+def test_a_pane_may_hold_several_traces_without_labels():
+    p = pane(["a", "b", "c"])
+    p["trace_labels"] = [None, 1, None]
+    assert pane_labels(p) == [None, 1, None]
+
+
+def test_a_pane_is_not_created_with_a_label_twice():
+    assert "trace_labels" not in pane(["a", "b"], [1, 1])
+    assert "trace_labels" not in pane(["a", "b"], [1, "1"])
 
 
 def test_the_pane_keeps_the_labels_it_was_created_with():

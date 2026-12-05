@@ -753,9 +753,10 @@ def extract_eid(args):
 
 
 def trace_labels_ok(labels, data):
-    """Whether ``labels`` gives one label per entry of ``data``.
+    """Whether ``labels`` gives one distinct label per entry of ``data``.
 
     A label is a label number (an int from 1) or a label value (a string).
+    1 and "1" are the same label, as in ``pair_by_label``.
     """
     return (
         isinstance(labels, list)
@@ -766,7 +767,13 @@ def trace_labels_ok(labels, data):
             or (isinstance(label, int) and not isinstance(label, bool) and label >= 1)
             for label in labels
         )
+        and _labels_distinct(labels)
     )
+
+
+def _labels_distinct(labels):
+    keys = [str(label) for label in labels if label is not None]
+    return len(keys) == len(set(keys))
 
 
 def pane_labels(p):
@@ -774,13 +781,13 @@ def pane_labels(p):
 
     A scatter given labels sends the label of each trace, and the pane keeps
     them in ``trace_labels``; a trace added another way has None. A pane that
-    doesn't hold one for each of its traces has none.
+    doesn't hold one for each of its traces, or holds a label twice, has none.
     """
     content = p.get("content")
     pdata = content.get("data") if isinstance(content, dict) else None
     labels = p.get("trace_labels")
     if isinstance(labels, list) and isinstance(pdata, list):
-        if len(labels) == len(pdata):
+        if len(labels) == len(pdata) and _labels_distinct(labels):
             return labels
     return None
 

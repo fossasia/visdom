@@ -46,6 +46,7 @@ from visdom.utils.server_utils import (
     register_window,
     run_on_storage_executor,
     save_env_off_loop,
+    trace_labels_ok,
     window,
 )
 
@@ -213,6 +214,12 @@ def _validate_calls_for_server_replay(calls):
         ):
             raise RunRestoreError(
                 "recorded call {0} is missing a valid window id".format(index)
+            )
+        if "trace_labels" in msg and not trace_labels_ok(
+            msg["trace_labels"], msg.get("data")
+        ):
+            raise RunRestoreError(
+                "recorded call {0} has invalid trace_labels".format(index)
             )
         if endpoint == "events":
             data = msg.get("data")

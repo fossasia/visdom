@@ -95,7 +95,8 @@ def check_trace_labels(args):
     ):
         raise tornado.web.HTTPError(
             400,
-            reason="trace_labels must hold one label number or string per data entry",
+            reason="trace_labels must hold one distinct label number or string "
+            "per data entry",
         )
 
 
