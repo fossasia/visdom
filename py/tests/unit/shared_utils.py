@@ -506,6 +506,9 @@ class _ParkedCheckSet(set):
     test controls exactly when recorded answers turn into adds.
     ``itertools.count`` hands out slot numbers atomically, which is
     what lets two threads claim slots without their own lock.
+    A wait that outlives its release is recorded in ``expired`` for
+    the main thread to assert on: an assert raised here would run on
+    a worker thread, and pytest would never see it fail.
     """
 
     def __init__(self):
@@ -513,6 +516,7 @@ class _ParkedCheckSet(set):
         self._slots = itertools.count()
         self.parked = {}
         self.release = {}
+        self.expired = []
 
     def __contains__(self, item):
         result = set.__contains__(self, item)
@@ -521,9 +525,12 @@ class _ParkedCheckSet(set):
         self.parked[slot], self.release[slot] = parked, release
         parked.set()
         # Safety valve only: the test releases the slot, and a wait
-        # that outlives it means the test itself is broken — better a
-        # wrong warning count (and a failed assert) than a hang.
-        release.wait(timeout=10)
+        # that outlives it means the test itself is broken. The expiry
+        # is recorded rather than asserted — this is a worker thread,
+        # and its assert would not fail the test — so the main thread
+        # can report it after the joins.
+        if not release.wait(timeout=10):
+            self.expired.append(slot)
         return result
 
 
@@ -603,6 +610,7 @@ def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
         second.join(timeout=10)
         caught = list(recorder)
 
+    assert not seen.expired, "a parked check outlived the test's release"
     assert len(caught) == 1
 
 
