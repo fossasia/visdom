@@ -86,3 +86,43 @@ def test_deep_json_settings_do_not_exhaust_comparison_stack(right_leaf, differin
     params = build_comparison(runs)["params"]
     assert params["differing"] == (["config"] if differing else [])
     assert len(params["groups"]["config"]) == (2 if differing else 1)
+
+
+@pytest.mark.parametrize("right_leaf,differing", [(True, False), (1, True)])
+def test_deep_frozensets_do_not_exhaust_comparison_stack(right_leaf, differing):
+    left, right = True, right_leaf
+    for _ in range(1200):
+        left, right = frozenset({left}), frozenset({right})
+
+    runs = [Experiment("a"), Experiment("b")]
+    for run, value in zip(runs, [left, right]):
+        run.set_param("config", value)
+
+    params = build_comparison(runs)["params"]
+    assert params["differing"] == (["config"] if differing else [])
+    assert len(params["groups"]["config"]) == (2 if differing else 1)
+
+
+def test_comparison_does_not_traverse_shared_aliases():
+    class SharedList(list):
+        def __iter__(self):
+            pytest.fail("comparison traversed an identical container")
+
+        def __repr__(self):
+            # Keep failure reporting from expanding every repeated reference.
+            return "SharedList(...)"
+
+    shared = [True]
+    for _ in range(30):
+        shared = SharedList([shared, shared])
+
+    runs = [Experiment("a"), Experiment("b"), Experiment("c")]
+    for run, leaf in zip(runs, [True, True, 1]):
+        run.set_param("config", [shared, leaf])
+
+    params = build_comparison(runs)["params"]
+    assert params["differing"] == ["config"]
+    assert [group["env_ids"] for group in params["groups"]["config"]] == [
+        ["a", "b"],
+        ["c"],
+    ]

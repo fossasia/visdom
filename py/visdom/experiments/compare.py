@@ -22,7 +22,7 @@ it is the short list of knobs that actually changed between them.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Protocol, Sequence
+from typing import Any, Generator, Iterable, Optional, Protocol, Sequence
 
 from visdom.experiments.query import ExperimentLike
 
@@ -80,9 +80,32 @@ def _same_value(a: Any, b: Any) -> bool:
     ``amp=1``; :mod:`~visdom.experiments.query` draws the same line by refusing to
     treat a bool as a number. Looser than ``==`` about NaN, which is never equal
     to itself: a metric that is NaN in every run agrees across them, and calling
-    that a difference would bury the real ones. Apply these rules inside
-    lists, tuples, sets and dictionaries with an iterator stack, so deeply nested settings
-    follow the same policy without consuming the Python call stack.
+    that a difference would bury the real ones. Apply these rules inside lists,
+    tuples, sets, frozensets and dictionaries without consuming the Python call
+    stack.
+    """
+    comparisons = [_comparison_steps(a, b)]
+    result = None
+    while comparisons:
+        try:
+            left, right = comparisons[-1].send(result)
+        except StopIteration as completed:
+            comparisons.pop()
+            result = completed.value
+        else:
+            comparisons.append(_comparison_steps(left, right))
+            result = None
+    assert result is not None
+    return result
+
+
+def _comparison_steps(
+    a: Any, b: Any
+) -> Generator[tuple[Any, Any], Optional[bool], bool]:
+    """Walk ordered pairs and suspend when a set member needs matching.
+
+    A yielded candidate pair receives its result from the outer stack. On a
+    mismatch, the current set can keep looking for another matching member.
     """
     comparisons = [iter(((a, b),))]
     while comparisons:
@@ -107,7 +130,7 @@ def _same_value(a: Any, b: Any) -> bool:
             unmatched = list(b)
             for item in a:
                 for index, candidate in enumerate(unmatched):
-                    if _same_value(item, candidate):
+                    if (yield item, candidate):
                         unmatched.pop(index)
                         break
                 else:
