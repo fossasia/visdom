@@ -1403,4 +1403,21 @@ def test_confusion_matrix_mixed_tuple_labels_preserves_types(capture_send):
     )
     trace = sent["payload"]["data"][0]
     assert trace["type"] == "heatmap"
+    assert trace["x"] == ["1", "other"]
+    assert trace["y"] == ["1", "other"]
+    assert trace["z"] == [[1, 0], [0, 1]]
+
+
+def test_confusion_matrix_inferred_mixed_object_labels(capture_send):
+    """confusion_matrix infers mixed int/str labels without sorting TypeError."""
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            y_true=["other", 1],
+            y_pred=["other", 1],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "heatmap"
+    assert trace["x"] == ["other", "1"]
+    assert trace["y"] == ["other", "1"]
     assert trace["z"] == [[1, 0], [0, 1]]

@@ -4329,7 +4329,14 @@ class Visdom(object):
             y_true = np.asarray(y_true).ravel()
             y_pred = np.asarray(y_pred).ravel()
             if labels is None:
-                labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
+                if (
+                    y_true.dtype == object
+                    or y_pred.dtype == object
+                    or y_true.dtype != y_pred.dtype
+                ):
+                    labels = list(dict.fromkeys(y_true.tolist() + y_pred.tolist()))
+                else:
+                    labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
         else:
             cm = np.asarray(cm)
             if cm.ndim != 2 or cm.shape[0] != cm.shape[1]:
