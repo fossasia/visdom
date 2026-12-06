@@ -2485,8 +2485,8 @@ class Visdom(object):
     def svg(self, svgstr=None, svgfile=None, win=None, env=None, opts=None):
         """
         This function draws an SVG object. It takes as input an SVG string or
-        the name of an SVG file. The function does not support any
-        plot-specific `opts`.
+        the name or `pathlib.Path` of an SVG file (`os.PathLike` supported).
+        The function does not support any plot-specific `opts`.
         """
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
@@ -2562,8 +2562,10 @@ class Visdom(object):
         Args:
             figure: A Plotly Figure object (e.g. from plotly.graph_objects or
                 make_subplots).
-            filepath: Path for the output file (e.g. "plot.png", "figure.svg").
-                The format is inferred from the extension (png, svg, pdf, etc.).
+            filepath: Path for the output file (e.g. "plot.png", "figure.svg"),
+                or a `pathlib.Path` / `os.PathLike` / `bytes` value. The format
+                is inferred from the extension (png, svg, pdf, etc.). File-like
+                objects are forwarded to Plotly untouched.
             **kwargs: Optional arguments passed to Plotly's write_image (e.g.
                 width, height, scale).
 
@@ -2580,6 +2582,8 @@ class Visdom(object):
                 "Plotly must be installed to save Plotly figures. "
                 "Install with: pip install plotly"
             )
+        if isinstance(filepath, (os.PathLike, bytes)):
+            filepath = os.fsdecode(filepath)
         try:
             figure.write_image(filepath, **kwargs)
         except ValueError as e:
@@ -2597,7 +2601,8 @@ class Visdom(object):
         figure's layout.
 
         To save the figure as an image from code (without using the browser
-        download button), pass save_path (e.g. save_path="plot.png"). Optional
+        download button), pass save_path (e.g. save_path="plot.png"; a
+        `pathlib.Path`, `os.PathLike`, or `bytes` is accepted too). Optional
         arguments for Plotly's write_image should be passed via save_kwargs,
         e.g. save_kwargs={"width": 800, "height": 600}. This requires the
         optional 'kaleido' package (pip install kaleido).
@@ -3841,6 +3846,8 @@ class Visdom(object):
         to plot. It also takes an optional `X` tensor that specifies the
         corresponding x-axis values; `X` can be an `N` tensor (in which case all
         lines will share the same x-axis values) or have the same size as `Y`.
+        An `N x 1` column vector is accepted wherever an `N` tensor is, for
+        `X`, `Y` and `Z`.
 
         For 3D line plots, an optional `Z` tensor can be provided with the same
         size as `Y` (or as an `N` tensor shared across lines). When `Z` is
@@ -3898,12 +3905,20 @@ class Visdom(object):
         if Z is not None:
             assert Z.ndim == 1 or Z.ndim == 2, "Z should have 1 or 2 dim"
 
+        # An ``np.matrix`` is always 2D, and ``ravel`` on one keeps it 2D, so
+        # convert to plain arrays before anything below flattens or stacks.
+        Y = np.asarray(Y)
+        if X is not None:
+            X = np.asarray(X)
+        if Z is not None:
+            Z = np.asarray(Z)
+
         if Y.ndim == 2 and Y.shape[1] == 1:
             Y = Y.ravel()
-            if X is not None and X.ndim == 2 and X.shape[1] == 1:
-                X = X.ravel()
-            if Z is not None and Z.ndim == 2 and Z.shape[1] == 1:
-                Z = Z.ravel()
+        if X is not None and X.ndim == 2 and X.shape[1] == 1:
+            X = X.ravel()
+        if Z is not None and Z.ndim == 2 and Z.shape[1] == 1:
+            Z = Z.ravel()
 
         if X is not None:
             assert X.ndim == 1 or X.ndim == 2, "X should have 1 or 2 dim"
@@ -4264,6 +4279,9 @@ class Visdom(object):
         if update:
             data_to_send["append"] = is_appending
             data_to_send["updateDir"] = update
+            if is_appending:
+                # Used only when the append creates a missing window.
+                data_to_send["layout_create"] = _opts2layout(opts)
             endpoint = "update"
 
         return self._send(data_to_send, endpoint=endpoint)
@@ -4464,31 +4482,49 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
+        opts = {} if opts is None else opts
+        legend = opts.get("legend")
+        rownames = opts.get("rownames")
+        if Y is not None:
+            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            assert Y.ndim == 1, "Y should be one-dimensional"
+
         X = np.asarray(X)
-        if X.ndim != 2 or opts is None or opts.get("legend") is None:
+        # A single x-axis position or label identifies one group of bars.
+        single_group = (
+            X.ndim == 2
+            and X.shape[0] == 1
+            and (
+                (Y is not None and len(Y) == 1)
+                or (rownames is not None and len(rownames) == 1)
+            )
+        )
+        if X.ndim != 2 or (legend is None and not single_group):
             X = np.atleast_1d(np.squeeze(X))
-        elif X.shape[1] == 1 and X.shape[0] > 1 and len(opts["legend"]) == X.shape[0]:
+        elif (
+            legend is not None
+            and X.shape[1] == 1
+            and X.shape[0] > 1
+            and len(legend) == X.shape[0]
+        ):
             # A label per row retains the legacy column-vector series layout.
             X = X[:, 0]
 
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
-            if opts is not None and opts.get("legend") is not None:
+            if legend is not None:
                 X = X[None, :]
                 assert (
-                    opts.get("rownames") is None
+                    rownames is None
                 ), "both rownames and legend cannot be specified \
                     for one-dimensional X values"
             else:
                 X = X[:, None]
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
-            assert Y.ndim == 1, "Y should be one-dimensional"
             assert len(X) == len(Y), "sizes of X and Y should match"
         else:
             Y = np.arange(1, len(X) + 1)
 
-        opts = {} if opts is None else opts
         opts["stacked"] = opts.get("stacked", False)
 
         _title2str(opts)
@@ -4504,11 +4540,12 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns in X"
 
+        positions = Y.tolist() if rownames is None else rownames
         data = []
         for k in range(X.shape[1]):
             _data = {
                 "y": X.take(k, 1).tolist(),
-                "x": opts.get("rownames", Y.tolist()),
+                "x": positions,
                 "type": "bar",
             }
             if opts.get("legend"):
@@ -4619,7 +4656,22 @@ class Visdom(object):
         - `opts.legend`: labels for each of the columns in `X`
         """
 
-        X = np.atleast_1d(np.squeeze(X))
+        # np.ma.asarray, not np.asarray: a masked array's mask marks entries
+        # the caller wants excluded from a box's observations, and plain
+        # np.asarray silently drops it.
+        X = np.ma.asarray(X)
+        if X.size == 1:
+            # A single value -- a bare scalar, or a shape that's entirely
+            # singleton like (1, 1, 1) -- stays one series with one
+            # observation no matter how many dimensions it arrived in: with
+            # only one value there's no row/column split left to be
+            # ambiguous about. Anything else with more than two dimensions
+            # is rejected outright below, rather than squeezed, since which
+            # axis means "boxes" and which means "observations" would then
+            # depend on which ones happened to be 1 -- e.g. (1, 3, 1) and
+            # (3, 1, 1) hold the same three values but would silently
+            # disagree on the number and meaning of the resulting boxes.
+            X = X.reshape(1)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
             X = X[:, None]
@@ -4635,8 +4687,13 @@ class Visdom(object):
 
         data = []
         for k in range(X.shape[1]):
+            column = X.take(k, 1)
             _data = {
-                "y": X.take(k, 1).tolist(),
+                "y": (
+                    column.compressed().tolist()
+                    if np.ma.is_masked(column)
+                    else column.tolist()
+                ),
                 "type": "box",
             }
             if opts.get("legend"):
@@ -5458,7 +5515,7 @@ class Visdom(object):
                                    descending (requires `Y`)
         - `opts.title`:            plot title
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
