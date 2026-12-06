@@ -19,6 +19,7 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 import pytest
+from testutils import recording_array
 import visdom
 
 pytestmark = pytest.mark.unit
@@ -250,6 +251,47 @@ def test_scatter_name_with_multiple_labels_raises(offline_client):
     X = np.array([[1.0, 2.0], [3.0, 4.0]])
     with pytest.raises(AssertionError):
         offline_client.scatter(X, Y=np.array([1, 2]), name="trace1")
+
+
+def test_scatter_legend_none_uses_default_name(capture_send):
+    """legend=None does not raise TypeError, falls back to default name and hides legend."""
+    X = np.array([[1.0, 2.0], [3.0, 4.0]])
+    sent = capture_send(lambda v: v.scatter(X, opts={"legend": None}))
+    assert sent["payload"]["data"][0]["name"] == "1"
+    assert sent["payload"]["layout"]["showlegend"] is False
+
+
+def test_scatter_legend_empty_sequence_raises(offline_client):
+    """legend=[] raises AssertionError rather than IndexError."""
+    X = np.array([[1.0, 2.0], [3.0, 4.0]])
+    with pytest.raises(
+        AssertionError, match="largest label should not be greater than size"
+    ):
+        offline_client.scatter(X, opts={"legend": []})
+
+
+def test_scatter_legend_invalid_type_raises(offline_client):
+    """legend with a non-sequence type raises AssertionError."""
+    X = np.array([[1.0, 2.0], [3.0, 4.0]])
+    with pytest.raises(AssertionError, match=r"opts\.legend must be a list or tuple"):
+        offline_client.scatter(X, opts={"legend": "not-a-list"})
+
+
+def test_line_legend_none_uses_default_name(capture_send):
+    """line with legend=None does not raise TypeError and does not enable legend."""
+    Y = np.array([1.0, 2.0, 3.0])
+    sent = capture_send(lambda v: v.line(Y, opts={"legend": None}))
+    assert sent["payload"]["data"][0]["name"] == "1"
+    assert sent["payload"]["layout"]["showlegend"] is False
+
+
+def test_line_legend_empty_sequence_raises(offline_client):
+    """line with legend=[] raises AssertionError rather than IndexError."""
+    Y = np.array([1.0, 2.0, 3.0])
+    with pytest.raises(
+        AssertionError, match="largest label should not be greater than size"
+    ):
+        offline_client.line(Y, opts={"legend": []})
 
 
 def test_scatter_store_history_without_preflight_always_updates(
@@ -510,6 +552,55 @@ def test_heatmap_invalid_update_raises(offline_client):
     """Unknown update value raises before building data."""
     with pytest.raises(AssertionError):
         offline_client.heatmap(np.ones((3, 3)), update="badvalue")
+
+
+_UPDATE_CALLS = {
+    "line": lambda v, u: v.line(X=np.array([1]), Y=np.array([1.0]), win="w", update=u),
+    "scatter": lambda v, u: v.scatter(X=np.ones((1, 2)), win="w", update=u),
+    "learning_curve": lambda v, u: v.learning_curve(
+        {"loss": [0.5]}, step=[1], win="w", update=u
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "update",
+    ["apend", "Append", "APPEND", True, ["append"]],
+    ids=["apend", "Append", "APPEND", "True", "list"],
+)
+@pytest.mark.parametrize("method", sorted(_UPDATE_CALLS))
+def test_misspelled_update_raises_instead_of_replacing(offline_client, method, update):
+    """Anything that isn't 'append' replaces the data, so a typo used to
+    silently wipe the plot. It must raise before anything is sent."""
+    with patch.object(offline_client, "_send") as send:
+        with pytest.raises(ValueError, match="update must be one of"):
+            _UPDATE_CALLS[method](offline_client, update)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("update", ["append", "replace", "insert", "new"])
+@pytest.mark.parametrize("method", sorted(_UPDATE_CALLS))
+def test_known_update_values_are_still_accepted(offline_client, method, update):
+    """'insert' and 'new' stay valid: the examples use them to add a trace."""
+    with patch.object(offline_client, "_send", return_value="w") as send:
+        _UPDATE_CALLS[method](offline_client, update)
+    send.assert_called()
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda v: v.line(X=None, Y=np.array([1.0]), win="w", update="apend"),
+        lambda v: v.learning_curve({"loss": [0.5]}, step=[1, 2], update="apend"),
+        lambda v: v.learning_curve([0.5], update="apend"),
+    ],
+    ids=["line_without_X", "learning_curve_bad_step", "learning_curve_bad_metrics"],
+)
+def test_update_is_checked_before_the_other_arguments(offline_client, call):
+    """A typo in update is reported as such, not as whatever argument check
+    happens to run first."""
+    with pytest.raises(ValueError, match="update must be one of"):
+        call(offline_client)
 
 
 def test_heatmap_colormap_defaults_to_viridis(capture_send):
@@ -1173,3 +1264,179 @@ def test_parallel_coordinates_multi_experiment(capture_send):
     trace = sent["payload"]["data"][0]
     assert trace["type"] == "parcoords"
     assert trace["line"]["color"] == [0.1, 0.9]
+
+
+@pytest.mark.parametrize(
+    "opts, expected",
+    [
+        ({}, (-2.0, 9.0)),
+        ({"xmin": 0.0, "xmax": 4.0}, (0.0, 4.0)),
+        ({"xmin": 0.0}, (0.0, 9.0)),
+        ({"xmax": 4.0}, (-2.0, 4.0)),
+    ],
+)
+@pytest.mark.parametrize("missing", [False, True])
+def test_contour_color_bounds_use_z_properties(capture_send, opts, expected, missing):
+    X = np.array([[-2.0, 5.0], [3.0, 9.0]])
+    if missing:
+        X[0, 1] = np.nan
+    original = X.copy()
+    sent = capture_send(lambda v: v.contour(X, opts=opts.copy()))
+    trace = sent["payload"]["data"][0]
+    if opts:
+        assert (trace["zmin"], trace["zmax"]) == expected
+    else:
+        assert "zmin" not in trace
+        assert "zmax" not in trace
+    assert "cmin" not in trace
+    assert "cmax" not in trace
+    assert trace["colorscale"] == "Viridis"
+    np.testing.assert_equal(trace["z"], original)
+    np.testing.assert_equal(X, original)
+
+
+@pytest.mark.parametrize("method", ["contour", "surf"])
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {},
+        {"title": 42, "colormap": "Blues", "custom": "keep"},
+        {"xmin": 0, "xmax": 4, "title": 42, "colormap": "Blues", "custom": "keep"},
+    ],
+)
+def test_surface_preserves_reused_options(capture_send, method, opts):
+    opts = opts.copy()
+    original = opts.copy()
+    first = np.array([[-2.0, 5.0], [3.0, 9.0]])
+    second = first + 20.0
+    bounds = ("zmin", "zmax") if method == "contour" else ("cmin", "cmax")
+    for values in (first, second):
+        sent = capture_send(lambda v: getattr(v, method)(values, opts=opts))
+        trace = sent["payload"]["data"][0]
+        if method == "surf" or "xmin" in original or "xmax" in original:
+            assert trace[bounds[0]] == original.get("xmin", values.min())
+            assert trace[bounds[1]] == original.get("xmax", values.max())
+        else:
+            assert bounds[0] not in trace
+            assert bounds[1] not in trace
+        assert opts == original
+        if "custom" in original:
+            assert sent["payload"]["opts"]["custom"] == "keep"
+
+
+@pytest.mark.parametrize("opts", [{}, {"xmin": 0, "xmax": 4}])
+def test_contour_skips_unused_data_bounds(capture_send, opts):
+    X = np.full((2, 2), np.nan)
+    with patch.object(
+        np, "nanmin", side_effect=AssertionError("unused minimum")
+    ), patch.object(np, "nanmax", side_effect=AssertionError("unused maximum")):
+        sent = capture_send(lambda v: v.contour(X, opts=opts))
+    trace = sent["payload"]["data"][0]
+    if opts:
+        assert (trace["zmin"], trace["zmax"]) == (0, 4)
+    else:
+        assert "zmin" not in trace
+        assert "zmax" not in trace
+    np.testing.assert_equal(trace["z"], X)
+
+
+# ------------------------------------------------- per-label trace grouping ----
+
+
+def _traces_by_label_mask(X, Y):
+    """The x/y/z lists a boolean mask per label produces, for cross-checking."""
+    traces = []
+    for k in np.unique(Y):
+        ind = np.equal(Y, k)
+        trace = {
+            "x": X.take(0, 1)[ind].tolist(),
+            "y": X.take(1, 1)[ind].tolist(),
+        }
+        if X.shape[1] == 3:
+            trace["z"] = X.take(2, 1)[ind].tolist()
+        traces.append(trace)
+    return traces
+
+
+@pytest.mark.parametrize("n_cols", [2, 3])
+@pytest.mark.parametrize("n_labels", [1, 2, 5])
+def test_scatter_groups_points_by_label_like_a_per_label_mask(
+    capture_send, n_cols, n_labels
+):
+    """One sort replaces one full pass over Y per label; the traces must match.
+
+    Grouping is now a single stable argsort sliced per label rather than
+    ``np.equal(Y, k)`` for every k, so this pins the result against the mask it
+    replaced -- trace for trace, point for point, in order.
+    """
+    rng = np.random.default_rng(n_cols * 10 + n_labels)
+    n = 60
+    X = rng.random((n, n_cols))
+    Y = rng.integers(0, n_labels, n) + 1
+    Y[:n_labels] = np.arange(1, n_labels + 1)
+
+    sent = capture_send(lambda v: v.scatter(X, Y=Y))
+
+    expected = _traces_by_label_mask(X, Y)
+    assert len(sent["payload"]["data"]) == len(expected)
+    for trace, want in zip(sent["payload"]["data"], expected):
+        for axis, values in want.items():
+            assert trace[axis] == values
+
+
+def test_scatter_extracts_each_coordinate_column_once(capture_send):
+    """Columns are pulled out of X before the loop, not inside it.
+
+    ``X.take(axis, 1)`` used to run once per axis *per trace*, so a 200-trace
+    scatter copied the whole coordinate array 400 times.
+    """
+    X = recording_array(np.arange(24, dtype=float).reshape(8, 3))
+    Y = np.array([1, 2, 3, 4, 1, 2, 3, 4])
+
+    capture_send(lambda v: v.scatter(X, Y=Y))
+
+    assert X.counts["take"] == 3
+
+
+def test_scatter_with_a_single_label_skips_the_grouping_sort(capture_send):
+    """Every unlabelled plot -- ``line`` included -- lands on the fast path.
+
+    With one trace the sort would be pure overhead: the trace is the whole
+    array, so the column is handed over as-is.
+    """
+    X = np.arange(12, dtype=float).reshape(6, 2)
+    with patch.object(visdom.np, "argsort", wraps=np.argsort) as argsort:
+        sent = capture_send(lambda v: v.scatter(X))
+    assert argsort.call_count == 0
+    assert sent["payload"]["data"][0]["x"] == X.take(0, 1).tolist()
+
+
+def test_scatter_multi_label_groups_with_one_sort(capture_send):
+    """The grouping costs exactly one sort regardless of the label count."""
+    X = np.arange(20, dtype=float).reshape(10, 2)
+    Y = np.array([1, 2, 3, 4, 5, 1, 2, 3, 4, 5])
+    with patch.object(visdom.np, "argsort", wraps=np.argsort) as argsort:
+        capture_send(lambda v: v.scatter(X, Y=Y))
+    assert argsort.call_count == 1
+
+
+def test_dual_axis_lines_rejects_a_two_dimensional_x(offline_client):
+    """``.tolist()`` would nest a 2-D input instead of failing on it.
+
+    The ``float()`` loop this replaced raised a numpy TypeError for anything
+    that was not a scalar, so the dimensionality is now asserted outright,
+    alongside the two shape assertions it belongs with.
+    """
+    square = np.zeros((2, 2))
+    with pytest.raises(AssertionError, match="values of X should be one-dimensional"):
+        offline_client.dual_axis_lines(X=square, Y1=square, Y2=square)
+
+
+def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
+    """A set of (N, 1) columns plots flat, as the ``float()`` loop had it."""
+    column = np.arange(3).reshape(3, 1)
+    sent = capture_send(lambda v: v.dual_axis_lines(X=column, Y1=column, Y2=column * 2))
+    first, second = sent["payload"]["data"]
+    assert first["x"] == [0.0, 1.0, 2.0]
+    assert first["y"] == [0.0, 1.0, 2.0]
+    assert second["y"] == [0.0, 2.0, 4.0]
