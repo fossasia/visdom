@@ -142,6 +142,7 @@ We actively welcome your pull requests.
     - For JavaScript-Files, use `npm lint`
     - For Python-Files, use `black py` (`pip install black==23.1`)
     - To do that automatically before each `git commit`, enable pre-commit hooks: `pre-commit install`.
+    - The pinned Black 23.1 hook does not support Python 3.14. Run the pre-commit hooks with Python 3.12 or 3.13 until Black is updated; this is a formatter-hook limitation rather than a restriction on running Visdom.
 8. If you haven't already, complete the Contributor License Agreement ("CLA").
 
 
