@@ -1186,6 +1186,44 @@ def test_new_error_arrays_align_with_existing_points_and_patch(axis, missing):
     assert UpdateHandler.appendable(pane, args) is True
 
 
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+@pytest.mark.parametrize("prop", ["array", "arrayminus"])
+@pytest.mark.parametrize("general_path", [False, True])
+@pytest.mark.parametrize("limit", [None, 2])
+def test_excess_incoming_errors_do_not_shift_later_appends(
+    trace_type, axis, prop, general_path, limit
+):
+    error_key = "error_" + axis
+    trace = plot_data(trace_type=trace_type, x=[0], y=[0])
+    if trace_type == "scatter3d":
+        trace["z"] = [0]
+    trace[error_key] = {"type": "data", "symmetric": False, prop: [10]}
+    pane = window(window_args(data=[trace], opts={"max_points": limit}))
+    for batch, values, expected in (
+        ([1], [20, 30], [10, 20]),
+        ([2, 3], [40, 50, 60], [10, 20, 40, 50]),
+        ([4], [70], [10, 20, 40, 50, 70]),
+    ):
+        before = copy.deepcopy(pane)
+        incoming = plot_data(trace_type=trace_type, x=batch[:], y=batch[:])
+        if trace_type == "scatter3d":
+            incoming["z"] = batch[:]
+        incoming[error_key] = {prop: values[:]}
+        args = dict(append_args(), data=[incoming])
+        if general_path:
+            args["opts"] = {"title": "batch %d" % batch[0]}
+        assert UpdateHandler.appendable(pane, args) is (not general_path)
+
+        pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+
+        actual = pane["content"]["data"][0]
+        points = list(range(batch[-1] + 1))
+        assert actual["x"] == (points[-limit:] if limit else points)
+        assert actual[error_key][prop] == (expected[-limit:] if limit else expected)
+        assert incoming[error_key][prop] == values
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+
 @pytest.mark.parametrize("prop", ["array", "arrayminus"])
 def test_appended_error_after_a_gap_keeps_its_point_index(prop):
     trace = plot_data(x=[1, 2], y=[10, 20])

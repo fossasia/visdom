@@ -729,10 +729,11 @@ class UpdateHandler(BaseHandler):
                             errors[prop] = []
                         series = errors[prop]
                         # Missing earlier errors must not shift this batch's
-                        # values onto points from before the append.
+                        # values onto points from before the append. Ignore
+                        # excess values so they cannot shift a later batch.
                         additions = [None] * max(
                             0, previous_points - len(series)
-                        ) + values
+                        ) + values[: len(new_trace["x"])]
                         if record_ops is not None:
                             path = f"/content/data/{idx}/{key}/{prop}"
                             record_ops.extend(
