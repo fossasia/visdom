@@ -60,6 +60,7 @@ from visdom.utils.server_utils import (
     broadcast,
     label_trace_name,
     labelled_update,
+    legend_names,
     pair_by_label,
     pane_labels,
     trace_labels_ok,
@@ -183,7 +184,8 @@ class UpdateHandler(BaseHandler):
         if labels is None:
             return [(i, entry, None, None) for i, entry in zip(idxs, new_data)]
         legend = (args.get("opts") or {}).get("legend")
-        if not isinstance(legend, (list, tuple)):
+        sent_legend = isinstance(legend, (list, tuple))
+        if not sent_legend:
             legend = p.get("legend")
         entries = [
             (entry, label)
@@ -194,7 +196,11 @@ class UpdateHandler(BaseHandler):
                 and all(_is_missing_value(v) for v in entry["x"])
             )
         ]
-        new_names = [label_trace_name(label, entry, legend) for entry, label in entries]
+        placed = legend_names(p, [label for _, label in entries], legend)
+        new_names = [
+            label_trace_name(label, entry, legend_name, sent_legend)
+            for (entry, label), legend_name in zip(entries, placed)
+        ]
         idxs = pair_by_label(
             labels,
             [label for _, label in entries],
@@ -280,9 +286,8 @@ class UpdateHandler(BaseHandler):
         labels = pane_labels(p)
         if labels is not None:
             return all(
-                d.get("name") == legend[label - 1]
-                for label, d in zip(labels, pdata)
-                if isinstance(label, int) and label <= len(legend)
+                new_name is None or new_name == d.get("name")
+                for new_name, d in zip(legend_names(p, labels, legend), pdata)
             )
         return all(
             d.get("name") == legend[i] for i, d in enumerate(pdata) if i < len(legend)

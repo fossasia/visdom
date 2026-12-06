@@ -17,8 +17,10 @@ import numpy as np
 import pytest
 
 from visdom.utils.server_utils import (
+    label_base,
     label_trace_name,
     labelled_update,
+    legend_names,
     pair_by_label,
     pane_labels,
     trace_labels_ok,
@@ -144,17 +146,80 @@ def test_a_pane_without_labels_doesnt_keep_its_legend():
 
 
 @pytest.mark.parametrize(
-    "label, legend, name",
+    "first, base",
     [
-        (2, ["a", "b"], "b"),
-        (2, ("a", "b"), "b"),
-        (3, ["a", "b"], "3"),
-        (2, None, "2"),
-        ("cat", ["a", "b"], "cat"),
+        ([1, 2], 1),
+        ([2, 5], 1),
+        (["1", "2"], 1),
+        (["0", "1", "2"], 0),
+        (["0"], 0),
+        (["0", "2"], None),
+        (["0", "1", "10"], None),
+        (["1", "5"], None),
+        (["-1", "0"], None),
+        (["cat", "dog"], None),
+        ([2, 3, "cat"], None),
     ],
 )
-def test_a_new_trace_is_named_by_its_legend_entry(label, legend, name):
-    assert label_trace_name(label, {"name": str(label)}, legend) == name
+def test_the_first_call_says_where_the_legend_starts(first, base):
+    assert label_base(first) == base
+    assert pane([str(label) for label in first], first)["first_labels"] == first
+
+
+LEGEND = ["a", "b", "c", "d"]
+
+
+@pytest.mark.parametrize(
+    "first, labels, expected",
+    [
+        ([1, 2], [2, "2", 4, 5, "0"], ["b", "b", "d", None, None]),
+        ([2, 5], [1, 3], ["a", "c"]),
+        (["0", "1", "2"], [3, "3", "0", 1], ["d", "d", "a", "b"]),
+        (["1", "2"], ["3", 3], ["c", "c"]),
+        (["0", "2"], [2, "2", 1, 3], ["b", "b", None, None]),
+        (["cat", "dog"], ["dog", "fish"], ["b", None]),
+        (["0", "1"], ["03", "-1", "1.0", "1_0", "٣", True, None], [None] * 7),
+        ([1, 2], ["+1", " 1", "01", "", "1" * 400, 2.0], [None] * 6),
+    ],
+    ids=[
+        "label numbers",
+        "label numbers with gaps",
+        "class ids from 0",
+        "digits from 1",
+        "ids with gaps",
+        "strings",
+        "not class ids",
+        "not label numbers",
+    ],
+)
+def test_a_label_is_named_by_the_entry_its_plot_gave_it(first, labels, expected):
+    p = pane([str(label) for label in first], first)
+    assert legend_names(p, labels, LEGEND) == expected
+
+
+def test_a_pane_without_first_labels_places_nothing():
+    """A pane saved before the plot kept them, or edited by hand."""
+    p = pane(["1", "2"], [1, 2])
+    del p["first_labels"]
+    assert legend_names(p, [1, 2], LEGEND) == [None, None]
+
+
+def test_no_legend_places_nothing():
+    assert legend_names(pane(["1"], [1]), [1], None) == [None]
+
+
+@pytest.mark.parametrize(
+    "legend_name, sent, name",
+    [
+        ("b", True, "b"),
+        ("b", False, "b"),
+        (None, True, "3"),
+        (None, False, "client"),
+    ],
+)
+def test_a_new_trace_is_named_by_its_legend_entry_or_its_value(legend_name, sent, name):
+    """A client sending a legend names a trace by its place in that call only."""
+    assert label_trace_name(3, {"name": "client"}, legend_name, sent) == name
 
 
 def test_a_new_label_joins_a_trace_added_by_name_with_its_name():
@@ -215,9 +280,29 @@ def test_a_legend_renames_traces_the_update_has_no_points_for():
 
 
 def test_a_legend_leaves_traces_past_its_end_and_label_values_alone():
-    p = pane(["2", "3", "cat"], [2, 3, "cat"])
+    p = pane(["2", "3"], [2, 3])
+    p["content"]["data"].append({"name": "cat"})
+    p["trace_labels"] = [2, 3, "cat"]
     update_window(p, append([2], legend=["a", "b"]))
     assert names(p) == ["b", "3", "cat"]
+
+
+def test_a_legend_renames_class_ids_from_0_by_their_ids():
+    """Class 3 came in a batch without 0, so it was sent as label number 3."""
+    p = pane(["0", "1", "2"], ["0", "1", "2"])
+    p["content"]["data"].append({"name": "3"})
+    p["trace_labels"] = ["0", "1", "2", 3]
+    update_window(p, {"opts": {"legend": LEGEND}})
+    assert names(p) == LEGEND
+
+
+def test_a_legend_renames_other_labels_in_the_order_they_were_drawn():
+    """As on dev, and a label added since keeps its name."""
+    p = pane(["cat", "dog"], ["cat", "dog"])
+    p["content"]["data"].append({"name": "ant"})
+    p["trace_labels"] = ["cat", "dog", "ant"]
+    update_window(p, {"opts": {"legend": LEGEND}})
+    assert names(p) == ["a", "b", "ant"]
 
 
 def test_a_legend_alone_renames_a_labelled_pane_by_label():

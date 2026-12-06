@@ -1599,6 +1599,8 @@ components:
             - "null"
           description: >
             Environment ID. Defaults to `"main"` if omitted.
+        trace_labels:
+          $ref: "#/components/schemas/TraceLabels"
 
     UpdateWindowRequest:
       type: object
@@ -1682,6 +1684,29 @@ components:
             lets a client append and create in one call instead of asking
             `/win_exists` first. Ignored when the window already exists, and
             ignored when a non-empty `layout` is also present.
+        trace_labels:
+          $ref: "#/components/schemas/TraceLabels"
+
+    TraceLabels:
+      type: array
+      items:
+        oneOf:
+          - type: integer
+            minimum: 1
+          - type: string
+      description: >
+        The label of each entry of `data`, sent by `scatter` and `line` when
+        their points have labels: a label number, or a label value as a
+        string. A label number k and the string "k" are the same label, and
+        no label may appear twice. An unnamed append that sends
+        `trace_labels` to a plot created with them adds each entry to the
+        trace of its label, or to a new trace for a label the plot doesn't
+        have yet. A legend names the labels the way the plot's first call
+        did: label number k by `legend[k - 1]`, class k by `legend[k]` in a
+        plot first drawn with labels 0, 1, 2 and so on, and any other labels
+        in the order of that call. A new label it can't place is named by
+        its value. A request whose `trace_labels` don't give one distinct
+        label per entry of `data` is refused with 400.
 
     GetWindowDataRequest:
       type: object

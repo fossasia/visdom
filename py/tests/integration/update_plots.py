@@ -324,6 +324,93 @@ class TestAppendByLabel(PlotUpdateTestCase):
             self.xs("zero"), [("0", [0.0]), ("1", [1.0]), ("2", [2.0, 9.0])]
         )
 
+    def test_a_new_class_id_in_a_batch_without_0_gets_its_own_legend_entry(self):
+        """The batch is sent as label numbers, which gave class 3 "two"."""
+        legend = {"legend": ["zero", "one", "two", "three"]}
+        for sent in (True, False):
+            with self.subTest(legend_sent=sent):
+                vis, win = self.client(), "ids_%s" % sent
+                self.scatter(vis, win, [0, 1, 2], opts=legend)
+                again = legend if sent else None
+                self.scatter(vis, win, [1, 3], x0=8, update="append", opts=again)
+                self.assertEqual(
+                    self.xs(win),
+                    [
+                        ("zero", [0.0]),
+                        ("one", [1.0, 8.0]),
+                        ("two", [2.0]),
+                        ("three", [9.0]),
+                    ],
+                )
+
+    def test_a_new_class_id_in_a_batch_with_0_gets_its_own_legend_entry(self):
+        """Not the entry of its place in the batch, which gave class 3 "one"."""
+        legend = {"legend": ["zero", "one", "two", "three"]}
+        vis = self.client()
+        self.scatter(vis, "with_0", [0, 1, 2], opts=legend)
+        self.scatter(vis, "with_0", [0, 3], x0=8, update="append", opts=legend)
+        self.assertEqual(
+            self.xs("with_0"),
+            [("zero", [0.0, 8.0]), ("one", [1.0]), ("two", [2.0]), ("three", [9.0])],
+        )
+
+    def test_class_0_added_to_a_plot_of_label_numbers_is_named_by_its_value(self):
+        """Label number 1 already has legend[0]."""
+        legend = {"legend": ["a", "b", "c"]}
+        vis = self.client()
+        self.scatter(vis, "numbers", [1, 2], opts=legend)
+        self.scatter(vis, "numbers", [0, 3], x0=8, update="append", opts=legend)
+        self.assertEqual(
+            self.xs("numbers"),
+            [("a", [0.0]), ("b", [1.0]), ("0", [8.0]), ("c", [9.0])],
+        )
+
+    def test_a_new_label_the_legend_cant_place_is_named_by_its_value(self):
+        vis = self.client()
+        self.scatter(vis, "strings", ["cat", "dog"], opts={"legend": ["Cat", "Dog"]})
+        self.scatter(
+            vis,
+            "strings",
+            ["fish"],
+            x0=9,
+            update="append",
+            opts={"legend": ["Cat", "Dog", "Fish"]},
+        )
+        self.assertEqual(
+            self.xs("strings"), [("Cat", [0.0]), ("Dog", [1.0]), ("fish", [9.0])]
+        )
+
+    def test_a_legend_set_later_names_class_ids_by_their_ids(self):
+        vis = self.client()
+        self.scatter(vis, "later", [0, 1])
+        self.scatter(vis, "later", [2], x0=9, update="append")
+        vis.update_window_opts(
+            win="later", env="main", opts={"legend": ["zero", "one", "two"]}
+        )
+        self.assertEqual(
+            self.xs("later"), [("zero", [0.0]), ("one", [1.0]), ("two", [9.0])]
+        )
+
+    def test_a_class_after_0_and_1_takes_its_own_legend_entry(self):
+        """Class 2 alone is sent as label number 2, which named it "one"."""
+        vis = self.client()
+        legend = {"legend": ["zero", "one", "two"]}
+        self.scatter(vis, "after_1", [0, 1], opts=legend)
+        self.scatter(vis, "after_1", [2], x0=9, update="append")
+        self.assertEqual(
+            self.xs("after_1"), [("zero", [0.0]), ("one", [1.0]), ("two", [9.0])]
+        )
+
+    def test_a_legend_set_later_renames_string_labels_as_on_dev(self):
+        vis = self.client()
+        self.scatter(vis, "renamed", ["cat", "dog"])
+        vis.update_window_opts(win="renamed", env="main", opts={"legend": ["C", "D"]})
+        self.assertEqual(self.xs("renamed"), [("C", [0.0]), ("D", [1.0])])
+        self.scatter(vis, "renamed", ["dog", "eel"], x0=8, update="append")
+        self.assertEqual(
+            self.xs("renamed"), [("C", [0.0]), ("D", [1.0, 8.0]), ("eel", [9.0])]
+        )
+
     def test_an_append_that_creates_the_plot_keeps_its_labels(self):
         vis = self.client(use_preflight_checks=False)
         self.scatter(vis, "created", [2], update="append")

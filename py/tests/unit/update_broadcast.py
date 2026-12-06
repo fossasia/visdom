@@ -818,9 +818,12 @@ def test_a_named_resent_legend_that_renames_nothing_takes_the_fast_path():
     assert_patches_agree(pane, args)
 
 
-def labelled_pane(names, labels, marker=False, legend=None):
+def labelled_pane(names, labels, marker=False, legend=None, first=None):
     pane = plot_pane(traces=len(names), names=names, marker=marker)
     pane["trace_labels"] = list(labels)
+    if first is None:
+        first = [label for label in labels if label is not None]
+    pane["first_labels"] = list(first)
     if legend is not None:
         pane["legend"] = list(legend)
     return pane
@@ -852,6 +855,45 @@ def test_a_label_number_patches_its_own_trace_whatever_the_legend_named_it():
 
     assert UpdateHandler.appendable(pane, args) is True
     assert added_to(assert_patches_agree(pane, args)) == {"0"}
+
+
+@pytest.mark.parametrize(
+    "names, labels, first, label, trace",
+    [
+        (["a", "b", "c", "d"], ["0", "1", "2", 3], ["0", "1", "2"], 3, "3"),
+        (["a", "b", "c", "d"], ["0", "1", "2", 3], ["0", "1", "2"], "3", "3"),
+        (["a", "b"], ["cat", "dog"], None, "dog", "1"),
+    ],
+    ids=["class id as a label number", "class id as digits", "strings"],
+)
+def test_a_resent_legend_that_names_each_label_takes_the_fast_path(
+    names, labels, first, label, trace
+):
+    legend = ["a", "b", "c", "d"]
+    pane = labelled_pane(names, labels, legend=legend, first=first)
+    args = labelled_args(label, opts={"legend": legend})
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert added_to(assert_patches_agree(pane, args)) == {trace}
+
+
+@pytest.mark.parametrize(
+    "names, labels, first",
+    [
+        (["a", "b", "c", "c"], ["0", "1", "2", 3], ["0", "1", "2"]),
+        (["cat", "dog"], ["cat", "dog"], None),
+    ],
+    ids=["class 3 named by the old rule", "strings named by value"],
+)
+def test_a_resent_legend_that_renames_a_label_keeps_the_diffed_path(
+    names, labels, first
+):
+    legend = ["a", "b", "c", "d"]
+    pane = labelled_pane(names, labels, legend=legend, first=first)
+    args = labelled_args(labels[0], opts={"legend": legend})
+
+    assert UpdateHandler.appendable(pane, args) is False
+    assert_patches_agree(pane, args)
 
 
 def test_a_batch_with_a_new_label_keeps_the_diffed_path():

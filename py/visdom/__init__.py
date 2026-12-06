@@ -3554,7 +3554,10 @@ class Visdom(object):
 
         Appended points given labels join the trace of their own label, and a
         label the plot doesn't have yet gets a new trace. A legend names
-        label `k` by `opts.legend[k-1]`, whether or not it's passed again.
+        label `k` by `opts.legend[k-1]`, or by `opts.legend[k]` in a plot first
+        drawn with labels 0, 1, 2..., whether or not it's passed again. Other
+        labels are named in the order of the call that drew the plot, and a
+        new one the legend can't place, such as a string, by its value.
         Points without labels, or appended to a plot made without them, are
         added to its traces in order.
 
