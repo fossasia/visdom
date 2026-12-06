@@ -1101,6 +1101,138 @@ def test_rolling_append_patch_expires_errors_with_their_points(trace_type, axis)
         assert jsonpatch.apply_patch(before, ops) == pane
 
 
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+@pytest.mark.parametrize("general_path", [False, True])
+@pytest.mark.parametrize("limit", [None, 2])
+def test_appended_error_values_match_stored_points_and_patch(
+    trace_type, axis, general_path, limit
+):
+    error_key = "error_" + axis
+    pane = window(
+        window_args(
+            data=[_trace_with_error_bars(trace_type, axis)], opts={"max_points": limit}
+        )
+    )
+    for batch in ([4], [5, 6, 7]):
+        before = copy.deepcopy(pane)
+        previous = before["content"]["data"][0]
+        new_trace = plot_data(
+            trace_type=trace_type, x=batch[:], y=[p * 10 for p in batch]
+        )
+        if trace_type == "scatter3d":
+            new_trace["z"] = [p * 100 for p in batch]
+        new_trace[error_key] = {
+            "array": [p * 2 + 1 for p in batch],
+            "arrayminus": [p / 2 for p in batch],
+        }
+        args = dict(append_args(), data=[new_trace])
+        if general_path:
+            args["opts"] = {"title": "batch %d" % batch[0]}
+        assert UpdateHandler.appendable(pane, args) is (not general_path)
+
+        pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+        actual = pane["content"]["data"][0]
+        for coordinate in ("x", "y", "z") if trace_type == "scatter3d" else ("x", "y"):
+            expected = previous[coordinate] + new_trace[coordinate]
+            assert actual[coordinate] == (expected[-limit:] if limit else expected)
+        for prop in ("array", "arrayminus"):
+            expected = previous[error_key][prop] + new_trace[error_key][prop]
+            assert actual[error_key][prop] == (expected[-limit:] if limit else expected)
+            assert len(actual[error_key][prop]) == len(actual["x"])
+            if not general_path:
+                for index, value in enumerate(
+                    new_trace[error_key][prop], len(previous[error_key][prop])
+                ):
+                    assert {
+                        "op": "add",
+                        "path": f"/content/data/0/{error_key}/{prop}/{index}",
+                        "value": value,
+                    } in ops
+        assert actual[error_key]["color"] == "red"
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("axis", ["x", "y", "z"])
+@pytest.mark.parametrize("missing", ["container", "array", "arrayminus"])
+def test_new_error_arrays_align_with_existing_points_and_patch(axis, missing):
+    error_key = "error_" + axis
+    trace = _trace_with_error_bars("scatter3d", axis)
+    if missing == "container":
+        del trace[error_key]
+    else:
+        del trace[error_key][missing]
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    before = copy.deepcopy(pane)
+    new_trace = plot_data(trace_type="scatter3d", x=[4], y=[50])
+    new_trace.update(
+        z=[500], **{error_key: {"type": "data", "array": [20], "arrayminus": [10]}}
+    )
+    args = dict(append_args(), data=[new_trace])
+
+    assert UpdateHandler.appendable(pane, args) is False
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [3, 4]
+    assert actual[error_key]["array"] == [
+        None if missing in ("container", "array") else 12,
+        20,
+    ]
+    assert actual[error_key]["arrayminus"] == [
+        None if missing in ("container", "arrayminus") else 6,
+        10,
+    ]
+    assert actual[error_key]["type"] == "data"
+    assert jsonpatch.apply_patch(before, ops) == pane
+    assert UpdateHandler.appendable(pane, args) is True
+
+
+@pytest.mark.parametrize("prop", ["array", "arrayminus"])
+def test_appended_error_after_a_gap_keeps_its_point_index(prop):
+    trace = plot_data(x=[1, 2], y=[10, 20])
+    trace["error_y"] = {"type": "data", prop: [1]}
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    before = copy.deepcopy(pane)
+    new_trace = plot_data(x=[3], y=[30])
+    new_trace["error_y"] = {prop: [8]}
+    pane, ops = UpdateHandler.update_packet(
+        pane, dict(append_args(), data=[new_trace]), *CAPS
+    )
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [2, 3]
+    assert actual["error_y"] == {"type": "data", prop: [None, 8]}
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("general_path", [False, True])
+def test_error_bar_append_broadcast_patch_matches_stored_trace(general_path):
+    handler = FakeHandler()
+    subscriber = handler.add_sub()
+    pane = make_pane(handler, 300)
+    pane["max_points"] = 300
+    trace = pane["content"]["data"][0]
+    trace["error_y"] = {
+        "type": "data",
+        "array": list(range(300)),
+        "arrayminus": list(range(300)),
+    }
+    before = copy.deepcopy(pane)
+    args = append_args(x=300, y=500)
+    args["data"][0]["error_y"] = {"array": [8], "arrayminus": [4]}
+    if general_path:
+        args["opts"] = {"title": "updated title"}
+
+    UpdateHandler.wrap_func(handler, args)
+
+    actual = handler.state["main"]["jsons"]["win_0"]
+    assert actual["content"]["data"][0]["x"] == before["content"]["data"][0]["x"][
+        1:
+    ] + [300]
+    assert trace["error_y"]["array"] == list(range(1, 300)) + [8]
+    assert trace["error_y"]["arrayminus"] == list(range(1, 300)) + [4]
+    message = subscriber.last("window_update")
+    assert jsonpatch.apply_patch(before, message["content"]) == actual
+
+
 @pytest.mark.parametrize("limit", [None, 4, 5])
 def test_error_bars_are_unchanged_without_expired_points(limit):
     trace = _trace_with_error_bars("scatter", "y")
@@ -1115,7 +1247,10 @@ def test_rolling_points_preserve_scalar_error_settings(error_type):
     errors = {"type": error_type, "value": 5, "valueminus": 2, "symmetric": False}
     trace["error_y"] = copy.deepcopy(errors)
     pane = window(window_args(data=[trace], opts={"max_points": 1}))
-    assert pane["content"]["data"][0]["error_y"] == errors
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [2]
+    assert actual["y"] == [30]
+    assert actual["error_y"] == errors
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5, "3"])
