@@ -51,6 +51,7 @@ GRAPH_METHODS = frozenset(
 NON_GRAPH_METHODS = frozenset(
     {
         "audio",
+        "gif",
         "html_table",
         "image",
         "image_heatmap",
