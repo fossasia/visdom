@@ -5295,7 +5295,7 @@ class Visdom(object):
         - `opts.bottom` :  Set the bottom margin of the plot
         - `opts.right` :  Set the right margin of the plot
         - `opts.left` :  Set the left margin of the plot
-        - `opts.xtype` :  Type of the x-axis (e.g. `'linear'`, `'log'`, `'date'`, `'category'`)
+        - `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`)
         """
         assert X is not None, "X Cannot be None"
         assert Y1 is not None, "Y1 Cannot be None"
@@ -5305,7 +5305,14 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if opts.get("xtype") is not None:
-            assert isstr(opts.get("xtype")), "xtype should be a string"
+            xtype = opts.get("xtype")
+            assert isstr(xtype), "xtype should be a string"
+            assert xtype in (
+                "linear",
+                "log",
+                "date",
+                "category",
+            ), "xtype should be one of 'linear', 'log', 'date', 'category'"
 
         # Convert after preserving the raw sequence so mixed inputs like
         # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).

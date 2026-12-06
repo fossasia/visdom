@@ -43,6 +43,42 @@ const smoothingCopy = (trace) => {
   return copy;
 };
 
+const hasStringX = (plotContent) => {
+  const firstX = plotContent?.data?.find(
+    (trace) => Array.isArray(trace?.x) && trace.x.length > 0
+  )?.x;
+  return Array.isArray(firstX) && firstX.some((v) => typeof v === 'string');
+};
+
+const resolveAxisType = (axis, plotContent, isXAxis) => {
+  if (axis?.type && axis.type !== '-') return axis.type;
+  if (isXAxis && hasStringX(plotContent)) return null;
+  return 'linear';
+};
+
+const mergeAxisZoom = (oldAxis, newAxis, oldContent, newContent, isXAxis) => {
+  const newRangeSet = newAxis !== undefined && newAxis.autorange === false;
+  if (oldAxis === undefined || oldAxis.autorange !== false || newRangeSet) {
+    return newAxis;
+  }
+  const oldType = resolveAxisType(oldAxis, oldContent, isXAxis);
+  const newType = resolveAxisType(newAxis, newContent, isXAxis);
+  // Untyped string X (e.g. bar) matches non-linear axes, not linear numeric X
+  const sameType =
+    newType === null ? oldType !== 'linear' : oldType === newType;
+  if (!sameType) {
+    return newAxis;
+  }
+  return newAxis !== undefined
+    ? {
+        ...oldAxis,
+        ...newAxis,
+        autorange: oldAxis.autorange,
+        range: oldAxis.range,
+      }
+    : oldAxis;
+};
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -241,28 +277,26 @@ var PlotPane = (props) => {
         trace.visible = trace_visibility_by_name[trace.name];
       }
 
-      // Copy user modified zooms
-      let old_x = previousContent.layout.xaxis;
-      let new_x = content.layout.xaxis;
-      let new_range_set = new_x !== undefined && new_x.autorange === false;
-      if (old_x !== undefined && old_x.autorange === false && !new_range_set) {
-        // Take the old x axis layout if changed while preserving new axis type
-        content.layout.xaxis =
-          new_x !== undefined && new_x.type !== undefined
-            ? {
-                ...old_x,
-                ...new_x,
-                autorange: old_x.autorange,
-                range: old_x.range,
-              }
-            : old_x;
+      // Copy user modified zooms only when the axis type has not changed
+      const mergedX = mergeAxisZoom(
+        previousContent.layout.xaxis,
+        content.layout.xaxis,
+        previousContent,
+        content,
+        true
+      );
+      if (mergedX !== content.layout.xaxis) {
+        content.layout.xaxis = mergedX;
       }
-      let old_y = previousContent.layout.yaxis;
-      let new_y = content.layout.yaxis;
-      new_range_set = new_y !== undefined && new_y.autorange === false;
-      if (old_y !== undefined && old_y.autorange === false && !new_range_set) {
-        // Take the old y axis layout if changed
-        content.layout.yaxis = old_y;
+      const mergedY = mergeAxisZoom(
+        previousContent.layout.yaxis,
+        content.layout.yaxis,
+        previousContent,
+        content,
+        false
+      );
+      if (mergedY !== content.layout.yaxis) {
+        content.layout.yaxis = mergedY;
       }
     }
 

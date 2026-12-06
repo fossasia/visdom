@@ -533,6 +533,24 @@ def test_dual_axis_lines_resolves_the_environment_itself(capture_send, offline_c
             ),
             "xtype should be a string",
         ),
+        (
+            dict(
+                X=np.arange(2),
+                Y1=np.arange(2),
+                Y2=np.arange(2),
+                opts=dict(xtype="invalid"),
+            ),
+            "xtype should be one of 'linear', 'log', 'date', 'category'",
+        ),
+        (
+            dict(
+                X=np.arange(2),
+                Y1=np.arange(2),
+                Y2=np.arange(2),
+                opts=dict(xtype=""),
+            ),
+            "xtype should be one of 'linear', 'log', 'date', 'category'",
+        ),
     ],
 )
 def test_dual_axis_lines_rejects_malformed_input(offline_client, kwargs, message):
@@ -607,16 +625,17 @@ def test_dual_axis_lines_accepts_mixed_categorical_x(capture_send):
     assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
 
 
-def test_dual_axis_lines_explicit_xtype(capture_send):
+@pytest.mark.parametrize("xtype", ["linear", "log", "date", "category"])
+def test_dual_axis_lines_explicit_xtype(capture_send, xtype):
     sent = capture_send(
         lambda v: v.dual_axis_lines(
-            X=np.arange(2),
+            X=np.arange(1, 3),
             Y1=np.arange(2),
             Y2=np.arange(2),
-            opts={"xtype": "log"},
+            opts={"xtype": xtype},
         )
     )
-    assert sent["payload"]["layout"]["xaxis"] == {"type": "log"}
+    assert sent["payload"]["layout"]["xaxis"] == {"type": xtype}
 
 
 def test_dual_axis_lines_none_xtype_allows_categorical_fallback(capture_send):
@@ -792,3 +811,26 @@ def test_dual_axis_lines_accepts_decimal_in_mixed_categories(capture_send, x_val
     )
     assert sent["payload"]["data"][0]["x"] == ["Jan", "2.5"]
     assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
+
+
+def test_dual_axis_lines_date_then_numeric_omits_stale_xaxis_type(capture_send):
+    date_sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=[datetime.date(2023, 1, 1), datetime.date(2023, 1, 2)],
+            Y1=[1.0, 2.0],
+            Y2=[3.0, 4.0],
+            win="shared-win",
+        )
+    )
+    assert date_sent["payload"]["layout"]["xaxis"] == {"type": "date"}
+
+    numeric_sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=[1.0, 2.0],
+            Y1=[5.0, 6.0],
+            Y2=[7.0, 8.0],
+            win="shared-win",
+        )
+    )
+    assert numeric_sent["payload"]["data"][0]["x"] == [1.0, 2.0]
+    assert "xaxis" not in numeric_sent["payload"]["layout"]
