@@ -4667,7 +4667,7 @@ class Visdom(object):
                                    descending (requires `Y`)
         - `opts.title`:            plot title
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else opts.copy()
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4701,6 +4701,7 @@ class Visdom(object):
             if integral_max_exp != max_exp or integral_max_exp <= 0:
                 raise ValueError(error)
             max_exp = integral_max_exp
+            opts["max_experiments"] = max_exp
             if Y is None:
                 raise ValueError("opts.max_experiments requires Y to be provided")
             if N > max_exp:

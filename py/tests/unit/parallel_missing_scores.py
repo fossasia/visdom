@@ -2,12 +2,16 @@
 # https://www.apache.org/licenses/LICENSE-2.0
 """Unknown scores must not displace the best parallel-coordinate runs."""
 
+import json
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pytest
+
+from visdom import Visdom
 
 pytestmark = pytest.mark.unit
 
@@ -52,6 +56,30 @@ def test_integral_float_caps_keep_feature_and_score_alignment(capture_send, cap)
     np.testing.assert_array_equal(trace["line"]["color"], scores[expected])
     np.testing.assert_array_equal(x[:, 0], np.arange(4))
     np.testing.assert_array_equal(scores, [np.nan, 0.9, 0.8, 0.1])
+
+
+def test_integral_fraction_cap_can_be_logged_offline(tmp_path):
+    logfile = tmp_path / "parallel-coordinates.log"
+    client = Visdom(
+        offline=True, log_to_filename=str(logfile), use_incoming_socket=False
+    )
+    cap = Fraction(2, 1)
+    opts = {"max_experiments": cap}
+
+    client.parallel_coordinates(
+        np.array([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]]),
+        Y=np.array([0.1, 0.3, 0.2]),
+        win="parallel",
+        opts=opts,
+    )
+
+    endpoint, payload = json.loads(logfile.read_text())
+    assert endpoint == "events"
+    assert type(payload["opts"]["max_experiments"]) is int
+    assert payload["opts"]["max_experiments"] == 2
+    assert payload["data"][0]["dimensions"][0]["values"] == [2.0, 3.0]
+    assert opts == {"max_experiments": cap}
+    assert opts["max_experiments"] is cap
 
 
 @pytest.mark.parametrize(
