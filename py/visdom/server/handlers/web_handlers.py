@@ -1819,14 +1819,16 @@ class ExperimentSearchHandler(BaseHandler):
         A JSON body has no int/float distinction, so a client that sends ``10.0``
         means the index 10; anything with a fractional part is a mistake.
 
-        ``None`` means "as many as allowed": with a ``maximum`` it becomes that
-        maximum, and without one it stays unbounded. A value above ``maximum``
-        is coerced down rather than rejected, so raising a page size can never
-        turn a working request into a failing one.
+        ``None`` means "as many as allowed" where there is a ``maximum``, and
+        becomes that maximum. Without one (``offset``) it means the field was
+        left unset, and becomes ``default``: returning ``None`` there left the
+        caller adding it to an int, which raised and answered with a 500. A
+        value above ``maximum`` is coerced down rather than rejected, so raising
+        a page size can never turn a working request into a failing one.
         """
         value = args.get(field, default)
         if value is None:
-            return maximum
+            return default if maximum is None else maximum
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
