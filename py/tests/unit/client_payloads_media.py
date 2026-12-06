@@ -470,15 +470,62 @@ def test_images_refuses_an_empty_batch(offline_client, shape):
         offline_client.images(np.zeros(shape))
 
 
-@pytest.mark.parametrize("nrow", [0, -1, 2.0, True, None])
+@pytest.mark.parametrize(
+    "nrow",
+    [
+        0,
+        -1,
+        2.0,
+        2.5,
+        float("inf"),
+        True,
+        None,
+        "2",
+        np.bool_(True),
+        np.array(True),
+        np.array(0),
+        np.array(2.0),
+        np.array([2]),
+    ],
+    ids=repr,
+)
 def test_images_refuses_a_bad_nrow(offline_client, nrow):
     with pytest.raises(ValueError, match="nrow should be a positive integer"):
-        offline_client.images(np.zeros((2, 3, 4, 4)), nrow=nrow)
+        offline_client.images(np.zeros((3, 3, 4, 4)), nrow=nrow)
 
 
-def test_images_takes_a_numpy_nrow(capture_send):
-    sent = capture_send(lambda v: v.images(np.zeros((4, 3, 4, 4)), nrow=np.int64(2)))
-    assert sent["payload"]["data"][0]["type"] == "image"
+def nrow_grid(capture_send, nrow):
+    """A grid wide enough that an int8 ``nrow`` would overflow its width."""
+    batch = np.random.default_rng(0).integers(0, 256, (4, 3, 5, 70), dtype=np.uint8)
+    return decode(capture_send(lambda v: v.images(batch, nrow=nrow)))[1]
+
+
+@pytest.mark.parametrize(
+    "nrow",
+    [
+        np.int64(2),
+        np.int8(2),
+        np.uint8(2),
+        np.array(2),
+        np.array(2, dtype=np.int8),
+        np.array(2, dtype=np.uint8),
+    ],
+    ids=repr,
+)
+def test_images_takes_an_integer_index_nrow(capture_send, nrow):
+    np.testing.assert_array_equal(
+        nrow_grid(capture_send, nrow), nrow_grid(capture_send, 2)
+    )
+
+
+def test_images_takes_a_torch_nrow(offline_client, capture_send):
+    torch = pytest.importorskip("torch")
+    expected = nrow_grid(capture_send, 2)
+    for nrow in (torch.tensor(2), torch.tensor(2, dtype=torch.int8)):
+        np.testing.assert_array_equal(nrow_grid(capture_send, nrow), expected)
+    for nrow in (torch.tensor(True), torch.tensor(2.0), torch.tensor(0)):
+        with pytest.raises(ValueError, match="nrow should be a positive integer"):
+            offline_client.images(np.zeros((3, 3, 4, 4)), nrow=nrow)
 
 
 # ---------------------------------------------------------------- images ----

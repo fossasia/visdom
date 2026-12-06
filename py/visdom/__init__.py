@@ -31,6 +31,7 @@ import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
 import numbers
+import operator
 from urllib.parse import quote, urlparse, urlunparse
 import logging
 import warnings
@@ -3194,13 +3195,14 @@ class Visdom(object):
         nmaps = tensor.shape[0]
         if nmaps == 0:
             raise ValueError("images() needs at least one image")
-        if (
-            isinstance(nrow, bool)
-            or not isinstance(nrow, (int, np.integer))
-            or nrow < 1
-        ):
+        # Any integer index value, such as np.array(2) or torch.tensor(2).
+        try:
+            rows = 0 if isinstance(nrow, bool) else operator.index(nrow)
+        except TypeError:
+            rows = 0
+        if rows < 1:
             raise ValueError("nrow should be a positive integer, got {!r}".format(nrow))
-        xmaps = min(nrow, nmaps)
+        xmaps = min(rows, nmaps)
         ymaps = int(math.ceil(float(nmaps) / xmaps))
         height = int(tensor.shape[2] + 2 * padding)
         width = int(tensor.shape[3] + 2 * padding)
