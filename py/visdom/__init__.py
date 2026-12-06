@@ -32,7 +32,7 @@ import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
 import numbers
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 import logging
 import warnings
 import time
@@ -57,9 +57,18 @@ if sys.version_info < (3, 12):
 
 
 def _normalize_tsne(Y):
+    """Rescale 2-D t-SNE coordinates to [-1, 1], ignoring NaN when finding bounds."""
     Y = np.asarray(Y)
-    xmin, xmax = np.min(Y[:, 0]), np.max(Y[:, 0])
-    ymin, ymax = np.min(Y[:, 1]), np.max(Y[:, 1])
+    xmin, xmax = (
+        (0, 0)
+        if np.all(np.isnan(Y[:, 0]))
+        else (np.nanmin(Y[:, 0]), np.nanmax(Y[:, 0]))
+    )
+    ymin, ymax = (
+        (0, 0)
+        if np.all(np.isnan(Y[:, 1]))
+        else (np.nanmin(Y[:, 1]), np.nanmax(Y[:, 1]))
+    )
     xrange = xmax - xmin
     yrange = ymax - ymin
     normx = (
@@ -236,6 +245,33 @@ def isnum(n):
     return isinstance(n, numbers.Number) and not isinstance(n, bool)
 
 
+def _audio_sample_rate(rate, channels):
+    """``rate`` as an int that fits the WAV header of 16-bit audio.
+
+    The header stores the rate and the bytes per second (rate * channels * 2)
+    in 32 bits each. The range is checked before anything turns ``rate`` into
+    a float, so a huge int, NaN and inf are all rejected.
+    """
+    # A 0-d numpy array or a one-element tensor holds a plain number.
+    size = rate.size if isinstance(rate, np.ndarray) else None
+    if size is None and callable(getattr(rate, "numel", None)):
+        size = rate.numel()
+    if size == 1 and callable(getattr(rate, "item", None)):
+        rate = rate.item()
+    limit = 0xFFFFFFFF // (2 * channels)
+    if (
+        isinstance(rate, (bool, np.bool_))
+        or not isinstance(rate, numbers.Real)
+        or not 0 < rate <= limit
+        or rate != int(rate)
+    ):
+        raise ValueError(
+            "sample_frequency should be a positive whole number up to {} for "
+            "{}-channel audio, got {!r}".format(limit, channels, rate)
+        )
+    return int(rate)
+
+
 def isndarray(n):
     return isinstance(n, (np.ndarray))
 
@@ -247,12 +283,53 @@ from visdom.utils.shared_utils import NanSafeEncoder
 
 
 def loadfile(filename):
+    filename = os.fsdecode(filename)
     assert os.path.isfile(filename), "could not find file %s" % filename
-    fileobj = open(filename, "rb")
-    assert fileobj, "could not open file %s" % filename
-    str = fileobj.read()
-    fileobj.close()
-    return str
+    with open(filename, "rb") as fileobj:
+        return fileobj.read()
+
+
+# Anything not 'append' replaces the data, so a typo such as 'apend' would
+# silently wipe the plot. 'insert' and 'new' are kept because the examples
+# use them to add a trace.
+LINE_UPDATES = (None, "append", "replace", "remove", "insert", "new")
+
+
+def _check_line_update(update):
+    """Raise for an ``update`` that line/scatter/learning_curve don't know."""
+    # A str check first: a list reaches here as a numpy array, whose `in`
+    # compares element by element and would let ['append'] through.
+    if not (update is None or isinstance(update, str)) or update not in LINE_UPDATES:
+        raise ValueError(
+            "update must be one of {}, got {!r}".format(LINE_UPDATES, update)
+        )
+
+
+def _finite_range(ar, *, as_float=True):
+    """Smallest and largest finite value in `ar`, or `None` if it has none.
+
+    This is `ar[np.isfinite(ar)].min()/.max()`, except that the mask does not
+    materialise: the fancy index builds a compacted copy of every finite
+    element just to read two numbers off it, which on an image-sized array is
+    a second full array per call. `fmin`/`fmax` skip NaN the same way and
+    reduce in place, so only an infinity -- which they propagate rather than
+    skip -- needs the mask at all. Set `as_float=False` to retain extended
+    floating-point extrema for image normalization.
+    """
+    if ar.size == 0:
+        return None
+    ar_min = np.fmin.reduce(ar, axis=None)
+    ar_max = np.fmax.reduce(ar, axis=None)
+    if np.isnan(ar_min):  # fmin only returns NaN when every value is NaN
+        return None
+    if np.isneginf(ar_min) or np.isposinf(ar_max):
+        finite = ar[np.isfinite(ar)]
+        if finite.size == 0:
+            return None
+        ar_min, ar_max = finite.min(), finite.max()
+    if as_float:
+        return float(ar_min), float(ar_max)
+    return ar_min.item(), ar_max.item()
 
 
 def _title2str(opts):
@@ -353,7 +430,7 @@ def _axisformat3d(xyz, opts):
 def _opts2layout(opts, is3d=False):
     tight = opts.get("tight_layout", False)
     layout = {
-        "showlegend": opts.get("showlegend", "legend" in opts),
+        "showlegend": opts.get("showlegend", opts.get("legend") is not None),
         "title": {"text": opts["title"]} if opts.get("title") is not None else None,
         "margin": {
             "l": opts.get("marginleft", 0 if (is3d or tight) else 60),
@@ -385,7 +462,7 @@ def _opts2layout(opts, is3d=False):
     return _scrub_dict(_normalize_title_strings(layout))
 
 
-def _normalize_labels(Y):
+def _normalize_labels(Y, max_label=None):
     """
     Normalizes arbitrary labels (int, float, string) to 1-based indices.
     Returns:
@@ -394,6 +471,7 @@ def _normalize_labels(Y):
                                            was already a valid set of 1-based integer labels.
         K (int): Number of unique labels
     """
+    # A compact legend can name sparse labels by their sorted unique values.
     Y = np.ravel(Y)
 
     try:
@@ -402,6 +480,8 @@ def _normalize_labels(Y):
                 np.issubdtype(Y.dtype, np.number)
                 and np.equal(np.mod(Y, 1), 0).all()
                 and np.nanmin(Y) >= 1
+                and int(np.nanmax(Y)) <= np.iinfo(int).max
+                and (max_label is None or int(np.nanmax(Y)) <= max_label)
             )
     except TypeError:
         is_integer_labels = False
@@ -450,16 +530,17 @@ def _markerColorCheck(mc, X, Y, L):
     mc = np.uint8(mc)
 
     if mc.ndim == 1:
-        markercolor = ["rgba(0, 0, 255, %s)" % (mc[i] / 255.0) for i in range(len(mc))]
+        markercolor = ["rgba(0, 0, 255, %s)" % alpha for alpha in (mc / 255.0).tolist()]
     else:
-        markercolor = ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in mc]
+        markercolor = ["#%02x%02x%02x" % (r[0], r[1], r[2]) for r in mc.tolist()]
 
+    labels = Y.tolist()
     if mc.shape[0] != X.shape[0]:
-        markercolor = [markercolor[Y[i] - 1] for i in range(Y.shape[0])]
+        markercolor = [markercolor[label - 1] for label in labels]
 
     ret = {}
-    for k, v in enumerate(markercolor):
-        ret[Y[k]] = ret.get(Y[k], []) + [v]
+    for label, color in zip(labels, markercolor):
+        ret.setdefault(label, []).append(color)
 
     return ret
 
@@ -481,7 +562,10 @@ def _markerSizeCheck(ms, X, Y):
         "(per-label), but got: %d" % (X.shape[0], K, ms.shape[0])
     )
 
-    return np.array([ms[Y[i] - 1] for i in range(len(Y))], dtype=float)
+    if len(Y) == 0:
+        return np.array([], dtype=float)
+
+    return ms[np.asarray(Y) - 1].astype(float)
 
 
 def _lineColorCheck(lc, K):
@@ -544,7 +628,7 @@ def _assert_opts(opts):
     if opts.get("markersize") is not None:
         ms = opts.get("markersize")
         if isinstance(ms, (list, tuple, np.ndarray)):
-            assert all(m > 0 for m in ms), "all marker sizes must be positive"
+            assert np.all(np.asarray(ms) > 0), "all marker sizes must be positive"
         else:
             assert isnum(ms) and ms > 0, "marker size should be a positive number"
 
@@ -568,6 +652,19 @@ def _assert_opts(opts):
         assert (
             opts.get("jpgquality") > 0 and opts.get("jpgquality") <= 100
         ), "JPG quality should be number between 0 and 100"
+
+    # Unlike jpgquality, this one is guarded on None rather than on being
+    # truthy: 0 is a documented level (store, no compression), not an unset
+    # value.
+    if opts.get("compresslevel") is not None:
+        assert isinstance(
+            opts.get("compresslevel"), numbers.Integral
+        ) and not isinstance(
+            opts.get("compresslevel"), bool
+        ), "PNG compress level should be an integer"
+        assert (
+            0 <= opts.get("compresslevel") <= 9
+        ), "PNG compress level should be an integer between 0 and 9"
 
     if opts.get("opacity"):
         assert isnum(opts.get("opacity")), "opacity should be a number"
@@ -671,6 +768,39 @@ def _to_numpy(a):
     return a
 
 
+def _plain_scalar(value, what):
+    """Turn a one-element tensor or numpy value into a plain Python number.
+
+    Anything else is returned as it is, except a complex number, which JSON
+    can't carry.
+    """
+    item = getattr(value, "item", None)
+    if callable(item):
+        numel = getattr(value, "numel", None)
+        count = numel() if callable(numel) else getattr(value, "size", 1)
+        if count != 1:
+            raise TypeError(
+                "{} must be a single value, got {} values".format(what, count)
+            )
+        # A masked value is missing; item() would give its hidden fill instead.
+        if np.ma.is_masked(value):
+            return None
+        value = item()
+    if isinstance(value, (complex, np.complexfloating)):
+        raise TypeError("{} must be a real number, got {}".format(what, value))
+    if not isinstance(value, np.floating):
+        return value
+    # np.longdouble.item() stays a numpy scalar, which json can't encode.
+    number = float(value)
+    # A float can't hold it, and inf or 0 would send a different value. The
+    # message uses str(): format() would print the value as that float.
+    if math.isinf(number) and np.isfinite(value):
+        raise ValueError("{} is too large to send: {!s}".format(what, value))
+    if number == 0 and value != 0:
+        raise ValueError("{} is too small to send: {!s}".format(what, value))
+    return number
+
+
 def pytorch_wrap(f):
     @wraps(f)
     def wrapped_f(*args, **kwargs):
@@ -702,7 +832,7 @@ def _binary_clf_curve(y_true, y_score, pos_label=1):
     y_score = y_score[desc_score_indices]
     y_true = y_true[desc_score_indices]
 
-    distinct_value_indices = np.where(np.diff(y_score))[0]
+    distinct_value_indices = np.where(y_score[1:] != y_score[:-1])[0]
     threshold_idxs = np.r_[distinct_value_indices, y_true.size - 1]
 
     tps = np.cumsum(y_true, dtype=float)[threshold_idxs]
@@ -834,13 +964,44 @@ def _compute_confusion_matrix(y_true, y_pred, labels):
 
     label_to_idx = {label: i for i, label in enumerate(labels)}
     n = len(labels)
-    cm = np.zeros((n, n), dtype=int)
-    skipped = 0
-    for t, p in zip(y_true, y_pred):
-        if t in label_to_idx and p in label_to_idx:
-            cm[label_to_idx[t], label_to_idx[p]] += 1
-        else:
-            skipped += 1
+
+    def label_indices(values):
+        """Map a value vector to label indices, -1 where the label is unknown.
+
+        The dict is consulted once per *distinct* value rather than once per
+        sample, so a long run of a few labels costs a sort and a gather.
+        Object arrays may hold values that cannot be ordered against each
+        other (``None`` beside numbers, numbers beside strings), which the
+        sort inside ``np.unique`` rejects, so those keep the per-sample
+        lookup, which only ever needs the labels to be hashable.
+        """
+        if values.dtype == object:
+            return np.fromiter(
+                (label_to_idx.get(value, -1) for value in values.tolist()),
+                dtype=np.intp,
+                count=values.shape[0],
+            )
+        uniq, inverse = np.unique(values, return_inverse=True)
+        lookup = np.fromiter(
+            (label_to_idx.get(value, -1) for value in uniq.tolist()),
+            dtype=np.intp,
+            count=uniq.shape[0],
+        )
+        return lookup[inverse.ravel()]
+
+    true_idx = label_indices(y_true)
+    pred_idx = label_indices(y_pred)
+    counted = (true_idx >= 0) & (pred_idx >= 0)
+    skipped = int(counted.shape[0] - np.count_nonzero(counted))
+
+    cm = (
+        np.bincount(
+            true_idx[counted] * n + pred_idx[counted],
+            minlength=n * n,
+        )
+        .reshape(n, n)
+        .astype(int)
+    )
     if skipped > 0:
         warnings.warn(
             "{} samples had labels not in the provided labels list "
@@ -888,14 +1049,114 @@ def _decode_binary_arrays(obj):
                     base64.b64decode(obj["bdata"]), dtype=np.dtype(obj["dtype"])
                 )
                 if "shape" in obj:
-                    arr = arr.reshape(obj["shape"])
+                    shape = obj["shape"]
+                    if isinstance(shape, str):
+                        shape = tuple(int(dim) for dim in shape.split(","))
+                    arr = arr.reshape(shape)
                 return arr.tolist()
-            except (binascii.Error, ValueError, TypeError):
+            except (binascii.Error, ValueError, TypeError, OverflowError):
                 return obj
         return {k: _decode_binary_arrays(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_decode_binary_arrays(v) for v in obj]
     return obj
+
+
+def _without_userinfo(url):
+    """``url`` with any ``user:password@`` dropped from its host.
+
+    ``show()`` puts the server URL in markup a notebook saves and people
+    share, and ``__repr__`` prints it. A password typed into ``server=`` has
+    no business in either.
+    """
+    parsed = urlparse(url)
+    if "@" not in parsed.netloc:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = "[{0}]".format(host)
+    if parsed.port is not None:
+        host = "{0}:{1}".format(host, parsed.port)
+    return urlunparse((parsed.scheme, host, "", "", "", ""))
+
+
+def _url_eid(eid):
+    """An env id as the server keys it, for building a dashboard URL.
+
+    ``escape_eid`` is the server's own choke point for this, but it lives in
+    ``visdom.utils.server_utils`` and the client deliberately does not import
+    the server side; ``Visdom.__init__`` inlines the same replacements for
+    ``self.env`` for the same reason. Whitespace is stripped here because the
+    server strips it too, so ``"run 7 "`` is keyed -- and routed -- as
+    ``"run 7"``.
+    """
+    return (
+        eid.strip()
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace("\n", "-")
+        .replace("\r", "-")
+    )
+
+
+def _embed_size(value):
+    """An iframe dimension as a CSS length.
+
+    A number is pixels, matching the ``height=600`` default, and has to be
+    finite and positive; a string is the CSS the caller wants, such as
+    ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these end up in a ``style`` attribute, and a
+    second declaration smuggled in after a semicolon would be styling the
+    notebook rather than sizing the frame.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Number):
+        text = str(value).strip()
+        if not text or ";" in text:
+            raise ValueError(
+                "iframe dimensions must be a CSS length, got {0!r}".format(value)
+            )
+        return text
+    if not math.isfinite(value):
+        # nan and inf are Numbers that survive the comparison below -- nan
+        # fails every comparison, inf passes -- and would format into a
+        # 'nanpx' / 'infpx' length the browser drops on the floor.
+        raise ValueError("iframe dimensions must be finite, got {0!r}".format(value))
+    if value <= 0:
+        raise ValueError("iframe dimensions must be positive, got {0!r}".format(value))
+    if isinstance(value, numbers.Integral):
+        return "{0}px".format(int(value))
+    return "{0}px".format(value)
+
+
+class _NotebookEmbed:
+    """A dashboard URL that renders as an iframe in a notebook cell.
+
+    Jupyter, VS Code and every other notebook frontend call ``_repr_html_``
+    when the displayed object has one, so nothing here imports IPython. A
+    terminal has
+    no such hook and falls back to ``__repr__``, which is the URL itself rather
+    than a wall of markup.
+    """
+
+    def __init__(self, url, height=600, width="100%", note=None):
+        self.url = url
+        # Normalized up front so a bad dimension raises from the show() call
+        # that passed it, rather than later from whatever displays the result.
+        self.height = _embed_size(height)
+        self.width = _embed_size(width)
+        self.note = note
+
+    def __repr__(self):
+        return self.note if self.url is None else self.url
+
+    def _repr_html_(self):
+        if self.url is None:
+            return "<p>{0}</p>".format(html.escape(self.note))
+        # The sizes go in the style, not in width=/height=: the HTML attributes
+        # are a legacy length that reads '40vh' as 40 pixels and drops the unit.
+        style = "width:{0};height:{1};border:0".format(self.width, self.height)
+        return '<iframe src="{0}" style="{1}" frameborder="0"></iframe>'.format(
+            html.escape(self.url, quote=True), html.escape(style, quote=True)
+        )
 
 
 class Visdom(object):
@@ -969,6 +1230,8 @@ class Visdom(object):
         self.log_to_filename = log_to_filename
         self.offline = offline
         self.use_preflight_checks = use_preflight_checks
+        # Optional hook used by tracked clients to capture replay messages.
+        self._on_send = None
         self._session = None
         self._pid = os.getpid()
         self._session_lock = threading.Lock()
@@ -1457,6 +1720,9 @@ class Visdom(object):
         if not from_log:
             self._log(msg, endpoint)
 
+        if self._on_send is not None:
+            self._on_send(msg, endpoint)
+
         if self.offline:
             # If offline, don't even try to post
             return msg["win"] if "win" in msg else True
@@ -1582,6 +1848,12 @@ class Visdom(object):
             raise TypeError("params must be a dict of {name: value}")
         if tags is not None and not isinstance(tags, dict):
             raise TypeError("tags must be a dict of {name: value}")
+        if params is not None:
+            params = {
+                k: _plain_scalar(v, "param {!r}".format(k)) for k, v in params.items()
+            }
+        if tags is not None:
+            tags = {k: _plain_scalar(v, "tag {!r}".format(k)) for k, v in tags.items()}
         return self._experiment_send(
             {
                 "action": "log",
@@ -1598,10 +1870,15 @@ class Visdom(object):
 
         `metrics` is a dict of `{name: value}` recorded at an optional training
         `step`; the experiment is created automatically if it does not exist yet.
+        Values and `step` may be one-element torch tensors or numpy values.
         Returns the updated experiment as a dict.
         """
         if not isinstance(metrics, dict) or not metrics:
             raise TypeError("metrics must be a non-empty dict of {name: value}")
+        metrics = {
+            k: _plain_scalar(v, "metric {!r}".format(k)) for k, v in metrics.items()
+        }
+        step = _plain_scalar(step, "step")
         return self._experiment_send(
             {"action": "metrics", "metrics": metrics, "step": step}, env
         )
@@ -1932,13 +2209,18 @@ class Visdom(object):
         return result
 
     def delete_envs(self, env_list):
-        """This function deletes a list of environments."""
+        """Delete a list of environments.
+
+        Validate all environment ID types before sending any delete request.
+        """
         if not isinstance(env_list, list):
             raise TypeError("env_list must be a list of strings")
-        responses = []
+        env_list = tuple(env_list)
         for env in env_list:
             if not isinstance(env, str):
                 raise TypeError(f"Environment ID must be a string, got {type(env)}")
+        responses = []
+        for env in env_list:
             responses.append(self.delete_env(env))
         return responses
 
@@ -2057,16 +2339,132 @@ class Visdom(object):
             endpoint, msg = json.loads(entry)
             self._send(msg, endpoint, from_log=True)
 
+    def restore_run(self, json_path, env=None, delay=None):
+        """Replay plots from a run recorded with ``record_data=True``.
+
+        ``json_path`` names the run's metadata file; its sibling
+        ``.events.jsonl`` file must also exist. Plots are sent in order to
+        ``env`` (or the recorded environment by default). Set ``delay`` to
+        wait between calls.
+
+        Returns a summary with the run details and replay results. Raises
+        ``RunRestoreError`` if the files contain no replayable calls and
+        ``ValueError`` if ``delay`` is invalid.
+        """
+        from visdom.tracking.restore import restore_run
+
+        return restore_run(json_path, self, env=env, delay=delay)
+
+    # Notebooks
+
+    def _dashboard_url(self, env=None):
+        """The browser URL for one of this server's environments.
+
+        ``env`` defaults to this client's own environment, as it does
+        everywhere else in the API. The server renders the dashboard at
+        ``/env/<eid>`` as well as at its root, so the URL deep-links straight
+        to that environment.
+        """
+        base = "{0}:{1}{2}".format(
+            _without_userinfo(self.server), self.port, self.base_url
+        )
+        eid = _url_eid(self.env if env is None else env)
+        return "{0}/env/{1}".format(base, quote(eid, safe=""))
+
+    def _repr_html_(self):
+        return self.show()._repr_html_()
+
+    def show(self, env=None, height=600, width="100%"):
+        """Embed the dashboard in a notebook cell.
+
+        Returns an object that renders as an iframe pointing at this client's
+        server, so displaying it in Jupyter or VS Code shows the live
+        dashboard where the plotting code is. A bare ``vis`` in a cell does
+        the same thing, by way of ``_repr_html_``.
+
+        Args:
+            env : str, optional
+                Environment to open; defaults to this client's own.
+            height : number or str, optional
+                Iframe height. A number is pixels; a string is a CSS length
+                such as ``"40vh"``. Both are applied as CSS.
+            width : number or str, optional
+                Iframe width. Defaults to the full cell width.
+
+        Nothing here imports IPython -- a notebook calls ``_repr_html_``
+        itself -- so this works without any extra dependency. Outside a
+        notebook the object prints the URL instead.
+
+        The environment has to exist on the server, which plotting into it is
+        what does: the dashboard answers ``404`` for an env it has never seen,
+        and that is what the frame would show.
+
+        The URL is built from this client's own ``server``, ``port`` and
+        ``base_url``, so it has to be an address the *browser* can reach --
+        which is the kernel's own machine when the notebook runs where you
+        are. A kernel somewhere else (a remote host, or a hosted notebook
+        such as Colab or Kaggle) serves its frontend from another origin, so
+        ``localhost`` there names the browser's machine and the frame stays
+        blank; that needs a port forward or a reverse proxy, and the client
+        pointed at that address.
+
+        Three things the embed cannot do anything about: a server started with
+        ``-enable_login`` serves the login form inside the frame, a JupyterLab
+        reached over HTTPS blocks a plain-HTTP frame to another port, and a
+        workspace-scoped client gets the server's default view because a
+        browser frame cannot send the header that selects a workspace.
+        """
+        if self.offline:
+            return _NotebookEmbed(
+                None,
+                height,
+                width,
+                note=(
+                    "This Visdom client is offline, so there is no server to "
+                    "embed. Point a client at a running server to see its "
+                    "dashboard here."
+                ),
+            )
+        if self.workspace:
+            logger.warning(
+                "This client is scoped to workspace %r, but a browser frame "
+                "cannot carry the X-Visdom-Workspace header that scoping "
+                "needs. The embedded dashboard shows the server's default "
+                "view, not this workspace.",
+                self.workspace,
+            )
+        return _NotebookEmbed(self._dashboard_url(env), height, width)
+
     # Content
 
     def text(self, text, win=None, env=None, opts=None, append=False):
         """
-        This function prints text in a box. It takes as input an `text` string.
+        This function prints text in a box. ``text`` is a string, or a value
+        that can be rendered as one: bytes, bytearray and a byte-typed
+        one-dimensional memoryview are decoded as UTF-8 and everything else
+        goes through ``str()``, so a numpy array or any other repr-able
+        object is shown as its ``str(...)`` form instead of a cryptic
+        ``Object of type ... is not JSON serializable`` from the JSON encoder.
+        A memoryview over anything but bytes (an int64 array, a 2-D view) has
+        no text to decode, so it raises ``TypeError`` rather than printing
+        raw memory.
         No specific `opts` are currently supported.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        if isinstance(text, memoryview) and (
+            text.ndim != 1 or text.format not in ("B", "b", "c")
+        ):
+            raise TypeError(
+                "text() can only decode a one-dimensional byte memoryview; "
+                "got a memoryview with format %r and %d dimension(s)"
+                % (text.format, text.ndim)
+            )
+        if isinstance(text, (bytes, bytearray, memoryview)):
+            text = bytes(text).decode("utf-8", errors="replace")
+        elif not isinstance(text, str):
+            text = str(text)
         data = [{"content": text, "type": "text"}]
 
         if append:
@@ -2132,10 +2530,10 @@ class Visdom(object):
     def svg(self, svgstr=None, svgfile=None, win=None, env=None, opts=None):
         """
         This function draws an SVG object. It takes as input an SVG string or
-        the name of an SVG file. The function does not support any
-        plot-specific `opts`.
+        the name or `pathlib.Path` of an SVG file (`os.PathLike` supported).
+        The function does not support any plot-specific `opts`.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -2154,7 +2552,7 @@ class Visdom(object):
         is resized with the pane. You need `beautifulsoup4` and `lxml`
         packages installed to use this option.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -2209,8 +2607,10 @@ class Visdom(object):
         Args:
             figure: A Plotly Figure object (e.g. from plotly.graph_objects or
                 make_subplots).
-            filepath: Path for the output file (e.g. "plot.png", "figure.svg").
-                The format is inferred from the extension (png, svg, pdf, etc.).
+            filepath: Path for the output file (e.g. "plot.png", "figure.svg"),
+                or a `pathlib.Path` / `os.PathLike` / `bytes` value. The format
+                is inferred from the extension (png, svg, pdf, etc.). File-like
+                objects are forwarded to Plotly untouched.
             **kwargs: Optional arguments passed to Plotly's write_image (e.g.
                 width, height, scale).
 
@@ -2227,6 +2627,8 @@ class Visdom(object):
                 "Plotly must be installed to save Plotly figures. "
                 "Install with: pip install plotly"
             )
+        if isinstance(filepath, (os.PathLike, bytes)):
+            filepath = os.fsdecode(filepath)
         try:
             figure.write_image(filepath, **kwargs)
         except ValueError as e:
@@ -2244,7 +2646,8 @@ class Visdom(object):
         figure's layout.
 
         To save the figure as an image from code (without using the browser
-        download button), pass save_path (e.g. save_path="plot.png"). Optional
+        download button), pass save_path (e.g. save_path="plot.png"; a
+        `pathlib.Path`, `os.PathLike`, or `bytes` is accepted too). Optional
         arguments for Plotly's write_image should be passed via save_kwargs,
         e.g. save_kwargs={"width": 800, "height": 600}. This requires the
         optional 'kaleido' package (pip install kaleido).
@@ -2302,7 +2705,16 @@ class Visdom(object):
             raise RuntimeError("Plotly must be installed to plot Plotly figures")
 
     def _register_embeddings(
-        self, features, labels, points, data_getter, data_type, win, env, opts
+        self,
+        features,
+        labels,
+        points,
+        data_getter,
+        data_type,
+        win,
+        env,
+        opts,
+        label_groups=None,
     ):
         self.win_data[win] = {
             "features": features,
@@ -2313,6 +2725,10 @@ class Visdom(object):
             "env": env,
             "opts": opts,
         }
+
+        if label_groups is None:
+            labels_normalized, _, _ = _normalize_labels(labels)
+            _, label_groups = np.unique(labels_normalized, return_inverse=True)
 
         def embedding_event_handler(event):
             window = event["target"]
@@ -2345,10 +2761,9 @@ class Visdom(object):
                 selection = event["selectedIdxs"]
                 sub_features = np.take(features, selection, axis=0)
                 Y = do_tsne(sub_features)
-                label_set = list(set(labels))
                 points = [
                     {
-                        "group": int(label_set.index(labels[i])),
+                        "group": int(label_groups[i]),
                         "name": "Entity {}".format(i),
                         "position": xy,
                         "label": labels[i],
@@ -2419,9 +2834,10 @@ class Visdom(object):
         Y = do_tsne(features)
 
         labels_normalized, _, _ = _normalize_labels(labels)
+        _, label_groups = np.unique(labels_normalized, return_inverse=True)
         points = [
             {
-                "group": int(labels_normalized[i] - 1),
+                "group": int(label_groups[i]),
                 "name": "Entity {}".format(i),
                 "label": labels[i],
                 "position": xy,
@@ -2448,7 +2864,15 @@ class Visdom(object):
 
         if opts.get("register_embedding_events", True):
             self._register_embeddings(
-                features, labels, points, data_getter, data_type, win, env, opts
+                features,
+                labels,
+                points,
+                data_getter,
+                data_type,
+                win,
+                env,
+                opts,
+                label_groups=label_groups,
             )
         return win
 
@@ -2468,6 +2892,7 @@ class Visdom(object):
 
         - `opts.normalize`: min-max scale float image to [0, 255] (`boolean`; default = `False`)
         - `opts.jpgquality`: quality of the JPEG image (`number` in (0, 100]; default = `None` for PNG)
+        - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.caption`: caption below the image (`string`; optional)
         - `opts.store_history`: append to image history pane (`boolean`)
         """
@@ -2475,14 +2900,21 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if np.issubdtype(img.dtype, np.floating):
-            finite = img[np.isfinite(img)]
-            if finite.size > 0:
-                img_min, img_max = float(finite.min()), float(finite.max())
+            finite_range = _finite_range(img, as_float=False)
+            if finite_range is not None:
+                img_min, img_max = finite_range
             else:
                 img_min, img_max = 0.0, 0.0
             if opts.get("normalize", False):
                 if img_max > img_min:
-                    img = (img - img_min) / (img_max - img_min) * 255.0
+                    with np.errstate(over="ignore"):
+                        span = img_max - img_min
+                    if span > np.finfo(img.dtype).max.item():
+                        scale = max(abs(img_min), abs(img_max))
+                        img = img / scale
+                        img_min, img_max = img_min / scale, img_max / scale
+                        span = img_max - img_min
+                    img = (img - img_min) / span * 255.0
                 else:
                     img = np.zeros_like(img)
             elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
@@ -2529,6 +2961,8 @@ class Visdom(object):
         if jpgquality is not None and nchannels != 4:
             image_type = "jpeg"
             imsave_args["quality"] = jpgquality
+        elif opts.get("compresslevel") is not None:
+            imsave_args["compress_level"] = int(opts["compresslevel"])
 
         im.save(buf, format=image_type.upper(), **imsave_args)
 
@@ -2601,6 +3035,7 @@ class Visdom(object):
         - `opts.colormap`: matplotlib colormap name (`string`; default = `'jet'`)
         - `opts.caption`:  caption below the image (`string`; optional)
         - `opts.jpgquality`: JPEG quality (`number` in (0, 100]; default = PNG)
+        - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.normalize`: min-max scale the base image (`boolean`; default = `False`)
         """
         opts = {} if opts is None else dict(opts)
@@ -2611,14 +3046,21 @@ class Visdom(object):
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
             img = img.astype(np.float64)
         if np.issubdtype(img.dtype, np.floating):
-            finite = img[np.isfinite(img)]
-            if finite.size > 0:
-                img_min, img_max = float(finite.min()), float(finite.max())
+            finite_range = _finite_range(img, as_float=False)
+            if finite_range is not None:
+                img_min, img_max = finite_range
             else:
                 img_min, img_max = 0.0, 0.0
             if opts.get("normalize", False):
                 if img_max > img_min:
-                    img = (img - img_min) / (img_max - img_min) * 255.0
+                    with np.errstate(over="ignore"):
+                        span = img_max - img_min
+                    if span > np.finfo(img.dtype).max.item():
+                        scale = max(abs(img_min), abs(img_max))
+                        img = img / scale
+                        img_min, img_max = img_min / scale, img_max / scale
+                        span = img_max - img_min
+                    img = (img - img_min) / span * 255.0
                 else:
                     img = np.zeros_like(img)
             elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
@@ -2656,13 +3098,15 @@ class Visdom(object):
                     heatmap.shape, H, W
                 )
             )
-        heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
-        h_min, h_max = float(heatmap.min()), float(heatmap.max())
-        if h_min < 0.0 or h_max > 1.0:
+        finite = np.isfinite(heatmap)
+        h_min = float(np.min(heatmap, where=finite, initial=np.inf))
+        h_max = float(np.max(heatmap, where=finite, initial=-np.inf))
+        if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0):
             if h_max > h_min:
                 heatmap = (heatmap - h_min) / (h_max - h_min)
             else:
-                heatmap = np.zeros_like(heatmap)
+                heatmap = np.where(finite, 0.0, heatmap)
+        heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
 
         colormap = opts.get("colormap", "jet")
         try:
@@ -2698,6 +3142,8 @@ class Visdom(object):
         if jpgquality is not None:
             image_type = "jpeg"
             imsave_args["quality"] = jpgquality
+        elif opts.get("compresslevel") is not None:
+            imsave_args["compress_level"] = int(opts["compresslevel"])
         im.save(buf, format=image_type.upper(), **imsave_args)
         b64encoded = b64.b64encode(buf.getvalue()).decode("utf-8")
 
@@ -2781,34 +3227,62 @@ class Visdom(object):
         # raised, so drop the offset in that case.
         offset = padding + 1 if padding > 0 else 0
 
-        grid = np.ones([tensor.shape[1], height * ymaps, width * xmaps])
-        k = 0
-        for y in range(ymaps):
-            for x in range(xmaps):
-                if k >= nmaps:
-                    break
-                h_start = y * height + offset
-                h_end = h_start + tensor.shape[2]
-                w_start = x * width + offset
-                w_end = w_start + tensor.shape[3]
-                grid[:, h_start:h_end, w_start:w_end] = tensor[k]
-                k += 1
+        # The grid has always been float64, which `image()` then takes through
+        # its float branch: eight bytes a pixel for what is usually a uint8
+        # batch, plus that branch's full-size temporaries. Staying in uint8 is
+        # only *identical* while that branch does no scaling, and it has two
+        # ways to scale. It rescales whenever the whole grid fits in [0, 1] --
+        # which includes the fill value of 1 itself -- so a uint8 batch holding
+        # nothing above 1 keeps the float grid, and with it the stretch pinned
+        # by `test_images_padding_colour_follows_the_input_dtype`. And
+        # `opts.normalize` asks for the min-max stretch explicitly, which the
+        # branch is the only thing that implements: a uint8 grid never reaches
+        # it, so the option would silently do nothing. Deciding this costs one
+        # C-speed pass over the batch and saves a copy of it at eight times the
+        # width.
+        normalize = opts is not None and opts.get("normalize", False)
+        grid_shape = [tensor.shape[1], height * ymaps, width * xmaps]
+        if tensor.dtype == np.uint8 and tensor.max() > 1 and not normalize:
+            grid = np.ones(grid_shape, dtype=np.uint8)
+        else:
+            grid = np.ones(grid_shape)
+
+        # One strided write per row of cells instead of one per tile: the grid
+        # viewed as (ymaps, xmaps, C, cell height, cell width) addresses every
+        # tile's slot at once, and a view is all of reshape/transpose/slice, so
+        # assigning into it writes straight through to `grid`.
+        cells = grid.reshape(tensor.shape[1], ymaps, height, xmaps, width).transpose(
+            1, 3, 0, 2, 4
+        )
+        slots = cells[
+            ..., offset : offset + tensor.shape[2], offset : offset + tensor.shape[3]
+        ]
+        full_rows = nmaps // xmaps
+        if full_rows:
+            slots[:full_rows] = tensor[: full_rows * xmaps].reshape(
+                full_rows, xmaps, *tensor.shape[1:]
+            )
+        remainder = nmaps - full_rows * xmaps
+        if remainder:
+            slots[full_rows, :remainder] = tensor[full_rows * xmaps :]
 
         return self.image(grid, win, env, opts)
 
     @pytorch_wrap
     def audio(self, tensor=None, audiofile=None, win=None, env=None, opts=None):
         """
-        This function plays audio. It takes as input the filename of the audio
-        file or an `N` tensor containing the waveform (use an `Nx2` matrix for
-        stereo audio). The function does not support any plot-specific `opts`.
+        This function plays audio. It takes as input the filename or `pathlib.Path`
+        of the audio file (`os.PathLike` supported) or an `N` tensor containing the waveform (use an `Nx2` matrix for
+        stereo audio). The `(channels, N)` layout that torchaudio and librosa
+        return (`1xN` or `2xN`) is accepted too. The function does not support
+        any plot-specific `opts`.
 
         The following `opts` are supported:
 
-        - `opts.sample_frequency`: sample frequency (`integer` > 0; default = 44100)
+        - `opts.sample_frequency`: sample frequency of a `tensor` (`integer` > 0, a whole-number float such as `16e3` is accepted; default = 44100). An `audiofile` plays at its own rate, so the value is passed through unchecked.
         - `opts.caption`: caption to display below the player (`string`; optional)
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)  # the caller's dict is left alone
         opts["sample_frequency"] = opts.get("sample_frequency", 44100)
         _title2str(opts)
         _assert_opts(opts)
@@ -2816,31 +3290,45 @@ class Visdom(object):
             tensor is not None or audiofile is not None
         ), "should specify audio tensor or file"
         if tensor is not None:
+            # torchaudio and librosa give (channels, N); scipy writes (N, channels).
+            # (N, 2) already is stereo, so only other shapes are turned around.
+            if tensor.ndim == 2 and tensor.shape[1] != 2:
+                if tensor.shape[0] == 2:
+                    tensor = tensor.T
+                elif 1 in tensor.shape:
+                    tensor = tensor.reshape(-1)
             assert tensor.ndim == 1 or (
                 tensor.ndim == 2 and tensor.shape[1] == 2
-            ), "tensor should be 1D vector or 2D matrix with 2 columns"
+            ), "tensor should be 1D vector or 2D matrix with 2 columns (or 2 rows)"
+            # Checked after the shape, so the channel count is the real one.
+            channels = tensor.shape[1] if tensor.ndim == 2 else 1
+            opts["sample_frequency"] = _audio_sample_rate(
+                opts["sample_frequency"], channels
+            )
 
         if tensor is not None:
             import scipy.io.wavfile  # type: ignore
-            import tempfile
 
-            audiofile = os.path.join(
-                tempfile.gettempdir(), "%s.wav" % next(tempfile._get_candidate_names())
-            )
+            # Non-finite samples (NaN, +/-inf) would make max_val, and the
+            # whole scaled tensor, non-finite. Treat them as silence.
+            tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
             max_val = np.max(np.abs(tensor))
             if max_val == 0:
                 # When all zero tensor, skip normalisation to avoid division by zero
                 tensor = np.zeros_like(tensor, dtype=np.int16)
             else:
                 tensor = np.int16(tensor / max_val * 32767)
-            scipy.io.wavfile.write(audiofile, opts.get("sample_frequency"), tensor)
-
-        extension = audiofile.split(".")[-1].lower()
-        mimetypes = {"wav": "wav", "mp3": "mp3", "ogg": "ogg", "flac": "flac"}
-        mimetype = mimetypes.get(extension)
-        assert mimetype is not None, "unknown audio type: %s" % extension
-
-        bytestr = loadfile(audiofile)
+            with BytesIO() as buffer:
+                scipy.io.wavfile.write(buffer, opts.get("sample_frequency"), tensor)
+                bytestr = buffer.getvalue()
+            mimetype = "wav"
+        else:
+            audiofile = os.fsdecode(audiofile)
+            extension = audiofile.split(".")[-1].lower()
+            mimetypes = {"wav": "wav", "mp3": "mp3", "ogg": "ogg", "flac": "flac"}
+            mimetype = mimetypes.get(extension)
+            assert mimetype is not None, "unknown audio type: %s" % extension
+            bytestr = loadfile(audiofile)
         audiodata = """
             <audio controls>
                 <source type="audio/%s" src="data:audio/%s;base64,%s">
@@ -2900,8 +3388,8 @@ class Visdom(object):
         self, tensor=None, dim="LxHxWxC", videofile=None, win=None, env=None, opts=None
     ):
         """
-        This function plays a video. It takes as input the filename of the video
-        `videofile` or a `LxHxWxC` or `LxCxHxW`-sized `tensor` containing all
+        This function plays a video. It takes as input the filename or `pathlib.Path`
+        of the video `videofile` (`os.PathLike` supported) or a `LxHxWxC` or `LxCxHxW`-sized `tensor` containing all
         the frames of the video as input, as specified in `dim`. The color
         channels must be in BGR order.
 
@@ -2928,6 +3416,7 @@ class Visdom(object):
         ), "should specify video tensor or file"
 
         if tensor is None:
+            videofile = os.fsdecode(videofile)
             extension = videofile.split(".")[-1].lower()
             mimetypes = {"mp4": "mp4", "ogv": "ogg", "avi": "avi", "webm": "webm"}
             mimetype = mimetypes.get(extension)
@@ -3004,6 +3493,7 @@ class Visdom(object):
         An update can omit the legend. To locate an older trace without a metric
         key, pass its unique legend label along with the metric being updated.
         """
+        _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
         metric_items = list(metrics.items())
         assert len(metric_items) > 0, "must provide at least one metric"
@@ -3158,6 +3648,9 @@ class Visdom(object):
         Update data that is all NaN is ignored (can be used for masking update).
         Using `update='append'` will create a plot if it doesn't exist
         and append to the existing plot otherwise.
+        'insert' and 'new' are older names kept for compatibility: they act
+        like 'replace' on the trace in `name`, adding it if it is missing.
+        Any other value raises ValueError.
 
         The following `opts` are supported:
 
@@ -3173,6 +3666,7 @@ class Visdom(object):
         - `opts.aspectratio`      : `{'x', 'y', 'z'}` scale dict, applied when
                                     `aspectmode` is `'manual'`
         """
+        _check_line_update(update)
         metric_names = None
         if opts is not None and _LEARNING_CURVE_METRIC in opts:
             opts = dict(opts)
@@ -3235,7 +3729,9 @@ class Visdom(object):
         if Y is not None:
             Y = np.ravel(Y)
             assert X.shape[0] == Y.shape[0], "sizes of X and Y should match"
-            Y, label_values, K = _normalize_labels(Y)
+            legend = opts.get("legend") if opts else None
+            max_label = len(legend) if isinstance(legend, (list, tuple)) else None
+            Y, label_values, K = _normalize_labels(Y, max_label=max_label)
             labels = np.unique(Y)
             assert (
                 len(labels) == 1 or name is None
@@ -3279,10 +3775,15 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
-        if opts.get("legend"):
-            assert isinstance(opts["legend"], (tuple, list)) and K <= len(
+        if opts.get("legend") is not None:
+            assert isinstance(
+                opts["legend"], (tuple, list)
+            ), "opts.legend must be a list or tuple"
+            assert K <= len(
                 opts["legend"]
-            ), ("largest label should not be greater than size of " "the legends table")
+            ), "largest label should not be greater than size of the legends table"
+        else:
+            opts.pop("legend", None)
 
         data = []
         trace_opts = opts.get("traceopts", {"plotly": {}})["plotly"]
@@ -3295,11 +3796,32 @@ class Visdom(object):
         )
         lc = opts.get("linecolor")
 
-        for k in labels:
-            ind = np.equal(Y, k)
-            if ind.any():
-                if "legend" in opts:
-                    trace_name = opts.get("legend")[k - 1]
+        # Each coordinate column is extracted once here rather than once per
+        # trace, and the points are grouped by label in a single pass: both
+        # used to be redone for every label, so an M-trace plot walked all N
+        # points M times.
+        columns = [X.take(axis, 1) for axis in range(X.shape[1])]
+        if len(labels) == 1:
+            # One trace holding every point, which is what every unlabelled
+            # plot (``line`` included) reduces to. No grouping work at all.
+            runs = [slice(None)]
+            run_lengths = [X.shape[0]]
+        else:
+            # ``labels`` is ``np.unique(Y)``, so it is sorted and covers every
+            # value in ``Y``: one stable argsort lays the points out in
+            # contiguous per-label runs, in their original order, and the left
+            # boundaries alone partition it.
+            grouped = np.argsort(Y, kind="stable")
+            bounds = np.searchsorted(Y[grouped], labels, side="left").tolist()
+            bounds.append(X.shape[0])
+            runs = [grouped[bounds[i] : bounds[i + 1]] for i in range(len(labels))]
+            run_lengths = [len(run) for run in runs]
+
+        for position, k in enumerate(labels):
+            ind = runs[position]
+            if run_lengths[position]:
+                if opts.get("legend") is not None:
+                    trace_name = opts["legend"][k - 1]
                 elif len(labels) == 1 and name is not None:
                     trace_name = name
                 else:
@@ -3311,8 +3833,8 @@ class Visdom(object):
                         trace_name = str(k)
                 use_gl = opts.get("webgl", False)
                 _data = {
-                    "x": X.take(0, 1)[ind].tolist(),
-                    "y": X.take(1, 1)[ind].tolist(),
+                    "x": columns[0][ind].tolist(),
+                    "y": columns[1][ind].tolist(),
                     "name": trace_name,
                     "type": (
                         "scatter3d" if is3d else ("scattergl" if use_gl else "scatter")
@@ -3342,7 +3864,7 @@ class Visdom(object):
                     _data["fill"] = "tonexty"
 
                 if is3d:
-                    _data["z"] = X.take(2, 1)[ind].tolist()
+                    _data["z"] = columns[2][ind].tolist()
 
                 if trace_name in trace_opts:
                     # Normalized here rather than over the finished trace below:
@@ -3439,6 +3961,8 @@ class Visdom(object):
         to plot. It also takes an optional `X` tensor that specifies the
         corresponding x-axis values; `X` can be an `N` tensor (in which case all
         lines will share the same x-axis values) or have the same size as `Y`.
+        An `N x 1` column vector is accepted wherever an `N` tensor is, for
+        `X`, `Y` and `Z`.
 
         For 3D line plots, an optional `Z` tensor can be provided with the same
         size as `Y` (or as an `N` tensor shared across lines). When `Z` is
@@ -3451,6 +3975,9 @@ class Visdom(object):
         Update data that is all NaN is ignored (can be used for masking update).
         Using `update='append'` will create a plot if it doesn't exist
         and append to the existing plot otherwise.
+        'insert' and 'new' are older names kept for compatibility: they act
+        like 'replace' on the trace in `name`, adding it if it is missing.
+        Any other value raises ValueError.
 
         The following `opts` are supported:
 
@@ -3468,6 +3995,7 @@ class Visdom(object):
         If `update` is specified, the figure will be updated without
         creating a new plot -- this can be used for efficient updating.
         """
+        _check_line_update(update)
         if update is not None:
             if update == "remove":
                 return self.scatter(
@@ -3492,12 +4020,20 @@ class Visdom(object):
         if Z is not None:
             assert Z.ndim == 1 or Z.ndim == 2, "Z should have 1 or 2 dim"
 
+        # An ``np.matrix`` is always 2D, and ``ravel`` on one keeps it 2D, so
+        # convert to plain arrays before anything below flattens or stacks.
+        Y = np.asarray(Y)
+        if X is not None:
+            X = np.asarray(X)
+        if Z is not None:
+            Z = np.asarray(Z)
+
         if Y.ndim == 2 and Y.shape[1] == 1:
             Y = Y.ravel()
-            if X is not None and X.ndim == 2 and X.shape[1] == 1:
-                X = X.ravel()
-            if Z is not None and Z.ndim == 2 and Z.shape[1] == 1:
-                Z = Z.ravel()
+        if X is not None and X.ndim == 2 and X.shape[1] == 1:
+            X = X.ravel()
+        if Z is not None and Z.ndim == 2 and Z.shape[1] == 1:
+            Z = Z.ravel()
 
         if X is not None:
             assert X.ndim == 1 or X.ndim == 2, "X should have 1 or 2 dim"
@@ -3858,6 +4394,9 @@ class Visdom(object):
         if update:
             data_to_send["append"] = is_appending
             data_to_send["updateDir"] = update
+            if is_appending:
+                # Used only when the append creates a missing window.
+                data_to_send["layout_create"] = _opts2layout(opts)
             endpoint = "update"
 
         return self._send(data_to_send, endpoint=endpoint)
@@ -3945,15 +4484,15 @@ class Visdom(object):
 
         raw_cm = cm.copy()
         if normalize == "true":
-            row_sums = cm.sum(axis=1, keepdims=True).astype(float)
+            row_sums = cm.sum(axis=1, keepdims=True, dtype=float)
             row_sums[row_sums == 0] = 1
             cm = cm.astype(float) / row_sums
         elif normalize == "pred":
-            col_sums = cm.sum(axis=0, keepdims=True).astype(float)
+            col_sums = cm.sum(axis=0, keepdims=True, dtype=float)
             col_sums[col_sums == 0] = 1
             cm = cm.astype(float) / col_sums
         elif normalize == "all":
-            total = float(cm.sum())
+            total = float(cm.sum(dtype=float))
             if total == 0:
                 warnings.warn(
                     "confusion matrix sum is zero; normalized values will be zero",
@@ -3987,7 +4526,7 @@ class Visdom(object):
         annotations = []
         max_val = float(cm.max()) if cm.size > 0 else 1.0
         threshold = max_val / 2.0
-        raw_total = float(raw_cm.sum())
+        raw_total = float(raw_cm.sum(dtype=float))
         raw_is_integer = np.issubdtype(raw_cm.dtype, np.integer)
 
         for i in range(cm.shape[0]):
@@ -4004,7 +4543,7 @@ class Visdom(object):
                     if normalize is not None:
                         parts.append("{:.1%}".format(cell_val))
                     else:
-                        pct = raw_cm[i, j] / raw_total if raw_total > 0 else 0
+                        pct = float(raw_cm[i, j]) / raw_total if raw_total > 0 else 0
                         parts.append("{:.1%}".format(pct))
                 text = "<br>".join(parts) if parts else ""
 
@@ -4058,31 +4597,49 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
+        opts = {} if opts is None else opts
+        legend = opts.get("legend")
+        rownames = opts.get("rownames")
+        if Y is not None:
+            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            assert Y.ndim == 1, "Y should be one-dimensional"
+
         X = np.asarray(X)
-        if X.ndim != 2 or opts is None or opts.get("legend") is None:
+        # A single x-axis position or label identifies one group of bars.
+        single_group = (
+            X.ndim == 2
+            and X.shape[0] == 1
+            and (
+                (Y is not None and len(Y) == 1)
+                or (rownames is not None and len(rownames) == 1)
+            )
+        )
+        if X.ndim != 2 or (legend is None and not single_group):
             X = np.atleast_1d(np.squeeze(X))
-        elif X.shape[1] == 1 and X.shape[0] > 1 and len(opts["legend"]) == X.shape[0]:
+        elif (
+            legend is not None
+            and X.shape[1] == 1
+            and X.shape[0] > 1
+            and len(legend) == X.shape[0]
+        ):
             # A label per row retains the legacy column-vector series layout.
             X = X[:, 0]
 
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
-            if opts is not None and opts.get("legend") is not None:
+            if legend is not None:
                 X = X[None, :]
                 assert (
-                    opts.get("rownames") is None
+                    rownames is None
                 ), "both rownames and legend cannot be specified \
                     for one-dimensional X values"
             else:
                 X = X[:, None]
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
-            assert Y.ndim == 1, "Y should be one-dimensional"
             assert len(X) == len(Y), "sizes of X and Y should match"
         else:
             Y = np.arange(1, len(X) + 1)
 
-        opts = {} if opts is None else opts
         opts["stacked"] = opts.get("stacked", False)
 
         _title2str(opts)
@@ -4098,11 +4655,12 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns in X"
 
+        positions = Y.tolist() if rownames is None else rownames
         data = []
         for k in range(X.shape[1]):
             _data = {
                 "y": X.take(k, 1).tolist(),
-                "x": opts.get("rownames", Y.tolist()),
+                "x": positions,
                 "type": "bar",
             }
             if opts.get("legend"):
@@ -4138,9 +4696,9 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
-        finite = X[np.isfinite(X)]
-        if finite.size > 0:
-            minx, maxx = float(finite.min()), float(finite.max())
+        finite_range = _finite_range(X)
+        if finite_range is not None:
+            minx, maxx = finite_range
         else:
             minx, maxx = 0.0, 1.0
         bins = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))[0]
@@ -4213,7 +4771,22 @@ class Visdom(object):
         - `opts.legend`: labels for each of the columns in `X`
         """
 
-        X = np.atleast_1d(np.squeeze(X))
+        # np.ma.asarray, not np.asarray: a masked array's mask marks entries
+        # the caller wants excluded from a box's observations, and plain
+        # np.asarray silently drops it.
+        X = np.ma.asarray(X)
+        if X.size == 1:
+            # A single value -- a bare scalar, or a shape that's entirely
+            # singleton like (1, 1, 1) -- stays one series with one
+            # observation no matter how many dimensions it arrived in: with
+            # only one value there's no row/column split left to be
+            # ambiguous about. Anything else with more than two dimensions
+            # is rejected outright below, rather than squeezed, since which
+            # axis means "boxes" and which means "observations" would then
+            # depend on which ones happened to be 1 -- e.g. (1, 3, 1) and
+            # (3, 1, 1) hold the same three values but would silently
+            # disagree on the number and meaning of the resulting boxes.
+            X = X.reshape(1)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
             X = X[:, None]
@@ -4229,8 +4802,13 @@ class Visdom(object):
 
         data = []
         for k in range(X.shape[1]):
+            column = X.take(k, 1)
             _data = {
-                "y": X.take(k, 1).tolist(),
+                "y": (
+                    column.compressed().tolist()
+                    if np.ma.is_masked(column)
+                    else column.tolist()
+                ),
                 "type": "box",
             }
             if opts.get("legend"):
@@ -4263,6 +4841,9 @@ class Visdom(object):
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
+
+        Contours keep Plotly's automatic color domain unless either color limit
+        is supplied. A missing explicit limit then defaults to the data bound.
         """
 
         X = np.asarray(X)
@@ -4273,22 +4854,29 @@ class Visdom(object):
             "Only singleton dimensions are removed — pass a 2D matrix." % X.ndim
         )
 
-        opts = {} if opts is None else opts
-        opts["xmin"] = float(opts.get("xmin", np.nanmin(X)))
-        opts["xmax"] = float(opts.get("xmax", np.nanmax(X)))
+        opts = {} if opts is None else opts.copy()
+        explicit_bounds = "xmin" in opts or "xmax" in opts
+        if stype == "surface" or explicit_bounds:
+            opts["xmin"] = float(opts["xmin"] if "xmin" in opts else np.nanmin(X))
+            opts["xmax"] = float(opts["xmax"] if "xmax" in opts else np.nanmax(X))
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
 
+        lower_bound, upper_bound = (
+            ("zmin", "zmax") if stype == "contour" else ("cmin", "cmax")
+        )
         data = [
             {
                 "z": X.tolist(),
-                "cmin": opts["xmin"],
-                "cmax": opts["xmax"],
                 "type": stype,
                 "colorscale": opts["colormap"],
             }
         ]
+
+        if stype == "surface" or explicit_bounds:
+            data[0][lower_bound] = opts["xmin"]
+            data[0][upper_bound] = opts["xmax"]
 
         return self._send(
             {
@@ -4329,8 +4917,8 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
-        - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
-        - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
+        - `opts.xmin`    : clip minimum value (`number`; default = automatic color domain)
+        - `opts.xmax`    : clip maximum value (`number`; default = automatic color domain)
         """
 
         return self._surface(X=X, stype="contour", opts=opts, win=win, env=env)
@@ -4377,7 +4965,7 @@ class Visdom(object):
                 and opts["normalize"] > 0
                 and np.isfinite(opts["normalize"])
             ), "opts.normalize should be a finite positive number"
-            magnitude = np.sqrt(np.add(np.multiply(X, X), np.multiply(Y, Y)))
+            magnitude = np.hypot(X, Y, dtype=np.result_type(X, Y, np.float64))
             finite_mask = np.isfinite(magnitude)
 
             if not np.any(finite_mask):
@@ -4394,18 +4982,24 @@ class Visdom(object):
                         RuntimeWarning,
                     )
                 else:
-                    scale = max_mag / opts["normalize"]
-
-                    if scale <= 0 or not np.isfinite(scale):
-                        warnings.warn(
-                            "Skipping quiver normalization: invalid scale computed",
-                            RuntimeWarning,
-                        )
-                    else:
-                        X = np.where(np.isfinite(X), X, np.nan)
-                        Y = np.where(np.isfinite(Y), Y, np.nan)
+                    with np.errstate(over="ignore", under="ignore"):
+                        scale = max_mag / opts["normalize"]
+                    nonzero_vectors = finite_mask & ((X != 0) | (Y != 0))
+                    X = np.where(np.isfinite(X), X, np.nan)
+                    Y = np.where(np.isfinite(Y), Y, np.nan)
+                    if scale >= np.finfo(magnitude.dtype).tiny and np.isfinite(scale):
+                        # Avoid losing tiny components with a normal scale.
                         X = X / scale
                         Y = Y / scale
+                    else:
+                        X = (X / max_mag) * opts["normalize"]
+                        Y = (Y / max_mag) * opts["normalize"]
+                    if np.any(nonzero_vectors & (X == 0) & (Y == 0)):
+                        warnings.warn(
+                            "Quiver normalization underflow: nonzero vectors became zero",
+                            RuntimeWarning,
+                            stacklevel=3,
+                        )
 
         # interleave X and Y with copies / NaNs to get lines:
         nans = np.full((X.shape[0], X.shape[1]), np.nan).flatten()
@@ -4831,13 +5425,20 @@ class Visdom(object):
         Y2 = np.asarray(Y2)
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
+        if X.ndim == 2 and X.shape[1] == 1:
+            # The shapes match, so all three are column vectors holding one
+            # value per row, which the ``float(value)`` loop this replaced
+            # flattened implicitly. Every other 2-D shape still fails the
+            # assertion below.
+            X, Y1, Y2 = X.reshape(-1), Y1.reshape(-1), Y2.reshape(-1)
+        assert X.ndim == 1, "values of X should be one-dimensional"
         if opts is None:
             opts = {}
             opts["height"] = 300
             opts["width"] = 500
-        X = [float(value) for value in X]
-        Y1 = [float(value) for value in Y1]
-        Y2 = [float(value) for value in Y2]
+        X = X.astype(float).tolist()
+        Y1 = Y1.astype(float).tolist()
+        Y2 = Y2.astype(float).tolist()
         trace1 = {
             "x": X,
             "y": Y1,
@@ -4926,10 +5527,21 @@ class Visdom(object):
         except ImportError:
             raise RuntimeError("networkx must be installed to plot Graph figures")
 
-        G = nx.Graph()
-        G.add_edges_from(edges)
+        input_edges = list(edges)
+        G = nx.DiGraph() if opts.get("directed", False) else nx.Graph()
+        G.add_edges_from(input_edges)
         node_data = list(G.nodes())
         link_data = list(G.edges())
+        if opts.get("directed", False):
+            link_data = list(dict.fromkeys(tuple(edge[:2]) for edge in input_edges))
+        else:
+            link_data = []
+            seen = set()
+            for edge in input_edges:
+                key = frozenset(edge[:2])
+                if key not in seen:
+                    seen.add(key)
+                    link_data.append(tuple(edge[:2]))
         node_data.sort()
         if edgeLabels is not None:
             assert len(edgeLabels) == len(
@@ -5018,7 +5630,7 @@ class Visdom(object):
                                    descending (requires `Y`)
         - `opts.title`:            plot title
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 

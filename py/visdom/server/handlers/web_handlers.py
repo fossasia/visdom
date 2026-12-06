@@ -13,12 +13,13 @@ necessary, but defers underlying manipulations of the server's data to
 the data_model itself.
 """
 
-import copy
+import asyncio
 import getpass
 import hmac
 import json
 import jsonpatch
 import logging
+import math
 import os
 import uuid
 from collections import OrderedDict
@@ -27,6 +28,7 @@ from collections.abc import Mapping, Sequence
 
 import tornado.escape
 from visdom.utils.shared_utils import (
+    copy_json_data,
     get_rand_id,
     _coerce_image_slider_index,
     _is_missing_value,
@@ -40,6 +42,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     ensure_env_present,
+    hold_envs,
     check_readonly_message,
     reject_readonly,
     extract_eid,
@@ -62,6 +65,8 @@ from visdom.utils.server_utils import (
     forget_closed_panes,
     notify,
     LazyEnvData,
+    check_max_points,
+    trim_plot_points,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
@@ -341,6 +346,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
+        check_max_points(args.get("opts") or {})
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(
@@ -361,6 +367,7 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
+            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -388,11 +395,14 @@ class UpdateHandler(BaseHandler):
         # Shallow copy the packet to dynamically capture changes to top-level keys.
         old_p = p.copy()
 
-        # Deepcopy only the nested structures known to be mutated in-place.
+        # Deep-copy only the nested structures known to be mutated in-place,
+        # and as JSON rather than as arbitrary objects: a pane's content is
+        # what the client posted, so there is nothing in it for
+        # ``copy.deepcopy``'s generality to protect.
         if "content" in p:
-            old_p["content"] = copy.deepcopy(p["content"])
+            old_p["content"] = copy_json_data(p["content"])
         if "old_content" in p:
-            old_p["old_content"] = copy.deepcopy(p["old_content"])
+            old_p["old_content"] = copy_json_data(p["old_content"])
 
         p = UpdateHandler.update(
             p,
@@ -411,6 +421,7 @@ class UpdateHandler(BaseHandler):
         # a version on a patch that carries no change and rerolls ``contentID``
         # to make the frontend redraw the pane it already has. Leave both alone
         # and hand back an empty patch, which ``wrap_func`` declines to send.
+        trim_plot_points(p)
         if p == old_p:
             return p, []
 
@@ -1026,7 +1037,8 @@ class CloseHandler(BaseHandler):
         panes = [(key, p_data) for key, p_data in closed if p_data is not None]
         if panes:
             try:
-                await push_deleted_many_off_loop(handler, eid, panes)
+                with hold_envs(handler, [eid]):
+                    await push_deleted_many_off_loop(handler, eid, panes)
             except BaseException:
                 # ``BaseException`` because a cancelled request loses the panes
                 # exactly as a failed write does: the await is where the close
@@ -1176,9 +1188,8 @@ class ForkEnvHandler(BaseHandler):
         # env it was forked from held. The copy also carries the source env's
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
-        source = handler.state[prev_eid]
-        await ensure_env_loaded(handler, prev_eid)
-        if handler.state.get(prev_eid) is not source:
+        source = await ensure_env_loaded(handler, prev_eid)
+        if source is None:
             # the source was deleted while it was being read off the worker,
             # so answer as though it had never been there -- indexing it here
             # would raise, and forking whatever replaced it is not what was
@@ -1224,7 +1235,8 @@ class EnvHandler(BaseHandler):
             if sid in self.subs:
                 eid = escape_eid(args)
                 try:
-                    undo_count = await warm_env(self, eid)
+                    with hold_envs(self, [eid]):
+                        undo_count = await warm_env(self, eid)
                     load_env(
                         self.state,
                         eid,
@@ -1242,11 +1254,11 @@ class EnvHandler(BaseHandler):
                     )
                     return
         if "eid" in msg_args:
-            if self.readonly:
-                reject_readonly(self)
-                return
             eid = escape_eid(msg_args["eid"])
             if eid not in self.state:
+                if self.readonly:
+                    reject_readonly(self)
+                    return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
 
@@ -1300,16 +1312,17 @@ class CompareHandler(BaseHandler):
                 # comparison reads every named env in full, and reads it from
                 # state -- so each one is brought into memory here, where the
                 # read costs a worker thread rather than the loop.
-                for eid in eids:
-                    await ensure_env_present(self, eid)
-                compare_envs(
-                    self.state,
-                    eids,
-                    self.subs[sid],
-                    self.storage,
-                    show_all=show_all,
-                    warmed=True,
-                )
+                with hold_envs(self, eids):
+                    for eid in eids:
+                        await ensure_env_present(self, eid)
+                    compare_envs(
+                        self.state,
+                        eids,
+                        self.subs[sid],
+                        self.storage,
+                        show_all=show_all,
+                        warmed=True,
+                    )
             except ValueError:
                 notify(
                     self,
@@ -1399,10 +1412,12 @@ class DataHandler(BaseHandler):
                 if "win" in args and args["win"] is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
                     return
+                # Keep eid out of reason: status reason must be ASCII-safe,
+                # and eids are free-form unicode
                 raise tornado.web.HTTPError(
-                    404, reason=f"environment '{eid}' not found"
+                    404,
+                    reason="environment not found",
                 )
-
             if "win" in args and args["win"] is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
@@ -2401,3 +2416,109 @@ class EvictHandler(InternalHandler):
 
         closed = evict(slug, reason) if reason else evict(slug)
         self.write({"workspace_slug": slug, "closed": closed})
+
+
+class RetireHandler(InternalHandler):
+    """Removes the environments a workspace's plan no longer keeps.
+
+    The gateway decides who is due and how far back their plan reaches, because
+    it is the one holding plans and workspaces. This end only knows how to find
+    a workspace's aged environments and remove them properly, which is why the
+    retention window arrives in the request rather than being configured here.
+
+    Internal, like the other underscore endpoints. It names a workspace and
+    deletes work inside it, so it is served on the internal port only, to a
+    request signed with an admin key.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    async def post(self):
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return
+
+        workspace_id = (str(payload.get("workspace_id") or "")).strip()
+        if not workspace_id:
+            self.set_status(400)
+            self.write({"error": "workspace_id is required"})
+            return
+
+        older_than_days = payload.get("older_than_days")
+        try:
+            older_than_days = float(older_than_days)
+        except (TypeError, ValueError):
+            self.set_status(400)
+            self.write({"error": "older_than_days must be a number"})
+            return
+        if not math.isfinite(older_than_days) or older_than_days <= 0:
+            self.set_status(400)
+            self.write({"error": "older_than_days must be greater than zero"})
+            return
+
+        retire = getattr(self._app, "retire_workspace_off_loop", None)
+        if retire is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        try:
+            answer = await retire(
+                workspace_id,
+                older_than_days,
+                dry_run=bool(payload.get("dry_run", True)),
+            )
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "invalid workspace id"})
+            return
+        self.write(answer)
+
+
+class DropHandler(InternalHandler):
+    """Removes a whole workspace from this instance, files included.
+
+    Called by the gateway once a workspace's rows are gone for good: emptied
+    from the trash, or taken with a deleted account. Internal like the other
+    underscore endpoints: served on the internal port only, to a request signed
+    with an admin key.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    async def post(self):
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return
+
+        drop = getattr(self._app, "drop_workspace", None)
+        if drop is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        try:
+            answer, pending = drop(payload.get("workspace_id"))
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "workspace_id is not a workspace id"})
+            return
+
+        freed = await asyncio.wrap_future(pending)
+        answer["removed"] = freed is not None
+        answer["bytes"] = freed or 0
+        self.write(answer)
