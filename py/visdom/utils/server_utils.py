@@ -14,7 +14,7 @@ At the moment, this just inherited all of the floating functions
 in the previous server.py class.
 """
 
-import copy
+import contextlib
 import functools
 import hashlib
 import html
@@ -22,9 +22,12 @@ import json
 import logging
 import os
 import errno
+import time
 from collections import OrderedDict
 
+import tornado.escape
 import tornado.ioloop
+import tornado.web
 
 MAX_ENV_NAME_LEN = 25
 from collections.abc import Mapping, Sequence
@@ -37,6 +40,7 @@ from visdom.server.defaults import (
 )
 from visdom.utils.shared_utils import (
     warn_once,
+    copy_json_data,
     get_rand_id,
     get_new_window_id,
     NanSafeEncoder,
@@ -165,18 +169,87 @@ def hash_password_off_loop(password, salt):
 # ------- File management helpers ----- #
 
 
+class AccessTrackingDict(dict):
+    """The server's ``state`` mapping, remembering when each env was last used.
+
+    Idle eviction has to tell an env nobody asks for from one that is merely
+    not being written to, and a plain-dict env cannot say when it was read.
+    Lookups and assignments through ``state[eid]`` / ``state.get(eid)`` stamp
+    ``accessed``; iteration and ``items()`` do not, so a sweep does not keep
+    what it is looking at alive. Building one from an existing mapping stamps
+    nothing: an env nobody has touched since startup has no entry.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.accessed = {}
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        self.accessed[key] = time.monotonic()
+        return value
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.accessed[key] = time.monotonic()
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    # A removed env takes its stamp with it, so ``accessed`` never outgrows the
+    # envs actually held -- whether or not idle eviction is turned on.
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self.accessed.pop(key, None)
+
+    def pop(self, key, *default):
+        self.accessed.pop(key, None)
+        return super().pop(key, *default)
+
+    def popitem(self):
+        key, value = super().popitem()
+        self.accessed.pop(key, None)
+        return key, value
+
+    def clear(self):
+        super().clear()
+        self.accessed.clear()
+
+
 class LazyEnvData(Mapping):
     def __init__(self, store, eid):
         self._store = store
         self._eid = eid
         self._raw_dict = None
+        self.last_access = time.monotonic()
 
     @property
     def is_loaded(self):
         """Whether this environment has been materialized in memory."""
         return self._raw_dict is not None
 
+    @property
+    def resident_data(self):
+        """Peek at materialized data for maintenance without recording a user read."""
+        return self._raw_dict
+
+    def unload(self):
+        """Drop the in-memory copy; the next access reads it from disk again.
+
+        Only safe once the on-disk copy is current -- the caller (see
+        ``ServerState.evict_idle_envs``) checks that.
+        """
+        self._raw_dict = None
+
     def lazy_load_data(self):
+        self.last_access = time.monotonic()
         if self._raw_dict is not None:
             return
         self.prime(self._store.load_env(self._eid))
@@ -188,6 +261,7 @@ class LazyEnvData(Mapping):
         """
         if self._raw_dict is not None:
             return
+        self.last_access = time.monotonic()
 
         try:
             raw = dict(env_data)
@@ -226,12 +300,20 @@ class LazyEnvData(Mapping):
 def snapshot_env(env):
     """Deep-copy one env so a worker thread can serialize it safely.
 
+    The copy is taken here, on the loop, because that is the only place the env
+    is not being written to -- so it is paid every ``save_interval`` or every
+    ``save_threshold`` updates, per environment, for the whole env however
+    little of it changed. ``copy_json_data`` is what keeps that affordable:
+    an env is JSON by construction, and copying it as JSON rather than as
+    arbitrary Python objects is several times less work for an identical
+    result (see :func:`~visdom.utils.shared_utils.copy_json_data`).
+
     Returns ``None`` for a lazy env that was never read: its on-disk copy is
     already current, so there is nothing to write.
     """
     if isinstance(env, LazyEnvData) and not env.is_loaded:
         return None
-    return copy.deepcopy(dict(env))
+    return copy_json_data(dict(env))
 
 
 def snapshot_envs(state, eids):
@@ -257,12 +339,82 @@ def run_on_storage_executor(handler, func, *args):
     )
 
 
+@contextlib.contextmanager
+def hold_envs(handler, eids):
+    """Keep ``eids`` resident for the body of the ``with``.
+
+    Idle eviction skips a held env. For a request that names several envs and
+    yields between reading them: without it, the sweep can drop an env it has
+    already prepared, and the read that follows loads it from disk on the loop.
+    """
+    held = getattr(handler, "held_envs", None)
+    eids = list(eids)
+    if held is None:
+        yield
+        return
+    for eid in eids:
+        held[eid] += 1
+    try:
+        yield
+    finally:
+        for eid in eids:
+            if held.get(eid, 0) > 1:
+                held[eid] -= 1
+            else:
+                held.pop(eid, None)
+
+
+def _hold_unsaved(handler, eids):
+    """Hold ``eids`` resident while a direct write of them is in flight.
+
+    A handler that replaces an env and saves it itself never marks it dirty, so
+    until the write finishes the copy on disk is older than the one in memory.
+    The hold stops idle eviction from reverting it meanwhile. It is not a dirty
+    mark: if the write raises or is cancelled, the hold is dropped and the env
+    is marked dirty properly, so the autosave retries it and settles that mark
+    itself. A write the backend declines -- one with no ``env_path`` to write
+    to -- is not marked, because no retry could ever clear it and the autosave
+    would deep-copy the env on every tick for nothing.
+    """
+    held = getattr(handler, "held_envs", None)
+    dirty = getattr(handler, "dirty_envs", None)
+    if held is None or dirty is None:
+        return lambda future: None
+    eids = list(eids)
+    for eid in eids:
+        held[eid] += 1
+
+    def release(future):
+        failed = future.cancelled() or future.exception() is not None
+        for eid in eids:
+            if held.get(eid, 0) > 1:
+                held[eid] -= 1
+            else:
+                held.pop(eid, None)
+            if failed:
+                dirty[eid] += 1
+
+    return release
+
+
+def _covered_dirty_counts(handler, eids):
+    """Capture dirty counts alongside the snapshot, before submitting its write."""
+    dirty = getattr(handler, "dirty_envs", {})
+    return {eid: dirty[eid] for eid in eids if eid in dirty}
+
+
 def save_env_off_loop(handler, eid):
     """Persist one env off the loop, or ``None`` when there is nothing to write."""
     snapshot = snapshot_env(handler.state[eid])
     if snapshot is None:
         return None
-    return run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    release = _hold_unsaved(handler, [eid])
+    covered = _covered_dirty_counts(handler, [eid])
+    future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    future.add_done_callback(release)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def save_envs_off_loop(handler, eids):
@@ -274,16 +426,26 @@ def save_envs_off_loop(handler, eids):
     save ran inline.
     """
     eids = list(eids)
-    return run_on_storage_executor(
-        handler, handler.storage.save_envs, snapshot_envs(handler.state, eids), eids
+    snapshots = snapshot_envs(handler.state, eids)
+    release = _hold_unsaved(handler, list(snapshots))
+    covered = _covered_dirty_counts(handler, snapshots)
+    future = run_on_storage_executor(
+        handler, handler.storage.save_envs, snapshots, eids
     )
+    future.add_done_callback(release)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def save_all_off_loop(handler):
     """Persist every materialised env off the loop."""
-    return run_on_storage_executor(
-        handler, handler.storage.save_all, snapshot_state(handler.state)
-    )
+    snapshots = snapshot_state(handler.state)
+    covered = _covered_dirty_counts(handler, snapshots)
+    future = run_on_storage_executor(handler, handler.storage.save_all, snapshots)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def load_env_off_loop(handler, eid):
@@ -301,9 +463,52 @@ def purge_env(store, eid):
     store.delete_env(eid)
 
 
+class EnvDeleteWatch:
+    """Records that ``eid`` was deleted while a request was off the loop.
+
+    ``env_is_deleting`` answers for the instant it is asked, and a delete is
+    only in flight until the worker is done with it. A request that reads for
+    longer than the delete takes asks after it has settled and is told
+    nothing: the counter has been dropped, and ``state`` holds no entry to
+    have changed identity either when the env was never materialised. This
+    outlives the delete instead -- once set, it stays set for as long as the
+    holder keeps the watch.
+    """
+
+    __slots__ = ("deleted",)
+
+    def __init__(self, deleted=False):
+        self.deleted = deleted
+
+
+@contextlib.contextmanager
+def watch_env_deletes(handler, eid):
+    """Hold a watch on ``eid`` for the body of the ``with``.
+
+    The watch starts out already tripped when a delete is in flight as it is
+    taken, so the holder does not have to ask separately: a delete running now
+    and a delete that starts later both leave the env gone by the time the
+    holder looks.
+    """
+    watch = EnvDeleteWatch(env_is_deleting(handler, eid))
+    handler.env_delete_watches.setdefault(eid, []).append(watch)
+    try:
+        yield watch
+    finally:
+        watches = handler.env_delete_watches.get(eid)
+        if watches is not None and watch in watches:
+            watches.remove(watch)
+            if not watches:
+                handler.env_delete_watches.pop(eid, None)
+
+
 def _note_env_deleting(handler, eid):
     """Record that a delete of ``eid`` is on its way to disk."""
     handler.deleting_envs[eid] = handler.deleting_envs.get(eid, 0) + 1
+    # tell everyone holding this env off the loop, before the delete settles
+    # and the record above is dropped again.
+    for watch in handler.env_delete_watches.get(eid, ()):
+        watch.deleted = True
 
 
 def _note_env_deleted(handler, eid):
@@ -358,7 +563,7 @@ def delete_env_off_loop(handler, eid):
 
 
 async def ensure_env_loaded(handler, eid):
-    """Materialise a cold lazy env without blocking the loop on the read.
+    """Return the current env, warming it off-loop, or None if gone or replaced.
 
     A delete that lands while the read is on the worker takes the env out of
     ``state`` and its file off disk, so the read answers with nothing at all.
@@ -372,11 +577,13 @@ async def ensure_env_loaded(handler, eid):
     """
     env = handler.state.get(eid)
     if not isinstance(env, LazyEnvData) or env.is_loaded:
-        return
-    raw = await load_env_off_loop(handler, eid)
+        return env
+    with hold_envs(handler, [eid]):
+        raw = await load_env_off_loop(handler, eid)
     if handler.state.get(eid) is not env:
         return
     env.prime(raw)
+    return env
 
 
 async def ensure_env_present(handler, eid):
@@ -433,6 +640,46 @@ def push_deleted_off_loop(handler, eid, win_id, p_data):
     return run_on_storage_executor(
         handler, push_deleted, handler.storage, eid, win_id, p_data
     )
+
+
+def push_deleted_many_off_loop(handler, eid, panes):
+    """Record several closed panes off the loop; resolves to the new undo depth.
+
+    The panes are already out of ``state`` -- the close popped them on the loop
+    -- so the worker is the only owner of what it is handed and there is
+    nothing left for the loop to mutate mid-write.
+    """
+    return run_on_storage_executor(
+        handler, push_deleted_many, handler.storage, eid, panes
+    )
+
+
+def drop_deleted_many_off_loop(handler, eid, panes):
+    """Take back the undo entries a close pushed; resolves to the new depth.
+
+    Submitted rather than run here, so it lands on the worker behind the write
+    it is taking back: the executor runs one task at a time, and a close that
+    is rolled back after its push was submitted cannot otherwise tell whether
+    the push has run yet. Cancelling the future the close awaited does not
+    stop the worker, so very often it has not.
+    """
+    return run_on_storage_executor(
+        handler, drop_deleted_many, handler.storage, eid, panes
+    )
+
+
+def forget_closed_panes(handler, eid, panes):
+    """Queue the removal of a rolled-back close's undo entries, logging failure.
+
+    The close that asks for this is on its way out with an exception of its
+    own -- a failed write, or a client that went away -- so the removal is not
+    awaited: the caller has nothing left to tell anyone, and awaiting disk work
+    inside the cancellation it is unwinding would only park it again. Returned
+    all the same, for callers that do want to wait.
+    """
+    future = drop_deleted_many_off_loop(handler, eid, panes)
+    future.add_done_callback(_log_storage_failure)
+    return future
 
 
 def pop_deleted_off_loop(handler, eid):
@@ -503,6 +750,147 @@ def extract_eid(args):
     it returns 'main'."""
     eid = "main" if args.get("eid") is None else args.get("eid")
     return escape_eid(eid)
+
+
+def check_max_points(opts):
+    limit = opts.get("max_points")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise tornado.web.HTTPError(400, reason="max_points must be a positive integer")
+
+
+# Per-point trace attributes that Plotly maps by sample index, as
+# ``(path, ...)`` key paths relative to the trace.
+POINT_ARRAY_PATHS = (
+    ("text",),
+    ("texttemplate",),
+    ("textposition",),
+    ("hovertext",),
+    ("hovertemplate",),
+    ("customdata",),
+    ("ids",),
+    ("textfont", "color"),
+    ("textfont", "size"),
+    ("textfont", "family"),
+    ("marker", "color"),
+    ("marker", "size"),
+    ("marker", "symbol"),
+    ("marker", "opacity"),
+    ("marker", "angle"),
+    ("marker", "line", "color"),
+    ("marker", "line", "width"),
+)
+
+
+def _coordinate_rows(trace, axis):
+    """Return ``(path, samples)`` rows for a coordinate axis.
+
+    A multicategory axis is a list of category rows, each holding one entry
+    per sample, so its samples are trimmed within every row.
+    """
+    values = trace.get(axis)
+    if not isinstance(values, list):
+        return []
+    if values and all(isinstance(row, list) for row in values):
+        return [(f"{axis}/{i}", row) for i, row in enumerate(values)]
+    return [(axis, values)]
+
+
+def _point_array(trace, path):
+    node = trace
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, list) else None
+
+
+def trim_plot_points(pane, ops=None):
+    """Evict the same leading samples from coordinates and point attributes."""
+    limit = pane.get("max_points")
+    if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
+        return
+    content = pane.get("content")
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(data, list):
+        return
+    for idx, trace in enumerate(data):
+        if not isinstance(trace, dict):
+            continue
+        if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
+            continue
+        is_3d = trace["type"] == "scatter3d"
+        coordinates = [
+            row
+            for axis in (("x", "y", "z") if is_3d else ("x", "y"))
+            for row in _coordinate_rows(trace, axis)
+        ]
+        lengths = [len(values) for _, values in coordinates]
+        if not lengths or max(lengths) <= limit:
+            continue
+        plotted = min(lengths)
+        expired = max(0, plotted - limit)
+        xs, ys = trace.get("x"), trace.get("y")
+        # Plotly derives a missing axis from its origin and step. Preserve
+        # the coordinates of the retained samples as the oldest ones expire.
+        if not is_3d and (xs is None or ys is None):
+            axis = "x" if xs is None else "y"
+            origin_key = axis + "0"
+            origin = trace.get(origin_key, 0)
+            step = trace.get("d" + axis, 1)
+            if not isinstance(origin, (int, float)) or not isinstance(
+                step, (int, float)
+            ):
+                continue
+            trace[origin_key] = origin + expired * (step or 1)
+            if ops is not None:
+                ops.append(
+                    {
+                        "op": "add",
+                        "path": f"/content/data/{idx}/{origin_key}",
+                        "value": trace[origin_key],
+                    }
+                )
+        # ``selectedpoints`` holds sample indices rather than one entry per
+        # sample: keep the retained ones and shift them to the new origin.
+        selected = trace.get("selectedpoints")
+        if isinstance(selected, list):
+            rebased = [
+                i - expired
+                for i in selected
+                if type(i) is int and expired <= i < plotted
+            ]
+            if rebased != selected:
+                selected[:] = rebased
+                if ops is not None:
+                    ops.append(
+                        {
+                            "op": "replace",
+                            "path": f"/content/data/{idx}/selectedpoints",
+                            "value": rebased[:],
+                        }
+                    )
+        arrays = coordinates + [
+            ("/".join(path), _point_array(trace, path)) for path in POINT_ARRAY_PATHS
+        ]
+        for key, values in arrays:
+            if values is None:
+                continue
+            path = f"/content/data/{idx}/{key}"
+            if len(values) > plotted:
+                # Drop the unplotted suffix as well as expired leading samples.
+                values[:] = values[expired:plotted]
+                if ops is not None:
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                continue
+            count = min(expired, len(values))
+            del values[:count]
+            if ops is not None and count:
+                if count > len(values):
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                else:
+                    ops.extend(
+                        {"op": "remove", "path": path + "/0"} for _ in range(count)
+                    )
 
 
 def update_window(p, args):
@@ -650,12 +1038,23 @@ def window(args):
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
+        if opts.get("max_points") is not None:
+            check_max_points(opts)
+            p["max_points"] = opts["max_points"]
+            trim_plot_points(p)
 
     return p
 
 
-def gather_envs(state, store):
-    return sorted(set(store.list_envs() + list(state.keys())))
+def _is_named_trace(trace):
+    """True if ``trace`` is a mapping carrying a ``name``.
+
+    Pane content is read back from stored env JSON, so a trace list can hold
+    anything -- ``None`` and non-mapping entries included. Checking the shape
+    before testing for ``"name"`` keeps a malformed env from raising out of a
+    comparison.
+    """
+    return isinstance(trace, dict) and "name" in trace
 
 
 def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
@@ -685,7 +1084,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         socket.eid = eids
         return
     base_eid = valid_eids[0]
-    res = copy.deepcopy(envs[base_eid])
+    # Every valid env is read below, this one included, so materialising the
+    # base to copy it as JSON reads nothing that was not about to be read.
+    res = copy_json_data(dict(envs[base_eid]))
     name2Wid = {
         res["jsons"][wid].get("title", None): wid + "_compare"
         for wid in res.get("jsons", {})
@@ -703,8 +1104,8 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             ptype = win.get("type", None)
             if ptype not in ["plot", "image"]:
                 continue
-            if "content" not in win:
-                continue
+            if not isinstance(win.get("content"), dict):
+                continue  # pane content is missing or not in the expected shape
             if "title" not in win:
                 continue
             title = win["title"]
@@ -727,11 +1128,17 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             # long environment id string), to make combined plot lines readable.
             if ptype == "image":
                 if ix == 0 and destWid not in seen_dest_wids:
+                    if not isinstance(destWidJson["content"], dict):
+                        # Bail before marking the pane initialised, so a later
+                        # env cannot treat a base we never converted to a list
+                        # as one that is ready to be appended to.
+                        continue  # base image content is not in the expected shape
+
                     seen_dest_wids.add(destWid)
                     destWidJson["has_compare"] = False
                     destWidJson["contentID"] = get_rand_id()
 
-                    first_img = copy.deepcopy(destWidJson["content"])
+                    first_img = copy_json_data(destWidJson["content"])
                     caption = first_img.get("caption")
                     first_img["caption"] = "{}_{}".format(
                         eidNums[eid], caption if caption is not None else "image"
@@ -743,35 +1150,52 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     if destWid not in seen_dest_wids:
                         continue  # base image never initialised; skip
                     destWidJson["has_compare"] = True
-                    next_img = copy.deepcopy(win["content"])
+                    next_img = copy_json_data(win["content"])
                     caption = next_img.get("caption")
                     next_img["caption"] = "{}_{}".format(
                         eidNums[eid], caption if caption is not None else "image"
                     )
                     destWidJson["content"].append(next_img)
             elif ptype == "plot":
-                base_data = destWidJson["content"].get("data") or []
-                if not base_data or "name" not in base_data[0]:
+                if not isinstance(destWidJson["content"], dict):
+                    continue  # base plot content is not in the expected shape
+                base_data = destWidJson["content"].get("data")
+                if not isinstance(base_data, list) or not base_data:
+                    continue  # Skip windows with no usable data
+                if not all(_is_named_trace(trace) for trace in base_data):
                     continue  # Skip windows with unnamed data
                 if ix == 0:
                     destWidJson["has_compare"] = False
+                    # Plotly treats layout as optional, so a stored plot can
+                    # legitimately carry none. Give the merged pane one rather
+                    # than failing the whole comparison over a missing key.
+                    if not isinstance(destWidJson["content"].get("layout"), dict):
+                        destWidJson["content"]["layout"] = {}
                     destWidJson["content"]["layout"]["showlegend"] = True
                     destWidJson["contentID"] = get_rand_id()
+                    # Every base trace was validated above, so the rename
+                    # cannot stop half way and leave the pane part renamed.
                     for dataIdx, data in enumerate(destWidJson["content"]["data"]):
-                        if "name" not in data:
-                            break  # stop working with this plot, not right format
                         destWidJson["content"]["data"][dataIdx][
                             "name"
                         ] = "{}_{}".format(eidNums[eid], data["name"])
                 else:
                     # has_compare will be set to True only if the window title is
                     # shared by at least 2 envs.
+                    # A contributor is merged only if every one of its traces
+                    # is named, so a malformed one cannot leave half its traces
+                    # behind. has_compare is deliberately left untouched when we
+                    # skip: if an earlier env already contributed, that
+                    # comparison is still valid, and if none has, the flag is
+                    # still False from the base env and the pane drops out below.
+                    incoming_data = win["content"].get("data")
+                    if not isinstance(incoming_data, list) or not incoming_data:
+                        continue
+                    if not all(_is_named_trace(trace) for trace in incoming_data):
+                        continue  # not the right format for this plot
                     destWidJson["has_compare"] = True
-                    for _dataIdx, data in enumerate(win["content"]["data"]):
-                        data = copy.deepcopy(data)
-                        if "name" not in data:
-                            destWidJson["has_compare"] = False
-                            break  # stop working with this plot, not right format
+                    for data in incoming_data:
+                        data = copy_json_data(data)
                         data["name"] = "{}_{}".format(eidNums[eid], data["name"])
                         destWidJson["content"]["data"].append(data)
 
@@ -791,7 +1215,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 new_wid = "{}_env_{}".format(eid, wid)
                 if new_wid in res["jsons"]:
                     continue
-                win_copy = copy.deepcopy(win)
+                win_copy = copy_json_data(win)
                 win_copy["id"] = new_wid
                 label = (
                     "[{}] {}".format(eid_num, html.escape(win_title))
@@ -860,15 +1284,30 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
 
 
 def broadcast_envs(handler, target_subs=None):
+    """Broadcast the environment list to browser clients.
+
+    Every recipient gets the same bytes, so the list and its encoding are built
+    once here rather than once per subscriber, the way ``broadcast_tags`` below
+    already does it. Writing one shared string to every socket is safe: a
+    ``str`` is immutable, and the polling transport's ``write_message`` only
+    appends it to a deque.
+    """
     if target_subs is None:
         target_subs = handler.subs.values()
+    # Materialized first: a generator is truthy even when it yields nothing, so
+    # an empty one would slip past the check below and pay for the encode.
+    target_subs = list(target_subs)
+    if not target_subs:
+        # Nothing to send to, so do not pay for the encode. Without this the
+        # hoist above would make an empty room cost more than the per-subscriber
+        # loop it replaces, which never ran at all.
+        return
+    message = json.dumps(
+        {"command": "env_update", "data": list(handler.state.keys())},
+        cls=NanSafeEncoder,
+    )
     for sub in target_subs:
-        sub.write_message(
-            json.dumps(
-                {"command": "env_update", "data": list(handler.state.keys())},
-                cls=NanSafeEncoder,
-            )
-        )
+        sub.write_message(message)
 
 
 def broadcast_tags(handler, eid, tags, target_subs=None):
@@ -884,9 +1323,20 @@ def broadcast_tags(handler, eid, tags, target_subs=None):
 
 
 def send_to_sources(handler, msg):
+    """Relay one event to every connected python client.
+
+    The encode is hoisted out of the loop because ``msg`` can be large: a pane
+    close sends the whole closed pane as ``pane_data``, so a plot with many
+    points cost one full encode per connected client. The early return keeps an
+    unattended server from paying that encode for nobody -- the loop it replaces
+    did not run when there were no sources.
+    """
     target_sources = handler.sources.values()
+    if not target_sources:
+        return
+    message = json.dumps(msg, cls=NanSafeEncoder)
     for source in target_sources:
-        source.write_message(json.dumps(msg, cls=NanSafeEncoder))
+        source.write_message(message)
 
 
 def load_env(state, eid, socket, store, undo_count=None, warmed=False):
@@ -937,13 +1387,46 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
 
 def broadcast(self, msg, eid):
+    sent = 0
     for s in self.subs:
         if isinstance(self.subs[s].eid, (list, dict, set)):
             if eid in self.subs[s].eid:
                 self.subs[s].write_message(msg)
+                sent += 1
         else:
             if self.subs[s].eid == eid:
                 self.subs[s].write_message(msg)
+                sent += 1
+    if sent:
+        record_workspace_broadcast(self, sent, msg)
+
+
+def _sent_size(msg):
+    if isinstance(msg, bytes):
+        return len(msg)
+    if isinstance(msg, dict):
+        msg = tornado.escape.json_encode(msg)
+    if isinstance(msg, str):
+        return len(msg.encode("utf-8"))
+    return 0
+
+
+def record_workspace_broadcast(handler, sent, msg):
+    """Attribute a push to the workspace whose state the handler is bound to.
+
+    Guarded rather than assumed: this is called from the broadcast path, which
+    also runs for a plain single-tenant server and under test doubles that carry
+    no state at all. Counting is not worth failing a broadcast over, so anything
+    unexpected here is simply not counted.
+    """
+    record = getattr(getattr(handler, "server_state", None), "record_broadcast", None)
+    if record is None:
+        return
+    try:
+        size = _sent_size(msg)
+        record(sent, size * sent)
+    except Exception:
+        pass
 
 
 def push_deleted(store, eid, win_id, p_data):
@@ -959,6 +1442,83 @@ def push_deleted(store, eid, win_id, p_data):
     if len(stack) > DEFAULT_MAX_UNDO_HISTORY:
         stack = stack[-DEFAULT_MAX_UNDO_HISTORY:]
     store.save_undo(eid, stack)
+    return len(stack)
+
+
+def push_deleted_many(store, eid, panes):
+    """Append several closed panes to the env's undo stack in one write.
+
+    ``/close`` with no ``win`` closes every pane an environment has. Pushing
+    them one at a time costs a read and a write of the stack per pane, and once
+    the push is off the loop, a round trip to the storage worker per pane with
+    the loop free to change the env in between. They travel together instead:
+    the stack is read once and extended in the order the panes were closed, so
+    what lands is the stack that pushing them in turn would have left --
+    including the trim, which keeps the last ``DEFAULT_MAX_UNDO_HISTORY``
+    either way.
+
+    Returns the depth the stack was left at, as ``push_deleted`` does.
+    """
+    stack = store.load_undo(eid)
+    stack.extend([win_id, p_data] for win_id, p_data in panes)
+    if len(stack) > DEFAULT_MAX_UNDO_HISTORY:
+        stack = stack[-DEFAULT_MAX_UNDO_HISTORY:]
+    store.save_undo(eid, stack)
+    return len(stack)
+
+
+def _newest_undo_entry(stack, win_id, p_data):
+    """Where ``stack`` holds the entry a close left for ``win_id``, or ``None``.
+
+    Searched from the newest end, by value first: an id can appear more than
+    once, and the entry wanted here is the one carrying the pane that was
+    closed. The newest entry under the id answers when nothing matches by
+    value, because the stack has been through JSON by then -- a NaN comes back
+    as ``None`` and a tuple comes back as a list -- and the id still names the
+    pane the close took.
+    """
+    by_id = None
+    for index in range(len(stack) - 1, -1, -1):
+        entry = stack[index]
+        if not entry or entry[0] != win_id:
+            continue
+        if list(entry) == [win_id, p_data]:
+            return index
+        if by_id is None:
+            by_id = index
+    return by_id
+
+
+def drop_deleted_many(store, eid, panes):
+    """Remove the undo entries a rolled-back close pushed, keeping the rest.
+
+    A close that puts its panes back has to take its undo entries back with
+    them, or the panes end up in memory and recorded as closed both: an undo
+    would then restore what was never gone, over whatever is in its place.
+
+    One entry per pane, and only if it is there: the write the close awaited
+    may never have landed, the trim may have dropped the entry, or a delete of
+    the env may have taken the whole stack. Entries this close did not push --
+    an older close's, or one from a close that landed behind it -- are left
+    where they are, so what is on the stack afterwards is what the closes that
+    still stand put there.
+
+    Returns the depth the stack was left at, as ``push_deleted_many`` does.
+    """
+    stack = store.load_undo(eid)
+    removed = 0
+    for win_id, p_data in reversed(panes):
+        index = _newest_undo_entry(stack, win_id, p_data)
+        if index is not None:
+            del stack[index]
+            removed += 1
+    if removed:
+        if stack:
+            store.save_undo(eid, stack)
+        else:
+            # Writing an empty stack back would leave an undo file saying the
+            # env has nothing to undo, which is what having no file says.
+            store.clear_undo(eid)
     return len(stack)
 
 
