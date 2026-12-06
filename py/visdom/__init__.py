@@ -3426,9 +3426,10 @@ class Visdom(object):
 
         `opts.legend` can map metric names to display labels. Reuse this mapping
         on updates to keep labels attached to their metrics when the order changes
-        or only a subset is updated. Missing keys use the metric name. List/tuple
-        legends are positional at creation. Updates use metric names and warn
-        if the supplied labels differ from the current metric names.
+        or only a subset is updated. Missing keys use the metric name, which
+        cannot match another metric's mapped label. List/tuple legends are
+        positional at creation. Updates use metric names and warn if the supplied
+        labels differ from the current metric names.
         """
         assert hasattr(metrics, "items"), "metrics should be a mapping"
         metric_items = list(metrics.items())
@@ -3483,7 +3484,13 @@ class Visdom(object):
             assert all(
                 isinstance(label, str) for label in labels
             ), "legend mapping values should be strings"
-            assert len(set(labels)) == len(mapping), "legend labels should be unique"
+            reserved_labels = set(labels)
+            assert len(reserved_labels) == len(
+                mapping
+            ), "legend labels should be unique"
+            assert all(
+                name in mapping or name not in reserved_labels for name in names
+            ), "legend labels should be unique"
             legend = [mapping.get(name, name) for name in names]
             assert len(set(legend)) == len(legend), "legend labels should be unique"
             opts["legend"] = legend

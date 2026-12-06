@@ -154,3 +154,25 @@ def test_legend_mapping_rejects_duplicate_aliases_for_subsets(offline_client, up
                 update=update,
             )
     send.assert_not_called()
+
+
+@pytest.mark.parametrize("update", ["append", "remove"])
+def test_legend_mapping_rejects_fallback_to_another_metrics_alias(
+    offline_client, update
+):
+    opts = {"legend": {"train": "val"}}
+    with (
+        patch.object(offline_client, "_send", return_value="losses") as send,
+        patch.object(offline_client, "win_exists", return_value=True),
+    ):
+        offline_client.learning_curve(
+            {"train": [1.0]}, step=[0], win="losses", opts=opts
+        )
+        assert [trace["name"] for trace in send.call_args.args[0]["data"]] == ["val"]
+        send.reset_mock()
+
+        with pytest.raises(AssertionError, match="unique"):
+            offline_client.learning_curve(
+                {"val": [0.9]}, step=[1], win="losses", opts=opts, update=update
+            )
+        send.assert_not_called()
