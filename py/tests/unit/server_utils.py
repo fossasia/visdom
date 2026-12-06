@@ -14,6 +14,7 @@ No server needed — these test pure functions directly.
 from unittest import mock
 
 import pytest
+import tornado.web
 
 from visdom.data_model.json_store import JSONStore
 from visdom.utils import server_utils, shared_utils
@@ -101,6 +102,15 @@ def test_escape_eid_collapses_whitespace_only_differing_ids(padded):
 )
 def test_extract_eid(args, eid):
     assert extract_eid(args) == eid
+
+
+@pytest.mark.parametrize("empty", ["", " ", "   ", "\t "], ids=repr)
+def test_extract_eid_rejects_an_empty_eid(empty):
+    """An eid that strips down to nothing would make a nameless env."""
+    with pytest.raises(tornado.web.HTTPError) as err:
+        extract_eid({"eid": empty})
+    assert err.value.status_code == 400
+    assert err.value.reason == "eid must not be empty"
 
 
 # ----------------------------------------------------------- hash_password ----

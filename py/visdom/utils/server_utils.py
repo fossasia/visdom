@@ -747,9 +747,18 @@ def escape_eid(eid):
 
 def extract_eid(args):
     """Extract eid from args. If eid does not exist in args,
-    it returns 'main'."""
+    it returns 'main'.
+
+    An eid that is empty, or only whitespace, is refused with a 400:
+    ``escape_eid`` strips it down to ``""``, which would otherwise create a
+    nameless env that shows up blank in the env list, is never written to
+    disk and cannot be opened. ``/fork_env`` refuses one the same way.
+    """
     eid = "main" if args.get("eid") is None else args.get("eid")
-    return escape_eid(eid)
+    eid = escape_eid(eid)
+    if not eid:
+        raise tornado.web.HTTPError(400, reason="eid must not be empty")
+    return eid
 
 
 def check_max_points(opts):

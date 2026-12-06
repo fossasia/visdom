@@ -72,6 +72,51 @@ class TestErrorRoutes(VisdomHTTPTestCase):
 
 
 class TestMalformedRequests(VisdomHTTPTestCase):
+    EMPTY_EIDS = ("", " ", "   ")
+
+    def test_creating_a_window_in_an_empty_env_is_a_bad_request(self):
+        for eid in self.EMPTY_EIDS:
+            with self.subTest(eid=eid):
+                resp = self.post_json(
+                    "/events",
+                    {"eid": eid, "data": [{"type": "text", "content": "x"}]},
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertIn("eid must not be empty", resp.reason)
+        self.assertNotIn("", self.get_envs())
+
+    def test_other_routes_refuse_an_empty_env_too(self):
+        win = self.create_text_window(content="kept")
+        requests = [
+            ("/update", {"eid": "", "win": win, "data": [{"content": "y"}]}),
+            (
+                "/update",
+                {
+                    "eid": "",
+                    "win": "new",
+                    "append": True,
+                    "data": [{"x": [1], "y": [2]}],
+                },
+            ),
+            ("/win_data", {"eid": "", "win": None, "data": "{}"}),
+            ("/win_data", {"eid": "", "win": None}),
+            ("/win_exists", {"eid": "", "win": win}),
+            ("/close", {"eid": "", "win": None}),
+        ]
+        for path, body in requests:
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.post_json(path, body).code, 400)
+        self.assertNotIn("", self.get_envs())
+        self.assertEqual(self.get_win_data(win)["content"], "kept")
+
+    def test_a_missing_or_null_eid_still_means_main(self):
+        for body in ({}, {"eid": None}):
+            with self.subTest(body=body):
+                body = dict(body, data=[{"type": "text", "content": "x"}])
+                resp = self.post_json("/events", body)
+                self.assertEqual(resp.code, 200)
+                self.assertTrue(self.win_exists(resp.body.decode(), eid="main"))
+
     def test_reading_an_unknown_window_is_a_bad_request(self):
         resp = self.post_json("/win_data", {"eid": "main", "win": "nonexistent"})
         self.assertEqual(resp.code, 400)
