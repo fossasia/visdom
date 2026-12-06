@@ -9,6 +9,7 @@
 from visdom.utils.shared_utils import (
     get_new_window_id,
     _coerce_image_slider_index,
+    _LEARNING_CURVE_METRIC,
     _normalize_table_data,
 )
 from visdom import server
@@ -2998,14 +2999,10 @@ class Visdom(object):
         `update='append'`, `step` must be specified to avoid repeatedly appending
         points at the same x-coordinate.
 
-        With a custom `opts['legend']` the traces are created named after the
-        legend entries, which is what an update addresses: the label belonging
-        to a metric being updated is looked up by that metric, so an update may
-        carry the whole legend, only the labels of the metrics it updates, or
-        no legend at all. A metric this client has no record of -- the window
-        was made by another process -- takes one label per metric in the order
-        the metrics came in when the legend has exactly that many entries, and
-        its own key otherwise.
+        Custom `opts['legend']` entries are display labels. The server uses the
+        metric keys to update curves, even if several metrics share a label.
+        An update can omit the legend. To locate an older trace without a metric
+        key, pass its unique legend label along with the metric being updated.
         """
         assert hasattr(metrics, "items"), "metrics should be a mapping"
         metric_items = list(metrics.items())
@@ -3025,6 +3022,9 @@ class Visdom(object):
             assert values.shape[0] > 0, "metric '{}' should not be empty".format(name)
             names.append(name)
             series.append(values)
+
+        if len(set(names)) != len(names):
+            raise ValueError("metric names must be unique when converted to strings")
 
         num_steps = series[0].shape[0]
         for name, values in zip(names, series):
@@ -3062,9 +3062,6 @@ class Visdom(object):
                 names
             ), "legend should have at least as many entries as metrics"
 
-        # Creation names every trace after the matching legend entry, so the
-        # updates have to address those names. Using the metric keys added
-        # traces instead of updating the ones on the screen.
         env_key = self.env if env is None else env
         created = self._learning_curve_names.get((env_key, win))
 
@@ -3089,15 +3086,13 @@ class Visdom(object):
                 ordered[index] if label is None else label
                 for index, label in enumerate(known or [None] * len(names))
             ]
-            opts["legend"] = trace_names
             result = None
             failed = False
-            # Send one named update per metric so mapping order cannot swap traces.
-            for trace_name, values in zip(trace_names, series):
-                metric_opts = None
-                if update != "remove":
-                    metric_opts = dict(opts)
-                    metric_opts["legend"] = [trace_name]
+            for metric, trace_name, values in zip(names, trace_names, series):
+                metric_opts = (
+                    {} if update == "remove" else dict(opts, legend=[trace_name])
+                )
+                metric_opts[_LEARNING_CURVE_METRIC] = [metric]
                 result = self.line(
                     X=X,
                     Y=values,
@@ -3128,6 +3123,7 @@ class Visdom(object):
             return result
 
         Y = np.column_stack(series)
+        opts[_LEARNING_CURVE_METRIC] = names
 
         result = self.line(
             X=X,
@@ -3177,6 +3173,12 @@ class Visdom(object):
         - `opts.aspectratio`      : `{'x', 'y', 'z'}` scale dict, applied when
                                     `aspectmode` is `'manual'`
         """
+        metric_names = None
+        if opts is not None and _LEARNING_CURVE_METRIC in opts:
+            opts = dict(opts)
+            metric_names = opts.pop(_LEARNING_CURVE_METRIC)
+            opts = opts or None
+
         if opts and opts.get("store_history") and update is not None:
             raise ValueError(
                 "Cannot use store_history=True together with the update parameter"
@@ -3195,6 +3197,8 @@ class Visdom(object):
                 "win": win,
                 "eid": env,
             }
+            if metric_names is not None:
+                data_to_send[_LEARNING_CURVE_METRIC] = metric_names[0]
 
             return self._send(data_to_send, endpoint="update")
 
@@ -3348,6 +3352,8 @@ class Visdom(object):
                     # nothing.
                     _data.update(_normalize_title_strings(trace_opts[trace_name]))
 
+                if metric_names is not None:
+                    _data[_LEARNING_CURVE_METRIC] = metric_names[k - 1]
                 data.append(_scrub_dict(_data))
 
         if opts:
@@ -3405,6 +3411,11 @@ class Visdom(object):
             data_to_send["append"] = update == "append"
             if send_layout_create:
                 data_to_send["layout_create"] = _opts2layout(opts, is3d)
+            if metric_names is not None:
+                data_to_send[_LEARNING_CURVE_METRIC] = metric_names[0]
+                # The trace carries the name to use if it is new. Existing
+                # traces keep their display labels, even on a resumed client.
+                opts.pop("legend", None)
             endpoint = "update"
 
         return self._send(data_to_send, endpoint=endpoint)

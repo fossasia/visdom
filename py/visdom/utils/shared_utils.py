@@ -23,6 +23,8 @@ import os
 
 import numpy as np
 
+_LEARNING_CURVE_METRIC = "_visdom_learning_curve_metric"
+
 _seen_warnings = set()
 
 

@@ -30,6 +30,7 @@ from visdom.utils.shared_utils import (
     get_rand_id,
     _coerce_image_slider_index,
     _is_missing_value,
+    _LEARNING_CURVE_METRIC,
     NanSafeEncoder,
 )
 from visdom.utils.server_utils import (
@@ -135,16 +136,33 @@ class UpdateHandler(BaseHandler):
     APPENDABLE_MARKER_PROPS = ("color",)
 
     @staticmethod
-    def resolve_trace_idxs(pdata, name):
-        """Which traces of ``pdata`` an update naming ``name`` applies to.
+    def resolve_trace_idxs(pdata, name, metric=None):
+        """Select by metric identity, with names as a fallback for older plots."""
+        if metric is None:
+            if name is None:
+                return list(range(len(pdata)))
+            return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
 
-        An unnamed update applies to every trace in order, a named one to the
-        traces carrying that name. O(traces) either way, so the append fast
-        path can ask the question before anything has been mutated.
-        """
-        if name is None:
-            return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        matches = [
+            i
+            for i, trace in enumerate(pdata)
+            if trace.get(_LEARNING_CURVE_METRIC) == metric
+        ]
+        if not matches:
+            legacy = [
+                (i, trace.get("name"))
+                for i, trace in enumerate(pdata)
+                if _LEARNING_CURVE_METRIC not in trace
+            ]
+            matches = [i for i, label in legacy if label == name]
+            labels = [label for _, label in legacy if isinstance(label, str)]
+            if not matches and len(labels) != len(set(labels)):
+                raise tornado.web.HTTPError(
+                    400, reason="ambiguous legacy learning curve"
+                )
+        if len(matches) > 1:
+            raise tornado.web.HTTPError(400, reason="ambiguous learning curve trace")
+        return matches
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -239,10 +257,11 @@ class UpdateHandler(BaseHandler):
         if not UpdateHandler.window_args_are_noops(p, args):
             return False
         name = args.get("name")
-        if name is not None and len(new_data) != 1:
+        metric = args.get(_LEARNING_CURVE_METRIC)
+        if (name is not None or metric is not None) and len(new_data) != 1:
             # ``update`` answers this with a 400; leave the rejecting to it.
             return False
-        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name, metric)
         if not idxs:
             # Nothing matched, so ``update`` injects a new trace rather than
             # appending to an existing one.
@@ -252,6 +271,9 @@ class UpdateHandler(BaseHandler):
         for i, new_trace in zip(idxs, new_data):
             target = pdata[i]
             if not isinstance(target, dict) or not isinstance(new_trace, dict):
+                return False
+            if metric is not None and target.get(_LEARNING_CURVE_METRIC) != metric:
+                # Recording the metric on a legacy trace changes its structure.
                 return False
             if target.get("type") not in UpdateHandler.APPENDABLE_TRACE_TYPES:
                 return False
@@ -461,7 +483,13 @@ class UpdateHandler(BaseHandler):
         describing an append as it is performed -- see ``appendable``, which is
         what decides whether the caller may ask for them.
         """
-        if not args.get("data") and not args.get("delete") and args.get("name") is None:
+        metric = args.get(_LEARNING_CURVE_METRIC)
+        if (
+            not args.get("data")
+            and not args.get("delete")
+            and args.get("name") is None
+            and metric is None
+        ):
             # opts/layout-only update (e.g. update_window_opts): works for
             # any pane type. A delete/named update also carries no data but
             # is a content change, so it must reach the branches below.
@@ -530,22 +558,31 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
+        # An ambiguous legacy label must be rejected before any pane options
+        # change. Keep the existing resolve-after-rename order for name-only updates.
+        if metric is not None:
+            idxs = UpdateHandler.resolve_trace_idxs(pdata, name, metric)
+        p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the
         # deletion. Ask about the delete flag first. ``not new_data`` also covers
         # an empty list, which a layout-only update sends in place of None.
-        if not delete and name is None and not new_data:
+        if not delete and name is None and metric is None and not new_data:
             return p  # we only updated the opts or layout
         append = args.get("append")
 
-        if name is not None and not delete and len(new_data) != 1:
+        if (
+            (name is not None or metric is not None)
+            and not delete
+            and len(new_data) != 1
+        ):
             raise tornado.web.HTTPError(
                 400, reason="a named trace update takes exactly one data entry"
             )
-        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        if metric is None:
+            idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
 
         # Delete a trace
         if delete:
@@ -648,7 +685,10 @@ class UpdateHandler(BaseHandler):
         # from the update alone.
         if len(idxs) == 0:
             trace = dict(new_data[0])
-            trace["name"] = name
+            if metric is None:
+                trace["name"] = name
+            else:
+                trace[_LEARNING_CURVE_METRIC] = metric
             pdata.append(trace)
             return p
 
@@ -658,6 +698,8 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            if metric is not None:
+                pdata[idx][_LEARNING_CURVE_METRIC] = metric
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -792,6 +834,24 @@ class UpdateHandler(BaseHandler):
             )
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
+        metric = args.get(_LEARNING_CURVE_METRIC)
+        data = args.get("data")
+        if metric is not None:
+            if not isinstance(metric, str):
+                raise tornado.web.HTTPError(400, reason="metric must be a string")
+            if args.get("delete"):
+                if args.get("append"):
+                    raise tornado.web.HTTPError(
+                        400, reason="a metric update cannot append and delete"
+                    )
+            elif (
+                not isinstance(data, list)
+                or len(data) != 1
+                or not isinstance(data[0], dict)
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason="a metric update needs one trace"
+                )
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -802,6 +862,8 @@ class UpdateHandler(BaseHandler):
             # that window
             append = args.get("append")
             if append:
+                if metric is not None:
+                    data[0][_LEARNING_CURVE_METRIC] = metric
                 p = window(create_args_for_append(args))
                 register_window(handler, p, eid)
             else:
@@ -809,7 +871,6 @@ class UpdateHandler(BaseHandler):
             return
 
         p = handler.state[eid]["jsons"][args["win"]]
-        data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
             for entry in data
@@ -821,7 +882,10 @@ class UpdateHandler(BaseHandler):
             return
 
         is_content_update = (
-            args.get("data") or args.get("delete") or args.get("name") is not None
+            data
+            or args.get("delete")
+            or args.get("name") is not None
+            or metric is not None
         )
         content_data = (
             p["content"].get("data") if isinstance(p["content"], dict) else None
