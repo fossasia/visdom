@@ -13,6 +13,7 @@ handlers that remembered to apply it.
 """
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -196,6 +197,18 @@ class TestReadonlyAllowsReads(ReadonlyEndpointCase):
         self.assertEqual(response.code, 200)
 
 
+class TestReadonlyShutdown(ReadonlyEndpointCase):
+    """Shutting down a readonly server must not write anything to disk."""
+
+    def test_shutdown_storage_skips_saving(self):
+        self._app.state["ephemeral"] = {"jsons": {}, "reload": {}}
+        before = set(os.listdir(self._tmp_dir))
+        self._app.shutdown_storage()
+        after = set(os.listdir(self._tmp_dir))
+        self.assertEqual(before, after)
+        self.assertNotIn("ephemeral.json", after)
+
+
 class TestWritableServerStillWrites(ReadonlyEndpointCase):
     """The same requests succeed with readonly off — the guard is the only gate."""
 
@@ -218,6 +231,11 @@ class TestWritableServerStillWrites(ReadonlyEndpointCase):
         response = self.post_json("/env/anything", {"eid": "new-env"})
         self.assertEqual(response.code, 200)
         self.assertIn("new-env", self._app.state)
+
+    def test_shutdown_storage_saves_environments(self):
+        self._app.state["saved-on-stop"] = {"jsons": {}, "reload": {}}
+        self._app.shutdown_storage()
+        self.assertIn("saved-on-stop.json", os.listdir(self._tmp_dir))
 
 
 if __name__ == "__main__":
