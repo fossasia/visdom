@@ -120,6 +120,41 @@ def test_column_matrix_y_is_flattened(capture_send):
     assert actual == expected
 
 
+def test_multi_line_matrix_y_is_flattened(capture_send):
+    """An ``(N, M)`` ``np.matrix`` Y fails in ``column_stack`` unless converted."""
+    Y = np.arange(N * 2, dtype=float).reshape(N, 2)
+    X = np.arange(N, dtype=float)
+
+    for x_in, x_ref in (
+        (None, None),
+        (X, X),
+        (X.reshape(-1, 1), X),
+        (np.matrix(X.reshape(-1, 1)), X),
+    ):
+        expected = _traces(capture_send, Y=Y, X=x_ref)
+        actual = _traces(capture_send, Y=np.matrix(Y), X=x_in)
+
+        assert actual == expected
+
+
+def test_multi_line_matrix_coordinates_are_flattened(capture_send):
+    """Matrix X and Z are converted too, for a multi-line Y."""
+    Y = np.arange(N * 2, dtype=float).reshape(N, 2)
+    X = np.arange(N, dtype=float)
+    Z = np.ones(N)
+
+    expected = _traces(capture_send, Y=Y, X=X, Z=Z, is3d=True)
+    actual = _traces(
+        capture_send,
+        Y=np.matrix(Y),
+        X=np.matrix(X.reshape(-1, 1)),
+        Z=np.matrix(Z.reshape(-1, 1)),
+        is3d=True,
+    )
+
+    assert actual == expected
+
+
 @pytest.mark.parametrize(
     "X_shape, message",
     [
