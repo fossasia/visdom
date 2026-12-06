@@ -13,6 +13,9 @@ named updates addressed the metric keys instead, so an append left a second set
 of traces behind and a remove could not find the displayed one.
 """
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -488,6 +491,43 @@ def test_a_carried_out_close_forgets_the_names_whatever_the_body_says(offline_cl
 
     assert offline_client.close(win="w1") == "w1"
     assert offline_client._learning_curve_names == {}
+
+
+def test_concurrent_closes_use_their_own_response_status(offline_client):
+    """A successful close can finish while a refused one is still returning."""
+    _answered_by(offline_client, 200, "close result")
+    offline_client._learning_curve_names = {
+        ("main", "w1"): [("train", "Training loss")],
+        ("main", "w2"): [("val", "Validation loss")],
+    }
+    refusal_received = Event()
+    success_finished = Event()
+    note_refusal = offline_client._note_refusal
+
+    def post(url, data, timeout):
+        status = 403 if json.loads(data)["win"] == "w1" else 200
+        return _AnsweringServer(status, "close result")
+
+    def pause_refused_post(status, body):
+        note_refusal(status, body)
+        if status == 403:
+            refusal_received.set()
+            assert success_finished.wait(timeout=5)
+
+    with (
+        patch.object(offline_client._session, "post", side_effect=post),
+        patch.object(offline_client, "_note_refusal", side_effect=pause_refused_post),
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        refused = executor.submit(offline_client.close, win="w1")
+        try:
+            assert refusal_received.wait(timeout=5)
+            assert offline_client.close(win="w2") == "close result"
+        finally:
+            success_finished.set()
+        assert refused.result(timeout=5) == "close result"
+
+    assert list(offline_client._learning_curve_names) == [("main", "w1")]
 
 
 def test_learning_curve_remembers_no_names_when_the_creation_is_refused(offline_client):

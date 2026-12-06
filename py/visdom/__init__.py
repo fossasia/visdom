@@ -168,6 +168,15 @@ REFUSED_STATUSES = (401, 402, 403)
 REFUSALS_REMEMBERED = 100
 
 
+class _FailedPostBody(str):
+    """A POST response body whose HTTP status indicates a failure."""
+
+
+def _post_response_body(status, body):
+    """Keep the response text and mark HTTP errors on that response alone."""
+    return _FailedPostBody(body) if status >= 400 else body
+
+
 def _one_line(text):
     return "".join(ch for ch in " ".join(text.split()) if ch.isprintable())
 
@@ -963,10 +972,6 @@ class Visdom(object):
         self._pid = os.getpid()
         self._session_lock = threading.Lock()
         self._last_post_time = time.time()
-        # The status the server last answered with. A request it turns down
-        # comes back with a body rather than a failure, so this is the only
-        # way a caller can tell the two apart.
-        self._last_post_status = None
         self.session_idle_timeout = session_idle_timeout
         self.session_idle_check_interval = session_idle_check_interval
         self.proxies = proxies
@@ -1352,12 +1357,7 @@ class Visdom(object):
                     )
 
     def _note_refusal(self, status, body):
-        """Say so when the server turns a request down, and record the answer.
-
-        Every answer reaches here -- both transports report each one -- so
-        the status of the last one is kept for the callers that have to tell
-        a request the server carried out from one it turned down, which look
-        the same from the body alone.
+        """Warn when the server turns a request down.
 
         A hosted server answers 401, 402 or 403 for a key that is wrong,
         revoked or read-only, for a workspace this key may not reach, and for a
@@ -1371,7 +1371,6 @@ class Visdom(object):
         does not raise on a 4xx. Each distinct reason is logged once, so a
         training loop is not flooded.
         """
-        self._last_post_status = status
         if status not in REFUSED_STATUSES:
             return
         message = "The visdom server refused this request ({0}): {1}".format(
@@ -1387,19 +1386,8 @@ class Visdom(object):
         logger.warning(message)
 
     def _send_failed(self, result):
-        """Whether a request did not reach a server that carried it out.
-
-        ``_send`` answers with the response body whatever the status was, so
-        a request the server turned down comes back as a non-empty string and
-        reads as a success. Only the status of the last answer separates the
-        two; ``False`` is what ``_send`` itself answers when it could not post
-        at all.
-        """
-
-        if result is False:
-            return True
-        status = getattr(self, "_last_post_status", None)
-        return status is not None and status >= 400
+        """Check this result for a transport failure or HTTP error."""
+        return result is False or isinstance(result, _FailedPostBody)
 
     def _handle_post(self, url, data=None):
         """
@@ -1413,8 +1401,6 @@ class Visdom(object):
         had_session = self._session is not None
         try:
             r = self.session.post(url, data=data, timeout=(20, None))
-            self._note_refusal(r.status_code, r.text)
-            return r.text
         except requests.exceptions.SSLError:
             raise
         except (requests.ConnectionError, requests.Timeout):
@@ -1429,8 +1415,9 @@ class Visdom(object):
                     pass
                 self._session = None
             r = self.session.post(url, data=data, timeout=(20, None))
-            self._note_refusal(r.status_code, r.text)
-            return r.text
+        body = r.text
+        self._note_refusal(r.status_code, body)
+        return _post_response_body(r.status_code, body)
 
     def _send(
         self,
