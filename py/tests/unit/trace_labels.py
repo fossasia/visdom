@@ -236,6 +236,12 @@ def test_a_trace_added_by_name_is_joined_once():
     assert pair_by_label([None], [2, 3], ["b"], ["b", "b"]) == [0, None]
 
 
+@pytest.mark.parametrize("name", [["b"], {"b": 1}, None, 2])
+def test_only_string_names_are_matched(name):
+    """A raw request may name a trace or a legend entry with a list or object."""
+    assert pair_by_label([None, 1], [2], [name, "a"], [name]) == [None]
+
+
 @pytest.mark.parametrize("labels", [None, [1], [0, 1], "12"])
 def test_a_pane_keeps_no_labels_unless_one_per_trace_was_sent(labels):
     assert "trace_labels" not in pane(["a", "b"], labels)

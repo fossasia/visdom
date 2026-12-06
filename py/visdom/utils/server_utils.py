@@ -890,20 +890,21 @@ def pair_by_label(labels, entry_labels, names=None, new_names=None):
     label numbers. An entry whose label has no trace yet joins a trace without
     a label (one added by name) that already has the name its new trace would
     get, given as ``names`` and ``new_names``, rather than adding a second
-    trace of that name.
+    trace of that name. Only string names are matched.
     """
     free, unlabelled = {}, {}
     for i, label in enumerate(labels):
         if label is not None:
             free.setdefault(str(label), []).append(i)
-        elif names is not None:
+        elif names is not None and isinstance(names[i], str):
             unlabelled.setdefault(names[i], []).append(i)
     idxs = []
     for at, label in enumerate(entry_labels):
+        new_name = new_names[at] if new_names is not None else None
         if free.get(str(label)):
             idxs.append(free[str(label)].pop(0))
-        elif new_names is not None and unlabelled.get(new_names[at]):
-            idxs.append(unlabelled[new_names[at]].pop(0))
+        elif isinstance(new_name, str) and unlabelled.get(new_name):
+            idxs.append(unlabelled[new_name].pop(0))
         else:
             idxs.append(None)
     return idxs

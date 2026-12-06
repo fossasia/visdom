@@ -549,6 +549,13 @@ class TestAppendWithoutLabels(PlotUpdateTestCase):
                 self.assertIn("distinct", resp.reason)
         self.assertFalse(self.win_exists("w"))
 
+    def test_a_legend_entry_that_isnt_a_string_names_a_new_trace(self):
+        """It used to be looked up as a trace name, which raised a 500."""
+        self.create_pane(["a"], trace_labels=[1])
+        resp = self.append("x", trace_labels=[2], opts={"legend": ["a", ["b"]]})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.xs(), [("a", [0]), (["b"], [9])])
+
     def test_a_pane_saved_with_a_label_twice_is_appended_to_in_order(self):
         """No new trace for a label it already holds, whatever the env says."""
         self.create_pane(["a", "b"], trace_labels=[1, 2])
