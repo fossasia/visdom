@@ -22,9 +22,9 @@ it is the short list of knobs that actually changed between them.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Protocol, Sequence
+from typing import Any, Generator, Iterable, Optional, Protocol, Sequence
 
-from visdom.experiments.query import ExperimentLike
+from visdom.experiments.query import ExperimentLike, latest_metric_values
 
 
 class ComparableExperiment(ExperimentLike, Protocol):
@@ -49,12 +49,11 @@ def _metric_values(experiment: ComparableExperiment) -> dict:
     Metrics are a time series, but a comparison wants one number per run, so the
     most recent observation wins — the same value
     :func:`~visdom.experiments.query.build_record` compares on, so a run found by
-    ``acc > 0.9`` shows that same ``acc`` here.
+    ``acc > 0.9`` shows that same ``acc`` here. Read through the query layer's
+    helper so both answer identically for an experiment that cannot shortcut
+    the series.
     """
-    latest: dict[str, Any] = {}
-    for metric in reversed(experiment.metrics):
-        latest.setdefault(metric.key, metric.value)
-    return latest
+    return latest_metric_values(experiment)
 
 
 def _tag_values(experiment: ComparableExperiment) -> dict:
@@ -80,14 +79,76 @@ def _same_value(a: Any, b: Any) -> bool:
     ``amp=1``; :mod:`~visdom.experiments.query` draws the same line by refusing to
     treat a bool as a number. Looser than ``==`` about NaN, which is never equal
     to itself: a metric that is NaN in every run agrees across them, and calling
-    that a difference would bury the real ones.
+    that a difference would bury the real ones. Apply these rules inside lists,
+    tuples, sets, frozensets and dictionaries without consuming the Python call
+    stack.
     """
-    if isinstance(a, bool) != isinstance(b, bool):
-        return False
-    if isinstance(a, float) and isinstance(b, float):
-        if math.isnan(a) and math.isnan(b):
-            return True
-    return bool(a == b)
+    comparisons = [_comparison_steps(a, b)]
+    result = None
+    while comparisons:
+        try:
+            left, right = comparisons[-1].send(result)
+        except StopIteration as completed:
+            comparisons.pop()
+            result = completed.value
+        else:
+            comparisons.append(_comparison_steps(left, right))
+            result = None
+    assert result is not None
+    return result
+
+
+def _comparison_steps(
+    a: Any, b: Any
+) -> Generator[tuple[Any, Any], Optional[bool], bool]:
+    """Walk ordered pairs and suspend when a set member needs matching.
+
+    A yielded candidate pair receives its result from the outer stack. On a
+    mismatch, the current set can keep looking for another matching member.
+    """
+    comparisons = [iter(((a, b),))]
+    while comparisons:
+        pair = next(comparisons[-1], None)
+        if pair is None:
+            comparisons.pop()
+            continue
+        a, b = pair
+        if a is b and isinstance(a, (list, tuple, set, frozenset, dict)):
+            continue
+        if isinstance(a, bool) != isinstance(b, bool):
+            return False
+        if (isinstance(a, list) and isinstance(b, list)) or (
+            isinstance(a, tuple) and isinstance(b, tuple)
+        ):
+            if len(a) != len(b):
+                return False
+            comparisons.append(zip(a, b))
+        elif isinstance(a, (set, frozenset)) and isinstance(b, (set, frozenset)):
+            if len(a) != len(b):
+                return False
+            unmatched = list(b)
+            for item in a:
+                for index, candidate in enumerate(unmatched):
+                    if (yield item, candidate):
+                        unmatched.pop(index)
+                        break
+                else:
+                    return False
+        elif isinstance(a, dict) and isinstance(b, dict):
+            if a.keys() != b.keys():
+                return False
+            # Match values in a's key order, regardless of b's insertion order.
+            comparisons.append(zip(a.values(), map(b.__getitem__, a)))
+        elif (
+            isinstance(a, float)
+            and isinstance(b, float)
+            and math.isnan(a)
+            and math.isnan(b)
+        ):
+            continue
+        elif not bool(a == b):
+            return False
+    return True
 
 
 def _group_values(present: dict) -> list:

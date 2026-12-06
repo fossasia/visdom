@@ -30,6 +30,8 @@ from visdom.server.defaults import (
     DEFAULT_ENV_PATH,
     DEFAULT_HOSTNAME,
     DEFAULT_PORT,
+    DEFAULT_ENV_IDLE_SECONDS,
+    MIN_ENV_IDLE_SECONDS,
     DEFAULT_SAVE_INTERVAL,
     DEFAULT_SAVE_THRESHOLD,
 )
@@ -88,11 +90,18 @@ def start_server(
     ssl_keyfile=None,
     save_interval=DEFAULT_SAVE_INTERVAL,
     save_threshold=DEFAULT_SAVE_THRESHOLD,
+    internal_port=None,
+    internal_ssl_certfile=None,
+    internal_ssl_keyfile=None,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
     # from leaving a storage worker and an open port behind.
     ssl_ctx = _build_ssl_context(ssl_certfile, ssl_keyfile)
+    internal_ssl_ctx = _build_internal_ssl_context(
+        internal_port, internal_ssl_certfile, internal_ssl_keyfile
+    )
     asyncio.run(
         _serve(
             port=port,
@@ -108,8 +117,22 @@ def start_server(
             ssl_ctx=ssl_ctx,
             save_interval=save_interval,
             save_threshold=save_threshold,
+            env_idle_seconds=env_idle_seconds,
+            internal_port=internal_port,
+            internal_ssl_ctx=internal_ssl_ctx,
         )
     )
+
+
+def _build_internal_ssl_context(internal_port, certfile, keyfile):
+    if internal_port is None:
+        return None
+    if not (certfile and keyfile):
+        raise ValueError(
+            "the internal port is only served over TLS: pass "
+            "internal_ssl_certfile and internal_ssl_keyfile"
+        )
+    return _build_ssl_context(certfile, keyfile)
 
 
 def _build_ssl_context(ssl_certfile, ssl_keyfile):
@@ -191,6 +214,9 @@ async def _serve(
     ssl_ctx,
     save_interval,
     save_threshold,
+    internal_port=None,
+    internal_ssl_ctx=None,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 
@@ -210,6 +236,7 @@ async def _serve(
         eager_data_loading=eager_data_loading,
         save_interval=save_interval,
         save_threshold=save_threshold,
+        env_idle_seconds=env_idle_seconds,
     )
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
@@ -231,6 +258,18 @@ async def _serve(
     app.port = port
     server.add_sockets(sockets)
 
+    internal_server = None
+    if internal_port is not None:
+        internal_server = tornado.httpserver.HTTPServer(
+            app.internal_application(), ssl_options=internal_ssl_ctx
+        )
+        internal_server.add_sockets(
+            tornado.netutil.bind_sockets(
+                internal_port, address=bind_addr, family=family
+            )
+        )
+        logging.info(f"Internal endpoints on port {internal_port}")
+
     logging.info("Application Started")
     logging.info(f"Working directory: {os.path.abspath(env_path)}")
 
@@ -242,7 +281,9 @@ async def _serve(
     stop = asyncio.Event()
     _install_stop_handlers(stop)
 
-    app.server_state.start_autosave()
+    app.start_autosave()
+    app.start_env_eviction()
+    app.start_ownership_monitor()
 
     if "HOSTNAME" in os.environ and hostname == DEFAULT_HOSTNAME:
         hostname = os.environ["HOSTNAME"]
@@ -261,6 +302,9 @@ async def _serve(
     finally:
         logging.info("Shutting down")
         server.stop()
+        if internal_server is not None:
+            internal_server.stop()
+        app.drain_sockets()
         # Through the state that owns them: rebinding ``app.subs`` left both
         # the live sockets and the dictionaries the handlers share untouched.
         app.server_state.close_connections()
@@ -286,6 +330,29 @@ def main(print_func=None):
         type=valid_port,
         default=DEFAULT_PORT,
         help="port to run the server on.",
+    )
+    parser.add_argument(
+        "-internal_port",
+        metavar="internal_port",
+        type=valid_port,
+        default=None,
+        help="port for the endpoints a gateway calls, which only answer signed "
+        "requests. They are not served at all when this is unset.",
+    )
+    parser.add_argument(
+        "-internal_ssl_certfile",
+        metavar="internal_ssl_certfile",
+        type=str,
+        default=None,
+        help="certificate the internal port is served with. Required with "
+        "-internal_port.",
+    )
+    parser.add_argument(
+        "-internal_ssl_keyfile",
+        metavar="internal_ssl_keyfile",
+        type=str,
+        default=None,
+        help="private key for -internal_ssl_certfile.",
     )
     parser.add_argument(
         "-hostname",
@@ -366,6 +433,17 @@ def main(print_func=None):
         "so a busy one is not left unsaved for a whole interval. 0 disables.",
     )
     parser.add_argument(
+        "-env_idle_seconds",
+        metavar="env_idle_seconds",
+        type=int,
+        default=DEFAULT_ENV_IDLE_SECONDS,
+        help="Drop a saved environment from memory once nothing has touched "
+        "it for this many seconds; it is read back from disk on next use. "
+        "Bounds the memory a long-running server holds. 0 (default) keeps "
+        "every environment loaded; otherwise at least %d. Has no effect "
+        "without an env_path." % MIN_ENV_IDLE_SECONDS,
+    )
+    parser.add_argument(
         "-ssl_certfile",
         metavar="ssl_certfile",
         type=str,
@@ -392,6 +470,12 @@ def main(print_func=None):
 
     if bool(FLAGS.ssl_certfile) != bool(FLAGS.ssl_keyfile):
         parser.error("-ssl_certfile and -ssl_keyfile must be provided together.")
+    if FLAGS.internal_port is not None and not (
+        FLAGS.internal_ssl_certfile and FLAGS.internal_ssl_keyfile
+    ):
+        parser.error(
+            "-internal_port needs -internal_ssl_certfile and -internal_ssl_keyfile."
+        )
 
     try:
         logging_level = int(FLAGS.logging_level)
@@ -459,6 +543,12 @@ def main(print_func=None):
     else:
         user_credential = None
 
+    if FLAGS.env_idle_seconds < 0 or 0 < FLAGS.env_idle_seconds < MIN_ENV_IDLE_SECONDS:
+        parser.error(
+            "-env_idle_seconds must be 0 (off) or at least %d seconds"
+            % MIN_ENV_IDLE_SECONDS
+        )
+
     start_server(
         port=FLAGS.port,
         hostname=FLAGS.hostname,
@@ -474,6 +564,10 @@ def main(print_func=None):
         ssl_keyfile=FLAGS.ssl_keyfile,
         save_interval=FLAGS.save_interval,
         save_threshold=FLAGS.save_threshold,
+        env_idle_seconds=FLAGS.env_idle_seconds,
+        internal_port=FLAGS.internal_port,
+        internal_ssl_certfile=FLAGS.internal_ssl_certfile,
+        internal_ssl_keyfile=FLAGS.internal_ssl_keyfile,
     )
 
 

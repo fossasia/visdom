@@ -45,6 +45,7 @@ from visdom.server.handlers.web_handlers import (
 )
 from visdom.utils.server_utils import LazyEnvData
 
+from testutils.fakes import SpyStore
 from testutils.http import VisdomHTTPTestCase
 from testutils.payloads import env_payload
 
@@ -84,6 +85,21 @@ class TestWindowRead(VisdomHTTPTestCase):
         second = self.create_text_window(content="second")
         self.assertEqual(set(self.get_win_data()), {first, second})
 
+    def test_read_all_windows_nonexistent_env_returns_empty_dict(self):
+        self.assertEqual(self.get_win_data(eid="nonexistent_env"), {})
+
+    def test_read_specific_window_nonexistent_env_returns_404(self):
+        resp = self.post_json("/win_data", {"eid": "nonexistent_env", "win": "w1"})
+        self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, "environment not found")
+
+    def test_read_nonexistent_env_unicode_eid_returns_404(self):
+        resp = self.post_json(
+            "/win_data", {"eid": "nonexistent_env_日本語_🚀", "win": "any_win"}
+        )
+        self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, "environment not found")
+
 
 class TestWindowWrite(VisdomHTTPTestCase):
     def test_window_data_can_be_replaced(self):
@@ -114,6 +130,94 @@ class TestWindowClose(VisdomHTTPTestCase):
         self.create_text_window(content="b")
         self.close_window(None)
         self.assertEqual(self.get_win_data(), {})
+
+    def test_close_nonexistent_env_is_noop(self):
+        resp = self.close_window(win="w1", eid="nonexistent_env")
+        self.assertEqual(resp.code, 200)
+
+    def test_close_all_windows_nonexistent_env_is_noop(self):
+        resp = self.close_window(win=None, eid="nonexistent_env")
+        self.assertEqual(resp.code, 200)
+
+    def test_close_window_in_nonexistent_unicode_env_is_noop(self):
+        win = self.create_text_window(content="preserve")
+        resp = self.close_window(win=win, eid="nonexistent_env_日本語_🚀")
+        self.assertEqual(resp.code, 200)
+        self.assertTrue(self.win_exists(win))
+
+
+class TestCloseWritesUndoOffTheLoop(VisdomHTTPTestCase):
+    """``/close`` records the panes it closed without writing on the loop.
+
+    The route became a coroutine with the other hot posts, but the undo entry
+    it leaves behind was still written inline: one read and one rewrite of the
+    environment's undo file per pane, on the thread serving every other
+    request. Closing an environment with a screenful of panes therefore stalled
+    the server for as many file writes as it had panes.
+    """
+
+    def get_app(self):
+        # ``ServerState`` keeps its own reference to the store, so the spy has
+        # to be what the application builds for itself.
+        with mock.patch("visdom.server.app.JSONStore", SpyStore):
+            app = super().get_app()
+        self.spy = app.storage
+        return app
+
+    def setUp(self):
+        super().setUp()
+        for win in ("win_0", "win_1", "win_2"):
+            self.create_text_window(win=win)
+        self.spy.threads.clear()
+
+    def threads_for(self, method):
+        return [name for called, name in self.spy.threads if called == method]
+
+    def assertOnTheStorageWorker(self, *methods):
+        """Each of ``methods`` reached the store, and only on the worker."""
+        for method in methods:
+            ran = self.threads_for(method)
+            self.assertTrue(ran, "{0} never reached the store".format(method))
+            for name in ran:
+                self.assertTrue(name.startswith("visdom-storage"), (method, name))
+
+    def test_the_undo_stack_is_read_and_written_on_the_storage_worker(self):
+        self.assertEqual(self.close_window("win_0").code, 200)
+
+        self.assertOnTheStorageWorker("load_undo", "save_undo")
+
+    def test_closing_the_whole_env_writes_the_stack_once(self):
+        self.assertEqual(self.close_window(None).code, 200)
+
+        self.assertEqual(self.panes(), {})
+        self.assertEqual(len(self.threads_for("save_undo")), 1)
+        self.assertOnTheStorageWorker("load_undo", "save_undo")
+
+    def test_every_closed_pane_is_still_recorded_for_undo(self):
+        self.close_window(None)
+
+        self.assertEqual(self._app.storage.load_undo("main")[-1][0], "win_2")
+        self.assertEqual(len(self._app.storage.load_undo("main")), 3)
+
+    def test_closing_the_whole_env_marks_it_once_per_pane(self):
+        """The save counter is what it was when each pane wrote its own entry."""
+        before = self._app.dirty_envs["main"]
+
+        self.close_window(None)
+
+        self.assertEqual(self._app.dirty_envs["main"] - before, 3)
+
+    def test_a_pane_that_is_already_gone_writes_no_undo_entry(self):
+        self.close_window("win_0")
+        self.spy.threads.clear()
+
+        self.assertEqual(self.close_window("win_0").code, 200)
+
+        self.assertEqual(self.threads_for("save_undo"), [])
+
+    def test_the_close_wrap_function_is_a_coroutine(self):
+        """It awaits the undo write, so a caller that forgets to await it breaks."""
+        self.assertTrue(inspect.iscoroutinefunction(CloseHandler.wrap_func))
 
 
 class TestUpdateMissingWindow(VisdomHTTPTestCase):
@@ -284,6 +388,56 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         self.assertEqual(pane["type"], "image_history")
         self.assertEqual(len(pane["content"]), 2)
         self.assertNotEqual(pane["content"][0]["src"], pane["content"][1]["src"])
+
+    def test_missing_heatmap_gets_the_same_layout_as_normal_creation(self):
+        vis = self.client(use_preflight_checks=False)
+        data = np.array([[1.0, 2.0], [3.0, 4.0]])
+        opts = dict(title="Heat", xlabel="epoch", ylabel="sample", marginleft=7)
+        vis.heatmap(data, win="normal", opts=dict(opts))
+        normal = self.get_win_data("normal")["content"]
+        self.assertEqual(normal["layout"]["xaxis"]["title"], {"text": "epoch"})
+        self.assertEqual(normal["layout"]["yaxis"]["title"], {"text": "sample"})
+        self.assertEqual(normal["layout"]["margin"]["l"], 7)
+
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            with self.subTest(update=update):
+                self.assertFalse(self.win_exists(update))
+                vis.heatmap(data, win=update, update=update, opts=dict(opts))
+                self.assertEqual(self.get_win_data(update)["content"], normal)
+        self.assertEqual(vis.requests, ["events"] + ["update"] * 4)
+
+    def test_later_appends_keep_the_existing_layout_and_extend_data(self):
+        vis = self.client(use_preflight_checks=False)
+        data = np.array([[1.0, 2.0], [3.0, 4.0]])
+        opts = dict(title="Original", xlabel="epoch", ylabel="sample", marginleft=7)
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            for append_created in (False, True):
+                with self.subTest(update=update, append_created=append_created):
+                    win = "{}_{}".format(update, append_created)
+                    vis.heatmap(
+                        data,
+                        win=win,
+                        update=update if append_created else None,
+                        opts=dict(opts),
+                    )
+                    layout = self.get_win_data(win)["content"]["layout"]
+                    axis = 0 if update.endswith("Row") else 1
+                    extra = np.full((1, 2) if axis == 0 else (2, 1), 5.0)
+                    vis.heatmap(
+                        extra,
+                        win=win,
+                        update=update,
+                        opts=dict(title="Changed", xlabel="changed", marginleft=99),
+                    )
+                    content = self.get_win_data(win)["content"]
+                    self.assertEqual(content["layout"], layout)
+                    pieces = (
+                        (extra, data) if update.startswith("prepend") else (data, extra)
+                    )
+                    self.assertEqual(
+                        content["data"][0]["z"],
+                        np.concatenate(pieces, axis=axis).tolist(),
+                    )
 
 
 class TestWindowOrdering(VisdomHTTPTestCase):
