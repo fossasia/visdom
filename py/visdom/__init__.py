@@ -279,7 +279,23 @@ def loadfile(filename):
         return fileobj.read()
 
 
-def _finite_range(ar):
+# Anything not 'append' replaces the data, so a typo such as 'apend' would
+# silently wipe the plot. 'insert' and 'new' are kept because the examples
+# use them to add a trace.
+LINE_UPDATES = (None, "append", "replace", "remove", "insert", "new")
+
+
+def _check_line_update(update):
+    """Raise for an ``update`` that line/scatter/learning_curve don't know."""
+    # A str check first: a list reaches here as a numpy array, whose `in`
+    # compares element by element and would let ['append'] through.
+    if not (update is None or isinstance(update, str)) or update not in LINE_UPDATES:
+        raise ValueError(
+            "update must be one of {}, got {!r}".format(LINE_UPDATES, update)
+        )
+
+
+def _finite_range(ar, *, as_float=True):
     """Smallest and largest finite value in `ar`, or `None` if it has none.
 
     This is `ar[np.isfinite(ar)].min()/.max()`, except that the mask does not
@@ -287,7 +303,8 @@ def _finite_range(ar):
     element just to read two numbers off it, which on an image-sized array is
     a second full array per call. `fmin`/`fmax` skip NaN the same way and
     reduce in place, so only an infinity -- which they propagate rather than
-    skip -- needs the mask at all.
+    skip -- needs the mask at all. Set `as_float=False` to retain extended
+    floating-point extrema for image normalization.
     """
     if ar.size == 0:
         return None
@@ -299,8 +316,10 @@ def _finite_range(ar):
         finite = ar[np.isfinite(ar)]
         if finite.size == 0:
             return None
-        return float(finite.min()), float(finite.max())
-    return float(ar_min), float(ar_max)
+        ar_min, ar_max = finite.min(), finite.max()
+    if as_float:
+        return float(ar_min), float(ar_max)
+    return ar_min.item(), ar_max.item()
 
 
 def _title2str(opts):
@@ -739,6 +758,39 @@ def _to_numpy(a):
     return a
 
 
+def _plain_scalar(value, what):
+    """Turn a one-element tensor or numpy value into a plain Python number.
+
+    Anything else is returned as it is, except a complex number, which JSON
+    can't carry.
+    """
+    item = getattr(value, "item", None)
+    if callable(item):
+        numel = getattr(value, "numel", None)
+        count = numel() if callable(numel) else getattr(value, "size", 1)
+        if count != 1:
+            raise TypeError(
+                "{} must be a single value, got {} values".format(what, count)
+            )
+        # A masked value is missing; item() would give its hidden fill instead.
+        if np.ma.is_masked(value):
+            return None
+        value = item()
+    if isinstance(value, (complex, np.complexfloating)):
+        raise TypeError("{} must be a real number, got {}".format(what, value))
+    if not isinstance(value, np.floating):
+        return value
+    # np.longdouble.item() stays a numpy scalar, which json can't encode.
+    number = float(value)
+    # A float can't hold it, and inf or 0 would send a different value. The
+    # message uses str(): format() would print the value as that float.
+    if math.isinf(number) and np.isfinite(value):
+        raise ValueError("{} is too large to send: {!s}".format(what, value))
+    if number == 0 and value != 0:
+        raise ValueError("{} is too small to send: {!s}".format(what, value))
+    return number
+
+
 def pytorch_wrap(f):
     @wraps(f)
     def wrapped_f(*args, **kwargs):
@@ -770,7 +822,7 @@ def _binary_clf_curve(y_true, y_score, pos_label=1):
     y_score = y_score[desc_score_indices]
     y_true = y_true[desc_score_indices]
 
-    distinct_value_indices = np.where(np.diff(y_score))[0]
+    distinct_value_indices = np.where(y_score[1:] != y_score[:-1])[0]
     threshold_idxs = np.r_[distinct_value_indices, y_true.size - 1]
 
     tps = np.cumsum(y_true, dtype=float)[threshold_idxs]
@@ -1779,6 +1831,12 @@ class Visdom(object):
             raise TypeError("params must be a dict of {name: value}")
         if tags is not None and not isinstance(tags, dict):
             raise TypeError("tags must be a dict of {name: value}")
+        if params is not None:
+            params = {
+                k: _plain_scalar(v, "param {!r}".format(k)) for k, v in params.items()
+            }
+        if tags is not None:
+            tags = {k: _plain_scalar(v, "tag {!r}".format(k)) for k, v in tags.items()}
         return self._experiment_send(
             {
                 "action": "log",
@@ -1795,10 +1853,15 @@ class Visdom(object):
 
         `metrics` is a dict of `{name: value}` recorded at an optional training
         `step`; the experiment is created automatically if it does not exist yet.
+        Values and `step` may be one-element torch tensors or numpy values.
         Returns the updated experiment as a dict.
         """
         if not isinstance(metrics, dict) or not metrics:
             raise TypeError("metrics must be a non-empty dict of {name: value}")
+        metrics = {
+            k: _plain_scalar(v, "metric {!r}".format(k)) for k, v in metrics.items()
+        }
+        step = _plain_scalar(step, "step")
         return self._experiment_send(
             {"action": "metrics", "metrics": metrics, "step": step}, env
         )
@@ -2110,13 +2173,18 @@ class Visdom(object):
         )
 
     def delete_envs(self, env_list):
-        """This function deletes a list of environments."""
+        """Delete a list of environments.
+
+        Validate all environment ID types before sending any delete request.
+        """
         if not isinstance(env_list, list):
             raise TypeError("env_list must be a list of strings")
-        responses = []
+        env_list = tuple(env_list)
         for env in env_list:
             if not isinstance(env, str):
                 raise TypeError(f"Environment ID must be a string, got {type(env)}")
+        responses = []
+        for env in env_list:
             responses.append(self.delete_env(env))
         return responses
 
@@ -2782,14 +2850,21 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img)
+            finite_range = _finite_range(img, as_float=False)
             if finite_range is not None:
                 img_min, img_max = finite_range
             else:
                 img_min, img_max = 0.0, 0.0
             if opts.get("normalize", False):
                 if img_max > img_min:
-                    img = (img - img_min) / (img_max - img_min) * 255.0
+                    with np.errstate(over="ignore"):
+                        span = img_max - img_min
+                    if span > np.finfo(img.dtype).max.item():
+                        scale = max(abs(img_min), abs(img_max))
+                        img = img / scale
+                        img_min, img_max = img_min / scale, img_max / scale
+                        span = img_max - img_min
+                    img = (img - img_min) / span * 255.0
                 else:
                     img = np.zeros_like(img)
             elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
@@ -2921,14 +2996,21 @@ class Visdom(object):
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
             img = img.astype(np.float64)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img)
+            finite_range = _finite_range(img, as_float=False)
             if finite_range is not None:
                 img_min, img_max = finite_range
             else:
                 img_min, img_max = 0.0, 0.0
             if opts.get("normalize", False):
                 if img_max > img_min:
-                    img = (img - img_min) / (img_max - img_min) * 255.0
+                    with np.errstate(over="ignore"):
+                        span = img_max - img_min
+                    if span > np.finfo(img.dtype).max.item():
+                        scale = max(abs(img_min), abs(img_max))
+                        img = img / scale
+                        img_min, img_max = img_min / scale, img_max / scale
+                        span = img_max - img_min
+                    img = (img - img_min) / span * 255.0
                 else:
                     img = np.zeros_like(img)
             elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
@@ -3176,11 +3258,7 @@ class Visdom(object):
 
         if tensor is not None:
             import scipy.io.wavfile  # type: ignore
-            import tempfile
 
-            audiofile = os.path.join(
-                tempfile.gettempdir(), "%s.wav" % next(tempfile._get_candidate_names())
-            )
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
             tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
@@ -3190,15 +3268,17 @@ class Visdom(object):
                 tensor = np.zeros_like(tensor, dtype=np.int16)
             else:
                 tensor = np.int16(tensor / max_val * 32767)
-            scipy.io.wavfile.write(audiofile, opts.get("sample_frequency"), tensor)
-
-        audiofile = os.fsdecode(audiofile)
-        extension = audiofile.split(".")[-1].lower()
-        mimetypes = {"wav": "wav", "mp3": "mp3", "ogg": "ogg", "flac": "flac"}
-        mimetype = mimetypes.get(extension)
-        assert mimetype is not None, "unknown audio type: %s" % extension
-
-        bytestr = loadfile(audiofile)
+            with BytesIO() as buffer:
+                scipy.io.wavfile.write(buffer, opts.get("sample_frequency"), tensor)
+                bytestr = buffer.getvalue()
+            mimetype = "wav"
+        else:
+            audiofile = os.fsdecode(audiofile)
+            extension = audiofile.split(".")[-1].lower()
+            mimetypes = {"wav": "wav", "mp3": "mp3", "ogg": "ogg", "flac": "flac"}
+            mimetype = mimetypes.get(extension)
+            assert mimetype is not None, "unknown audio type: %s" % extension
+            bytestr = loadfile(audiofile)
         audiodata = """
             <audio controls>
                 <source type="audio/%s" src="data:audio/%s;base64,%s">
@@ -3358,6 +3438,7 @@ class Visdom(object):
         `update='append'`, `step` must be specified to avoid repeatedly appending
         points at the same x-coordinate.
         """
+        _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
         metric_items = list(metrics.items())
         assert len(metric_items) > 0, "must provide at least one metric"
@@ -3458,6 +3539,9 @@ class Visdom(object):
         Update data that is all NaN is ignored (can be used for masking update).
         Using `update='append'` will create a plot if it doesn't exist
         and append to the existing plot otherwise.
+        'insert' and 'new' are older names kept for compatibility: they act
+        like 'replace' on the trace in `name`, adding it if it is missing.
+        Any other value raises ValueError.
 
         The following `opts` are supported:
 
@@ -3473,6 +3557,7 @@ class Visdom(object):
         - `opts.aspectratio`      : `{'x', 'y', 'z'}` scale dict, applied when
                                     `aspectmode` is `'manual'`
         """
+        _check_line_update(update)
         if opts and opts.get("store_history") and update is not None:
             raise ValueError(
                 "Cannot use store_history=True together with the update parameter"
@@ -3764,6 +3849,9 @@ class Visdom(object):
         Update data that is all NaN is ignored (can be used for masking update).
         Using `update='append'` will create a plot if it doesn't exist
         and append to the existing plot otherwise.
+        'insert' and 'new' are older names kept for compatibility: they act
+        like 'replace' on the trace in `name`, adding it if it is missing.
+        Any other value raises ValueError.
 
         The following `opts` are supported:
 
@@ -3781,6 +3869,7 @@ class Visdom(object):
         If `update` is specified, the figure will be updated without
         creating a new plot -- this can be used for efficient updating.
         """
+        _check_line_update(update)
         if update is not None:
             if update == "remove":
                 return self.scatter(
