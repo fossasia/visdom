@@ -1390,3 +1390,17 @@ def test_heatmap_tuple_inputs(capture_send):
     trace = sent["payload"]["data"][0]
     assert trace["type"] == "heatmap"
     assert trace["z"] == [[1, 2], [3, 4]]
+
+
+def test_confusion_matrix_mixed_tuple_labels_preserves_types(capture_send):
+    """confusion_matrix with labels=(1, 'other') preserves int/str types."""
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            y_true=np.array([1, "other"], dtype=object),
+            y_pred=np.array([1, "other"], dtype=object),
+            labels=(1, "other"),
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "heatmap"
+    assert trace["z"] == [[1, 0], [0, 1]]

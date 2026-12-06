@@ -746,7 +746,13 @@ def _resolve_torch_types():
 
 def _to_numpy(a):
     if isinstance(a, (list, tuple)):
-        return np.array(a)
+        arr = np.array(a)
+        if arr.dtype.kind in ("U", "S") and any(
+            not isinstance(x, (str, bytes))
+            for x in np.asarray(a, dtype=object).flat
+        ):
+            return np.array(a, dtype=object)
+        return arr
     # one isinstance against the whole tuple rather than a Python loop: this
     # runs per argument of every plot call, and with no torch imported and
     # nothing registered in torch_types it is a single dict lookup.

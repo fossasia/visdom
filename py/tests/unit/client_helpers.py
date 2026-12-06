@@ -1161,6 +1161,12 @@ def test_to_numpy_converts_tuples_and_lists():
     assert isinstance(arr_from_list, np.ndarray)
     assert np.array_equal(arr_from_list, np.array([1, 2, 3]))
 
+    arr_from_mixed = _to_numpy((1, "other"))
+    assert isinstance(arr_from_mixed, np.ndarray)
+    assert arr_from_mixed.dtype == object
+    assert arr_from_mixed[0] == 1 and isinstance(arr_from_mixed[0], int)
+    assert arr_from_mixed[1] == "other"
+
 
 # ------------------------------------------------------------ _finite_range ----
 
