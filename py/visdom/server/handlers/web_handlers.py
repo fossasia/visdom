@@ -1292,7 +1292,9 @@ def _decode_json_body(body):
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
+        # The decoder raises RecursionError, not ValueError, on JSON nested
+        # deeper than the interpreter's recursion limit.
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
