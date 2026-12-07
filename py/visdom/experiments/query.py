@@ -32,7 +32,7 @@ The grammar (lowest-to-highest precedence)::
     value       := NUMBER | STRING | BOOL | BAREWORD
 
 ``AND``/``OR``/``contains`` are case-insensitive keywords; ``true``/``false``
-(unquoted) parse as booleans. Anything else on the value side is a string — quote it (``"..."`` or ``'...'``) if it contains spaces or a reserved word.
+(unquoted) parse as booleans. Anything else on the value side is a string. Quote values with spaces or reserved words.
 Field names may also be quoted with the same syntax when they contain spaces, punctuation, or a reserved word.
 
 Those keywords are reserved on the field-name side too, so a param, metric or
@@ -304,7 +304,11 @@ class _Parser:
         return self._parse_comparison()
 
     def _parse_comparison(self) -> Node:
-        key_token = self._expect("STRING" if self._peek() is not None and self._peek().kind == "STRING" else "IDENT", what="a field name")
+        key_token = self._peek()
+        if key_token is not None and key_token.kind == "STRING":
+            key_token = self._advance()
+        else:
+            key_token = self._expect("IDENT", what="a field name")
         op_token = self._expect("OP", what="a comparison operator")
         value = self._parse_value()
         return Comparison(key_token.value, op_token.value, value)
