@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+"""Column legends given as NumPy arrays in bar, boxplot and violin."""
+
+import json
+
+import numpy as np
+import pytest
+
+from visdom.utils.shared_utils import NanSafeEncoder
+
+pytestmark = pytest.mark.unit
+
+PLOTS = ["bar", "boxplot", "violin"]
+
+
+@pytest.mark.parametrize("method", PLOTS)
+@pytest.mark.parametrize(
+    "legend",
+    [
+        np.array(["first", "second", "third"]),
+        np.array([10, 20, 30]),
+    ],
+)
+def test_ndarray_legend_names_each_column(capture_send, method, legend):
+    X = np.arange(12.0).reshape(4, 3)
+    sent = capture_send(lambda v: getattr(v, method)(X, opts={"legend": legend}))
+
+    traces = sent["payload"]["data"]
+    assert [trace["name"] for trace in traces] == legend.tolist()
+    assert sent["payload"]["opts"]["legend"] == legend.tolist()
+    # The payload must survive the encoder used for the real request.
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.parametrize("method", PLOTS)
+def test_ndarray_legend_does_not_mutate_caller_opts(capture_send, method):
+    legend = np.array(["a", "b"])
+    opts = {"legend": legend}
+    capture_send(lambda v: getattr(v, method)(np.ones((3, 2)), opts=opts))
+    assert opts["legend"] is legend
+
+
+@pytest.mark.parametrize("method", PLOTS)
+def test_ndarray_legend_length_is_still_validated(offline_client, method):
+    with pytest.raises(AssertionError):
+        getattr(offline_client, method)(
+            np.ones((3, 2)), opts={"legend": np.array(["only-one"])}
+        )
+
+
+@pytest.mark.parametrize("method", PLOTS)
+def test_list_legend_is_unchanged(capture_send, method):
+    sent = capture_send(
+        lambda v: getattr(v, method)(np.ones((3, 2)), opts={"legend": ["a", "b"]})
+    )
+    assert [trace["name"] for trace in sent["payload"]["data"]] == ["a", "b"]

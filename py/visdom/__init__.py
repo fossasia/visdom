@@ -926,6 +926,21 @@ def _curve_legend(legend, default_legend, required=None):
     return list(legend[:required])
 
 
+def _column_legend_opts(opts):
+    """Return ``opts`` with an ndarray ``legend`` converted to a list.
+
+    ``bar``, ``boxplot`` and ``violin`` name one series per column from
+    ``opts.legend``. An ndarray there cannot be tested for truth and is not
+    JSON serializable, so it is replaced by its ``tolist()`` in a copy of
+    ``opts``; the caller's dict is left as it was.
+    """
+    if opts is None:
+        return {}
+    if isndarray(opts.get("legend")):
+        opts = dict(opts, legend=opts["legend"].tolist())
+    return opts
+
+
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
     trapezoid = getattr(np, "trapezoid", None)
@@ -4478,7 +4493,7 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
@@ -4544,7 +4559,7 @@ class Visdom(object):
                 "x": positions,
                 "type": "bar",
             }
-            if opts.get("legend"):
+            if opts.get("legend") is not None:
                 _data["name"] = opts["legend"][k]
             data.append(_data)
 
@@ -4672,7 +4687,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4692,7 +4707,7 @@ class Visdom(object):
                 ),
                 "type": "box",
             }
-            if opts.get("legend"):
+            if opts.get("legend") is not None:
                 _data["name"] = opts["legend"][k]
             else:
                 _data["name"] = "column " + str(k)
@@ -5668,7 +5683,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5710,7 +5725,11 @@ class Visdom(object):
         data = []
         for k in range(X.shape[1]):
             col_data = X.take(k, 1).tolist()
-            label = opts["legend"][k] if opts.get("legend") else "column " + str(k)
+            label = (
+                opts["legend"][k]
+                if opts.get("legend") is not None
+                else "column " + str(k)
+            )
 
             trace = {
                 "type": "violin",
