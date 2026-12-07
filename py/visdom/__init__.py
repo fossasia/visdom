@@ -4931,7 +4931,7 @@ class Visdom(object):
 
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.legend`  : `list` containing legend names
-        - `opts.multi_series`: treat row-vector `X` (shape `1xM`) as `M` separate series (`bool`; default = `False`, automatically enabled when single-timestamp `Y` or matching legend is provided)
+        - `opts.multi_series`: treat row-vector `X` (shape `1xM`) as `M` separate series (`bool`; default = `False`, automatically enabled when a single-timestamp `Y` is provided)
         """
 
         opts = {} if opts is None else opts.copy()
@@ -4966,18 +4966,13 @@ class Visdom(object):
 
         # Determine multi-series handling for row-vector X inputs (e.g. shape (1, M) with M > 1):
         # 1. If explicitly specified via opts.multi_series / multiseries, honor that boolean.
-        # 2. Otherwise (default), treat as multi-series when Y has a single timestamp or when
-        #    opts.legend explicitly specifies M labels matching the number of series.
+        # 2. Otherwise (default), treat as multi-series when Y provides a single timestamp.
         # 3. Otherwise, preserve legacy behavior and treat as a 1D sequence of M points.
         is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
         if val is not None:
             multi_series = bool(val)
         elif is_row_matrix:
-            y_is_single_timestamp = Y is not None and np.asarray(Y).size == 1
-            has_matching_legend = (
-                opts.get("legend") is not None and len(opts["legend"]) == X.shape[1]
-            )
-            multi_series = y_is_single_timestamp or has_matching_legend
+            multi_series = Y is not None and np.asarray(Y).size == 1
         else:
             multi_series = False
 

@@ -298,18 +298,30 @@ def test_stem_handles_single_timestamp_multi_series_matrix_default_without_opt(
     assert segments(traces[1]["y"]) == [[0.0, 20.0]]
 
 
-def test_stem_handles_row_matrix_with_matching_legend_default(capture_send):
-    """A (1, M) matrix with M legend labels defaults to M series even without explicit multi_series opt."""
-    sent = capture_send(
+def test_stem_does_not_infer_multi_series_from_legend_length(capture_send):
+    """Legend length alone preserves legacy single-series behavior without opts.multi_series."""
+    sent_default = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
             opts={"legend": ["Alpha", "Beta"]},
         )
     )
-    assert len(sent["payload"]["data"]) == 2
-    traces = sent["payload"]["data"]
+    assert len(sent_default["payload"]["data"]) == 1
+    assert sent_default["payload"]["data"][0]["name"] == "Alpha"
+    assert segments(trace(sent_default)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
+
+    sent_explicit = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            opts={"legend": ["Alpha", "Beta"], "multi_series": True},
+        )
+    )
+    assert len(sent_explicit["payload"]["data"]) == 2
+    traces = sent_explicit["payload"]["data"]
     assert traces[0]["name"] == "Alpha"
     assert traces[1]["name"] == "Beta"
+    assert segments(traces[0]["y"]) == [[0.0, 10.0]]
+    assert segments(traces[1]["y"]) == [[0.0, 20.0]]
 
 
 def test_stem_handles_numpy_bool_multi_series_opt(capture_send):
