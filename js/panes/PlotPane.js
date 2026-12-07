@@ -209,7 +209,10 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
   const handleExport = useCallback(
     (format, dpi) => {
       if (!plotlyRef.current) {
-        return Promise.resolve();
+        return Promise.resolve({
+          ok: false,
+          error: new Error('Plot graph element is not mounted'),
+        });
       }
 
       if (format === 'pdf') {
@@ -223,11 +226,13 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
               `${contentID || 'plot'}.pdf`,
               PDF_CAPTURE_DPI
             );
+            return { ok: true };
           })
           .catch((err) => {
             showToast('Failed to Export PDF', 'error', { duration: 4000 });
             // eslint-disable-next-line no-console
             console.error('PlotPane PDF export failed:', err);
+            return { ok: false, error: err };
           });
       }
 
@@ -237,7 +242,13 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
             format: 'svg',
             filename: contentID || 'plot',
           })
-        );
+        )
+          .then(() => ({ ok: true }))
+          .catch((err) => {
+            // eslint-disable-next-line no-console
+            console.error('PlotPane SVG export failed:', err);
+            return { ok: false, error: err };
+          });
       }
 
       const dpiToEmbed = dpi || 96;
@@ -252,10 +263,12 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
           } else {
             downloadPngWithDpi(dataUrl, filename, dpiToEmbed);
           }
+          return { ok: true };
         })
         .catch((err) => {
           // eslint-disable-next-line no-console
           console.error(`PlotPane ${format.toUpperCase()} export failed:`, err);
+          return { ok: false, error: err };
         });
     },
     [contentID]
