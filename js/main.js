@@ -16,6 +16,7 @@ import 'rc-slider/assets/index.css';
 import 'rc-tree-select/assets/index.less';
 
 import React, {
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -35,6 +36,7 @@ import ApiProvider from './api/ApiProvider';
 import EventSystem from './EventSystem';
 import EnvModal from './modals/EnvModal';
 import ViewModal from './modals/ViewModal';
+import PlotPane from './panes/PlotPane';
 import TextPane from './panes/TextPane';
 import {
   DEFAULT_LAYOUT,
@@ -107,6 +109,7 @@ const PaneWrapper = React.memo(
     isFocused,
     defaultWidth,
     defaultHeight,
+    registerPlotRef,
   }) {
     const { width, height, ref } = useResizeDetector();
 
@@ -120,6 +123,9 @@ const PaneWrapper = React.memo(
       <div ref={ref} style={{ width: '100%', height: '100%' }}>
         <Comp
           key={pane.id}
+          ref={
+            Comp === PlotPane ? (el) => registerPlotRef(pane.id, el) : undefined
+          }
           {...pane}
           envID={envID}
           onClose={onClose}
@@ -147,6 +153,7 @@ const PaneWrapper = React.memo(
     else if (props.isFocused !== nextProps.isFocused) return false;
     else if (props.defaultWidth !== nextProps.defaultWidth) return false;
     else if (props.defaultHeight !== nextProps.defaultHeight) return false;
+    else if (props.registerPlotRef !== nextProps.registerPlotRef) return false;
     return true;
   }
 );
@@ -207,8 +214,17 @@ const App = () => {
   const [showAllEnvWindows, setShowAllEnvWindows] = useState(
     localStorage.getItem('showAllEnvWindows') === 'true'
   );
+  const [isExportingPlots, setIsExportingPlots] = useState(false);
 
   // non-triggering state variables
+  const plotRefs = useRef(new Map());
+  const registerPlotRef = useCallback((id, instance) => {
+    if (instance) {
+      plotRefs.current.set(id, instance);
+    } else {
+      plotRefs.current.delete(id);
+    }
+  }, []);
   const _bin = useRef(null);
   const _timeoutID = useRef(null);
   const _pendingPanes = useRef([]);
@@ -1068,6 +1084,7 @@ const App = () => {
               isFocused={pane.id === focusedPaneID}
               defaultWidth={_width}
               defaultHeight={_height}
+              registerPlotRef={registerPlotRef}
             />
           </div>
         );
@@ -1166,6 +1183,63 @@ const App = () => {
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+  const exportAllPlots = async (format) => {
+    if (isExportingPlots) return;
+
+    const filter = getValidFilter(filterString);
+    const layoutMap = new Map(storeData.layout.map((l) => [l.i, l]));
+    const visiblePlotIds = Object.keys(storeData.panes || {})
+      .filter((id) => {
+        const pane = storeData.panes[id];
+        if (!pane) return false;
+        const isPlot = pane.type === 'plot' || pane.type === 'plot_history';
+        return isPlot && Boolean((pane.title || '').match(filter));
+      })
+      .sort((a, b) => {
+        const la = layoutMap.get(a);
+        const lb = layoutMap.get(b);
+        if (!la && !lb) return a.localeCompare(b);
+        if (!la) return 1;
+        if (!lb) return -1;
+        if (la.y !== lb.y) return la.y - lb.y;
+        if (la.x !== lb.x) return la.x - lb.x;
+        return a.localeCompare(b);
+      });
+
+    const exporters = visiblePlotIds
+      .map((id) => plotRefs.current.get(id))
+      .filter((ref) => ref && typeof ref.exportPlot === 'function');
+
+    if (exporters.length === 0) {
+      showToast('No visible plots available to export.', 'warning', {
+        duration: 4000,
+      });
+      return;
+    }
+
+    setIsExportingPlots(true);
+    try {
+      for (let i = 0; i < exporters.length; i++) {
+        await exporters[i].exportPlot(format);
+        if (i < exporters.length - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      }
+      showToast(
+        `Exported ${exporters.length} plot${
+          exporters.length === 1 ? '' : 's'
+        } as ${format.toUpperCase()}.`,
+        'success',
+        { duration: 4000 }
+      );
+    } catch (err) {
+      showToast('Failed to export all plots.', 'error', { duration: 4000 });
+      // eslint-disable-next-line no-console
+      console.error('Export all plots failed:', err);
+    } finally {
+      setIsExportingPlots(false);
+    }
+  };
 
   let modals = [
     <EnvModal
@@ -1231,6 +1305,8 @@ const App = () => {
       onUndoButton={() => sendUndo(selection.envIDs[0])}
       onEnvSelect={onEnvSelect}
       onExportHtml={exportCurrentEnvToHtml}
+      onExportAllPlots={exportAllPlots}
+      isExportingPlots={isExportingPlots}
     />
   );
   let filterControl = (

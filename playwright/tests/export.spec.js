@@ -103,3 +103,79 @@ test.describe('Test Export Env as HTML', () => {
     await expect(toast).toContainText('No panes available to export.');
   });
 });
+
+const EXPORT_ALL_PLOTS_BUTTON = 'button[aria-label="Export All Plots"]';
+
+test.describe('Test Export All Plots', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByText('online').first()).toBeVisible();
+  });
+
+  test('export all plots button is disabled when no env is open', async ({
+    page,
+  }) => {
+    await expect(page.locator('.rc-tree-select-clear')).toBeVisible();
+    await closeEnvs(page);
+    await expect(page.locator(EXPORT_ALL_PLOTS_BUTTON)).toBeDisabled();
+  });
+
+  test('shows warning toast when no visible plots exist', async ({ page }) => {
+    const env = `export_all_no_plots_${Math.floor(Math.random() * 1e6)}`;
+    await runDemo(page, 'text_basic', { env });
+    await expect(page.locator('.layout .window')).toHaveCount(1);
+
+    await page.locator(EXPORT_ALL_PLOTS_BUTTON).click();
+    await page.getByRole('link', { name: 'Export all as PNG' }).click();
+
+    const toast = page.locator('.visdom-toast');
+    await expect(toast).toBeVisible();
+    await expect(toast).toContainText('No visible plots available to export.');
+  });
+
+  test('exports only visible plots sequentially and shows summary toast', async ({
+    page,
+  }) => {
+    const env = `export_all_plots_${Math.floor(Math.random() * 1e6)}`;
+    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot"'] });
+    await runDemo(page, 'plot_scatter_basic', {
+      env,
+      args: ['"scatter_plot"'],
+    });
+    await expect(page.locator('.layout .window-plot')).toHaveCount(2);
+
+    // Filter down to 1 visible plot so hidden plots are skipped
+    const filterInput = page.locator('[data-cy="filter"]');
+    await filterInput.fill('line_plot', { force: true });
+    await expect(page.locator('.layout .hidden-window')).toHaveCount(1);
+
+    await page.evaluate(() => {
+      window.__exportedFilenames = [];
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag, ...rest) => {
+        const el = origCreate(tag, ...rest);
+        if (tag.toLowerCase() === 'a') {
+          const origClick = el.click.bind(el);
+          el.click = () => {
+            if (el.download) {
+              window.__exportedFilenames.push(el.download);
+            }
+            return origClick();
+          };
+        }
+        return el;
+      };
+    });
+
+    await page.locator(EXPORT_ALL_PLOTS_BUTTON).click();
+    await page.getByRole('link', { name: 'Export all as SVG' }).click();
+
+    const toast = page.locator('.visdom-toast');
+    await expect(toast).toBeVisible();
+    await expect(toast).toContainText('Exported 1 plot as SVG.');
+
+    const downloaded = await page.evaluate(() => window.__exportedFilenames);
+    expect(downloaded.length).toBe(1);
+    expect(downloaded[0]).toMatch(/\.svg$/);
+  });
+});
