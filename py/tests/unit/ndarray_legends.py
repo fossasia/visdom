@@ -34,6 +34,25 @@ def test_ndarray_legend_names_each_column(capture_send, method, legend):
 
 
 @pytest.mark.parametrize("method", PLOTS)
+@pytest.mark.parametrize(
+    "legend",
+    [
+        np.array([b"first", b"second"]),
+        np.array([b"first", "second"], dtype=object),
+    ],
+)
+def test_byte_string_legend_is_sent_as_text(capture_send, method, legend):
+    sent = capture_send(
+        lambda v: getattr(v, method)(np.ones((3, 2)), opts={"legend": legend})
+    )
+
+    traces = sent["payload"]["data"]
+    assert [trace["name"] for trace in traces] == ["first", "second"]
+    assert sent["payload"]["opts"]["legend"] == ["first", "second"]
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.parametrize("method", PLOTS)
 def test_ndarray_legend_does_not_mutate_caller_opts(capture_send, method):
     legend = np.array(["a", "b"])
     opts = {"legend": legend}

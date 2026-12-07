@@ -932,12 +932,19 @@ def _column_legend_opts(opts):
     ``bar``, ``boxplot`` and ``violin`` name one series per column from
     ``opts.legend``. An ndarray there cannot be tested for truth and is not
     JSON serializable, so it is replaced by its ``tolist()`` in a copy of
-    ``opts``; the caller's dict is left as it was.
+    ``opts``; the caller's dict is left as it was. Byte-string labels, as in
+    ``np.array([b"a", b"b"])``, are decoded to text since JSON has no bytes.
     """
     if opts is None:
         return {}
     if isndarray(opts.get("legend")):
-        opts = dict(opts, legend=opts["legend"].tolist())
+        legend = [
+            label.decode("utf-8", errors="replace")
+            if isinstance(label, bytes)
+            else label
+            for label in opts["legend"].tolist()
+        ]
+        opts = dict(opts, legend=legend)
     return opts
 
 
