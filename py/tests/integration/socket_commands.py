@@ -662,6 +662,360 @@ def test_in_flight_save_dropped_when_environment_deleted(env):
     assert commands(sub).count("env_update") == heard + 1
 
 
+def test_failed_fork_excluded_from_subsequent_broadcast_and_new_subscriber(env):
+    """Failed forks stay hidden from broadcasts and new subscribers until retried."""
+    forker = open_sub(env)
+    other = open_sub(env)
+
+    with mock.patch.object(env.storage, "save_env", side_effect=OSError("disk full")):
+        send(forker, cmd="save", eid="failed_copy", prev_eid="expt", data={})
+
+    # A subsequent successful fork must not leak the failed one.
+    send(forker, cmd="save", eid="good_copy", prev_eid="expt", data={})
+    for sub in (forker, other):
+        assert last(sub, "env_update")["data"] == ["main", "expt", "good_copy"]
+
+    # A newly connected browser must not see the failed fork in envList or env_update.
+    late_sub = open_sub(env)
+    assert last(late_sub, "register")["envList"] == ["expt", "good_copy", "main"]
+    assert last(late_sub, "env_update")["data"] == ["main", "expt", "good_copy"]
+
+    # Retrying the failed fork makes it visible once persistence succeeds.
+    send(forker, cmd="save", eid="failed_copy", prev_eid="expt", data={})
+    for sub in (forker, other, late_sub):
+        assert last(sub, "env_update")["data"] == [
+            "main",
+            "expt",
+            "failed_copy",
+            "good_copy",
+        ] or set(last(sub, "env_update")["data"]) == {
+            "main",
+            "expt",
+            "failed_copy",
+            "good_copy",
+        }
+    after_retry = open_sub(env)
+    assert last(after_retry, "register")["envList"] == [
+        "expt",
+        "failed_copy",
+        "good_copy",
+        "main",
+    ]
+
+
+def test_in_flight_pending_fork_excluded_from_new_subscriber_until_saved(env):
+    """A new subscriber connecting mid-save does not see the unpersisted fork."""
+    forker = open_sub(env)
+    save_started = threading.Event()
+    allow_finish = threading.Event()
+    orig_save = env.storage.save_env
+
+    def slow_save(eid, env_data):
+        save_started.set()
+        assert allow_finish.wait(timeout=2.0), "Save timed out waiting"
+        return orig_save(eid, env_data)
+
+    save_msg = json.dumps(
+        {"cmd": "save", "eid": "inflight_copy", "prev_eid": "expt", "data": {}}
+    )
+    late_sub = None
+
+    async def run_scenario():
+        nonlocal late_sub
+        with mock.patch.object(env.storage, "save_env", side_effect=slow_save):
+            t_save = asyncio.create_task(forker.on_message(save_msg))
+            try:
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while not save_started.is_set():
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise AssertionError("Save never entered save_env")
+                    await asyncio.sleep(0.001)
+                late_sub = open_sub(env)
+                assert "inflight_copy" not in last(late_sub, "register")["envList"]
+                assert last(late_sub, "env_update")["data"] == ["main", "expt"]
+                allow_finish.set()
+                await t_save
+            finally:
+                allow_finish.set()
+                if not t_save.done():
+                    t_save.cancel()
+
+    asyncio.run(run_scenario())
+
+    for sub in (forker, late_sub):
+        assert last(sub, "env_update")["data"] == ["main", "expt", "inflight_copy"]
+
+
+def test_delete_while_retry_is_pending_excludes_and_prevents_announcement(env):
+    """Deleting a failed fork while its retry is in flight prevents resurrection."""
+    forker = open_sub(env)
+    other = open_sub(env)
+
+    with mock.patch.object(env.storage, "save_env", side_effect=OSError("disk full")):
+        send(forker, cmd="save", eid="retry_del", prev_eid="expt", data={})
+
+    retry_started = threading.Event()
+    allow_finish = threading.Event()
+    orig_save = env.storage.save_env
+
+    def slow_retry(eid, env_data):
+        retry_started.set()
+        assert allow_finish.wait(timeout=2.0), "Retry timed out waiting"
+        return orig_save(eid, env_data)
+
+    save_msg = json.dumps(
+        {"cmd": "save", "eid": "retry_del", "prev_eid": "expt", "data": {}}
+    )
+    delete_msg = json.dumps({"cmd": "delete_env", "eid": "retry_del"})
+
+    async def run_scenario():
+        with mock.patch.object(env.storage, "save_env", side_effect=slow_retry):
+            t_retry = asyncio.create_task(forker.on_message(save_msg))
+            try:
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while not retry_started.is_set():
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise AssertionError("Retry never entered save_env")
+                    await asyncio.sleep(0.001)
+                t_del = asyncio.create_task(other.on_message(delete_msg))
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while "retry_del" in env.state:
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise AssertionError("Environment was not popped on delete")
+                    await asyncio.sleep(0.001)
+                allow_finish.set()
+                await asyncio.gather(t_retry, t_del)
+            finally:
+                allow_finish.set()
+                if not t_retry.done():
+                    t_retry.cancel()
+
+    asyncio.run(run_scenario())
+
+    assert "retry_del" not in env.state
+    for sub in (forker, other):
+        assert last(sub, "env_update")["data"] == ["main", "expt"]
+    late_sub = open_sub(env)
+    assert last(late_sub, "register")["envList"] == ["expt", "main"]
+
+
+def test_delete_then_recreate_after_failed_fork_and_cleanup(env):
+    """Deleting a failed fork and recreating the same ID announces cleanly."""
+    sub = open_sub(env)
+    heard = commands(sub).count("env_update")
+
+    with mock.patch.object(env.storage, "save_env", side_effect=OSError("disk full")):
+        send(sub, cmd="save", eid="reborn", prev_eid="expt", data={})
+
+    send(sub, cmd="delete_env", eid="reborn")
+    assert "reborn" not in env.state
+
+    send(sub, cmd="save", eid="reborn", prev_eid="expt", data={})
+    assert last(sub, "env_update")["data"] == ["main", "expt", "reborn"]
+    assert commands(sub).count("env_update") == heard + 2
+
+
+def test_repeated_delete_of_nonexistent_envs_does_not_grow_generations(env):
+    """Deleting unknown environment IDs must not accumulate generation entries."""
+    sub = open_sub(env)
+
+    for i in range(50):
+        send(sub, cmd="delete_env", eid=f"ghost_{i}")
+
+    assert getattr(env.server_state, "_env_generations", {}) == {}
+    assert getattr(env.server_state, "_inflight_env_saves", {}) == {}
+
+
+def test_generation_cleanup_waits_for_in_flight_save_then_reclaims(env):
+    """Generation entry stays alive during in-flight save and is reclaimed after."""
+    sub = open_sub(env)
+    save_started = threading.Event()
+    allow_finish = threading.Event()
+    orig_save = env.storage.save_env
+
+    def slow_save(eid, env_data):
+        save_started.set()
+        assert allow_finish.wait(timeout=2.0), "Save timed out waiting"
+        return orig_save(eid, env_data)
+
+    save_msg = json.dumps(
+        {"cmd": "save", "eid": "ephemeral", "prev_eid": "expt", "data": {}}
+    )
+    delete_msg = json.dumps({"cmd": "delete_env", "eid": "ephemeral"})
+
+    async def run_scenario():
+        with mock.patch.object(env.storage, "save_env", side_effect=slow_save):
+            t_save = asyncio.create_task(sub.on_message(save_msg))
+            try:
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while not save_started.is_set():
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise AssertionError("Save never entered save_env")
+                    await asyncio.sleep(0.001)
+                t_del = asyncio.create_task(sub.on_message(delete_msg))
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while "ephemeral" in env.state:
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise AssertionError("Environment was not popped on delete")
+                    await asyncio.sleep(0.001)
+                # Generation must remain tracked while the in-flight save is active.
+                assert "ephemeral" in getattr(env.server_state, "_env_generations", {})
+                allow_finish.set()
+                await asyncio.gather(t_save, t_del)
+            finally:
+                allow_finish.set()
+                if not t_save.done():
+                    t_save.cancel()
+
+    asyncio.run(run_scenario())
+
+    assert "ephemeral" not in env.state
+    assert getattr(env.server_state, "_env_generations", {}) == {}
+    assert getattr(env.server_state, "_inflight_env_saves", {}) == {}
+
+
+def test_http_delete_env_invalidates_in_flight_socket_fork_and_reclaims(env):
+    """HTTP /delete_env invalidates an in-flight socket fork and reclaims state."""
+    from visdom.server.handlers.web_handlers import DeleteEnvHandler
+
+    sub = open_sub(env)
+    save_started = threading.Event()
+    allow_finish = threading.Event()
+    orig_save = env.storage.save_env
+
+    def slow_save(eid, env_data):
+        save_started.set()
+        assert allow_finish.wait(timeout=2.0), "Save timed out waiting"
+        return orig_save(eid, env_data)
+
+    save_msg = json.dumps(
+        {"cmd": "save", "eid": "http_del", "prev_eid": "expt", "data": {}}
+    )
+
+    async def run_scenario():
+        with mock.patch.object(env.storage, "save_env", side_effect=slow_save):
+            t_save = asyncio.create_task(sub.on_message(save_msg))
+            try:
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while not save_started.is_set():
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise AssertionError("Save never entered save_env")
+                    await asyncio.sleep(0.001)
+                removal = DeleteEnvHandler.wrap_func(
+                    env.server_state, {"eid": "http_del"}
+                )
+                assert removal is not None
+                assert "http_del" in getattr(env.server_state, "_env_generations", {})
+                allow_finish.set()
+                await asyncio.gather(t_save, removal)
+            finally:
+                allow_finish.set()
+                if not t_save.done():
+                    t_save.cancel()
+
+    asyncio.run(run_scenario())
+
+    assert "http_del" not in env.state
+    assert last(sub, "env_update")["data"] == ["main", "expt"]
+    assert getattr(env.server_state, "_env_generations", {}) == {}
+    assert getattr(env.server_state, "_inflight_env_saves", {}) == {}
+
+
+def test_cancelled_save_reclaims_inflight_and_generation_state(env):
+    """Cancelling an in-flight save cleans up _inflight_env_saves."""
+    sub = open_sub(env)
+    save_started = threading.Event()
+    allow_finish = threading.Event()
+    orig_save = env.storage.save_env
+
+    def slow_save(eid, env_data):
+        save_started.set()
+        allow_finish.wait(timeout=2.0)
+        return orig_save(eid, env_data)
+
+    save_msg = json.dumps(
+        {"cmd": "save", "eid": "cancelled_fork", "prev_eid": "expt", "data": {}}
+    )
+
+    async def run_scenario():
+        with mock.patch.object(env.storage, "save_env", side_effect=slow_save):
+            t_save = asyncio.create_task(sub.on_message(save_msg))
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not save_started.is_set():
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError("Save never entered save_env")
+                await asyncio.sleep(0.001)
+            t_save.cancel()
+            allow_finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await t_save
+
+    asyncio.run(run_scenario())
+
+    assert getattr(env.server_state, "_inflight_env_saves", {}) == {}
+    send(sub, cmd="delete_env", eid="cancelled_fork")
+    assert getattr(env.server_state, "_env_generations", {}) == {}
+
+
+def test_stale_save_does_not_overwrite_recreated_env_on_disk(env):
+    """Deleting and recreating mid-save leaves the replacement's data on disk."""
+    sub1 = open_sub(env)
+    sub2 = open_sub(env)
+
+    a_in_save = threading.Event()
+    a_can_finish = threading.Event()
+    orig_save = env.storage.save_env
+    call_count = 0
+
+    def controlled_save(eid, env_data):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            a_in_save.set()
+            assert a_can_finish.wait(timeout=2.0), "Save A timed out waiting"
+        return orig_save(eid, env_data)
+
+    save_a = json.dumps(
+        {"cmd": "save", "eid": "disk_race", "prev_eid": "expt", "data": {"ver": "A"}}
+    )
+    save_b = json.dumps(
+        {"cmd": "save", "eid": "disk_race", "prev_eid": "expt", "data": {"ver": "B"}}
+    )
+    delete_msg = json.dumps({"cmd": "delete_env", "eid": "disk_race"})
+
+    async def run_scenario():
+        with mock.patch.object(env.storage, "save_env", side_effect=controlled_save):
+            t_a = asyncio.create_task(sub1.on_message(save_a))
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not a_in_save.is_set():
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError("Save A never entered save_env")
+                await asyncio.sleep(0.001)
+            t_del = asyncio.create_task(sub2.on_message(delete_msg))
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while "disk_race" in env.state:
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError("Environment was not popped on delete")
+                await asyncio.sleep(0.001)
+            t_b = asyncio.create_task(sub2.on_message(save_b))
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while "disk_race" not in env.state:
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError("Replacement was not set in state")
+                await asyncio.sleep(0.001)
+            try:
+                a_can_finish.set()
+                await asyncio.gather(t_a, t_del, t_b)
+            finally:
+                a_can_finish.set()
+
+    asyncio.run(run_scenario())
+
+    assert env.storage.load_env("disk_race")["reload"] == {"ver": "B"}
+    assert getattr(env.server_state, "_env_generations", {}) == {}
+    assert getattr(env.server_state, "_inflight_env_saves", {}) == {}
+
+
 def test_save_without_a_known_source_is_a_noop(env):
     sub = open_sub(env)
 
