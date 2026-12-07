@@ -191,10 +191,8 @@ def _refusal_reason(body):
 SESSION_IDLE_TIMEOUT = 600
 SESSION_IDLE_CHECK_INTERVAL = 60
 
-# (connect, read) for the login request. Unlike the plot posts it gets a read
-# timeout too: the reply is a small JSON, and without one a server that accepts
-# the connection but never answers blocks Visdom() forever. Matches the async
-# client's CONNECT_TIMEOUT / REQUEST_TIMEOUT.
+# (connect, read) for the login, so a server that never answers can't hang Visdom().
+# Per-read inactivity timeout, not a total deadline; DNS lookup isn't covered.
 LOGIN_TIMEOUT = (20, 20)
 
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
