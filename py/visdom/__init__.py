@@ -1926,6 +1926,8 @@ class Visdom(object):
 
         A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`,
         `tag.owner`) when it is ambiguous; metrics compare on their latest value.
+        Quote a name that is not a plain identifier, such as one with a space or
+        a slash: `"Train Loss" < 0.5`, `"metric.val/loss" < 0.5`.
         `query=None` returns everything. Results are sorted by `sort_by` (any of
         those same names, newest-created first by default) and paged with
         `limit`/`offset`.

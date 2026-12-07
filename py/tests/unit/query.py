@@ -272,6 +272,65 @@ class TestMalformedInput(unittest.TestCase):
         self.assertTrue(match("and_steps = 5 AND containsX = 1", record))
 
 
+class TestQuotedFieldNames(unittest.TestCase):
+    """A field name that is not a plain identifier is written in quotes."""
+
+    def test_names_that_are_not_identifiers(self):
+        for name in ("Train Loss", "val/loss", "train-rmse", "top 5 (%)", "précision"):
+            for quote in ('"', "'"):
+                with self.subTest(name=name, quote=quote):
+                    text = quote + name + quote + " < 0.5"
+                    self.assertTrue(match(text, {name: 0.2}))
+                    self.assertFalse(match(text, {name: 0.9}))
+                    self.assertFalse(match(text, {"other": 0.2}))
+
+    def test_quoted_identifier_is_the_same_as_bare(self):
+        node = parse_query('"lr" < 0.01')
+        self.assertIsInstance(node, Comparison)
+        self.assertEqual((node.key, node.op, node.value), ("lr", "<", 0.01))
+
+    def test_keywords_and_literals_are_names_when_quoted(self):
+        for name in ("and", "OR", "contains", "true", "3"):
+            with self.subTest(name=name):
+                self.assertTrue(match('"{0}" = 5'.format(name), {name: 5}))
+
+    def test_escaped_quote_in_a_name(self):
+        self.assertTrue(match(r'"a \"b\"" = 1', {'a "b"': 1}))
+
+    def test_every_operator_and_a_quoted_value(self):
+        record = {"run note": "first try", "val/loss": 0.2}
+        self.assertTrue(match('"run note" contains "try"', record))
+        self.assertTrue(match('"run note" = "first try"', record))
+        self.assertTrue(match('"val/loss" != 0.3', record))
+
+    def test_inside_groups_and_boolean_operators(self):
+        record = {"Train Loss": 0.2, "val/loss": 0.9, "lr": 0.1}
+        text = 'lr = 0.1 AND ("val/loss" < 0.5 OR "Train Loss" < 0.5)'
+        self.assertTrue(match(text, record))
+
+    def test_namespaced_name_disambiguates(self):
+        exp = Experiment(env_id="env")
+        exp.set_param("val/loss", "mse")
+        exp.add_metric("val/loss", 0.2)
+        record = build_record(exp)
+        self.assertTrue(match('"metric.val/loss" < 0.5', record))
+        self.assertTrue(match('"param.val/loss" = mse', record))
+
+    def test_quoted_name_alone_or_unterminated_is_rejected(self):
+        for text in (
+            '"Train Loss"',
+            '"Train Loss" <',
+            '"Train Loss < 0.5',
+            '"a" "b" < 1',
+        ):
+            with self.subTest(text=text), self.assertRaises(QueryParseError):
+                parse_query(text)
+
+    def test_number_is_still_not_a_field_name(self):
+        with self.assertRaises(QueryParseError):
+            parse_query("3 < 5")
+
+
 class TestParseLimits(unittest.TestCase):
     """Oversized queries are rejected at the boundary, not parsed into work."""
 

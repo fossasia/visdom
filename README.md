@@ -1746,11 +1746,12 @@ Arguments:
 
 #### vis.search_experiments
 
-This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
+This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Quote a name that is not a plain identifier, such as one with a space or a slash. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
 
 ```python
 vis.search_experiments("lr < 0.01 AND acc > 0.9")
 vis.search_experiments("status = finished AND (dataset contains mnist)")
+vis.search_experiments('"Train Loss" < 0.5 AND "metric.val/loss" < 0.6')
 ```
 
 Arguments:

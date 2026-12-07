@@ -491,8 +491,9 @@ paths:
         Returns the experiments matching `query`, sorted and paged. The query is
         a small readable syntax of comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`,
         `contains`) combined with `AND`/`OR` and parentheses, for example
-        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Omitting `query`
-        matches every experiment.
+        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Quote a name that is
+        not a plain identifier, for example `"Train Loss" < 0.5`. Omitting
+        `query` matches every experiment.
 
 
         Comparison names are the experiment's built-in fields (`name`,
