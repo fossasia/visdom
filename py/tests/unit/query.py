@@ -304,9 +304,17 @@ class TestQuotedFieldNames(unittest.TestCase):
         self.assertTrue(match('"val/loss" != 0.3', record))
 
     def test_inside_groups_and_boolean_operators(self):
-        record = {"Train Loss": 0.2, "val/loss": 0.9, "lr": 0.1}
         text = 'lr = 0.1 AND ("val/loss" < 0.5 OR "Train Loss" < 0.5)'
-        self.assertTrue(match(text, record))
+        # Each side of the OR decides the result once, and neither side does.
+        for val_loss, train_loss, expected in (
+            (0.2, 0.9, True),
+            (0.9, 0.2, True),
+            (0.9, 0.9, False),
+        ):
+            with self.subTest(val_loss=val_loss, train_loss=train_loss):
+                record = {"val/loss": val_loss, "Train Loss": train_loss, "lr": 0.1}
+                self.assertEqual(match(text, record), expected)
+                self.assertFalse(match(text, dict(record, lr=0.2)))
 
     def test_namespaced_name_disambiguates(self):
         exp = Experiment(env_id="env")
