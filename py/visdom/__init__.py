@@ -2632,16 +2632,15 @@ class Visdom(object):
             # If opts title is not added, the title is not added to the top right of the window.
             # We add the paramater to opts manually if it exists.
             opts = dict()
-            if "title" in figure_dict["layout"]:
-                title_prop = figure_dict["layout"]["title"]
-
-                # The title is now officially under a 'text' subproperty. Previously, the property
-                # itself could also directly reference the title.
-                # Although this latter behavior is now deprecated, we support both possibilities.
-                # Docs reference: https://plot.ly/python/reference/#layout-title-text
-                opts["title"] = (
-                    title_prop["text"] if "text" in title_prop else title_prop
-                )
+            # _normalize_title_strings has already turned a bare string title
+            # into {"text": ...}. Only that text names the pane; a title that
+            # just sets styling (title_x, title_font, ...), or anything else,
+            # leaves the pane title unset.
+            # Docs reference: https://plot.ly/python/reference/#layout-title-text
+            title_prop = figure_dict["layout"].get("title")
+            if isinstance(title_prop, dict) and title_prop.get("text") is not None:
+                opts["title"] = title_prop["text"]
+                _title2str(opts)
             if "width" in figure_dict["layout"]:
                 opts["width"] = figure_dict["layout"]["width"]
             if "height" in figure_dict["layout"]:
