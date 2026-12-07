@@ -530,6 +530,8 @@ class ServerState:
         Draining next stops an already-queued write from landing after the
         final save and putting a stale env back on disk. The final save covers
         whatever was still marked dirty, so the marks are cleared with it.
+        When ``self.readonly`` is set, the final ``save_all`` is skipped while
+        still marking shutdown complete and clearing the dirty marks.
 
         Idempotent: the graceful shutdown calls this, and the ``atexit`` hook
         that covers a teardown which never reaches it calls it again. A second
