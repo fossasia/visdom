@@ -21,6 +21,7 @@ Application belongs.
 """
 
 import json
+import sys
 from unittest import mock
 
 import pytest
@@ -240,6 +241,40 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
             self.assertEqual(resp.code, 400, body)
             self.assertIn("eid", resp.reason)
             self.assertIsNone(self.read_experiment("main"))
+
+    def test_json_whitespace_around_an_object_is_logged(self):
+        """Space, tab, and newlines are the whitespace JSON allows."""
+        resp = self.post_raw(' \n\t{"eid": "main", "name": "padded"}\r\n')
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.read_experiment("main").name, "padded")
+
+    def test_non_json_whitespace_is_400(self):
+        """A non-breaking space is not empty and must not create an experiment.
+
+        ``str.strip()`` would drop it and read the body as ``{}``. JSON does
+        not treat it as whitespace, so the decoder rejects it instead.
+        """
+        samples = (
+            "\u00a0",
+            "\u00a0\u00a0",
+            " \u00a0 ",
+            '\u00a0{"eid": "main"}',
+            '{"eid": "main"}\u00a0',
+            "\u2003",
+        )
+        for body in samples:
+            resp = self.post_raw(body)
+            self.assertEqual(resp.code, 400, repr(body))
+            self.assertIn("JSON", resp.reason)
+            self.assertIsNone(self.read_experiment("main"))
+
+    def test_deeply_nested_json_is_400(self):
+        """Nesting past the decoder limit is a 400, not an uncaught 500."""
+        depth = sys.getrecursionlimit() * 10
+        resp = self.post_raw("[" * depth + "]" * depth)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("JSON", resp.reason)
+        self.assertIsNone(self.read_experiment("main"))
 
     def test_experiment_survives_full_env_save(self):
         """A window save must not clobber a previously logged experiment.
