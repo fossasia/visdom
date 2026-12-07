@@ -22,10 +22,12 @@ import json
 import logging
 import os
 import errno
+import time
 from collections import OrderedDict
 
 import tornado.escape
 import tornado.ioloop
+import tornado.web
 
 MAX_ENV_NAME_LEN = 25
 from collections.abc import Mapping, Sequence
@@ -167,18 +169,87 @@ def hash_password_off_loop(password, salt):
 # ------- File management helpers ----- #
 
 
+class AccessTrackingDict(dict):
+    """The server's ``state`` mapping, remembering when each env was last used.
+
+    Idle eviction has to tell an env nobody asks for from one that is merely
+    not being written to, and a plain-dict env cannot say when it was read.
+    Lookups and assignments through ``state[eid]`` / ``state.get(eid)`` stamp
+    ``accessed``; iteration and ``items()`` do not, so a sweep does not keep
+    what it is looking at alive. Building one from an existing mapping stamps
+    nothing: an env nobody has touched since startup has no entry.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.accessed = {}
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        self.accessed[key] = time.monotonic()
+        return value
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.accessed[key] = time.monotonic()
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    # A removed env takes its stamp with it, so ``accessed`` never outgrows the
+    # envs actually held -- whether or not idle eviction is turned on.
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self.accessed.pop(key, None)
+
+    def pop(self, key, *default):
+        self.accessed.pop(key, None)
+        return super().pop(key, *default)
+
+    def popitem(self):
+        key, value = super().popitem()
+        self.accessed.pop(key, None)
+        return key, value
+
+    def clear(self):
+        super().clear()
+        self.accessed.clear()
+
+
 class LazyEnvData(Mapping):
     def __init__(self, store, eid):
         self._store = store
         self._eid = eid
         self._raw_dict = None
+        self.last_access = time.monotonic()
 
     @property
     def is_loaded(self):
         """Whether this environment has been materialized in memory."""
         return self._raw_dict is not None
 
+    @property
+    def resident_data(self):
+        """Peek at materialized data for maintenance without recording a user read."""
+        return self._raw_dict
+
+    def unload(self):
+        """Drop the in-memory copy; the next access reads it from disk again.
+
+        Only safe once the on-disk copy is current -- the caller (see
+        ``ServerState.evict_idle_envs``) checks that.
+        """
+        self._raw_dict = None
+
     def lazy_load_data(self):
+        self.last_access = time.monotonic()
         if self._raw_dict is not None:
             return
         self.prime(self._store.load_env(self._eid))
@@ -190,6 +261,7 @@ class LazyEnvData(Mapping):
         """
         if self._raw_dict is not None:
             return
+        self.last_access = time.monotonic()
 
         try:
             raw = dict(env_data)
@@ -267,12 +339,82 @@ def run_on_storage_executor(handler, func, *args):
     )
 
 
+@contextlib.contextmanager
+def hold_envs(handler, eids):
+    """Keep ``eids`` resident for the body of the ``with``.
+
+    Idle eviction skips a held env. For a request that names several envs and
+    yields between reading them: without it, the sweep can drop an env it has
+    already prepared, and the read that follows loads it from disk on the loop.
+    """
+    held = getattr(handler, "held_envs", None)
+    eids = list(eids)
+    if held is None:
+        yield
+        return
+    for eid in eids:
+        held[eid] += 1
+    try:
+        yield
+    finally:
+        for eid in eids:
+            if held.get(eid, 0) > 1:
+                held[eid] -= 1
+            else:
+                held.pop(eid, None)
+
+
+def _hold_unsaved(handler, eids):
+    """Hold ``eids`` resident while a direct write of them is in flight.
+
+    A handler that replaces an env and saves it itself never marks it dirty, so
+    until the write finishes the copy on disk is older than the one in memory.
+    The hold stops idle eviction from reverting it meanwhile. It is not a dirty
+    mark: if the write raises or is cancelled, the hold is dropped and the env
+    is marked dirty properly, so the autosave retries it and settles that mark
+    itself. A write the backend declines -- one with no ``env_path`` to write
+    to -- is not marked, because no retry could ever clear it and the autosave
+    would deep-copy the env on every tick for nothing.
+    """
+    held = getattr(handler, "held_envs", None)
+    dirty = getattr(handler, "dirty_envs", None)
+    if held is None or dirty is None:
+        return lambda future: None
+    eids = list(eids)
+    for eid in eids:
+        held[eid] += 1
+
+    def release(future):
+        failed = future.cancelled() or future.exception() is not None
+        for eid in eids:
+            if held.get(eid, 0) > 1:
+                held[eid] -= 1
+            else:
+                held.pop(eid, None)
+            if failed:
+                dirty[eid] += 1
+
+    return release
+
+
+def _covered_dirty_counts(handler, eids):
+    """Capture dirty counts alongside the snapshot, before submitting its write."""
+    dirty = getattr(handler, "dirty_envs", {})
+    return {eid: dirty[eid] for eid in eids if eid in dirty}
+
+
 def save_env_off_loop(handler, eid):
     """Persist one env off the loop, or ``None`` when there is nothing to write."""
     snapshot = snapshot_env(handler.state[eid])
     if snapshot is None:
         return None
-    return run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    release = _hold_unsaved(handler, [eid])
+    covered = _covered_dirty_counts(handler, [eid])
+    future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    future.add_done_callback(release)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def save_envs_off_loop(handler, eids):
@@ -284,16 +426,26 @@ def save_envs_off_loop(handler, eids):
     save ran inline.
     """
     eids = list(eids)
-    return run_on_storage_executor(
-        handler, handler.storage.save_envs, snapshot_envs(handler.state, eids), eids
+    snapshots = snapshot_envs(handler.state, eids)
+    release = _hold_unsaved(handler, list(snapshots))
+    covered = _covered_dirty_counts(handler, snapshots)
+    future = run_on_storage_executor(
+        handler, handler.storage.save_envs, snapshots, eids
     )
+    future.add_done_callback(release)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def save_all_off_loop(handler):
     """Persist every materialised env off the loop."""
-    return run_on_storage_executor(
-        handler, handler.storage.save_all, snapshot_state(handler.state)
-    )
+    snapshots = snapshot_state(handler.state)
+    covered = _covered_dirty_counts(handler, snapshots)
+    future = run_on_storage_executor(handler, handler.storage.save_all, snapshots)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def load_env_off_loop(handler, eid):
@@ -411,7 +563,7 @@ def delete_env_off_loop(handler, eid):
 
 
 async def ensure_env_loaded(handler, eid):
-    """Materialise a cold lazy env without blocking the loop on the read.
+    """Return the current env, warming it off-loop, or None if gone or replaced.
 
     A delete that lands while the read is on the worker takes the env out of
     ``state`` and its file off disk, so the read answers with nothing at all.
@@ -425,11 +577,13 @@ async def ensure_env_loaded(handler, eid):
     """
     env = handler.state.get(eid)
     if not isinstance(env, LazyEnvData) or env.is_loaded:
-        return
-    raw = await load_env_off_loop(handler, eid)
+        return env
+    with hold_envs(handler, [eid]):
+        raw = await load_env_off_loop(handler, eid)
     if handler.state.get(eid) is not env:
         return
     env.prime(raw)
+    return env
 
 
 async def ensure_env_present(handler, eid):
@@ -598,6 +752,147 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def check_max_points(opts):
+    limit = opts.get("max_points")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise tornado.web.HTTPError(400, reason="max_points must be a positive integer")
+
+
+# Per-point trace attributes that Plotly maps by sample index, as
+# ``(path, ...)`` key paths relative to the trace.
+POINT_ARRAY_PATHS = (
+    ("text",),
+    ("texttemplate",),
+    ("textposition",),
+    ("hovertext",),
+    ("hovertemplate",),
+    ("customdata",),
+    ("ids",),
+    ("textfont", "color"),
+    ("textfont", "size"),
+    ("textfont", "family"),
+    ("marker", "color"),
+    ("marker", "size"),
+    ("marker", "symbol"),
+    ("marker", "opacity"),
+    ("marker", "angle"),
+    ("marker", "line", "color"),
+    ("marker", "line", "width"),
+)
+
+
+def _coordinate_rows(trace, axis):
+    """Return ``(path, samples)`` rows for a coordinate axis.
+
+    A multicategory axis is a list of category rows, each holding one entry
+    per sample, so its samples are trimmed within every row.
+    """
+    values = trace.get(axis)
+    if not isinstance(values, list):
+        return []
+    if values and all(isinstance(row, list) for row in values):
+        return [(f"{axis}/{i}", row) for i, row in enumerate(values)]
+    return [(axis, values)]
+
+
+def _point_array(trace, path):
+    node = trace
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, list) else None
+
+
+def trim_plot_points(pane, ops=None):
+    """Evict the same leading samples from coordinates and point attributes."""
+    limit = pane.get("max_points")
+    if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
+        return
+    content = pane.get("content")
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(data, list):
+        return
+    for idx, trace in enumerate(data):
+        if not isinstance(trace, dict):
+            continue
+        if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
+            continue
+        is_3d = trace["type"] == "scatter3d"
+        coordinates = [
+            row
+            for axis in (("x", "y", "z") if is_3d else ("x", "y"))
+            for row in _coordinate_rows(trace, axis)
+        ]
+        lengths = [len(values) for _, values in coordinates]
+        if not lengths or max(lengths) <= limit:
+            continue
+        plotted = min(lengths)
+        expired = max(0, plotted - limit)
+        xs, ys = trace.get("x"), trace.get("y")
+        # Plotly derives a missing axis from its origin and step. Preserve
+        # the coordinates of the retained samples as the oldest ones expire.
+        if not is_3d and (xs is None or ys is None):
+            axis = "x" if xs is None else "y"
+            origin_key = axis + "0"
+            origin = trace.get(origin_key, 0)
+            step = trace.get("d" + axis, 1)
+            if not isinstance(origin, (int, float)) or not isinstance(
+                step, (int, float)
+            ):
+                continue
+            trace[origin_key] = origin + expired * (step or 1)
+            if ops is not None:
+                ops.append(
+                    {
+                        "op": "add",
+                        "path": f"/content/data/{idx}/{origin_key}",
+                        "value": trace[origin_key],
+                    }
+                )
+        # ``selectedpoints`` holds sample indices rather than one entry per
+        # sample: keep the retained ones and shift them to the new origin.
+        selected = trace.get("selectedpoints")
+        if isinstance(selected, list):
+            rebased = [
+                i - expired
+                for i in selected
+                if type(i) is int and expired <= i < plotted
+            ]
+            if rebased != selected:
+                selected[:] = rebased
+                if ops is not None:
+                    ops.append(
+                        {
+                            "op": "replace",
+                            "path": f"/content/data/{idx}/selectedpoints",
+                            "value": rebased[:],
+                        }
+                    )
+        arrays = coordinates + [
+            ("/".join(path), _point_array(trace, path)) for path in POINT_ARRAY_PATHS
+        ]
+        for key, values in arrays:
+            if values is None:
+                continue
+            path = f"/content/data/{idx}/{key}"
+            if len(values) > plotted:
+                # Drop the unplotted suffix as well as expired leading samples.
+                values[:] = values[expired:plotted]
+                if ops is not None:
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                continue
+            count = min(expired, len(values))
+            del values[:count]
+            if ops is not None and count:
+                if count > len(values):
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                else:
+                    ops.extend(
+                        {"op": "remove", "path": path + "/0"} for _ in range(count)
+                    )
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -743,6 +1038,10 @@ def window(args):
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
+        if opts.get("max_points") is not None:
+            check_max_points(opts)
+            p["max_points"] = opts["max_points"]
+            trim_plot_points(p)
 
     return p
 
