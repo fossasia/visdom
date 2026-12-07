@@ -95,8 +95,11 @@ def _reject_json_constant(value):
     raise ValueError("invalid JSON constant: {}".format(value))
 
 
+_MAX_SAFE_FLOAT_INT = 1 << 53
+
+
 def _validate_win(win):
-    """Validate that win is a non-empty string or finite number (and not a bool)."""
+    """Validate that win is a non-empty string or safe finite number (not a bool)."""
     if (
         win is None
         or isinstance(win, (bool, getattr(np, "bool_", bool)))
@@ -104,7 +107,11 @@ def _validate_win(win):
         or (
             isinstance(win, numbers.Real)
             and not isinstance(win, numbers.Integral)
-            and (math.isnan(win) or math.isinf(win))
+            and (
+                math.isnan(win)
+                or math.isinf(win)
+                or abs(float(win)) > _MAX_SAFE_FLOAT_INT
+            )
         )
         or (isinstance(win, str) and not win.strip())
     ):
@@ -132,7 +139,7 @@ def _resolve_win_key(env_jsons, win):
     elif isinstance(win, numbers.Real) and not isinstance(win, bool):
         try:
             f = float(win)
-            if math.isfinite(f) and f.is_integer():
+            if math.isfinite(f) and f.is_integer() and abs(f) <= _MAX_SAFE_FLOAT_INT:
                 int_val = int(f)
                 int_str = str(int_val)
                 if int_str in env_jsons:
@@ -155,7 +162,12 @@ def _resolve_win_key(env_jsons, win):
                         return int_val
                 else:
                     f = float(d)
-                    if math.isfinite(f) and f in env_jsons:
+                    if (
+                        math.isfinite(f)
+                        and abs(d) <= _MAX_SAFE_FLOAT_INT
+                        and not f.is_integer()
+                        and f in env_jsons
+                    ):
                         return f
         except (InvalidOperation, ValueError, OverflowError):
             pass
@@ -184,6 +196,20 @@ def _decode_json_body(body):
         ) from error
     if not isinstance(args, Mapping):
         raise tornado.web.HTTPError(400, reason="request body must be an object")
+    if isinstance(args.get("win"), float):
+        raw_win = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=Decimal,
+        ).get("win")
+        if isinstance(raw_win, Decimal) and (
+            not raw_win.is_finite()
+            or abs(raw_win) > _MAX_SAFE_FLOAT_INT
+            or (args["win"].is_integer() and raw_win != raw_win.to_integral_value())
+        ):
+            raise tornado.web.HTTPError(
+                400, reason="'win' float value exceeds safe precision"
+            )
     return args
 
 
@@ -1429,6 +1455,8 @@ class DataHandler(BaseHandler):
 
             if "win" not in args:
                 raise tornado.web.HTTPError(400, reason="missing required field: win")
+            if win is not None:
+                _validate_win(win)
 
             try:
                 data = json.loads(args["data"])
@@ -1446,7 +1474,6 @@ class DataHandler(BaseHandler):
                     handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.state[eid]["jsons"] = data
             else:
-                _validate_win(win)
                 if eid not in handler.state:
                     handler.state[eid] = {"jsons": {}, "reload": {}}
                 win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
@@ -1456,6 +1483,8 @@ class DataHandler(BaseHandler):
             broadcast_envs(handler)
         else:
             # Dump data to client
+            if win is not None:
+                _validate_win(win)
             if eid not in handler.state:
                 if win is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
@@ -1471,7 +1500,6 @@ class DataHandler(BaseHandler):
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
                 )
             else:
-                _validate_win(win)
                 win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
                 if win_key not in handler.state[eid]["jsons"]:
                     raise tornado.web.HTTPError(

@@ -739,6 +739,67 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertNotIn("100", self.panes("main"))
         self.assertEqual(self.panes("main")[100]["content"], "new")
 
+    def test_win_data_validates_win_before_env_lookup(self):
+        """/win_data rejects invalid win with HTTP 400 even when eid does not exist."""
+        for invalid_win in ([], {"a": 1}, "", True):
+            resp = self.post_json(
+                "/win_data", {"eid": "nonexistent_env", "win": invalid_win}
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'win' must be a string or number", resp.reason)
+
+        resp_missing = self.post_json(
+            "/win_data", {"eid": "nonexistent_env", "win": "w1"}
+        )
+        self.assertEqual(resp_missing.code, 404)
+        self.assertEqual(resp_missing.reason, "environment not found")
+
+    def test_large_float_win_does_not_alias_neighbor_pane(self):
+        """Unsafe raw JSON float win IDs are rejected instead of aliasing rounded IDs."""
+        self.create_text_window(eid="main", content="boundary", win="9007199254740992")
+
+        # Raw JSON float 9007199254740993.0 rounds to 9007199254740992.0 in IEEE-754
+        raw_unsafe = '{"eid": "main", "win": 9007199254740993.0}'
+        for path in ("/win_exists", "/win_data", "/close"):
+            resp = self.fetch(
+                path,
+                method="POST",
+                body=raw_unsafe,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("safe precision", resp.reason)
+
+        # Non-integral decimal rounding to an existing integer pane is also rejected
+        self.create_text_window(eid="main", content="forty-two", win="42")
+        resp_round = self.fetch(
+            "/win_exists",
+            method="POST",
+            body='{"eid": "main", "win": 42.0000000000000001}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_round.code, 400)
+
+        # Exact arbitrary-precision integer 9007199254740993 does not alias 9007199254740992
+        resp_int_missing = self.fetch(
+            "/win_exists",
+            method="POST",
+            body='{"eid": "main", "win": 9007199254740993}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_int_missing.code, 200)
+        self.assertEqual(resp_int_missing.body.decode(), "false")
+
+        # Exact boundary float 9007199254740992.0 still resolves to "9007199254740992"
+        resp_safe = self.fetch(
+            "/win_exists",
+            method="POST",
+            body='{"eid": "main", "win": 9007199254740992.0}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_safe.code, 200)
+        self.assertEqual(resp_safe.body.decode(), "true")
+
 
 if __name__ == "__main__":
     unittest.main()
