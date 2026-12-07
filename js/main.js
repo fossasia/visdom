@@ -1218,20 +1218,53 @@ const App = () => {
     }
 
     setIsExportingPlots(true);
+    const EXPORT_TIMEOUT_MS = 15000;
+    const runWithTimeout = (promise) => {
+      let timerId;
+      const timeoutPromise = new Promise((resolve) => {
+        timerId = setTimeout(
+          () => resolve({ ok: false, timedOut: true }),
+          EXPORT_TIMEOUT_MS
+        );
+      });
+      return Promise.race([
+        Promise.resolve(promise).catch((err) => ({ ok: false, error: err })),
+        timeoutPromise,
+      ]).finally(() => clearTimeout(timerId));
+    };
+
     try {
+      let succeeded = 0;
+      let failed = 0;
       for (let i = 0; i < exporters.length; i++) {
-        await exporters[i].exportPlot(format);
+        const result = await runWithTimeout(exporters[i].exportPlot(format));
+        if (result && result.ok) {
+          succeeded += 1;
+        } else {
+          failed += 1;
+        }
         if (i < exporters.length - 1) {
           await new Promise((resolve) => setTimeout(resolve, 250));
         }
       }
-      showToast(
-        `Exported ${exporters.length} plot${
-          exporters.length === 1 ? '' : 's'
-        } as ${format.toUpperCase()}.`,
-        'success',
-        { duration: 4000 }
-      );
+
+      const formatLabel = format.toUpperCase();
+      if (succeeded === 0) {
+        showToast('Failed to export plots.', 'error', { duration: 4000 });
+      } else if (failed > 0) {
+        const msg =
+          `Triggered ${formatLabel} export for ${succeeded} of ` +
+          `${exporters.length} plots (${failed} failed).`;
+        showToast(msg, 'warning', { duration: 4000 });
+      } else {
+        showToast(
+          `Triggered ${formatLabel} export for ${succeeded} plot${
+            succeeded === 1 ? '' : 's'
+          }.`,
+          'success',
+          { duration: 4000 }
+        );
+      }
     } catch (err) {
       showToast('Failed to export all plots.', 'error', { duration: 4000 });
       // eslint-disable-next-line no-console

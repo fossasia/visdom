@@ -137,20 +137,40 @@ test.describe('Test Export All Plots', () => {
     page,
   }) => {
     const env = `export_all_plots_${Math.floor(Math.random() * 1e6)}`;
-    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot"'] });
+    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot_a"'] });
+    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot_b"'] });
     await runDemo(page, 'plot_scatter_basic', {
       env,
       args: ['"scatter_plot"'],
     });
-    await expect(page.locator('.layout .window-plot')).toHaveCount(2);
+    await expect(page.locator('.layout .window-plot')).toHaveCount(3);
 
-    // Filter down to 1 visible plot so hidden plots are skipped
+    // Filter down to 2 visible plots so the hidden scatter plot is skipped
     const filterInput = page.locator('[data-cy="filter"]');
     await filterInput.fill('line_plot', { force: true });
     await expect(page.locator('.layout .hidden-window')).toHaveCount(1);
 
+    const visibleGraphIds = await page
+      .locator('.layout > div:not(.hidden-window) .plotly-graph-div')
+      .evaluateAll((els) => els.map((el) => el.id));
+    expect(visibleGraphIds).toHaveLength(2);
+
+    const hiddenGraphIds = await page
+      .locator('.layout .hidden-window .plotly-graph-div')
+      .evaluateAll((els) => els.map((el) => el.id));
+    expect(hiddenGraphIds).toHaveLength(1);
+
     await page.evaluate(() => {
-      window.__exportedFilenames = [];
+      window.__exportedDownloads = [];
+      window.__exportedBlobTypes = new Map();
+      const origCreateObjectURL = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        const url = origCreateObjectURL(blob);
+        if (blob && typeof blob.type === 'string') {
+          window.__exportedBlobTypes.set(url, blob.type);
+        }
+        return url;
+      };
       const origCreate = document.createElement.bind(document);
       document.createElement = (tag, ...rest) => {
         const el = origCreate(tag, ...rest);
@@ -158,7 +178,13 @@ test.describe('Test Export All Plots', () => {
           const origClick = el.click.bind(el);
           el.click = () => {
             if (el.download) {
-              window.__exportedFilenames.push(el.download);
+              const href = el.href || '';
+              window.__exportedDownloads.push({
+                filename: el.download,
+                href,
+                mimeType: window.__exportedBlobTypes.get(href) || '',
+                ts: performance.now(),
+              });
             }
             return origClick();
           };
@@ -172,10 +198,19 @@ test.describe('Test Export All Plots', () => {
 
     const toast = page.locator('.visdom-toast');
     await expect(toast).toBeVisible();
-    await expect(toast).toContainText('Exported 1 plot as SVG.');
+    await expect(toast).toContainText('Triggered SVG export for 2 plots.');
 
-    const downloaded = await page.evaluate(() => window.__exportedFilenames);
-    expect(downloaded.length).toBe(1);
-    expect(downloaded[0]).toMatch(/\.svg$/);
+    const downloads = await page.evaluate(() => window.__exportedDownloads);
+    expect(downloads).toHaveLength(2);
+    expect(downloads[1].ts - downloads[0].ts).toBeGreaterThanOrEqual(200);
+    for (const d of downloads) {
+      expect(d.filename).toMatch(/\.svg$/);
+      expect(d.mimeType).toMatch(/image\/svg\+xml/);
+    }
+    const downloadedStems = downloads.map((d) =>
+      d.filename.replace(/\.svg$/, '')
+    );
+    expect(downloadedStems.sort()).toEqual([...visibleGraphIds].sort());
+    expect(downloadedStems).not.toContain(hiddenGraphIds[0]);
   });
 });
