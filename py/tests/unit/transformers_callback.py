@@ -43,7 +43,7 @@ pytestmark = pytest.mark.unit
 def _mock_viz():
     viz = Mock()
     viz.env = "main"
-    viz.line.side_effect = lambda **kw: kw.get("win") or "win_" + kw["opts"]["title"]
+    viz.line.side_effect = lambda **kw: kw.get("win") or "window_" + kw["opts"]["title"]
     viz.experiment.return_value = {"env_id": "run"}
     viz.log_metrics.return_value = {"env_id": "run"}
     viz.finish_experiment.return_value = {"env_id": "run"}
@@ -133,7 +133,7 @@ def test_eval_metric_shares_the_train_window(args):
     assert created.kwargs["opts"]["title"] == "loss"
     assert created.kwargs["name"] == "train"
     assert created.kwargs["X"] == [10]
-    assert appended.kwargs["win"] == "win_loss"
+    assert appended.kwargs["win"] == "window_loss"
     assert appended.kwargs["name"] == "eval"
     assert appended.kwargs["update"] == "append"
 
@@ -169,7 +169,7 @@ def test_second_train_opens_new_windows(args):
     _log(callback, args, {"eval_loss": 3.0})
     _begin(callback, args)
     _log(callback, args, {"loss": 2.0}, step=1)
-    assert viz.line.call_args.kwargs["win"] == "win_loss"
+    assert viz.line.call_args.kwargs["win"] == "window_loss"
 
     _end(callback, args)
     _begin(callback, args)
@@ -216,6 +216,17 @@ def test_visdom_errors_never_reach_the_trainer(args):
     assert sum("VisdomCallback failed" in str(w.message) for w in caught) == 3
 
 
+def test_error_reply_is_not_kept_as_a_window(args):
+    viz = _mock_viz()
+    viz.line.side_effect = None
+    viz.line.return_value = "<html>500: Internal Server Error</html>"
+    callback = VisdomCallback(viz, env="run")
+    _log(callback, args, {"loss": 2.0}, step=1)
+    _log(callback, args, {"loss": 1.0}, step=2)
+
+    assert "win" not in viz.line.call_args.kwargs
+
+
 class _Model(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -250,10 +261,10 @@ def test_real_trainer_run(tmp_path):
 
     plotted = {}
     for call in viz.line.call_args_list:
-        win = call.kwargs.get("win") or "win_" + call.kwargs["opts"]["title"]
+        win = call.kwargs.get("win") or "window_" + call.kwargs["opts"]["title"]
         plotted.setdefault((win, call.kwargs["name"]), []).extend(call.kwargs["X"])
-    assert plotted[("win_loss", "train")] == [1, 2]
-    assert plotted[("win_loss", "eval")] == [2]
-    assert plotted[("win_learning_rate", "train")] == [1, 2]
-    assert ("win_train_loss", "train") not in plotted
+    assert plotted[("window_loss", "train")] == [1, 2]
+    assert plotted[("window_loss", "eval")] == [2]
+    assert plotted[("window_learning_rate", "train")] == [1, 2]
+    assert ("window_train_loss", "train") not in plotted
     viz.finish_experiment.assert_called_once_with(env="run")

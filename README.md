@@ -664,7 +664,7 @@ Everything the Trainer logs is plotted against the global step, one window per m
 
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance (default: creates one)
-- `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
+- `env`: environment name (default: `viz.env` unless it is `main`, otherwise auto-generated from timestamp)
 - `params`: extra experiment params to record with the run config (default: `None`)
 
 **Note:** a finished experiment rejects further writes, so give every run its own env. A later `train()` or `evaluate()` still plots (a later `train()` in new windows) but is not recorded. `Trainer` skips the end-of-training hook when training raises, so such a run stays `running`. Only the main process logs. Each send is a synchronous request on the training thread.

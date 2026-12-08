@@ -136,7 +136,8 @@ class VisdomCallback(TrainerCallback):
                 "showlegend": True,
             },
         )
-        if win:
+        # A failed request returns False or the server's error page.
+        if str(win).startswith("window_"):
             self._wins[title] = win
 
     def on_train_begin(self, args, state, control, **kwargs):
