@@ -42,22 +42,22 @@ def bounded(result):
 def page(field, rows, total, offset, **metadata):
     """Fit complete rows and the outgoing cursor into the wire budget."""
     result = {**metadata, field: [], "total": total, "next_offset": None}
-    size = len(encode(result))
-    if size > MAX_BYTES:
+    size_with_null_cursor = len(encode(result))
+    if size_with_null_cursor > MAX_BYTES:
         raise ResultTooLarge("result_too_large")
     for row in rows:
         end = offset + len(result[field]) + 1
         next_offset = end if end < total else None
         row_bytes = len(encode(row)) + bool(result[field])
-        # The empty envelope reserved four bytes for null.
+        # The running size always reserves four bytes for a null cursor.
         cursor_bytes = len(str(next_offset)) - 4 if next_offset is not None else 0
-        if size + row_bytes + cursor_bytes > MAX_BYTES:
+        if size_with_null_cursor + row_bytes + cursor_bytes > MAX_BYTES:
             if not result[field]:
                 raise ResultTooLarge("result_too_large")
             break
         result[field].append(row)
         result["next_offset"] = next_offset
-        size += row_bytes
+        size_with_null_cursor += row_bytes
     return result
 
 

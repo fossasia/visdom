@@ -4,14 +4,18 @@
 import asyncio
 import json
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 import pytest
+from tornado.testing import gen_test
 
 from integration import auth
 from integration.workspace_routing import Gateway, with_gateway
 from testutils.http import VisdomHTTPTestCase
 from visdom.experiments import ExperimentStore
 from visdom.mcp.reader import Reader, ReaderError
+from visdom.server.handlers import compact_reads
 
 pytestmark = pytest.mark.integration
 
@@ -53,6 +57,14 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
     def get_app(self):
         return with_gateway(super().get_app(), Gateway())
 
+    def post_workspace(self, path, key, body):
+        return self.http_client.fetch(
+            self.get_url(path),
+            method="POST",
+            body=json.dumps(body),
+            headers={"X-API-KEY": key, "X-Visdom-Workspace": "alpha"},
+        )
+
     def read(self, path, args, key="key-v", workspace="alpha", status=200):
         response = self.fetch(
             path,
@@ -68,9 +80,15 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         return json.loads(response.body) if status == 200 else None
 
     def test_first_reads_create_nothing_then_writer_can_initialize(self):
-        assert self.fetch("/health").headers["X-Visdom-Read-Version"] == "1"
         manager = self._app.workspace_env_manager
         directory = Path(manager.workspace_storage("ws-a").env_path)
+        health = self.fetch(
+            "/health", headers={"X-API-KEY": "key-v", "X-Visdom-Workspace": "alpha"}
+        )
+        assert health.code == 200
+        assert health.headers["X-Visdom-Read-Version"] == "1"
+        assert manager.loaded_space("ws-a") is None
+        assert not directory.exists()
         for path, args, status in [
             ("/env_state", {}, 200),
             ("/experiments/search", {}, 200),
@@ -226,6 +244,7 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         space.state["charts"] = {
             "jsons": {
                 "empty": {"type": "plot", "content": None},
+                "legacy": "unstructured pane",
                 "mixed": {
                     "type": "plot",
                     "content": {
@@ -242,6 +261,8 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
             )
 
         assert inspect("empty")["traces"] == []
+        legacy = inspect("legacy")
+        assert legacy["type"] is None and legacy["traces"] == []
         assert [trace["index"] for trace in inspect("mixed")["traces"]] == [0, 1]
         assert inspect("mixed", trace_index=1)["points"] == [{"x": None, "y": 3}]
         self.read(
@@ -309,10 +330,6 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
                 self.read("/env_state", {"view": "summary", "eid": eid}, status=400)
 
     def test_first_read_can_overlap_an_ordinary_write(self):
-        from threading import Event
-        from unittest.mock import patch
-        from visdom.server.handlers import compact_reads
-
         started, release = Event(), Event()
         manager = self._app.workspace_env_manager
         open_space = manager.space
@@ -332,21 +349,13 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
                 writer_bound.set()
                 return space
 
-            def post(path, key, body):
-                return self.http_client.fetch(
-                    self.get_url(path),
-                    method="POST",
-                    body=json.dumps(body),
-                    headers={"X-API-KEY": key, "X-Visdom-Workspace": "alpha"},
-                )
-
             with patch.object(
                 compact_reads, "_saved_environment", slow_read
             ), patch.object(manager, "space", writer_space):
-                reader = post("/env_state", "key-v", {"view": "summary"})
+                reader = self.post_workspace("/env_state", "key-v", {"view": "summary"})
                 try:
                     assert await asyncio.to_thread(started.wait, 5)
-                    writer = post(
+                    writer = self.post_workspace(
                         "/experiments/log", "key-a", {"eid": "new", "name": "new"}
                     )
                     await asyncio.wait_for(writer_bound.wait(), 5)
@@ -374,3 +383,83 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         space.deleting_envs.clear()
         space.state["added"] = {"jsons": {"live": {"type": "text"}}, "reload": {}}
         assert self.read("/env_state", details)["windows"][0]["win"] == "live"
+        space.deleting_envs["added"] = 1
+        self.read("/env_state", details, status=404)
+
+    @gen_test
+    async def test_listing_omits_deletes_that_finish_after_the_disk_scan(self):
+        space = self._app.workspace_env_manager.space("ws-a")
+        space.storage.save_env("gone", {"jsons": {}, "reload": {}})
+        scanned, release = asyncio.Event(), asyncio.Event()
+        submit = compact_reads.run_on_storage_executor
+
+        async def hold_listing(handler, func, *args):
+            result = await submit(handler, func, *args)
+            if func == space.storage.list_envs:
+                scanned.set()
+                await release.wait()
+            return result
+
+        with patch.object(compact_reads, "run_on_storage_executor", hold_listing):
+            reader = self.post_workspace("/env_state", "key-v", {"view": "summary"})
+            try:
+                await scanned.wait()
+                await self.post_workspace("/delete_env", "key-a", {"eid": "gone"})
+                assert not space.deleting_envs
+            finally:
+                release.set()
+            response = await reader
+        assert "gone" not in json.loads(response.body)["environments"]
+        assert not space.env_delete_watches
+
+    @gen_test(timeout=12)
+    async def test_experiment_reads_see_a_metric_queued_for_saving(self):
+        space = self._app.workspace_env_manager.space("ws-a")
+        ExperimentStore(space.storage).log_metric("run", "loss", 1, step=1)
+        saving, release = Event(), Event()
+        queued = asyncio.Event()
+        pending = {compact_reads.search, compact_reads.compare, compact_reads.history}
+        save = space.storage.save_env
+        submit = compact_reads.run_on_storage_executor
+
+        def hold_save(eid, env):
+            saving.set()
+            if not release.wait(8):
+                raise TimeoutError("Compact reads did not reach the worker queue")
+            return save(eid, env)
+
+        def track_reads(handler, func, *args):
+            future = submit(handler, func, *args)
+            pending.discard(func)
+            if not pending:
+                queued.set()
+            return future
+
+        with patch.object(space.storage, "save_env", hold_save), patch.object(
+            compact_reads, "run_on_storage_executor", track_reads
+        ):
+            writer = self.post_workspace(
+                "/experiments/log",
+                "key-a",
+                {"eid": "run", "action": "metrics", "metrics": {"loss": 2}, "step": 2},
+            )
+            try:
+                assert await asyncio.to_thread(saving.wait, 3)
+                requests = [
+                    self.post_workspace(
+                        "/experiments/" + path, "key-v", {"view": "summary", **args}
+                    )
+                    for path, args in (
+                        ("search", {"sort_by": "metric.loss"}),
+                        ("compare", {"env_ids": ["run"]}),
+                        ("history", {"eid": "run", "metric": "loss"}),
+                    )
+                ]
+                await asyncio.wait_for(queued.wait(), 3)
+            finally:
+                release.set()
+            _, *responses = await asyncio.gather(writer, *requests)
+        search, compare, history = [json.loads(response.body) for response in responses]
+        assert search["runs"][0]["sort_value"] == 2
+        assert compare["run"]["metrics"]["loss"]["value"] == 2
+        assert [point["value"] for point in history["points"]] == [1, 2]

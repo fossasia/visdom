@@ -40,6 +40,8 @@ The first compact read of a dormant workspace must leave its environment files u
 
 Use 20 rows by default, up to 50, for lists of runs, environments, windows and traces. Use 100 points by default, up to 500, for histories and plot points. Paged responses carry `total` and `next_offset`, which is null on the last page. Keep the existing search depth limit. Summaries exclude raw media, pane documents and full metric arrays. If an individual result is too large even on its own, return an explicit size error. The [implementation plan](mcp-read-compare-plan.md) defines the response budget and tests.
 
+Each search page reads the current workspace. Adding or removing a matching run, or changing its sort value, can repeat or skip runs across pages. Pass the collected environment IDs to `compare_runs` to specify the comparison set.
+
 ## Load and release checks
 
 Search still visits every saved environment in the chosen workspace. Compact output saves serialization and bandwidth. A named comparison only loads its selected runs. Use the existing workspace store and storage worker for file or history scans. Read unsaved pane state through the existing window-loading path.

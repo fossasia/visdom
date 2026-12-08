@@ -12,6 +12,7 @@ from testutils.http import VisdomHTTPTestCase
 from visdom.experiments import ExperimentStore
 
 pytest.importorskip("mcp", reason="install visdom[mcp] for the stdio suite")
+from jsonschema import Draft202012Validator
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -61,6 +62,20 @@ class TestReadTools(VisdomHTTPTestCase):
                 "inspect_environment",
             }
             assert all(t.annotations.readOnlyHint for t in tools)
+            inspection = next(t for t in tools if t.name == "inspect_environment")
+            validator = Draft202012Validator(inspection.inputSchema)
+            metadata = {"env_id": "plot-only"}
+            points = {**metadata, "window_id": "chart", "trace_index": 0}
+            assert validator.is_valid({**metadata, "limit": 50})
+            assert validator.is_valid({**points, "limit": 500})
+            for invalid in (
+                {**metadata, "limit": 51},
+                {**metadata, "window_id": "chart", "trace_index": None, "limit": 51},
+                {**metadata, "trace_index": 0},
+                {**points, "limit": 501},
+            ):
+                assert not validator.is_valid(invalid)
+                assert (await client.call_tool(inspection.name, invalid)).isError
             assert requests == []
 
             async def call(name, **arguments):
@@ -100,6 +115,7 @@ class TestReadTools(VisdomHTTPTestCase):
                     env_id="plot-only",
                     window_id="chart",
                     trace_index=0,
+                    limit=500,
                 )
             )["points"] == [{"x": 1, "y": 3}]
             assert (

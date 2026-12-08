@@ -215,6 +215,14 @@ def _is_loopback(host):
         return False
 
 
+def _login_password_digest(password):
+    """Encode the password as required by the browser and Python login protocol.
+
+    The server derives its stored verifier from this wire value using salted PBKDF2.
+    """
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
 class _KeySession(requests.Session):
     def login(self, url, username, password_hash, **options):
         return self.post(
@@ -1234,7 +1242,7 @@ class Visdom(object):
         self.username = username
         if self.username:
             assert password, "no password given for authentication"
-            self.password = hashlib.sha256(password.encode("utf-8")).hexdigest()
+            self.password = _login_password_digest(password)
 
         self.api_key = api_key
         self.workspace = workspace

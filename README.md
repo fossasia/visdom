@@ -1746,6 +1746,8 @@ connection reads one configured server and workspace.
   Select a window and trace index to page through its x/y coordinates.
 
 List and history calls return `next_offset` when another page is available.
+Each search page reads the current workspace. If runs are added, removed or
+reordered between pages, a run can appear twice or be skipped.
 The first call checks server compatibility. Each hosted result confirms the
 workspace that served it. Tool discovery and idle connections generate no
 Visdom requests.

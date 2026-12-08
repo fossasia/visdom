@@ -3,7 +3,6 @@
 
 """A single configured Visdom connection used only for compact reads."""
 
-import hashlib
 import json
 import os
 from threading import Lock
@@ -11,7 +10,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from visdom import _is_loopback, _KeySession
+from visdom import _is_loopback, _KeySession, _login_password_digest
 from visdom.experiments.read_views import MAX_BYTES, VERSION, VERSION_HEADER
 
 
@@ -75,10 +74,9 @@ class Reader:
                 {"X-API-KEY": api_key, "X-Visdom-Workspace": workspace}
             )
         self.username = username
-        self.password_hash = (
-            hashlib.sha256(password.encode()).hexdigest() if password else None
-        )
-        self.ready = False
+        self.password_hash = _login_password_digest(password) if password else None
+        self._version_checked = False
+        self._login_required = bool(username)
         self.lock = Lock()
 
     @classmethod
@@ -100,8 +98,10 @@ class Reader:
             raise ReaderError(
                 "Visdom returned a redirect. Check the configured base URL."
             )
-        if code == 400 and stage == "login":
-            raise ReaderError("Visdom refused the username or password.")
+        if code in (400, 401, 403) and stage == "login":
+            raise ReaderError(
+                f"Visdom HTTP {code}. Visdom refused the username or password."
+            )
         if code in (401, 403):
             raise ReaderError(
                 f"Visdom HTTP {code}. Check credentials and workspace access."
@@ -109,7 +109,7 @@ class Reader:
         if code == 404:
             hint = (
                 "Check the base URL."
-                if stage == "health"
+                if stage in ("health", "login")
                 else "Check the workspace and requested ID."
             )
             raise ReaderError(f"Visdom HTTP 404. {hint}")
@@ -128,48 +128,58 @@ class Reader:
         raise ReaderError(f"Visdom HTTP {code} during {stage}")
 
     def _prepare(self):
-        with self.session.get(self.base + "health", **self.options) as response:
-            self._check(response, "health")
-            if response.headers.get(VERSION_HEADER) != VERSION:
-                raise ReaderError(
-                    "Please upgrade the configured Visdom server to a version with compact reads"
-                )
-        if self.username:
+        if not self._version_checked:
+            with self.session.get(self.base + "health", **self.options) as response:
+                self._check(response, "health")
+                if response.headers.get(VERSION_HEADER) != VERSION:
+                    raise ReaderError(
+                        "Please upgrade the configured Visdom server to a version with compact reads"
+                    )
+            self._version_checked = True
+        if self._login_required:
             with self.session.login(
                 self.base, self.username, self.password_hash, **self.options
             ) as response:
                 self._check(response, "login")
-        self.ready = True
+            self._login_required = False
+
+    def _read_body(self, route, arguments):
+        for attempt in range(2):
+            self._prepare()
+            with self.session.post(
+                self.base + route,
+                json={**arguments, "view": "summary"},
+                **self.options,
+            ) as response:
+                if self.username and response.status_code == 401:
+                    self._login_required = True
+                    if attempt == 0:
+                        continue
+                self._check(response, "read")
+                if response.headers.get(VERSION_HEADER) != VERSION:
+                    raise ReaderError(
+                        "Visdom did not confirm a compact read. Check the server version."
+                    )
+                if (
+                    self.workspace
+                    and response.headers.get("X-Visdom-Workspace") != self.workspace
+                ):
+                    raise ReaderError(
+                        "Visdom did not confirm the configured workspace."
+                    )
+                body = bytearray()
+                for chunk in response.iter_content(16384):
+                    if len(body) + len(chunk) > MAX_BYTES:
+                        raise ReaderError("Visdom response exceeds 64 KiB")
+                    body.extend(chunk)
+                return body
 
     def read(self, route, arguments):
         if route not in self.routes:
             raise ValueError("Unsupported Visdom read")
         with self.lock:
             try:
-                if not self.ready:
-                    self._prepare()
-                with self.session.post(
-                    self.base + route,
-                    json={**arguments, "view": "summary"},
-                    **self.options,
-                ) as response:
-                    self._check(response, "read")
-                    if response.headers.get(VERSION_HEADER) != VERSION:
-                        raise ReaderError(
-                            "Visdom did not confirm a compact read. Check the server version."
-                        )
-                    if (
-                        self.workspace
-                        and response.headers.get("X-Visdom-Workspace") != self.workspace
-                    ):
-                        raise ReaderError(
-                            "Visdom did not confirm the configured workspace."
-                        )
-                    body = bytearray()
-                    for chunk in response.iter_content(16384):
-                        if len(body) + len(chunk) > MAX_BYTES:
-                            raise ReaderError("Visdom response exceeds 64 KiB")
-                        body.extend(chunk)
+                body = self._read_body(route, arguments)
             except requests.RequestException as error:
                 raise ReaderError(
                     "Visdom connection failed. Check the base URL and network."

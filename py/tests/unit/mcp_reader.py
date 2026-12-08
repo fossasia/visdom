@@ -93,13 +93,76 @@ def test_cookie_login_uses_existing_password_format():
     assert wire.calls[1].url == "http://localhost:8097/vis/"
 
 
-def test_rejected_password_returns_a_login_error():
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_rejected_password_returns_a_login_error(status):
     reader = Reader("http://localhost", username="tester", password="incorrect")
-    wire = Recorded([OK, (400, {}, {})])
+    wire = Recorded([OK, (status, {}, {})])
     reader.session.mount("http://", wire)
     with pytest.raises(ReaderError, match="username or password"):
         reader.read("env_state", {})
     assert len(wire.calls) == 2
+
+
+def test_cookie_session_renews_once_and_reuses_the_new_login():
+    reader = Reader("http://localhost", username="tester", password="local-pass")
+    data = (200, VERSION, {"environments": ["main"]})
+    login = (200, {}, {})
+    wire = Recorded([OK, login, data, (401, {}, {}), login, data, data])
+    reader.session.mount("http://", wire)
+
+    for _ in range(3):
+        assert reader.read("env_state", {}) == {"environments": ["main"]}
+
+    assert [r.path_url for r in wire.calls] == [
+        "/health",
+        "/",
+        "/env_state",
+        "/env_state",
+        "/",
+        "/env_state",
+        "/env_state",
+    ]
+    assert wire.calls[1].body == wire.calls[4].body
+    assert wire.calls[3].body == wire.calls[5].body
+
+
+def test_persistent_cookie_refusal_is_bounded_and_reported():
+    reader = Reader("http://localhost", username="tester", password="local-pass")
+    denied = (401, {}, {})
+    login = (200, {}, {})
+    wire = Recorded([OK, login, denied, login, denied, login, (200, VERSION, {})])
+    reader.session.mount("http://", wire)
+
+    with pytest.raises(ReaderError, match="401"):
+        reader.read("env_state", {})
+    assert [r.path_url for r in wire.calls] == [
+        "/health",
+        "/",
+        "/env_state",
+        "/",
+        "/env_state",
+    ]
+    assert reader.read("env_state", {}) == {}
+    assert [r.path_url for r in wire.calls[-2:]] == ["/", "/env_state"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_workspace_key_refusals_are_not_retried(status):
+    reader = Reader("https://example.test", api_key="k", workspace="w")
+    wire = Recorded([OK, (status, {}, {})])
+    reader.session.mount("https://", wire)
+    with pytest.raises(ReaderError, match=str(status)):
+        reader.read("env_state", {})
+    assert [r.path_url for r in wire.calls] == ["/health", "/env_state"]
+
+
+def test_cookie_permission_denial_does_not_repeat_the_login():
+    reader = Reader("http://localhost", username="tester", password="local-pass")
+    wire = Recorded([OK, (200, {}, {}), (403, {}, {})])
+    reader.session.mount("http://", wire)
+    with pytest.raises(ReaderError, match="403"):
+        reader.read("env_state", {})
+    assert [r.path_url for r in wire.calls] == ["/health", "/", "/env_state"]
 
 
 @pytest.mark.parametrize(

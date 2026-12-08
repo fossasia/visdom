@@ -336,11 +336,33 @@ paths:
               type: object
               properties:
                 view: {type: string, enum: [summary]}
-                eid: {type: string}
-                win: {type: string}
-                trace_index: {type: integer, minimum: 0}
+                eid: {type: [string, "null"]}
+                win: {type: [string, "null"]}
+                trace_index: {type: [integer, "null"], minimum: 0}
                 offset: {type: integer, minimum: 0}
-                limit: {type: integer, minimum: 1, description: Up to 50 rows or 500 points.}
+                limit: {type: integer, minimum: 1}
+              if:
+                required: [view]
+                properties: {view: {const: summary}}
+              then:
+                allOf:
+                  - if:
+                      required: [win]
+                      properties: {win: {type: string}}
+                    then:
+                      required: [eid]
+                      properties: {eid: {type: string}}
+                  - if:
+                      required: [trace_index]
+                      properties: {trace_index: {type: integer}}
+                    then:
+                      required: [win]
+                      properties:
+                        win: {type: string}
+                        limit: {maximum: 500, default: 100}
+                    else:
+                      properties:
+                        limit: {maximum: 50, default: 20}
       responses:
         "200":
           description: Environment IDs, a pane map, or a compact page.
@@ -526,6 +548,8 @@ paths:
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to search.
         Summary mode accepts 1–50 rows, defaults to 20, and returns only run metadata and the sort value.
+        Every page reads the current workspace. Changes to the matching runs
+        or their sort order between pages can repeat or skip runs.
       requestBody:
         required: false
         content:
@@ -535,14 +559,12 @@ paths:
               properties:
                 view: {type: string, enum: [summary], description: Use the compact response.}
                 query:
-                  type: string
-                  nullable: true
+                  type: [string, "null"]
                   description: >
                     Filter expression. Omitted, null or blank matches every
                     experiment.
                 sort_by:
-                  type: string
-                  nullable: true
+                  type: [string, "null"]
                   default: created_at
                   description: >
                     Field to sort by — any name a query can compare on.
@@ -552,17 +574,10 @@ paths:
                   default: true
                   description: Sort direction; newest/highest first by default.
                 limit:
-                  type: integer
-                  nullable: true
-                  minimum: 0
-                  maximum: 1000
-                  default: 100
                   description: >
-                    Maximum number of experiments in the reply, capped at 1000.
-                    `0` returns just the count; `null` asks for as many as the
-                    cap allows. A `limit` above the cap is coerced down to it
-                    rather than rejected, and the reply reports the `limit` it
-                    actually applied. `total` is never capped.
+                    Maximum number of experiments in the reply. In the full
+                    view, zero returns just the count and null requests the
+                    full cap of 1000. Larger inputs are capped at 1000.
                 offset:
                   type: integer
                   minimum: 0
@@ -575,6 +590,15 @@ paths:
                     depth. Unlike `limit` this is rejected rather than coerced,
                     since a changed `offset` would silently return a different
                     page. Read past the window by narrowing `query`.
+              if:
+                required: [view]
+                properties: {view: {const: summary}}
+              then:
+                properties:
+                  limit: {type: integer, minimum: 1, maximum: 50, default: 20}
+              else:
+                properties:
+                  limit: {type: [integer, "null"], minimum: 0, default: 100}
       responses:
         "200":
           description: The matching page of experiments.
@@ -657,22 +681,38 @@ paths:
               required: [env_ids]
               properties:
                 view: {type: string, enum: [summary], description: Use the compact response.}
-                metric: {type: string, description: Metric to rank in compact mode.}
-                statistic: {type: string, enum: [last, min, max]}
-                order: {type: string, enum: [ascending, descending]}
+                metric: {type: [string, "null"], description: Metric to rank in compact mode.}
+                statistic: {enum: [last, min, max, null]}
+                order: {enum: [ascending, descending, null]}
                 env_ids:
                   type: array
                   minItems: 1
                   maxItems: 1000
                   description: >
-                    Environments to compare, in the order given. Duplicate ids
-                    collapse to one. At most 1000 per request, matching the
-                    largest page `/experiments/search` returns, since every
-                    named run is loaded and echoed back in full. A longer list
-                    is rejected rather than truncated — a diff of some of the
-                    runs asked for is a different answer, not a smaller one.
+                    Environments to compare, in the order given. The full view
+                    accepts up to 1000 entries and collapses duplicate IDs.
+                    The compact view accepts up to 10 distinct IDs.
                   items:
                     type: string
+              if:
+                required: [view]
+                properties: {view: {const: summary}}
+              then:
+                properties:
+                  env_ids:
+                    maxItems: 10
+                    uniqueItems: true
+                    items: {type: string, pattern: '\S'}
+                anyOf:
+                  - properties:
+                      metric: {type: "null"}
+                      statistic: {type: "null"}
+                      order: {type: "null"}
+                  - required: [metric, statistic, order]
+                    properties:
+                      metric: {type: string, minLength: 1}
+                      statistic: {type: string}
+                      order: {type: string}
       responses:
         "200":
           description: The comparison of the selected experiments.
@@ -1524,61 +1564,133 @@ components:
       properties:
         total: {type: integer, minimum: 0}
         next_offset: {type: [integer, "null"], minimum: 0}
+    ReadRunIdentity:
+      type: object
+      required: [env_id, name, status, created_at, finished_at]
+      properties:
+        env_id: {type: string}
+        name: {type: string}
+        status: {type: string, enum: [running, finished, failed]}
+        created_at: {type: number}
+        finished_at: {type: [number, "null"]}
+    ReadMetricSample:
+      type: object
+      required: [value, step, timestamp]
+      additionalProperties: false
+      properties:
+        value: {type: [number, "null"]}
+        step: {type: [integer, "null"]}
+        timestamp: {type: [number, "null"]}
     RunPage:
       allOf:
         - $ref: "#/components/schemas/ReadPage"
-        - type: object
-          required: [runs]
-          properties:
-            runs:
-              type: array
-              items:
-                type: object
-                required: [env_id, name, status, created_at, finished_at, sort_value]
+      required: [runs]
+      unevaluatedProperties: false
+      properties:
+        runs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReadRunIdentity"
+            required: [sort_value]
+            properties:
+              sort_value: {description: Value of the sort field or null if absent.}
+            unevaluatedProperties: false
     CompactComparison:
       type: object
       required: [env_ids]
+      additionalProperties: false
       properties:
-        env_ids: {type: array, items: {type: string}}
-        run: {type: object, description: Details of a single named run.}
+        env_ids: {type: array, minItems: 1, maxItems: 10, uniqueItems: true, items: {type: string}}
+        run:
+          $ref: "#/components/schemas/ReadRunIdentity"
+          required: [description, params, tags, metrics]
+          unevaluatedProperties: false
+          properties:
+            description: {type: string}
+            params: {type: object, additionalProperties: true}
+            tags: {type: object, additionalProperties: true}
+            metrics:
+              type: object
+              additionalProperties: {$ref: "#/components/schemas/ReadMetricSample"}
         params: {$ref: "#/components/schemas/ExperimentComparisonSection"}
         metrics: {$ref: "#/components/schemas/ExperimentComparisonSection"}
         tags: {$ref: "#/components/schemas/ExperimentComparisonSection"}
-        ranking: {type: array, items: {type: object, required: [env_id, rank, value, step, timestamp]}}
+        metric: {type: string}
+        statistic: {type: string, enum: [last, min, max]}
+        order: {type: string, enum: [ascending, descending]}
+        ranking:
+          type: array
+          items:
+            type: object
+            required: [env_id, rank, value, step, timestamp]
+            additionalProperties: false
+            properties:
+              env_id: {type: string}
+              rank: {type: integer, minimum: 1}
+              value: {type: number}
+              step: {type: [integer, "null"]}
+              timestamp: {type: [number, "null"]}
         unranked: {type: array, items: {type: string}}
       oneOf:
         - required: [run]
+          properties: {env_ids: {maxItems: 1}}
         - required: [params, metrics, tags]
-          not: {required: [experiments]}
+          properties: {env_ids: {minItems: 2}}
     HistoryPage:
       allOf:
         - $ref: "#/components/schemas/ReadPage"
-        - type: object
-          required: [points]
+      required: [points]
+      unevaluatedProperties: false
+      properties:
+        points:
+          type: array
+          items: {$ref: "#/components/schemas/ReadMetricSample"}
+    ReadWindow:
+      type: object
+      required: [win, title, type]
+      properties:
+        win: {type: string}
+        title: {type: [string, "null"]}
+        type: {type: [string, "null"]}
+    EnvironmentPage:
+      allOf:
+        - $ref: "#/components/schemas/ReadPage"
+      unevaluatedProperties: false
+      oneOf:
+        - required: [environments]
+          properties:
+            environments: {type: array, items: {type: string}}
+        - required: [windows]
+          properties:
+            windows:
+              type: array
+              items:
+                $ref: "#/components/schemas/ReadWindow"
+                unevaluatedProperties: false
+        - $ref: "#/components/schemas/ReadWindow"
+          required: [traces]
+          properties:
+            traces:
+              type: array
+              items:
+                type: object
+                required: [index, name, point_count]
+                additionalProperties: false
+                properties:
+                  index: {type: integer, minimum: 0}
+                  name: {type: [string, "null"]}
+                  point_count: {type: [integer, "null"], minimum: 0}
+        - required: [points]
           properties:
             points:
               type: array
               items:
                 type: object
-                required: [value, step, timestamp]
+                required: [x, y]
+                additionalProperties: false
                 properties:
-                  value: {type: [number, "null"]}
-                  step: {type: [integer, "null"]}
-                  timestamp: {type: [number, "null"]}
-    EnvironmentPage:
-      allOf:
-        - $ref: "#/components/schemas/ReadPage"
-        - type: object
-          oneOf:
-            - required: [environments]
-            - required: [windows]
-            - required: [traces]
-            - required: [points]
-          properties:
-            environments: {type: array, items: {type: string}}
-            windows: {type: array, items: {type: object, required: [win, title, type]}}
-            traces: {type: array, items: {type: object, required: [index, name, point_count]}}
-            points: {type: array, items: {type: object, required: [x, y]}}
+                  x: {description: Recorded x coordinate or null when absent.}
+                  y: {type: [number, "null"]}
 
     ExperimentComparisonSection:
       type: object

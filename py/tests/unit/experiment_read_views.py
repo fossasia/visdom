@@ -87,6 +87,26 @@ def test_byte_budget_preserves_pages_and_rejects_oversize_row():
         views.page("rows", ["x" * views.MAX_BYTES], 1, 0)
 
 
+@pytest.mark.parametrize("offset", [0, 8, 9998])
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_byte_budget_at_cursor_width_boundaries(offset, remaining):
+    total = offset + 2 + remaining
+    cursor = offset + 2 if remaining else None
+    rows = ["Δ<", ""]
+    expected = {"rows": rows, "total": total, "next_offset": cursor}
+    rows[1] = "x" * (views.MAX_BYTES - len(views.encode(expected)))
+    page = views.page("rows", rows, total, offset)
+    assert page == expected
+    assert len(views.encode(page)) == views.MAX_BYTES
+
+    rows[1] += "x"
+    assert views.page("rows", rows, total, offset) == {
+        "rows": [rows[0]],
+        "total": total,
+        "next_offset": offset + 1,
+    }
+
+
 def test_search_and_details_do_not_grow_with_previous_samples(tmp_path):
     from visdom.data_model import JSONStore
     from visdom.experiments import ExperimentStore

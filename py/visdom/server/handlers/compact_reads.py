@@ -14,9 +14,11 @@ from visdom.server.handlers.base_handlers import BaseHandler
 from visdom.utils.server_utils import (
     check_auth,
     ensure_env_loaded,
+    env_is_deleting,
     escape_eid,
     run_on_storage_executor,
     watch_env_deletes,
+    watch_env_list_deletes,
 )
 
 
@@ -269,9 +271,13 @@ class CompactReadHandler(BaseHandler):
                 self, _saved_environment, self.cold_storage, eid, self.arguments
             )
         if eid is None:
-            saved = await run_on_storage_executor(self, self.storage.list_envs)
-            ids = (set(saved) | self.state.keys()) - self.deleting_envs.keys()
+            with watch_env_list_deletes(self) as deleted:
+                saved = await run_on_storage_executor(self, self.storage.list_envs)
+            saved_ids = set(saved) - deleted
+            ids = (saved_ids | self.state.keys()) - self.deleting_envs.keys()
             return _environment_view(ids, None, self.arguments)
+        if env_is_deleting(self, eid):
+            raise KeyError("Environment not found")
         if eid not in self.state:
             with watch_env_deletes(self, eid) as watch:
                 env = await run_on_storage_executor(
