@@ -38,18 +38,16 @@ test.describe('Misc Tests', () => {
     await expect(page.locator('.react-grid-item')).toHaveCount(1);
   });
 
-  test('encoded env URL /env/a%2Fb loads saved pane in browser', async ({
-    page,
-  }) => {
-    const marker = `encoded-env-pane-${Date.now()}`;
+  const createSavedTextPane = (env, marker) => {
     const pythonBin = getPythonExecutable();
     const pyRoot = path.join(__dirname, '..', '..', 'py');
     const script = [
       'import visdom',
-      'viz = visdom.Visdom(port=8098, env="a/b")',
-      'viz.close(env="a/b")',
-      `viz.text(${JSON.stringify(marker)}, env="a/b")`,
-      'viz.save(["a/b"])',
+      `env = ${JSON.stringify(env)}`,
+      'viz = visdom.Visdom(port=8098, env=env)',
+      'viz.close(env=env)',
+      `viz.text(${JSON.stringify(marker)}, env=env)`,
+      'viz.save([env])',
     ].join('; ');
 
     const result = spawnSync(pythonBin, ['-c', script], {
@@ -64,9 +62,16 @@ test.describe('Misc Tests', () => {
     });
     if (result.status !== 0) {
       throw new Error(
-        `Failed to create env 'a/b'. Exit code: ${result.status}.\nStderr: ${result.stderr}\nStdout: ${result.stdout}`
+        `Failed to create env '${env}'. Exit code: ${result.status}.\nStderr: ${result.stderr}\nStdout: ${result.stdout}`
       );
     }
+  };
+
+  test('encoded env URL /env/a%2Fb loads saved pane in browser', async ({
+    page,
+  }) => {
+    const marker = `encoded-env-pane-${Date.now()}`;
+    createSavedTextPane('a/b', marker);
 
     await page.goto('/env/a%2Fb');
     await expect(page.locator('text=online').first()).toBeVisible();
@@ -79,5 +84,18 @@ test.describe('Misc Tests', () => {
     const canonicalPane = page.locator('.layout .react-grid-item').first();
     await expect(canonicalPane).toBeVisible();
     await expect(canonicalPane).toContainText(marker);
+  });
+
+  test('env URL with U+FEFF preserves BOM and loads saved pane', async ({
+    page,
+  }) => {
+    const marker = `bom-env-pane-${Date.now()}`;
+    createSavedTextPane('\ufeffabc', marker);
+
+    await page.goto('/env/%EF%BB%BFabc');
+    await expect(page.locator('text=online').first()).toBeVisible();
+    const pane = page.locator('.layout .react-grid-item').first();
+    await expect(pane).toBeVisible();
+    await expect(pane).toContainText(marker);
   });
 });

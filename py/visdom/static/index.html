@@ -48,7 +48,10 @@ LICENSE file in the root directory of this source tree.
     <script>
     function escapeEid(eid) {
       return eid
-        .trim()
+        .replace(
+          /^[\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,
+          ''
+        )
         .replace(/\//g, '_')
         .replace(/\\/g, '_')
         .replace(/\n/g, '-')
@@ -66,10 +69,7 @@ LICENSE file in the root directory of this source tree.
       }
       if (path.includes('/compare/')) {
         try {
-          return decodeURIComponent(path.split('/compare/')[1])
-            .split('+')
-            .map(escapeEid)
-            .join('+');
+          return decodeURIComponent(path.split('/compare/')[1]);
         } catch (e) {
           return '';
         }
