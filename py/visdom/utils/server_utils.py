@@ -1283,6 +1283,98 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
 # ------- Broadcasting functions ---------- #
 
 
+def _state_target(handler):
+    """Return the shared server state object if present, else ``handler``."""
+    return getattr(handler, "server_state", None) or handler
+
+
+def get_pending_env_broadcasts(handler):
+    """Pending new-env broadcast mapping shared across sockets via server state."""
+    target = _state_target(handler)
+    pending = getattr(target, "_pending_env_broadcasts", None)
+    if pending is None:
+        pending = target._pending_env_broadcasts = {}
+    return pending
+
+
+def _next_env_generation(handler):
+    """Allocate a strictly increasing generation token for environment saves."""
+    target = _state_target(handler)
+    next_gen = getattr(target, "_next_env_generation", 0) + 1
+    target._next_env_generation = next_gen
+    return next_gen
+
+
+def get_env_generation(handler, eid):
+    """Current generation token for an environment, or ``0`` if untracked."""
+    gens = getattr(_state_target(handler), "_env_generations", None)
+    return 0 if gens is None else gens.get(eid, 0)
+
+
+def begin_env_save(handler, eid):
+    """Track an in-flight save for ``eid`` and return its generation token."""
+    target = _state_target(handler)
+    gens = getattr(target, "_env_generations", None)
+    if gens is None:
+        gens = target._env_generations = {}
+    if eid not in gens:
+        gens[eid] = _next_env_generation(handler)
+    inflight = getattr(target, "_inflight_env_saves", None)
+    if inflight is None:
+        inflight = target._inflight_env_saves = {}
+    inflight[eid] = inflight.get(eid, 0) + 1
+    return gens[eid]
+
+
+def end_env_save(handler, eid):
+    """Release an in-flight save and reclaim generation state when safe."""
+    target = _state_target(handler)
+    inflight = getattr(target, "_inflight_env_saves", None)
+    if inflight is None:
+        return
+    remaining = inflight.get(eid, 0) - 1
+    if remaining > 0:
+        inflight[eid] = remaining
+        return
+    inflight.pop(eid, None)
+    pending = getattr(target, "_pending_env_broadcasts", None)
+    if pending is None or eid not in pending:
+        gens = getattr(target, "_env_generations", None)
+        if gens is not None:
+            gens.pop(eid, None)
+
+
+def advance_env_generation(handler, eid):
+    """Invalidate pending/in-flight saves for ``eid`` on deletion, without leaking."""
+    target = _state_target(handler)
+    pending = getattr(target, "_pending_env_broadcasts", None)
+    if pending is not None:
+        pending.pop(eid, None)
+    inflight = getattr(target, "_inflight_env_saves", None)
+    gens = getattr(target, "_env_generations", None)
+    if inflight and inflight.get(eid, 0) > 0:
+        if gens is None:
+            gens = target._env_generations = {}
+        gens[eid] = _next_env_generation(handler)
+        return gens[eid]
+    if gens is not None:
+        gens.pop(eid, None)
+    return None
+
+
+def visible_envs(handler):
+    """Return environment IDs in ``handler.state`` eligible for client visibility.
+
+    Pending or failed forks remain in ``handler.state`` until persisted so
+    retries can succeed, but are excluded from broadcasts and initial
+    ``envList`` payloads until they are no longer pending.
+    """
+    pending = getattr(_state_target(handler), "_pending_env_broadcasts", None)
+    if not pending:
+        return list(handler.state.keys())
+    return [eid for eid in handler.state.keys() if eid not in pending]
+
+
 def broadcast_envs(handler, target_subs=None):
     """Broadcast the environment list to browser clients.
 
@@ -1303,7 +1395,7 @@ def broadcast_envs(handler, target_subs=None):
         # loop it replaces, which never ran at all.
         return
     message = json.dumps(
-        {"command": "env_update", "data": list(handler.state.keys())},
+        {"command": "env_update", "data": visible_envs(handler)},
         cls=NanSafeEncoder,
     )
     for sub in target_subs:
