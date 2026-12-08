@@ -467,4 +467,38 @@ test.describe.serial('Test View Modal', () => {
     await expect(page.locator('button', { hasText: 'Delete' })).toBeDisabled();
     await page.locator(viewmodal).press('Escape');
   });
+
+  test('Default layout current cannot be deleted when another view exists', async ({
+    page,
+  }) => {
+    const testEnv = 'view_modal_default_' + Math.floor(Math.random() * 1e6);
+    await runDemo(page, 'text_basic', { env: testEnv, args: ['"Text Pane"'] });
+    await expect(page.locator('.layout .react-grid-item')).toHaveCount(1);
+
+    // create another saved layout
+    await page.locator(viewbutton).click();
+    await page.locator(viewmodal + 'input').fill('saved_view');
+    await page.locator(viewmodal + 'button', { hasText: 'fork' }).click();
+    await expect(
+      page.locator(viewmodal + 'select option[value="saved_view"]')
+    ).toHaveCount(1);
+
+    // selecting 'current' disables Delete; selecting 'saved_view' enables Delete
+    const deleteSelect = page.locator(viewmodal + 'select');
+    const deleteButton = page.locator(viewmodal + 'button', {
+      hasText: 'Delete',
+    });
+
+    await deleteSelect.selectOption('current');
+    await expect(deleteButton).toBeDisabled();
+
+    await deleteSelect.selectOption('saved_view');
+    await expect(deleteButton).toBeEnabled();
+
+    // confirm 'current' remains available
+    await expect(
+      page.locator(viewmodal + 'select option[value="current"]')
+    ).toHaveCount(1);
+    await page.locator(viewmodal).press('Escape');
+  });
 });
