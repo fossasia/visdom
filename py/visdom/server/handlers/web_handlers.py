@@ -111,20 +111,17 @@ class PostHandler(BaseHandler):
 class ExistsHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
-        if "win" not in args:
-            raise tornado.web.HTTPError(400, reason="missing required field: win")
+        win = _validated_win(args, required=True)
         eid = extract_eid(args)
-        if eid in handler.state and args["win"] in handler.state[eid]["jsons"]:
+        if eid in handler.state and win in handler.state[eid]["jsons"]:
             handler.write("true")
         else:
             handler.write("false")
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
@@ -957,9 +954,9 @@ class CloseHandler(BaseHandler):
         client while the server still holds it.
         """
         eid = extract_eid(args)
+        win = _validated_win(args, required=False)
         if eid not in handler.state:
             return
-        win = args.get("win")
 
         env = handler.state[eid]
         keys = list(env["jsons"].keys()) if win is None else [win]
@@ -1029,10 +1026,8 @@ class CloseHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
 
@@ -1293,6 +1288,46 @@ def _decode_json_body(body):
     return args
 
 
+def _validated_eid(args):
+    """Return the eid a request names, or ``main`` when it names none.
+
+    ``extract_eid`` hands whatever it finds to ``escape_eid``, which is written
+    for strings; an ``eid`` of any other type used to surface as an
+    ``AttributeError`` and a 500 rather than a request the client could read.
+    ``None`` stays the default env: the Python client sends it whenever the
+    caller did not name one.
+    """
+    eid = args.get("eid")
+    if eid is not None and not isinstance(eid, str):
+        raise tornado.web.HTTPError(400, reason="invalid required field: eid")
+    return extract_eid(args)
+
+
+def _validated_win(args, required):
+    """Return the window id a request names, or ``None`` when it names none.
+
+    Window ids are dict keys in ``state``, so one that cannot be hashed cannot
+    even be looked up -- the ``TypeError`` that followed was a 500 rather than
+    a request the client could read. ``None`` is not that: every route reading
+    a window takes it to mean the environment as a whole, and the Python
+    client sends exactly that to close or read every window at once.
+
+    ``required`` marks the routes that name a window on every call; ``/close``
+    is the exception, where a missing ``win`` has always meant the same thing
+    as ``None``.
+    """
+    if required and "win" not in args:
+        raise tornado.web.HTTPError(400, reason="missing required field: win")
+    win = args.get("win")
+    try:
+        hash(win)
+    except TypeError as error:
+        raise tornado.web.HTTPError(
+            400, reason="invalid required field: win"
+        ) from error
+    return win
+
+
 class SaveHandler(BaseHandler):
     @staticmethod
     async def wrap_func(handler, args):
@@ -1322,6 +1357,7 @@ class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = extract_eid(args)
+        win = _validated_win(args, required=True)
 
         if "data" in args:
             # Load data from client. This is the one write behind an endpoint
@@ -1330,22 +1366,30 @@ class DataHandler(BaseHandler):
                 reject_readonly(handler)
                 return
 
-            data = json.loads(args["data"])
+            # The pane arrives as a JSON-encoded string. Everything that can be
+            # wrong with it is wrong before anything is written, so the env
+            # below is never created by a request that fails here.
+            try:
+                data = json.loads(args["data"])
+            except (TypeError, ValueError, RecursionError) as error:
+                raise tornado.web.HTTPError(
+                    400, reason="invalid required field: data"
+                ) from error
 
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
 
-            if "win" in args and args["win"] is None:
+            if win is None:
                 handler.state[eid]["jsons"] = data
             else:
-                handler.state[eid]["jsons"][args["win"]] = data
+                handler.state[eid]["jsons"][win] = data
 
             handler.mark_dirty(eid)
             broadcast_envs(handler)
         else:
             # Dump data to client
             if eid not in handler.state:
-                if "win" in args and args["win"] is None:
+                if win is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
                     return
                 # Keep eid out of reason: status reason must be ASCII-safe,
@@ -1354,27 +1398,23 @@ class DataHandler(BaseHandler):
                     404,
                     reason="environment not found",
                 )
-            if "win" in args and args["win"] is None:
+            if win is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
                 )
             else:
-                if args["win"] not in handler.state[eid]["jsons"]:
+                if win not in handler.state[eid]["jsons"]:
                     raise tornado.web.HTTPError(
                         400, reason="window doesn't exist in this env"
                     )
                 handler.write(
-                    json.dumps(
-                        handler.state[eid]["jsons"][args["win"]], cls=NanSafeEncoder
-                    )
+                    json.dumps(handler.state[eid]["jsons"][win], cls=NanSafeEncoder)
                 )
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
