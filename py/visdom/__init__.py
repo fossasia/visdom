@@ -8,6 +8,7 @@
 
 from visdom.utils.shared_utils import (
     get_new_window_id,
+    get_rand_id,
     _coerce_image_slider_index,
     _normalize_table_data,
 )
@@ -221,10 +222,6 @@ class _KeySession(requests.Session):
             for name in KEY_HEADERS:
                 prepared_request.headers.pop(name, None)
         super().rebuild_auth(prepared_request, response)
-
-
-def get_rand_id():
-    return str(hex(int(time.time() * 10000000))[2:])
 
 
 def isstr(s):
@@ -1713,7 +1710,7 @@ class Visdom(object):
             self.env_list.add(msg["eid"])
 
         if "win" in msg and msg["win"] is None and create:
-            msg["win"] = "window_" + get_rand_id()
+            msg["win"] = get_new_window_id()
 
         if not from_log:
             self._log(msg, endpoint)
