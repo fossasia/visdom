@@ -47,6 +47,7 @@ def _mock_viz():
     viz.experiment.return_value = {"env_id": "run"}
     viz.log_metrics.return_value = {"env_id": "run"}
     viz.finish_experiment.return_value = {"env_id": "run"}
+    viz.save.return_value = '["run"]'
     return viz
 
 
@@ -216,15 +217,23 @@ def test_visdom_errors_never_reach_the_trainer(args):
     assert sum("VisdomCallback failed" in str(w.message) for w in caught) == 3
 
 
-def test_error_reply_is_not_kept_as_a_window(args):
+def test_error_reply_warns_and_is_not_kept_as_a_window(args):
     viz = _mock_viz()
     viz.line.side_effect = None
     viz.line.return_value = "<html>500: Internal Server Error</html>"
     callback = VisdomCallback(viz, env="run")
-    _log(callback, args, {"loss": 2.0}, step=1)
-    _log(callback, args, {"loss": 1.0}, step=2)
+    with pytest.warns(UserWarning, match="failed to plot loss"):
+        _log(callback, args, {"loss": 2.0}, step=1)
+        _log(callback, args, {"loss": 1.0}, step=2)
 
     assert "win" not in viz.line.call_args.kwargs
+
+
+def test_failed_save_warns(args):
+    viz = _mock_viz()
+    viz.save.return_value = "<html>500: Internal Server Error</html>"
+    with pytest.warns(UserWarning, match="failed to save env"):
+        _end(VisdomCallback(viz, env="run"), args)
 
 
 class _Model(torch.nn.Module):

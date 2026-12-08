@@ -115,7 +115,7 @@ class VisdomCallback(TrainerCallback):
             title, trace = key, "train"
         win = self._wins.get(title)
         if win:
-            self.viz.line(
+            reply = self.viz.line(
                 X=[step],
                 Y=[value],
                 win=win,
@@ -123,22 +123,23 @@ class VisdomCallback(TrainerCallback):
                 name=trace,
                 update="append",
             )
-            return
-        win = self.viz.line(
-            X=[step],
-            Y=[value],
-            env=self.env,
-            name=trace,
-            opts={
-                "title": title,
-                "xlabel": "step",
-                "ylabel": title,
-                "showlegend": True,
-            },
-        )
+        else:
+            reply = self.viz.line(
+                X=[step],
+                Y=[value],
+                env=self.env,
+                name=trace,
+                opts={
+                    "title": title,
+                    "xlabel": "step",
+                    "ylabel": title,
+                    "showlegend": True,
+                },
+            )
         # A failed request returns False or the server's error page.
-        if str(win).startswith("window_"):
-            self._wins[title] = win
+        if not str(reply).startswith("window_"):
+            raise RuntimeError("the server did not accept the data")
+        self._wins[title] = reply
 
     def on_train_begin(self, args, state, control, **kwargs):
         if not state.is_world_process_zero:
@@ -191,6 +192,9 @@ class VisdomCallback(TrainerCallback):
             self._track("finish the experiment", self.viz.finish_experiment)
             self._tracking = False
         try:
-            self.viz.save([self.env])
+            reply = self.viz.save([self.env])
+            # The saved env ids as JSON, or True from an offline client.
+            if reply is not True and not str(reply).startswith("["):
+                raise RuntimeError("the server did not save it")
         except Exception as e:
             warnings.warn("VisdomCallback failed to save env: {}".format(e))
