@@ -58,6 +58,34 @@ test.describe('plot redraws', () => {
     await waitForPlotRender(page);
   });
 
+  test('draws an open freeform path and switches back to zoom', async ({
+    page,
+  }) => {
+    const graph = page.locator(plotSelector).first();
+    await graph.hover();
+    await graph.getByRole('button', { name: 'Draw open freeform' }).click();
+    await expect
+      .poll(() => graph.evaluate((el) => el._fullLayout.dragmode))
+      .toBe('drawopenpath');
+
+    const area = await graph.locator('.nsewdrag').first().boundingBox();
+    const x = area.x + area.width / 2;
+    const y = area.y + area.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 15, y + 10, { steps: 3 });
+    await page.mouse.move(x + 30, y, { steps: 3 });
+    await page.mouse.up();
+    await expect
+      .poll(() => graph.evaluate((el) => el.layout.shapes?.[0]?.path))
+      .toMatch(/^M/);
+
+    await graph.getByRole('button', { name: 'Zoom', exact: true }).click();
+    await expect
+      .poll(() => graph.evaluate((el) => el._fullLayout.dragmode))
+      .toBe('zoom');
+  });
+
   test('a redraw does not also resize the plot', async ({ page }) => {
     await openSmoothing(page, '20');
     await countPlotCalls(page);
@@ -206,4 +234,30 @@ test.describe('plot redraws', () => {
     expect(shared.ownY).toBe(true);
     expect(shared.sourceY).toEqual(before);
   });
+});
+
+test('a live rolling trace keeps its newest samples', async ({
+  page,
+  request,
+}) => {
+  const eid = 'rolling-' + Date.now();
+  const trace = (x) => ({ type: 'scatter', name: 'loss', x, y: x });
+  const win = 'loss';
+  const post = async (route, data) => {
+    const response = await request.post(route, { data: { eid, win, ...data } });
+    expect(response.ok()).toBeTruthy();
+  };
+  await post('/events', {
+    opts: { max_points: 3 },
+    layout: {},
+    data: [trace([0, 1, 2, 3])],
+  });
+  await page.goto('/env/' + eid);
+  const xs = () =>
+    page.locator(plotSelector).evaluate((graph) => graph.data[0].x);
+  await expect.poll(xs).toEqual([1, 2, 3]);
+  await post('/update', { append: true, data: [trace([4, 5])] });
+  await expect.poll(xs).toEqual([3, 4, 5]);
+  await page.reload();
+  await expect.poll(xs).toEqual([3, 4, 5]);
 });
