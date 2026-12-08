@@ -3312,6 +3312,10 @@ class Visdom(object):
         if np.issubdtype(tensor.dtype, np.floating):
             tensor = 255 * tensor
         tensor = tensor.clip(0, 255).astype(np.uint8)
+        pad_h = tensor.shape[1] % 2
+        pad_w = tensor.shape[2] % 2
+        if pad_h or pad_w:
+            tensor = np.pad(tensor, ((0, 0), (0, pad_h), (0, pad_w), (0, 0)), "edge")
 
         # Use BGR for backward-compatibility with OpenCV
         pixelformats = {1: "gray", 3: "bgr24"}
