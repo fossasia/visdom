@@ -751,6 +751,15 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def is_legend(value):
+    """Whether ``value`` is a legend ``update_window`` applies: a list of names.
+
+    Anything else -- None, a string, a number, a dict -- is ignored rather than
+    renaming traces, and is never stored on the pane.
+    """
+    return isinstance(value, (list, tuple))
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -770,6 +779,8 @@ def update_window(p, args):
     opts = args.get("opts", {})
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
+            if opt_name == "legend" and not is_legend(opt_val):
+                continue
             if opt_name == "caption":
                 if isinstance(p.get("content"), dict):
                     p["content"]["caption"] = opt_val
@@ -782,7 +793,7 @@ def update_window(p, args):
         and isinstance(content.get("data"), list)
     )
     legend = opts.get("legend")
-    if isinstance(legend, (list, tuple)) and has_traces:
+    if is_legend(legend) and has_traces:
         pdata = p["content"]["data"]
         name = args.get("name")
         if name is not None:

@@ -16,6 +16,7 @@ covered only indirectly through HTTP tests.
 
 import pytest
 
+from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.server_utils import update_window, window
 
 from testutils.payloads import content_args, plot_data, window_args
@@ -354,3 +355,34 @@ def test_non_sequence_legend_is_ignored(two_trace_pane, legend):
 def test_none_legend_does_not_block_other_opts(two_trace_pane):
     update_window(two_trace_pane, {"opts": {"legend": None, "title": "t"}})
     assert two_trace_pane["title"] == "t"
+
+
+@pytest.mark.parametrize("legend", ["ab", 3, True, {"a": 1}])
+def test_invalid_legend_is_not_stored_on_the_pane(two_trace_pane, legend):
+    update_window(two_trace_pane, {"opts": {"legend": legend, "title": "t"}})
+    assert "legend" not in two_trace_pane
+    assert two_trace_pane["title"] == "t"
+
+
+def test_valid_legend_is_stored_on_the_pane(two_trace_pane):
+    update_window(two_trace_pane, {"opts": {"legend": ["a", "b"]}})
+    assert two_trace_pane["legend"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("name", [None, "val"])
+@pytest.mark.parametrize("legend", ["ab", 3, True, {"a": 1}])
+def test_legend_renames_nothing_is_safe_for_invalid_legends(
+    two_trace_pane, legend, name
+):
+    args = {"name": name, "opts": {"legend": legend}}
+    assert UpdateHandler.legend_renames_nothing(two_trace_pane, args)
+    update_window(two_trace_pane, args)
+    assert trace_names(two_trace_pane) == ["train", "val"]
+
+
+@pytest.mark.parametrize("legend", ["ab", 3, True, {"a": 1}])
+def test_invalid_legend_is_a_noop_even_when_already_on_the_pane(two_trace_pane, legend):
+    two_trace_pane["legend"] = legend
+    assert UpdateHandler.window_args_are_noops(
+        two_trace_pane, {"opts": {"legend": legend}}
+    )
