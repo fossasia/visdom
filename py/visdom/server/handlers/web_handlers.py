@@ -1318,6 +1318,33 @@ class SaveHandler(BaseHandler):
         await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
+def _decode_win_data(raw, whole_env):
+    """Decode the ``data`` of a ``/win_data`` write, or answer 400.
+
+    ``data`` is the JSON string ``get_window_data()`` returned. It is stored
+    as it is, so it has to have the shape every other handler expects: one
+    pane (an object) for a single window, or an object mapping window ids to
+    panes for a whole env. Anything else would be saved and then break every
+    later request on that env.
+    """
+    if not isinstance(raw, str):
+        raise tornado.web.HTTPError(400, reason="data must be a JSON string")
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise tornado.web.HTTPError(400, reason="data must be valid JSON") from error
+    if whole_env:
+        if not isinstance(data, dict) or not all(
+            isinstance(pane, dict) for pane in data.values()
+        ):
+            raise tornado.web.HTTPError(
+                400, reason="data must be an object mapping window ids to windows"
+            )
+    elif not isinstance(data, dict):
+        raise tornado.web.HTTPError(400, reason="data must be a window object")
+    return data
+
+
 class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
@@ -1330,7 +1357,8 @@ class DataHandler(BaseHandler):
                 reject_readonly(handler)
                 return
 
-            data = json.loads(args["data"])
+            whole_env = "win" in args and args["win"] is None
+            data = _decode_win_data(args["data"], whole_env)
 
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
