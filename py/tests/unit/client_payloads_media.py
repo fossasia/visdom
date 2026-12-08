@@ -739,17 +739,39 @@ def test_image_select_passes_the_environment_through(capture_send):
 
 
 @requires_assertions
+def test_image_select_requires_a_window(offline_client):
+    with pytest.raises(AssertionError, match="Must specify a window"):
+        offline_client.image_select(None, 1)
+
+
 @pytest.mark.parametrize(
-    "args, message",
-    [
-        ((None, 1), "Must specify a window"),
-        (("w1", 1.5), "selected must be an integer"),
-        (("w1", "1"), "selected must be an integer"),
-    ],
+    "selected, expected",
+    [(2.0, 2), (np.int64(2), 2), (np.array(2), 2)],
+    ids=["integral-float", "numpy-scalar", "numpy-0d-array"],
 )
-def test_image_select_rejects_malformed_input(offline_client, args, message):
-    with pytest.raises(AssertionError, match=message):
-        offline_client.image_select(*args)
+def test_image_select_accepts_what_update_image_slider_accepts(
+    capture_send, selected, expected
+):
+    sent = capture_send(lambda v: v.image_select("w1", selected))
+    assert sent["payload"]["data"][0]["selected"] == expected
+    assert type(sent["payload"]["data"][0]["selected"]) is int
+
+
+@pytest.mark.parametrize(
+    "selected, error",
+    [
+        (1.5, ValueError),
+        (float("nan"), ValueError),
+        ("1", TypeError),
+        (True, TypeError),
+        (None, TypeError),
+    ],
+    ids=["fraction", "nan", "string", "bool", "none"],
+)
+def test_image_select_rejects_malformed_input(offline_client, selected, error):
+    """Validation is not an ``assert``, so it still runs under ``python -O``."""
+    with pytest.raises(error, match="image slider index must be"):
+        offline_client.image_select("w1", selected)
 
 
 def test_update_image_slider_passes_the_environment_through(capture_send):
