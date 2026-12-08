@@ -237,6 +237,61 @@ class TestClientSocketLifetime(VisdomHTTPTestCase):
         await wait_for(lambda: not self._app.sources)
         assert state.stopped.is_set()
 
+    async def check_reconnect_and_shutdown(self, keyed):
+        client = await self.new_client(keyed=keyed)
+        client.session.cookies.set("user_password", "test-cookie")
+        received = threading.Event()
+        state, worker = self.start_socket(client)
+        await wait_for(lambda: state.connected)
+        client.register_event_handler(lambda message: received.set(), "test-pane")
+        first_connection = state.connection
+        first_source = next(iter(self._app.sources.values()))
+
+        # Close the server side after a successful handshake, then let the real
+        # client retry loop establish a new connection without setup_socket().
+        first_source.close()
+        await wait_for(lambda: not state.connected)
+        assert client.use_socket
+        assert worker.is_alive()
+        await wait_for(
+            lambda: state.connected and state.connection is not first_connection,
+            timeout=6,
+        )
+        assert client.socket_thread is worker
+        assert not state.stopped.is_set()
+        assert first_connection.sock is None
+        assert state.connection.gettimeout() is None
+        assert state.connection.sock.gettimeout() is None
+        await wait_for(lambda: len(self._app.sources) == 1)
+        source = next(iter(self._app.sources.values()))
+        assert source is not first_source
+        assert source.request.headers["Cookie"] == "user_password=test-cookie"
+        if keyed:
+            assert source.request.headers["X-API-KEY"] == "test-key"
+            assert source.request.headers["X-Visdom-Workspace"] == "test-workspace"
+        source.write_message(json.dumps({"target": "test-pane", "event_type": "Click"}))
+        await wait_for(received.is_set)
+
+        reference = weakref.ref(client)
+        del client
+
+        def collected():
+            gc.collect()
+            return reference() is None
+
+        await wait_for(collected)
+        await wait_for(lambda: not worker.is_alive())
+        await wait_for(lambda: not self._app.sources)
+        assert state.stopped.is_set()
+
+    @gen_test(timeout=15)
+    async def test_real_websocket_reconnects_and_shuts_down_after_collection(self):
+        await self.check_reconnect_and_shutdown(keyed=False)
+
+    @gen_test(timeout=15)
+    async def test_real_keyed_socket_reconnects_and_shuts_down_after_collection(self):
+        await self.check_reconnect_and_shutdown(keyed=True)
+
     async def check_repeated_setup(self, keyed):
         client = await self.new_client(keyed=keyed)
         first_entered = threading.Event()
