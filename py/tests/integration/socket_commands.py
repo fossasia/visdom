@@ -468,6 +468,33 @@ def test_save_layouts_without_data_is_a_noop(env):
     assert env.layouts == before
 
 
+def test_save_layouts_preserves_default_current_layout(env):
+    sub = open_sub(env)
+    initial = json.dumps(
+        {
+            "main": {
+                "current": {"win_1": [0, 20, 20]},
+                "saved_view": {"win_1": [0, 10, 10]},
+            }
+        }
+    )
+    send(sub, cmd="save_layouts", data=initial)
+
+    # Simulate a stale client submitting a snapshot without "current"
+    stale_snapshot = json.dumps({"main": {"saved_view": {"win_1": [0, 10, 10]}}})
+    send(sub, cmd="save_layouts", data=stale_snapshot)
+
+    expected = {
+        "main": {
+            "current": {"win_1": [0, 20, 20]},
+            "saved_view": {"win_1": [0, 10, 10]},
+        }
+    }
+    assert json.loads(env.layouts) == expected
+    assert json.loads(env.storage.load_layouts()) == expected
+    assert json.loads(last(sub, "layout_update")["data"]) == expected
+
+
 # -- layout_item_update ------------------------------------------------------
 
 
