@@ -193,8 +193,8 @@ class VisdomCallback(TrainerCallback):
             self._tracking = False
         try:
             reply = self.viz.save([self.env])
-            # The saved env ids as JSON, or True from an offline client.
-            if reply is not True and not str(reply).startswith("["):
+            # The saved env ids as JSON ("[]" if none), or True when offline.
+            if reply is not True and not str(reply).startswith('["'):
                 raise RuntimeError("the server did not save it")
         except Exception as e:
             warnings.warn("VisdomCallback failed to save env: {}".format(e))

@@ -229,9 +229,23 @@ def test_error_reply_warns_and_is_not_kept_as_a_window(args):
     assert "win" not in viz.line.call_args.kwargs
 
 
-def test_failed_save_warns(args):
+def test_failed_append_warns_and_keeps_the_window(args):
     viz = _mock_viz()
-    viz.save.return_value = "<html>500: Internal Server Error</html>"
+    callback = VisdomCallback(viz, env="run")
+    _log(callback, args, {"loss": 2.0}, step=1)
+    viz.line.side_effect = None
+    viz.line.return_value = False
+    with pytest.warns(UserWarning, match="failed to plot loss"):
+        _log(callback, args, {"loss": 1.0}, step=2)
+        _log(callback, args, {"loss": 0.5}, step=3)
+
+    assert viz.line.call_args.kwargs["win"] == "window_loss"
+
+
+@pytest.mark.parametrize("reply", ["<html>500</html>", "[]", False])
+def test_failed_save_warns(args, reply):
+    viz = _mock_viz()
+    viz.save.return_value = reply
     with pytest.warns(UserWarning, match="failed to save env"):
         _end(VisdomCallback(viz, env="run"), args)
 
