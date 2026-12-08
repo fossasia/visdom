@@ -28,9 +28,11 @@ import math
 import re
 import base64
 import binascii
+import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
+from decimal import Decimal
 import numbers
 from urllib.parse import quote, urlparse, urlunparse
 import logging
@@ -5266,7 +5268,6 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
     def dual_axis_lines(self, X=None, Y1=None, Y2=None, opts=None, win=None, env=None):
         """
         This function will create a line plot using plotly with different Y-Axis.
@@ -5294,13 +5295,32 @@ class Visdom(object):
         - `opts.bottom` :  Set the bottom margin of the plot
         - `opts.right` :  Set the right margin of the plot
         - `opts.left` :  Set the left margin of the plot
+        - `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`)
         """
         assert X is not None, "X Cannot be None"
         assert Y1 is not None, "Y1 Cannot be None"
         assert Y2 is not None, "Y2 Cannot be None"
-        X = np.asarray(X)
-        Y1 = np.asarray(Y1)
-        Y2 = np.asarray(Y2)
+
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+        if opts.get("xtype") is not None:
+            xtype = opts.get("xtype")
+            assert isstr(xtype), "xtype should be a string"
+            assert xtype in (
+                "linear",
+                "log",
+                "date",
+                "category",
+            ), "xtype should be one of 'linear', 'log', 'date', 'category'"
+
+        # Convert after preserving the raw sequence so mixed inputs like
+        # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
+        raw_X = X
+        X = np.asarray(_to_numpy(X))
+        Y1 = np.asarray(_to_numpy(Y1))
+        Y2 = np.asarray(_to_numpy(Y2))
+
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
         if X.ndim == 2 and X.shape[1] == 1:
@@ -5310,11 +5330,58 @@ class Visdom(object):
             # assertion below.
             X, Y1, Y2 = X.reshape(-1), Y1.reshape(-1), Y2.reshape(-1)
         assert X.ndim == 1, "values of X should be one-dimensional"
-        if opts is None:
-            opts = {}
-            opts["height"] = 300
-            opts["width"] = 500
-        X = X.astype(float).tolist()
+
+        if isinstance(raw_X, (list, tuple)) and any(
+            isinstance(
+                row[0] if isinstance(row, (list, tuple)) else row,
+                (bool, np.bool_),
+            )
+            for row in raw_X
+        ):
+            raise TypeError(
+                "values of X must be numeric, datetime, or string categories"
+            )
+
+        inferred_xtype = None
+        if hasattr(X, "dtype") and np.issubdtype(X.dtype, np.number):
+            X = X.astype(float).tolist()
+        elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.datetime64):
+            X = X.astype(str).tolist()
+            inferred_xtype = "date"
+        elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.character):
+            X = X.astype(str).tolist()
+            inferred_xtype = "category"
+        elif len(X) == 0:
+            X = []
+        elif all(
+            isinstance(val, (datetime.date, datetime.datetime, np.datetime64))
+            for val in X
+        ):
+            X = [
+                val.isoformat() if hasattr(val, "isoformat") else str(val) for val in X
+            ]
+            inferred_xtype = "date"
+        elif all(isinstance(val, str) for val in X):
+            X = [str(val) for val in X]
+            inferred_xtype = "category"
+        elif all(
+            isinstance(val, (numbers.Real, np.number, Decimal))
+            and not isinstance(val, (bool, np.bool_))
+            for val in X
+        ):
+            X = [float(val) for val in X]
+        elif all(
+            isinstance(val, (str, numbers.Real, np.number, Decimal))
+            and not isinstance(val, (bool, np.bool_))
+            for val in X
+        ) and any(isinstance(val, str) for val in X):
+            X = [str(val) for val in X]
+            inferred_xtype = "category"
+        else:
+            raise TypeError(
+                "values of X must be numeric, datetime, or string categories"
+            )
+
         Y1 = Y1.astype(float).tolist()
         Y2 = Y2.astype(float).tolist()
         trace1 = {
@@ -5360,6 +5427,11 @@ class Visdom(object):
                 "l": opts.get("left", 60),
             },
         }
+        if opts.get("xtype") is not None:
+            layout["xaxis"] = {"type": opts["xtype"]}
+        elif inferred_xtype is not None:
+            layout["xaxis"] = {"type": inferred_xtype}
+
         if "height" not in opts:
             opts["height"] = 300
         if "width" not in opts:
