@@ -21,6 +21,12 @@ const DEFAULT_ROW_HEIGHT = 28;
 const MIN_COL_WIDTH = 40;
 const MIN_ROW_HEIGHT = 18;
 
+// React renders nothing for a boolean child, so a read-only `true` or
+// `false` cell would show up blank. Spell it out the way the editable
+// input and the CSV export already do.
+const formatCell = (value) =>
+  typeof value === 'boolean' ? String(value) : value;
+
 var TablePane = function (props) {
   const { sendTableEdit, sessionInfo } = useContext(ApiContext);
   const { envID, id, contentID, content } = props;
@@ -235,7 +241,7 @@ var TablePane = function (props) {
                         blurStopPropagation={true}
                       />
                     ) : (
-                      <span className="table-header-text">{h}</span>
+                      <span className="table-header-text">{formatCell(h)}</span>
                     )}
                     {editable && (
                       <button
@@ -279,7 +285,7 @@ var TablePane = function (props) {
                     if (!editable) {
                       return (
                         <td key={c} className="table-cell table-cell-readonly">
-                          {cell}
+                          {formatCell(cell)}
                         </td>
                       );
                     }
