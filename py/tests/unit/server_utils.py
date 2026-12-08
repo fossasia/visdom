@@ -113,6 +113,15 @@ def test_extract_eid_rejects_an_empty_eid(empty):
     assert err.value.reason == "eid must not be empty"
 
 
+@pytest.mark.parametrize("bad", [5, 1.5, True, [], ["main"], {}, {"a": 1}], ids=repr)
+def test_extract_eid_rejects_a_non_string_eid(bad):
+    """escape_eid calls string methods, so anything else used to raise (500)."""
+    with pytest.raises(tornado.web.HTTPError) as err:
+        extract_eid({"eid": bad})
+    assert err.value.status_code == 400
+    assert err.value.reason == "eid must be a string"
+
+
 # ----------------------------------------------------------- hash_password ----
 
 

@@ -753,8 +753,17 @@ def extract_eid(args):
     ``escape_eid`` strips it down to ``""``, which would otherwise create a
     nameless env that shows up blank in the env list, is never written to
     disk and cannot be opened. ``/fork_env`` refuses one the same way.
+
+    An eid that is not a string (a number, bool, list or object) is refused
+    with a 400 too, before ``escape_eid`` calls string methods on it and
+    raises -- a 500. The Python client already requires ``env`` to be a
+    string.
     """
-    eid = "main" if args.get("eid") is None else args.get("eid")
+    eid = args.get("eid")
+    if eid is None:
+        eid = "main"
+    if not isinstance(eid, str):
+        raise tornado.web.HTTPError(400, reason="eid must be a string")
     eid = escape_eid(eid)
     if not eid:
         raise tornado.web.HTTPError(400, reason="eid must not be empty")
