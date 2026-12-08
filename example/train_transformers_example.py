@@ -5,82 +5,65 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-import tempfile
+"""Log a Hugging Face Trainer run to Visdom.
+
+Requires: pip install torch transformers accelerate
+
+Trains a tiny model on synthetic data, so nothing is downloaded.
+"""
+
 import torch
-from torch import nn
-from torch.utils.data import Dataset
 from transformers import Trainer, TrainingArguments
 
 import visdom
 from visdom.loggers import VisdomCallback
 
 
-class SyntheticDataset(Dataset):
-    def __init__(self, x, y):
-        self.x = x
-        self.y = y
-
-    def __len__(self):
-        return len(self.x)
-
-    def __getitem__(self, idx):
-        return {"x": self.x[idx], "labels": self.y[idx]}
-
-
-class TinyClassifier(nn.Module):
-    def __init__(self, in_features=20):
+class Classifier(torch.nn.Module):
+    def __init__(self):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_features, 32),
-            nn.ReLU(),
-            nn.Linear(32, 2),
-        )
-        self.loss_fn = nn.CrossEntropyLoss()
+        self.linear = torch.nn.Linear(20, 2)
 
-    def forward(self, x, labels=None):
-        logits = self.net(x)
-        loss = self.loss_fn(logits, labels) if labels is not None else None
+    def forward(self, x, labels):
+        logits = self.linear(x)
+        loss = torch.nn.functional.cross_entropy(logits, labels)
         return {"loss": loss, "logits": logits}
+
+
+def make_data(n):
+    x = torch.randn(n, 20)
+    labels = (x.sum(dim=1) > 0).long()
+    return [{"x": xi, "labels": yi} for xi, yi in zip(x, labels)]
 
 
 def compute_metrics(eval_pred):
     logits, labels = eval_pred
-    preds = logits.argmax(axis=-1)
-    return {"accuracy": float((preds == labels).mean())}
+    return {"accuracy": float((logits.argmax(axis=-1) == labels).mean())}
 
 
 def main():
     torch.manual_seed(42)
-    x = torch.randn(400, 20)
-    y = (x[:, :10].sum(dim=1) > 0).long()
-    train_ds = SyntheticDataset(x[:320], y[:320])
-    eval_ds = SyntheticDataset(x[320:], y[320:])
-
     viz = visdom.Visdom()
-    callback = VisdomCallback(viz, env="transformers_run")
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        args = TrainingArguments(
-            output_dir=tmpdir,
-            max_steps=40,
-            per_device_train_batch_size=32,
-            per_device_eval_batch_size=32,
-            learning_rate=1e-2,
-            logging_steps=5,
-            eval_strategy="steps",
-            eval_steps=10,
-            save_strategy="no",
-            report_to="none",
-        )
-        trainer = Trainer(
-            model=TinyClassifier(),
-            args=args,
-            train_dataset=train_ds,
-            eval_dataset=eval_ds,
-            compute_metrics=compute_metrics,
-            callbacks=[callback],
-        )
-        trainer.train()
+    args = TrainingArguments(
+        output_dir="transformers_example_output",
+        num_train_epochs=5,
+        per_device_train_batch_size=16,
+        learning_rate=1e-2,
+        logging_steps=5,
+        eval_strategy="steps",
+        eval_steps=20,
+        save_strategy="no",
+        report_to="none",
+    )
+    trainer = Trainer(
+        model=Classifier(),
+        args=args,
+        train_dataset=make_data(800),
+        eval_dataset=make_data(200),
+        compute_metrics=compute_metrics,
+        callbacks=[VisdomCallback(viz, params={"dataset": "synthetic"})],
+    )
+    trainer.train()
 
 
 if __name__ == "__main__":

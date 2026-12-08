@@ -6,322 +6,254 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit tests for VisdomCallback (Hugging Face Transformers).
+"""Unit tests for VisdomCallback.
 
-Drives ``on_train_begin``, ``on_log``, and ``on_train_end`` directly against
-a mocked ``viz`` client -- no model download or training loop is required. When
-``transformers`` is not installed in the test environment, a minimal
-``TrainerCallback`` stub is used at import time so the callback logic is still
-covered by ``pytest -m unit``.
+Most tests call the TrainerCallback hooks directly against a mocked viz. The
+last one runs a real Trainer, so a change in what transformers passes to a
+callback is caught.
 """
 
-from enum import Enum
 import importlib
-from importlib.util import find_spec
-from pathlib import Path
 import sys
-from types import ModuleType, SimpleNamespace
-import unittest
+import warnings
+from importlib.util import find_spec
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
+if not all(find_spec(name) for name in ("torch", "transformers", "accelerate")):
+    pytest.skip("torch, transformers or accelerate missing", allow_module_level=True)
+
+import torch
+from transformers import (
+    BertConfig,
+    Trainer,
+    TrainerControl,
+    TrainerState,
+    TrainingArguments,
+)
+
+import visdom
+from visdom.loggers import VisdomCallback
+
 pytestmark = pytest.mark.unit
 
 
-def _load_callback_class():
-    if find_spec("transformers") is not None:
-        from visdom.loggers.transformers import VisdomCallback
-
-        return VisdomCallback
-
-    stub = ModuleType("transformers")
-
-    class _TrainerCallback:
-        pass
-
-    stub.TrainerCallback = _TrainerCallback
-    prev_transformers = sys.modules.get("transformers")
-    prev_module = sys.modules.pop("visdom.loggers.transformers", None)
-    sys.modules["transformers"] = stub
-    try:
-        module = importlib.import_module("visdom.loggers.transformers")
-        return module.VisdomCallback
-    finally:
-        if prev_transformers is None:
-            sys.modules.pop("transformers", None)
-        else:
-            sys.modules["transformers"] = prev_transformers
-        if prev_module is not None:
-            sys.modules["visdom.loggers.transformers"] = prev_module
-
-
-VisdomCallback = _load_callback_class()
-
-
-def _mock_viz(env="main"):
+def _mock_viz():
     viz = Mock()
-    viz.env = env
-    viz.line.side_effect = lambda *a, **kw: Mock()
-    viz.experiment.side_effect = lambda *a, **kw: {"env_id": kw.get("env", "test_env")}
-    viz.log_metrics.side_effect = lambda *a, **kw: {"env_id": kw.get("env", "test_env")}
-    viz.finish_experiment.side_effect = lambda *a, **kw: {
-        "env_id": kw.get("env", "test_env"),
-        "status": "finished",
-    }
+    viz.env = "main"
+    viz.line.side_effect = lambda **kw: kw.get("win") or "win_" + kw["opts"]["title"]
+    viz.experiment.return_value = {"env_id": "run"}
+    viz.log_metrics.return_value = {"env_id": "run"}
+    viz.finish_experiment.return_value = {"env_id": "run"}
     return viz
 
 
-def _callback(**kwargs):
-    kwargs.setdefault("env", "hf_test")
-    viz = kwargs.pop("viz", None) or _mock_viz()
-    return VisdomCallback(viz, **kwargs)
-
-
-def _state(global_step=1, is_world_process_zero=True):
-    return SimpleNamespace(
-        global_step=global_step,
-        is_world_process_zero=is_world_process_zero,
+@pytest.fixture
+def args(tmp_path):
+    return TrainingArguments(
+        output_dir=str(tmp_path),
+        report_to="none",
+        use_cpu=True,
+        hub_token="hf_secret",
     )
 
 
-class _DummyEnum(Enum):
-    STEPS = "steps"
+def _state(step=0, rank_zero=True):
+    return TrainerState(global_step=step, is_world_process_zero=rank_zero)
 
 
-class TestOptionalDependency(unittest.TestCase):
-    def test_missing_transformers_raises_helpful_import_error(self):
-        prev_module = sys.modules.pop("visdom.loggers.transformers", None)
-        try:
-            with patch.dict(sys.modules, {"transformers": None}):
-                with self.assertRaises(ImportError) as ctx:
-                    importlib.import_module("visdom.loggers.transformers")
-                self.assertIn("pip install transformers", str(ctx.exception))
-        finally:
-            sys.modules.pop("visdom.loggers.transformers", None)
-            if prev_module is not None:
-                sys.modules["visdom.loggers.transformers"] = prev_module
+def _begin(callback, args, **kwargs):
+    callback.on_train_begin(args, _state(**kwargs), TrainerControl())
 
 
-class TestInit(unittest.TestCase):
-    def test_explicit_env_is_kept(self):
-        self.assertEqual(_callback(env="my_run").env, "my_run")
-
-    def test_falls_back_to_viz_env(self):
-        viz = _mock_viz(env="from_viz")
-        self.assertEqual(VisdomCallback(viz).env, "from_viz")
-
-    def test_viz_env_main_is_ignored(self):
-        viz = _mock_viz(env="main")
-        self.assertTrue(VisdomCallback(viz).env.startswith("transformers_"))
-
-    def test_non_dict_params_raises(self):
-        with self.assertRaises(TypeError):
-            _callback(params=[("lr", 1e-4)])
+def _log(callback, args, logs, **kwargs):
+    callback.on_log(args, _state(**kwargs), TrainerControl(), logs=logs)
 
 
-class TestOnTrainBegin(unittest.TestCase):
-    def test_records_sanitized_training_args_and_model_config(self):
-        cb = _callback()
-        args = SimpleNamespace(
-            to_sanitized_dict=lambda: {
-                "learning_rate": 5e-5,
-                "num_train_epochs": 3,
-                "evaluation_strategy": _DummyEnum.STEPS,
-                "output_dir": Path("/tmp/out"),
-                "label_names": ["labels"],
-                "unused": None,
-                "_private": "skip",
-            }
-        )
-        model = SimpleNamespace(
-            config=SimpleNamespace(
-                to_dict=lambda: {
-                    "model_type": "bert",
-                    "hidden_size": 768,
-                    "id2label": {0: "NEG", 1: "POS"},
-                }
-            )
-        )
-        cb.on_train_begin(args, _state(), None, model=model)
-        cb.viz.experiment.assert_called_once()
-        kwargs = cb.viz.experiment.call_args.kwargs
-        self.assertEqual(kwargs["env"], "hf_test")
-        params = kwargs["params"]
-        self.assertEqual(params["learning_rate"], 5e-5)
-        self.assertEqual(params["num_train_epochs"], 3)
-        self.assertEqual(params["evaluation_strategy"], "steps")
-        self.assertEqual(params["output_dir"], str(Path("/tmp/out")))
-        self.assertEqual(params["label_names"], '["labels"]')
-        self.assertNotIn("unused", params)
-        self.assertNotIn("_private", params)
-        self.assertEqual(params["model.model_type"], "bert")
-        self.assertEqual(params["model.hidden_size"], 768)
-        self.assertNotIn("model.id2label", params)
-        self.assertTrue(cb._tracking)
-
-    def test_user_params_override_extracted_config(self):
-        cb = _callback(params={"learning_rate": 1e-4, "dataset": "sst2"})
-        args = SimpleNamespace(to_dict=lambda: {"learning_rate": 5e-5})
-        cb.on_train_begin(args, _state(), None)
-        params = cb.viz.experiment.call_args.kwargs["params"]
-        self.assertEqual(params["learning_rate"], 1e-4)
-        self.assertEqual(params["dataset"], "sst2")
-
-    def test_non_rank_zero_is_noop(self):
-        cb = _callback()
-        args = SimpleNamespace(to_dict=lambda: {"learning_rate": 5e-5})
-        cb.on_train_begin(args, _state(is_world_process_zero=False), None)
-        cb.viz.experiment.assert_not_called()
-        self.assertFalse(cb._tracking)
-
-    def test_experiment_rejection_disables_tracking_with_warning(self):
-        cb = _callback()
-        cb.viz.experiment.side_effect = None
-        cb.viz.experiment.return_value = "readonly"
-        args = SimpleNamespace(to_dict=lambda: {"learning_rate": 5e-5})
-        with self.assertWarns(UserWarning):
-            cb.on_train_begin(args, _state(), None)
-        self.assertFalse(cb._tracking)
-
-    def test_offline_mode_true_reply_keeps_tracking_enabled(self):
-        cb = _callback()
-        cb.viz.experiment.side_effect = None
-        cb.viz.experiment.return_value = True
-        args = SimpleNamespace(to_dict=lambda: {"learning_rate": 5e-5})
-        cb.on_train_begin(args, _state(), None)
-        self.assertTrue(cb._tracking)
+def _end(callback, args, **kwargs):
+    callback.on_train_end(args, _state(**kwargs), TrainerControl())
 
 
-class TestOnLog(unittest.TestCase):
-    def setUp(self):
-        self.cb = _callback()
-
-    def test_empty_logs_is_noop(self):
-        self.cb.on_log(None, _state(), None, logs=None)
-        self.cb.on_log(None, _state(), None, logs={})
-        self.cb.viz.line.assert_not_called()
-
-    def test_non_rank_zero_is_noop(self):
-        self.cb.on_log(
-            None,
-            _state(global_step=10, is_world_process_zero=False),
-            None,
-            logs={"loss": 0.5},
-        )
-        self.cb.viz.line.assert_not_called()
-
-    def test_first_log_creates_windows_and_skips_epoch(self):
-        self.cb.on_log(
-            None,
-            _state(global_step=10),
-            None,
-            logs={"loss": 0.5, "learning_rate": 5e-5, "epoch": 0.5},
-        )
-        self.assertEqual(self.cb.viz.line.call_count, 2)
-        self.assertIn("loss", self.cb._wins)
-        self.assertIn("learning_rate", self.cb._wins)
-        self.assertNotIn("epoch", self.cb._wins)
-        for call in self.cb.viz.line.call_args_list:
-            self.assertEqual(call.kwargs["X"], [10])
-            self.assertEqual(call.kwargs["env"], "hf_test")
-
-    def test_eval_metric_shares_window_with_train_counterpart(self):
-        self.cb.on_log(None, _state(global_step=10), None, logs={"loss": 0.5})
-        loss_win = self.cb._wins["loss"]
-        self.cb.on_log(None, _state(global_step=10), None, logs={"eval_loss": 0.4})
-        self.assertEqual(list(self.cb._wins), ["loss"])
-        kwargs = self.cb.viz.line.call_args.kwargs
-        self.assertEqual(kwargs["win"], loss_win)
-        self.assertEqual(kwargs["name"], "eval")
-        self.assertEqual(kwargs["update"], "append")
-
-    def test_subsequent_steps_append_and_reused_run_replaces(self):
-        args = SimpleNamespace(to_dict=lambda: {"learning_rate": 5e-5})
-        self.cb.on_train_begin(args, _state(global_step=0), None)
-        self.cb.on_log(None, _state(global_step=10), None, logs={"loss": 0.9})
-        win = self.cb._wins["loss"]
-        self.cb.on_log(None, _state(global_step=20), None, logs={"loss": 0.7})
-        self.assertEqual(self.cb.viz.line.call_args.kwargs["update"], "append")
-        self.assertEqual(self.cb.viz.line.call_args.kwargs["win"], win)
-
-        # Second trainer.train() run reusing the same callback
-        self.cb.on_train_begin(args, _state(global_step=0), None)
-        self.cb.on_log(None, _state(global_step=10), None, logs={"loss": 0.8})
-        self.assertEqual(self.cb.viz.line.call_args.kwargs["update"], "replace")
-        self.assertEqual(self.cb.viz.line.call_args.kwargs["win"], win)
-        self.cb.on_log(None, _state(global_step=20), None, logs={"loss": 0.6})
-        self.assertEqual(self.cb.viz.line.call_args.kwargs["update"], "append")
-
-    def test_forwards_numeric_logs_to_experiment_tracking(self):
-        args = SimpleNamespace(to_dict=lambda: {"learning_rate": 5e-5})
-        self.cb.on_train_begin(args, _state(global_step=0), None)
-        self.cb.on_log(
-            None,
-            _state(global_step=10),
-            None,
-            logs={"loss": 0.5, "learning_rate": 5e-5, "epoch": 0.5},
-        )
-        self.cb.viz.log_metrics.assert_called_once_with(
-            {"loss": 0.5, "learning_rate": 5e-5},
-            step=10,
-            env="hf_test",
-        )
-
-    def test_non_numeric_and_non_finite_metrics_warn_and_skip(self):
-        with self.assertWarns(UserWarning):
-            self.cb.on_log(
-                None,
-                _state(global_step=5),
-                None,
-                logs={"bad": "nan-str", "inf": float("inf"), "ok": 1.25},
-            )
-        self.cb.viz.line.assert_called_once()
-        self.assertIn("ok", self.cb._wins)
-        self.assertNotIn("bad", self.cb._wins)
-        self.assertNotIn("inf", self.cb._wins)
-
-    def test_failed_window_creation_recovers_on_next_step(self):
-        self.cb.viz.line.side_effect = lambda *a, **kw: False
-        self.cb.on_log(None, _state(global_step=5), None, logs={"loss": 0.5})
-        self.assertNotIn("loss", self.cb._wins)
-
-        self.cb.viz.line.side_effect = lambda *a, **kw: Mock()
-        self.cb.on_log(None, _state(global_step=10), None, logs={"loss": 0.4})
-        self.assertNotIn("win", self.cb.viz.line.call_args.kwargs)
-        self.assertIn("loss", self.cb._wins)
-
-    def test_line_exception_is_swallowed_and_warned(self):
-        self.cb.viz.line.side_effect = RuntimeError("boom")
-        with self.assertWarns(UserWarning):
-            self.cb.on_log(None, _state(global_step=5), None, logs={"loss": 0.5})
+def test_missing_transformers_names_the_package(monkeypatch):
+    monkeypatch.delitem(sys.modules, "visdom.loggers.transformers")
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    with pytest.raises(ImportError, match="pip install transformers"):
+        importlib.import_module("visdom.loggers.transformers")
 
 
-class TestOnTrainEnd(unittest.TestCase):
-    def test_finishes_experiment_and_saves_env(self):
-        cb = _callback()
-        args = SimpleNamespace(to_dict=lambda: {"learning_rate": 5e-5})
-        cb.on_train_begin(args, _state(global_step=0), None)
-        cb.on_train_end(args, _state(global_step=20), None)
-        cb.viz.finish_experiment.assert_called_once_with(env="hf_test")
-        cb.viz.save.assert_called_once_with(["hf_test"])
-        self.assertFalse(cb._tracking)
-
-    def test_non_rank_zero_is_noop(self):
-        cb = _callback()
-        cb._tracking = True
-        cb.on_train_end(None, _state(is_world_process_zero=False), None)
-        cb.viz.finish_experiment.assert_not_called()
-        cb.viz.save.assert_not_called()
-
-    def test_exceptions_warn_without_raising(self):
-        cb = _callback()
-        cb._tracking = True
-        cb.viz.finish_experiment.side_effect = RuntimeError("finish failed")
-        cb.viz.save.side_effect = RuntimeError("save failed")
-        with self.assertWarns(UserWarning):
-            cb.on_train_end(None, _state(), None)
+def test_creates_a_client_when_none_is_given():
+    with patch.object(visdom, "Visdom", return_value=_mock_viz()) as client:
+        assert VisdomCallback().viz is client.return_value
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_records_scalar_model_config(args):
+    viz = _mock_viz()
+    model = SimpleNamespace(config=BertConfig(hidden_size=64))
+    VisdomCallback(viz, env="run").on_train_begin(
+        args, _state(), TrainerControl(), model=model
+    )
+
+    params = viz.experiment.call_args.kwargs["params"]
+    assert params["model.hidden_size"] == 64
+    assert params["model.model_type"] == "bert"
+    assert "model.id2label" not in params
+
+
+def test_env_resolution():
+    assert VisdomCallback(_mock_viz(), env="mine").env == "mine"
+    assert VisdomCallback(SimpleNamespace(env="from_viz")).env == "from_viz"
+    assert VisdomCallback(_mock_viz()).env.startswith("transformers_")
+
+
+def test_params_must_be_a_dict():
+    with pytest.raises(TypeError):
+        VisdomCallback(_mock_viz(), params=[("a", 1)])
+
+
+def test_records_training_arguments_with_tokens_masked(args):
+    viz = _mock_viz()
+    _begin(VisdomCallback(viz, env="run", params={"dataset": "imdb"}), args)
+
+    params = viz.experiment.call_args.kwargs["params"]
+    assert params["learning_rate"] == args.learning_rate
+    assert params["dataset"] == "imdb"
+    assert params["hub_token"] == "<HUB_TOKEN>"
+    assert "None" not in params.values()
+
+
+def test_eval_metric_shares_the_train_window(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _log(callback, args, {"loss": 1.0, "epoch": 0.5, "note": "x"}, step=10)
+    _log(callback, args, {"eval_loss": 2.0}, step=10)
+
+    created, appended = viz.line.call_args_list
+    assert created.kwargs["opts"]["title"] == "loss"
+    assert created.kwargs["name"] == "train"
+    assert created.kwargs["X"] == [10]
+    assert appended.kwargs["win"] == "win_loss"
+    assert appended.kwargs["name"] == "eval"
+    assert appended.kwargs["update"] == "append"
+
+
+def test_end_of_training_summary_is_recorded_but_not_plotted(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _begin(callback, args)
+    _log(callback, args, {"train_loss": 0.4, "total_flos": 0.0}, step=20)
+    _end(callback, args)
+
+    viz.line.assert_not_called()
+    assert viz.log_metrics.call_args.args[0] == {"train_loss": 0.4, "total_flos": 0.0}
+    viz.finish_experiment.assert_called_once_with(env="run")
+    viz.save.assert_called_once_with(["run"])
+
+
+def test_logs_after_training_are_plotted_but_not_recorded(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _begin(callback, args)
+    _end(callback, args)
+    _log(callback, args, {"eval_loss": 0.3}, step=20)
+
+    viz.line.assert_called_once()
+    viz.log_metrics.assert_not_called()
+
+
+def test_second_train_opens_new_windows(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    # evaluate() before the first train() keeps its window
+    _log(callback, args, {"eval_loss": 3.0})
+    _begin(callback, args)
+    _log(callback, args, {"loss": 2.0}, step=1)
+    assert viz.line.call_args.kwargs["win"] == "win_loss"
+
+    _end(callback, args)
+    _begin(callback, args)
+    _log(callback, args, {"loss": 1.0}, step=1)
+    assert "win" not in viz.line.call_args.kwargs
+
+
+def test_other_ranks_do_nothing(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _begin(callback, args, rank_zero=False)
+    _log(callback, args, {"loss": 1.0}, rank_zero=False)
+    _end(callback, args, rank_zero=False)
+
+    assert viz.method_calls == []
+
+
+def test_rejected_experiment_warns_and_keeps_plotting(args):
+    viz = _mock_viz()
+    viz.experiment.return_value = "<html>409: Conflict</html>"
+    callback = VisdomCallback(viz, env="run")
+    with pytest.warns(UserWarning, match="rejected it") as caught:
+        _begin(callback, args)
+    assert "<html>" not in str(caught[0].message)
+
+    _log(callback, args, {"loss": 1.0})
+    _end(callback, args)
+    viz.line.assert_called_once()
+    viz.log_metrics.assert_not_called()
+    viz.finish_experiment.assert_not_called()
+
+
+def test_visdom_errors_never_reach_the_trainer(args):
+    viz = _mock_viz()
+    for method in (viz.experiment, viz.line, viz.save):
+        method.side_effect = ConnectionError("down")
+    callback = VisdomCallback(viz, env="run")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _begin(callback, args)
+        _log(callback, args, {"loss": 1.0})
+        _end(callback, args)
+
+    assert sum("VisdomCallback failed" in str(w.message) for w in caught) == 3
+
+
+class _Model(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(2, 1)
+
+    def forward(self, x, labels):
+        return {"loss": ((self.linear(x).squeeze(-1) - labels) ** 2).mean()}
+
+
+def test_real_trainer_run(tmp_path):
+    data = [{"x": torch.ones(2), "labels": torch.tensor(1.0)} for _ in range(8)]
+    viz = _mock_viz()
+    trainer = Trainer(
+        model=_Model(),
+        args=TrainingArguments(
+            output_dir=str(tmp_path),
+            max_steps=2,
+            per_device_train_batch_size=4,
+            logging_steps=1,
+            eval_strategy="steps",
+            eval_steps=2,
+            save_strategy="no",
+            report_to="none",
+            use_cpu=True,
+            disable_tqdm=True,
+        ),
+        train_dataset=data,
+        eval_dataset=data,
+        callbacks=[VisdomCallback(viz, env="run")],
+    )
+    trainer.train()
+
+    plotted = {}
+    for call in viz.line.call_args_list:
+        win = call.kwargs.get("win") or "win_" + call.kwargs["opts"]["title"]
+        plotted.setdefault((win, call.kwargs["name"]), []).extend(call.kwargs["X"])
+    assert plotted[("win_loss", "train")] == [1, 2]
+    assert plotted[("win_loss", "eval")] == [2]
+    assert plotted[("win_learning_rate", "train")] == [1, 2]
+    assert ("win_train_loss", "train") not in plotted
+    viz.finish_experiment.assert_called_once_with(env="run")

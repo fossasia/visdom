@@ -641,6 +641,36 @@ Each eval metric gets its own window with one trace per data name (`train`/`eval
 
 **Note:** one logger is active at a time. Calling `autolog()` again for a different env moves logging there and warns; the previous env keeps the windows it already has. Import `cross_validate` after `autolog()` — importing it first binds the original function, and every fold then opens its own window instead of sharing one per metric.
 
+### Hugging Face Transformers
+
+**Requirements:** `pip install visdom torch transformers accelerate`
+
+`visdom.loggers.VisdomCallback` implements the `transformers` `TrainerCallback` protocol, so it works with `Trainer` and with trainers built on it, such as TRL's:
+
+```python
+import visdom
+from transformers import Trainer
+from visdom.loggers import VisdomCallback
+
+viz = visdom.Visdom()
+callback = VisdomCallback(viz, env="finetune", params={"dataset": "imdb"})
+
+trainer = Trainer(model=model, args=args, train_dataset=train_ds,
+                  eval_dataset=eval_ds, callbacks=[callback])
+trainer.train()
+```
+
+Everything the Trainer logs is plotted against the global step, one window per metric, including the learning rate; `eval_<name>` is drawn on the same window as `<name>`. How often is set by `TrainingArguments` (`logging_steps`, `eval_strategy`). The `TrainingArguments` (token values masked by `transformers`), the scalar fields of `model.config` and the logged metrics are also recorded as an experiment (see [`vis.search_experiments`](#vissearch_experiments)). When training ends the run is marked `finished` and the env is saved. The end-of-training summary (`train_loss`, `train_runtime`, ...) is recorded but not plotted.
+
+**Parameters:**
+- `viz`: a connected `visdom.Visdom()` instance (default: creates one)
+- `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
+- `params`: extra experiment params to record with the run config (default: `None`)
+
+**Note:** a finished experiment rejects further writes, so give every run its own env. A later `train()` or `evaluate()` still plots (a later `train()` in new windows) but is not recorded. `Trainer` skips the end-of-training hook when training raises, so such a run stays `running`. Only the main process logs. Each send is a synchronous request on the training thread.
+
+See `example/train_transformers_example.py` for a full working example.
+
 ### TensorFlow / Keras
 
 **Requirements:** `pip install visdom tensorflow` (or `pip install visdom keras`)
@@ -706,39 +736,6 @@ Hyper-parameters are recorded when training begins, each epoch's metrics as they
 **Note:** not thread-safe — internal state has no locking, so calling `fit()` on the same logger instance from multiple threads can race.
 
 See `example/train_keras_example.py` for a full working example.
-
-### Hugging Face Transformers
-
-**Requirements:** `pip install visdom transformers`
-
-`visdom.loggers.VisdomCallback` implements Transformers' `TrainerCallback` protocol so `Trainer` (and TRL trainers built on it) reports training metrics, evaluation metrics, learning rate, and run configuration to Visdom without changing your training loop.
-
-```python
-from transformers import Trainer, TrainingArguments
-import visdom
-from visdom.loggers import VisdomCallback
-
-viz = visdom.Visdom()
-callback = VisdomCallback(viz, env="transformers_run")
-
-trainer = Trainer(
-    model=model,
-    args=TrainingArguments(output_dir="./out", logging_steps=10),
-    train_dataset=train_ds,
-    eval_dataset=eval_ds,
-    callbacks=[callback],
-)
-trainer.train()
-```
-
-Each numeric metric in `on_log` is plotted against `state.global_step` (`epoch` is skipped). Metrics prefixed with `eval_` share a window with their train counterpart as an `eval` trace alongside the `train` trace. On `on_train_begin`, sanitized `TrainingArguments` (and `model.config` if available, merged with any explicit `params`) are recorded via [`vis.experiment`](#visexperiment); logged metrics are appended via [`vis.log_metrics`](#vislog_metrics), and the run is marked `finished` and saved on `on_train_end`. Only global rank 0 logs in distributed training.
-
-**Parameters:**
-- `viz`: a connected `visdom.Visdom()` instance (default: creates `visdom.Visdom()` when omitted)
-- `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
-- `params`: optional extra/override hyper-parameters dict merged into the recorded experiment config (default: `None`)
-
-See `example/train_transformers_example.py` for a full working example.
 
 ### Optuna
 

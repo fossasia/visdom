@@ -6,10 +6,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
-from enum import Enum
-import json
-import math
-from pathlib import PurePath
 import warnings
 
 try:
@@ -22,54 +18,48 @@ except ImportError:
 
 
 class VisdomCallback(TrainerCallback):
-    """Logs Hugging Face Transformers ``Trainer`` runs to Visdom.
+    """Logs a Hugging Face ``Trainer`` run to Visdom.
 
-    Implements ``transformers.TrainerCallback`` so ``Trainer`` (and TRL
-    trainers built on top of it) reports training metrics, evaluation
-    metrics, learning rate, and run configuration to Visdom without any
-    changes to the training loop.
+    Pass an instance via ``callbacks=`` to ``Trainer``, or to any trainer
+    built on it, such as TRL's. Every number the Trainer logs is plotted
+    against the global step, one window per metric, including the learning
+    rate. ``eval_<name>`` is the "eval" trace on the window where ``<name>``
+    is the "train" trace. How often that happens is set by
+    ``TrainingArguments`` (``logging_steps``, ``eval_strategy``).
 
-    On ``on_train_begin``, the ``TrainingArguments`` (and ``model.config``
-    if available, merged with any explicit ``params``) are sanitized to
-    scalars and recorded through Visdom's experiments API
-    (``viz.experiment``). On ``on_log``, numeric metrics are plotted as
-    line charts keyed by ``state.global_step`` and appended to the
-    experiment record via ``viz.log_metrics``. Metrics prefixed with
-    ``eval_`` share a window with their unprefixed counterpart as an
-    ``"eval"`` trace alongside the ``"train"`` trace. On ``on_train_end``,
-    the experiment is marked ``"finished"`` and the environment is saved.
+    The ``TrainingArguments``, with token values masked by ``transformers``,
+    and the scalar fields of ``model.config`` (prefixed ``model.``) are
+    recorded as the run's experiment params. Logged metrics are recorded
+    too, and the run is marked ``finished`` and its env saved when
+    training ends. The one-off summary the Trainer logs last (``train_loss``,
+    ``train_runtime``, ...) is recorded but not plotted.
 
-    Only global rank 0 (``state.is_world_process_zero``) writes to Visdom,
-    so distributed runs do not emit duplicate plots. Network and server
-    errors are reported as warnings rather than interrupting training.
+    A finished experiment rejects further writes, so an env records one run:
+    later ``train()`` or ``evaluate()`` calls still plot, but are left out of
+    the experiment. A later ``train()`` opens new windows. ``Trainer`` does not call ``on_train_end`` when training
+    raises, so such a run stays ``running``.
+
+    Only the world-zero process logs. Visdom failures are warnings, never
+    errors, but each send is a synchronous request on the training thread.
 
     Usage::
 
-        from transformers import Trainer, TrainingArguments
-        import visdom
         from visdom.loggers import VisdomCallback
 
-        viz = visdom.Visdom()
-        callback = VisdomCallback(viz, env="hf_finetune")
-
-        trainer = Trainer(
-            model=model,
-            args=TrainingArguments(output_dir="./out", logging_steps=10),
-            train_dataset=train_ds,
-            eval_dataset=eval_ds,
-            callbacks=[callback],
-        )
+        trainer = Trainer(..., callbacks=[VisdomCallback(viz, env="finetune")])
         trainer.train()
     """
 
     def __init__(self, viz=None, env=None, params=None):
-        super().__init__()
-        if viz is None:
-            import visdom as _visdom
-
-            viz = _visdom.Visdom()
+        """``viz`` defaults to a new ``visdom.Visdom()``. ``params`` are
+        extra experiment params, such as a dataset name. They win over a
+        recorded config field of the same name."""
         if params is not None and not isinstance(params, dict):
             raise TypeError("params must be a dict of {name: value}")
+        if viz is None:
+            import visdom
+
+            viz = visdom.Visdom()
         self.viz = viz
         _viz_env = getattr(viz, "env", None)
         self.env = (
@@ -79,224 +69,125 @@ class VisdomCallback(TrainerCallback):
                 datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             )
         )
-        self._params = dict(params) if params is not None else None
+        self._params = dict(params or {})
         self._wins = {}
-        self._seen_traces = set()
-        self._replace_pending = set()
+        self._trained = False
         self._tracking = False
-        self._step = 0
 
     @staticmethod
-    def _is_main_process(state):
-        return bool(getattr(state, "is_world_process_zero", True))
+    def _model_params(model):
+        config = getattr(model, "config", None)
+        if not hasattr(config, "to_dict"):
+            return {}
+        # Nested values (id2label, architectures) don't fit a param.
+        return {
+            "model." + key: value
+            for key, value in config.to_dict().items()
+            if not key.startswith("_") and isinstance(value, (bool, int, float, str))
+        }
 
-    @staticmethod
-    def _to_float(value):
-        """Coerce a logged value to a finite float, or None if not plottable."""
-        if isinstance(value, bool):
-            return None
+    def _track(self, action, method, *args, **kwargs):
+        """Call an experiment method, returning True if it was recorded.
+
+        A rejection (readonly server, finished experiment) or a server that is
+        down comes back as an ordinary reply rather than an exception. Success
+        is the stored experiment dict, or True from an offline client.
+        """
         try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(number):
-            return None
-        return number
-
-    @staticmethod
-    def _sanitize_param_value(value):
-        """Convert a config attribute into a JSON-safe scalar value, or None."""
-        if value is None:
-            return None
-        if isinstance(value, Enum):
-            value = value.value
-        if isinstance(value, PurePath):
-            return str(value)
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float):
-            return value if math.isfinite(value) else None
-        if isinstance(value, str):
-            return value
-        item = getattr(value, "item", None)
-        if callable(item):
-            try:
-                return VisdomCallback._sanitize_param_value(item())
-            except Exception:
-                return str(value)
-        if isinstance(value, (list, tuple, dict, set)):
-            try:
-                return json.dumps(value, default=str, sort_keys=True)
-            except TypeError:
-                return str(value)
-        return str(value)
-
-    @classmethod
-    def _extract_mapping(cls, obj):
-        if obj is None:
-            return {}
-        if isinstance(obj, dict):
-            raw = obj
-        elif callable(getattr(obj, "to_sanitized_dict", None)):
-            raw = obj.to_sanitized_dict()
-        elif callable(getattr(obj, "to_dict", None)):
-            raw = obj.to_dict()
-        elif hasattr(obj, "__dict__"):
-            raw = vars(obj)
+            reply = method(*args, env=self.env, **kwargs)
+        except Exception as e:
+            reason = e
         else:
-            return {}
-        if not isinstance(raw, dict):
-            return {}
-        result = {}
-        for key, value in raw.items():
-            if str(key).startswith("_"):
-                continue
-            cleaned = cls._sanitize_param_value(value)
-            if cleaned is not None:
-                result[str(key)] = cleaned
-        return result
+            if reply is True or (isinstance(reply, dict) and "env_id" in reply):
+                return True
+            # Not echoed: a rejection's reply is a whole HTML error page.
+            reason = (
+                "the server is unreachable or rejected it (readonly, or env "
+                "{!r} already holds a finished run)".format(self.env)
+            )
+        warnings.warn("VisdomCallback failed to {}: {}".format(action, reason))
+        return False
 
-    def _extract_config(self, args, kwargs):
-        config = self._extract_mapping(args)
-        model = kwargs.get("model") if kwargs else None
-        model_config = getattr(model, "config", None)
-        for key, value in self._extract_mapping(model_config).items():
-            # Keep only compact scalar/short fields from model.config by default
-            # unless not already present, prefixed to avoid colliding with args.
-            if key in ("id2label", "label2id"):
-                continue
-            config["model.{}".format(key)] = value
-        if self._params:
-            for key, value in self._params.items():
-                cleaned = self._sanitize_param_value(value)
-                if cleaned is not None:
-                    config[str(key)] = cleaned
-        return config
-
-    @staticmethod
-    def _check_experiment_reply(reply, action):
-        """Warn if the server rejected an experiment-tracking call."""
-        if reply is True:
-            return True
-        if not isinstance(reply, dict) or "env_id" not in reply:
-            warnings.warn("VisdomCallback failed to {}: {}".format(action, reply))
-            return False
-        return True
-
-    @staticmethod
-    def _resolve_metric_target(key):
-        if key.startswith("eval_") and len(key) > len("eval_"):
-            return key[len("eval_") :], "eval"
-        return key, "train"
-
-    def _plot(self, win_name, trace_name, step, value):
-        if win_name not in self._wins:
-            win = self.viz.line(
+    def _plot(self, key, step, value):
+        if key.startswith("eval_"):
+            title, trace = key[len("eval_") :], "eval"
+        else:
+            title, trace = key, "train"
+        win = self._wins.get(title)
+        if win:
+            self.viz.line(
                 X=[step],
                 Y=[value],
+                win=win,
                 env=self.env,
-                name=trace_name,
-                opts={
-                    "title": win_name,
-                    "xlabel": "step",
-                    "ylabel": win_name,
-                    "showlegend": True,
-                },
+                name=trace,
+                update="append",
             )
-            if win:
-                self._wins[win_name] = win
-                self._seen_traces.add((win_name, trace_name))
-                self._replace_pending.discard((win_name, trace_name))
             return
-        update = (
-            "replace" if (win_name, trace_name) in self._replace_pending else "append"
-        )
-        self.viz.line(
+        win = self.viz.line(
             X=[step],
             Y=[value],
-            win=self._wins[win_name],
             env=self.env,
-            name=trace_name,
-            update=update,
+            name=trace,
+            opts={
+                "title": title,
+                "xlabel": "step",
+                "ylabel": title,
+                "showlegend": True,
+            },
         )
-        self._seen_traces.add((win_name, trace_name))
-        self._replace_pending.discard((win_name, trace_name))
+        if win:
+            self._wins[title] = win
 
     def on_train_begin(self, args, state, control, **kwargs):
-        if not self._is_main_process(state):
+        if not state.is_world_process_zero:
             return
-        self._step = 0
-        self._replace_pending = set(self._seen_traces)
-        self._tracking = False
-        config = self._extract_config(args, kwargs)
-        if config:
-            try:
-                reply = self.viz.experiment(params=config, env=self.env)
-                self._tracking = self._check_experiment_reply(
-                    reply, "start experiment tracking"
-                )
-            except Exception as e:
-                warnings.warn(
-                    "VisdomCallback failed to start experiment tracking: {}".format(e)
-                )
-                self._tracking = False
+        # The step count restarts, so a second train() needs its own windows.
+        # Not on the first, which would orphan an earlier evaluate()'s.
+        if self._trained:
+            self._wins = {}
+        self._trained = True
+        params = {k: v for k, v in args.to_sanitized_dict().items() if v != "None"}
+        params.update(self._model_params(kwargs.get("model")))
+        params.update(self._params)
+        self._tracking = self._track(
+            "record the run config", self.viz.experiment, params=params
+        )
 
     def on_log(self, args, state, control, logs=None, **kwargs):
-        if not self._is_main_process(state) or not logs:
+        if not state.is_world_process_zero or not logs:
             return
-        raw_step = getattr(state, "global_step", None) if state is not None else None
-        if raw_step is None:
-            step = self._step
-            self._step += 1
-        else:
-            try:
-                step = int(raw_step)
-            except (TypeError, ValueError):
-                step = self._step
-                self._step += 1
-
-        numeric_logs = {}
+        metrics = {}
         for key, value in logs.items():
             if key == "epoch":
                 continue
-            y = self._to_float(value)
-            if y is None:
-                warnings.warn(
-                    "VisdomCallback skipping non-numeric metric {}".format(key)
-                )
+            try:
+                metrics[key] = float(value)
+            except (TypeError, ValueError):
                 continue
-            numeric_logs[key] = y
-            win_name, trace_name = self._resolve_metric_target(key)
-            try:
-                self._plot(win_name, trace_name, step, y)
-            except Exception as e:
-                warnings.warn("VisdomCallback failed to log {}: {}".format(key, e))
-
-        if self._tracking and numeric_logs:
-            try:
-                reply = self.viz.log_metrics(numeric_logs, step=step, env=self.env)
-                self._check_experiment_reply(
-                    reply, "log step {} metrics to experiment tracking".format(step)
-                )
-            except Exception as e:
-                warnings.warn(
-                    "VisdomCallback failed to log step {} metrics to "
-                    "experiment tracking: {}".format(step, e)
-                )
+        if not metrics:
+            return
+        # total_flos only appears in the end-of-training summary, whose
+        # single values would each make a window with one point.
+        if "total_flos" not in metrics:
+            for key, value in metrics.items():
+                try:
+                    self._plot(key, state.global_step, value)
+                except Exception as e:
+                    warnings.warn("VisdomCallback failed to plot {}: {}".format(key, e))
+        if self._tracking:
+            self._track(
+                "record metrics",
+                self.viz.log_metrics,
+                metrics,
+                step=state.global_step,
+            )
 
     def on_train_end(self, args, state, control, **kwargs):
-        if not self._is_main_process(state):
+        if not state.is_world_process_zero:
             return
         if self._tracking:
-            try:
-                reply = self.viz.finish_experiment(env=self.env)
-                self._check_experiment_reply(reply, "finish experiment tracking")
-            except Exception as e:
-                warnings.warn(
-                    "VisdomCallback failed to finish experiment tracking: {}".format(e)
-                )
+            self._track("finish the experiment", self.viz.finish_experiment)
             self._tracking = False
         try:
             self.viz.save([self.env])

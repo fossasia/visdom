@@ -32,9 +32,12 @@ try:
 except ImportError:
     pass
 
-try:
-    from visdom.loggers.transformers import VisdomCallback
 
-    __all__.append("VisdomCallback")
-except ImportError:
-    pass
+def __getattr__(name):
+    # Loaded on first use: transformers pulls in torch, which users of the
+    # other loggers should not have to wait for.
+    if name == "VisdomCallback":
+        from visdom.loggers.transformers import VisdomCallback
+
+        return VisdomCallback
+    raise AttributeError("module {!r} has no attribute {!r}".format(__name__, name))
