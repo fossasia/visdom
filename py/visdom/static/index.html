@@ -46,18 +46,30 @@ LICENSE file in the root directory of this source tree.
 
     <!-- Custom styles for this template -->
     <script>
+    function escapeEid(eid) {
+      return eid
+        .trim()
+        .replace(/\//g, '_')
+        .replace(/\\/g, '_')
+        .replace(/\n/g, '-')
+        .replace(/\r/g, '-');
+    }
+
     function getActiveEnvFromPath() {
       var path = window.location.pathname || '';
       if (path.includes('/env/')) {
         try {
-          return decodeURIComponent(path.split('/env/')[1]);
+          return escapeEid(decodeURIComponent(path.split('/env/')[1]));
         } catch (e) {
           return '';
         }
       }
       if (path.includes('/compare/')) {
         try {
-          return decodeURIComponent(path.split('/compare/')[1]);
+          return decodeURIComponent(path.split('/compare/')[1])
+            .split('+')
+            .map(escapeEid)
+            .join('+');
         } catch (e) {
           return '';
         }
