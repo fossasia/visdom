@@ -919,3 +919,44 @@ class TestFailedWriteDoesNotSpendAFiring:
         store.log_metrics("run-7", {"loss": 2.5}, fired=retried)
         assert len(retried) == 1
         assert store.get_alerts("run-7")[0].fire_count == 1
+
+
+# ---------------------------------------------- public webhook URL form --
+
+
+class TestPublicWebhookUrl:
+    @pytest.mark.parametrize(
+        "url, expected",
+        [
+            ("https://hooks.slack.com/services/T/B/secret", "https://hooks.slack.com"),
+            ("https://hooks.example.com:8443/t?k=v", "https://hooks.example.com"),
+            ("http://[::1]:9000/hook", "http://[::1]"),
+            ("https://user:pw@hooks.example.com/t", "https://hooks.example.com"),
+        ],
+    )
+    def test_only_the_scheme_and_host_are_shown(self, url, expected):
+        from visdom.experiments.alerts import public_url
+
+        assert public_url(url) == expected
+
+    def test_a_comparison_accepts_an_experiment_whose_to_dict_takes_no_arguments(
+        self,
+    ):
+        from visdom.experiments.compare import build_comparison
+
+        class Plain:
+            env_id = "run"
+            params = []
+            metrics = []
+            tags = []
+
+            def to_dict(self):
+                return {
+                    "env_id": "run",
+                    "alerts": [{"key": "loss", "url": "https://h.example.com/s"}],
+                }
+
+        comparison = build_comparison([Plain()])
+        assert comparison["experiments"][0]["alerts"][0]["url"] == (
+            "https://h.example.com"
+        )
