@@ -410,6 +410,7 @@ def _axisformat3d(xyz, opts):
                 else None
             ),
             "dtick": opts.get(xyz + "tickstep"),
+            "showticklabels": opts.get(xyz + "tick"),
             "tickfont": opts.get(xyz + "tickfont"),
         }
 
