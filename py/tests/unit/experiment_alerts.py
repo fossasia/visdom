@@ -144,6 +144,10 @@ class TestParseCondition:
             ("> -1e-3", (">", -0.001)),
             ("nan", ("nan", None)),
             ("stalled", ("stalled", None)),
+            ("NaN", ("nan", None)),
+            ("NAN", ("nan", None)),
+            ("Stalled", ("stalled", None)),
+            (" STALLED ", ("stalled", None)),
         ],
     )
     def test_accepted_spellings(self, text, expected):
@@ -165,6 +169,7 @@ class TestParseCondition:
             "2.0 >",
             "nan 2.0",
             "stalled 10",
+            "NaN 2.0",
             "__import__('os')",
         ],
     )
