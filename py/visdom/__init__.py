@@ -5042,8 +5042,15 @@ class Visdom(object):
         labels = opts.get("legend")
         if labels is not None:
             assert not isstr(labels), "legend should be a list of labels"
-            # An ndarray legend is not JSON serializable as it is.
+            # An ndarray legend is not JSON serializable as it is, and
+            # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
+            labels = [
+                label.decode("utf-8", errors="replace")
+                if isinstance(label, bytes)
+                else label
+                for label in labels
+            ]
             assert len(labels) == len(
                 X
             ), "number of legend labels must match number of values in X"

@@ -299,6 +299,15 @@ def test_pie_sends_an_ndarray_legend_as_a_list(capture_send):
     json.dumps(sent["payload"], cls=NanSafeEncoder)
 
 
+@pytest.mark.parametrize("legend", [np.array([b"one", b"two"]), [b"one", b"two"]])
+def test_pie_decodes_byte_string_labels(capture_send, legend):
+    sent = capture_send(lambda v: v.pie(X=np.array([1, 2]), opts=dict(legend=legend)))
+    assert trace(sent)["labels"] == ["one", "two"]
+    assert sent["payload"]["opts"]["legend"] == ["one", "two"]
+    # The whole outgoing message must encode, trace and opts alike.
+    json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+
+
 def test_pie_leaves_the_callers_legend_untouched(capture_send):
     legend = np.array(["a", "b"])
     opts = dict(legend=legend)
