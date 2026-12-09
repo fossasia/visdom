@@ -937,12 +937,13 @@ def _column_legend_opts(opts):
     """
     if opts is None:
         return {}
-    if isndarray(opts.get("legend")):
+    legend = opts.get("legend")
+    if isndarray(legend):
         legend = [
             label.decode("utf-8", errors="replace")
             if isinstance(label, bytes)
             else label
-            for label in opts["legend"].tolist()
+            for label in legend.tolist()
         ]
         opts = dict(opts, legend=legend)
     return opts
