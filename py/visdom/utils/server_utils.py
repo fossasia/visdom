@@ -316,7 +316,7 @@ def snapshot_env(env):
     return copy_json_data(dict(env))
 
 
-def rewind_provisional(provisional, eid, copied):
+def rewind_provisional(provisional, eid, copied, source=None):
     """Take an uncommitted metadata change of ``eid`` back out of ``copied``.
 
     ``provisional`` maps an env id to the rewind of a metadata write that is
@@ -324,10 +324,14 @@ def rewind_provisional(provisional, eid, copied):
     be rolled back, so a copy taken by any other save -- the autosave, a manual
     save, a full ``save_all`` -- must not carry it to disk: a failed write would
     otherwise still reach the file and come back after a restart.
+
+    ``source`` is the env ``copied`` was taken from. The rewind is handed it so
+    it can leave alone a different env filed under the same id meanwhile, such
+    as one a fork put in its place.
     """
     rewind = provisional.get(eid) if provisional else None
     if rewind is not None and copied is not None:
-        rewind(copied)
+        rewind(copied, source)
     return copied
 
 
@@ -342,7 +346,7 @@ def snapshot_envs(state, eids, provisional=None):
         env = state.get(eid)
         copied = None if env is None else snapshot_env(env)
         if copied is not None:
-            snapshot[eid] = rewind_provisional(provisional, eid, copied)
+            snapshot[eid] = rewind_provisional(provisional, eid, copied, env)
     return snapshot
 
 
@@ -424,10 +428,13 @@ def _covered_dirty_counts(handler, eids):
 
 def save_env_off_loop(handler, eid):
     """Persist one env off the loop, or ``None`` when there is nothing to write."""
-    snapshot = snapshot_env(handler.state[eid])
+    env = handler.state[eid]
+    snapshot = snapshot_env(env)
     if snapshot is None:
         return None
-    rewind_provisional(getattr(handler, "provisional_metadata", None), eid, snapshot)
+    rewind_provisional(
+        getattr(handler, "provisional_metadata", None), eid, snapshot, env
+    )
     release = _hold_unsaved(handler, [eid])
     covered = _covered_dirty_counts(handler, [eid])
     future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)

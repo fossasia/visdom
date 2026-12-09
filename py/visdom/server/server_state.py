@@ -325,7 +325,7 @@ class ServerState:
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
-            rewind_provisional(self.provisional_metadata, eid, snapshot)
+            rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             pending[eid] = marked
             snapshots[eid] = snapshot
 

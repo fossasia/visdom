@@ -1558,7 +1558,27 @@ def _alert_state_of(env):
     return [dict(rule) if isinstance(rule, dict) else rule for rule in alerts]
 
 
-def _restore_alert_state(env, before, after):
+def _metric_count_of(env):
+    """How many observations ``env``'s record holds.
+
+    Metrics are only ever appended, so this count is all it takes to take a
+    request's observations back out again.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return 0
+    metrics = blob.get("metrics")
+    return len(metrics) if isinstance(metrics, list) else 0
+
+
+def _drop_metrics_after(blob, count):
+    """Cut ``blob``'s metric history back to its first ``count`` observations."""
+    metrics = blob.get("metrics")
+    if isinstance(metrics, list) and len(metrics) > count:
+        blob["metrics"] = metrics[:count]
+
+
+def _restore_alert_state(env, before, after, metric_count):
     """Put ``before`` back on ``env``'s record, after a write of it failed.
 
     The fold runs on the loop and the write of what it produced runs off it, so
@@ -1571,6 +1591,10 @@ def _restore_alert_state(env, before, after):
     request set is taken back out the same way, so a write answered with a 500
     never leaves its rule live for the next GET to read or the next write to
     persist.
+
+    The observations the request appended are taken out with them. Left in,
+    they would reach disk with the next save next to rules that never counted
+    them, and a retry would log them a second time.
 
     Every metadata write of one environment holds that environment's
     :func:`_metadata_write_lock` from before ``before`` is read until the save
@@ -1588,6 +1612,7 @@ def _restore_alert_state(env, before, after):
     if not isinstance(live, list) or live != after:
         return
     blob["alerts"] = before
+    _drop_metrics_after(blob, metric_count)
 
 
 # One lock per environment for the metadata writes, keyed by the state mapping
@@ -1655,6 +1680,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         # read before the change, so a failed write has something to put back
         alerts_before = _alert_state_of(env)
+        metrics_before = _metric_count_of(env)
 
         # the env is handed over directly rather than through ``state.get``: it
         # has just been materialised, and a store that went looking for it
@@ -1683,11 +1709,16 @@ async def _write_experiment_metadata(handler, eid, mutate):
         # registered, so it alone carries the change.
         rewound = []
 
-        def rewind(copied):
+        def rewind(copied, source=None):
+            # Only a copy of this env: one a fork or a reload filed under the
+            # same id meanwhile has rules of its own, not these.
+            if source is not None and source is not env:
+                return
             blob = copied.get(METADATA_KEY)
             if isinstance(blob, dict):
                 rewound.append(True)
                 blob["alerts"] = copy_json_data(alerts_before)
+                _drop_metrics_after(blob, metrics_before)
 
         provisional = getattr(handler, "provisional_metadata", None)
         saving = save_env_off_loop(handler, eid)
@@ -1696,7 +1727,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
         try:
             await saving
         except Exception:
-            _restore_alert_state(env, alerts_before, alerts_after)
+            _restore_alert_state(env, alerts_before, alerts_after, metrics_before)
             raise
         finally:
             if provisional is not None and provisional.get(eid) is rewind:
@@ -2464,8 +2495,14 @@ class AlertsHandler(BaseHandler):
 
     @staticmethod
     async def _write_alerts(handler, eid):
-        """Answer with ``eid``'s rules, reading no environment it need not."""
-        experiment = await _read_one_experiment(handler, eid)
+        """Answer with ``eid``'s rules, reading no environment it need not.
+
+        A write still waiting on its save may yet be rolled back, so the read
+        waits its turn behind it and answers only with rules that committed.
+        With nothing in flight the lock is free and costs nothing.
+        """
+        async with _metadata_write_lock(handler, eid):
+            experiment = await _read_one_experiment(handler, eid)
         alerts = [] if experiment is None else experiment.get_alerts()
         handler.write_json(AlertsHandler._as_list(alerts))
 
