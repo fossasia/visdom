@@ -373,3 +373,12 @@ class TestAlertValidation:
             Alert.from_dict({"key": "loss", "condition": "nan", "streak": "3"})
         with pytest.raises(ValueError):
             Alert.from_dict({"key": "loss", "condition": "nan", "best": "low"})
+
+
+def test_package_exports_the_alert_api():
+    import visdom.experiments as experiments
+    from visdom.experiments import alerts
+
+    for name in ("Alert", "build_alert", "parse_condition", "condition_name"):
+        assert getattr(experiments, name) is getattr(alerts, name)
+        assert name in experiments.__all__

@@ -325,6 +325,9 @@ class Alert:
     ``patience`` and ``goal`` belong to ``stalled`` alone and are refused on
     any other condition -- a ``patience`` silently doing nothing beside a
     ``>`` is a rule its author would have to read the source to understand.
+    ``goal`` says which way the metric improves. Left out, it is ``"min"``,
+    which suits a loss; a metric that should rise, such as accuracy, needs
+    ``goal="max"`` or the rule will count every gain as a stall.
 
     The remaining fields are the fold's running state, and are part of the
     stored record on purpose: a restarted server picks up a streak where it
