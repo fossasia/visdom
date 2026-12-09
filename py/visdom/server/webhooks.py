@@ -47,6 +47,11 @@ REQUEST_TIMEOUT = 5
 # How long a shutdown waits for deliveries already in flight.
 SHUTDOWN_DRAIN = 2
 
+# The most deliveries that may be in flight at once. A receiver that hangs holds
+# each one for up to REQUEST_TIMEOUT, so without a bound a flapping metric on a
+# busy server could pile up sockets without limit.
+MAX_PENDING = 100
+
 
 def _is_local_address(host):
     """Whether ``host`` is a literal address that never leaves the network.
@@ -73,6 +78,10 @@ def _is_local_address(host):
         or address.is_unspecified
         or address.is_reserved
         or address.is_multicast
+        # Shared address space (100.64.0.0/10) is not "private" to the stdlib,
+        # yet some clouds serve their metadata there. Only a global address is
+        # a destination on the internet.
+        or not address.is_global
     )
 
 
@@ -350,6 +359,15 @@ def dispatch(policy, event, env_id, message, pending, client=None):
             event.alert.key,
             env_id,
             refusal,
+        )
+        return None
+
+    if len(pending) >= MAX_PENDING:
+        logging.warning(
+            "skipping the alert webhook for %r in %r: %d already in flight",
+            event.alert.key,
+            env_id,
+            len(pending),
         )
         return None
 

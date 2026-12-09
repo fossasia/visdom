@@ -814,7 +814,9 @@ paths:
         how many times it has fired, and the step it last fired at. Rules are
         stored inside the existing `Experiment` metadata; no separate rule
         index or persistence format is maintained. An environment without
-        rules returns an empty list.
+        rules returns an empty list. A webhook `url` is returned with its path
+        and query removed, leaving only the scheme and host, because the path
+        of a Slack or Discord URL is the secret that posts to the channel.
       parameters:
         - in: query
           name: eid
@@ -858,6 +860,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               properties:
                 action:
                   type: string
@@ -882,6 +885,7 @@ paths:
                   description: >
                     Required for `action: set`.
                   required: [metric, condition]
+                  additionalProperties: false
                   properties:
                     metric:
                       type: string
@@ -952,8 +956,9 @@ paths:
           description: The environment's alert rules after the change.
         "400":
           description: >
-            Unknown action, a missing or malformed `alert` object, an
-            unparseable condition, or a knob that does not apply to the
+            Unknown action, a field the request or its `alert` object does not
+            define (the body names it), a missing or malformed `alert` object,
+            an unparseable condition, or a knob that does not apply to the
             condition given.
         "401":
           description: Authentication required but not provided.

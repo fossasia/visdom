@@ -71,6 +71,7 @@ from visdom.experiments import alerts as alert_rules
 from visdom.server import webhooks
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
+    METADATA_KEY,
     Experiment,
     ExperimentStore,
     ExperimentFinishedError,
@@ -1549,6 +1550,15 @@ async def _write_experiment_metadata(handler, eid, mutate):
     if env is None:
         env = {"jsons": {}, "reload": {}}
 
+    # what the env held before this request, kept so a save that fails can put
+    # it back. The store restores its own blob on a failed write, but this
+    # save is made here, after the store has returned, so it is undone here.
+    # Without this the live env keeps the alert streak and fire count of a
+    # firing that was never persisted or delivered, and a retry sees the
+    # streak already advanced and never fires.
+    had_metadata = METADATA_KEY in env
+    previous_metadata = env.get(METADATA_KEY)
+
     # the env is handed over directly rather than through ``state.get``: it has
     # just been materialised, and a store that went looking for it again would
     # read the file for an env that has none -- on the loop.
@@ -1562,9 +1572,19 @@ async def _write_experiment_metadata(handler, eid, mutate):
     if experiment is None:
         return None, is_new_env
 
-    if eid not in handler.state:
+    filed_here = eid not in handler.state
+    if filed_here:
         handler.state[eid] = env
-    await save_env_off_loop(handler, eid)
+    try:
+        await save_env_off_loop(handler, eid)
+    except BaseException:
+        if had_metadata:
+            env[METADATA_KEY] = previous_metadata
+        else:
+            env.pop(METADATA_KEY, None)
+        if filed_here:
+            handler.state.pop(eid, None)
+        raise
     return experiment, is_new_env
 
 
@@ -2278,9 +2298,38 @@ class AlertsHandler(BaseHandler):
 
     VALID_ACTIONS = ("get", "set", "clear")
 
+    # The keys each request may carry. A key that is not listed is refused
+    # rather than ignored: a misspelt ``for_steps`` would otherwise be dropped
+    # and the rule would fire on the first matching observation instead.
+    REQUEST_KEYS = {
+        "get": frozenset({"action", "eid"}),
+        "set": frozenset({"action", "eid", "alert"}),
+        "clear": frozenset({"action", "eid", "metric", "condition"}),
+    }
+    ALERT_KEYS = frozenset(
+        {
+            "metric",
+            "condition",
+            "for_steps",
+            "patience",
+            "goal",
+            "action",
+            "message",
+            "url",
+        }
+    )
+
     @staticmethod
     def _as_list(alerts):
-        return [alert.to_dict() for alert in alerts]
+        return [alert.to_public_dict() for alert in alerts]
+
+    @staticmethod
+    def _unknown_key(allowed, mapping):
+        """The first key in ``mapping`` that is not in ``allowed``, or ``None``."""
+        for key in mapping:
+            if key not in allowed:
+                return key
+        return None
 
     @staticmethod
     def _refuse(handler, status, error):
@@ -2310,6 +2359,9 @@ class AlertsHandler(BaseHandler):
         spec = args.get("alert")
         if not isinstance(spec, Mapping):
             return None, "'alert' must be an object describing the rule"
+        unknown = AlertsHandler._unknown_key(AlertsHandler.ALERT_KEYS, spec)
+        if unknown is not None:
+            return None, "unknown field {0!r} in 'alert'".format(unknown)
         try:
             return (
                 alert_rules.build_alert(
@@ -2366,6 +2418,13 @@ class AlertsHandler(BaseHandler):
         action = args.get("action", "get")
         if action not in AlertsHandler.VALID_ACTIONS:
             AlertsHandler._refuse(handler, 400, "unknown action {0!r}".format(action))
+            return
+
+        unknown = AlertsHandler._unknown_key(AlertsHandler.REQUEST_KEYS[action], args)
+        if unknown is not None:
+            AlertsHandler._refuse(
+                handler, 400, "unknown field {0!r} in the request".format(unknown)
+            )
             return
 
         eid = extract_eid(args)

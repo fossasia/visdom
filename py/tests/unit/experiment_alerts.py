@@ -475,6 +475,14 @@ class TestStalledCondition:
         assert alert.best == 1.0
         assert alert.since_best == 0
 
+    def test_a_non_numeric_observation_does_not_re_arm_the_stall_watch(self):
+        # The stall fires at patience=2. A string in the middle of the same
+        # unbroken stall must not reset the streak, or the next flat value
+        # fires the stall a second time.
+        alert = build_alert("loss", "stalled", patience=2)
+        assert feed(alert, [1.0, 1.5, 1.5, "n/a", 1.5]) == [2]
+        assert alert.fire_count == 1
+
 
 class TestDebounce:
     def test_the_condition_has_to_hold_for_the_whole_streak(self):

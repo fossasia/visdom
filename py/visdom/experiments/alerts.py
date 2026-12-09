@@ -444,6 +444,20 @@ class Alert:
             "since_best": self.since_best,
         }
 
+    def to_public_dict(self) -> dict:
+        """The rule as a read returns it, with the webhook's path and query cut.
+
+        For Slack and Discord the secret is in the path of the URL, so anyone
+        who can read an environment could copy it and post to that channel.
+        The server keeps the full URL, which it needs to post after a reload;
+        only the scheme and host are shown.
+        """
+        data = self.to_dict()
+        if self.url:
+            parts = urlsplit(self.url)
+            data["url"] = "{0}://{1}".format(parts.scheme, parts.netloc)
+        return data
+
     @classmethod
     def from_dict(cls, data: dict) -> "Alert":
         return cls(
@@ -574,10 +588,16 @@ def observe(alert: Alert, value: Any, step: Optional[int] = None) -> bool:
     holding -- a run that is already over its threshold is the one that
     starts logging nulls -- and resetting on it would re-arm the rule and
     spend a second notification on the same run. A value of the wrong kind
-    still breaks the streak: that is a metric logged as something other than
-    a number, not arithmetic that went wrong.
+    still breaks the streak for a threshold rule: that is a metric logged as
+    something other than a number, not arithmetic that went wrong. A stall
+    watch is the exception to that exception. A value that is not a number
+    is not an improvement either, so it must not reset the streak, or the
+    next non-improving observation would fire the same stall again.
     """
     if alert.condition != CONDITION_NAN and _is_diverged(value):
+        return False
+
+    if alert.condition == CONDITION_STALLED and _as_number(value) is None:
         return False
 
     if _matches(alert, value):
