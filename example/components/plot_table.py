@@ -30,6 +30,7 @@ def table_csv(viz, env, args):
         ["alpha", -0.25, "=1+1"],
         ["beta", "+3", "-1+2"],
         ["gamma", "-1e-3", "@sum"],
+        ["delta", "7.", "\n=1+1"],
     ]
     viz.table(
         data=rows,

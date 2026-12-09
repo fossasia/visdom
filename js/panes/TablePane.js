@@ -29,9 +29,10 @@ const formatCell = (value) =>
 
 // A cell starting with one of these is read as a formula by spreadsheets,
 // so the CSV export prefixes it with a quote. A plain number such as -0.5
-// or +3 is not a formula and must stay a number.
-const FORMULA_START = /^[=+\-@\t\r]/;
-const NUMERIC = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
+// or +3 is not a formula and must stay a number. The integer and fraction
+// parts are split on a required dot so a long run of digits cannot backtrack.
+const FORMULA_START = /^[=+\-@\t\r\n]/;
+const NUMERIC = /^[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?$/;
 
 const escapeCsvCell = (value) => {
   let s = String(value);

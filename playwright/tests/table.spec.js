@@ -48,11 +48,14 @@ test.describe('Table Pane', () => {
 
     expect(download.suggestedFilename()).toBe('visdom_table.csv');
     const csv = fs.readFileSync(await download.path(), 'utf8');
-    expect(csv.split('\n')).toEqual([
-      '"Run","Delta","Note"',
-      '"alpha","-0.25","\'=1+1"',
-      '"beta","+3","\'-1+2"',
-      '"gamma","-1e-3","\'@sum"',
-    ]);
+    expect(csv).toBe(
+      [
+        '"Run","Delta","Note"',
+        '"alpha","-0.25","\'=1+1"',
+        '"beta","+3","\'-1+2"',
+        '"gamma","-1e-3","\'@sum"',
+        '"delta","7.","\'\n=1+1"',
+      ].join('\n')
+    );
   });
 });
