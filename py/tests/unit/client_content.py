@@ -787,6 +787,9 @@ def test_get_env_list_reads_local_state_when_offline(offline_client):
     assert offline_client.get_env_list() == ["cached"]
 
 
+_DEEP_NESTED_JSON = "[" * 50000 + "1" + "]" * 50000
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -794,8 +797,11 @@ def test_get_env_list_reads_local_state_when_offline(offline_client):
         None,
         "",
         "<html>Login</html>",
+        pytest.param(_DEEP_NESTED_JSON, id="deeply_nested"),
         json.dumps({"error": "failed"}),
         json.dumps("main"),
+        json.dumps(["main", 123]),
+        json.dumps([None]),
     ],
 )
 def test_get_env_list_returns_none_on_failed_or_invalid_reply(offline_client, reply):
@@ -820,6 +826,7 @@ def test_get_env_state_returns_none_when_the_env_is_missing(offline_client, repl
         None,
         "",
         "<html>Login</html>",
+        pytest.param(_DEEP_NESTED_JSON, id="deeply_nested"),
         json.dumps(["main"]),
         json.dumps(None),
     ],

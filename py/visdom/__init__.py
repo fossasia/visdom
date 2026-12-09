@@ -2213,13 +2213,14 @@ class Visdom(object):
             return None
         try:
             return json.loads(response)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
 
     def get_env_list(self):
         """
         This function returns a list of all of the env names that are currently
-        in the server, or None if the request fails or returns an invalid reply.
+        in the server, or None if the request fails (when raise_exceptions=False)
+        or returns an invalid reply.
         """
         if self.offline:
             return list(self.env_list)
@@ -2228,14 +2229,19 @@ class Visdom(object):
         # only when it is not.
         response = self._send({}, endpoint="env_state", quiet=True, default_eid=False)
         parsed = self._parse_json_reply(response)
-        return parsed if isinstance(parsed, list) else None
+        if not isinstance(parsed, list) or not all(
+            isinstance(item, str) for item in parsed
+        ):
+            return None
+        return parsed
 
     def get_env_state(self, env):
         """
         This function returns the state of a specific environment,
         containing all window data as a dict of {window_id: window_json}.
 
-        Returns None if the environment does not exist or the request fails.
+        Returns None if the environment does not exist, the reply is invalid,
+        or the request fails (when raise_exceptions=False).
         """
         assert isinstance(env, str), "env should be a string"
         if self.offline:

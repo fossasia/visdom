@@ -1594,7 +1594,7 @@ Optional arguments:
 
 #### vis.get_env_list
 
-This function returns a list of all of the environments on the server at the time of calling. It takes no arguments.
+This function returns a list of all of the environments on the server at the time of calling. It takes no arguments. Returns `None` if the request fails (with `raise_exceptions=False`) or returns an invalid reply.
 
 
 #### vis.get_window_data
