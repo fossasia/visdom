@@ -220,7 +220,9 @@ class WebhookPolicy:
       private targets are refused unless the operator opts in. Opting in does
       not skip the allowlist; it only stops the address range itself being the
       refusal, which is what lets an operator point a rule at a relay running
-      beside the server.
+      beside the server. Only literal addresses and ``localhost`` names are
+      judged this way: an allowlisted hostname is not resolved, so it is
+      posted to wherever it points (see :func:`_is_local_address`).
 
     An entry matches a host exactly, case-insensitively. An entry written with
     a leading dot (``.example.com``) matches that domain and its subdomains,

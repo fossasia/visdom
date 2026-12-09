@@ -470,7 +470,9 @@ def main(print_func=None):
         action="store_true",
         help="Allow webhook targets that are loopback, link-local or private "
         "addresses. Refused by default, which is what keeps a rule from "
-        "reading a cloud metadata service. Does not skip -webhook_hosts.",
+        "reading a cloud metadata service. Only literal addresses and "
+        "localhost names are checked: a hostname in -webhook_hosts is posted "
+        "to wherever it resolves. Does not skip -webhook_hosts.",
     )
     parser.add_argument(
         "-env_idle_seconds",
