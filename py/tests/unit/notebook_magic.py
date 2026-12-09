@@ -64,6 +64,9 @@ class _FakeVisdom:
         self._env_registered = _FakeVisdom.server_is_up
         return self._env_registered
 
+    def _stop_session_reaper(self):
+        self.stopped = True
+
     def show(self, height=600, width="100%"):
         return _FakeEmbed(self, height, width)
 
@@ -292,6 +295,26 @@ class TestEmbedding:
         assert kwargs["port"] == 9000
         assert kwargs["server"] == "http://localhost"
 
+    @pytest.mark.parametrize(
+        "flag, expected",
+        [("/dashboard", "/dashboard"), ("dashboard/", "/dashboard"), ("/", "/")],
+    )
+    def test_the_proxy_path_is_handed_to_the_client(self, flag, expected):
+        notebook.visdom_magic("--env run-7 --base-url {0}".format(flag))
+
+        assert _FakeVisdom.built[0].kwargs["base_url"] == expected
+
+    def test_two_proxy_paths_get_two_clients(self):
+        notebook.visdom_magic("--env run-7 --base-url /a")
+        notebook.visdom_magic("--env run-7 --base-url /b")
+
+        assert [c.kwargs["base_url"] for c in _FakeVisdom.built] == ["/a", "/b"]
+
+    @pytest.mark.parametrize("flag", ["/a/../b", "/a//b", "/a?x=1"])
+    def test_a_base_url_that_is_not_a_path_is_refused(self, flag):
+        with pytest.raises(ValueError, match="--base-url"):
+            notebook.visdom_magic("--base-url {0}".format(flag))
+
     def test_building_the_client_is_what_registers_the_env(self):
         # For the env and the URL, not for plotting: no socket, no thread.
         notebook.visdom_magic("--env run-7")
@@ -389,11 +412,16 @@ class TestEmbedding:
         assert again.client.registrations == ["run-7"]
         assert again.client._env_registered is True
 
-    def test_a_client_that_did_register_is_not_asked_again(self):
+    def test_a_reused_client_registers_its_env_again(self):
+        # The env may have been deleted on the server since the client was
+        # cached; registering again recreates it, so the frame is not a 404.
         notebook.visdom_magic("--env run-7")
         again = notebook.visdom_magic("--env run-7")
+        third = notebook.visdom_magic("--env run-7")
 
-        assert again.client.registrations == []
+        assert len(_FakeVisdom.built) == 1
+        assert third.client is again.client
+        assert again.client.registrations == ["run-7", "run-7"]
 
     def test_a_different_env_gets_its_own_client(self):
         notebook.visdom_magic("--env run-7")
@@ -433,6 +461,44 @@ class TestTheRealClient:
 
         assert self._build()._env_registered is False
 
+    def test_stopping_the_reaper_ends_its_thread(self, monkeypatch):
+        monkeypatch.setattr(
+            visdom.Visdom, "_handle_post", lambda self, url, data=None: ""
+        )
+        client = self._build()
+        assert client.session_reaper_thread.is_alive()
+
+        client._stop_session_reaper()
+
+        assert not client.session_reaper_thread.is_alive()
+        assert client._session is None
+
+    def test_reopening_a_deleted_env_registers_it_again(self, monkeypatch):
+        # The real client against a fake server that forgets the env, as a
+        # server does when the env is deleted: the next %visdom creates it.
+        server_envs = set()
+        posted = []
+
+        def handle_post(self, url, data=None):
+            posted.append(url)
+            if "/env/" in url:
+                server_envs.add(url.rsplit("/", 1)[-1])
+            return ""
+
+        monkeypatch.setattr(visdom.Visdom, "_handle_post", handle_post)
+        monkeypatch.setattr(notebook, "_NotebookClient", _REAL_CLIENT)
+        try:
+            notebook.visdom_magic("--env run-7")
+            assert server_envs == {"run-7"}
+            server_envs.clear()
+
+            notebook.visdom_magic("--env run-7")
+
+            assert server_envs == {"run-7"}
+            assert len([url for url in posted if url.endswith("/env/run-7")]) == 2
+        finally:
+            notebook._release_clients()
+
     def test_registering_again_is_the_same_post(self, monkeypatch):
         posted = []
 
@@ -462,9 +528,10 @@ class TestTheRealClient:
 
         assert self._build()._env_registered is False
 
-    def test_an_error_answer_is_asked_again_and_a_good_one_is_not(self, monkeypatch):
-        # The 503 run leaves the env uncreated, the next run creates it, and
-        # the third has nothing left to ask for.
+    def test_an_error_answer_is_asked_again_and_every_reuse_rechecks(self, monkeypatch):
+        # The 503 run leaves the env uncreated and the next run creates it.
+        # The third asks again as well: the env may have been deleted on the
+        # server since, and the server only creates an env that is missing.
         statuses = [503, 200]
         posted = []
 
@@ -484,7 +551,7 @@ class TestTheRealClient:
         for _ in range(3):
             notebook.visdom_magic("--env run-7")
 
-        assert posted == ["http://localhost:8097/env/run-7"] * 2
+        assert posted == ["http://localhost:8097/env/run-7"] * 3
         [client] = notebook._clients.values()
         assert client._env_registered is True
 
@@ -525,6 +592,18 @@ class TestExtension:
         notebook.unload_ipython_extension(shell)
 
         assert "visdom" not in shell.magics_manager.magics["line"]
+
+    def test_unload_ext_releases_the_cached_clients(self):
+        shell = _FakeShell()
+        notebook.load_ipython_extension(shell)
+        clients = [
+            notebook.visdom_magic("--env run-{0}".format(n)).client for n in range(3)
+        ]
+
+        notebook.unload_ipython_extension(shell)
+
+        assert notebook._clients == {}
+        assert all(getattr(client, "stopped", False) for client in clients)
 
     def test_unloading_twice_is_not_an_error(self):
         shell = _FakeShell()

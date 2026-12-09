@@ -1270,9 +1270,10 @@ class Visdom(object):
             return sess
 
     def _start_session_reaper(self):
+        stop = self._session_reaper_stop = threading.Event()
+
         def run_reaper():
-            while True:
-                time.sleep(self.session_idle_check_interval)
+            while not stop.wait(self.session_idle_check_interval):
                 idle_for = time.time() - self._last_post_time
                 if idle_for <= self.session_idle_timeout:
                     continue
@@ -1297,6 +1298,28 @@ class Visdom(object):
             target=run_reaper, name="Visdom-Session-Reaper", daemon=True
         )
         self.session_reaper_thread.start()
+
+    def _stop_session_reaper(self, timeout=1.0):
+        """Stop the session reaper thread and close the HTTP session.
+
+        For a caller that holds clients only for a while -- the notebook magic,
+        which releases them on ``%unload_ext`` -- so a discarded client does
+        not leave its thread running for the life of the process. The client
+        still works afterwards: the next send opens a new session.
+        """
+        stop = getattr(self, "_session_reaper_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "session_reaper_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+        with self._session_lock:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                except Exception:
+                    pass
+                self._session = None
 
     def register_event_handler(self, handler, target, env=None):
         assert callable(handler), "Event handler must be a function"

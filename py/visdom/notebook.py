@@ -34,7 +34,7 @@ MAX_PORT = 65535
 CONNECT_TIMEOUT = 20
 READ_TIMEOUT = 20
 
-# (server, port, env) -> client, reused because a Visdom's session reaper
+# (server, port, base_url, env) -> client, reused because a Visdom's session reaper
 # lives as long as the process and holds its client.
 _clients = {}
 
@@ -120,7 +120,7 @@ def _normalize_server(server):
 
     Anything after the host is refused rather than dropped: a dashboard under
     a proxy path is a different address, and framing the server root instead
-    would show whatever else answers there.
+    would show whatever else answers there. That path goes in ``--base-url``.
     """
     text = server.strip()
     if "://" in text:
@@ -163,6 +163,25 @@ def _normalize_server(server):
     return urlunparse((parsed.scheme, netloc, "", "", "", "")), port
 
 
+def _base_url(value):
+    """A proxy path from the command line, in the form ``Visdom`` expects.
+
+    ``/dashboard``, ``dashboard`` and ``/dashboard/`` all name the same mount,
+    so the slashes are settled here rather than left to the client's asserts.
+    The root is ``/``, which is also the default.
+    """
+    path = value.strip().strip("/")
+    if not path:
+        return "/"
+    if any(part in ("", ".", "..") for part in path.split("/")) or any(
+        char in path for char in "?#\\ "
+    ):
+        raise argparse.ArgumentTypeError(
+            "--base-url is a path such as /dashboard, got {0!r}".format(value)
+        )
+    return "/" + path
+
+
 def _resolve_port(in_url, flag):
     """The port to talk to, from the one in ``--server`` and the one in ``--port``.
 
@@ -202,6 +221,12 @@ def _build_parser():
         "--server", default=DEFAULT_SERVER, help="server url, with or without the port"
     )
     parser.add_argument(
+        "--base-url",
+        type=_base_url,
+        default="/",
+        help="path the server is mounted under behind a proxy, e.g. /dashboard",
+    )
+    parser.add_argument(
         "--env", default=DEFAULT_ENV, help="environment to open in the frame"
     )
     parser.add_argument(
@@ -227,31 +252,41 @@ class _NotebookClient(Visdom):
     post_timeout = (CONNECT_TIMEOUT, READ_TIMEOUT)
 
 
-def _client_for(server, port, env):
+def _client_for(server, port, env, base_url="/"):
     """The client for this address and environment, built once per kernel.
 
     Constructing it registers the environment, so the frame deep-links to one
     the dashboard knows. No incoming socket: this client only names the env.
 
     Cached to save the session reaper thread each ``Visdom`` starts, which a
-    notebook re-running the same cell all day would otherwise leak. A client
-    whose registration did not land is cached too -- the thread is there
-    either way -- but is asked to register again, so a ``%visdom`` typed
-    before the server was up does not frame a ``404`` for the session.
+    notebook re-running the same cell all day would otherwise leak. A cached
+    client registers its environment again on every reuse: the server creates
+    an env only when it is missing, so this costs one small POST, and it is
+    what keeps the frame from pointing at a ``404`` when the env was deleted
+    on the server, or when the first ``%visdom`` ran before the server was up.
     """
-    key = (server, port, env)
+    key = (server, port, base_url, env)
     client = _clients.get(key)
     if client is None:
         client = _NotebookClient(
             server=server,
             port=port,
+            base_url=base_url,
             env=env,
             use_incoming_socket=False,
         )
         _clients[key] = client
-    elif not client._env_registered:
+    else:
         client._register_env(env)
     return client
+
+
+def _release_clients():
+    """Stop every cached client's reaper thread and forget the clients."""
+    clients = list(_clients.values())
+    _clients.clear()
+    for client in clients:
+        client._stop_session_reaper()
 
 
 def visdom_magic(line=""):
@@ -269,7 +304,9 @@ def visdom_magic(line=""):
         return None
 
     server, port_in_url = _normalize_server(args.server)
-    client = _client_for(server, _resolve_port(port_in_url, args.port), args.env)
+    client = _client_for(
+        server, _resolve_port(port_in_url, args.port), args.env, args.base_url
+    )
     return client.show(height=args.height, width=args.width)
 
 
@@ -282,8 +319,10 @@ def unload_ipython_extension(ipython):
     """Unregister ``%visdom``. IPython calls this for ``%unload_ext``.
 
     Only this extension's own entry: whoever took the name over since
-    ``%load_ext`` keeps it.
+    ``%load_ext`` keeps it. The cached clients are released either way, so
+    their session reaper threads do not outlive the extension.
     """
+    _release_clients()
     manager = getattr(ipython, "magics_manager", None)
     if manager is None:
         return
