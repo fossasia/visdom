@@ -1028,12 +1028,12 @@ class CloseHandler(BaseHandler):
     async def post(self):
         # A blank body is not a close. Decoded as an empty object it would
         # name the default env and no window, which every close reads as
-        # "every pane", and the request would take them all with it. The check
-        # runs on the raw bytes: decoding here would raise on bodies that are
-        # not UTF-8 before the decoder below could turn them into a 400.
-        if not self.request.body.strip():
-            raise tornado.web.HTTPError(400, reason="request body must be valid JSON")
-        args = _decode_json_body(self.request.body)
+        # "every pane", and the request would take them all with it. The
+        # refusal is made where the body is decoded, so nothing can differ
+        # between the bodies the guard refuses and the ones the decoder reads.
+        args = _decode_json_body(
+            self.request.body, blank_body_reason="request body must be valid JSON"
+        )
         await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
@@ -1271,7 +1271,7 @@ class CompareHandler(BaseHandler):
                 return
 
 
-def _decode_json_body(body):
+def _decode_json_body(body, blank_body_reason=None):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
@@ -1280,10 +1280,20 @@ def _decode_json_body(body):
     error: without this check, malformed JSON or a bare list would surface as an
     unhandled exception and a 500 rather than a 400 naming what was wrong with
     the request.
+
+    ``blank_body_reason`` names the reason a blank body -- empty, or nothing
+    but whitespace once decoded, which is wider than what byte-wise whitespace
+    covers -- is refused instead of read as an empty object. The one route that
+    needs it is ``/close``, where an empty object names the default env and
+    every pane in it. Refusing the body here, where it is decoded, is what
+    keeps what the guard refuses from ever differing from what the decoder
+    would read.
     """
     try:
         text = tornado.escape.to_basestring(body).strip()
         if not text:
+            if blank_body_reason is not None:
+                raise tornado.web.HTTPError(400, reason=blank_body_reason)
             return {}
         args = tornado.escape.json_decode(text)
     except (ValueError, RecursionError) as error:

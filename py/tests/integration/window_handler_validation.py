@@ -93,9 +93,15 @@ class TestCloseValidation(VisdomHTTPTestCase):
         self.assertIn("request body must be valid JSON", resp.reason)
 
     def test_a_blank_body_is_not_a_close(self):
-        """Decoded as an empty object, a blank body would read as every pane."""
+        """Decoded as an empty object, a blank body would read as every pane.
+
+        U+00A0 included: it is blank as text but not as bytes, so a check on
+        the raw bytes alone would let it through to a close-all. The zero-width
+        space is the opposite: blank as neither, and refused as the invalid
+        JSON it is. Refusing the body where it is decoded closes both gaps.
+        """
         self._two_panes()
-        for body in (b"", "   ", "\n\t"):
+        for body in (b"", "   ", "\n\t", b"\xc2\xa0", "\u200b"):
             resp = post_raw(self, "/close", body)
             self.assertEqual(resp.code, 400)
             self.assertIn("request body must be valid JSON", resp.reason)
