@@ -2206,36 +2206,43 @@ class Visdom(object):
             quiet=True,
         )
 
+    @staticmethod
+    def _parse_json_reply(response):
+        """Parse a JSON text reply, returning None on non-string or invalid payloads."""
+        if not isinstance(response, (str, bytes, bytearray)):
+            return None
+        try:
+            return json.loads(response)
+        except ValueError:
+            return None
+
     def get_env_list(self):
         """
         This function returns a list of all of the env names that are currently
-        in the server.
+        in the server, or None if the request fails or returns an invalid reply.
         """
         if self.offline:
             return list(self.env_list)
-        else:
-            # `default_eid=False` matters here: `/env_state` answers with one
-            # env's windows when it is given an `eid`, and with the env list
-            # only when it is not.
-            return json.loads(
-                self._send({}, endpoint="env_state", quiet=True, default_eid=False)
-            )
+        # `default_eid=False` matters here: `/env_state` answers with one
+        # env's windows when it is given an `eid`, and with the env list
+        # only when it is not.
+        response = self._send({}, endpoint="env_state", quiet=True, default_eid=False)
+        parsed = self._parse_json_reply(response)
+        return parsed if isinstance(parsed, list) else None
 
     def get_env_state(self, env):
         """
         This function returns the state of a specific environment,
         containing all window data as a dict of {window_id: window_json}.
 
-        Returns None if the environment does not exist.
+        Returns None if the environment does not exist or the request fails.
         """
         assert isinstance(env, str), "env should be a string"
         if self.offline:
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
-        if response is False:
-            return None
-        parsed = json.loads(response)
-        if isinstance(parsed, dict) and "error" in parsed:
+        parsed = self._parse_json_reply(response)
+        if not isinstance(parsed, dict) or "error" in parsed:
             return None
         return parsed
 

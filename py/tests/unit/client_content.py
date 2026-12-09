@@ -787,6 +787,22 @@ def test_get_env_list_reads_local_state_when_offline(offline_client):
     assert offline_client.get_env_list() == ["cached"]
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        False,
+        None,
+        "",
+        "<html>Login</html>",
+        json.dumps({"error": "failed"}),
+        json.dumps("main"),
+    ],
+)
+def test_get_env_list_returns_none_on_failed_or_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_list() is None
+
+
 def test_get_env_state_returns_the_parsed_env(offline_client):
     with replies(offline_client, json.dumps({"jsons": {"w1": {}}})):
         assert offline_client.get_env_state("e1") == {"jsons": {"w1": {}}}
@@ -796,6 +812,21 @@ def test_get_env_state_returns_the_parsed_env(offline_client):
 def test_get_env_state_returns_none_when_the_env_is_missing(offline_client, reply):
     with replies(offline_client, reply):
         assert offline_client.get_env_state("ghost") is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        "",
+        "<html>Login</html>",
+        json.dumps(["main"]),
+        json.dumps(None),
+    ],
+)
+def test_get_env_state_returns_none_on_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_state("e1") is None
 
 
 def test_get_env_state_returns_none_when_offline(offline_client):
