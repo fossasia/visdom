@@ -934,19 +934,39 @@ def _column_legend_opts(opts):
     JSON serializable, so it is replaced by its ``tolist()`` in a copy of
     ``opts``; the caller's dict is left as it was. Byte-string labels, as in
     ``np.array([b"a", b"b"])``, are decoded to text since JSON has no bytes.
+    NumPy scalars that ``tolist()`` keeps, such as ``longdouble`` entries of
+    an object array, are turned into plain Python values.
     """
     if opts is None:
         return {}
     legend = opts.get("legend")
     if isndarray(legend):
-        legend = [
-            label.decode("utf-8", errors="replace")
-            if isinstance(label, bytes)
-            else label
-            for label in legend.tolist()
-        ]
+        legend = [_json_legend_label(label) for label in legend.tolist()]
         opts = dict(opts, legend=legend)
     return opts
+
+
+def _json_legend_label(label):
+    """Return ``label`` as a value JSON can carry.
+
+    ``item()`` hands back a NumPy scalar for extended precision types, so
+    those go through ``float``/``complex`` instead. One too large for a
+    double is kept as its text rather than collapsing to infinity.
+    """
+    if isinstance(label, bytes):
+        return label.decode("utf-8", errors="replace")
+    if isinstance(label, np.generic):
+        label = label.item()
+        if isinstance(label, np.complexfloating):
+            label = str(label)
+        elif isinstance(label, np.floating):
+            as_float = float(label)
+            if np.isfinite(label) and not np.isfinite(as_float):
+                return str(label)
+            label = as_float
+    if isinstance(label, complex):
+        return str(label)
+    return label
 
 
 def _trapz_area(y, x):

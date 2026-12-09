@@ -53,6 +53,34 @@ def test_byte_string_legend_is_sent_as_text(capture_send, method, legend):
 
 
 @pytest.mark.parametrize("method", PLOTS)
+def test_extended_precision_legend_is_sent_as_numbers(capture_send, method):
+    legend = np.array([np.longdouble(1), np.longdouble(2.5)], dtype=object)
+    sent = capture_send(
+        lambda v: getattr(v, method)(np.ones((3, 2)), opts={"legend": legend})
+    )
+
+    assert sent["payload"]["opts"]["legend"] == [1.0, 2.5]
+    assert [trace["name"] for trace in sent["payload"]["data"]] == [1.0, 2.5]
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max <= np.finfo(np.float64).max,
+    reason="longdouble is a double on this platform",
+)
+@pytest.mark.parametrize("method", PLOTS)
+def test_longdouble_beyond_double_range_is_kept_as_text(capture_send, method):
+    big = np.longdouble(10) ** 400
+    legend = np.array([big, np.longdouble(1)], dtype=object)
+    sent = capture_send(
+        lambda v: getattr(v, method)(np.ones((3, 2)), opts={"legend": legend})
+    )
+
+    assert sent["payload"]["opts"]["legend"] == [str(big), 1.0]
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.parametrize("method", PLOTS)
 def test_ndarray_legend_does_not_mutate_caller_opts(capture_send, method):
     legend = np.array(["a", "b"])
     opts = {"legend": legend}
