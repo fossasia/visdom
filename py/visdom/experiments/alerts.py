@@ -452,11 +452,7 @@ class Alert:
         The server keeps the full URL, which it needs to post after a reload;
         only the scheme and host are shown.
         """
-        data = self.to_dict()
-        if self.url:
-            parts = urlsplit(self.url)
-            data["url"] = "{0}://{1}".format(parts.scheme, parts.netloc)
-        return data
+        return public_rule(self.to_dict())
 
     @classmethod
     def from_dict(cls, data: dict) -> "Alert":
@@ -478,6 +474,33 @@ class Alert:
             best=data.get("best"),
             since_best=data.get("since_best", 0),
         )
+
+
+def public_url(url: Any) -> Any:
+    """``url`` cut to its scheme and host, the form an API response shows.
+
+    The port goes with the path and query, so what a read returns is exactly
+    the scheme and host the API describes. An IPv6 host keeps its brackets.
+    """
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if not parts.scheme or not host:
+        return None
+    if ":" in host:
+        host = "[{0}]".format(host)
+    return "{0}://{1}".format(parts.scheme, host)
+
+
+def public_rule(data: Any) -> Any:
+    """A copy of one stored rule dict with its webhook URL made public."""
+    if not isinstance(data, dict) or not data.get("url"):
+        return data
+    return dict(data, url=public_url(data["url"]))
 
 
 @dataclass(frozen=True)
