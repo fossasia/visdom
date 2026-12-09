@@ -29,7 +29,7 @@ import json
 import logging
 from urllib.parse import urlsplit
 
-from tornado.httpclient import AsyncHTTPClient, HTTPRequest
+from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 
 from visdom.utils.shared_utils import NanSafeEncoder
 
@@ -43,6 +43,80 @@ LOCAL_NAMES = ("localhost", "localhost.localdomain", "ip6-localhost")
 WEBHOOK_TIMEOUT = 10.0
 
 
+def redact_url(url):
+    """``url`` with only its scheme and host left, for logs and replies.
+
+    A Slack or Discord webhook carries its secret in the path, so anything
+    past the host is a credential: whoever reads it can post to that channel.
+    The port stays because it says which receiver was meant, and nothing
+    else does.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except (TypeError, ValueError):
+        return "<invalid url>"
+    if not parts.scheme or not host:
+        return "<invalid url>"
+    if ":" in host:
+        host = "[{0}]".format(host)
+    if port is not None:
+        host = "{0}:{1}".format(host, port)
+    return "{0}://{1}".format(parts.scheme, host)
+
+
+def _host_of(url):
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_slack(url):
+    host = _host_of(url)
+    return host == "hooks.slack.com" or host.endswith(".hooks.slack.com")
+
+
+def _is_discord(url):
+    host = _host_of(url)
+    if host not in ("discord.com", "discordapp.com") and not host.endswith(
+        (".discord.com", ".discordapp.com")
+    ):
+        return False
+    return urlsplit(url).path.startswith("/api/webhooks/")
+
+
+def webhook_body(url, payload):
+    """The body to post to ``url`` for an alert described by ``payload``.
+
+    Slack's incoming webhooks read the message from ``text`` and Discord's
+    from ``content``; neither shows anything for the generic payload, so a
+    rule pointed at either would post and produce no message at all. Those
+    two get the one field they read. Every other receiver gets the generic
+    payload unchanged, which carries the message as well as the numbers
+    behind it.
+    """
+    message = payload.get("message") or ""
+    if _is_slack(url):
+        return {"text": message}
+    if _is_discord(url):
+        # Discord refuses content over 2000 characters.
+        return {"content": message[:2000]}
+    return payload
+
+
+def _failure_reason(error):
+    """What went wrong with a delivery, without anything that names the url.
+
+    An exception's own text can quote the url it was raised for, so only its
+    status or its type is kept.
+    """
+    if isinstance(error, HTTPClientError):
+        return "HTTP {0}".format(error.code)
+    return type(error).__name__
+
+
 async def post_alert(url, payload):
     """POST ``payload`` to ``url`` as JSON; a failure is logged, never raised.
 
@@ -50,19 +124,26 @@ async def post_alert(url, payload):
     a receiver that is down or refuses the post cannot fail the request that
     logged it. Redirects are not followed: a redirect would send the payload
     to a destination the policy never looked at.
+
+    The log line names the receiver by scheme and host only, and the failure
+    by its status or type: the rest of the url is the webhook's secret.
     """
     request = HTTPRequest(
         url,
         method="POST",
-        body=json.dumps(payload, cls=NanSafeEncoder),
+        body=json.dumps(webhook_body(url, payload), cls=NanSafeEncoder),
         headers={"Content-Type": "application/json"},
         request_timeout=WEBHOOK_TIMEOUT,
         follow_redirects=False,
     )
     try:
         await AsyncHTTPClient().fetch(request)
-    except Exception:
-        logger.warning("could not deliver the webhook alert to %r", url, exc_info=True)
+    except Exception as error:
+        logger.warning(
+            "could not deliver the webhook alert to %s: %s",
+            redact_url(url),
+            _failure_reason(error),
+        )
 
 
 def _is_local_address(host):
@@ -82,8 +163,10 @@ def _is_local_address(host):
 
     A *name* that resolves to one of these is not caught here, because the
     resolution would be a blocking call on the event loop and the answer can
-    change between the check and the request anyway. The allowlist is what
-    actually bounds where this server posts; this is the floor under it.
+    change between the check and the request anyway. So a name on the
+    allowlist is posted to wherever it resolves, private or not, and
+    ``-allow_local_webhooks`` does not change that: the allowlist is what
+    actually bounds where this server posts, and this is the floor under it.
     """
     try:
         address = ipaddress.ip_address(host)
