@@ -54,3 +54,17 @@ def test_video_encodes_frames_with_odd_dimensions(capture_send, height, width):
     if height > 1 and width > 1:
         assert np.max(pixels[: height - 1, : width - 1]) <= 32
     assert np.min(pixels[-1, -1]) >= 223
+
+
+def test_video_pads_one_frame_at_a_time(capture_send, monkeypatch):
+    padded_shapes = []
+    real_pad = np.pad
+
+    def recording_pad(array, *args, **kwargs):
+        padded_shapes.append(np.shape(array))
+        return real_pad(array, *args, **kwargs)
+
+    monkeypatch.setattr(np, "pad", recording_pad)
+    tensor = np.zeros((3, 15, 15, 3), dtype=np.uint8)
+    capture_send(lambda client: client.video(tensor=tensor))
+    assert padded_shapes == [(15, 15, 3)] * 3
