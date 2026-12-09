@@ -742,6 +742,22 @@ class TestAWriteThatFails(AlertsTestCase):
 
         return self.io_loop.run_sync(race, timeout=20)
 
+    def test_a_fork_over_a_pending_rule_keeps_the_forked_rules(self):
+        # A set on main is still waiting on its save when a fork puts a copy
+        # of other in main's place. The fork's own save must write other's
+        # rules, not main's rules from before the set.
+        self.set_alert(metric="accuracy", condition="< 0.5", eid="main")
+        self.set_alert(metric="loss", condition="> 2.0", eid="other")
+
+        set_on_main, forked = self.race_a_held_save(
+            self.alert_request("speed", "> 1.0"),
+            ("/fork_env", {"prev_eid": "other", "eid": "main"}),
+        )
+
+        self.assertEqual(set_on_main.code, 200)
+        self.assertEqual(forked.code, 200)
+        self.assertEqual([r["key"] for r in self.stored_alerts("main")], ["loss"])
+
     @staticmethod
     def alert_request(metric, condition):
         return (

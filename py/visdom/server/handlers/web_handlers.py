@@ -1607,7 +1607,11 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
     # is written again once the change is safe.
     rewound = []
 
-    def rewind(copied):
+    def rewind(copied, source=None):
+        # Only a copy of this env: one a fork or a reload filed under the
+        # same id meanwhile has metadata of its own, not this.
+        if source is not None and source is not env:
+            return
         rewound.append(True)
         if had_metadata:
             copied[METADATA_KEY] = copy_json_data(previous_metadata)

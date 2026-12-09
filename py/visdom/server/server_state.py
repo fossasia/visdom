@@ -350,7 +350,7 @@ class ServerState:
             env = self.state.get(eid)
             snapshot = None if env is None else snapshot_env(env)
             if snapshot is not None:
-                rewind_provisional(self.provisional_metadata, eid, snapshot)
+                rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
