@@ -1026,6 +1026,11 @@ class CloseHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
+        # A blank body is not a close. Decoded as an empty object it would
+        # name the default env and no window, which every close reads as
+        # "every pane", and the request would take them all with it.
+        if not tornado.escape.to_basestring(self.request.body).strip():
+            raise tornado.web.HTTPError(400, reason="request body must be valid JSON")
         args = _decode_json_body(self.request.body)
         await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
@@ -1279,7 +1284,10 @@ def _decode_json_body(body):
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
+        # A body nested past the recursion limit is as unreadable as one that
+        # is not JSON at all; without the second catch it escaped the handler
+        # and reached the client as a 500.
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
@@ -1375,6 +1383,19 @@ class DataHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="invalid required field: data"
                 ) from error
+
+            # A pane is a mapping of its fields, and a whole-env write is a
+            # mapping of panes. Anything else decodes fine but corrupts
+            # ``jsons``, where every reader -- update, close, the frontend
+            # reload -- assumes each pane is a dict.
+            if win is None:
+                pane_shape = isinstance(data, Mapping) and all(
+                    isinstance(pane, Mapping) for pane in data.values()
+                )
+            else:
+                pane_shape = isinstance(data, Mapping)
+            if not pane_shape:
+                raise tornado.web.HTTPError(400, reason="invalid required field: data")
 
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}

@@ -18,6 +18,7 @@ the side-effect guarantees that come with the fix: a refused request closes
 nothing and creates no environment.
 """
 
+import json
 import unittest
 
 import pytest
@@ -90,6 +91,15 @@ class TestCloseValidation(VisdomHTTPTestCase):
         resp = post_raw(self, "/close", "{not json")
         self.assertEqual(resp.code, 400)
         self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_blank_body_is_not_a_close(self):
+        """Decoded as an empty object, a blank body would read as every pane."""
+        self._two_panes()
+        for body in (b"", "   ", "\n\t"):
+            resp = post_raw(self, "/close", body)
+            self.assertEqual(resp.code, 400)
+            self.assertIn("request body must be valid JSON", resp.reason)
+        self.assertEqual(set(self.panes()), {"w1", "w2"})
 
     def test_a_body_that_is_not_an_object_is_a_bad_request(self):
         resp = post_raw(self, "/close", "[1, 2, 3]")
@@ -172,10 +182,51 @@ class TestWinDataValidation(VisdomHTTPTestCase):
             self.assertIn("invalid required field: data", resp.reason)
             self.assertNotIn("never_seen", self._app.state)
 
+    def test_writing_pane_data_that_is_not_an_object_creates_no_environment(self):
+        """``"null"`` decodes fine but corrupts ``jsons`` for every later read."""
+        for data in ("null", "[1]", "5", '"text"'):
+            resp = self.post_json(
+                "/win_data", {"eid": "never_seen", "win": "w1", "data": data}
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("invalid required field: data", resp.reason)
+            self.assertNotIn("never_seen", self._app.state)
+
+    def test_a_whole_env_write_of_anything_but_panes_is_a_bad_request(self):
+        for data in ("null", "[1]", "5", '{"w1": 5}'):
+            resp = self.post_json(
+                "/win_data", {"eid": "never_seen", "win": None, "data": data}
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("invalid required field: data", resp.reason)
+            self.assertNotIn("never_seen", self._app.state)
+
+    def test_a_whole_env_write_of_panes_still_lands(self):
+        panes = {
+            "w1": {"content": "one", "id": "w1"},
+            "w2": {"content": "two", "id": "w2"},
+        }
+        resp = self.post_json(
+            "/win_data", {"eid": "main", "win": None, "data": json.dumps(panes)}
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.get_win_data()["w1"]["content"], "one")
+
     def test_the_reads_the_client_actually_sends_still_answer(self):
         win = self.create_text_window(content="intact")
         self.assertEqual(self.get_win_data(win)["content"], "intact")
         self.assertEqual(len(self.get_win_data()), 1)
+
+
+class TestDeeplyNestedBodies(VisdomHTTPTestCase):
+    """A body nested past the recursion limit is bad JSON, not a crash."""
+
+    def test_every_window_route_answers_400_not_500(self):
+        body = "[" * 100000 + "]" * 100000
+        for path in ("/win_exists", "/close", "/win_data"):
+            resp = post_raw(self, path, body)
+            self.assertEqual(resp.code, 400)
+            self.assertIn("request body must be valid JSON", resp.reason)
 
 
 class TestValidationLeavesNoDamage(VisdomHTTPTestCase):
