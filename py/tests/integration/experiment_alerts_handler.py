@@ -650,9 +650,7 @@ class TestAWriteThatFails(AlertsTestCase):
         retried = self.log_metric(2.5, step=1)
 
         self.assertEqual(retried.code, 200)
-        self.assertEqual(
-            self.notifications(sub), ["main: loss is 2.5, > 2 at step 1"]
-        )
+        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2 at step 1"])
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
         # the observation the failed request appended must not survive it, or
         # the retry would store the same observation twice
