@@ -1604,7 +1604,7 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
     # writes the metadata as it was before. The snapshot for this save is taken
     # as it is queued, before the rewind is registered, so it alone carries
     # the change. A save that was rewound may land after this one, so the env
-    # is marked dirty once the change is safe, and the next save rewrites it.
+    # is written again once the change is safe.
     rewound = []
 
     def rewind(copied):
@@ -1636,8 +1636,18 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
     finally:
         if provisional.get(eid) is rewind:
             del provisional[eid]
+    # A save that left the change out was queued while this one was in
+    # flight, so the single storage worker may have written it after this one
+    # and put the old metadata back on disk. Write the env once more, now that
+    # the change is committed, rather than leaving it to an autosave that may
+    # be turned off; the worker runs it after anything queued before it.
     if rewound and handler.state.get(eid) is env:
-        handler.mark_dirty(eid)
+        try:
+            await save_env_off_loop(handler, eid)
+        except Exception:
+            # The change itself was saved and is answered for; only the
+            # rewrite failed, and a failed save marks the env dirty itself.
+            logging.exception("could not rewrite %s after its metadata", eid)
     return experiment, is_new_env
 
 

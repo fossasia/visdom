@@ -128,15 +128,19 @@ def full_save_during(monkeypatch, handler, outcome):
         return None
 
     async def save(_handler, _eid):
-        taken.update(
-            snapshot_state(handler.state, handler.server_state.provisional_metadata)
+        snapshot = snapshot_state(
+            handler.state, handler.server_state.provisional_metadata
         )
-        if outcome is not None:
-            raise outcome
+        handler.saved.append(snapshot["main"][METADATA_KEY])
+        if not taken:
+            taken.update(snapshot)
+            if outcome is not None:
+                raise outcome
 
     monkeypatch.setattr(web_handlers, "ensure_env_present", ensure)
     monkeypatch.setattr(web_handlers, "save_env_off_loop", save)
     handler.state["main"][METADATA_KEY] = "before"
+    handler.saved = []
     return taken
 
 
@@ -168,5 +172,23 @@ def test_a_metadata_save_that_succeeds_is_queued_again_after_a_rewound_one(
 
     assert taken["main"][METADATA_KEY] == "before"
     assert handler.state["main"][METADATA_KEY] == "A"
-    assert handler.marked == ["main"]
+    # The save that left "A" out may have landed after the one that wrote it,
+    # so the env is written once more with the committed metadata -- without
+    # relying on an autosave, which may be off.
+    assert handler.saved == ["before", "A"]
+    assert handler.marked == []
     assert handler.server_state.provisional_metadata == {}
+
+
+def test_a_failed_metadata_save_is_not_written_again(monkeypatch, tmp_path):
+    handler = make_handler(tmp_path)
+    full_save_during(monkeypatch, handler, OSError("disk full"))
+
+    with pytest.raises(OSError):
+        run(
+            web_handlers._write_experiment_metadata(
+                handler, "main", setter(handler, "rejected")
+            )
+        )
+
+    assert handler.saved == ["before"]
