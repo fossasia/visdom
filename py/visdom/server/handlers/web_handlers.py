@@ -1604,7 +1604,7 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
     # writes the metadata as it was before. The snapshot for this save is taken
     # as it is queued, before the rewind is registered, so it alone carries
     # the change. A save that was rewound may land after this one, so the env
-    # is marked dirty once the change is safe, and the next save rewrites it.
+    # is written again once the change is safe.
     rewound = []
 
     def rewind(copied):
@@ -1636,8 +1636,18 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
     finally:
         if provisional.get(eid) is rewind:
             del provisional[eid]
+    # A save that left the change out was queued while this one was in
+    # flight, so the single storage worker may have written it after this one
+    # and put the old metadata back on disk. Write the env once more, now that
+    # the change is committed, rather than leaving it to an autosave that may
+    # be turned off; the worker runs it after anything queued before it.
     if rewound and handler.state.get(eid) is env:
-        handler.mark_dirty(eid)
+        try:
+            await save_env_off_loop(handler, eid)
+        except Exception:
+            # The change itself was saved and is answered for; only the
+            # rewrite failed, and a failed save marks the env dirty itself.
+            logging.exception("could not rewrite %s after its metadata", eid)
     return experiment, is_new_env
 
 
@@ -2371,6 +2381,38 @@ class AlertsHandler(BaseHandler):
             "url",
         }
     )
+
+    # The actions that only read. Named apart from ``VALID_ACTIONS`` because
+    # ``prepare`` has to tell a read from a write before the handler runs.
+    READ_ACTIONS = ("get",)
+
+    def body_writes(self):
+        """Whether this POST changes anything, which is its ``action`` and nothing else.
+
+        The endpoint is in ``WRITE_ENDPOINTS`` because two of its three actions
+        write, which is what denies a viewer and a workspace that is out of
+        storage the rules they must not change. Read off the path alone that
+        also denies them ``action: get`` -- the read this very handler answers
+        over GET, for the same caller, from the same state. A viewer reading the
+        rules on a run they are watching is the whole point of their role.
+
+        The body is decoded the same way :meth:`post` decodes it, and a body
+        that cannot be decoded is treated as a write: ``post`` is about to
+        refuse it with a 400, and a request nobody can read is not one to
+        exempt from the role check on the strength of a guess. An action that
+        is not one of :data:`READ_ACTIONS` -- including an unknown one -- is a
+        write for the same reason.
+
+        ``clear`` stays a write even though it only removes: it queues a write
+        of the environment exactly as ``set`` does, and twenty bounded rules
+        are not what fills a workspace, so there is nothing here to match the
+        exemption ``close`` and ``delete_env`` have from ``FILL_ENDPOINTS``.
+        """
+        try:
+            args = _decode_json_body(self.request.body)
+        except tornado.web.HTTPError:
+            return True
+        return args.get("action", "get") not in AlertsHandler.READ_ACTIONS
 
     @staticmethod
     def _as_list(alerts):
