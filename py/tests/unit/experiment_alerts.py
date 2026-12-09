@@ -36,7 +36,6 @@ from visdom.experiments.alerts import (
     describe,
     evaluate,
     GOAL_MAX,
-    MAX_KEY_LENGTH,
     observe,
     parse_condition,
 )
@@ -637,7 +636,8 @@ class TestDescribe:
         feed(alert, [0.91])
         message = describe(AlertEvent(alert, 0.9, 30, since_best=10), env_id="run-7")
         assert message == (
-            "run-7: acc has not improved in 10 observations (best 0.91) at step 30"
+            "run-7: acc is 0.9 and has not improved in 10 observations "
+            "(best 0.91) at step 30"
         )
 
     def test_a_stall_message_names_the_best_at_the_time_it_fired(self):
@@ -648,7 +648,8 @@ class TestDescribe:
         evaluate(experiment, [("acc", 0.90)], step=1)
         fired = evaluate(experiment, [("acc", 0.80), ("acc", 0.95)], step=2)
         assert describe(fired[0], env_id="run-7") == (
-            "run-7: acc has not improved in 1 observations (best 0.9) at step 2"
+            "run-7: acc is 0.8 and has not improved in 1 observations "
+            "(best 0.9) at step 2"
         )
 
     def test_a_message_keeps_the_precision_that_made_the_rule_fire(self):
@@ -673,7 +674,7 @@ class TestDescribe:
         alert = build_alert("count", "stalled", patience=1, goal=GOAL_MAX)
         feed(alert, [9007199254740993])
         assert describe(AlertEvent(alert, 9007199254740992, 2, since_best=1)) == (
-            "count has not improved in 1 observations "
+            "count is 9007199254740992 and has not improved in 1 observations "
             "(best 9007199254740993) at step 2"
         )
 
@@ -739,7 +740,7 @@ class TestStallCountIsWhatWasCounted:
         assert len(fired) == 1
         assert fired[0].since_best == 2 + 3 - 1
         assert describe(fired[0], env_id="run-7") == (
-            "run-7: loss has not improved in 4 observations (best 1.0)"
+            "run-7: loss is 1.0 and has not improved in 4 observations " "(best 1.0)"
         )
 
     def test_the_event_keeps_the_count_it_fired_with(self):
@@ -833,14 +834,26 @@ class TestStoredRecordIsRefusedAsAValueError:
             Alert.from_dict(data)
 
 
-class TestMetricNameIsBounded:
-    def test_a_name_at_the_limit_is_kept(self):
-        key = "k" * MAX_KEY_LENGTH
-        assert build_alert(key, "nan").key == key
+class TestMetricNameMatchesTheLogger:
+    def test_a_name_the_logger_accepts_can_be_watched(self):
+        # The logger stores any metric name, so a rule must accept one longer
+        # than the tag limit, and it must survive the stored record.
+        key = "validation/" + "k" * 42
+        assert len(key) == 53
+        experiment = Experiment(env_id="run-7")
+        experiment.add_metric(key, 1.0)
+        rule = build_alert(key, "nan")
+        assert Alert.from_dict(json.loads(json.dumps(rule.to_dict()))).key == key
+        assert experiment.latest_metric(key).key == key
 
-    def test_a_name_past_the_limit_is_refused(self):
-        with pytest.raises(ValueError):
-            build_alert("k" * (MAX_KEY_LENGTH + 1), "nan")
+    def test_a_stall_message_names_the_value_that_fired_it(self):
+        rule = build_alert("loss", "stalled", patience=1)
+        evaluate(Record(rule), [("loss", 0.5)], step=1)
+        fired = evaluate(Record(rule), [("loss", 0.75)], step=2)
+        assert describe(fired[0]) == (
+            "loss is 0.75 and has not improved in 1 observations "
+            "(best 0.5) at step 2"
+        )
 
 
 class TestConditionRejectionsSayWhatToWriteInstead:

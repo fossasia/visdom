@@ -48,7 +48,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
-from visdom.experiments.tags import MAX_TAG_LENGTH
 
 CONDITION_GT = ">"
 CONDITION_LT = "<"
@@ -77,9 +76,6 @@ DEFAULT_GOAL = GOAL_MIN
 # same ceiling the tag mapping uses.
 MAX_ALERTS_PER_ENV = 20
 MAX_MESSAGE_LENGTH = 200
-# A metric name lands in the environment JSON with the rule that names it, so
-# it is bounded the way a tag name is, for the same reason.
-MAX_KEY_LENGTH = MAX_TAG_LENGTH
 
 # ``==`` on two floats is exact, which is the right answer for the integral
 # and interned values a threshold is actually written against (``== 0``) and
@@ -421,10 +417,8 @@ class Alert:
         # reader compares keys exactly, so a trimmed one would never match.
         if not isinstance(self.key, str) or not self.key.strip():
             raise ValueError("an alert needs the name of the metric to watch")
-        if len(self.key) > MAX_KEY_LENGTH:
-            raise ValueError(
-                "a metric name is limited to {0} characters".format(MAX_KEY_LENGTH)
-            )
+        # No length limit of its own: a rule has to be able to watch any
+        # metric the logger accepted, and the logger takes any name.
 
         if self.condition not in VALID_CONDITIONS:
             raise ValueError(
@@ -795,9 +789,12 @@ def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
         return "{0}{1} is {2}{3}".format(where, alert.key, arrived, at)
 
     if alert.condition == CONDITION_STALLED:
+        # The value that fired the rule leads, as it does for a threshold:
+        # "has not improved" says nothing about where the metric now sits.
+        now = "" if event.value is None else " is {0} and".format(_written(event.value))
         best = "" if event.best is None else " (best {0})".format(_written(event.best))
-        return "{0}{1} has not improved in {2} observations{3}{4}".format(
-            where, alert.key, event.since_best, best, at
+        return "{0}{1}{2} has not improved in {3} observations{4}{5}".format(
+            where, alert.key, now, event.since_best, best, at
         )
 
     held = (
