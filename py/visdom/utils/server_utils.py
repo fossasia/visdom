@@ -244,20 +244,39 @@ def snapshot_env(env):
     return copy_json_data(dict(env))
 
 
-def snapshot_envs(state, eids):
-    """Deep-copy the named envs, dropping the unknown and the still-cold ones."""
+def rewind_provisional(provisional, eid, copied):
+    """Take an uncommitted metadata change of ``eid`` back out of ``copied``.
+
+    ``provisional`` maps an env id to the rewind of a metadata write that is
+    still waiting on its own save. Until that save succeeds the change may yet
+    be rolled back, so a copy taken by any other save -- the autosave, a manual
+    save, a full ``save_all`` -- must not carry it to disk: a failed write would
+    otherwise still reach the file and come back after a restart.
+    """
+    rewind = provisional.get(eid) if provisional else None
+    if rewind is not None and copied is not None:
+        rewind(copied)
+    return copied
+
+
+def snapshot_envs(state, eids, provisional=None):
+    """Deep-copy the named envs, dropping the unknown and the still-cold ones.
+
+    Metadata changes listed in ``provisional`` are left out of the copies; see
+    :func:`rewind_provisional`.
+    """
     snapshot = {}
     for eid in eids:
         env = state.get(eid)
         copied = None if env is None else snapshot_env(env)
         if copied is not None:
-            snapshot[eid] = copied
+            snapshot[eid] = rewind_provisional(provisional, eid, copied)
     return snapshot
 
 
-def snapshot_state(state):
+def snapshot_state(state, provisional=None):
     """Deep-copy every materialised env, dropping the ones still cold."""
-    return snapshot_envs(state, list(state))
+    return snapshot_envs(state, list(state), provisional)
 
 
 def run_on_storage_executor(handler, func, *args):
@@ -272,6 +291,7 @@ def save_env_off_loop(handler, eid):
     snapshot = snapshot_env(handler.state[eid])
     if snapshot is None:
         return None
+    rewind_provisional(getattr(handler, "provisional_metadata", None), eid, snapshot)
     return run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
 
 
@@ -284,16 +304,18 @@ def save_envs_off_loop(handler, eids):
     save ran inline.
     """
     eids = list(eids)
-    return run_on_storage_executor(
-        handler, handler.storage.save_envs, snapshot_envs(handler.state, eids), eids
+    snapshots = snapshot_envs(
+        handler.state, eids, getattr(handler, "provisional_metadata", None)
     )
+    return run_on_storage_executor(handler, handler.storage.save_envs, snapshots, eids)
 
 
 def save_all_off_loop(handler):
     """Persist every materialised env off the loop."""
-    return run_on_storage_executor(
-        handler, handler.storage.save_all, snapshot_state(handler.state)
+    snapshots = snapshot_state(
+        handler.state, getattr(handler, "provisional_metadata", None)
     )
+    return run_on_storage_executor(handler, handler.storage.save_all, snapshots)
 
 
 def load_env_off_loop(handler, eid):

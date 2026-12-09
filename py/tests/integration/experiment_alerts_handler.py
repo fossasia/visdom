@@ -572,11 +572,16 @@ class TestAWriteThatFails(AlertsTestCase):
         self.breaking = None
         real_save = self.spy.save_env
 
+        self.holding = None
+
         def save_env(eid, env_data):
             if self.breaking is not None:
                 breaking, self.breaking = self.breaking, None
                 breaking()
                 raise OSError("no space left on device")
+            if self.holding is not None:
+                holding, self.holding = self.holding, None
+                holding()
             return real_save(eid, env_data)
 
         self.spy.save_env = save_env
@@ -648,13 +653,19 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(self.live_alerts(), ["loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
 
-    def race_a_failing_save(self, first, second):
+    def race_a_held_save(self, first, second, *later):
+        """As :meth:`race_a_failing_save`, but ``first``'s save then succeeds."""
+        return self.race_a_failing_save(first, second, *later, fail=False)
+
+    def race_a_failing_save(self, first, second, *later, fail=True):
         """Send ``first`` with its save failing, and ``second`` while it is held.
 
         Both go through the HTTP handler. ``first`` is held inside its save on
         the storage worker until ``second`` has been sent, and only then made
         to fail, so ``second`` is a real request arriving while ``first`` is
-        off the loop waiting on its write. Answers with both responses.
+        off the loop waiting on its write. Any ``later`` requests are sent
+        after ``second``, one at a time and in order, while the first is still
+        held. Answers with every response, in the order the requests went.
         """
         entered = threading.Event()
         release = threading.Event()
@@ -663,7 +674,10 @@ class TestAWriteThatFails(AlertsTestCase):
             entered.set()
             release.wait(10)
 
-        self.break_next_save(during=hold)
+        if fail:
+            self.break_next_save(during=hold)
+        else:
+            self.holding = hold
 
         def send(path, body):
             return self.http_client.fetch(
@@ -681,12 +695,15 @@ class TestAWriteThatFails(AlertsTestCase):
                     break
                 await asyncio.sleep(0.01)
             self.assertTrue(entered.is_set(), "the first save never started")
-            pending_second = send(*second)
-            # give the second request time to reach the handler before the
-            # first save is let go
-            await asyncio.sleep(0.1)
+            pending = [pending_first]
+            for request in (second,) + later:
+                pending.append(send(*request))
+                # give each request time to reach the handler, and queue
+                # behind the ones before it, before the next goes or the
+                # first save is let go
+                await asyncio.sleep(0.1)
             release.set()
-            return await pending_first, await pending_second
+            return tuple([await response for response in pending])
 
         return self.io_loop.run_sync(race, timeout=20)
 
@@ -728,6 +745,110 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(retried.code, 200)
         self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2.0"])
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+
+    @staticmethod
+    def clear_request(metric):
+        return (
+            "/experiments/alerts",
+            {"action": "clear", "eid": "main", "metric": metric},
+        )
+
+    @staticmethod
+    def metric_request(value):
+        return (
+            "/experiments/log",
+            {"action": "metrics", "eid": "main", "metrics": {"loss": value}},
+        )
+
+    def test_a_failed_clear_then_a_set_and_a_clear_leave_the_rule_gone(self):
+        self.set_alert(metric="loss", condition="> 2.0")
+
+        failed, set_again, cleared = self.race_a_failing_save(
+            self.clear_request("loss"),
+            self.alert_request("loss", "> 2.0"),
+            self.clear_request("loss"),
+        )
+
+        # The last write to succeed was the clear, so the rule is gone from the
+        # live list exactly as it is gone from disk.
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(set_again.code, 200)
+        self.assertEqual(cleared.code, 200)
+        self.assertEqual(self.live_alerts(), [])
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_a_failed_set_then_a_clear_and_a_set_leave_the_rule_live(self):
+        failed, cleared, set_again = self.race_a_failing_save(
+            self.alert_request("loss", "> 2.0"),
+            self.clear_request("loss"),
+            self.alert_request("loss", "> 2.0"),
+        )
+
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(cleared.code, 200)
+        self.assertEqual(set_again.code, 200)
+        self.assertEqual(self.live_alerts(), ["loss"])
+        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
+
+    def test_two_firing_metrics_with_the_first_save_failing_notify_once(self):
+        sub = self.subscribe()
+        self.set_alert(metric="loss", condition="> 2.0")
+
+        failed, committed = self.race_a_failing_save(
+            self.metric_request(2.5), self.metric_request(2.6)
+        )
+
+        # The failed write's firing is rolled back, so the one that committed
+        # is the second, and it is the one the subscriber hears about.
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(committed.code, 200)
+        self.assertEqual(self.notifications(sub), ["main: loss is 2.6, > 2.0"])
+        self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+
+    def test_two_firing_metrics_with_the_second_save_failing_notify_once(self):
+        sub = self.subscribe()
+        self.set_alert(metric="loss", condition="> 2.0")
+
+        committed = self.log_metric(2.5)
+        self.break_next_save()
+        failed = self.log_metric(2.6)
+
+        # The first firing is committed and notified; the second observation
+        # only continues the streak, and its failed save changes nothing.
+        self.assertEqual(committed.code, 200)
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2.0"])
+        self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+
+    @staticmethod
+    def manual_save_request():
+        return ("/save", {"data": ["main"]})
+
+    def test_a_manual_save_during_a_failed_set_does_not_persist_the_rule(self):
+        failed, saved = self.race_a_failing_save(
+            self.alert_request("loss", "> 2.0"), self.manual_save_request()
+        )
+
+        # The set was answered with a 500, so the rule must not come back
+        # after a restart through the save that overlapped it.
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(saved.code, 200)
+        self.assertEqual(self.live_alerts(), [])
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_a_manual_save_during_a_successful_set_keeps_the_rule(self):
+        answered, saved = self.race_a_held_save(
+            self.alert_request("loss", "> 2.0"), self.manual_save_request()
+        )
+
+        # Both were answered with a 200. The manual save was queued while the
+        # set was uncommitted, so it wrote the rules as they were before it and
+        # landed after the set; the rule must still be on disk once both are
+        # done, without waiting on an autosave.
+        self.assertEqual(answered.code, 200)
+        self.assertEqual(saved.code, 200)
+        self.assertEqual(self.live_alerts(), ["loss"])
+        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
 
     def test_a_failed_rule_is_not_left_live_by_one_set_meanwhile(self):
         self.set_alert(metric="loss", condition="> 2.0")
