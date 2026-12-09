@@ -42,6 +42,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     ensure_env_present,
+    hold_envs,
     check_readonly_message,
     reject_readonly,
     extract_eid,
@@ -64,6 +65,8 @@ from visdom.utils.server_utils import (
     forget_closed_panes,
     notify,
     LazyEnvData,
+    check_max_points,
+    trim_plot_points,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
@@ -324,6 +327,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
+        check_max_points(args.get("opts") or {})
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(
@@ -344,6 +348,7 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
+            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -397,6 +402,7 @@ class UpdateHandler(BaseHandler):
         # a version on a patch that carries no change and rerolls ``contentID``
         # to make the frontend redraw the pane it already has. Leave both alone
         # and hand back an empty patch, which ``wrap_func`` declines to send.
+        trim_plot_points(p)
         if p == old_p:
             return p, []
 
@@ -970,7 +976,8 @@ class CloseHandler(BaseHandler):
         panes = [(key, p_data) for key, p_data in closed if p_data is not None]
         if panes:
             try:
-                await push_deleted_many_off_loop(handler, eid, panes)
+                with hold_envs(handler, [eid]):
+                    await push_deleted_many_off_loop(handler, eid, panes)
             except BaseException:
                 # ``BaseException`` because a cancelled request loses the panes
                 # exactly as a failed write does: the await is where the close
@@ -1120,9 +1127,8 @@ class ForkEnvHandler(BaseHandler):
         # env it was forked from held. The copy also carries the source env's
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
-        source = handler.state[prev_eid]
-        await ensure_env_loaded(handler, prev_eid)
-        if handler.state.get(prev_eid) is not source:
+        source = await ensure_env_loaded(handler, prev_eid)
+        if source is None:
             # the source was deleted while it was being read off the worker,
             # so answer as though it had never been there -- indexing it here
             # would raise, and forking whatever replaced it is not what was
@@ -1168,7 +1174,8 @@ class EnvHandler(BaseHandler):
             if sid in self.subs:
                 eid = escape_eid(args)
                 try:
-                    undo_count = await warm_env(self, eid)
+                    with hold_envs(self, [eid]):
+                        undo_count = await warm_env(self, eid)
                     load_env(
                         self.state,
                         eid,
@@ -1244,16 +1251,17 @@ class CompareHandler(BaseHandler):
                 # comparison reads every named env in full, and reads it from
                 # state -- so each one is brought into memory here, where the
                 # read costs a worker thread rather than the loop.
-                for eid in eids:
-                    await ensure_env_present(self, eid)
-                compare_envs(
-                    self.state,
-                    eids,
-                    self.subs[sid],
-                    self.storage,
-                    show_all=show_all,
-                    warmed=True,
-                )
+                with hold_envs(self, eids):
+                    for eid in eids:
+                        await ensure_env_present(self, eid)
+                    compare_envs(
+                        self.state,
+                        eids,
+                        self.subs[sid],
+                        self.storage,
+                        show_all=show_all,
+                        warmed=True,
+                    )
             except ValueError:
                 notify(
                     self,
@@ -1345,10 +1353,12 @@ class DataHandler(BaseHandler):
                 if "win" in args and args["win"] is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
                     return
+                # Keep eid out of reason: status reason must be ASCII-safe,
+                # and eids are free-form unicode
                 raise tornado.web.HTTPError(
-                    404, reason=f"environment '{eid}' not found"
+                    404,
+                    reason="environment not found",
                 )
-
             if "win" in args and args["win"] is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
@@ -1548,7 +1558,27 @@ def _alert_state_of(env):
     return [dict(rule) if isinstance(rule, dict) else rule for rule in alerts]
 
 
-def _restore_alert_state(env, before, after):
+def _metric_count_of(env):
+    """How many observations ``env``'s record holds.
+
+    Metrics are only ever appended, so this count is all it takes to take a
+    request's observations back out again.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return 0
+    metrics = blob.get("metrics")
+    return len(metrics) if isinstance(metrics, list) else 0
+
+
+def _drop_metrics_after(blob, count):
+    """Cut ``blob``'s metric history back to its first ``count`` observations."""
+    metrics = blob.get("metrics")
+    if isinstance(metrics, list) and len(metrics) > count:
+        blob["metrics"] = metrics[:count]
+
+
+def _restore_alert_state(env, before, after, metric_count):
     """Put ``before`` back on ``env``'s record, after a write of it failed.
 
     The fold runs on the loop and the write of what it produced runs off it, so
@@ -1561,6 +1591,10 @@ def _restore_alert_state(env, before, after):
     request set is taken back out the same way, so a write answered with a 500
     never leaves its rule live for the next GET to read or the next write to
     persist.
+
+    The observations the request appended are taken out with them. Left in,
+    they would reach disk with the next save next to rules that never counted
+    them, and a retry would log them a second time.
 
     Every metadata write of one environment holds that environment's
     :func:`_metadata_write_lock` from before ``before`` is read until the save
@@ -1578,6 +1612,7 @@ def _restore_alert_state(env, before, after):
     if not isinstance(live, list) or live != after:
         return
     blob["alerts"] = before
+    _drop_metrics_after(blob, metric_count)
 
 
 # One lock per environment for the metadata writes, keyed by the state mapping
@@ -1645,6 +1680,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         # read before the change, so a failed write has something to put back
         alerts_before = _alert_state_of(env)
+        metrics_before = _metric_count_of(env)
 
         # the env is handed over directly rather than through ``state.get``: it
         # has just been materialised, and a store that went looking for it
@@ -1673,11 +1709,16 @@ async def _write_experiment_metadata(handler, eid, mutate):
         # registered, so it alone carries the change.
         rewound = []
 
-        def rewind(copied):
+        def rewind(copied, source=None):
+            # Only a copy of this env: one a fork or a reload filed under the
+            # same id meanwhile has rules of its own, not these.
+            if source is not None and source is not env:
+                return
             blob = copied.get(METADATA_KEY)
             if isinstance(blob, dict):
                 rewound.append(True)
                 blob["alerts"] = copy_json_data(alerts_before)
+                _drop_metrics_after(blob, metrics_before)
 
         provisional = getattr(handler, "provisional_metadata", None)
         saving = save_env_off_loop(handler, eid)
@@ -1686,7 +1727,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
         try:
             await saving
         except Exception:
-            _restore_alert_state(env, alerts_before, alerts_after)
+            _restore_alert_state(env, alerts_before, alerts_after, metrics_before)
             raise
         finally:
             if provisional is not None and provisional.get(eid) is rewind:
@@ -2454,8 +2495,14 @@ class AlertsHandler(BaseHandler):
 
     @staticmethod
     async def _write_alerts(handler, eid):
-        """Answer with ``eid``'s rules, reading no environment it need not."""
-        experiment = await _read_one_experiment(handler, eid)
+        """Answer with ``eid``'s rules, reading no environment it need not.
+
+        A write still waiting on its save may yet be rolled back, so the read
+        waits its turn behind it and answers only with rules that committed.
+        With nothing in flight the lock is free and costs nothing.
+        """
+        async with _metadata_write_lock(handler, eid):
+            experiment = await _read_one_experiment(handler, eid)
         alerts = [] if experiment is None else experiment.get_alerts()
         handler.write_json(AlertsHandler._as_list(alerts))
 
