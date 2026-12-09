@@ -1028,8 +1028,10 @@ class CloseHandler(BaseHandler):
     async def post(self):
         # A blank body is not a close. Decoded as an empty object it would
         # name the default env and no window, which every close reads as
-        # "every pane", and the request would take them all with it.
-        if not tornado.escape.to_basestring(self.request.body).strip():
+        # "every pane", and the request would take them all with it. The check
+        # runs on the raw bytes: decoding here would raise on bodies that are
+        # not UTF-8 before the decoder below could turn them into a 400.
+        if not self.request.body.strip():
             raise tornado.web.HTTPError(400, reason="request body must be valid JSON")
         args = _decode_json_body(self.request.body)
         await ensure_env_loaded(self, _validated_eid(args))

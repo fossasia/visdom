@@ -101,6 +101,15 @@ class TestCloseValidation(VisdomHTTPTestCase):
             self.assertIn("request body must be valid JSON", resp.reason)
         self.assertEqual(set(self.panes()), {"w1", "w2"})
 
+    def test_a_body_that_is_not_utf8_is_a_bad_request(self):
+        """The blank check runs on the raw bytes, so bytes that cannot be
+        decoded reach the shared decoder, which answers for them."""
+        self._two_panes()
+        resp = post_raw(self, "/close", b"\xff\xfe")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
+        self.assertEqual(set(self.panes()), {"w1", "w2"})
+
     def test_a_body_that_is_not_an_object_is_a_bad_request(self):
         resp = post_raw(self, "/close", "[1, 2, 3]")
         self.assertEqual(resp.code, 400)
