@@ -118,7 +118,7 @@ Callbacks are called on property value update:
 vis.audio(tensor=None, audiofile=None, win=None, env=None, opts=None)
 ```
 
-This function plays audio. It takes as input the filename of the audio file or an `N` tensor containing the waveform (use an `Nx2` matrix for stereo audio). The `(channels, N)` layout that torchaudio and librosa return (`1xN` or `2xN`) is accepted too.
+This function plays audio. It takes as input the filename or `pathlib.Path` of the audio file (`audiofile` accepts string or `os.PathLike`) or an `N` tensor containing the waveform (use an `Nx2` matrix for stereo audio). The `(channels, N)` layout that torchaudio and librosa return (`1xN` or `2xN`) is accepted too.
 
 ```python
 # From a file
@@ -135,7 +135,7 @@ vis.audio(waveform, opts=dict(sample_frequency=44100))
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.sample_frequency` | `44100` | Sample frequency (`integer` > 0) |
+| `opts.sample_frequency` | `44100` | Sample frequency of a `tensor` (`integer` > 0; a whole-number float such as `16e3` is accepted). An `audiofile` plays at its own rate, so the value is passed through unchecked. |
 
 :::note
 Visdom uses scipy to convert tensor inputs to wave files. Some versions of Chrome are known not to play these wave files (Firefox and Safari work fine).
@@ -147,7 +147,7 @@ Visdom uses scipy to convert tensor inputs to wave files. Some versions of Chrom
 vis.video(tensor=None, dim="LxHxWxC", videofile=None, win=None, env=None, opts=None)
 ```
 
-This function plays a video. It takes as input the filename of the video `videofile` or a `LxHxWxC`-sized `tensor` containing all the frames of the video as input.
+This function plays a video. It takes as input the filename or `pathlib.Path` of the video `videofile` (`videofile` accepts string or `os.PathLike`) or a `LxHxWxC`-sized `tensor` containing all the frames of the video as input.
 
 ```python
 # From a file
@@ -175,7 +175,7 @@ Using `tensor` input requires that ffmpeg is installed and working. Your ability
 vis.svg(svgstr=None, svgfile=None, win=None, env=None, opts=None)
 ```
 
-This function draws an SVG object. It takes as input a SVG string `svgstr` or the name of an SVG file `svgfile`. No specific `opts` are supported.
+This function draws an SVG object. It takes as input a SVG string `svgstr` or the name of an SVG file `svgfile` (`pathlib.Path`, `os.PathLike`, and `bytes` paths are accepted too). No specific `opts` are supported.
 
 ```python
 # From a string
@@ -221,7 +221,7 @@ This function draws a Plotly `Figure` object. It does not explicitly take option
 You must have the `plotly` Python package installed to use this function. It can typically be installed by running `pip install plotly`.
 :::
 
-**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. Both require the optional `kaleido` package: `pip install kaleido`.
+**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. `save_path` and the `filepath` argument accept `pathlib.Path`, `os.PathLike`, and `bytes` paths, not just strings. Both methods require the optional `kaleido` package: `pip install kaleido`.
 
 ```python
 import plotly.graph_objects as go

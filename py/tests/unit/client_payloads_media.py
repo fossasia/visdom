@@ -33,8 +33,12 @@ asserted here.
 """
 
 import base64
+import contextlib
 import io
+import json
+import os
 import sys
+import types
 from unittest.mock import patch
 
 import numpy as np
@@ -861,6 +865,35 @@ def test_audio_maps_the_file_extension_to_a_mime_type(
     assert 'type="audio/{}"'.format(extension) in content(sent)
 
 
+def test_audio_accepts_pathlib_path(capture_send, tmp_path):
+    path = tmp_path / "clip.wav"
+    path.write_bytes(b"RIFF....WAVE")
+    sent = capture_send(lambda v: v.audio(audiofile=path))
+    assert 'type="audio/wav"' in content(sent)
+
+
+class _BytesPath:
+    def __init__(self, path):
+        self._path = os.fsencode(path)
+
+    def __fspath__(self):
+        return self._path
+
+
+def test_audio_accepts_bytes_pathlike(capture_send, tmp_path):
+    path = tmp_path / "clip.wav"
+    path.write_bytes(b"RIFF....WAVE")
+    sent = capture_send(lambda v: v.audio(audiofile=_BytesPath(path)))
+    assert 'type="audio/wav"' in content(sent)
+
+
+def test_audio_accepts_non_ascii_path(capture_send, tmp_path):
+    path = tmp_path / "café_音频_test.wav"
+    path.write_bytes(b"RIFF....WAVE")
+    sent = capture_send(lambda v: v.audio(audiofile=path))
+    assert 'type="audio/wav"' in content(sent)
+
+
 def test_audio_escapes_the_caption(capture_send):
     """The caption is interpolated into markup, so it has to be escaped."""
     sent = capture_send(
@@ -891,6 +924,152 @@ def test_audio_rejects_malformed_input(offline_client, kwargs, message):
         offline_client.audio(**kwargs)
 
 
+def _wav_rate(sent):
+    """The sample rate in the header of the WAV that audio() embedded."""
+    import re
+
+    import scipy.io.wavfile
+
+    data = re.search(r"base64,([^\"]+)", content(sent)).group(1)
+    return scipy.io.wavfile.read(io.BytesIO(base64.b64decode(data)))[0]
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [16000, 16e3, 22050.0, np.float32(16000), np.int64(8000), np.array(16000)],
+)
+def test_audio_accepts_a_whole_number_sample_rate(capture_send, rate):
+    """16e3 or a rate read from a config is a float, which used to crash."""
+    sent = capture_send(
+        lambda v: v.audio(tensor=np.sin(np.arange(64)), opts={"sample_frequency": rate})
+    )
+    assert _wav_rate(sent) == int(rate)
+    assert type(sent["payload"]["opts"]["sample_frequency"]) is int
+
+
+@pytest.mark.parametrize("make", ["int", "float", "one_element"])
+def test_audio_accepts_a_sample_rate_tensor(capture_send, make):
+    """torch.tensor(16000) worked before; float and 1-element tensors too now."""
+    torch = pytest.importorskip("torch")
+    rate = {
+        "int": torch.tensor(16000),
+        "float": torch.tensor(16000.0),
+        "one_element": torch.tensor([16000]),
+    }[make]
+    sent = capture_send(
+        lambda v: v.audio(tensor=np.sin(np.arange(64)), opts={"sample_frequency": rate})
+    )
+    assert _wav_rate(sent) == 16000
+    assert type(sent["payload"]["opts"]["sample_frequency"]) is int
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [22050.5, 0, -16000, 2**32, 10**400, float("nan"), float("inf"), True, "16000"],
+    ids=[
+        "fraction",
+        "zero",
+        "negative",
+        "2**32",
+        "huge_int",
+        "nan",
+        "inf",
+        "bool",
+        "str",
+    ],
+)
+def test_audio_rejects_an_invalid_sample_rate(offline_client, rate):
+    with pytest.raises(ValueError, match="positive whole number"):
+        offline_client.audio(
+            tensor=np.sin(np.arange(64)), opts={"sample_frequency": rate}
+        )
+
+
+@pytest.mark.parametrize(
+    "wave, limit",
+    [
+        (np.sin(np.arange(64)), 2**31 - 1),
+        (np.sin(np.arange(128)).reshape(64, 2), 2**30 - 1),
+        (np.array([[0.5, -0.5]]), 2**30 - 1),
+        (np.sin(np.arange(128)).reshape(2, 64), 2**30 - 1),
+        (np.sin(np.arange(64)).reshape(1, 64), 2**31 - 1),
+    ],
+    ids=["mono", "stereo", "one_stereo_frame", "channels_first", "one_channel_first"],
+)
+def test_audio_sample_rate_limit_counts_the_channels(capture_send, wave, limit):
+    """Bytes per second (rate * channels * 2) must fit the 32-bit header too."""
+    sent = capture_send(
+        lambda v: v.audio(tensor=wave, opts={"sample_frequency": limit})
+    )
+    assert _wav_rate(sent) == limit
+    with pytest.raises(ValueError, match="up to {}".format(limit)):
+        capture_send(
+            lambda v: v.audio(tensor=wave, opts={"sample_frequency": limit + 1})
+        )
+
+
+@requires_assertions
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({}, "should specify audio tensor or file"),
+        (dict(tensor=np.zeros((3, 3))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.zeros((3, 64))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.zeros((4, 2, 2))), "tensor should be 1D vector or 2D matrix"),
+    ],
+    ids=["nothing", "three_columns", "three_channels_first", "3d"],
+)
+def test_audio_checks_the_tensor_before_the_sample_rate(
+    offline_client, kwargs, message
+):
+    """A malformed tensor is reported as such, not as a bad sample rate."""
+    with pytest.raises(AssertionError, match=message):
+        offline_client.audio(opts={"sample_frequency": 0}, **kwargs)
+
+
+@pytest.fixture
+def clip(tmp_path):
+    path = tmp_path / "clip.mp3"
+    path.write_bytes(b"not really audio")
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [16000, 48000.0, 22050.5, 0, -16000, "16000"],
+    ids=["int", "float", "fraction", "zero", "negative", "str"],
+)
+def test_audio_passes_a_file_sample_rate_through(capture_send, clip, rate):
+    """A file plays at its own rate, so the option is sent as it was given."""
+    sent = capture_send(
+        lambda v: v.audio(audiofile=clip, opts={"sample_frequency": rate})
+    )
+    assert sent["payload"]["opts"]["sample_frequency"] == rate
+    assert type(sent["payload"]["opts"]["sample_frequency"]) is type(rate)
+
+
+def test_audio_keeps_the_default_sample_rate_for_a_file(capture_send, clip):
+    sent = capture_send(lambda v: v.audio(audiofile=clip))
+    assert sent["payload"]["opts"]["sample_frequency"] == 44100
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [{}, {"sample_frequency": 16e3}, {"sample_frequency": 8000, "caption": "a"}],
+    ids=["empty", "float_rate", "rate_and_caption"],
+)
+@pytest.mark.parametrize("source", ["tensor", "file"])
+def test_audio_leaves_the_callers_opts_alone(capture_send, clip, opts, source):
+    """The rate, height and width are set on a copy, not on the caller's dict."""
+    opts, before = dict(opts), dict(opts)  # parametrize shares its dicts
+    if source == "tensor":
+        capture_send(lambda v: v.audio(tensor=np.sin(np.arange(64)), opts=opts))
+    else:
+        capture_send(lambda v: v.audio(audiofile=clip, opts=opts))
+    assert opts == before
+    assert all(type(opts[k]) is type(before[k]) for k in before)
+
+
 # ----------------------------------------------------------------- video ----
 
 
@@ -901,6 +1080,27 @@ def test_video_is_sent_as_a_text_pane_holding_a_player(capture_send, tmp_path):
     assert sent["payload"]["data"][0]["type"] == "text"
     assert "<video controls" in content(sent)
     assert "data:video/mp4;base64," in content(sent)
+
+
+def test_video_accepts_pathlib_path(capture_send, tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"not really video")
+    sent = capture_send(lambda v: v.video(videofile=path))
+    assert 'type="video/mp4"' in content(sent)
+
+
+def test_video_accepts_bytes_pathlike(capture_send, tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"not really video")
+    sent = capture_send(lambda v: v.video(videofile=_BytesPath(path)))
+    assert 'type="video/mp4"' in content(sent)
+
+
+def test_video_accepts_non_ascii_path(capture_send, tmp_path):
+    path = tmp_path / "vidéo_café_動画.mp4"
+    path.write_bytes(b"not really video")
+    sent = capture_send(lambda v: v.video(videofile=path))
+    assert 'type="video/mp4"' in content(sent)
 
 
 @pytest.mark.parametrize(
@@ -995,6 +1195,29 @@ def test_svg_reads_a_file(capture_send, tmp_path):
     assert content(sent) == "<svg width='2'><rect/></svg>"
 
 
+class _RawPath:
+    """A minimal os.PathLike that is not a pathlib.Path."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __fspath__(self):
+        return self._value
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [lambda p: p, lambda p: _RawPath(str(p)), lambda p: os.fsencode(str(p))],
+    ids=["pathlib", "pathlike", "bytes"],
+)
+def test_svg_reads_pathlike_and_bytes_paths(capture_send, tmp_path, wrap):
+    """svg() normalizes every os.PathLike shape, not just str filenames."""
+    path = tmp_path / "drawing.svg"
+    path.write_text("<svg width='2'><rect/></svg>")
+    sent = capture_send(lambda v: v.svg(svgfile=wrap(path)))
+    assert content(sent) == "<svg width='2'><rect/></svg>"
+
+
 @pytest.mark.parametrize("text", ["line one\nline two", "研究 café", r"literal \n path"])
 def test_svg_file_preserves_text(capture_send, tmp_path, text):
     """File input must produce the same SVG text as the string API."""
@@ -1023,3 +1246,81 @@ def test_svg_passes_opts_through(capture_send):
 def test_svg_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.svg(**kwargs)
+
+
+def test_histogram_boolean_range_keeps_float_endpoints(capture_send):
+    with pytest.warns(RuntimeWarning, match="Converting input from bool"):
+        sent = capture_send(
+            lambda viz: viz.histogram(np.array([False, True]), opts={"numbins": 3})
+        )
+    assert sent["payload"]["data"][0]["y"] == [1, 0, 1]
+
+
+# -------------------------------------------------------- plotly export ----
+
+
+class _RecordingFigure:
+    """A stand-in for a Plotly figure that records what write_image received."""
+
+    def __init__(self):
+        self.paths = []
+
+    def write_image(self, filepath, **kwargs):
+        self.paths.append((filepath, kwargs))
+
+
+@contextlib.contextmanager
+def _fake_plotly():
+    """Make ``import plotly`` succeed without the optional dependency."""
+    module = types.ModuleType("plotly")
+    module.utils = types.SimpleNamespace(PlotlyJSONEncoder=json.JSONEncoder)
+    with patch.dict(sys.modules, {"plotly": module}):
+        yield module
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [lambda p: p, lambda p: _RawPath(str(p)), lambda p: os.fsencode(str(p))],
+    ids=["pathlib", "pathlike", "bytes"],
+)
+def test_save_plotly_figure_normalizes_paths(offline_client, tmp_path, wrap):
+    """Plotly only accepts str, so path-like inputs must be decoded first."""
+    figure = _RecordingFigure()
+    expected = str(tmp_path / "plot.png")
+    with _fake_plotly():
+        offline_client.save_plotly_figure(
+            figure, wrap(tmp_path / "plot.png"), width=300
+        )
+    assert figure.paths == [(expected, {"width": 300})]
+
+
+def test_save_plotly_figure_leaves_file_objects_untouched(offline_client):
+    """A stream is a valid write_image target and must not be path-decoded."""
+    figure = _RecordingFigure()
+    sink = io.BytesIO()
+    with _fake_plotly():
+        offline_client.save_plotly_figure(figure, sink)
+    assert figure.paths == [(sink, {})]
+
+
+def test_plotlyplot_forwards_a_pathlike_save_path(
+    offline_client, capture_send, tmp_path, monkeypatch
+):
+    recorded = {}
+    monkeypatch.setattr(
+        offline_client,
+        "save_plotly_figure",
+        lambda figure, filepath, **kwargs: recorded.update(
+            filepath=filepath, kwargs=kwargs
+        ),
+    )
+    save_path = _RawPath(str(tmp_path / "plot.png"))
+    with _fake_plotly():
+        capture_send(
+            lambda v: v.plotlyplot(
+                {"data": [], "layout": {}},
+                save_path=save_path,
+                save_kwargs={"width": 320},
+            )
+        )
+    assert recorded == {"filepath": save_path, "kwargs": {"width": 320}}
