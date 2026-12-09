@@ -20,7 +20,9 @@ The fold is held to that here by feeding it a stand-in record rather than an
 against the real record could not tell the difference.
 """
 
+import builtins
 import json
+import sys
 
 import pytest
 
@@ -50,6 +52,35 @@ class Record:
         self.alerts = list(alerts)
 
 
+# CPython's own default. Pinned by the fixture below rather than assumed,
+# because it is settable per interpreter -- PYTHONINTMAXSTRDIGITS=0 removes the
+# limit outright -- and two tests here are about what happens when an operand
+# runs past it. Without the pin they would pass or fail on the environment
+# rather than on the code, and a build that removed the limit would read the
+# padded operand exactly and report a bug that is not there.
+DEFAULT_INT_MAX_STR_DIGITS = 4300
+
+
+@pytest.fixture
+def int_digit_limit():
+    """Pin the integer string conversion limit, and yield what it was pinned to.
+
+    Yielded rather than hardcoded at the call site so the padding a test builds
+    is always one digit past the limit actually in force. The limit is a
+    CPython facility, so a build without it skips the two tests that read it --
+    they are about that limit's interaction with ``float()``, and there is
+    nothing to assert where it does not exist.
+    """
+    if not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("this interpreter has no integer string conversion limit")
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(DEFAULT_INT_MAX_STR_DIGITS)
+    try:
+        yield DEFAULT_INT_MAX_STR_DIGITS
+    finally:
+        sys.set_int_max_str_digits(previous)
+
+
 # ------------------------------------------------------------------ grammar --
 
 
@@ -65,6 +96,10 @@ class TestParseCondition:
             ("> -1e-3", (">", -0.001)),
             ("nan", ("nan", None)),
             ("stalled", ("stalled", None)),
+            ("NaN", ("nan", None)),
+            ("NAN", ("nan", None)),
+            ("Stalled", ("stalled", None)),
+            (" STALLED ", ("stalled", None)),
         ],
     )
     def test_accepted_spellings(self, text, expected):
@@ -86,12 +121,26 @@ class TestParseCondition:
             "2.0 >",
             "nan 2.0",
             "stalled 10",
+            "NaN 2.0",
             "__import__('os')",
         ],
     )
     def test_refused_spellings(self, text):
         with pytest.raises(ValueError):
             parse_condition(text)
+
+    def test_a_condition_is_never_evaluated(self, monkeypatch):
+        # The refusal above is necessary but not sufficient: a grammar that
+        # ran the text through eval() and then refused the result would pass
+        # it too. This fails instead, because the probe records being called
+        # and the condition is written as a call to it.
+        called = []
+        monkeypatch.setattr(
+            builtins, "_visdom_alert_probe", called.append, raising=False
+        )
+        with pytest.raises(ValueError):
+            parse_condition("> _visdom_alert_probe(1)")
+        assert called == []
 
     @pytest.mark.parametrize("text", [">= 2.0", "<= 2.0", "!= 2.0"])
     def test_a_rejected_operator_is_named_in_the_message(self, text):
@@ -124,6 +173,38 @@ class TestParseCondition:
     @pytest.mark.parametrize("text", ["> 2.0", "< 0.5", "> -1e-3", "== 2."])
     def test_a_decimal_operand_is_still_read_as_a_float(self, text):
         assert isinstance(parse_condition(text)[1], float)
+
+    def test_a_digit_padded_integer_is_refused_rather_than_rounded(
+        self, int_digit_limit
+    ):
+        # int() refuses a run of digits longer than CPython's conversion
+        # limit, and float() does not -- so leading zeros alone used to walk
+        # an exact integer operand back into the rounding the test above
+        # exists to prevent.
+        padded = "0" * int_digit_limit + "9007199254740993"
+        assert float(padded) != 9007199254740993
+        with pytest.raises(ValueError):
+            parse_condition("== " + padded)
+
+    def test_a_grouped_integer_too_long_to_read_is_refused_too(self, int_digit_limit):
+        # The same padding written with the digit separators Python allows.
+        # They do not count toward the conversion limit, so int() refuses this
+        # operand as well -- while float() reads it, and str.isdigit() says it
+        # is not a run of digits at all. Recognising the separators is what
+        # keeps the operand off the float path.
+        padded = "0_" * int_digit_limit + "9007199254740993"
+        assert float(padded) != 9007199254740993
+        with pytest.raises(ValueError):
+            parse_condition("== " + padded)
+
+    @pytest.mark.parametrize("text", ["== 1_000", "> -1_000", "< +9_007_199"])
+    def test_a_grouped_integer_short_enough_to_read_stays_exact(self, text):
+        # The separators are part of the grammar int() reads, not a reason to
+        # refuse: a grouped operand short enough to convert is the integer it
+        # spells, with no rounding on the way in.
+        threshold = parse_condition(text)[1]
+        assert isinstance(threshold, int)
+        assert threshold == int(text.split(" ", 1)[1])
 
     def test_an_integer_no_observation_could_reach_is_refused(self):
         # An integer operand is not bounded by float's range the way a
@@ -255,6 +336,17 @@ class TestAlertValidation:
         assert restored.threshold == 9007199254740993
         assert isinstance(restored.threshold, int)
         assert restored.to_dict() == alert.to_dict()
+
+    @pytest.mark.parametrize("pad", ["0", "0_"])
+    def test_a_digit_padded_threshold_never_reaches_a_saved_rule(
+        self, pad, int_digit_limit
+    ):
+        # The same operand through the written form a caller sends: refused
+        # at build time, so no rounded threshold is ever stored to be read
+        # back exactly on the next load. Both spellings of the padding, since
+        # only one of them looks like a run of digits.
+        with pytest.raises(ValueError):
+            build_alert("count", "== " + pad * int_digit_limit + "9007199254740993")
 
     def test_a_remembered_best_is_not_rounded_at_load(self):
         # 'best' is an observation the record kept, and the stall watch

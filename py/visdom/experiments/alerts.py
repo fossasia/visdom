@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
@@ -234,6 +235,19 @@ def _optional_int(value: Any, field_name: str) -> Optional[int]:
     return value
 
 
+# The grammar ``int()`` reads: an optional sign, then decimal digits with at
+# most one underscore between any two of them. It is spelled out here because
+# the operand that gets this far is one ``int()`` has already refused, and the
+# only question left is whether it refused the *number* or merely its length.
+#
+# ``\d`` rather than ``str.isdigit``, which is the wider test -- it answers
+# True for '\u00b2', which ``int()`` will not read -- and the underscores are
+# part of the grammar rather than noise to strip: they do not count toward the
+# conversion limit, so a grouped operand can exceed it while looking nothing
+# like a run of digits, and ``float()`` accepts them just as happily.
+_WRITTEN_INTEGER = re.compile(r"[+-]?\d(?:_?\d)*")
+
+
 def _written_number(operand: str) -> Union[int, float]:
     """The number written in ``operand``, as the kind of number it is written as.
 
@@ -250,6 +264,18 @@ def _written_number(operand: str) -> Union[int, float]:
     try:
         return int(operand)
     except ValueError:
+        if _WRITTEN_INTEGER.fullmatch(operand.strip()):
+            # ``int()`` refuses an operand written as an integer for exactly
+            # one reason: it is longer than CPython's integer string
+            # conversion limit. Falling through to ``float()`` would parse it
+            # anyway -- that limit is ``int()``'s alone -- and round it, which
+            # is the one thing this function exists to prevent. A padded
+            # threshold is refused where it is written instead of silently
+            # becoming its neighbour.
+            raise ValueError(
+                "{0!r} is written as an integer but is too long for one to "
+                "be read exactly".format(operand)
+            )
         return float(operand)
 
 
@@ -271,9 +297,12 @@ def parse_condition(text: Any) -> tuple:
     ``float()`` and nothing else, so the worst a hostile condition can be is
     a ``ValueError``; an integer one keeps every digit it was written with.
 
-    ``>=`` and ``<=`` are deliberately absent rather than silently accepted as
-    ``>``: a rule that fires on exactly the threshold is a different rule, and
-    one the caller can write as a threshold a step away.
+    ``>=``, ``<=`` and ``!=`` are deliberately absent rather than silently
+    read as a neighbouring operator: ``>=`` is not ``>``, and quietly treating
+    it as one would move the threshold the caller asked for. A rule that should
+    include its threshold is written with a threshold a step away instead.
+
+    The ``nan`` and ``stalled`` keywords are read without regard to case.
     """
     if not isinstance(text, str):
         raise ValueError("condition must be a string, got {0!r}".format(text))
@@ -317,8 +346,10 @@ def parse_condition(text: Any) -> tuple:
             )
         return operator, threshold
 
-    if condition in (CONDITION_NAN, CONDITION_STALLED):
-        return condition, None
+    # The keywords are read without regard to case, so "NaN" -- the way the
+    # value itself is usually written -- and "Stalled" name the same rules.
+    if condition.lower() in (CONDITION_NAN, CONDITION_STALLED):
+        return condition.lower(), None
 
     raise ValueError(
         "unknown condition {0!r}; expected one of {1}, 'nan', 'stalled'".format(
