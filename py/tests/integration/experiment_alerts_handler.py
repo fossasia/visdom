@@ -817,6 +817,24 @@ class TestAWriteThatFails(AlertsTestCase):
         stored = [m for m in experiment.metrics if m.key == "loss"]
         self.assertEqual(len(stored), 1)
 
+    def test_a_failed_metric_save_takes_the_observation_back_out(self):
+        # The streak goes back to zero, so the observation that built it has
+        # to go too: left in the history it would be saved next to a rule that
+        # never counted it, and the retry would record it twice.
+        sub = self.subscribe()
+        self.set_alert(condition="> 2.0", for_steps=2)
+
+        self.break_next_save()
+        self.assertEqual(self.log_metric(2.5, step=1).code, 500)
+        self.assertEqual(self.log_metric(2.6, step=2).code, 200)
+
+        experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in experiment.metrics], [2.6])
+        self.assertEqual(self.notifications(sub), [])
+
+        self.assertEqual(self.log_metric(2.7, step=3).code, 200)
+        self.assertEqual(len(self.notifications(sub)), 1)
+
     def test_a_failed_first_rule_is_not_left_on_the_environment(self):
         # The environment had no record at all, so there is no earlier rule
         # list to go back to -- and a rule left in memory regardless would be
@@ -851,7 +869,7 @@ class TestAWriteThatFails(AlertsTestCase):
         """As :meth:`race_a_failing_save`, but ``first``'s save then succeeds."""
         return self.race_a_failing_save(first, second, *later, fail=False)
 
-    def race_a_failing_save(self, first, second, *later, fail=True):
+    def race_a_failing_save(self, first, second, *later, fail=True, send=None):
         """Send ``first`` with its save failing, and ``second`` while it is held.
 
         Both go through the HTTP handler. ``first`` is held inside its save on
@@ -859,7 +877,9 @@ class TestAWriteThatFails(AlertsTestCase):
         to fail, so ``second`` is a real request arriving while ``first`` is
         off the loop waiting on its write. Any ``later`` requests are sent
         after ``second``, one at a time and in order, while the first is still
-        held. Answers with every response, in the order the requests went.
+        held. ``send`` sends ``second`` and the later requests, as
+        ``send(path, body)``, in place of a JSON POST. Answers with every response, in the order the
+        requests went.
         """
         entered = threading.Event()
         release = threading.Event()
@@ -873,7 +893,7 @@ class TestAWriteThatFails(AlertsTestCase):
         else:
             self.holding = hold
 
-        def send(path, body):
+        def post(path, body):
             return self.http_client.fetch(
                 self.get_url(path),
                 method="POST",
@@ -881,6 +901,8 @@ class TestAWriteThatFails(AlertsTestCase):
                 headers={"Content-Type": "application/json"},
                 raise_error=False,
             )
+
+        send_later = send or post
 
         async def race():
             # Each request that writes metadata asks for the environment's
@@ -903,7 +925,7 @@ class TestAWriteThatFails(AlertsTestCase):
             with mock.patch.object(
                 web_handlers, "_metadata_write_lock", signalling_lock
             ):
-                pending_first = send(*first)
+                pending_first = post(*first)
                 for _ in range(1000):
                     if entered.is_set():
                         break
@@ -913,7 +935,7 @@ class TestAWriteThatFails(AlertsTestCase):
                 try:
                     for request in (second,) + later:
                         asked = len(requests)
-                        pending.append(send(*request))
+                        pending.append(send_later(*request))
                         await arrived(asked + 1)
                 finally:
                     # let the held save go whether or not the others arrived,
@@ -922,6 +944,37 @@ class TestAWriteThatFails(AlertsTestCase):
             return tuple([await response for response in pending])
 
         return self.io_loop.run_sync(race, timeout=20)
+
+    def test_a_read_during_a_failing_set_sees_only_committed_rules(self):
+        self.set_alert(metric="loss", condition="> 2.0")
+
+        def read(path, body):
+            return self.http_client.fetch(self.get_url(path), raise_error=False)
+
+        failed, read_back = self.race_a_failing_save(
+            self.alert_request("accuracy", "< 0.5"),
+            ("/experiments/alerts?eid=main", None),
+            send=read,
+        )
+
+        self.assertEqual(failed.code, 500)
+        self.assertEqual([r["key"] for r in json.loads(read_back.body)], ["loss"])
+
+    def test_a_fork_over_a_pending_rule_keeps_the_forked_rules(self):
+        # A set on main is still waiting on its save when a fork puts a copy
+        # of other in main's place. The fork's own save must write other's
+        # rules, not main's rules from before the set.
+        self.set_alert(metric="accuracy", condition="< 0.5", eid="main")
+        self.set_alert(metric="loss", condition="> 2.0", eid="other")
+
+        set_on_main, forked = self.race_a_held_save(
+            self.alert_request("speed", "> 1.0"),
+            ("/fork_env", {"prev_eid": "other", "eid": "main"}),
+        )
+
+        self.assertEqual(set_on_main.code, 200)
+        self.assertEqual(forked.code, 200)
+        self.assertEqual([r["key"] for r in self.stored_alerts("main")], ["loss"])
 
     @staticmethod
     def alert_request(metric, condition):

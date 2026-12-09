@@ -66,6 +66,8 @@ from visdom.utils.server_utils import (
     forget_closed_panes,
     notify,
     LazyEnvData,
+    check_max_points,
+    trim_plot_points,
 )
 from visdom.server import internal, metrics
 from visdom.server.webhooks import post_alert
@@ -327,6 +329,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
+        check_max_points(args.get("opts") or {})
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(
@@ -347,6 +350,7 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
+            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -400,6 +404,7 @@ class UpdateHandler(BaseHandler):
         # a version on a patch that carries no change and rerolls ``contentID``
         # to make the frontend redraw the pane it already has. Leave both alone
         # and hand back an empty patch, which ``wrap_func`` declines to send.
+        trim_plot_points(p)
         if p == old_p:
             return p, []
 
@@ -1350,10 +1355,12 @@ class DataHandler(BaseHandler):
                 if "win" in args and args["win"] is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
                     return
+                # Keep eid out of reason: status reason must be ASCII-safe,
+                # and eids are free-form unicode
                 raise tornado.web.HTTPError(
-                    404, reason=f"environment '{eid}' not found"
+                    404,
+                    reason="environment not found",
                 )
-
             if "win" in args and args["win"] is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
@@ -1715,7 +1722,11 @@ async def _write_experiment_metadata(handler, eid, mutate):
         # change.
         rewound = []
 
-        def rewind(copied):
+        def rewind(copied, source=None):
+            # Only a copy of this env: one a fork or a reload filed under the
+            # same id meanwhile has rules of its own, not these.
+            if source is not None and source is not env:
+                return
             rewound.append(True)
             blob, metrics = metadata_before
             if not isinstance(blob, dict):
@@ -2539,8 +2550,14 @@ class AlertsHandler(BaseHandler):
 
     @staticmethod
     async def _write_alerts(handler, eid):
-        """Answer with ``eid``'s rules, reading no environment it need not."""
-        experiment = await _read_one_experiment(handler, eid)
+        """Answer with ``eid``'s rules, reading no environment it need not.
+
+        A write still waiting on its save may yet be rolled back, so the read
+        waits its turn behind it and answers only with rules that committed.
+        With nothing in flight the lock is free and costs nothing.
+        """
+        async with _metadata_write_lock(handler, eid):
+            experiment = await _read_one_experiment(handler, eid)
         alerts = [] if experiment is None else experiment.get_alerts()
         handler.write_json(AlertsHandler._as_list(alerts))
 
