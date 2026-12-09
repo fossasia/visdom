@@ -116,7 +116,7 @@ from components.plot_violin import (
     plot_violin_with_points,
     plot_violin_horizontal,
 )
-from components.plot_table import html_table, table, table_readonly
+from components.plot_table import html_table, table, table_csv, table_readonly
 
 
 def wait_seconds(value):

@@ -27,6 +27,20 @@ const MIN_ROW_HEIGHT = 18;
 const formatCell = (value) =>
   typeof value === 'boolean' ? String(value) : value;
 
+// A cell starting with one of these is read as a formula by spreadsheets,
+// so the CSV export prefixes it with a quote. A plain number such as -0.5
+// or +3 is not a formula and must stay a number.
+const FORMULA_START = /^[=+\-@\t\r]/;
+const NUMERIC = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
+
+const escapeCsvCell = (value) => {
+  let s = String(value);
+  if (FORMULA_START.test(s) && !NUMERIC.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+};
+
 var TablePane = function (props) {
   const { sendTableEdit, sessionInfo } = useContext(ApiContext);
   const { envID, id, contentID, content } = props;
@@ -117,15 +131,8 @@ var TablePane = function (props) {
   };
 
   const handleDownload = () => {
-    const escapeCsv = (v) => {
-      let s = String(v);
-      if (/^[=+\-@\t\r]/.test(s)) {
-        s = `'${s}`;
-      }
-      return `"${s.replace(/"/g, '""')}"`;
-    };
     const csv = [headers, ...rows]
-      .map((r) => r.map(escapeCsv).join(','))
+      .map((r) => r.map(escapeCsvCell).join(','))
       .join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const url = window.URL.createObjectURL(blob);
