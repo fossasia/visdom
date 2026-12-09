@@ -116,5 +116,5 @@ class TestRedaction:
             deliver(SLACK, FakeClient(error=error))
         assert "s3cr3tToken" not in caplog.text
         assert "/services/" not in caplog.text
-        assert "https://hooks.slack.com" in caplog.text
+        assert redact_url(SLACK) in caplog.text
         assert reason in caplog.text
