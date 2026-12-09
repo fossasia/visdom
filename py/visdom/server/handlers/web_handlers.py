@@ -1665,11 +1665,47 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         if eid not in handler.state:
             handler.state[eid] = env
+
+        # Until this save succeeds the change can still be rolled back, so any
+        # other save of this env made meanwhile -- the autosave, a manual save,
+        # a full save_all -- writes the rules as they were before it. This
+        # save's own copy is taken as it is queued, before the rewind is
+        # registered, so it alone carries the change.
+        rewound = []
+
+        def rewind(copied):
+            blob = copied.get(METADATA_KEY)
+            if isinstance(blob, dict):
+                rewound.append(True)
+                blob["alerts"] = copy_json_data(alerts_before)
+
+        provisional = getattr(handler, "provisional_metadata", None)
+        saving = save_env_off_loop(handler, eid)
+        if provisional is not None:
+            provisional[eid] = rewind
         try:
-            await save_env_off_loop(handler, eid)
+            await saving
         except Exception:
             _restore_alert_state(env, alerts_before, alerts_after)
             raise
+        finally:
+            if provisional is not None and provisional.get(eid) is rewind:
+                del provisional[eid]
+
+        # A save that left the change out was queued while this one was in
+        # flight, so the single storage worker may have written it after this
+        # one and put the old rules back on disk. Write the env once more, now
+        # that the change is committed, rather than leaving it to an autosave
+        # that may be turned off; the worker runs it after anything queued
+        # before it.
+        if rewound and handler.state.get(eid) is env:
+            try:
+                await save_env_off_loop(handler, eid)
+            except Exception:
+                # The change itself was saved and is answered for; only the
+                # rewrite failed, so leave it to the next save of the env.
+                logging.exception("could not rewrite %s after its metadata", eid)
+                handler.mark_dirty(eid)
         return experiment, is_new_env
 
 

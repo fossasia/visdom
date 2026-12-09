@@ -572,11 +572,16 @@ class TestAWriteThatFails(AlertsTestCase):
         self.breaking = None
         real_save = self.spy.save_env
 
+        self.holding = None
+
         def save_env(eid, env_data):
             if self.breaking is not None:
                 breaking, self.breaking = self.breaking, None
                 breaking()
                 raise OSError("no space left on device")
+            if self.holding is not None:
+                holding, self.holding = self.holding, None
+                holding()
             return real_save(eid, env_data)
 
         self.spy.save_env = save_env
@@ -648,7 +653,11 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(self.live_alerts(), ["loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
 
-    def race_a_failing_save(self, first, second, *later):
+    def race_a_held_save(self, first, second, *later):
+        """As :meth:`race_a_failing_save`, but ``first``'s save then succeeds."""
+        return self.race_a_failing_save(first, second, *later, fail=False)
+
+    def race_a_failing_save(self, first, second, *later, fail=True):
         """Send ``first`` with its save failing, and ``second`` while it is held.
 
         Both go through the HTTP handler. ``first`` is held inside its save on
@@ -665,7 +674,10 @@ class TestAWriteThatFails(AlertsTestCase):
             entered.set()
             release.wait(10)
 
-        self.break_next_save(during=hold)
+        if fail:
+            self.break_next_save(during=hold)
+        else:
+            self.holding = hold
 
         def send(path, body):
             return self.http_client.fetch(
@@ -807,6 +819,36 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(failed.code, 500)
         self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2.0"])
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+
+    @staticmethod
+    def manual_save_request():
+        return ("/save", {"data": ["main"]})
+
+    def test_a_manual_save_during_a_failed_set_does_not_persist_the_rule(self):
+        failed, saved = self.race_a_failing_save(
+            self.alert_request("loss", "> 2.0"), self.manual_save_request()
+        )
+
+        # The set was answered with a 500, so the rule must not come back
+        # after a restart through the save that overlapped it.
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(saved.code, 200)
+        self.assertEqual(self.live_alerts(), [])
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_a_manual_save_during_a_successful_set_keeps_the_rule(self):
+        answered, saved = self.race_a_held_save(
+            self.alert_request("loss", "> 2.0"), self.manual_save_request()
+        )
+
+        # Both were answered with a 200. The manual save was queued while the
+        # set was uncommitted, so it wrote the rules as they were before it and
+        # landed after the set; the rule must still be on disk once both are
+        # done, without waiting on an autosave.
+        self.assertEqual(answered.code, 200)
+        self.assertEqual(saved.code, 200)
+        self.assertEqual(self.live_alerts(), ["loss"])
+        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
 
     def test_a_failed_rule_is_not_left_live_by_one_set_meanwhile(self):
         self.set_alert(metric="loss", condition="> 2.0")
