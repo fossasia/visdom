@@ -116,6 +116,17 @@ class TestComparisons(unittest.TestCase):
         self.assertTrue(match("name > abc", {"name": "xyz"}))
         self.assertFalse(match("name < abc", {"name": "xyz"}))
 
+
+    def test_quoted_field_names(self):
+        record = {"Train Loss": 0.2, "val/loss": 0.4, "learning-rate": 0.01}
+        self.assertTrue(match('"Train Loss" < 0.5', record))
+        self.assertTrue(match('"val/loss" = 0.4', record))
+        self.assertTrue(match('"learning-rate" = 0.01', record))
+
+
+    def test_quoted_reserved_field_name(self):
+        self.assertTrue(match('"contains" = 7', {"contains": 7}))
+
     def test_missing_field_never_matches(self):
         self.assertFalse(match("missing = 1", self.record))
         self.assertFalse(match("missing != 1", self.record))
