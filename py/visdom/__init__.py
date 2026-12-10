@@ -3482,7 +3482,14 @@ class Visdom(object):
             )
 
         opts = {} if opts is None else dict(opts)
-        if update is None:
+        creating = update is None or (
+            update == "append"
+            and win is not None
+            and self.use_preflight_checks
+            and not self.offline
+            and self.win_exists(win, env) is False
+        )
+        if creating:
             opts.setdefault("title", "Learning Curve")
             opts.setdefault("xlabel", "step")
             opts.setdefault("ylabel", "metric")
