@@ -269,3 +269,30 @@ def test_setup_socket_selects_daemon_runner(polling, runner_name):
     )
     thread.start.assert_called_once_with()
     assert client.socket_thread is thread
+
+
+@pytest.mark.parametrize(
+    ("proxy_url", "expected_host", "expected_port"),
+    [
+        ("http://127.0.0.1:8080", "127.0.0.1", 8080),
+        ("http://user:pass@127.0.0.1:8080", "127.0.0.1", 8080),
+        ("http://[::1]:8080", "::1", 8080),
+        ("localhost:3128", "localhost", 3128),
+        ("127.0.0.1", "127.0.0.1", None),
+        ("http://127.0.0.1", "127.0.0.1", None),
+        ("  http://127.0.0.1:8080  ", "127.0.0.1", 8080),
+        ("", None, None),
+        ("   ", None, None),
+        (None, None, None),
+    ],
+)
+def test_init_parses_http_proxy_urls(
+    tmp_path, proxy_url, expected_host, expected_port
+):
+    client = Visdom(
+        proxies={"http": proxy_url},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    assert client.http_proxy_host == expected_host
+    assert client.http_proxy_port == expected_port

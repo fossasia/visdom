@@ -1189,6 +1189,18 @@ class _NotebookEmbed:
         )
 
 
+def _parse_proxy_url(proxy_url):
+    """Extract ``(host, port)`` from a proxy URL or ``host:port`` string."""
+    if not isinstance(proxy_url, str):
+        return None, None
+    proxy_url = proxy_url.strip()
+    if not proxy_url:
+        return None, None
+    candidate = proxy_url if "://" in proxy_url else "http://{}".format(proxy_url)
+    parsed = urlparse(candidate)
+    return parsed.hostname, parsed.port
+
+
 class Visdom(object):
     def __init__(
         self,
@@ -1272,7 +1284,9 @@ class Visdom(object):
         self.http_proxy_host = None
         self.http_proxy_port = None
         if proxies is not None and "http" in proxies:
-            self.http_proxy_host, self.http_proxy_port = proxies["http"].split(":")
+            self.http_proxy_host, self.http_proxy_port = _parse_proxy_url(
+                proxies["http"]
+            )
 
         if http_proxy_host is not None or http_proxy_port is not None:
             warnings.warn(
