@@ -471,7 +471,7 @@ def test_a_full_workspace_refuses_a_socket_layout_save(
     sub.open()
     sub.messages.clear()
 
-    layouts = json.dumps({"main": {"current": {}, "wide": {}}})
+    layouts = json.dumps({"main": {"wide": {}}})
     asyncio.run(sub.on_message(json.dumps({"cmd": "save_layouts", "data": layouts})))
 
     assert space.get_layouts() == (layouts if kept else before)

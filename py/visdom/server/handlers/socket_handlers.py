@@ -58,7 +58,7 @@ def _parse_layout_dict(layouts):
         return None
     try:
         parsed = json.loads(layouts)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -75,12 +75,11 @@ def _preserve_default_layout(layouts, previous_layouts=None):
         if not isinstance(env_layouts, dict) or DEFAULT_LAYOUT in env_layouts:
             continue
         prev_env = previous.get(env_name)
-        restored = {}
-        if isinstance(prev_env, dict) and isinstance(
+        if not isinstance(prev_env, dict) or not isinstance(
             prev_env.get(DEFAULT_LAYOUT), dict
         ):
-            restored = prev_env[DEFAULT_LAYOUT]
-        parsed[env_name] = {DEFAULT_LAYOUT: restored, **env_layouts}
+            continue
+        parsed[env_name] = {DEFAULT_LAYOUT: prev_env[DEFAULT_LAYOUT], **env_layouts}
         changed = True
 
     return json.dumps(parsed) if changed else layouts
