@@ -841,6 +841,33 @@ def test_get_env_state_returns_none_when_offline(offline_client):
     assert offline_client.get_env_state("e1") is None
 
 
+@pytest.mark.parametrize(
+    "reply, exc",
+    [
+        ("<html>Login</html>", json.JSONDecodeError),
+        (False, TypeError),
+        pytest.param(_DEEP_NESTED_JSON, RecursionError, id="deeply_nested"),
+    ],
+)
+def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
+    offline_client, reply, exc
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply):
+        with pytest.raises(exc):
+            offline_client.get_env_list()
+        with pytest.raises(exc):
+            offline_client.get_env_state("e1")
+
+
+def test_get_env_state_returns_none_for_missing_env_when_raise_exceptions_is_true(
+    offline_client,
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, json.dumps({"error": "no such env"})):
+        assert offline_client.get_env_state("ghost") is None
+
+
 def test_delete_envs_fans_out_one_call_per_env(offline_client):
     with patch.object(offline_client, "delete_env", return_value="ok") as delete:
         assert offline_client.delete_envs(["a", "b"]) == ["ok", "ok"]

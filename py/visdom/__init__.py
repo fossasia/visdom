@@ -2206,9 +2206,10 @@ class Visdom(object):
             quiet=True,
         )
 
-    @staticmethod
-    def _parse_json_reply(response):
-        """Parse a JSON text reply, returning None on non-string or invalid payloads."""
+    def _parse_json_reply(self, response):
+        """Parse a JSON reply; return None on invalid replies unless raise_exceptions is True."""
+        if self.raise_exceptions:
+            return json.loads(response)
         if not isinstance(response, (str, bytes, bytearray)):
             return None
         try:
@@ -2219,8 +2220,8 @@ class Visdom(object):
     def get_env_list(self):
         """
         This function returns a list of all of the env names that are currently
-        in the server, or None if the request fails (when raise_exceptions=False)
-        or returns an invalid reply.
+        in the server, or None if the request fails or returns an invalid reply
+        (when raise_exceptions is not True).
         """
         if self.offline:
             return list(self.env_list)
@@ -2240,8 +2241,8 @@ class Visdom(object):
         This function returns the state of a specific environment,
         containing all window data as a dict of {window_id: window_json}.
 
-        Returns None if the environment does not exist, the reply is invalid,
-        or the request fails (when raise_exceptions=False).
+        Returns None if the environment does not exist, or if the request fails
+        or returns an invalid reply (when raise_exceptions is not True).
         """
         assert isinstance(env, str), "env should be a string"
         if self.offline:
