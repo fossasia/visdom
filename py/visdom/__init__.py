@@ -5528,8 +5528,14 @@ class Visdom(object):
         max_exp = opts.get("max_experiments")
         if max_exp is not None:
             assert Y is not None, "opts.max_experiments requires Y to be provided"
+            assert (
+                not isinstance(max_exp, bool)
+                and isinstance(max_exp, (int, np.integer))
+                and max_exp >= 1
+            ), "opts.max_experiments must be a positive integer"
             if N > max_exp:
-                top_idx = np.argsort(Y)[::-1][:max_exp]
+                # Negate Y so argsort places NaN scores last instead of first.
+                top_idx = np.argsort(-Y, kind="stable")[:max_exp]
                 X = X[top_idx]
                 Y = Y[top_idx]
                 N = len(Y)
