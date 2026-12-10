@@ -464,6 +464,35 @@ def test_learning_curve_sends_one_named_update_per_metric(offline_client):
     assert all(m["win"] == "w1" for m in updates)
 
 
+def test_learning_curve_append_preserves_existing_labels(offline_client):
+    """Appending must not inject default title/axis labels that overwrite the pane."""
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"loss": [0.5]}, step=[2], win="w1", update="append"
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert "title" not in msg["opts"]
+    assert "xlabel" not in msg["opts"]
+    assert "ylabel" not in msg["opts"]
+    assert "title" not in msg["layout"]
+
+
+def test_learning_curve_append_keeps_explicit_labels(offline_client):
+    """Explicit opts passed during an update are still forwarded."""
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"loss": [0.5]},
+            step=[2],
+            win="w1",
+            update="append",
+            opts={"title": "Updated Loss"},
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["opts"]["title"] == "Updated Loss"
+
+
 def test_learning_curve_remove_deletes_the_named_trace(offline_client):
     with patch.object(offline_client, "_send", return_value="w1") as send:
         offline_client.learning_curve({"a": [1.0]}, win="w1", update="remove")

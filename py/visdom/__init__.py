@@ -3482,9 +3482,10 @@ class Visdom(object):
             )
 
         opts = {} if opts is None else dict(opts)
-        opts.setdefault("title", "Learning Curve")
-        opts.setdefault("xlabel", "step")
-        opts.setdefault("ylabel", "metric")
+        if update is None:
+            opts.setdefault("title", "Learning Curve")
+            opts.setdefault("xlabel", "step")
+            opts.setdefault("ylabel", "metric")
         if opts.get("legend") is None:
             legend = names
             opts["legend"] = legend
