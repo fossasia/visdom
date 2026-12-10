@@ -556,6 +556,19 @@ def test_parallel_coordinates_keeps_the_top_experiments_by_y(capture_send):
     assert trace(sent)["line"]["color"] == [0.9, 0.5]
 
 
+def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
+    """Missing (NaN) scores must not displace measured runs when capping."""
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+            Y=np.array([np.nan, 0.9, 0.8, 0.1]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0, 5.0]
+    assert trace(sent)["line"]["color"] == [0.9, 0.8]
+
+
 def test_parallel_coordinates_leaves_a_short_matrix_alone(capture_send):
     """A cap above the row count must not reorder the experiments."""
     sent = capture_send(
@@ -692,6 +705,38 @@ def test_parallel_coordinates_reuses_opts_without_stale_dimensions_or_size(
                 opts=dict(tickvals={0: [1]}, ticktext={0: ["a", "b"]}),
             ),
             "must have the same length",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=0),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=-1),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=True),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=1.5),
+            ),
+            "must be a positive integer",
         ),
     ],
 )
