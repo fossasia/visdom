@@ -514,6 +514,23 @@ def test_update_window_opts_sends_layout_without_content(capture_send):
     assert sent["payload"]["layout"]["xaxis"]["title"] == {"text": "x"}
 
 
+def test_update_window_opts_sends_3d_axes_under_scene(capture_send):
+    """A 3D window keeps its axes in ``scene``, so they are sent there too."""
+    sent = capture_send(
+        lambda v: v.update_window_opts("w1", {"xtick": False, "zlabel": "depth"})
+    )
+    scene = sent["payload"]["layout"]["scene"]
+    assert scene["xaxis"]["showticklabels"] is False
+    assert scene["zaxis"]["title"] == {"text": "depth"}
+    assert "yaxis" not in scene
+
+
+def test_update_window_opts_omits_scene_without_axis_opts(capture_send):
+    """An empty scene would carry nothing, so none is sent."""
+    sent = capture_send(lambda v: v.update_window_opts("w1", {"title": "T"}))
+    assert "scene" not in sent["payload"]["layout"]
+
+
 def test_update_window_opts_routes_env(capture_send):
     sent = capture_send(lambda v: v.update_window_opts("w1", {}, env="e1"))
     assert sent["payload"]["eid"] == "e1"

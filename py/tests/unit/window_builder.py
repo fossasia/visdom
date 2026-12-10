@@ -16,6 +16,7 @@ covered only indirectly through HTTP tests.
 
 import pytest
 
+from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.server_utils import update_window, window
 
 from testutils.payloads import content_args, plot_data, window_args
@@ -249,6 +250,51 @@ def test_unmentioned_layout_keys_survive(plot_pane):
 def test_new_layout_keys_are_added(plot_pane):
     update_window(plot_pane, {"layout": {"xaxis": {"type": "log"}}})
     assert plot_pane["content"]["layout"]["xaxis"] == {"type": "log"}
+
+
+@pytest.fixture
+def scene_pane():
+    scene = {
+        "xaxis": {"title": {"text": "x"}},
+        "zaxis": {"title": {"text": "depth"}},
+        "aspectmode": "cube",
+    }
+    return window(window_args(layout={"title": "3d", "scene": scene}))
+
+
+def test_scene_update_replaces_only_the_axes_it_names(scene_pane):
+    update_window(
+        scene_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    )
+    scene = scene_pane["content"]["layout"]["scene"]
+    assert scene["xaxis"] == {"showticklabels": False}
+    assert scene["zaxis"] == {"title": {"text": "depth"}}
+    assert scene["aspectmode"] == "cube"
+
+
+def test_scene_update_is_ignored_on_a_2d_pane(plot_pane):
+    update_window(
+        plot_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    )
+    assert "scene" not in plot_pane["content"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "scene, noop",
+    [
+        ({"aspectmode": "cube"}, True),
+        ({"zaxis": {"title": {"text": "depth"}}}, True),
+        ({"xaxis": {"showticklabels": False}}, False),
+    ],
+)
+def test_noop_check_agrees_with_the_scene_merge(scene_pane, scene, noop):
+    args = {"layout": {"scene": scene}}
+    assert UpdateHandler.window_args_are_noops(scene_pane, args) is noop
+
+
+def test_scene_update_on_a_2d_pane_is_a_noop(plot_pane):
+    args = {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    assert UpdateHandler.window_args_are_noops(plot_pane, args) is True
 
 
 @pytest.mark.parametrize("args", [{"layout": {"title": None}}, {}])

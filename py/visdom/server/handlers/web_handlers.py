@@ -59,6 +59,7 @@ from visdom.utils.server_utils import (
     load_env,
     broadcast,
     update_window,
+    scene_update_is_noop,
     hash_password_off_loop,
     push_deleted_many_off_loop,
     forget_closed_panes,
@@ -167,7 +168,12 @@ class UpdateHandler(BaseHandler):
         if isinstance(content, dict) and isinstance(content.get("layout"), dict):
             current = content["layout"]
             for key, val in (args.get("layout") or {}).items():
-                if val is not None and current.get(key) != val:
+                if val is None:
+                    continue
+                if key == "scene":
+                    if not scene_update_is_noop(current, val):
+                        return False
+                elif current.get(key) != val:
                     return False
         for key, val in (args.get("opts") or {}).items():
             if val is None:

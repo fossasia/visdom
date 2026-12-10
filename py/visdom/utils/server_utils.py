@@ -893,6 +893,28 @@ def trim_plot_points(pane, ops=None):
                     )
 
 
+def _merge_scene(layout, scene):
+    """Merge a ``scene`` update into a 3D layout one key at a time.
+
+    ``update_window_opts`` cannot know whether its window is 3D, so it sends
+    the axes it names under ``scene`` as well as at the top level. Replacing
+    the whole scene would drop the axes the update left out, so each entry
+    replaces only its own key, the way a 2D axis replaces only itself. A
+    layout without a scene is not 3D, and the update is ignored there.
+    """
+    current = layout.get("scene")
+    if isinstance(current, dict) and isinstance(scene, dict):
+        current.update(scene)
+
+
+def scene_update_is_noop(layout, scene):
+    """Whether ``_merge_scene(layout, scene)`` would leave ``layout`` as it is."""
+    current = layout.get("scene")
+    if not isinstance(current, dict) or not isinstance(scene, dict):
+        return True
+    return all(current.get(key) == val for key, val in scene.items())
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -907,7 +929,11 @@ def update_window(p, args):
     layout_update = args.get("layout", {})
     if has_layout:
         for layout_name, layout_val in layout_update.items():
-            if layout_val is not None:
+            if layout_val is None:
+                continue
+            if layout_name == "scene":
+                _merge_scene(content["layout"], layout_val)
+            else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
     for opt_name, opt_val in opts.items():

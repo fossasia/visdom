@@ -3410,10 +3410,17 @@ class Visdom(object):
         This function allows pushing new options to an existing plot window
         without updating the content
         """
+        layout = _opts2layout(opts)
+        # The window may be 3D, where the axes live under ``scene``. Only the
+        # axes the opts name are sent; the server merges them into a 3D
+        # window's scene and ignores them on a 2D one.
+        scene = _opts2layout(opts, is3d=True)["scene"]
+        if scene:
+            layout["scene"] = scene
         data_to_send = {
             "win": win,
             "eid": env,
-            "layout": _opts2layout(opts),
+            "layout": layout,
             "opts": opts,
         }
         return self._send(data_to_send, endpoint="update")
