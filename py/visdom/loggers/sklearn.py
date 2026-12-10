@@ -8,6 +8,7 @@
 import datetime
 import functools
 import html
+import importlib
 import inspect
 import threading
 import time
@@ -28,6 +29,23 @@ _TITLE = (
 _SECTION = (
     "style='font-size:10px;font-weight:bold;text-transform:uppercase;"
     "color:#888;margin:8px 0 4px'"
+)
+
+
+# The model-selection helpers (cross_val_score, cross_validate,
+# cross_val_predict, learning_curve, validation_curve,
+# permutation_test_score) fit a clone of the estimator once per fold
+# through these workers, and GridSearchCV does the same through _search.
+# The workers are wrapped rather than the public helpers because they are
+# looked up when the helper runs (so a helper imported before autolog() is
+# covered too) and they run on the thread that does the fit, where the
+# thread-local depth would otherwise still be 0 under joblib's threading
+# backend. A worker missing from the installed sklearn is skipped.
+_FOLD_FIT_WORKERS = (
+    ("sklearn.model_selection._validation", "_fit_and_score"),
+    ("sklearn.model_selection._validation", "_fit_and_predict"),
+    ("sklearn.model_selection._validation", "_permutation_test_score"),
+    ("sklearn.model_selection._search", "_fit_and_score"),
 )
 
 
@@ -59,6 +77,11 @@ class VisdomSklearnLogger:
     estimator replaces its panes instead of opening new ones. Distinct
     estimator objects always get their own panes.
 
+    The per-fold fits made inside GridSearchCV/RandomizedSearchCV and
+    inside the cross-validation helpers (cross_val_score, cross_validate,
+    cross_val_predict, learning_curve, validation_curve,
+    permutation_test_score) are not logged one by one.
+
     Usage::
 
         from visdom.loggers import VisdomSklearnLogger
@@ -70,6 +93,11 @@ class VisdomSklearnLogger:
     """
 
     active = None
+    # One wrapper per original function, shared by every module that holds
+    # it (_search imports _fit_and_score from _validation). Two wrappers
+    # with the same qualified name could not both be pickled by reference,
+    # which joblib's multiprocessing backend needs.
+    _depth_wrappers = {}
 
     def __init__(self, viz=None, env=None):
         if viz is None:
@@ -116,6 +144,8 @@ class VisdomSklearnLogger:
             instance._patch(cv_cls, is_cv=True)
         for _name, est_cls in all_estimators():
             instance._patch(est_cls, is_cv=False)
+        for module_name, fn_name in _FOLD_FIT_WORKERS:
+            instance._patch_depth_function(module_name, fn_name)
 
     @staticmethod
     def _fit_signature(original):
@@ -197,6 +227,36 @@ class VisdomSklearnLogger:
 
         patched_fit._visdom_patched = True
         cls.fit = patched_fit
+
+    def _patch_depth_function(self, module_name, name):
+        """Run ``module_name.name`` one level deeper, so the estimator fits
+        it makes are treated as nested and not logged on their own."""
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            return
+        original = getattr(module, name, None)
+        if original is None or getattr(original, "_visdom_patched", False):
+            return
+
+        patched = self._depth_wrappers.get(original)
+        if patched is None:
+            visdom_cls = self.__class__
+
+            @functools.wraps(original)
+            def patched(*args, **kwargs):
+                logger = visdom_cls.active
+                if logger is None:
+                    return original(*args, **kwargs)
+                logger._depth += 1
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    logger._depth -= 1
+
+            patched._visdom_patched = True
+            self._depth_wrappers[original] = patched
+        setattr(module, name, patched)
 
     def _win(self, est, name):
         """Window id for one of est's panes, stable across refits.
