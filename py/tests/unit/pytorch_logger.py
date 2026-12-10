@@ -434,6 +434,32 @@ class TestRank(unittest.TestCase):
         logger.viz.line.assert_not_called()
         dist.get_rank.assert_not_called()
 
+    def test_rejected_log_metrics_disables_further_metric_calls_but_finishes(self):
+        logger = _logger(params={"lr": 0.01})
+        logger.viz.experiment.return_value = {"env_id": "test_env"}
+        logger.viz.log_metrics.return_value = {"error": "rejected"}
+        with logger:
+            logger.log("loss", 1.0)
+            logger.log("loss", 0.5)
+        self.assertEqual(logger.viz.log_metrics.call_count, 1)
+        logger.viz.finish_experiment.assert_called_once()
+
+    def test_non_finite_values_are_not_forwarded_to_log_metrics(self):
+        logger = _logger(params={"lr": 0.01})
+        logger.viz.experiment.return_value = {"env_id": "test_env"}
+        with logger:
+            logger.log("loss", float("nan"))
+            logger.log("loss", float("inf"))
+            logger.log("loss", 0.5)
+        logger.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.5}, step=3, env=logger.env
+        )
+
+    def test_bool_value_raises_type_error(self):
+        logger = _logger()
+        with self.assertRaises(TypeError):
+            logger.log("loss", True)
+
 
 if __name__ == "__main__":
     unittest.main()
