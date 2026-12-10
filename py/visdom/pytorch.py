@@ -7,9 +7,15 @@
 
 import datetime
 import math
+import threading
 import warnings
 
 from visdom.utils import rank_utils
+
+
+def _is_finite(value):
+    """Return True if numeric scalar ``value`` is finite without float overflow."""
+    return not isinstance(value, float) or math.isfinite(value)
 
 
 class VisdomLogger:
@@ -21,11 +27,15 @@ class VisdomLogger:
     viz.line() arguments needed.
 
     Passing params opts into experiment tracking: the run is recorded in
-    the ExperimentStore (viz.experiment() on enter, viz.log_metrics()
-    alongside every plotted point, viz.finish_experiment() on exit) so it
-    becomes queryable via viz.search_experiments() / viz.compare_experiments().
-    Without params, VisdomLogger only ever calls viz.line() — same as
-    before this existed. status is "failed" if the with-block raised,
+    the ExperimentStore (viz.experiment() on enter, viz.log_metrics() for
+    finite numeric values alongside plotted points, and
+    viz.finish_experiment() on exit) so it becomes queryable via
+    viz.search_experiments() / viz.compare_experiments(). Non-finite float
+    values (nan, inf, -inf) are still plotted but skipped by log_metrics(),
+    and if a log_metrics() call is rejected or raises, further metric
+    forwarding stops for the rest of the run while finish_experiment() still
+    runs on exit. Without params, VisdomLogger only ever calls viz.line() —
+    same as before this existed. status is "failed" if the with-block raised,
     "finished" otherwise.
 
     Under distributed training (torchrun, SLURM, mp.spawn) only the main
@@ -78,10 +88,12 @@ class VisdomLogger:
         self._params = params
         self._tracking = params is not None
         self._metric_tracking = params is not None
+        self._tracking_lock = threading.Lock()
         self._wins = {}
         self._step = {}
         self._counter = {}
         self._pending = {}
+        self._pending_metric_sent = set()
 
     @property
     def _is_main(self):
@@ -112,42 +124,52 @@ class VisdomLogger:
         return True
 
     def __enter__(self):
-        self._tracking = self._params is not None and self._is_main
-        self._metric_tracking = self._tracking
-        if self._tracking:
-            try:
-                reply = self.viz.experiment(params=self._params, env=self.env)
-                self._tracking = self._check_experiment_reply(
-                    reply, "start experiment tracking"
-                )
-                self._metric_tracking = self._tracking
-            except Exception as e:
-                warnings.warn(
-                    "VisdomLogger failed to start experiment tracking: {}".format(e)
-                )
-                self._tracking = False
-                self._metric_tracking = False
+        with self._tracking_lock:
+            self._tracking = self._params is not None and self._is_main
+            self._metric_tracking = self._tracking
+            if self._tracking:
+                try:
+                    reply = self.viz.experiment(params=self._params, env=self.env)
+                    self._tracking = self._check_experiment_reply(
+                        reply, "start experiment tracking"
+                    )
+                    self._metric_tracking = self._tracking
+                except Exception as e:
+                    warnings.warn(
+                        "VisdomLogger failed to start experiment tracking: {}".format(e)
+                    )
+                    self._tracking = False
+                    self._metric_tracking = False
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self._is_main:
-            for name, (x_val, value, xlabel) in self._pending.items():
-                self._plot(name, x_val, value, xlabel)
-        if self._tracking:
-            try:
-                reply = self.viz.finish_experiment(
-                    status="failed" if exc_type else "finished", env=self.env
+            for name, (x_val, value, xlabel) in list(self._pending.items()):
+                self._record_point(
+                    name,
+                    x_val,
+                    value,
+                    xlabel,
+                    track_metric=name not in self._pending_metric_sent,
                 )
-                self._check_experiment_reply(reply, "finish experiment tracking")
-            except Exception as e:
-                warnings.warn(
-                    "VisdomLogger failed to finish experiment tracking: {}".format(e)
-                )
-            self._tracking = False
-            self._metric_tracking = False
+        with self._tracking_lock:
+            if self._tracking:
+                try:
+                    reply = self.viz.finish_experiment(
+                        status="failed" if exc_type else "finished", env=self.env
+                    )
+                    self._check_experiment_reply(reply, "finish experiment tracking")
+                except Exception as e:
+                    warnings.warn(
+                        "VisdomLogger failed to finish experiment tracking: {}".format(
+                            e
+                        )
+                    )
+                self._tracking = False
+                self._metric_tracking = False
         return False
 
-    def _plot(self, name, x_val, value, xlabel):
+    def _plot_line(self, name, x_val, value, xlabel):
         win = None
         try:
             if name not in self._wins:
@@ -169,27 +191,55 @@ class VisdomLogger:
                 )
         except Exception as e:
             warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
-        if self._metric_tracking and math.isfinite(value):
+        return bool(win)
+
+    def _log_metric(self, name, x_val, value):
+        with self._tracking_lock:
+            if not self._metric_tracking or not _is_finite(value):
+                return False
             try:
                 reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
                 if not self._check_experiment_reply(
                     reply, "log metric {!r}".format(name)
                 ):
                     self._metric_tracking = False
+                    return False
+                return True
             except Exception as e:
                 warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
                 self._metric_tracking = False
-        return bool(win)
+                return False
+
+    def _plot(self, name, x_val, value, xlabel, track_metric=True):
+        plotted = self._plot_line(name, x_val, value, xlabel)
+        if track_metric:
+            self._log_metric(name, x_val, value)
+        return plotted
+
+    def _record_point(self, name, x_val, value, xlabel, track_metric=True):
+        plotted = self._plot_line(name, x_val, value, xlabel)
+        metric_sent = (not track_metric) or self._log_metric(name, x_val, value)
+        if plotted:
+            self._pending.pop(name, None)
+            self._pending_metric_sent.discard(name)
+        else:
+            self._pending[name] = (x_val, value, xlabel)
+            if metric_sent:
+                self._pending_metric_sent.add(name)
+            else:
+                self._pending_metric_sent.discard(name)
 
     def log(self, name, value, x=None, xlabel="epoch"):
-        """Log a scalar value under the given metric name.
+        """Log a numeric scalar value under the given metric name.
 
         Call once per epoch outside the batch loop. The x-axis auto-increments
         from 1 so graphs read "epoch 1 ... N" with no extra arguments needed.
 
         Args:
             name: metric name, used as the window title and y-axis label.
-            value: scalar value to plot.
+            value: numeric scalar value to plot (``int``, ``float``, or a
+                one-element tensor/array supporting ``.item()``); ``bool``
+                raises ``TypeError``.
             x: override the x-axis position. Use only when you need an
                explicit value (e.g. global batch step for per-batch logging).
             xlabel: x-axis label (default: "epoch"). Set to "step" when
@@ -224,9 +274,7 @@ class VisdomLogger:
 
         if self._counter[name] > 1 and self._counter[name] % self.log_every != 0:
             self._pending[name] = (x_val, value, xlabel)
+            self._pending_metric_sent.discard(name)
             return
 
-        if self._plot(name, x_val, value, xlabel):
-            self._pending.pop(name, None)
-        else:
-            self._pending[name] = (x_val, value, xlabel)
+        self._record_point(name, x_val, value, xlabel)
