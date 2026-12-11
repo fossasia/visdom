@@ -510,6 +510,25 @@ def test_learning_curve_append_defaults_labels_when_window_missing(offline_clien
     assert msg["layout"]["yaxis"]["title"] == {"text": "metric"}
 
 
+def test_learning_curve_append_no_preflight_puts_defaults_only_in_layout_create(
+    offline_client,
+):
+    """With preflight disabled, defaults go to layout_create without mutating opts."""
+    offline_client.use_preflight_checks = False
+    with patch.object(offline_client, "_send", return_value="w_new") as send:
+        offline_client.learning_curve(
+            {"loss": [0.5]}, step=[1], win="w_new", update="append"
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert "title" not in msg["opts"]
+    assert "xlabel" not in msg["opts"]
+    assert "ylabel" not in msg["opts"]
+    assert msg["layout_create"]["title"] == {"text": "Learning Curve"}
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "step"}
+    assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
 def test_learning_curve_remove_deletes_the_named_trace(offline_client):
     with patch.object(offline_client, "_send", return_value="w1") as send:
         offline_client.learning_curve({"a": [1.0]}, win="w1", update="remove")
