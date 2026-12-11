@@ -22,12 +22,13 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+from joblib import parallel_backend
 from sklearn.ensemble import (
     GradientBoostingRegressor,
     HistGradientBoostingClassifier,
 )
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import GridSearchCV, cross_val_score
 from sklearn.neural_network import MLPClassifier
 
 from visdom.loggers.sklearn import VisdomSklearnLogger
@@ -513,6 +514,37 @@ class TestPatchDepth(unittest.TestCase):
             outer = Outer().fit(np.zeros((2, 1)), np.zeros(2))
         mock_log.assert_called_once()
         self.assertIs(mock_log.call_args[0][0], outer)
+
+    def test_cross_validation_does_not_log_each_fold(self):
+        """The shared sklearn worker suppresses estimator-level fold logs."""
+        self.logger._patch_cv_helpers()
+        self.logger._patch(LogisticRegression, is_cv=False)
+        X = np.arange(24, dtype=float).reshape(12, 2)
+        y = np.array([0, 1] * 6)
+
+        with patch.object(self.logger, "_log_plain") as mock_log:
+            with parallel_backend("threading"):
+                cross_val_score(LogisticRegression(), X, y, cv=3, n_jobs=2)
+
+        mock_log.assert_not_called()
+
+    def test_threaded_grid_search_logs_only_the_search(self):
+        """Fold fits in joblib threads do not become separate model panes."""
+        self.logger._patch_cv_helpers()
+        self.logger._patch(LogisticRegression, is_cv=False)
+        self.logger._patch(GridSearchCV, is_cv=True)
+        X = np.arange(24, dtype=float).reshape(12, 2)
+        y = np.array([0, 1] * 6)
+        search = GridSearchCV(LogisticRegression(), {"C": [0.1, 1.0]}, cv=3, n_jobs=2)
+
+        with patch.object(self.logger, "_log_plain") as mock_plain:
+            with patch.object(self.logger, "_log_cv") as mock_cv:
+                with parallel_backend("threading"):
+                    search.fit(X, y)
+
+        mock_plain.assert_not_called()
+        mock_cv.assert_called_once()
+        self.assertIs(mock_cv.call_args.args[0], search)
 
     def test_logging_exception_is_swallowed_and_warned(self):
         """A failure while building panes must not break the user's fit()."""

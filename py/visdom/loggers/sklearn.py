@@ -59,6 +59,9 @@ class VisdomSklearnLogger:
     estimator replaces its panes instead of opening new ones. Distinct
     estimator objects always get their own panes.
 
+    Fold fits dispatched by sklearn's cross-validation helpers are not
+    logged individually, including when joblib uses its threading backend.
+
     Usage::
 
         from visdom.loggers import VisdomSklearnLogger
@@ -114,8 +117,43 @@ class VisdomSklearnLogger:
         cls.active = instance
         for cv_cls in (GridSearchCV, RandomizedSearchCV):
             instance._patch(cv_cls, is_cv=True)
+        instance._patch_cv_helpers()
         for _name, est_cls in all_estimators():
             instance._patch(est_cls, is_cv=False)
+
+    def _patch_cv_helpers(self):
+        """Suppress per-fold logging inside sklearn's shared CV worker."""
+
+        def wrap(original):
+            visdom_cls = self.__class__
+
+            @functools.wraps(original)
+            def patched(*args, **kwargs):
+                logger = visdom_cls.active
+                if logger is None:
+                    return original(*args, **kwargs)
+                logger._depth += 1
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    logger._depth -= 1
+
+            return patched
+
+        try:
+            from sklearn.model_selection import _search, _validation
+        except ImportError:
+            return
+        for module in (_validation, _search):
+            original = getattr(module, "_fit_and_score", None)
+            if original is None:
+                continue
+            patched = getattr(original, "_visdom_patched_wrapper", None)
+            if patched is None:
+                patched = wrap(original)
+                original._visdom_patched_wrapper = patched
+                patched._visdom_patched_wrapper = patched
+            module._fit_and_score = patched
 
     @staticmethod
     def _fit_signature(original):
