@@ -216,6 +216,35 @@ def _is_loopback(host):
         return False
 
 
+def _is_metrics_append_post(url, data):
+    """Return True for ``/experiments/log`` ``action='metrics'`` POSTs.
+
+    Metric observations append without server-side deduplication, so an
+    ambiguous connection or read failure must not automatically replay the
+    request and double-record the batch.
+    """
+    if not url:
+        return False
+    path = urlparse(url).path.rstrip("/")
+    if path.rsplit("/", 2)[-2:] != ["experiments", "log"]:
+        return False
+    if isinstance(data, Mapping):
+        payload = data
+    elif isinstance(data, (bytes, bytearray)):
+        try:
+            payload = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False
+    elif isstr(data):
+        try:
+            payload = json.loads(data)
+        except ValueError:
+            return False
+    else:
+        return False
+    return isinstance(payload, dict) and payload.get("action") == "metrics"
+
+
 class _KeySession(requests.Session):
     def rebuild_auth(self, prepared_request, response):
         if self.should_strip_auth(response.request.url, prepared_request.url):
@@ -1694,7 +1723,9 @@ class Visdom(object):
         except (requests.ConnectionError, requests.Timeout):
             if not had_session:
                 raise
-            logger.warning("Connection failed, resetting session and retrying...")
+            no_retry = _is_metrics_append_post(url, data)
+            if not no_retry:
+                logger.warning("Connection failed, resetting session and retrying...")
             with self._session_lock:
                 try:
                     if self._session is not None:
@@ -1702,6 +1733,8 @@ class Visdom(object):
                 except Exception:
                     pass
                 self._session = None
+            if no_retry:
+                raise
             r = self.session.post(url, data=data, timeout=(20, None))
             self._note_refusal(r.status_code, r.text)
             return r.text
