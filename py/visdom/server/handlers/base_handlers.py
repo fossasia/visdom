@@ -295,7 +295,7 @@ class BaseHandler(
             self.finish({"error": "Your role is read-only in this workspace."})
             return
         refusal = self.workspace_manager.storage_refusal(workspace_id)
-        if refusal and self._writes(FILL_ENDPOINTS):
+        if refusal and self._writes(FILL_ENDPOINTS) and self.body_fills():
             self.set_status(402)
             self.finish({"error": refusal})
             return
@@ -310,6 +310,18 @@ class BaseHandler(
             and endpoint in endpoints
             and self.body_writes()
         )
+
+    def body_fills(self):
+        """Whether this write can add data, for a handler whose path cannot say.
+
+        A write that only removes is what lets a full workspace be cleaned up,
+        which is why ``close`` and ``delete_env`` are left out of
+        :data:`FILL_ENDPOINTS`. An endpoint that carries the operation in its
+        body overrides this to exempt its removals the same way. Like
+        :meth:`body_writes`, it decides on the request body alone, must not
+        raise, and answers yes for a body it cannot read.
+        """
+        return True
 
     def body_writes(self):
         """Whether this POST's body asks for a change, for a handler whose path cannot say.
