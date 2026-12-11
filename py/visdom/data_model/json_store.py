@@ -255,7 +255,10 @@ class JSONStore(DataStore):
 
     def save_env(self, eid, env_data):
         """Persist a single environment; return ``True`` if written, else ``False``."""
-        return bool(self.save_envs({eid: env_data}, [eid]))
+        try:
+            return bool(self.save_envs({eid: env_data}, [eid]))
+        except EnvSaveError as error:
+            raise error.failed[eid] from None
 
     def save_envs(self, state, eids):
         """Persist the named subset of ``state``; return the ids actually written.
@@ -280,8 +283,6 @@ class JSONStore(DataStore):
                 continue
             if saved:
                 written.append(eid)
-        if len(failed) == 1 and not written:
-            raise next(iter(failed.values()))
         if failed:
             raise EnvSaveError(written, failed) from next(iter(failed.values()))
         return written

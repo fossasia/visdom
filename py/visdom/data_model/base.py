@@ -37,9 +37,13 @@ def read_json_file(path, default=UNREADABLE_JSON):
 class EnvSaveError(OSError):
     def __init__(self, written, failed):
         self.written = list(written)
-        self.failed = list(failed)
+        self.failed = dict(failed)
         super().__init__(
-            "Could not save environments: %s" % ", ".join(map(repr, self.failed))
+            "Could not save environments: %s"
+            % "; ".join(
+                "%r (%s: %s)" % (eid, type(error).__name__, error)
+                for eid, error in self.failed.items()
+            )
         )
 
 
