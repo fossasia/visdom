@@ -6,6 +6,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -45,7 +46,7 @@ def _capture(viz, call, win_exists=True):
     def capture(msg, endpoint="events", **_):
         sent["payload"] = msg
         sent["endpoint"] = endpoint
-        return "win1"
+        return msg.get("win") or "win1"
 
     with (
         patch.object(viz, "_send", side_effect=capture),
@@ -53,6 +54,52 @@ def _capture(viz, call, win_exists=True):
     ):
         call()
     return sent
+
+
+class _HttpResponse:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
+
+
+class _FakeSession:
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = []
+
+    def post(self, url, data=None, timeout=None):
+        self.calls.append((url, data))
+        outcome = self._responses.pop(0)
+        return outcome(url, data) if callable(outcome) else outcome
+
+
+def _install_http_responses(viz, responses):
+    session = _FakeSession(responses)
+    viz._session = session
+    viz._handle_post = visdom.Visdom._handle_post.__get__(viz, visdom.Visdom)
+    return session
+
+
+def _response_loss_sender(loss_mode):
+    sent_calls = []
+
+    def send_side_effect(msg, endpoint="events", **_):
+        sent_calls.append({"endpoint": endpoint, "payload": dict(msg)})
+        if len(sent_calls) == 1:
+            if loss_mode == "exception":
+                raise RuntimeError("response lost")
+            return False
+        return msg["win"]
+
+    return sent_calls, send_side_effect
+
+
+_REFUSAL_RESPONSES = (
+    (401, '{"detail":"Invalid or expired API key"}'),
+    (402, '{"error":"out of storage"}'),
+    (403, "<html><body>403 Forbidden</body></html>"),
+    (403, "Unauthorized"),
+)
 
 
 class TestAfterIteration(unittest.TestCase):
@@ -68,7 +115,9 @@ class TestAfterIteration(unittest.TestCase):
         self.assertEqual(sent["endpoint"], "events")
         self.assertEqual(sent["payload"]["eid"], "xgb_test")
         self.assertEqual(sent["payload"]["data"][0]["name"], "train")
-        self.assertEqual(self.logger._wins["rmse"], "win1")
+        win = sent["payload"]["win"]
+        self.assertTrue(isinstance(win, str) and win.startswith("window_"))
+        self.assertEqual(self.logger._wins["rmse"], win)
 
     def test_later_round_appends_to_the_existing_window(self):
         self.logger._wins["rmse"] = "existing_win"
@@ -114,6 +163,89 @@ class TestAfterIteration(unittest.TestCase):
             with self.assertWarns(UserWarning):
                 self.logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
 
+    def test_failed_window_creation_is_not_tracked(self):
+        with patch.object(self.viz, "line", return_value=False) as line_mock:
+            self.logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+        line_mock.assert_called_once()
+        candidate = line_mock.call_args.kwargs["win"]
+        self.assertTrue(isinstance(candidate, str) and candidate.startswith("window_"))
+        self.assertNotIn("rmse", self.logger._wins)
+        self.assertEqual(self.logger._pending_wins["rmse"], candidate)
+
+    def test_window_is_created_again_once_the_server_recovers(self):
+        with patch.object(self.viz, "line", return_value=False) as line_mock:
+            self.logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+        line_mock.assert_called_once()
+        candidate = line_mock.call_args.kwargs["win"]
+        sent = _capture(
+            self.viz,
+            lambda: self.logger.after_iteration(None, 1, {"train": {"rmse": [0.4]}}),
+        )
+        self.assertEqual(sent["endpoint"], "events")
+        self.assertEqual(sent["payload"].get("win"), candidate)
+        self.assertEqual(self.logger._wins["rmse"], candidate)
+
+    def test_http_refusal_response_is_not_tracked_for_metric_window(self):
+        for status, body in _REFUSAL_RESPONSES:
+            with self.subTest(status=status, body=body):
+                viz = _unconnected_visdom()
+                logger = VisdomXGBLogger(viz, env="xgb_test")
+                _install_http_responses(
+                    viz,
+                    [
+                        _HttpResponse(status, body),
+                        lambda url, data: _HttpResponse(200, json.loads(data)["win"]),
+                    ],
+                )
+                with (
+                    patch.object(viz, "line", wraps=viz.line) as line_spy,
+                    patch.object(visdom.logger, "warning"),
+                ):
+                    logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+                    line_spy.assert_called_once()
+                    candidate = line_spy.call_args.kwargs["win"]
+                    self.assertNotIn("rmse", logger._wins)
+
+                    logger.after_iteration(None, 1, {"train": {"rmse": [0.4]}})
+                self.assertEqual(line_spy.call_count, 2)
+                self.assertEqual(line_spy.call_args.kwargs["win"], candidate)
+                self.assertNotIn("update", line_spy.call_args.kwargs)
+                self.assertEqual(logger._wins["rmse"], candidate)
+
+    def test_response_loss_retains_candidate_window_id_across_retries(self):
+        for loss_mode in ("false", "exception"):
+            with self.subTest(loss_mode=loss_mode):
+                viz = _unconnected_visdom()
+                logger = VisdomXGBLogger(viz, env="xgb_test")
+                sent_calls, send_side_effect = _response_loss_sender(loss_mode)
+                with (
+                    patch.object(viz, "line", wraps=viz.line) as line_spy,
+                    patch.object(viz, "_send", side_effect=send_side_effect),
+                    patch.object(viz, "win_exists", return_value=True),
+                ):
+                    if loss_mode == "exception":
+                        with self.assertWarns(UserWarning):
+                            logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+                    else:
+                        logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+                    line_spy.assert_called_once()
+                    self.assertEqual(len(sent_calls), 1)
+                    candidate = sent_calls[0]["payload"]["win"]
+                    self.assertTrue(
+                        isinstance(candidate, str) and candidate.startswith("window_")
+                    )
+                    self.assertNotIn("rmse", logger._wins)
+
+                    logger.after_iteration(None, 1, {"train": {"rmse": [0.4]}})
+                    self.assertEqual(sent_calls[1]["endpoint"], "events")
+                    self.assertEqual(sent_calls[1]["payload"]["win"], candidate)
+                    self.assertEqual(logger._wins["rmse"], candidate)
+
+                    logger.after_iteration(None, 2, {"train": {"rmse": [0.3]}})
+                    self.assertEqual(sent_calls[2]["endpoint"], "update")
+                    self.assertTrue(sent_calls[2]["payload"]["append"])
+                    self.assertEqual(sent_calls[2]["payload"]["win"], candidate)
+
 
 class TestAfterTraining(unittest.TestCase):
     def setUp(self):
@@ -130,9 +262,9 @@ class TestAfterTraining(unittest.TestCase):
 
     def test_second_call_reuses_the_summary_window(self):
         model = Mock(best_iteration=1, best_score=0.5)
-        _capture(self.viz, lambda: self.logger.after_training(model))
+        first = _capture(self.viz, lambda: self.logger.after_training(model))
         sent = _capture(self.viz, lambda: self.logger.after_training(model))
-        self.assertEqual(sent["payload"]["win"], "win1")
+        self.assertEqual(sent["payload"]["win"], first["payload"]["win"])
 
     def test_missing_best_iteration_is_a_no_op(self):
         model = Mock(spec=[])
@@ -144,6 +276,86 @@ class TestAfterTraining(unittest.TestCase):
         model = Mock(best_iteration=None, best_score=None)
         result = self.logger.after_training(model)
         self.assertIs(result, model)
+
+    def test_failed_summary_creation_is_not_tracked(self):
+        model = Mock(best_iteration=1, best_score=0.5)
+        with patch.object(self.viz, "text", return_value=False) as text_mock:
+            self.logger.after_training(model)
+        text_mock.assert_called_once()
+        candidate = text_mock.call_args.kwargs["win"]
+        self.assertTrue(isinstance(candidate, str) and candidate.startswith("window_"))
+        self.assertNotIn("__summary__", self.logger._wins)
+        self.assertEqual(self.logger._pending_wins["__summary__"], candidate)
+
+    def test_summary_window_is_created_again_once_the_server_recovers(self):
+        model = Mock(best_iteration=1, best_score=0.5)
+        with patch.object(self.viz, "text", return_value=False) as text_mock:
+            self.logger.after_training(model)
+        text_mock.assert_called_once()
+        candidate = text_mock.call_args.kwargs["win"]
+        sent = _capture(self.viz, lambda: self.logger.after_training(model))
+        self.assertEqual(sent["endpoint"], "events")
+        self.assertEqual(sent["payload"].get("win"), candidate)
+        self.assertEqual(self.logger._wins["__summary__"], candidate)
+
+    def test_http_refusal_response_is_not_tracked_for_summary_window(self):
+        model = Mock(best_iteration=1, best_score=0.5)
+        for status, body in _REFUSAL_RESPONSES:
+            with self.subTest(status=status, body=body):
+                viz = _unconnected_visdom()
+                logger = VisdomXGBLogger(viz, env="xgb_test")
+                _install_http_responses(
+                    viz,
+                    [
+                        _HttpResponse(status, body),
+                        lambda url, data: _HttpResponse(200, json.loads(data)["win"]),
+                    ],
+                )
+                with (
+                    patch.object(viz, "text", wraps=viz.text) as text_spy,
+                    patch.object(visdom.logger, "warning"),
+                ):
+                    logger.after_training(model)
+                    text_spy.assert_called_once()
+                    candidate = text_spy.call_args.kwargs["win"]
+                    self.assertNotIn("__summary__", logger._wins)
+
+                    logger.after_training(model)
+                self.assertEqual(text_spy.call_count, 2)
+                self.assertEqual(text_spy.call_args.kwargs["win"], candidate)
+                self.assertEqual(logger._wins["__summary__"], candidate)
+
+    def test_summary_response_loss_retains_candidate_window_id_across_retries(self):
+        model = Mock(best_iteration=1, best_score=0.5)
+        for loss_mode in ("false", "exception"):
+            with self.subTest(loss_mode=loss_mode):
+                viz = _unconnected_visdom()
+                logger = VisdomXGBLogger(viz, env="xgb_test")
+                sent_calls, send_side_effect = _response_loss_sender(loss_mode)
+                with (
+                    patch.object(viz, "text", wraps=viz.text) as text_spy,
+                    patch.object(viz, "_send", side_effect=send_side_effect),
+                ):
+                    if loss_mode == "exception":
+                        with self.assertWarns(UserWarning):
+                            logger.after_training(model)
+                    else:
+                        logger.after_training(model)
+                    text_spy.assert_called_once()
+                    self.assertEqual(len(sent_calls), 1)
+                    candidate = sent_calls[0]["payload"]["win"]
+                    self.assertTrue(
+                        isinstance(candidate, str) and candidate.startswith("window_")
+                    )
+                    self.assertNotIn("__summary__", logger._wins)
+
+                    logger.after_training(model)
+                    self.assertEqual(sent_calls[1]["endpoint"], "events")
+                    self.assertEqual(sent_calls[1]["payload"]["win"], candidate)
+                    self.assertEqual(logger._wins["__summary__"], candidate)
+
+                    logger.after_training(model)
+                    self.assertEqual(sent_calls[2]["payload"]["win"], candidate)
 
 
 class TestAutolog(unittest.TestCase):
@@ -160,7 +372,9 @@ class TestAutolog(unittest.TestCase):
         logger = VisdomXGBLogger.autolog(viz=self.viz, env="xgb_autolog")
         dtrain = self._dtrain()
         with (
-            patch.object(self.viz, "_send", return_value="win1") as send,
+            patch.object(
+                self.viz, "_send", side_effect=lambda msg, *a, **kw: msg["win"]
+            ) as send,
             patch.object(self.viz, "win_exists", return_value=True),
         ):
             xgb.train(
@@ -191,11 +405,46 @@ class TestAutolog(unittest.TestCase):
         y = np.array([0.0, 1.0, 2.0, 3.0])
         model = xgb.XGBRegressor(n_estimators=3, verbosity=0)
         with (
-            patch.object(self.viz, "_send", return_value="win1") as send,
+            patch.object(
+                self.viz, "_send", side_effect=lambda msg, *a, **kw: msg["win"]
+            ) as send,
             patch.object(self.viz, "win_exists", return_value=True),
         ):
             model.fit(X, y, eval_set=[(X, y)], verbose=False)
         self.assertTrue(send.called)
+
+    def test_new_top_level_run_resets_pending_window_ids(self):
+        logger = VisdomXGBLogger.autolog(viz=self.viz, env="xgb_autolog")
+        dtrain = self._dtrain()
+        sent_wins = []
+
+        def fail_once(msg, endpoint="events", **_):
+            sent_wins.append(msg["win"])
+            return False if len(sent_wins) == 1 else msg["win"]
+
+        with (
+            patch.object(self.viz, "_send", side_effect=fail_once),
+            patch.object(self.viz, "win_exists", return_value=True),
+        ):
+            xgb.train(
+                {"objective": "reg:squarederror", "verbosity": 0},
+                dtrain,
+                num_boost_round=1,
+                evals=[(dtrain, "train")],
+                verbose_eval=False,
+            )
+            self.assertNotIn("rmse", logger._wins)
+            self.assertEqual(logger._pending_wins["rmse"], sent_wins[0])
+
+            xgb.train(
+                {"objective": "reg:squarederror", "verbosity": 0},
+                dtrain,
+                num_boost_round=1,
+                evals=[(dtrain, "train")],
+                verbose_eval=False,
+            )
+        self.assertNotEqual(sent_wins[1], sent_wins[0])
+        self.assertEqual(logger._wins["rmse"], sent_wins[1])
 
 
 if __name__ == "__main__":

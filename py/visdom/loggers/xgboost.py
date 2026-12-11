@@ -9,6 +9,8 @@ import datetime
 import functools
 import warnings
 
+from visdom.utils.shared_utils import get_new_window_id
+
 try:
     from xgboost.callback import TrainingCallback
 except ImportError:
@@ -76,7 +78,27 @@ class VisdomXGBLogger(TrainingCallback):
             datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         )
         self._wins = {}
+        self._pending_wins = {}
         self._depth = 0
+
+    def _reset_windows(self):
+        """Clear confirmed and pending window IDs before a fresh top-level run."""
+        self._wins = {}
+        self._pending_wins = {}
+
+    def _candidate_win(self, key):
+        """Return a stable window ID for an unconfirmed pane creation."""
+        win = self._pending_wins.get(key)
+        if win is None:
+            win = get_new_window_id()
+            self._pending_wins[key] = win
+        return win
+
+    def _record_window(self, key, candidate, returned):
+        """Cache a created window ID only when the response confirms candidate."""
+        if returned == candidate:
+            self._pending_wins.pop(key, None)
+            self._wins[key] = returned
 
     @classmethod
     def autolog(cls, viz=None, env=None):
@@ -167,7 +189,7 @@ class VisdomXGBLogger(TrainingCallback):
             if logger is None:
                 return original(*args, **kwargs)
             if logger._depth == 0:
-                logger._wins = {}
+                logger._reset_windows()
             callbacks = list(kwargs.get("callbacks") or [])
             if logger not in callbacks:
                 callbacks.append(logger)
@@ -196,7 +218,7 @@ class VisdomXGBLogger(TrainingCallback):
             if logger is None:
                 return original(self_est, *args, **kwargs)
             if logger._depth == 0:
-                logger._wins = {}
+                logger._reset_windows()
             original_callbacks = self_est.callbacks
             callbacks = list(original_callbacks or [])
             if logger not in callbacks:
@@ -230,7 +252,7 @@ class VisdomXGBLogger(TrainingCallback):
             if logger is None:
                 return original(self_est, *args, **kwargs)
             if logger._depth == 0:
-                logger._wins = {}
+                logger._reset_windows()
             logger._depth += 1
             try:
                 return original(self_est, *args, **kwargs)
@@ -256,7 +278,7 @@ class VisdomXGBLogger(TrainingCallback):
             if logger is None:
                 return original(*args, **kwargs)
             if logger._depth == 0:
-                logger._wins = {}
+                logger._reset_windows()
             logger._depth += 1
             try:
                 return original(*args, **kwargs)
@@ -276,9 +298,11 @@ class VisdomXGBLogger(TrainingCallback):
                     win_name = metric_name
                     trace_name = data_name
                     if win_name not in self._wins:
-                        self._wins[win_name] = self.viz.line(
+                        candidate = self._candidate_win(win_name)
+                        win = self.viz.line(
                             X=[epoch],
                             Y=[value],
+                            win=candidate,
                             env=self.env,
                             name=trace_name,
                             opts={
@@ -288,6 +312,7 @@ class VisdomXGBLogger(TrainingCallback):
                                 "showlegend": True,
                             },
                         )
+                        self._record_window(win_name, candidate, win)
                     elif epoch == 0:
                         # New run reusing an old window (nested fit, or a
                         # manually reused callback) — replace, don't append.
@@ -325,8 +350,10 @@ class VisdomXGBLogger(TrainingCallback):
             )
             try:
                 summary_win = self._wins.get("__summary__")
-                if summary_win is None:
-                    self._wins["__summary__"] = self.viz.text(text, env=self.env)
+                if not summary_win:
+                    candidate = self._candidate_win("__summary__")
+                    summary_win = self.viz.text(text, win=candidate, env=self.env)
+                    self._record_window("__summary__", candidate, summary_win)
                 else:
                     self.viz.text(text, win=summary_win, env=self.env)
             except Exception as e:
