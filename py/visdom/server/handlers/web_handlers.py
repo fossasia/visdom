@@ -171,7 +171,7 @@ class UpdateHandler(BaseHandler):
                 if val is None:
                     continue
                 if key == "scene":
-                    if not scene_update_is_noop(current, val):
+                    if not scene_update_is_noop(content, val):
                         return False
                 elif current.get(key) != val:
                     return False

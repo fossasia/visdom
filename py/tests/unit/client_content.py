@@ -531,6 +531,16 @@ def test_update_window_opts_omits_scene_without_axis_opts(capture_send):
     assert "scene" not in sent["payload"]["layout"]
 
 
+def test_update_window_opts_accepts_a_zero_tick_step(capture_send):
+    """A zero step means automatic ticks, so it must not divide into nticks."""
+    opts = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 0}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["dtick"] == 0
+    assert layout["scene"]["xaxis"]["dtick"] == 0
+    assert "nticks" not in layout["scene"]["xaxis"]
+
+
 def test_update_window_opts_routes_env(capture_send):
     sent = capture_send(lambda v: v.update_window_opts("w1", {}, env="e1"))
     assert sent["payload"]["eid"] == "e1"

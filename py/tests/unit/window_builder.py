@@ -297,6 +297,21 @@ def test_scene_update_on_a_2d_pane_is_a_noop(plot_pane):
     assert UpdateHandler.window_args_are_noops(plot_pane, args) is True
 
 
+@pytest.fixture
+def bare_3d_pane():
+    """A 3D pane made with an empty layout, as ``plotlyplot`` allows."""
+    trace = {"type": "scatter3d", "x": [1], "y": [2], "z": [3]}
+    return window(window_args(data=[trace], layout={}))
+
+
+def test_scene_update_creates_the_scene_of_a_bare_3d_pane(bare_3d_pane):
+    args = {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    assert UpdateHandler.window_args_are_noops(bare_3d_pane, args) is False
+    update_window(bare_3d_pane, args)
+    scene = bare_3d_pane["content"]["layout"]["scene"]
+    assert scene == {"xaxis": {"showticklabels": False}}
+
+
 @pytest.mark.parametrize("args", [{"layout": {"title": None}}, {}])
 def test_layout_is_left_alone(plot_pane, args):
     update_window(plot_pane, args)

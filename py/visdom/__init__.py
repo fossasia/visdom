@@ -389,7 +389,8 @@ def _axisformat3d(xyz, opts):
             opts.get(xyz + "tickmin") is not None
             and opts.get(xyz + "tickmax") is not None
         )
-        has_step = has_ticks and opts.get(xyz + "tickstep") is not None
+        # A zero step means automatic ticks to Plotly, so it gets no nticks.
+        has_step = has_ticks and bool(opts.get(xyz + "tickstep"))
         label = opts.get(xyz + "label")
         return {
             "type": opts.get(xyz + "type"),
