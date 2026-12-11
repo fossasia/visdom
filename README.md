@@ -1267,6 +1267,8 @@ vis.learning_curve(
 ```
 
 
+For custom labels, use a metric-name mapping such as `opts={"legend": {"train_loss": "Training loss", "val_loss": "Validation loss"}}`. Pass the same mapping on updates and removals: metric order can change, and a subset of metrics can be updated without shifting labels. Missing mapping keys keep their metric names. Labels must be unique strings, and a fallback metric name cannot reuse an explicitly mapped label, even across separate calls. List/tuple legends remain positional when creating a plot. Updates and removals with list/tuple legends target metric names, as before, and warn when the list differs from the supplied metric names. Use the mapping form to update or remove traces whose display labels differ from their metric names.
+
 #### vis.stem
 This function draws a stem plot. It takes as input an `N` or `NxM` tensor
 `X` that specifies the values of the `N` points in the `M` time series.
