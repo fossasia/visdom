@@ -304,6 +304,33 @@ def test_images_wraps_onto_further_rows(capture_send):
     assert pixels.shape == ((4 + 4) * 2, (4 + 4) * 2, 3)
 
 
+@pytest.mark.parametrize("nrow", [0, -1])
+def test_images_rejects_a_non_positive_nrow(offline_client, nrow):
+    with pytest.raises(ValueError, match="nrow must be at least 1"):
+        offline_client.images(np.zeros((2, 3, 4, 4), dtype=np.uint8), nrow=nrow)
+
+
+@pytest.mark.parametrize("nrow", [2.5, "2", None, True])
+def test_images_rejects_a_non_integer_nrow(offline_client, nrow):
+    with pytest.raises(TypeError, match="nrow must be an integer"):
+        offline_client.images(np.zeros((2, 3, 4, 4), dtype=np.uint8), nrow=nrow)
+
+
+def test_images_accepts_a_numpy_integer_nrow(capture_send):
+    sent = capture_send(
+        lambda v: v.images(np.zeros((4, 3, 4, 4), dtype=np.uint8), nrow=np.int64(2))
+    )
+    _, pixels = decode(sent)
+    assert pixels.shape == ((4 + 4) * 2, (4 + 4) * 2, 3)
+
+
+def test_images_ignores_nrow_for_a_single_image(capture_send):
+    """No grid is built for one image, so nrow isn't checked (or used)."""
+    sent = capture_send(lambda v: v.images(np.zeros((3, 4, 4), dtype=np.uint8), nrow=0))
+    _, pixels = decode(sent)
+    assert pixels.shape == (4, 4, 3)
+
+
 def test_images_accepts_a_list_of_arrays(capture_send):
     sent = capture_send(
         lambda v: v.images([np.zeros((3, 4, 4), dtype=np.uint8)] * 2, nrow=2)
