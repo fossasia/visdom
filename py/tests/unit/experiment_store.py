@@ -473,6 +473,26 @@ def test_delete_experiment_through_lazy_env(live_experiments, live_state, store)
     assert "w" in env["jsons"]
 
 
+def test_delete_experiment_uses_persist_hook(store):
+    """delete_experiment routes writes through persist, not datastore.save_env."""
+    store.save_env("main", {"jsons": {"w": {"id": "w"}}, "reload": {}})
+    ExperimentStore(store).log_experiment("main", params={"lr": 0.01})
+    live = {"main": store.load_env("main")}
+    persisted = []
+    experiments = ExperimentStore(
+        store,
+        env_provider=live.get,
+        persist=lambda eid, env: persisted.append((eid, env)),
+    )
+
+    assert experiments.delete_experiment("main") is True
+
+    assert "experiment" not in live["main"]
+    assert len(persisted) == 1
+    assert persisted[0][0] == "main"
+    assert "experiment" in store.load_env("main")
+
+
 # -- ExperimentStore with persistence disabled --------------------------------
 
 
