@@ -468,6 +468,8 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
                     [("train", [1.0, 2.0, 3.0]), ("val", [-1.0, -2.0, -3.0])],
                 )
                 self.assertEqual(opts, dict(title="Loss", legend=["train", "val"]))
+                layout = self.get_win_data(win)["content"]["layout"]
+                self.assertTrue(layout.get("showlegend"))
 
     def test_appends_to_a_plot_created_with_the_legend(self):
         vis = self.client(True)
@@ -494,6 +496,32 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
             self.traces("acc"),
             [("train", [1.0, 2.0, 3.0]), ("val", [-1.0, -2.0, -3.0])],
         )
+
+    def test_alternating_named_appends_stay_on_the_fast_path(self):
+        vis = self.client(True)
+        sent = []
+        post = vis._handle_post
+
+        def record(url, data=None):
+            sent.append(json.loads(data))
+            return post(url, data)
+
+        vis._handle_post = record
+        opts = dict(title="Loss", legend=["train", "val"])
+        for step in range(3):
+            for name in ("train", "val"):
+                vis.line(
+                    X=np.array([step]),
+                    Y=np.array([float(step)]),
+                    win="fast",
+                    update="append",
+                    name=name,
+                    opts=opts,
+                )
+        updates = [args for args in sent if args.get("append")]
+        pane = self.get_win_data("fast")
+        for args in updates[-2:]:
+            self.assertTrue(UpdateHandler.appendable(pane, args), args["name"])
 
     def test_a_single_entry_legend_still_renames_the_trace(self):
         vis = self.client(True)

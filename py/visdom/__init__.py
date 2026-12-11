@@ -3847,8 +3847,9 @@ class Visdom(object):
                     endpoint = "update"
             return self._send(data_to_send, endpoint=endpoint)
 
+        sent_opts = opts
         if update and name is not None and name in (opts.get("legend") or ()):
-            opts["legend"] = [name]
+            sent_opts = {key: val for key, val in opts.items() if key != "legend"}
 
         # Only send updates to the layout on the first plot, future updates
         # need to use `update_window_opts`
@@ -3857,7 +3858,7 @@ class Visdom(object):
             "win": win,
             "eid": env,
             "layout": _opts2layout(opts, is3d) if update is None else {},
-            "opts": opts,
+            "opts": sent_opts,
         }
         endpoint = "events"
         if update:
