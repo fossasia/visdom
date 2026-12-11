@@ -312,6 +312,48 @@ def test_images_accepts_a_list_of_arrays(capture_send):
     assert pixels.shape == (4 + 4, (4 + 4) * 2, 3)
 
 
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
+def test_images_tiles_a_list_of_grayscale_images(capture_send, count):
+    rng = np.random.default_rng(count)
+    masks = [rng.random((4, 4)).astype(np.float32) for _ in range(count)]
+    grid = decode(capture_send(lambda v: v.images(masks, nrow=count)))[1]
+    expected = decode(
+        capture_send(lambda v: v.images([m[None] for m in masks], nrow=count))
+    )[1]
+    assert grid.shape == (4 + 4, (4 + 4) * count, 3)
+    assert np.array_equal(grid, expected)
+
+
+class _FakeTensor:
+    def __init__(self, array):
+        self._array = array
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self._array
+
+
+def test_images_still_unwraps_tensors(capture_send, monkeypatch):
+    import visdom
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(visdom, "torch_types", [_FakeTensor])
+    batch = np.random.default_rng(0).random((3, 1, 4, 4)).astype(np.float32)
+    expected = decode(capture_send(lambda v: v.images(batch, nrow=3)))[1]
+
+    as_tensor = decode(capture_send(lambda v: v.images(_FakeTensor(batch), nrow=3)))
+    as_list = decode(
+        capture_send(lambda v: v.images([_FakeTensor(b[0]) for b in batch], nrow=3))
+    )
+    assert np.array_equal(as_tensor[1], expected)
+    assert np.array_equal(as_list[1], expected)
+
+
 def test_images_tiles_without_padding(capture_send):
     """Regression: the cell offset used to overrun the grid and raise on padding=0."""
     sent = capture_send(
