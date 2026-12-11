@@ -44,7 +44,8 @@ requirements = [
     "requests",
     "tornado",
     "jsonpatch",
-    "websocket-client",
+    # Callable headers configure startup before WebSocketApp connects.
+    "websocket-client>=1.6.2",
     "networkx",
     "openTSNE",
 ]
