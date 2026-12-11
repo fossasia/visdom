@@ -4442,9 +4442,13 @@ class Visdom(object):
         layout["xaxis"] = layout.get("xaxis", {})
         layout["xaxis"]["title"] = {"text": opts["xlabel"]}
         layout["xaxis"]["side"] = "bottom"
+        # Plotly reads numeric strings such as "3" as numbers, so class ids
+        # would land on a linear axis with uneven cells.
+        layout["xaxis"].setdefault("type", "category")
         layout["yaxis"] = layout.get("yaxis", {})
         layout["yaxis"]["title"] = {"text": opts["ylabel"]}
         layout["yaxis"]["autorange"] = "reversed"
+        layout["yaxis"].setdefault("type", "category")
 
         data_to_send = {
             "data": data,
