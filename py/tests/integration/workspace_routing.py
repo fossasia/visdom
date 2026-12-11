@@ -289,11 +289,9 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         self.assertEqual(response.code, 402)
         self.assertEqual(json.loads(response.body), {"error": "out of storage"})
 
-    def test_a_full_workspace_can_still_read_its_alert_rules(self):
-        # Only the read. Clearing a rule queues a write of the environment
-        # like setting one does, and twenty bounded rules are not what filled
-        # the workspace, so it stays behind the same refusal rather than
-        # joining close and delete_env in the cleanup exemption.
+    def test_a_full_workspace_can_still_read_and_clear_its_alert_rules(self):
+        # Clearing only removes, so it joins close and delete_env in the
+        # cleanup exemption; setting a rule stays refused.
         key = self.seed_alert_rule()
         self.gateway.full["ws-a"] = "out of storage"
 
@@ -306,7 +304,19 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
 
         self.assertEqual(read.code, 200)
         self.assertEqual([rule["key"] for rule in json.loads(read.body)], [key])
-        self.assertEqual(cleared.code, 402)
+        self.assertEqual(cleared.code, 200)
+        self.assertEqual(json.loads(cleared.body), [])
+
+    def test_a_viewer_cannot_clear_an_alert_rule(self):
+        self.seed_alert_rule()
+
+        response = self.post_as(
+            "key-v",
+            "/experiments/alerts",
+            {"action": "clear", "eid": "main", "metric": "loss"},
+        )
+
+        self.assertEqual(response.code, 403)
 
     def test_a_viewer_can_open_an_environment_named_like_a_write(self):
         self.space("ws-a").state["save"] = {"jsons": {}, "reload": {}}
