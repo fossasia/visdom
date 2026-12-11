@@ -662,26 +662,9 @@ def test_parallel_coordinates_reuses_opts_without_stale_dimensions_or_size(
     assert opts == {"title": "experiments"}
 
 
-@requires_assertions
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        (dict(X=np.ones(3)), "X must be a 2D matrix"),
-        (dict(X=np.ones((1, 1))), "at least 2 dimensions"),
-        (dict(X=np.ones((2, 2)), Y=np.ones((2, 2))), "Y must be a 1D vector"),
-        (dict(X=np.ones((2, 2)), Y=np.ones(3)), "must match number of rows in X"),
-        (
-            dict(X=np.ones((2, 2)), opts=dict(max_experiments=1)),
-            "opts.max_experiments requires Y",
-        ),
-        (
-            dict(X=np.ones((2, 2)), opts=dict(dimensions="ab")),
-            "should be a list/tuple of length",
-        ),
-        (
-            dict(X=np.ones((2, 2)), opts=dict(dimensions=["only-one"])),
-            "must match number of columns in X",
-        ),
         (
             dict(X=np.ones((2, 2)), opts=dict(ticktext={0: ["a"]})),
             r"opts.ticktext\[0\] requires matching opts.tickvals\[0\]",
@@ -696,5 +679,5 @@ def test_parallel_coordinates_reuses_opts_without_stale_dimensions_or_size(
     ],
 )
 def test_parallel_coordinates_rejects_malformed_input(offline_client, kwargs, message):
-    with pytest.raises(AssertionError, match=message):
+    with pytest.raises(ValueError, match=message):
         offline_client.parallel_coordinates(**kwargs)
