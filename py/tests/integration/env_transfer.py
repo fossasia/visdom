@@ -26,6 +26,7 @@ import uuid
 
 import pytest
 
+from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
 from testutils.payloads import env_payload
 
@@ -247,6 +248,88 @@ class TestEnvStateTransfer(VisdomHTTPTestCase):
     def test_no_id_lists_every_environment(self):
         self.create_text_window(eid="one")
         self.assertEqual(sorted(self.get_envs()), ["main", "one"])
+
+
+class TestEnvPostValidation(VisdomHTTPTestCase):
+    """``POST /env/<id>`` loads an environment for a ``sid`` and creates one from
+    an ``eid``. A body it cannot use is the client's error: a 400, not a 500."""
+
+    def post_raw(self, body):
+        return self.fetch("/env/main", method="POST", body=body)
+
+    def subscribe(self, sid="sub_0"):
+        socket = FakeSocket(sid=sid, eid="main")
+        self._app.subs[sid] = socket
+        return socket
+
+    def test_malformed_json_is_a_bad_request(self):
+        for body in ["not json", "{", '{"eid": }']:
+            with self.subTest(body=body):
+                resp = self.post_raw(body)
+                self.assertEqual(resp.code, 400)
+                self.assertIn("valid JSON", resp.reason)
+
+    def test_a_body_that_is_not_an_object_is_a_bad_request(self):
+        for body in [[1, 2], "my_eid", 5, None]:
+            with self.subTest(body=body):
+                resp = self.post_json("/env/main", body)
+                self.assertEqual(resp.code, 400)
+                self.assertIn("must be an object", resp.reason)
+
+    def test_an_eid_that_is_not_a_non_empty_string_is_a_bad_request(self):
+        for eid in [5, None, ["x"], {"a": 1}, True, "", "   "]:
+            with self.subTest(eid=eid):
+                resp = self.post_json("/env/main", {"eid": eid})
+                self.assertEqual(resp.code, 400)
+                self.assertIn("eid must be a non-empty string", resp.reason)
+        self.assertEqual(sorted(self._app.state), ["main"])
+
+    def test_a_sid_that_is_not_a_string_is_a_bad_request(self):
+        for sid in [5, None, ["sub_0"], {"a": 1}]:
+            with self.subTest(sid=sid):
+                resp = self.post_json("/env/main", {"sid": sid})
+                self.assertEqual(resp.code, 400)
+                self.assertIn("sid must be a string", resp.reason)
+
+    def test_a_null_sid_is_rejected_before_an_eid_is_created(self):
+        resp = self.post_json("/env/main", {"sid": None, "eid": "fresh"})
+        self.assertEqual(resp.code, 400)
+        self.assertNotIn("fresh", self._app.state)
+
+    def test_a_bad_eid_is_rejected_before_a_valid_sid_is_served(self):
+        socket = self.subscribe()
+        resp = self.post_json("/env/main", {"sid": "sub_0", "eid": 5})
+        self.assertEqual(resp.code, 400)
+        self.assertNotIn("layout", socket.commands())
+
+    def test_deeply_nested_json_is_a_bad_request_with_no_side_effects(self):
+        socket = self.subscribe()
+        depth = 100_000  # far past the interpreter's recursion limit
+        body = (
+            '{"sid": "sub_0", "eid": "fresh", "x": ' + "[" * depth + "]" * depth + "}"
+        )
+        resp = self.post_raw(body)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("valid JSON", resp.reason)
+        self.assertEqual(sorted(self._app.state), ["main"])
+        self.assertEqual(socket.messages, [])
+
+    def test_an_empty_body_changes_nothing(self):
+        self.assertEqual(self.post_raw("").code, 200)
+        self.assertEqual(sorted(self._app.state), ["main"])
+
+    def test_a_valid_eid_creates_and_announces_the_environment(self):
+        socket = self.subscribe()
+        resp = self.post_json("/env/main", {"eid": "fresh"})
+        self.assertEqual(resp.code, 200)
+        self.assertIn("fresh", self._app.state)
+        self.assertIn("env_update", socket.commands())
+
+    def test_a_valid_sid_still_loads_the_environment(self):
+        socket = self.subscribe()
+        resp = self.post_json("/env/main", {"sid": "sub_0"})
+        self.assertEqual(resp.code, 200)
+        self.assertIn("layout", socket.commands())
 
 
 class TestWinDataTransfer(VisdomHTTPTestCase):

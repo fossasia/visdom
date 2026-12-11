@@ -1163,11 +1163,19 @@ class EnvHandler(BaseHandler):
 
     @check_auth
     async def post(self, args):
-        msg_args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        msg_args = _decode_json_body(self.request.body)
+        # Check both fields before acting on either: a sid loads an environment
+        # and an eid creates one, so a bad eid must not slip in after a good sid.
+        sid = msg_args.get("sid")
+        if "sid" in msg_args and not isinstance(sid, str):
+            raise tornado.web.HTTPError(400, reason="sid must be a string")
+        if "eid" in msg_args:
+            new_eid = msg_args["eid"]
+            if not isinstance(new_eid, str) or not new_eid.strip():
+                raise tornado.web.HTTPError(
+                    400, reason="eid must be a non-empty string"
+                )
         if "sid" in msg_args:
-            sid = msg_args["sid"]
             if sid in self.subs:
                 eid = escape_eid(args)
                 try:
@@ -1190,7 +1198,7 @@ class EnvHandler(BaseHandler):
                     )
                     return
         if "eid" in msg_args:
-            eid = escape_eid(msg_args["eid"])
+            eid = escape_eid(new_eid)
             if eid not in self.state:
                 if self.readonly:
                     reject_readonly(self)
@@ -1284,7 +1292,9 @@ def _decode_json_body(body):
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
+        # The decoder raises RecursionError, not ValueError, on JSON nested
+        # deeper than the interpreter's recursion limit.
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
