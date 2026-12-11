@@ -28,7 +28,14 @@ from sklearn.ensemble import (
     HistGradientBoostingClassifier,
 )
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.model_selection import GridSearchCV, cross_val_score
+from sklearn.model_selection import (
+    GridSearchCV,
+    cross_val_score,
+    cross_val_predict,
+    learning_curve,
+    validation_curve,
+    permutation_test_score,
+)
 from sklearn.neural_network import MLPClassifier
 
 from visdom.loggers.sklearn import VisdomSklearnLogger
@@ -788,6 +795,67 @@ class TestPipelineHistory(unittest.TestCase):
         logger = _logger()
         logger._log_cv(search, 0.1)
         logger.viz.line.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "helper,kwargs",
+    [
+        (cross_val_predict, {}),
+        (permutation_test_score, {"n_permutations": 2, "random_state": 0}),
+        (learning_curve, {"train_sizes": [0.5, 1.0]}),
+        (validation_curve, {"param_name": "max_iter", "param_range": [100, 200]}),
+    ],
+)
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_cv_helpers_suppress_folds(helper, kwargs, n_jobs, monkeypatch):
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Est(LogisticRegression):
+        pass
+
+    logger._patch(Est, is_cv=False)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            helper(Est(), X, y, cv=3, n_jobs=n_jobs, **kwargs)
+        log.assert_not_called()
+        Est().fit(X, y)
+        log.assert_called_once()
+
+
+def test_cv_suppression_survives_logger_replacement_and_exception(monkeypatch):
+    from sklearn.model_selection import _validation
+
+    logger = _logger()
+    replacement = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+
+    class Est:
+        def fit(self):
+            return self
+
+    logger._patch(Est, is_cv=False)
+
+    def worker():
+        VisdomSklearnLogger.active = replacement
+        Est().fit()
+        raise RuntimeError("worker failed")
+
+    monkeypatch.setattr(_validation, "_fit_and_predict", worker)
+    logger._patch_cv_helpers()
+    wrapped = _validation._fit_and_predict
+    logger._patch_cv_helpers()
+    assert _validation._fit_and_predict is wrapped
+    with patch.object(replacement, "_log_plain") as log:
+        with pytest.raises(RuntimeError, match="worker failed"):
+            wrapped()
+        log.assert_not_called()
+        Est().fit()
+        log.assert_called_once()
+    assert getattr(VisdomSklearnLogger._cv_local, "depth", 0) == 0
 
 
 if __name__ == "__main__":

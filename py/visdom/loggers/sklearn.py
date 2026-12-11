@@ -73,6 +73,7 @@ class VisdomSklearnLogger:
     """
 
     active = None
+    _cv_local = threading.local()
 
     def __init__(self, viz=None, env=None):
         if viz is None:
@@ -129,14 +130,12 @@ class VisdomSklearnLogger:
 
             @functools.wraps(original)
             def patched(*args, **kwargs):
-                logger = visdom_cls.active
-                if logger is None:
-                    return original(*args, **kwargs)
-                logger._depth += 1
+                depth = getattr(visdom_cls._cv_local, "depth", 0)
+                visdom_cls._cv_local.depth = depth + 1
                 try:
                     return original(*args, **kwargs)
                 finally:
-                    logger._depth -= 1
+                    visdom_cls._cv_local.depth = depth
 
             return patched
 
@@ -144,8 +143,14 @@ class VisdomSklearnLogger:
             from sklearn.model_selection import _search, _validation
         except ImportError:
             return
-        for module in (_validation, _search):
-            original = getattr(module, "_fit_and_score", None)
+        workers = [
+            (_validation, "_fit_and_score"),
+            (_validation, "_fit_and_predict"),
+            (_validation, "_permutation_test_score"),
+            (_search, "_fit_and_score"),
+        ]
+        for module, name in workers:
+            original = getattr(module, name, None)
             if original is None:
                 continue
             patched = getattr(original, "_visdom_patched_wrapper", None)
@@ -153,7 +158,7 @@ class VisdomSklearnLogger:
                 patched = wrap(original)
                 original._visdom_patched_wrapper = patched
                 patched._visdom_patched_wrapper = patched
-            module._fit_and_score = patched
+            setattr(module, name, patched)
 
     @staticmethod
     def _fit_signature(original):
@@ -207,7 +212,7 @@ class VisdomSklearnLogger:
         @functools.wraps(original)
         def patched_fit(self_est, *args, **kwargs):
             logger = visdom_cls.active
-            if logger is None:
+            if logger is None or getattr(visdom_cls._cv_local, "depth", 0):
                 return original(self_est, *args, **kwargs)
             logger._depth += 1
             t0 = time.time()
