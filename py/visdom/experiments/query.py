@@ -26,7 +26,8 @@ The grammar (lowest-to-highest precedence)::
     or_expr     := and_expr ( OR and_expr )*
     and_expr    := term ( AND term )*
     term        := "(" expr ")" | comparison
-    comparison  := IDENT OP value
+    comparison  := field OP value
+    field       := IDENT | STRING
     OP          := "<" | "<=" | ">" | ">=" | "=" | "==" | "!=" | "contains"
     value       := NUMBER | STRING | BOOL | BAREWORD
 
@@ -34,10 +35,15 @@ The grammar (lowest-to-highest precedence)::
 (unquoted) parse as booleans. Anything else on the value side is a string —
 quote it (``"..."`` or ``'...'``) if it contains spaces or a reserved word.
 
+A field name is quoted the same way when it is not a plain identifier, so a
+metric logged as ``Train Loss`` or ``val/loss`` is reached with
+``"Train Loss" < 0.5`` or, namespaced, ``"metric.val/loss" < 0.5``. The quotes
+go around the whole name, namespace included.
+
 Those keywords are reserved on the field-name side too, so a param, metric or
 tag named exactly ``and``, ``or`` or ``contains`` cannot be written bare:
 ``contains = 7`` reads as an operator where a field name should be and is
-rejected. Query it through its namespaced key instead — ``param.and``,
+rejected. Quote it, or query it through its namespaced key — ``param.and``,
 ``metric.contains``, ``tag.or`` — which is never mistaken for a keyword. Only
 a whole token is reserved, so ordinary names like ``and_steps`` or
 ``containsX`` need nothing special.
@@ -303,10 +309,21 @@ class _Parser:
         return self._parse_comparison()
 
     def _parse_comparison(self) -> Node:
-        key_token = self._expect("IDENT", what="a field name")
+        key = self._parse_field()
         op_token = self._expect("OP", what="a comparison operator")
         value = self._parse_value()
-        return Comparison(key_token.value, op_token.value, value)
+        return Comparison(key, op_token.value, value)
+
+    def _parse_field(self) -> str:
+        """Read a field name: bare, or quoted when it is not an identifier.
+
+        Nothing restricts what a param, metric or tag may be called, so a name
+        such as ``Train Loss`` or ``val/loss`` can only be spelled quoted.
+        """
+        token = self._peek()
+        if token is not None and token.kind == "STRING":
+            return self._advance().value
+        return self._expect("IDENT", what="a field name").value
 
     def _parse_value(self) -> Any:
         token = self._peek()
