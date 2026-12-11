@@ -1,6 +1,7 @@
 import $ from 'jquery';
 import React, { useEffect, useRef, useState } from 'react';
 
+import { RECONNECT_DELAY_MAX, RECONNECT_DELAY_MIN } from '../settings';
 import { showToast } from '../toasts/toastEvents';
 import ApiContext from './ApiContext';
 import Poller from './Legacy';
@@ -11,6 +12,10 @@ const ApiProvider = ({ children }) => {
   const [sessionInfo, setSessionInfo] = useState({ id: null, readonly: false });
   const _socket = useRef(null);
   const apiHandlers = useRef(null);
+  // False only while the user has switched the connection off.
+  const wantConnected = useRef(true);
+  const reconnectTimer = useRef(null);
+  const reconnectAttempts = useRef(0);
 
   // ---------------- //
   // helper functions //
@@ -64,12 +69,14 @@ const ApiProvider = ({ children }) => {
     }
 
     const _onConnect = () => {
+      reconnectAttempts.current = 0;
       setConnected(true);
     };
     const _onDisconnect = () => {
       // Silent cleanup - logging handled by event handlers
       apiHandlers.current.onDisconnect(_socket);
       setConnected(false);
+      scheduleReconnect();
     };
 
     // eslint-disable-next-line no-undef
@@ -119,6 +126,33 @@ const ApiProvider = ({ children }) => {
       _onDisconnect();
     };
     _socket.current = socket;
+  };
+
+  // Try again after a lost connection, waiting longer after each failure.
+  const scheduleReconnect = () => {
+    if (!wantConnected.current || reconnectTimer.current) {
+      return;
+    }
+    const delay = Math.min(
+      RECONNECT_DELAY_MIN * 2 ** reconnectAttempts.current,
+      RECONNECT_DELAY_MAX
+    );
+    reconnectAttempts.current += 1;
+    reconnectTimer.current = setTimeout(reconnectNow, delay);
+  };
+
+  const reconnectNow = () => {
+    clearTimeout(reconnectTimer.current);
+    reconnectTimer.current = null;
+    if (!wantConnected.current) {
+      return;
+    }
+    // The closed socket may not have been cleared yet.
+    const socket = _socket.current;
+    if (socket && (socket.closed || socket.readyState === WebSocket.CLOSED)) {
+      _socket.current = null;
+    }
+    connect();
   };
 
   // Close the server connection and reset the _socket ref
@@ -250,9 +284,14 @@ const ApiProvider = ({ children }) => {
   // Toggle connection state between online and offline
   const toggleOnlineState = () => {
     if (connected) {
+      wantConnected.current = false;
+      clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
       disconnect();
     } else {
-      connect();
+      wantConnected.current = true;
+      reconnectAttempts.current = 0;
+      reconnectNow();
     }
   };
 
@@ -431,9 +470,29 @@ const ApiProvider = ({ children }) => {
 
   // connect on mount, disconnect on unmount
   useEffect(() => {
+    wantConnected.current = true;
     connect();
     return () => {
+      wantConnected.current = false;
+      clearTimeout(reconnectTimer.current);
       disconnect();
+    };
+  }, []);
+
+  // Retry at once when the network returns or the tab is shown again,
+  // instead of waiting out the current delay.
+  useEffect(() => {
+    const retry = () => {
+      if (document.visibilityState === 'visible' && reconnectTimer.current) {
+        reconnectAttempts.current = 0;
+        reconnectNow();
+      }
+    };
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', retry);
+    return () => {
+      window.removeEventListener('online', retry);
+      document.removeEventListener('visibilitychange', retry);
     };
   }, []);
 
