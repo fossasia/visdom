@@ -1743,10 +1743,16 @@ async def _write_experiment_metadata(handler, eid, mutate):
             try:
                 await save_env_off_loop(handler, eid)
             except Exception:
-                # The change itself was saved and is answered for; only the
-                # rewrite failed, so leave it to the next save of the env.
-                logging.exception("could not rewrite %s after its metadata", eid)
+                # The overlapping save was queued after this one's, so it was
+                # written after it, and disk now holds the rules from before
+                # this change. Answering 200 would report a change disk does
+                # not hold, and with autosave off nothing would write it
+                # later. Take the change back out of the live env too, so it
+                # matches disk, and fail the request the way a failed first
+                # save does, for its sender to retry.
+                _restore_alert_state(env, alerts_before, alerts_after, metrics_before)
                 handler.mark_dirty(eid)
+                raise
         return experiment, is_new_env
 
 
@@ -2463,16 +2469,28 @@ class AlertsHandler(BaseHandler):
         is not one of :data:`READ_ACTIONS` -- including an unknown one -- is a
         write for the same reason.
 
-        ``clear`` stays a write even though it only removes: it queues a write
-        of the environment exactly as ``set`` does, and twenty bounded rules
-        are not what fills a workspace, so there is nothing here to match the
-        exemption ``close`` and ``delete_env`` have from ``FILL_ENDPOINTS``.
+        ``clear`` stays a write, so a viewer cannot drop a rule; whether a full
+        workspace may still run it is :meth:`body_fills`.
         """
+        action = self._body_action()
+        return action is None or action not in AlertsHandler.READ_ACTIONS
+
+    def body_fills(self):
+        """Whether this write can add data: ``clear`` only removes rules.
+
+        A full workspace still lets its writers clear a rule, as it lets them
+        ``close`` a window or ``delete_env``: refusing a removal is refusing
+        the cleanup the refusal asks for. ``set`` stays refused there.
+        """
+        return self._body_action() != "clear"
+
+    def _body_action(self):
+        """The body's ``action``, or ``None`` for a body that cannot be decoded."""
         try:
             args = _decode_json_body(self.request.body)
         except tornado.web.HTTPError:
-            return True
-        return args.get("action", "get") not in AlertsHandler.READ_ACTIONS
+            return None
+        return args.get("action", "get")
 
     @staticmethod
     def _as_list(alerts):
