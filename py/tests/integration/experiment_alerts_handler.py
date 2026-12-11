@@ -19,12 +19,14 @@ environment, with the state behind it written to disk.
 
 import asyncio
 import json
+import os
 import threading
 from unittest import mock
 
 import pytest
 
 from visdom.data_model import JSONStore
+from visdom.server.handlers import web_handlers
 from visdom.experiments import ExperimentStore
 
 from testutils.fakes import FakeSocket, SpyStore
@@ -597,6 +599,51 @@ class TestAWriteThatFails(AlertsTestCase):
     again. The notification would be gone rather than merely late.
     """
 
+    def setUp(self):
+        self.arrivals = []
+        self._announce_arrivals()
+        super().setUp()
+
+    def _announce_arrivals(self):
+        """Record each request reaching the point a race test waits on.
+
+        A metadata write arrives when it asks for the environment's write
+        lock; a save, of one environment or of several, arrives once it has
+        taken its snapshot. Elapsed time says neither, so
+        :meth:`race_a_failing_save` waits on these instead.
+        """
+        arrivals = self.arrivals
+        real_write = web_handlers._write_experiment_metadata
+
+        async def write(handler, eid, mutate):
+            arrivals.append("write")
+            return await real_write(handler, eid, mutate)
+
+        def announced(real, label):
+            def save(*args, **kwargs):
+                # the snapshot is taken when the save is queued, so by the
+                # time this returns it has been
+                queued = real(*args, **kwargs)
+                arrivals.append(label)
+                return queued
+
+            return save
+
+        for name, value in [
+            ("_write_experiment_metadata", write),
+            (
+                "save_env_off_loop",
+                announced(web_handlers.save_env_off_loop, "snapshot"),
+            ),
+            (
+                "save_envs_off_loop",
+                announced(web_handlers.save_envs_off_loop, "snapshot"),
+            ),
+        ]:
+            patcher = mock.patch.object(web_handlers, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def get_app(self):
         with mock.patch("visdom.server.app.JSONStore", SpyStore):
             app = super().get_app()
@@ -605,8 +652,16 @@ class TestAWriteThatFails(AlertsTestCase):
         real_save = self.spy.save_env
 
         self.holding = None
+        # How many single-env saves go through before the next one raises.
+        # A manual ``/save`` writes through ``save_envs`` and is not counted.
+        self.saves_before_break = None
 
         def save_env(eid, env_data):
+            if self.saves_before_break is not None:
+                if self.saves_before_break == 0:
+                    self.saves_before_break = None
+                    raise OSError("no space left on device")
+                self.saves_before_break -= 1
             if self.breaking is not None:
                 breaking, self.breaking = self.breaking, None
                 breaking()
@@ -723,21 +778,33 @@ class TestAWriteThatFails(AlertsTestCase):
                 raise_error=False,
             )
 
+        async def wait_until(condition, what):
+            for _ in range(1000):
+                if condition():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail(what)
+
         async def race():
             pending_first = send(*first)
-            for _ in range(1000):
-                if entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            self.assertTrue(entered.is_set(), "the first save never started")
+            await wait_until(entered.is_set, "the first save never started")
+            # the first request's own arrival and snapshot are behind it now
+            del self.arrivals[:]
             pending = [pending_first]
-            for request in (second,) + later:
-                pending.append(send(*request))
-                # give each request time to reach the handler, and queue
-                # behind the ones before it, before the next goes or the
-                # first save is let go
-                await asyncio.sleep(0.1)
-            release.set()
+            try:
+                for count, request in enumerate((second,) + later, start=1):
+                    pending.append(send(*request))
+                    # each request has reached the server -- waiting on the
+                    # write lock, or holding its snapshot -- before the next
+                    # goes or the first save is let go
+                    await wait_until(
+                        lambda count=count: len(self.arrivals) >= count,
+                        "request {0} never reached the server".format(count),
+                    )
+            finally:
+                # let the held save go whether or not the others arrived, so
+                # a failure here does not leave the worker stuck
+                release.set()
             return tuple([await response for response in pending])
 
         return self.io_loop.run_sync(race, timeout=20)
@@ -904,6 +971,80 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(saved.code, 200)
         self.assertEqual(self.live_alerts(), ["loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
+
+    def env_file_exists(self, eid="main"):
+        """Whether ``eid`` has a file on disk, once the worker has caught up."""
+        path = os.path.join(self.env_path, "{0}.json".format(eid))
+        self.io_loop.run_sync(
+            lambda: web_handlers.run_on_storage_executor(self._app, lambda: None)
+        )
+        return os.path.exists(path)
+
+    def test_a_manual_save_during_a_failed_first_set_leaves_no_empty_env(self):
+        # The set is the env's first write, so the manual save meanwhile
+        # wrote it with nothing in it. Once the set fails, nothing asked for
+        # that env, and it must not come back empty on the next start.
+        # Not main, which the server files at startup.
+        failed, saved = self.race_a_failing_save(
+            (
+                "/experiments/alerts",
+                {
+                    "action": "set",
+                    "eid": "fresh",
+                    "alert": {"metric": "loss", "condition": "> 2.0"},
+                },
+            ),
+            ("/save", {"data": ["fresh"]}),
+        )
+
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(saved.code, 200)
+        self.assertNotIn("fresh", self._app.state)
+        self.assertFalse(self.env_file_exists("fresh"))
+
+    def test_a_failed_rewrite_after_a_manual_save_is_not_answered_as_saved(self):
+        # The set's own save succeeds, the manual save queued meanwhile then
+        # writes the rules from before it, and the rewrite that would have put
+        # the rule back fails. Disk has no rule, so neither may the server,
+        # and the set has to say it failed.
+        self.set_alert(metric="accuracy", condition="< 0.5")
+        self.saves_before_break = 1
+
+        answered, saved = self.race_a_held_save(
+            self.alert_request("loss", "> 2.0"), self.manual_save_request()
+        )
+
+        self.assertEqual(answered.code, 500)
+        self.assertEqual(saved.code, 200)
+        self.assertEqual(self.live_alerts(), ["accuracy"])
+        self.assertEqual([r["key"] for r in self.stored_alerts()], ["accuracy"])
+
+        retried = self.set_alert(metric="loss", condition="> 2.0")
+
+        self.assertEqual(retried.code, 200)
+        self.assertEqual([r["key"] for r in self.stored_alerts()], ["accuracy", "loss"])
+
+    def test_a_failed_rewrite_after_a_manual_save_does_not_spend_a_firing(self):
+        sub = self.subscribe()
+        self.set_alert(metric="loss", condition="> 2.0")
+        self.saves_before_break = 1
+
+        answered, saved = self.race_a_held_save(
+            self.metric_request(2.5), self.manual_save_request()
+        )
+
+        # Not notified, and the streak is back where disk has it, so the
+        # retry fires.
+        self.assertEqual(answered.code, 500)
+        self.assertEqual(saved.code, 200)
+        self.assertEqual(self.notifications(sub), [])
+        self.assertEqual(json.loads(self.fetch_rules().body)[0]["streak"], 0)
+
+        retried = self.log_metric(2.5)
+
+        self.assertEqual(retried.code, 200)
+        self.assertEqual(len(self.notifications(sub)), 1)
+        self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
 
     def test_a_failed_rule_is_not_left_live_by_one_set_meanwhile(self):
         self.set_alert(metric="loss", condition="> 2.0")

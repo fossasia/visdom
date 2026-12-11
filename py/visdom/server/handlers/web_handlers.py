@@ -1618,12 +1618,8 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
         else:
             copied.pop(METADATA_KEY, None)
 
-    provisional = handler.server_state.provisional_metadata
-    saving = save_env_off_loop(handler, eid)
-    provisional[eid] = rewind
-    try:
-        await saving
-    except BaseException:
+    def take_back():
+        """Put the env back as it was before this request changed it."""
         if had_metadata:
             env[METADATA_KEY] = previous_metadata
         else:
@@ -1636,6 +1632,20 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
             and not env.get("reload")
         ):
             handler.state.pop(eid, None)
+            if rewound:
+                # A save made meanwhile wrote this env without the change, as
+                # an empty file nothing else asked for. Left there, it comes
+                # back as an empty env on the next start. The delete is queued
+                # behind that save, so it removes what the save wrote.
+                delete_env_off_loop(handler, eid)
+
+    provisional = handler.server_state.provisional_metadata
+    saving = save_env_off_loop(handler, eid)
+    provisional[eid] = rewind
+    try:
+        await saving
+    except BaseException:
+        take_back()
         raise
     finally:
         if provisional.get(eid) is rewind:
@@ -1649,9 +1659,15 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
         try:
             await save_env_off_loop(handler, eid)
         except Exception:
-            # The change itself was saved and is answered for; only the
-            # rewrite failed, and a failed save marks the env dirty itself.
-            logging.exception("could not rewrite %s after its metadata", eid)
+            # The overlapping save was queued after this one's, so it was
+            # written after it, and disk now holds the metadata from before
+            # this change. Answering 200 would report a change disk does not
+            # hold, and with autosave off nothing would write it later. Take
+            # the change back out of the live env too, so it matches disk, and
+            # fail the request the way a failed first save does, for its
+            # sender to retry; a firing it made is not dispatched.
+            take_back()
+            raise
     return experiment, is_new_env
 
 
