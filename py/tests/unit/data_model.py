@@ -305,6 +305,16 @@ def test_list_recovers_hash_file_unusable_name_field(store, env_path):
     assert store.list_envs() == sorted(["main", stem])
 
 
+@pytest.mark.parametrize("stem", ["exp ", " exp", "win\\run", "a\nb"])
+def test_list_skips_unescaped_filenames(store, env_path, stem):
+    """A file whose stem escapes to another id is not listed as an env."""
+    with open(os.path.join(env_path, stem + ".json"), "w") as fn:
+        json.dump(_env(), fn)
+    store.save_env(stem, _env())
+
+    assert store.list_envs() == [extract_eid({"eid": stem})]
+
+
 def test_list_skips_unreadable_hash_files(store, env_path):
     """Malformed hash_<64>.json files are ignored, not raised, by list_envs."""
     with open(os.path.join(env_path, "hash_{0}.json".format("a" * 64)), "w") as fn:
