@@ -402,7 +402,8 @@ class TestEmbedding:
         # A %visdom typed before the server was up frames a 404; caching that
         # client as it is would make the 404 permanent.
         _FakeVisdom.server_is_up = False
-        notebook.visdom_magic("--env run-7")
+        with pytest.warns(UserWarning, match="python -m visdom.server"):
+            notebook.visdom_magic("--env run-7")
 
         _FakeVisdom.server_is_up = True
         again = notebook.visdom_magic("--env run-7")
@@ -411,6 +412,23 @@ class TestEmbedding:
         assert len(_FakeVisdom.built) == 1
         assert again.client.registrations == ["run-7"]
         assert again.client._env_registered is True
+
+    def test_a_failed_registration_names_the_server_and_how_to_start_it(self):
+        _FakeVisdom.server_is_up = False
+
+        with pytest.warns(UserWarning) as caught:
+            notebook.visdom_magic("--server localhost:9000 --env run-7")
+
+        [warning] = caught
+        message = str(warning.message)
+        assert "http://localhost:9000" in message
+        assert "'run-7'" in message
+        assert "-port 9000" in message
+
+    def test_a_landed_registration_does_not_warn(self, recwarn):
+        notebook.visdom_magic("--env run-7")
+
+        assert not [w for w in recwarn if "%visdom" in str(w.message)]
 
     def test_a_reused_client_registers_its_env_again(self):
         # The env may have been deleted on the server since the client was
@@ -548,7 +566,9 @@ class TestTheRealClient:
         monkeypatch.setattr(visdom.Visdom, "session", property(lambda self: _Session()))
         monkeypatch.setattr(notebook, "_NotebookClient", _REAL_CLIENT)
 
-        for _ in range(3):
+        with pytest.warns(UserWarning, match="did not register"):
+            notebook.visdom_magic("--env run-7")
+        for _ in range(2):
             notebook.visdom_magic("--env run-7")
 
         assert posted == ["http://localhost:8097/env/run-7"] * 3

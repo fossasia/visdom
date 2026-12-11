@@ -1735,7 +1735,9 @@ cell execution is a thread per cell execution that never goes away. If the
 server was not answering when you first ran the cell, or the environment was
 deleted on the server since, re-running the cell registers the environment
 again — the server creates an environment only when it is missing — rather than
-framing the `404`. `%unload_ext visdom.notebook` stops the cached clients' session
+framing the `404`. The magic does not start a server: when the registration does
+not land, it warns, naming the server and how to start it, and still returns the
+frame. `%unload_ext visdom.notebook` stops the cached clients' session
 reaper threads and forgets the clients.
 
 IPython is not a visdom dependency: the magic is registered against the shell

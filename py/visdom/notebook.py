@@ -19,6 +19,7 @@ this module, so ``import visdom`` costs what it always did.
 
 import argparse
 import shlex
+import warnings
 from urllib.parse import urlparse, urlunparse
 
 from visdom import Visdom, _embed_size
@@ -304,9 +305,18 @@ def visdom_magic(line=""):
         return None
 
     server, port_in_url = _normalize_server(args.server)
-    client = _client_for(
-        server, _resolve_port(port_in_url, args.port), args.env, args.base_url
-    )
+    port = _resolve_port(port_in_url, args.port)
+    client = _client_for(server, port, args.env, args.base_url)
+    if not client._env_registered:
+        # The magic only embeds a server; it does not start one. Without the
+        # environment the frame shows an error, so say what to do about it.
+        warnings.warn(
+            "%visdom: the server at {0}:{1} did not register environment {2!r}, "
+            "so the frame may show an error. Start it with "
+            "`python -m visdom.server -port {1}` (or check that it accepts "
+            "writes) and run this cell again.".format(server, port, args.env),
+            stacklevel=2,
+        )
     return client.show(height=args.height, width=args.width)
 
 
