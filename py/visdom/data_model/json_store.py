@@ -562,6 +562,8 @@ class JSONStore(DataStore):
         Hash-fallback files are recognised by their exact ``hash_<64 hex>.json``
         shape and resolved to the real id kept inside; every other ``.json`` file
         yields its filename stem. Sub-directories (e.g. ``view/``) are skipped.
+        So is a file whose id :meth:`_safe_eid` would change, since that id is
+        stored under another filename.
 
         The ``hash_<64 hex>.json`` shape is only a naming convention, not a
         guarantee: a user-chosen eid that happens to equal that exact pattern
@@ -593,9 +595,13 @@ class JSONStore(DataStore):
                 record = self._read_meta(path)
                 if not record.readable:
                     continue
-                envs.append(record.name if record.name is not None else stem)
+                eid = record.name if record.name is not None else stem
             else:
-                envs.append(stem)
+                eid = stem
+            if self._safe_eid(eid) != eid:
+                logging.warning(f"Ignoring {path}: {eid!r} is not a valid env id")
+                continue
+            envs.append(eid)
         self._prune_meta(seen)
         return sorted(envs)
 
