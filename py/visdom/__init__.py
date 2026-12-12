@@ -943,6 +943,21 @@ def _column_legend_opts(opts):
     return opts
 
 
+def _list_name_opts(opts):
+    """Return ``opts`` with ndarray ``rownames`` and ``columnnames`` as lists.
+
+    The caller's dict is copied, not changed, when something is converted.
+    """
+    if opts is None:
+        return {}
+    names = {
+        key: [_json_legend_label(label) for label in opts[key].tolist()]
+        for key in ("rownames", "columnnames")
+        if isndarray(opts.get(key))
+    }
+    return dict(opts, **names) if names else opts
+
+
 def _json_legend_label(label):
     """Return ``label`` as a value JSON can carry.
 
@@ -3697,6 +3712,10 @@ class Visdom(object):
 
         L = opts.get("textlabels")
         if L is not None:
+            if isndarray(L):
+                # ``opts`` is sent along with the traces, so it needs a list too.
+                L = [_json_legend_label(label) for label in L.ravel().tolist()]
+                opts["textlabels"] = L
             L = np.ravel(L)
             assert len(L) == X.shape[0], "textlabels and X should have same shape"
 
@@ -4260,7 +4279,7 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = {} if opts is None else opts
+        opts = _list_name_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -4518,7 +4537,7 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = _column_legend_opts(opts)
+        opts = _list_name_opts(_column_legend_opts(opts))
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
