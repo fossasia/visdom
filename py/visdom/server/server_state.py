@@ -25,9 +25,11 @@ from concurrent.futures import ThreadPoolExecutor
 import tornado.ioloop
 
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
+from visdom.server.webhooks import WebhookPolicy
 from visdom.utils.server_utils import (
     LazyEnvData,
     run_on_storage_executor,
+    rewind_provisional,
     snapshot_env,
 )
 from visdom.utils.shared_utils import warn_once
@@ -79,6 +81,14 @@ class StateAccessorsMixin:
         return self.server_state.readonly
 
     @property
+    def webhook_policy(self):
+        return self.server_state.webhook_policy
+
+    @property
+    def pending_webhooks(self):
+        return self.server_state.pending_webhooks
+
+    @property
     def wrap_socket(self):
         return self.server_state.wrap_socket
 
@@ -122,6 +132,14 @@ class StateAccessorsMixin:
         return self.server_state.held_envs
 
     @property
+    def metadata_locks(self):
+        return self.server_state.metadata_locks
+
+    @property
+    def provisional_metadata(self):
+        return self.server_state.provisional_metadata
+
+    @property
     def deleting_envs(self):
         return self.server_state.deleting_envs
 
@@ -160,6 +178,8 @@ class ServerState:
         max_plot_history,
         save_interval,
         save_threshold,
+        webhook_policy=None,
+        pending_webhooks=None,
         env_idle_seconds=0,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
@@ -167,6 +187,16 @@ class ServerState:
         self.subs = subs
         self.sources = sources
         self.storage = storage
+
+        # One lock per environment, held by a metadata write from the moment it
+        # reads the env until its save has finished or been rolled back.
+        self.metadata_locks = {}
+        # Envs whose metadata changed in memory but whose save of that change
+        # has not finished, each with a function that puts the last persisted
+        # metadata back into a copy of the env. Any other snapshot taken in the
+        # meantime is rewound with it, so a write that fails and is rolled back
+        # never reaches disk through some other save.
+        self.provisional_metadata = {}
 
         # Startup configuration (effectively immutable after construction).
         self.env_path = env_path
@@ -183,6 +213,17 @@ class ServerState:
         self.max_plot_history = max_plot_history
         self.save_interval = save_interval
         self.save_threshold = save_threshold
+        # Defaulted rather than required so that a server built without one
+        # refuses webhooks instead of failing to start: the policy that says
+        # no to everything is the one an operator who set no flags asked for.
+        self.webhook_policy = (
+            WebhookPolicy() if webhook_policy is None else webhook_policy
+        )
+        # Webhook deliveries in flight. Nothing waits on these, but a task
+        # with no reference held to it can be garbage-collected mid-flight. On
+        # the state rather than the module so each application drains its own;
+        # a workspace is handed its server's set, so one drain covers them all.
+        self.pending_webhooks = set() if pending_webhooks is None else pending_webhooks
         if env_idle_seconds < 0 or 0 < env_idle_seconds < MIN_ENV_IDLE_SECONDS:
             raise ValueError(
                 "env_idle_seconds must be 0 (off) or at least %d seconds"
@@ -312,6 +353,8 @@ class ServerState:
                 continue
             env = self.state.get(eid)
             snapshot = None if env is None else snapshot_env(env)
+            if snapshot is not None:
+                rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
