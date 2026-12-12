@@ -923,6 +923,49 @@ def _curve_legend(legend, default_legend, required=None):
     return list(legend[:required])
 
 
+def _column_legend_opts(opts):
+    """Return ``opts`` with an ndarray ``legend`` converted to a list.
+
+    ``bar``, ``boxplot`` and ``violin`` name one series per column from
+    ``opts.legend``. An ndarray there cannot be tested for truth and is not
+    JSON serializable, so it is replaced by its ``tolist()`` in a copy of
+    ``opts``; the caller's dict is left as it was. Byte-string labels, as in
+    ``np.array([b"a", b"b"])``, are decoded to text since JSON has no bytes.
+    NumPy scalars that ``tolist()`` keeps, such as ``longdouble`` entries of
+    an object array, are turned into plain Python values.
+    """
+    if opts is None:
+        return {}
+    legend = opts.get("legend")
+    if isndarray(legend):
+        legend = [_json_legend_label(label) for label in legend.tolist()]
+        opts = dict(opts, legend=legend)
+    return opts
+
+
+def _json_legend_label(label):
+    """Return ``label`` as a value JSON can carry.
+
+    ``item()`` hands back a NumPy scalar for extended precision types, so
+    those go through ``float``/``complex`` instead. One too large for a
+    double is kept as its text rather than collapsing to infinity.
+    """
+    if isinstance(label, bytes):
+        return label.decode("utf-8", errors="replace")
+    if isinstance(label, np.generic):
+        label = label.item()
+        if isinstance(label, np.complexfloating):
+            label = str(label)
+        elif isinstance(label, np.floating):
+            as_float = float(label)
+            if np.isfinite(label) and not np.isfinite(as_float):
+                return str(label)
+            label = as_float
+    if isinstance(label, complex):
+        return str(label)
+    return label
+
+
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
     trapezoid = getattr(np, "trapezoid", None)
@@ -4475,7 +4518,7 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
@@ -4541,7 +4584,7 @@ class Visdom(object):
                 "x": positions,
                 "type": "bar",
             }
-            if opts.get("legend"):
+            if opts.get("legend") is not None:
                 _data["name"] = opts["legend"][k]
             data.append(_data)
 
@@ -4669,7 +4712,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4689,7 +4732,7 @@ class Visdom(object):
                 ),
                 "type": "box",
             }
-            if opts.get("legend"):
+            if opts.get("legend") is not None:
                 _data["name"] = opts["legend"][k]
             else:
                 _data["name"] = "column " + str(k)
@@ -5665,7 +5708,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5707,7 +5750,11 @@ class Visdom(object):
         data = []
         for k in range(X.shape[1]):
             col_data = X.take(k, 1).tolist()
-            label = opts["legend"][k] if opts.get("legend") else "column " + str(k)
+            label = (
+                opts["legend"][k]
+                if opts.get("legend") is not None
+                else "column " + str(k)
+            )
 
             trace = {
                 "type": "violin",
