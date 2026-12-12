@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+
+# Copyright 2017-present, The Visdom Authors
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Unit tests for VisdomCallback.
+
+Most tests call the TrainerCallback hooks directly against a mocked viz. The
+last one runs a real Trainer, so a change in what transformers passes to a
+callback is caught.
+"""
+
+import importlib
+import sys
+import warnings
+from importlib.util import find_spec
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+if not all(find_spec(name) for name in ("torch", "transformers", "accelerate")):
+    pytest.skip("torch, transformers or accelerate missing", allow_module_level=True)
+
+import torch
+from transformers import (
+    BertConfig,
+    Trainer,
+    TrainerControl,
+    TrainerState,
+    TrainingArguments,
+)
+
+import visdom
+from visdom.loggers import VisdomCallback
+
+pytestmark = pytest.mark.unit
+
+
+def _mock_viz():
+    viz = Mock()
+    viz.env = "main"
+    viz.line.side_effect = lambda **kw: kw.get("win") or "window_" + kw["opts"]["title"]
+    viz.experiment.return_value = {"env_id": "run"}
+    viz.log_metrics.return_value = {"env_id": "run"}
+    viz.finish_experiment.return_value = {"env_id": "run"}
+    viz.save.return_value = '["run"]'
+    return viz
+
+
+@pytest.fixture
+def args(tmp_path):
+    return TrainingArguments(
+        output_dir=str(tmp_path),
+        report_to="none",
+        use_cpu=True,
+        hub_token="hf_secret",
+    )
+
+
+def _state(step=0, rank_zero=True):
+    return TrainerState(global_step=step, is_world_process_zero=rank_zero)
+
+
+def _begin(callback, args, **kwargs):
+    callback.on_train_begin(args, _state(**kwargs), TrainerControl())
+
+
+def _log(callback, args, logs, **kwargs):
+    callback.on_log(args, _state(**kwargs), TrainerControl(), logs=logs)
+
+
+def _end(callback, args, **kwargs):
+    callback.on_train_end(args, _state(**kwargs), TrainerControl())
+
+
+def test_missing_transformers_names_the_package(monkeypatch):
+    monkeypatch.delitem(sys.modules, "visdom.loggers.transformers")
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    with pytest.raises(ImportError, match="pip install transformers"):
+        importlib.import_module("visdom.loggers.transformers")
+
+
+def test_creates_a_client_when_none_is_given():
+    with patch.object(visdom, "Visdom", return_value=_mock_viz()) as client:
+        assert VisdomCallback().viz is client.return_value
+
+
+def test_records_scalar_model_config(args):
+    viz = _mock_viz()
+    model = SimpleNamespace(config=BertConfig(hidden_size=64))
+    VisdomCallback(viz, env="run").on_train_begin(
+        args, _state(), TrainerControl(), model=model
+    )
+
+    params = viz.experiment.call_args.kwargs["params"]
+    assert params["model.hidden_size"] == 64
+    assert params["model.model_type"] == "bert"
+    assert "model.id2label" not in params
+
+
+def test_env_resolution():
+    assert VisdomCallback(_mock_viz(), env="mine").env == "mine"
+    assert VisdomCallback(SimpleNamespace(env="from_viz")).env == "from_viz"
+    assert VisdomCallback(_mock_viz()).env.startswith("transformers_")
+
+
+def test_params_must_be_a_dict():
+    with pytest.raises(TypeError):
+        VisdomCallback(_mock_viz(), params=[("a", 1)])
+
+
+def test_records_training_arguments_with_tokens_masked(args):
+    viz = _mock_viz()
+    _begin(VisdomCallback(viz, env="run", params={"dataset": "imdb"}), args)
+
+    params = viz.experiment.call_args.kwargs["params"]
+    assert params["learning_rate"] == args.learning_rate
+    assert params["dataset"] == "imdb"
+    assert params["hub_token"] == "<HUB_TOKEN>"
+    assert "None" not in params.values()
+
+
+def test_eval_metric_shares_the_train_window(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _log(callback, args, {"loss": 1.0, "epoch": 0.5, "note": "x"}, step=10)
+    _log(callback, args, {"eval_loss": 2.0}, step=10)
+
+    created, appended = viz.line.call_args_list
+    assert created.kwargs["opts"]["title"] == "loss"
+    assert created.kwargs["name"] == "train"
+    assert created.kwargs["X"] == [10]
+    assert appended.kwargs["win"] == "window_loss"
+    assert appended.kwargs["name"] == "eval"
+    assert appended.kwargs["update"] == "append"
+
+
+def test_end_of_training_summary_is_recorded_but_not_plotted(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _begin(callback, args)
+    _log(callback, args, {"train_loss": 0.4, "total_flos": 0.0}, step=20)
+    _end(callback, args)
+
+    viz.line.assert_not_called()
+    assert viz.log_metrics.call_args.args[0] == {"train_loss": 0.4, "total_flos": 0.0}
+    viz.finish_experiment.assert_called_once_with(env="run")
+    viz.save.assert_called_once_with(["run"])
+
+
+def test_logs_after_training_are_plotted_but_not_recorded(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _begin(callback, args)
+    _end(callback, args)
+    _log(callback, args, {"eval_loss": 0.3}, step=20)
+
+    viz.line.assert_called_once()
+    viz.log_metrics.assert_not_called()
+
+
+def test_second_train_opens_new_windows(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    # evaluate() before the first train() keeps its window
+    _log(callback, args, {"eval_loss": 3.0})
+    _begin(callback, args)
+    _log(callback, args, {"loss": 2.0}, step=1)
+    assert viz.line.call_args.kwargs["win"] == "window_loss"
+
+    _end(callback, args)
+    _begin(callback, args)
+    _log(callback, args, {"loss": 1.0}, step=1)
+    assert "win" not in viz.line.call_args.kwargs
+
+
+def test_other_ranks_do_nothing(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _begin(callback, args, rank_zero=False)
+    _log(callback, args, {"loss": 1.0}, rank_zero=False)
+    _end(callback, args, rank_zero=False)
+
+    assert viz.method_calls == []
+
+
+def test_rejected_experiment_warns_and_keeps_plotting(args):
+    viz = _mock_viz()
+    viz.experiment.return_value = "<html>409: Conflict</html>"
+    callback = VisdomCallback(viz, env="run")
+    with pytest.warns(UserWarning, match="rejected it") as caught:
+        _begin(callback, args)
+    assert "<html>" not in str(caught[0].message)
+
+    _log(callback, args, {"loss": 1.0})
+    _end(callback, args)
+    viz.line.assert_called_once()
+    viz.log_metrics.assert_not_called()
+    viz.finish_experiment.assert_not_called()
+
+
+def test_visdom_errors_never_reach_the_trainer(args):
+    viz = _mock_viz()
+    for method in (viz.experiment, viz.line, viz.save):
+        method.side_effect = ConnectionError("down")
+    callback = VisdomCallback(viz, env="run")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _begin(callback, args)
+        _log(callback, args, {"loss": 1.0})
+        _end(callback, args)
+
+    assert sum("VisdomCallback failed" in str(w.message) for w in caught) == 3
+
+
+def test_error_reply_warns_and_is_not_kept_as_a_window(args):
+    viz = _mock_viz()
+    viz.line.side_effect = None
+    viz.line.return_value = "<html>500: Internal Server Error</html>"
+    callback = VisdomCallback(viz, env="run")
+    with pytest.warns(UserWarning, match="failed to plot loss"):
+        _log(callback, args, {"loss": 2.0}, step=1)
+        _log(callback, args, {"loss": 1.0}, step=2)
+
+    assert "win" not in viz.line.call_args.kwargs
+
+
+def test_failed_append_warns_and_keeps_the_window(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    _log(callback, args, {"loss": 2.0}, step=1)
+    viz.line.side_effect = None
+    viz.line.return_value = False
+    with pytest.warns(UserWarning, match="failed to plot loss"):
+        _log(callback, args, {"loss": 1.0}, step=2)
+        _log(callback, args, {"loss": 0.5}, step=3)
+
+    assert viz.line.call_args.kwargs["win"] == "window_loss"
+
+
+@pytest.mark.parametrize("reply", ["<html>500</html>", "[]", False])
+def test_failed_save_warns(args, reply):
+    viz = _mock_viz()
+    viz.save.return_value = reply
+    with pytest.warns(UserWarning, match="failed to save env"):
+        _end(VisdomCallback(viz, env="run"), args)
+
+
+class _Model(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(2, 1)
+
+    def forward(self, x, labels):
+        return {"loss": ((self.linear(x).squeeze(-1) - labels) ** 2).mean()}
+
+
+def test_real_trainer_run(tmp_path):
+    data = [{"x": torch.ones(2), "labels": torch.tensor(1.0)} for _ in range(8)]
+    viz = _mock_viz()
+    trainer = Trainer(
+        model=_Model(),
+        args=TrainingArguments(
+            output_dir=str(tmp_path),
+            max_steps=2,
+            per_device_train_batch_size=4,
+            logging_steps=1,
+            eval_strategy="steps",
+            eval_steps=2,
+            save_strategy="no",
+            report_to="none",
+            use_cpu=True,
+            disable_tqdm=True,
+        ),
+        train_dataset=data,
+        eval_dataset=data,
+        callbacks=[VisdomCallback(viz, env="run")],
+    )
+    trainer.train()
+
+    plotted = {}
+    for call in viz.line.call_args_list:
+        win = call.kwargs.get("win") or "window_" + call.kwargs["opts"]["title"]
+        plotted.setdefault((win, call.kwargs["name"]), []).extend(call.kwargs["X"])
+    assert plotted[("window_loss", "train")] == [1, 2]
+    assert plotted[("window_loss", "eval")] == [2]
+    assert plotted[("window_learning_rate", "train")] == [1, 2]
+    assert ("window_train_loss", "train") not in plotted
+    viz.finish_experiment.assert_called_once_with(env="run")

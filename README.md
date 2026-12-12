@@ -641,6 +641,36 @@ Each eval metric gets its own window with one trace per data name (`train`/`eval
 
 **Note:** one logger is active at a time. Calling `autolog()` again for a different env moves logging there and warns; the previous env keeps the windows it already has. Import `cross_validate` after `autolog()` — importing it first binds the original function, and every fold then opens its own window instead of sharing one per metric.
 
+### Hugging Face Transformers
+
+**Requirements:** `pip install visdom torch transformers accelerate`
+
+`visdom.loggers.VisdomCallback` implements the `transformers` `TrainerCallback` protocol, so it works with `Trainer` and with trainers built on it, such as TRL's:
+
+```python
+import visdom
+from transformers import Trainer
+from visdom.loggers import VisdomCallback
+
+viz = visdom.Visdom()
+callback = VisdomCallback(viz, env="finetune", params={"dataset": "imdb"})
+
+trainer = Trainer(model=model, args=args, train_dataset=train_ds,
+                  eval_dataset=eval_ds, callbacks=[callback])
+trainer.train()
+```
+
+Everything the Trainer logs is plotted against the global step, one window per metric, including the learning rate; `eval_<name>` is drawn on the same window as `<name>`. How often is set by `TrainingArguments` (`logging_steps`, `eval_strategy`). The `TrainingArguments` (token values masked by `transformers`), the scalar fields of `model.config` and the logged metrics are also recorded as an experiment (see [`vis.search_experiments`](#vissearch_experiments)). When training ends the run is marked `finished` and the env is saved. The end-of-training summary (`train_loss`, `train_runtime`, ...) is recorded but not plotted.
+
+**Parameters:**
+- `viz`: a connected `visdom.Visdom()` instance (default: creates one)
+- `env`: environment name (default: `viz.env` unless it is `main`, otherwise auto-generated from timestamp)
+- `params`: extra experiment params to record with the run config (default: `None`)
+
+**Note:** a finished experiment rejects further writes, so give every run its own env. A later `train()` or `evaluate()` still plots (a later `train()` in new windows) but is not recorded. `Trainer` skips the end-of-training hook when training raises, so such a run stays `running`. Only the main process logs. Each send is a synchronous request on the training thread.
+
+See `example/train_transformers_example.py` for a full working example.
+
 ### TensorFlow / Keras
 
 **Requirements:** `pip install visdom tensorflow` (or `pip install visdom keras`)
