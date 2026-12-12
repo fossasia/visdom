@@ -57,6 +57,7 @@ _INHERITED_SETTINGS = (
     "save_interval",
     "save_threshold",
     "env_idle_seconds",
+    "webhook_policy",
 )
 
 
@@ -444,6 +445,9 @@ class WorkspaceEnvManager:
             sources={},
             storage=storage,
             env_path=env_path,
+            # One set for the whole server, so the shutdown drain, which waits
+            # on the server's set, also waits on deliveries a workspace started.
+            pending_webhooks=self.default_state.pending_webhooks,
             **settings,
         )
         state.live_updates = None if self.live_queue is None else self.live_queue(state)
