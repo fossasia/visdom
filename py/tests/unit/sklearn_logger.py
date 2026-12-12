@@ -858,5 +858,48 @@ def test_cv_suppression_survives_logger_replacement_and_exception(monkeypatch):
     assert getattr(VisdomSklearnLogger._cv_local, "depth", 0) == 0
 
 
+def test_nested_parallel_cv_fits_are_suppressed(monkeypatch):
+    from sklearn.ensemble import VotingClassifier
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Est(LogisticRegression):
+        pass
+
+    logger._patch(Est, is_cv=False)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    voting = VotingClassifier([("a", Est()), ("b", Est())], n_jobs=2)
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            scores = cross_val_score(voting, X, y, cv=3, n_jobs=1)
+        assert scores.shape == (3,)
+        log.assert_not_called()
+        Est().fit(X, y)
+        log.assert_called_once()
+
+
+def test_parallel_task_suppression_is_scoped_and_restored(monkeypatch):
+    from sklearn.utils.parallel import Parallel, delayed
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+    local = VisdomSklearnLogger._cv_local
+
+    def depth():
+        return getattr(local, "depth", 0)
+
+    monkeypatch.setattr(local, "depth", 1, raising=False)
+    suppressed = delayed(depth)()
+    local.depth = 0
+    ordinary = delayed(depth)()
+    with parallel_backend("threading"):
+        assert Parallel(n_jobs=2)([suppressed, ordinary]) == [1, 0]
+    assert depth() == 0
+
+
 if __name__ == "__main__":
     unittest.main()

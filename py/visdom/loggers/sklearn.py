@@ -159,6 +159,39 @@ class VisdomSklearnLogger:
                 original._visdom_patched_wrapper = patched
                 patched._visdom_patched_wrapper = patched
             setattr(module, name, patched)
+        self._patch_parallel_tasks()
+
+    def _patch_parallel_tasks(self):
+        """Carry CV suppression with tasks created by sklearn's delayed helper."""
+        try:
+            from sklearn.utils.parallel import _FuncWrapper
+        except ImportError:
+            return
+        if getattr(_FuncWrapper.__call__, "_visdom_cv_patched", False):
+            return
+        original_init = _FuncWrapper.__init__
+        original_call = _FuncWrapper.__call__
+        visdom_cls = self.__class__
+
+        @functools.wraps(original_init)
+        def init(task, *args, **kwargs):
+            original_init(task, *args, **kwargs)
+            task._visdom_cv_depth = getattr(visdom_cls._cv_local, "depth", 0)
+
+        @functools.wraps(original_call)
+        def call(task, *args, **kwargs):
+            previous = getattr(visdom_cls._cv_local, "depth", 0)
+            visdom_cls._cv_local.depth = max(
+                previous, getattr(task, "_visdom_cv_depth", 0)
+            )
+            try:
+                return original_call(task, *args, **kwargs)
+            finally:
+                visdom_cls._cv_local.depth = previous
+
+        call._visdom_cv_patched = True
+        _FuncWrapper.__init__ = init
+        _FuncWrapper.__call__ = call
 
     @staticmethod
     def _fit_signature(original):
