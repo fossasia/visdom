@@ -216,7 +216,20 @@ def _is_loopback(host):
         return False
 
 
+def _login_password_digest(password):
+    """Encode the password as required by the browser and Python login protocol.
+
+    The server derives its stored verifier from this wire value using salted PBKDF2.
+    """
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
 class _KeySession(requests.Session):
+    def login(self, url, username, password_hash, **options):
+        return self.post(
+            url, json=dict(username=username, password=password_hash), **options
+        )
+
     def rebuild_auth(self, prepared_request, response):
         if self.should_strip_auth(response.request.url, prepared_request.url):
             for name in KEY_HEADERS:
@@ -1285,7 +1298,7 @@ class Visdom(object):
         self.username = username
         if self.username:
             assert password, "no password given for authentication"
-            self.password = hashlib.sha256(password.encode("utf-8")).hexdigest()
+            self.password = _login_password_digest(password)
 
         self.api_key = api_key
         self.workspace = workspace
@@ -1380,9 +1393,10 @@ class Visdom(object):
                     {"X-API-KEY": self.api_key, "X-Visdom-Workspace": self.workspace}
                 )
             if self.username:
-                resp = sess.post(
+                resp = sess.login(
                     "%s:%s%s" % (self.server, self.port, self.base_url),
-                    json=dict(username=self.username, password=self.password),
+                    self.username,
+                    self.password,
                 )
                 if resp.status_code != requests.codes.ok:
                     raise RuntimeError("Authentication failed")

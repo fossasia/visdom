@@ -1714,6 +1714,47 @@ is the case.
 
 Attach experiment metadata — hyper-parameters, metric observations and tags — to an environment, then search and compare runs across your server. Metadata is stored under the environment's `experiment` key and persisted through the server's data store, so a server started without a persistence path (`env_path=None`) has nothing to store, search or compare. Each function returns the server's reply decoded as a dict.
 
+#### Read experiments over MCP
+
+Install the optional command from this checkout with `python -m pip install -e '.[mcp]'`.
+Start a Visdom server from the same version. In your MCP client's configuration,
+add a stdio server with the following command and environment.
+
+```json
+{
+  "mcpServers": {
+    "visdom": {
+      "command": "visdom-mcp",
+      "env": {"VISDOM_MCP_URL": "http://localhost:8097"}
+    }
+  }
+}
+```
+
+Use the full path to the installed command if the client uses a different
+Python environment. For a login-protected standalone server, provide
+`VISDOM_USERNAME` and `VISDOM_PASSWORD` in the process environment.
+For a hosted deployment running this version, use a separate connection with
+`VISDOM_MCP_URL=https://visdom.dev/vis/`, `VISDOM_WORKSPACE` set to its slug,
+and `VISDOM_API_KEY` supplied through the client's secret settings. Each
+connection reads one configured server and workspace.
+
+- `search_runs` finds tracked runs by query, including tags and latest metrics.
+- `get_run` returns settings, tags, status and the latest samples.
+- `get_metric_history` pages through a metric's recorded values, steps and times.
+- `compare_runs` compares 2–10 named runs. For example, use `metric="loss"`,
+  `statistic="min"` and `order="ascending"` to find the lowest recorded loss.
+  Use `statistic="last"` to rank by the final logged sample.
+- `list_environments` and `inspect_environment` also read plot-only dashboards.
+  Select a window and trace index to page through its x/y coordinates.
+
+List and history calls return `next_offset` when another page is available.
+Each search page reads the current workspace. If runs are added, removed or
+reordered between pages, a run can appear twice or be skipped.
+The first call checks server compatibility. Each hosted result confirms the
+workspace that served it. Tool discovery and idle connections generate no
+Visdom requests.
+
 #### vis.experiment
 
 This function creates or updates the experiment metadata for an environment. Calling it again for the same env merges in new params/tags and overwrites the name/description, so it is safe to call at the start of and again during a run.
