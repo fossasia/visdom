@@ -643,7 +643,13 @@ def test_line_color_check_returns_hex_strings():
         "#0000ff",
     ]
 
-
+def test_line_color_check_accepts_integer_valued_floats():
+    """Integer-valued floats are converted with np.uint8, like the marker colours."""
+    assert _lineColorCheck(np.array([[255.0, 0.0, 0.0]]), 1) == ["#ff0000"]
+    assert _lineColorCheck(np.array([[0.0, 128.0, 255.0], [1.0, 2.0, 3.0]]), 2) == [
+        "#0080ff",
+        "#010203",
+    ]
 @requires_assertions
 @pytest.mark.parametrize(
     "lc, K, message",
@@ -653,6 +659,10 @@ def test_line_color_check_returns_hex_strings():
         (np.array([[-1, 0, 0]]), 1, "line colors have to be >= 0"),
         (np.array([[256, 0, 0]]), 1, "line colors have to be <= 255"),
         (np.array([[0.5, 0.0, 0.0]]), 1, "line colors are assumed to be ints"),
+        (np.array([255, 0, 0]), 3, "lc should be a 2-D Kx3 ndarray"),
+        (np.array([[255, 0]]), 1, "lc should be a 2-D Kx3 ndarray"),
+        (np.array([[255, 0, 0, 0]]), 1, "lc should be a 2-D Kx3 ndarray"),
+        (np.zeros((1, 3, 1)), 1, "lc should be a 2-D Kx3 ndarray"),
     ],
 )
 def test_line_color_check_rejects_bad_input(lc, K, message):

@@ -557,13 +557,22 @@ def _markerSizeCheck(ms, X, Y):
 
 def _lineColorCheck(lc, K):
     assert isndarray(lc), "lc should be a numpy ndarray"
+    assert (
+        lc.ndim == 2 and lc.shape[1] == 3
+    ), "lc should be a 2-D Kx3 ndarray, but got shape: %s" % "x".join(
+        map(str, lc.shape)
+    )
     assert lc.shape[0] == K, "lc should be same shape as K"
 
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
+    
+    # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
+    lc = np.uint8(lc)
+    
 
-    return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc]
+    return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
 
 def _dashCheck(dash, K):
