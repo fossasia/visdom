@@ -5132,7 +5132,7 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.legend`: `list` containing legend names
+        - `opts.legend`: `list` containing legend names, one per slice
         """
 
         X = np.atleast_1d(np.squeeze(X))
@@ -5143,10 +5143,27 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        labels = opts.get("legend")
+        if labels is not None:
+            assert not isstr(labels), "legend should be a list of labels"
+            # An ndarray legend is not JSON serializable as it is, and
+            # neither are byte-string labels, so those are decoded to text.
+            labels = labels.tolist() if isndarray(labels) else list(labels)
+            labels = [
+                label.decode("utf-8", errors="replace")
+                if isinstance(label, bytes)
+                else label
+                for label in labels
+            ]
+            assert len(labels) == len(
+                X
+            ), "number of legend labels must match number of values in X"
+            opts = {**opts, "legend": labels}
+
         data = [
             {
                 "values": X.tolist(),
-                "labels": opts.get("legend"),
+                "labels": labels,
                 "type": "pie",
             }
         ]
