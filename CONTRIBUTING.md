@@ -132,6 +132,17 @@ Blindly copy-pasting AI-generated code that you cannot explain or debug is not p
 ## Pull Requests
 We actively welcome your pull requests.
 
+Keep at most **three open pull requests** in this repository at a time. Open
+each PR ready for review. Keep work in progress on your fork instead of opening
+a draft. Once you have three open PRs, wait for review and address the feedback.
+Open another when a reviewed PR merges or closes and a slot is available.
+
+Review the final diff yourself and run the checks that cover your change.
+If you used a tool to generate or independently review code, have it review
+the final diff before opening the PR. After opening, name the tools you used
+in one short TL;DR comment on that PR. Say what you checked, what you fixed,
+which tests passed, and what still needs a reviewer's attention. Update that comment if a later push changes the result.
+
 1. Fork the repo, create your branch from `dev`, and target `dev` when opening your pull request.
 2. If you've added code that should be tested, add tests. For Python, see [Python Tests](#python-tests) below.
 3. If you've changed APIs, update the documentation.
