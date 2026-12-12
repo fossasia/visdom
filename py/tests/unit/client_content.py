@@ -541,6 +541,21 @@ def test_update_window_opts_accepts_a_zero_tick_step(capture_send):
     assert "nticks" not in layout["scene"]["xaxis"]
 
 
+def test_update_window_opts_accepts_date_bounds(capture_send):
+    """Date bounds are strings, so there is no span to divide into nticks."""
+    opts = {
+        "xtickmin": "2020-01-01",
+        "xtickmax": "2020-12-31",
+        "xtickstep": 86400000,
+    }
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    for axis in (layout["xaxis"], layout["scene"]["xaxis"]):
+        assert axis["range"] == ["2020-01-01", "2020-12-31"]
+        assert axis["dtick"] == 86400000
+        assert "nticks" not in axis
+
+
 def test_update_window_opts_routes_env(capture_send):
     sent = capture_send(lambda v: v.update_window_opts("w1", {}, env="e1"))
     assert sent["payload"]["eid"] == "e1"

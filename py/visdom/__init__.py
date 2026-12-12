@@ -390,7 +390,16 @@ def _axisformat3d(xyz, opts):
             and opts.get(xyz + "tickmax") is not None
         )
         # A zero step means automatic ticks to Plotly, so it gets no nticks.
-        has_step = has_ticks and bool(opts.get(xyz + "tickstep"))
+        # Nor do date bounds, which Plotly takes as strings: there is no
+        # dividing their span, and the step reaches Plotly as dtick anyway.
+        has_step = (
+            has_ticks
+            and bool(opts.get(xyz + "tickstep"))
+            and all(
+                isinstance(opts.get(xyz + i), numbers.Real)
+                for i in ("tickmin", "tickmax", "tickstep")
+            )
+        )
         label = opts.get(xyz + "label")
         return {
             "type": opts.get(xyz + "type"),

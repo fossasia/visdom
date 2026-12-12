@@ -938,7 +938,7 @@ def scene_update_is_noop(content, scene):
         return True
     if "scene" not in content["layout"]:
         return False
-    return all(current.get(key) == val for key, val in scene.items())
+    return all(key in current and current[key] == val for key, val in scene.items())
 
 
 def update_window(p, args):

@@ -285,6 +285,8 @@ def test_scene_update_is_ignored_on_a_2d_pane(plot_pane):
         ({"aspectmode": "cube"}, True),
         ({"zaxis": {"title": {"text": "depth"}}}, True),
         ({"xaxis": {"showticklabels": False}}, False),
+        # a null for a key the scene does not have still adds that key
+        ({"camera": None}, False),
     ],
 )
 def test_noop_check_agrees_with_the_scene_merge(scene_pane, scene, noop):
