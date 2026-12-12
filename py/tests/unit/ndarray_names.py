@@ -1,13 +1,8 @@
-#!/usr/bin/env python3
-
-# Copyright 2017-present, The Visdom Authors
-# All rights reserved.
-#
-# This source code is licensed under the license found in the
-# LICENSE file in the root directory of this source tree.
-
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
 """Unit tests for ndarray row names, column names and text labels."""
 
+import datetime
 import json
 
 import numpy as np
@@ -54,3 +49,73 @@ def test_wrong_number_of_ndarray_names_is_still_rejected(offline_client):
         offline_client.bar(np.array([1, 2]), opts={"rownames": np.array(["a"])})
     with pytest.raises(AssertionError, match="number of column names"):
         offline_client.heatmap(np.eye(2), opts={"columnnames": np.array(["a"])})
+
+
+DAYS = ["2024-01-01", "2024-01-02"]
+
+
+@pytest.mark.parametrize(
+    "labels, expected",
+    [
+        (np.array(DAYS, dtype="datetime64[D]"), DAYS),
+        (
+            np.array(DAYS, dtype="datetime64[s]"),
+            [day + "T00:00:00" for day in DAYS],
+        ),
+        # tolist() would give these as integers
+        (
+            np.array(DAYS, dtype="datetime64[ns]"),
+            [day + "T00:00:00.000000000" for day in DAYS],
+        ),
+        (
+            np.array([datetime.date(2024, 1, 1), datetime.datetime(2024, 1, 2, 3)]),
+            ["2024-01-01", "2024-01-02T03:00:00"],
+        ),
+    ],
+    ids=["days", "seconds", "nanoseconds", "objects"],
+)
+def test_date_labels_are_sent_as_iso_text(capture_send, labels, expected):
+    heatmap = capture_send(
+        lambda v: v.heatmap(np.eye(2), opts={"rownames": labels, "columnnames": labels})
+    )["payload"]
+    bar = capture_send(lambda v: v.bar([1, 2], opts={"rownames": labels}))["payload"]
+    scatter = capture_send(lambda v: v.scatter(np.eye(2), opts={"textlabels": labels}))[
+        "payload"
+    ]
+
+    assert heatmap["data"][0]["x"] == heatmap["data"][0]["y"] == expected
+    assert bar["data"][0]["x"] == expected
+    assert scatter["data"][0]["text"] == expected
+    json.dumps([heatmap, bar, scatter])
+
+
+def test_a_column_of_names_is_read_flat(capture_send):
+    names = np.array([[b"a"], [b"b"]])
+    payload = capture_send(
+        lambda v: v.heatmap(np.eye(2), opts={"rownames": names, "columnnames": names})
+    )["payload"]
+    assert payload["data"][0]["x"] == payload["data"][0]["y"] == ["a", "b"]
+    json.dumps(payload)
+
+
+def test_a_table_of_names_is_rejected(offline_client):
+    names = np.array([["a", "b"], ["c", "d"]])
+    with pytest.raises(AssertionError, match="number of row names"):
+        offline_client.bar(np.array([1, 2]), opts={"rownames": names})
+
+
+@pytest.mark.parametrize(
+    "labels, expected",
+    [
+        (np.array([1, "b"], dtype=object), [1, "b"]),
+        (np.array([2**63 + 1, 1], dtype=np.uint64), [2**63 + 1, 1]),
+    ],
+    ids=["mixed", "uint64"],
+)
+def test_scatter_textlabels_keep_their_values(capture_send, labels, expected):
+    payload = capture_send(lambda v: v.scatter(np.eye(2), opts={"textlabels": labels}))[
+        "payload"
+    ]
+    text = payload["data"][0]["text"]
+    assert text == payload["opts"]["textlabels"] == expected
+    assert [type(label) for label in text] == [type(label) for label in expected]
