@@ -385,6 +385,9 @@ class Alert:
     ``patience`` and ``goal`` belong to ``stalled`` alone and are refused on
     any other condition -- a ``patience`` silently doing nothing beside a
     ``>`` is a rule its author would have to read the source to understand.
+    ``goal`` says which way the metric improves. Left out, it is ``"min"``,
+    which suits a loss; a metric that should rise, such as accuracy, needs
+    ``goal="max"`` or the rule will count every gain as a stall.
 
     ``for_steps`` composes with ``patience`` on a stall watch: the streak
     counts observations that are already past patience, so a stall held for

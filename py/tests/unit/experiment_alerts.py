@@ -864,3 +864,12 @@ class TestConditionRejectionsSayWhatToWriteInstead:
     def test_a_negation_is_pointed_at_the_exact_comparison(self):
         with pytest.raises(ValueError, match="'=='"):
             parse_condition("!= 2.0")
+
+
+def test_package_exports_the_alert_api():
+    import visdom.experiments as experiments
+    from visdom.experiments import alerts
+
+    for name in ("Alert", "build_alert", "parse_condition", "condition_name"):
+        assert getattr(experiments, name) is getattr(alerts, name)
+        assert name in experiments.__all__
