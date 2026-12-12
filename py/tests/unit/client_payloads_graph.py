@@ -355,10 +355,57 @@ def test_violin_sends_one_trace_per_column(capture_send):
     assert trace(sent, 1)["y"] == [2.0, 4.0]
 
 
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize("masked", [False, True])
+def test_violin_matrix_columns_are_flat(capture_send, masked):
+    values = np.matrix([[1.0, 2.0], [3.0, 4.0]])
+    if masked:
+        values = np.ma.array(values, mask=[[False, True], [True, False]])
+    legend = np.array(["train", "val"])
+    sent = capture_send(lambda v: v.violin(values, opts={"legend": legend}))
+
+    traces = sent["payload"]["data"]
+    assert [t["name"] for t in traces] == ["train", "val"]
+    expected = [[1.0], [4.0]] if masked else [[1.0, 3.0], [2.0, 4.0]]
+    assert [t["y"] for t in traces] == expected
+
+
 def test_violin_treats_a_vector_as_a_single_violin(capture_send):
     sent = capture_send(lambda v: v.violin(X=np.array([1.0, 2.0, 3.0])))
     assert len(sent["payload"]["data"]) == 1
     assert trace(sent)["y"] == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize("orientation,axis", [("v", "y"), ("h", "x")])
+@pytest.mark.parametrize("shape", [(3,), (3, 1), (1, 3, 1)])
+def test_violin_excludes_masked_observations(capture_send, orientation, axis, shape):
+    values = np.ma.array([1.0, 999.0, 3.0], mask=[False, True, False]).reshape(shape)
+    original_data = values.data.copy()
+    original_mask = values.mask.copy()
+
+    sent = capture_send(lambda v: v.violin(values, opts={"orientation": orientation}))
+
+    assert trace(sent)[axis] == [1.0, 3.0]
+    np.testing.assert_array_equal(values.data, original_data)
+    np.testing.assert_array_equal(values.mask, original_mask)
+
+
+@pytest.mark.parametrize("orientation,axis", [("v", "y"), ("h", "x")])
+def test_violin_preserves_columns_with_independent_masks(
+    capture_send, orientation, axis
+):
+    values = np.ma.array(
+        [[1.0, 10.0, 100.0], [2.0, 20.0, 200.0], [3.0, 30.0, 300.0]],
+        mask=[[False, True, True], [True, False, True], [False, False, True]],
+    )
+    sent = capture_send(
+        lambda v: v.violin(
+            values, opts={"orientation": orientation, "legend": ["a", "b", "empty"]}
+        )
+    )
+
+    assert [t[axis] for t in sent["payload"]["data"]] == [[1.0, 3.0], [20.0, 30.0], []]
+    assert [t["name"] for t in sent["payload"]["data"]] == ["a", "b", "empty"]
 
 
 def test_violin_squeezes_higher_dimensional_input(capture_send):

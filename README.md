@@ -1374,6 +1374,7 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
+Masked entries in a NumPy masked array are excluded from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
