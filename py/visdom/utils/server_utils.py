@@ -752,6 +752,164 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def trace_labels_ok(labels, data):
+    """Whether ``labels`` gives one distinct label per entry of ``data``.
+
+    A label is a label number (an int from 1) or a label value (a string).
+    1 and "1" are the same label, as in ``pair_by_label``.
+    """
+    return (
+        isinstance(labels, list)
+        and isinstance(data, list)
+        and len(labels) == len(data)
+        and all(
+            isinstance(label, str)
+            or (isinstance(label, int) and not isinstance(label, bool) and label >= 1)
+            for label in labels
+        )
+        and _labels_distinct(labels)
+    )
+
+
+def _labels_distinct(labels):
+    keys = [str(label) for label in labels if label is not None]
+    return len(keys) == len(set(keys))
+
+
+def pane_labels(p):
+    """The label of each trace of plot pane ``p``, or None.
+
+    A scatter given labels sends the label of each trace, and the pane keeps
+    them in ``trace_labels``; a trace added another way has None. A pane that
+    doesn't hold one for each of its traces, or holds a label twice, has none.
+    """
+    content = p.get("content")
+    pdata = content.get("data") if isinstance(content, dict) else None
+    labels = p.get("trace_labels")
+    if isinstance(labels, list) and isinstance(pdata, list):
+        if len(labels) == len(pdata) and _labels_distinct(labels):
+            return labels
+    return None
+
+
+def labelled_update(p, args):
+    """The pane's labels, if ``args`` is a labelled update to ``p``, else None.
+
+    An unnamed update that sends ``trace_labels``, to a pane that has them, is
+    matched by label. Anything else is matched by position.
+    """
+    if args.get("name") is None and trace_labels_ok(
+        args.get("trace_labels"), args.get("data")
+    ):
+        return pane_labels(p)
+    return None
+
+
+def label_base(labels):
+    """The label ``legend[0]`` names in a scatter first drawn with ``labels``.
+
+    Label numbers are named from ``legend[k - 1]``, and class ids 0, 1, 2...
+    from ``legend[k]``. None for other labels, such as strings or ids with
+    gaps, which the legend names in the order of that first call.
+    """
+    keys = [str(label) for label in labels]
+    if keys == [str(i) for i in range(len(keys))]:
+        return 0
+    if all(isinstance(label, int) for label in labels):
+        return 1
+    if keys == [str(i + 1) for i in range(len(keys))]:
+        return 1
+    return None
+
+
+def _whole_number(label):
+    """``label`` as a whole number, if it's an int or the digits of one.
+
+    Digits past 18 are past the end of any legend, so they aren't read.
+    """
+    if isinstance(label, bool):
+        return None
+    if isinstance(label, int):
+        return label
+    if not isinstance(label, str) or not 0 < len(label) <= 18:
+        return None
+    if not (label.isascii() and label.isdigit()):
+        return None
+    if label.startswith("0") and label != "0":
+        return None
+    return int(label)
+
+
+def legend_names(p, labels, legend):
+    """The entry of ``legend`` that names each of ``labels`` in pane ``p``.
+
+    The legend names labels the way the pane's first call did, kept in
+    ``first_labels``. For label numbers and class ids that holds for labels
+    sent later too, so a batch without class 0, sent as label numbers, keeps
+    its names. None for a label the legend has no entry for.
+    """
+    first = p.get("first_labels")
+    if not isinstance(legend, (list, tuple)) or not isinstance(first, list):
+        return [None] * len(labels)
+    base = label_base(first)
+    places = {str(label): i for i, label in enumerate(first)}
+    names = []
+    for label in labels:
+        if label is None or isinstance(label, bool):
+            index = None
+        elif base is None:
+            index = places.get(str(label))
+        else:
+            number = _whole_number(label)
+            index = None if number is None or number < base else number - base
+        names.append(
+            legend[index] if index is not None and index < len(legend) else None
+        )
+    return names
+
+
+def label_trace_name(label, entry, legend_name, sent_legend=False):
+    """The name of a new trace for ``label``: ``legend_name`` if it has one.
+
+    Otherwise its own value when the update sent a legend, since the client
+    names each trace by its place in that call, not in the plot. Without a
+    legend the trace keeps the name the client gave it.
+    """
+    if legend_name is not None:
+        return legend_name
+    if sent_legend:
+        return str(label)
+    return entry.get("name") if isinstance(entry, dict) else None
+
+
+def pair_by_label(labels, entry_labels, names=None, new_names=None):
+    """The trace each entry goes to, by label, with None for a new trace.
+
+    A label number k and a label value "k" are the same label: a scatter names
+    both traces "k", and a batch of 0-based class ids holding no 0 is sent as
+    label numbers. An entry whose label has no trace yet joins a trace without
+    a label (one added by name) that already has the name its new trace would
+    get, given as ``names`` and ``new_names``, rather than adding a second
+    trace of that name. Only string names are matched.
+    """
+    free, unlabelled = {}, {}
+    for i, label in enumerate(labels):
+        if label is not None:
+            free.setdefault(str(label), []).append(i)
+        elif names is not None and isinstance(names[i], str):
+            unlabelled.setdefault(names[i], []).append(i)
+    idxs = []
+    for at, label in enumerate(entry_labels):
+        new_name = new_names[at] if new_names is not None else None
+        if free.get(str(label)):
+            idxs.append(free[str(label)].pop(0))
+        elif isinstance(new_name, str) and unlabelled.get(new_name):
+            idxs.append(unlabelled[new_name].pop(0))
+        else:
+            idxs.append(None)
+    return idxs
+
+
 def check_max_points(opts):
     limit = opts.get("max_points")
     if limit is not None and (type(limit) is not int or limit < 1):
@@ -927,11 +1085,18 @@ def update_window(p, args):
         legend = opts["legend"]
         pdata = p["content"]["data"]
         name = args.get("name")
+        labels = pane_labels(p)
         if name is not None:
             if len(legend) > 0:
                 for d in pdata:
                     if d.get("name") == name:
                         d["name"] = legend[0]
+        elif labels is not None:
+            # Each label takes its own entry, wherever its trace is. A label
+            # the legend can't place, or a trace added by name, keeps its name.
+            for new_name, d in zip(legend_names(p, labels, legend), pdata):
+                if new_name is not None:
+                    d["name"] = new_name
         else:
             if len(legend) < len(pdata):
                 logging.warning(
@@ -1038,6 +1203,12 @@ def window(args):
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
+        if trace_labels_ok(args.get("trace_labels"), args["data"]):
+            p["trace_labels"] = list(args["trace_labels"])
+            p["first_labels"] = list(args["trace_labels"])
+            # Names the traces of labels the first call didn't have.
+            if isinstance(opts.get("legend"), (list, tuple)):
+                p["legend"] = list(opts["legend"])
         if opts.get("max_points") is not None:
             check_max_points(opts)
             p["max_points"] = opts["max_points"]

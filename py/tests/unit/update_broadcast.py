@@ -818,6 +818,139 @@ def test_a_named_resent_legend_that_renames_nothing_takes_the_fast_path():
     assert_patches_agree(pane, args)
 
 
+def labelled_pane(names, labels, marker=False, legend=None, first=None):
+    pane = plot_pane(traces=len(names), names=names, marker=marker)
+    pane["trace_labels"] = list(labels)
+    if first is None:
+        first = [label for label in labels if label is not None]
+    pane["first_labels"] = list(first)
+    if legend is not None:
+        pane["legend"] = list(legend)
+    return pane
+
+
+def labelled_args(*labels, marker=False, **extra):
+    return trace_append_args(
+        traces=len(labels), marker=marker, trace_labels=list(labels), **extra
+    )
+
+
+def added_to(ops):
+    paths = [op["path"] for op in ops if op["path"].startswith("/content/data/")]
+    return {path.split("/")[3] for path in paths}
+
+
+def test_a_labelled_batch_patches_the_trace_of_its_label():
+    pane = labelled_pane(["cat", "dog"], ["cat", "dog"])
+    args = labelled_args("dog")
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert added_to(assert_patches_agree(pane, args)) == {"1"}
+
+
+def test_a_label_number_patches_its_own_trace_whatever_the_legend_named_it():
+    """A legend of ["2", "1"] names label 1 "2", so a name match is wrong."""
+    pane = labelled_pane(["2", "1"], [1, 2], legend=["2", "1"])
+    args = labelled_args(1, opts={"legend": ["2", "1"]})
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert added_to(assert_patches_agree(pane, args)) == {"0"}
+
+
+@pytest.mark.parametrize(
+    "names, labels, first, label, trace",
+    [
+        (["a", "b", "c", "d"], ["0", "1", "2", 3], ["0", "1", "2"], 3, "3"),
+        (["a", "b", "c", "d"], ["0", "1", "2", 3], ["0", "1", "2"], "3", "3"),
+        (["a", "b"], ["cat", "dog"], None, "dog", "1"),
+    ],
+    ids=["class id as a label number", "class id as digits", "strings"],
+)
+def test_a_resent_legend_that_names_each_label_takes_the_fast_path(
+    names, labels, first, label, trace
+):
+    legend = ["a", "b", "c", "d"]
+    pane = labelled_pane(names, labels, legend=legend, first=first)
+    args = labelled_args(label, opts={"legend": legend})
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert added_to(assert_patches_agree(pane, args)) == {trace}
+
+
+@pytest.mark.parametrize(
+    "names, labels, first",
+    [
+        (["a", "b", "c", "c"], ["0", "1", "2", 3], ["0", "1", "2"]),
+        (["cat", "dog"], ["cat", "dog"], None),
+    ],
+    ids=["class 3 named by the old rule", "strings named by value"],
+)
+def test_a_resent_legend_that_renames_a_label_keeps_the_diffed_path(
+    names, labels, first
+):
+    legend = ["a", "b", "c", "d"]
+    pane = labelled_pane(names, labels, legend=legend, first=first)
+    args = labelled_args(labels[0], opts={"legend": legend})
+
+    assert UpdateHandler.appendable(pane, args) is False
+    assert_patches_agree(pane, args)
+
+
+def test_a_batch_with_a_new_label_keeps_the_diffed_path():
+    """A new trace has no index patch, so the fast path would announce nothing."""
+    pane = labelled_pane(["1", "2"], [1, 2])
+    args = labelled_args(3)
+
+    assert UpdateHandler.appendable(pane, args) is False
+    ops = assert_patches_agree(pane, args)
+    assert {op["path"] for op in ops} >= {"/content/data/2", "/trace_labels/2"}
+
+
+def test_a_legend_that_renames_a_labelled_trace_keeps_the_diffed_path():
+    """The legend is already on the pane, but its traces aren't named from it."""
+    pane = labelled_pane(["1", "2"], [1, 2], legend=["a", "b"])
+    args = labelled_args(2, opts={"legend": ["a", "b"]})
+
+    assert UpdateHandler.appendable(pane, args) is False
+    assert_patches_agree(pane, args)
+
+
+def test_the_marker_check_looks_at_the_trace_the_label_pairs_with():
+    pane = labelled_pane(["cat", "dog"], ["cat", "dog"], marker=True)
+    pane["content"]["data"][1].pop("marker")
+    args = labelled_args("dog", marker=True)
+
+    assert UpdateHandler.appendable(pane, args) is False
+    assert_patches_agree(pane, args)
+
+
+def test_a_label_taking_a_trace_added_by_name_keeps_the_diffed_path():
+    """The trace gets a label as well as points, which an index patch can't say."""
+    pane = labelled_pane(["1", "2"], [1, None])
+    args = labelled_args(2)
+    args["data"][0]["name"] = "2"
+
+    assert UpdateHandler.appendable(pane, args) is False
+    ops = assert_patches_agree(pane, args)
+    assert any(op["path"].startswith("/trace_labels") for op in ops), ops
+
+
+def test_an_append_without_labels_to_a_labelled_pane_goes_by_position():
+    pane = labelled_pane(["2", "1"], [1, 2])
+    args = trace_append_args(traces=1)
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert added_to(assert_patches_agree(pane, args)) == {"0"}
+
+
+def test_labels_sent_to_a_pane_without_them_go_by_position():
+    pane = plot_pane(traces=2, names=["cat", "dog"])
+    args = labelled_args("dog")
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert added_to(assert_patches_agree(pane, args)) == {"0"}
+
+
 def test_a_named_legend_that_renames_the_trace_keeps_the_diffed_path():
     pane = legended_pane(["first"], traces=["renamed"])
     args = trace_append_args(name="first", opts={"legend": ["renamed"]})
