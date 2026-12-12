@@ -20,6 +20,7 @@ import asyncio
 import contextvars
 from concurrent.futures import Future as _ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
+import os
 from types import TracebackType
 from typing import (
     Any,
@@ -48,8 +49,13 @@ from visdom import (
     _EventHandler,
     _ExperimentQueryReply,
     _ExperimentReply,
+    _LineUpdate,
     _OptOps,
+    _OptPath,
+    _OptPlotlyTarget,
     _OptStr,
+    _Path,
+    _PlotlyTarget,
     _SendReturn,
     _TagMap,
 )
@@ -328,7 +334,7 @@ class AsyncVisdom:
     ) -> _ExperimentReply: ...
     async def text(
         self,
-        text: Text,
+        text: object,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -337,7 +343,7 @@ class AsyncVisdom:
     async def svg(
         self,
         svgstr: _OptStr = ...,
-        svgfile: _OptStr = ...,
+        svgfile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -346,14 +352,14 @@ class AsyncVisdom:
         self, plot: Any, opts: _OptOps = ..., env: _OptStr = ..., win: _OptStr = ...
     ) -> _SendReturn: ...
     async def save_plotly_figure(
-        self, figure: Any, filepath: Text, **kwargs: Any
+        self, figure: Any, filepath: _PlotlyTarget, **kwargs: Any
     ) -> None: ...
     async def plotlyplot(
         self,
         figure: Any,
         win: _OptStr = ...,
         env: _OptStr = ...,
-        save_path: _OptStr = ...,
+        save_path: _OptPlotlyTarget = ...,
         save_kwargs: Optional[Mapping[Text, Any]] = ...,
     ) -> _SendReturn: ...
     async def image(
@@ -385,7 +391,7 @@ class AsyncVisdom:
     async def audio(
         self,
         tensor: Tensor = ...,
-        audiofile: _OptStr = ...,
+        audiofile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -394,7 +400,7 @@ class AsyncVisdom:
         self,
         tensor: Tensor = ...,
         dim: Text = ...,
-        videofile: _OptStr = ...,
+        videofile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -409,7 +415,7 @@ class AsyncVisdom:
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
-        update: _OptStr = ...,
+        update: _LineUpdate = ...,
     ) -> _SendReturn: ...
     async def scatter(
         self,
@@ -418,7 +424,7 @@ class AsyncVisdom:
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
-        update: _OptStr = ...,
+        update: _LineUpdate = ...,
         name: _OptStr = ...,
     ) -> _SendReturn: ...
     async def line(
@@ -428,7 +434,7 @@ class AsyncVisdom:
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
-        update: _OptStr = ...,
+        update: _LineUpdate = ...,
         name: _OptStr = ...,
         Z: Optional[Tensor] = ...,
         is3d: bool = ...,

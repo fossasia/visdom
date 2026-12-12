@@ -10,9 +10,10 @@
 
 An :class:`Alert` is a rule attached to one experiment: a metric name, a
 condition, and the bookkeeping that decides when the condition has held for
-long enough to be worth telling someone about. Rules live on the experiment
-record alongside the params and metrics they watch, so they are persisted,
-searched and forked with the environment and survive a server restart.
+long enough to be worth telling someone about. A rule is shaped to live on
+the experiment record alongside the params and metrics it watches, so that
+it will be persisted, searched and forked with the environment and survive a
+server restart once the record carries it.
 
 A condition is a **fixed enum with a numeric operand**, never an expression:
 ``>``, ``<`` and ``==`` compare against a constant, ``nan`` catches an
@@ -392,6 +393,9 @@ class Alert:
     ``patience`` and ``goal`` belong to ``stalled`` alone and are refused on
     any other condition -- a ``patience`` silently doing nothing beside a
     ``>`` is a rule its author would have to read the source to understand.
+    ``goal`` says which way the metric improves. Left out, it is ``"min"``,
+    which suits a loss; a metric that should rise, such as accuracy, needs
+    ``goal="max"`` or the rule will count every gain as a stall.
 
     The remaining fields are the fold's running state, and are part of the
     stored record on purpose: a restarted server picks up a streak where it

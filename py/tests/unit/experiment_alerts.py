@@ -1099,3 +1099,12 @@ class TestStoreEvaluation:
         assert len(fired) == 1
         assert math.isclose(fired[0].value, 2.5)
         assert len(env["experiment"]["metrics"]) == 10011
+
+
+def test_package_exports_the_alert_api():
+    import visdom.experiments as experiments
+    from visdom.experiments import alerts
+
+    for name in ("Alert", "build_alert", "parse_condition", "condition_name"):
+        assert getattr(experiments, name) is getattr(alerts, name)
+        assert name in experiments.__all__
