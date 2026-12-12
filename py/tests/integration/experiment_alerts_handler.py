@@ -18,6 +18,7 @@ environment, with the state behind it written to disk.
 """
 
 import asyncio
+import contextlib
 import json
 import threading
 from unittest import mock
@@ -25,11 +26,12 @@ from unittest import mock
 import pytest
 
 from visdom.data_model import JSONStore
-from visdom.server.handlers import web_handlers
+from visdom.server.handlers import socket_handlers, web_handlers
 from visdom.experiments import ExperimentStore
 
 from testutils.fakes import FakeSocket, SpyStore
 from testutils.http import VisdomHTTPTestCase
+from testutils.sockets import open_sub
 
 pytestmark = pytest.mark.integration
 
@@ -617,53 +619,49 @@ class TestAWriteThatFails(AlertsTestCase):
         self._announce_arrivals()
         super().setUp()
 
+    # names the request in a race, so its arrival is told from the others'
+    RACE_ID = "X-Race-Id"
+
     def _announce_arrivals(self):
         """Record each request reaching the point a race test waits on.
 
-        A metadata write, and a read of the rules, arrive when they ask for
-        the environment's metadata lock; a save, of one environment or of
-        several, arrives once it has taken its snapshot. Elapsed time says
-        none of that, so :meth:`race_a_failing_save` waits on these instead.
+        Each arrival is the request's race id and what it reached. A metadata
+        write, a read of the rules and a copy of an environment ask for that
+        environment's metadata ``"lock"``; a save, of one environment or of
+        several, has taken its ``"snapshot"``. Elapsed time says none of that,
+        so :meth:`race_a_failing_save` waits on these instead.
         """
-        real_lock = web_handlers._metadata_write_lock
         arrivals = self.arrivals
 
-        class _Announced:
-            def __init__(self, lock):
-                self.lock = lock
+        def arrive(handler, label):
+            arrivals.append((handler.request.headers.get(self.RACE_ID), label))
 
-            async def __aenter__(self):
-                arrivals.append("lock")
-                return await self.lock.__aenter__()
+        def announced_lock(real):
+            @contextlib.asynccontextmanager
+            async def lock(handler, eid):
+                arrive(handler, "lock")
+                async with real(handler, eid):
+                    yield
 
-            async def __aexit__(self, *exc):
-                return await self.lock.__aexit__(*exc)
+            return lock
 
-        def lock(handler, eid):
-            return _Announced(real_lock(handler, eid))
-
-        def announced(real, label):
-            def save(*args, **kwargs):
+        def announced_save(real):
+            def save(handler, *args, **kwargs):
                 # the snapshot is taken when the save is queued, so by the
                 # time this returns it has been
-                queued = real(*args, **kwargs)
-                arrivals.append(label)
+                queued = real(handler, *args, **kwargs)
+                arrive(handler, "snapshot")
                 return queued
 
             return save
 
-        for name, value in [
-            ("_metadata_write_lock", lock),
-            (
-                "save_env_off_loop",
-                announced(web_handlers.save_env_off_loop, "snapshot"),
-            ),
-            (
-                "save_envs_off_loop",
-                announced(web_handlers.save_envs_off_loop, "snapshot"),
-            ),
+        for module, name, announced in [
+            (web_handlers, "metadata_write_lock", announced_lock),
+            (web_handlers, "save_env_off_loop", announced_save),
+            (web_handlers, "save_envs_off_loop", announced_save),
+            (socket_handlers, "metadata_write_lock", announced_lock),
         ]:
-            patcher = mock.patch.object(web_handlers, name, value)
+            patcher = mock.patch.object(module, name, announced(getattr(module, name)))
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -675,16 +673,22 @@ class TestAWriteThatFails(AlertsTestCase):
         real_save = self.spy.save_env
 
         self.holding = None
-        # How many single-env saves go through before the next one raises.
-        # A manual ``/save`` writes through ``save_envs`` and is not counted.
-        self.saves_before_break = None
+        # Whether a manual ``/save`` raises. It writes through ``save_envs``,
+        # which the store's own ``save_env`` is built on, so a write that came
+        # in through that is let by.
+        self.break_manual_saves = False
+        real_save_envs = self.spy.save_envs
+        saving_one = False
+
+        def save_envs(state, eids):
+            if self.break_manual_saves and not saving_one:
+                raise OSError("no space left on device")
+            return real_save_envs(state, eids)
+
+        self.spy.save_envs = save_envs
 
         def save_env(eid, env_data):
-            if self.saves_before_break is not None:
-                if self.saves_before_break == 0:
-                    self.saves_before_break = None
-                    raise OSError("no space left on device")
-                self.saves_before_break -= 1
+            nonlocal saving_one
             if self.breaking is not None:
                 breaking, self.breaking = self.breaking, None
                 breaking()
@@ -692,7 +696,11 @@ class TestAWriteThatFails(AlertsTestCase):
             if self.holding is not None:
                 holding, self.holding = self.holding, None
                 holding()
-            return real_save(eid, env_data)
+            saving_one = True
+            try:
+                return real_save(eid, env_data)
+            finally:
+                saving_one = False
 
         self.spy.save_env = save_env
         return app
@@ -784,11 +792,13 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(self.live_alerts(), ["loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
 
-    def race_a_held_save(self, first, second, *later):
+    def race_a_held_save(self, first, second, *later, **options):
         """As :meth:`race_a_failing_save`, but ``first``'s save then succeeds."""
-        return self.race_a_failing_save(first, second, *later, fail=False)
+        return self.race_a_failing_save(first, second, *later, fail=False, **options)
 
-    def race_a_failing_save(self, first, second, *later, fail=True, send=None):
+    def race_a_failing_save(
+        self, first, second, *later, fail=True, send=None, reaching=None
+    ):
         """Send ``first`` with its save failing, and ``second`` while it is held.
 
         Both go through the HTTP handler. ``first`` is held inside its save on
@@ -796,9 +806,11 @@ class TestAWriteThatFails(AlertsTestCase):
         to fail, so ``second`` is a real request arriving while ``first`` is
         off the loop waiting on its write. Any ``later`` requests are sent
         after ``second``, one at a time and in order, while the first is still
-        held. ``send`` sends those later requests, as ``send(path, body)``,
-        in place of a JSON POST. Answers with every response, in the order the
-        requests went.
+        held. ``send`` sends those later requests, as
+        ``send(path, body, headers)``, in place of a JSON POST. ``reaching``
+        names the arrival each of them must have made before the next goes, for
+        a request that makes more than one. Answers with every response, in the
+        order the requests went.
         """
         entered = threading.Event()
         release = threading.Event()
@@ -812,16 +824,22 @@ class TestAWriteThatFails(AlertsTestCase):
         else:
             self.holding = hold
 
-        def post(path, body):
+        def post(path, body, headers):
             return self.http_client.fetch(
                 self.get_url(path),
                 method="POST",
                 body=json.dumps(body),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **headers},
                 raise_error=False,
             )
 
         send_later = send or post
+
+        def arrived(race_id):
+            return any(
+                who == race_id and reaching in (None, label)
+                for who, label in self.arrivals
+            )
 
         async def wait_until(condition, what):
             for _ in range(1000):
@@ -831,21 +849,23 @@ class TestAWriteThatFails(AlertsTestCase):
             self.fail(what)
 
         async def race():
-            pending_first = post(*first)
-            await wait_until(entered.is_set, "the first save never started")
-            # the first request's own lock and snapshot are behind it now
-            del self.arrivals[:]
-            pending = [pending_first]
-            for count, request in enumerate((second,) + later, start=1):
-                pending.append(send_later(*request))
-                # each request has reached the server -- waiting on the lock,
-                # or holding its snapshot -- before the next goes or the first
-                # save is let go
-                await wait_until(
-                    lambda count=count: len(self.arrivals) >= count,
-                    "request {0} never reached the server".format(count),
-                )
-            release.set()
+            pending = [post(*first, {})]
+            try:
+                await wait_until(entered.is_set, "the first save never started")
+                for count, request in enumerate((second,) + later, start=1):
+                    race_id = str(count)
+                    pending.append(send_later(*request, {self.RACE_ID: race_id}))
+                    # this very request has reached the server -- waiting on
+                    # the lock, or holding its snapshot -- before the next goes
+                    # or the first save is let go
+                    await wait_until(
+                        lambda race_id=race_id: arrived(race_id),
+                        "request {0} never reached the server".format(count),
+                    )
+            finally:
+                # let the held save go whether or not the others arrived, so
+                # a failure here does not leave the worker stuck
+                release.set()
             return tuple([await response for response in pending])
 
         return self.io_loop.run_sync(race, timeout=20)
@@ -853,8 +873,10 @@ class TestAWriteThatFails(AlertsTestCase):
     def test_a_read_during_a_failing_set_sees_only_committed_rules(self):
         self.set_alert(metric="loss", condition="> 2.0")
 
-        def read(path, body):
-            return self.http_client.fetch(self.get_url(path), raise_error=False)
+        def read(path, body, headers):
+            return self.http_client.fetch(
+                self.get_url(path), headers=headers, raise_error=False
+            )
 
         failed, read_back = self.race_a_failing_save(
             self.alert_request("accuracy", "< 0.5"),
@@ -875,11 +897,54 @@ class TestAWriteThatFails(AlertsTestCase):
         set_on_main, forked = self.race_a_held_save(
             self.alert_request("speed", "> 1.0"),
             ("/fork_env", {"prev_eid": "other", "eid": "main"}),
+            reaching="snapshot",
         )
 
         self.assertEqual(set_on_main.code, 200)
         self.assertEqual(forked.code, 200)
         self.assertEqual([r["key"] for r in self.stored_alerts("main")], ["loss"])
+
+    def test_a_fork_of_a_pending_rule_waits_for_the_rule_to_be_saved(self):
+        fork = ("/fork_env", {"prev_eid": "main", "eid": "copy"})
+        self.set_alert(metric="accuracy", condition="< 0.5")
+
+        refused, forked = self.race_a_failing_save(
+            self.alert_request("loss", "> 2.0"), fork
+        )
+
+        # nothing would take the refused rule back out of the fork
+        self.assertEqual(refused.code, 500)
+        self.assertEqual(forked.code, 200)
+        self.assertEqual(self.live_alerts("copy"), ["accuracy"])
+        self.assertEqual([r["key"] for r in self.stored_alerts("copy")], ["accuracy"])
+
+        answered, forked = self.race_a_held_save(
+            self.alert_request("loss", "> 2.0"), fork
+        )
+
+        # while one that was saved goes with the environment
+        self.assertEqual(answered.code, 200)
+        self.assertEqual(forked.code, 200)
+        self.assertEqual(
+            [r["key"] for r in self.stored_alerts("copy")], ["accuracy", "loss"]
+        )
+
+    def test_a_socket_clone_of_a_pending_rule_waits_for_it_too(self):
+        self.set_alert(metric="accuracy", condition="< 0.5")
+        clone = {"cmd": "save", "prev_eid": "main", "eid": "copy", "data": {}}
+
+        def dispatch(path, body, headers):
+            sub = open_sub(self._app)
+            sub.request.headers = headers
+            return asyncio.ensure_future(sub.on_message(json.dumps(body)))
+
+        refused, _ = self.race_a_failing_save(
+            self.alert_request("loss", "> 2.0"), (None, clone), send=dispatch
+        )
+
+        self.assertEqual(refused.code, 500)
+        self.assertEqual(self.live_alerts("copy"), ["accuracy"])
+        self.assertEqual([r["key"] for r in self.stored_alerts("copy")], ["accuracy"])
 
     @staticmethod
     def alert_request(metric, condition):
@@ -1016,57 +1081,47 @@ class TestAWriteThatFails(AlertsTestCase):
         )
 
         # Both were answered with a 200. The manual save was queued while the
-        # set was uncommitted, so it wrote the rules as they were before it and
-        # landed after the set; the rule must still be on disk once both are
-        # done, without waiting on an autosave.
+        # set was uncommitted and landed after it; the rule must still be on
+        # disk once both are done, without waiting on an autosave.
         self.assertEqual(answered.code, 200)
         self.assertEqual(saved.code, 200)
         self.assertEqual(self.live_alerts(), ["loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
 
-    def test_a_failed_rewrite_after_a_manual_save_is_not_answered_as_saved(self):
-        # The set's own save succeeds, the manual save queued meanwhile then
-        # writes the rules from before it, and the rewrite that would have put
-        # the rule back fails. Disk has no rule, so neither may the server,
-        # and the set has to say it failed.
+    def test_a_failed_manual_save_leaves_the_set_it_overlapped_saved(self):
+        # The set is on disk by the time the manual save behind it fails, so
+        # that failure is the manual save's alone.
         self.set_alert(metric="accuracy", condition="< 0.5")
-        self.saves_before_break = 1
+        self.break_manual_saves = True
 
         answered, saved = self.race_a_held_save(
             self.alert_request("loss", "> 2.0"), self.manual_save_request()
         )
 
-        self.assertEqual(answered.code, 500)
-        self.assertEqual(saved.code, 200)
-        self.assertEqual(self.live_alerts(), ["accuracy"])
-        self.assertEqual([r["key"] for r in self.stored_alerts()], ["accuracy"])
-
-        retried = self.set_alert(metric="loss", condition="> 2.0")
-
-        self.assertEqual(retried.code, 200)
+        self.assertEqual(answered.code, 200)
+        self.assertEqual(saved.code, 500)
+        self.assertEqual(self.live_alerts(), ["accuracy", "loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["accuracy", "loss"])
 
-    def test_a_failed_rewrite_after_a_manual_save_does_not_spend_a_firing(self):
+    def test_a_firing_overlapped_by_manual_saves_needs_one_write_of_its_own(self):
         sub = self.subscribe()
         self.set_alert(metric="loss", condition="> 2.0")
-        self.saves_before_break = 1
+        del self.spy.calls["save_env"][:]
 
-        answered, saved = self.race_a_held_save(
-            self.metric_request(2.5), self.manual_save_request()
+        answered, *saved = self.race_a_held_save(
+            self.metric_request(2.5),
+            self.manual_save_request(),
+            self.manual_save_request(),
         )
 
-        # Not notified, and the streak is back where disk has it, so the
-        # retry fires.
-        self.assertEqual(answered.code, 500)
-        self.assertEqual(saved.code, 200)
-        self.assertEqual(self.notifications(sub), [])
-        self.assertEqual(json.loads(self.fetch_rules().body)[0]["streak"], 0)
-
-        retried = self.log_metric(2.5)
-
-        self.assertEqual(retried.code, 200)
-        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2.0"])
+        # The manual saves land after the metric's and carry what it committed,
+        # so there is no second write of it to fail once the first is on disk.
+        self.assertEqual(answered.code, 200)
+        self.assertEqual([response.code for response in saved], [200, 200])
+        self.assertEqual(self.spy.calls["save_env"], ["main"])
+        self.assertEqual(len(self.notifications(sub)), 1)
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+        self.assertEqual(self.stored_alerts()[0]["streak"], 1)
 
     def test_a_failed_rule_is_not_left_live_by_one_set_meanwhile(self):
         self.set_alert(metric="loss", condition="> 2.0")
