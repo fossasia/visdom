@@ -742,8 +742,16 @@ def _resolve_torch_types():
 
 
 def _to_numpy(a):
-    if isinstance(a, list):
-        return np.array(a)
+    if isinstance(a, (list, tuple)):
+        arr = np.array(a)
+        if arr.dtype.kind in ("U", "S"):
+            expected = str if arr.dtype.kind == "U" else bytes
+            if any(
+                not isinstance(x, expected)
+                for x in np.asarray(a, dtype=object).flat
+            ):
+                return np.array(a, dtype=object)
+        return arr
     # one isinstance against the whole tuple rather than a Python loop: this
     # runs per argument of every plot call, and with no torch imported and
     # nothing registered in torch_types it is a single dict lookup.
@@ -4388,7 +4396,10 @@ class Visdom(object):
             y_true = np.asarray(y_true).ravel()
             y_pred = np.asarray(y_pred).ravel()
             if labels is None:
-                labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
+                if y_true.dtype == object or y_pred.dtype == object:
+                    labels = list(dict.fromkeys(y_true.tolist() + y_pred.tolist()))
+                else:
+                    labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
         else:
             cm = np.asarray(cm)
             if cm.ndim != 2 or cm.shape[0] != cm.shape[1]:
