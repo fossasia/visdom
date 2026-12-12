@@ -8,9 +8,11 @@
  */
 
 import React, {
+  forwardRef,
   useCallback,
   useContext,
   useEffect,
+  useImperativeHandle,
   useRef,
   useState,
 } from 'react';
@@ -43,7 +45,7 @@ const smoothingCopy = (trace) => {
   return copy;
 };
 
-var PlotPane = (props) => {
+var PlotPane = forwardRef(function PlotPane(props, ref) {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
 
@@ -104,53 +106,81 @@ var PlotPane = (props) => {
   const dpiToScale = (dpi) => (dpi ? dpi / 96 : 1);
   const PDF_CAPTURE_DPI = 300;
 
-  const handleExport = (format, dpi) => {
-    if (format === 'pdf') {
-      Plotly.toImage(plotlyRef.current, {
-        format: 'jpeg',
-        scale: dpiToScale(PDF_CAPTURE_DPI),
+  const handleExport = useCallback(
+    (format, dpi) => {
+      if (!plotlyRef.current) {
+        return Promise.resolve({
+          ok: false,
+          error: new Error('Plot graph element is not mounted'),
+        });
+      }
+
+      if (format === 'pdf') {
+        return Plotly.toImage(plotlyRef.current, {
+          format: 'jpeg',
+          scale: dpiToScale(PDF_CAPTURE_DPI),
+        })
+          .then((dataUrl) => {
+            downloadImageAsPdf(
+              dataUrl,
+              `${contentID || 'plot'}.pdf`,
+              PDF_CAPTURE_DPI
+            );
+            return { ok: true };
+          })
+          .catch((err) => {
+            showToast('Failed to Export PDF', 'error', { duration: 4000 });
+            // eslint-disable-next-line no-console
+            console.error('PlotPane PDF export failed:', err);
+            return { ok: false, error: err };
+          });
+      }
+
+      if (format === 'svg') {
+        return Promise.resolve(
+          Plotly.downloadImage(plotlyRef.current, {
+            format: 'svg',
+            filename: contentID || 'plot',
+          })
+        )
+          .then(() => ({ ok: true }))
+          .catch((err) => {
+            // eslint-disable-next-line no-console
+            console.error('PlotPane SVG export failed:', err);
+            return { ok: false, error: err };
+          });
+      }
+
+      const dpiToEmbed = dpi || 96;
+      return Plotly.toImage(plotlyRef.current, {
+        format: format === 'jpg' ? 'jpeg' : 'png',
+        scale: dpiToScale(dpiToEmbed),
       })
         .then((dataUrl) => {
-          downloadImageAsPdf(
-            dataUrl,
-            `${contentID || 'plot'}.pdf`,
-            PDF_CAPTURE_DPI
-          );
+          const filename = `${contentID || 'plot'}.${format}`;
+          if (format === 'jpg') {
+            downloadJpegWithDpi(dataUrl, filename, dpiToEmbed);
+          } else {
+            downloadPngWithDpi(dataUrl, filename, dpiToEmbed);
+          }
+          return { ok: true };
         })
         .catch((err) => {
-          showToast('Failed to Export PDF', 'error', { duration: 4000 });
           // eslint-disable-next-line no-console
-          console.error('PlotPane PDF export failed:', err);
+          console.error(`PlotPane ${format.toUpperCase()} export failed:`, err);
+          return { ok: false, error: err };
         });
-      return;
-    }
+    },
+    [contentID]
+  );
 
-    if (format === 'svg') {
-      Plotly.downloadImage(plotlyRef.current, {
-        format: 'svg',
-        filename: contentID || 'plot',
-      });
-      return;
-    }
-
-    const dpiToEmbed = dpi || 96;
-    Plotly.toImage(plotlyRef.current, {
-      format: format === 'jpg' ? 'jpeg' : 'png',
-      scale: dpiToScale(dpiToEmbed),
-    })
-      .then((dataUrl) => {
-        const filename = `${contentID || 'plot'}.${format}`;
-        if (format === 'jpg') {
-          downloadJpegWithDpi(dataUrl, filename, dpiToEmbed);
-        } else {
-          downloadPngWithDpi(dataUrl, filename, dpiToEmbed);
-        }
-      })
-      .catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error(`PlotPane ${format.toUpperCase()} export failed:`, err);
-      });
-  };
+  useImperativeHandle(
+    ref,
+    () => ({
+      exportPlot: handleExport,
+    }),
+    [handleExport]
+  );
 
   const handleMetadataExport = () => {
     const graph = plotlyRef.current;
@@ -529,7 +559,7 @@ var PlotPane = (props) => {
       {annotations.editor}
     </Pane>
   );
-};
+});
 
 // prevent rerender unless we know we need one
 // (previously known as shouldComponentUpdate)
