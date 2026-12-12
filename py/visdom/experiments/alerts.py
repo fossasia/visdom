@@ -10,9 +10,10 @@
 
 An :class:`Alert` is a rule attached to one experiment: a metric name, a
 condition, and the bookkeeping that decides when the condition has held for
-long enough to be worth telling someone about. Rules live on the experiment
-record alongside the params and metrics they watch, so they are persisted,
-searched and forked with the environment and survive a server restart.
+long enough to be worth telling someone about. A rule is shaped to live on
+the experiment record alongside the params and metrics it watches, so that
+it will be persisted, searched and forked with the environment and survive a
+server restart once the record carries it.
 
 A condition is a **fixed enum with a numeric operand**, never an expression:
 ``>``, ``<`` and ``==`` compare against a constant, ``nan`` catches an
@@ -298,9 +299,12 @@ def parse_condition(text: Any) -> tuple:
     ``float()`` and nothing else, so the worst a hostile condition can be is
     a ``ValueError``; an integer one keeps every digit it was written with.
 
-    ``>=`` and ``<=`` are deliberately absent rather than silently accepted as
-    ``>``: a rule that fires on exactly the threshold is a different rule, and
-    one the caller can write as a threshold a step away.
+    ``>=``, ``<=`` and ``!=`` are deliberately absent rather than silently
+    read as a neighbouring operator: ``>=`` is not ``>``, and quietly treating
+    it as one would move the threshold the caller asked for. A rule that should
+    include its threshold is written with a threshold a step away instead.
+
+    The ``nan`` and ``stalled`` keywords are read without regard to case.
     """
     if not isinstance(text, str):
         raise ValueError("condition must be a string, got {0!r}".format(text))
@@ -316,9 +320,9 @@ def parse_condition(text: Any) -> tuple:
         # among the conditions that do exist.
         if condition.startswith(rejected):
             raise ValueError(
-                "{0!r} is not one of the conditions; a rule that fires on "
-                "exactly the threshold is a different rule, so write the "
-                "threshold a step over instead".format(rejected)
+                "{0!r} is not one of the conditions; write the rule with "
+                "'>', '<' or '==' and the threshold it should fire "
+                "past".format(rejected)
             )
 
     for operator in THRESHOLD_CONDITIONS:
@@ -346,8 +350,10 @@ def parse_condition(text: Any) -> tuple:
             )
         return operator, threshold
 
-    if condition in (CONDITION_NAN, CONDITION_STALLED):
-        return condition, None
+    # The keywords are read without regard to case, so "NaN" -- the way the
+    # value itself is usually written -- and "Stalled" name the same rules.
+    if condition.lower() in (CONDITION_NAN, CONDITION_STALLED):
+        return condition.lower(), None
 
     raise ValueError(
         "unknown condition {0!r}; expected one of {1}, 'nan', 'stalled'".format(
@@ -387,6 +393,9 @@ class Alert:
     ``patience`` and ``goal`` belong to ``stalled`` alone and are refused on
     any other condition -- a ``patience`` silently doing nothing beside a
     ``>`` is a rule its author would have to read the source to understand.
+    ``goal`` says which way the metric improves. Left out, it is ``"min"``,
+    which suits a loss; a metric that should rise, such as accuracy, needs
+    ``goal="max"`` or the rule will count every gain as a stall.
 
     The remaining fields are the fold's running state, and are part of the
     stored record on purpose: a restarted server picks up a streak where it

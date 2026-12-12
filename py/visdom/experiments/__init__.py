@@ -10,7 +10,9 @@ from visdom.experiments.alerts import (
     Alert,
     AlertEvent,
     build_alert,
+    condition_name,
     MAX_ALERTS_PER_ENV,
+    parse_condition,
 )
 from visdom.experiments.compare import (
     ComparableExperiment,
@@ -90,7 +92,9 @@ __all__ = [
     "build_alert",
     "build_comparison",
     "build_record",
+    "condition_name",
     "flatten_experiments",
+    "parse_condition",
     "parse_query",
     "resolve_targets",
     "retarget_experiment",
