@@ -50,6 +50,170 @@ def test_save_then_load_round_trip(store):
     assert store.load_env("main") == env
 
 
+@pytest.fixture
+def case_insensitive_store(store, tmp_path):
+    probe = tmp_path / "CaseProbe"
+    probe.touch()
+    if not (tmp_path / "caseprobe").exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    probe.unlink()
+    return store
+
+
+def test_case_variant_is_not_an_existing_env(case_insensitive_store):
+    store = case_insensitive_store
+    store.save_env("Train", _env("original"))
+    store = JSONStore(store.env_path)  # restart with no resident envs
+    assert not store.env_exists("train")
+    assert store.load_env("train") == {}
+    assert store.load_experiment("train") is None
+    assert not store.delete_env("train")
+    assert store.load_env("Train") == _env("original")
+
+
+@pytest.mark.parametrize("deleted", ["Train", "train"])
+def test_case_variant_envs_survive_restart_and_deletion(
+    case_insensitive_store, deleted
+):
+    store = case_insensitive_store
+    original = _env("original")
+    variant = dict(_env("variant"), experiment={"name": "second run"})
+    store.save_env("Train", original)
+    store = JSONStore(store.env_path)
+    store.save_env("train", variant)
+    store = JSONStore(store.env_path)
+    assert store.list_envs() == ["Train", "train"]
+    assert store.load_env("Train") == original
+    assert store.load_env("train") == variant
+    assert store.load_experiment("train") == variant["experiment"]
+    assert "name" not in variant  # fallback bookkeeping must not mutate input
+    assert store.delete_env(deleted)
+    remaining = "train" if deleted == "Train" else "Train"
+    expected = variant if remaining == "train" else original
+    store.save_env(remaining, expected)
+    store = JSONStore(store.env_path)
+    assert store.list_envs() == [remaining]
+    assert store.load_env(remaining) == expected
+    assert store.load_env(deleted) == {}
+
+
+@pytest.mark.parametrize("cleared", ["Train", "train"])
+def test_case_variant_undo_stacks_stay_separate(case_insensitive_store, cleared):
+    store = case_insensitive_store
+    first = [["first", {"id": "first"}]]
+    second = [["second", {"id": "second"}]]
+    store.save_undo("Train", first)
+    assert store.load_undo("train") == []
+    store.clear_undo("train")
+    assert store.load_undo("Train") == first
+    store.save_undo("train", second)
+    store = JSONStore(store.env_path)
+    assert store.load_undo("Train") == first
+    assert store.load_undo("train") == second
+    store.clear_undo(cleared)
+    remaining = "train" if cleared == "Train" else "Train"
+    expected = second if remaining == "train" else first
+    store.save_undo(remaining, expected)
+    assert store.load_undo(remaining) == expected
+    assert store.load_undo(cleared) == []
+
+
+def test_case_variants_use_plain_files_on_case_sensitive_disk(store, tmp_path):
+    probe = tmp_path / "CaseProbe"
+    probe.touch()
+    if (tmp_path / "caseprobe").exists():
+        pytest.skip("requires a case-sensitive filesystem")
+    probe.unlink()
+    store.save_env("Train", _env("first"))
+    store.save_env("train", _env("second"))
+    assert (tmp_path / "Train.json").exists()
+    assert (tmp_path / "train.json").exists()
+    assert store.load_env("Train") == _env("first")
+    assert store.load_env("train") == _env("second")
+
+
+def test_unicode_filename_round_trip(store, tmp_path):
+    composed = "Café"
+    decomposed = "Cafe\u0301"
+    store.save_env(composed, _env("first"))
+    if (tmp_path / (decomposed + ".json")).exists():
+        assert store.load_env(decomposed) == _env("first")
+        store.save_env(decomposed, _env("updated"))
+        assert JSONStore(store.env_path).load_env(composed) == _env("updated")
+        assert len(store.list_envs()) == 1
+    else:
+        store.save_env(decomposed, _env("second"))
+        reopened = JSONStore(store.env_path)
+        assert reopened.load_env(composed) == _env("first")
+        assert reopened.load_env(decomposed) == _env("second")
+
+
+def test_lookup_without_directory_read_permission(store, tmp_path, monkeypatch):
+    store.save_env("Train", _env())
+    if (tmp_path / "Train.JSON").exists() and os.name != "nt":
+        pytest.skip("stored spelling requires a directory listing on this filesystem")
+
+    def deny_listing(directory):
+        raise PermissionError(directory)
+
+    monkeypatch.setattr(os, "listdir", deny_listing)
+    assert store.load_env("Train") == _env()
+    assert store.save_env("Train", _env("updated"))
+    assert store.delete_env("Train")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows obtains spelling from a handle")
+def test_case_insensitive_lookup_reuses_listing_until_rename(
+    store, tmp_path, monkeypatch
+):
+    for eid in ("one", "two", "three"):
+        store.save_env(eid, _env(eid))
+    listdir = os.listdir
+    listings = []
+
+    def record_listing(directory):
+        listings.append(directory)
+        return listdir(directory)
+
+    # Exercise the case-insensitive branch on Linux CI as well.
+    monkeypatch.setattr(os.path, "samefile", lambda first, second: True)
+    monkeypatch.setattr(os, "listdir", record_listing)
+    for eid in ("one", "two", "three"):
+        assert store.load_env(eid) == _env(eid)
+    assert len(listings) == 1
+    (tmp_path / "one.json").rename(tmp_path / "renamed.json")
+    assert store.load_env("renamed") == _env("one")
+    assert len(listings) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows obtains spelling from a handle")
+def test_normalized_spelling_preserves_case_and_file_identity(store, monkeypatch):
+    # Model a volume returning decomposed names for a composed lookup.
+    monkeypatch.setattr(os, "listdir", lambda directory: ["Cafe\u0301.json"])
+    monkeypatch.setattr(os.path, "exists", lambda path: True)
+    monkeypatch.setattr(os.path, "samefile", lambda first, second: True)
+    assert not store._case_conflict(os.path.join(store.env_path, "Café.json"))
+    assert store._case_conflict(os.path.join(store.env_path, "café.json"))
+
+    monkeypatch.setattr(os.path, "samefile", lambda a, b: b.endswith(".JSON"))
+    assert store._case_conflict(os.path.join(store.env_path, "Café.json"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows obtains spelling from a handle")
+def test_unverifiable_case_cannot_overwrite_plain_env(store, tmp_path, monkeypatch):
+    store.save_env("Train", _env())
+    monkeypatch.setattr(os.path, "samefile", lambda first, second: True)
+
+    def deny_listing(directory):
+        raise PermissionError(directory)
+
+    monkeypatch.setattr(os, "listdir", deny_listing)
+    with pytest.raises(PermissionError):
+        store.save_env("Train", _env("changed"))
+    assert json.loads((tmp_path / "Train.json").read_text()) == _env()
+    assert not os.path.exists(store._hash_path("Train"))
+
+
 def test_save_writes_expected_file(store, env_path):
     """save_env writes the env to <env_path>/<eid>.json on disk."""
     store.save_env("main", _env())
