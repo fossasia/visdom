@@ -10,16 +10,19 @@
 
 An :class:`Alert` is a rule attached to one experiment: a metric name, a
 condition, and the bookkeeping that decides when the condition has held for
-long enough to be worth telling someone about. Rules live on the experiment
-record alongside the params and metrics they watch, so they are persisted,
-searched and forked with the environment and survive a server restart.
+long enough to be worth telling someone about. A rule is shaped to live on
+the experiment record alongside the params and metrics it watches, so that
+it will be persisted, searched and forked with the environment and survive a
+server restart once the record carries it.
 
 A condition is a **fixed enum with a numeric operand**, never an expression:
 ``>``, ``<`` and ``==`` compare against a constant, ``nan`` catches an
 observation that is not a finite number -- including the ``null`` a NaN
 becomes on the wire -- and ``stalled`` catches a metric that has stopped
 improving. :func:`parse_condition` is the only thing that reads the operand,
-and it reads it with ``int()`` or ``float()``; nothing here evaluates user text.
+and it reads it with ``int()`` or ``float()`` -- an integer operand stays an
+integer, because ``float()`` would round the very value the rule names;
+nothing here evaluates user text.
 
 Evaluation is a fold, not a query. Every rule carries its own running state
 -- the streak of matching observations, the best value seen so far, how many
@@ -88,6 +91,12 @@ MAX_MESSAGE_LENGTH = 200
 # and interned values a threshold is actually written against (``== 0``) and
 # the wrong one for everything else. Documented rather than fudged with a
 # tolerance nobody asked for: ``>``/``<`` is what a real-valued metric wants.
+#
+# Which is also why an integer stays an integer everywhere below -- in the
+# operand the grammar reads, in the field the rule stores and in the
+# observation it is compared against. ``float()`` is lossy past 2**53, so
+# ``== 9007199254740993`` would otherwise be stored, reloaded and compared as
+# 9007199254740992: a rule watching the integer next to the one written.
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -96,8 +105,8 @@ def _is_finite_number(value: Any) -> bool:
     A ``bool`` is excluded so that ``True`` does not compare as ``1``, and an
     integer too wide to become a float is excluded rather than raising --
     JSON puts no bound on integer length, so an observation can hold one, and
-    both ``math.isfinite`` and the conversion below would otherwise raise
-    ``OverflowError`` out of a request. The same exclusion
+    ``math.isfinite`` would otherwise raise ``OverflowError`` out of a
+    request rather than answering. The same exclusion
     :func:`~visdom.experiments.store._is_number` makes, for the same reason.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -109,17 +118,16 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def _as_number(value: Any) -> Optional[Union[int, float]]:
-    """``value`` as it was logged, or ``None`` if it is not a finite number.
-
-    The value is returned unchanged rather than converted to a float. Python
-    compares an int with a float exactly, so an integer observation keeps its
-    precision against a float threshold: ``9007199254740993 > 9007199254740992.0``
-    is true, where ``float(9007199254740993)`` would round to the threshold and
-    never fire.
+    """``value`` as the number it is, or ``None`` if it is not a finite one.
 
     A metric logged as a string, a ``None`` or a ``NaN`` cannot be over or
     under a threshold, and saying so here keeps every condition free of the
     question.
+
+    An integer comes back as itself rather than as ``float(value)``: a
+    threshold that was kept exact is of no use if the observation it is
+    compared against is rounded on the way in, and the comparison operators
+    are exact across the two types anyway.
     """
     if not _is_finite_number(value):
         return None
@@ -161,18 +169,96 @@ def _positive_int(value: Any, field_name: str) -> int:
     return value
 
 
-# What ``int()`` reads: a sign, then digits with single underscores between them.
+def _counter(value: Any, field_name: str) -> int:
+    """``value`` as an ``int >= 0``, or raise ``ValueError``.
+
+    A counter starts at zero and only climbs, so zero is legal here where it
+    is not for ``for_steps``.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            "{0} must be a whole number of observations, got {1!r}".format(
+                field_name, value
+            )
+        )
+    if value < 0:
+        raise ValueError("{0} cannot be negative, got {1!r}".format(field_name, value))
+    return value
+
+
+def _optional_number(value: Any, field_name: str) -> Optional[Union[int, float]]:
+    """``value`` as a finite number, or ``None``; anything else raises.
+
+    A remembered value and a timestamp are either absent or a number that can
+    be compared with another one. An integer is left as one, for the reason
+    the threshold is: ``best`` is an observation that was written to the
+    record, and rounding it on the way back in would have the stall watch
+    comparing against a value the series never held.
+    """
+    if value is None:
+        return None
+    if not _is_finite_number(value):
+        raise ValueError(
+            "{0} must be a finite number or absent, got {1!r}".format(field_name, value)
+        )
+    return value if isinstance(value, int) else float(value)
+
+
+def _optional_int(value: Any, field_name: str) -> Optional[int]:
+    """``value`` as an ``int``, or ``None``; anything else raises.
+
+    A step is the caller's own counter, so a negative one is theirs to pick.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            "{0} must be a whole number or absent, got {1!r}".format(field_name, value)
+        )
+    return value
+
+
+# The grammar ``int()`` reads: an optional sign, then decimal digits with at
+# most one underscore between any two of them. It is spelled out here because
+# the operand that gets this far is one ``int()`` has already refused, and the
+# only question left is whether it refused the *number* or merely its length.
+#
+# ``\d`` rather than ``str.isdigit``, which is the wider test -- it answers
+# True for '\u00b2', which ``int()`` will not read -- and the underscores are
+# part of the grammar rather than noise to strip: they do not count toward the
+# conversion limit, so a grouped operand can exceed it while looking nothing
+# like a run of digits, and ``float()`` accepts them just as happily.
 _WRITTEN_INTEGER = re.compile(r"[+-]?\d(?:_?\d)*")
 
 
 def _written_number(operand: str) -> Union[int, float]:
-    """The number in ``operand``; an integer stays exact, as ``float()`` rounds past 2**53."""
+    """The number written in ``operand``, as the kind of number it is written as.
+
+    An integer literal comes back as an ``int``. ``float()`` is lossy past
+    sixteen digits -- ``float("9007199254740993")`` is ``9007199254740992.0``
+    -- and a threshold is the one number in a rule that is written rather
+    than measured, so rounding it hands its author a rule watching the
+    integer beside the one they typed. Anything else is a ``float``, which is
+    what a metric usually is.
+
+    ``ValueError`` out of either conversion is the caller's to report, which
+    is where the operand it was read out of is still in hand.
+    """
     try:
         return int(operand)
     except ValueError:
-        # ``int()`` refuses a written integer only for its length; ``float()`` would round it.
-        if _WRITTEN_INTEGER.fullmatch(operand):
-            raise
+        if _WRITTEN_INTEGER.fullmatch(operand.strip()):
+            # ``int()`` refuses an operand written as an integer for exactly
+            # one reason: it is longer than CPython's integer string
+            # conversion limit. Falling through to ``float()`` would parse it
+            # anyway -- that limit is ``int()``'s alone -- and round it, which
+            # is the one thing this function exists to prevent. A padded
+            # threshold is refused where it is written instead of silently
+            # becoming its neighbour.
+            raise ValueError(
+                "{0!r} is written as an integer but is too long for one to "
+                "be read exactly".format(operand)
+            )
         return float(operand)
 
 
@@ -182,11 +268,15 @@ def parse_condition(text: Any) -> tuple:
     The spelling a caller writes is the one in the docs --
     ``"> 2.0"``, ``"< 0.5"``, ``"== 0"``, ``"nan"``, ``"stalled"`` -- and this
     is the only place it is read. The operand goes through ``int()`` or
-    ``float()``, so the worst a hostile condition can be is a ``ValueError``.
+    ``float()`` and nothing else, so the worst a hostile condition can be is
+    a ``ValueError``; an integer one keeps every digit it was written with.
 
-    ``>=`` and ``<=`` are deliberately absent rather than silently accepted as
-    ``>``: a rule that fires on exactly the threshold is a different rule, and
-    one the caller can write as a threshold a step away.
+    ``>=``, ``<=`` and ``!=`` are deliberately absent rather than silently
+    read as a neighbouring operator: ``>=`` is not ``>``, and quietly treating
+    it as one would move the threshold the caller asked for. A rule that should
+    include its threshold is written with a threshold a step away instead.
+
+    The ``nan`` and ``stalled`` keywords are read without regard to case.
     """
     if not isinstance(text, str):
         raise ValueError("condition must be a string, got {0!r}".format(text))
@@ -202,9 +292,9 @@ def parse_condition(text: Any) -> tuple:
         # among the conditions that do exist.
         if condition.startswith(rejected):
             raise ValueError(
-                "{0!r} is not one of the conditions; a rule that fires on "
-                "exactly the threshold is a different rule, so write the "
-                "threshold a step over instead".format(rejected)
+                "{0!r} is not one of the conditions; write the rule with "
+                "'>', '<' or '==' and the threshold it should fire "
+                "past".format(rejected)
             )
 
     for operator in THRESHOLD_CONDITIONS:
@@ -220,15 +310,22 @@ def parse_condition(text: Any) -> tuple:
             threshold = _written_number(operand)
         except ValueError:
             raise ValueError("{0!r} is not a number to compare against".format(operand))
+        # Not ``math.isfinite``, which raises ``OverflowError`` rather than
+        # answering for an integer too wide to become a float -- a 400-digit
+        # operand is a number no observation can reach, and it is refused
+        # here for the same reason an infinite one is.
         if not _is_finite_number(threshold):
             raise ValueError(
-                "a threshold must be finite, got {0!r}; use the 'nan' "
-                "condition to catch a non-finite metric".format(operand)
+                "a threshold must be a finite number an observation can "
+                "reach, got {0!r}; use the 'nan' condition to catch a "
+                "metric that is not a finite number".format(operand)
             )
         return operator, threshold
 
-    if condition in (CONDITION_NAN, CONDITION_STALLED):
-        return condition, None
+    # The keywords are read without regard to case, so "NaN" -- the way the
+    # value itself is usually written -- and "Stalled" name the same rules.
+    if condition.lower() in (CONDITION_NAN, CONDITION_STALLED):
+        return condition.lower(), None
 
     raise ValueError(
         "unknown condition {0!r}; expected one of {1}, 'nan', 'stalled'".format(
@@ -319,6 +416,9 @@ class Alert:
     ``patience`` and ``goal`` belong to ``stalled`` alone and are refused on
     any other condition -- a ``patience`` silently doing nothing beside a
     ``>`` is a rule its author would have to read the source to understand.
+    ``goal`` says which way the metric improves. Left out, it is ``"min"``,
+    which suits a loss; a metric that should rise, such as accuracy, needs
+    ``goal="max"`` or the rule will count every gain as a stall.
     ``url`` is the same shape of rule for ``action``: required by ``webhook``
     and refused by ``toast``, which posts nowhere.
 
@@ -345,10 +445,8 @@ class Alert:
     since_best: int = 0
 
     def __post_init__(self):
-        # Checked for blankness but kept verbatim. Metric names are stored as
-        # they were logged, so a rule on " loss " has to match " loss ": the
-        # store does not normalise keys, and stripping one here would leave
-        # the rule watching a series that never receives an observation.
+        # Kept exactly as supplied: a logged key is stored verbatim and every
+        # reader compares keys exactly, so a trimmed one would never match.
         if not isinstance(self.key, str) or not self.key.strip():
             raise ValueError("an alert needs the name of the metric to watch")
 
@@ -371,7 +469,10 @@ class Alert:
                     "condition {0!r} needs a finite number to compare "
                     "against, got {1!r}".format(self.condition, self.threshold)
                 )
-            # An integer is kept as it is, because ``float()`` rounds past 2**53.
+            # An integer is left alone rather than floated: it is already
+            # exact, and the rounding would land in the stored record and be
+            # redone on every load, so the rule would watch the wrong integer
+            # for good rather than only in the comparison.
             if not isinstance(self.threshold, int):
                 self.threshold = float(self.threshold)
         elif self.threshold is not None:
@@ -421,6 +522,18 @@ class Alert:
                 )
             )
 
+        # The running state arrives from storage rather than from a caller,
+        # and a junk counter would raise out of the request that logged an
+        # observation rather than here.
+        self.created_at = _optional_number(self.created_at, "created_at")
+        if self.created_at is None:
+            self.created_at = time.time()
+        self.streak = _counter(self.streak, "streak")
+        self.fire_count = _counter(self.fire_count, "fire_count")
+        self.since_best = _counter(self.since_best, "since_best")
+        self.last_fired_at = _optional_number(self.last_fired_at, "last_fired_at")
+        self.last_fired_step = _optional_int(self.last_fired_step, "last_fired_step")
+        self.best = _optional_number(self.best, "best")
         if self.url is None:
             self.url = ""
         if self.action == ACTION_WEBHOOK:
@@ -652,7 +765,9 @@ def observe(alert: Alert, value: Any, step: Optional[int] = None) -> bool:
 
     alert.fire_count += 1
     alert.last_fired_at = time.time()
-    alert.last_fired_step = step
+    # A step that is not a whole number would be refused when the record is read back.
+    whole = isinstance(step, int) and not isinstance(step, bool)
+    alert.last_fired_step = step if whole else None
     return True
 
 
