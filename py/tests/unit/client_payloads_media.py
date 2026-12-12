@@ -1324,3 +1324,30 @@ def test_plotlyplot_forwards_a_pathlike_save_path(
             )
         )
     assert recorded == {"filepath": save_path, "kwargs": {"width": 320}}
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [
+        ("loss", "loss"),
+        ({"text": "loss", "x": 0.5}, "loss"),
+        ({"x": 0.5, "font": {"size": 18}}, None),
+        ({"text": None, "x": 0.5}, None),
+        ({"text": 2024}, "2024"),
+    ],
+    ids=["string", "dict-with-text", "styling-only", "text-none", "numeric-text"],
+)
+def test_plotlyplot_pane_title_is_the_title_text(capture_send, title, expected):
+    """Only the title's text names the pane, always as a string. A title
+    that only sets styling gives no pane title instead of the styling dict."""
+    with _fake_plotly():
+        sent = capture_send(
+            lambda v: v.plotlyplot({"data": [], "layout": {"title": title}})
+        )
+    assert sent["payload"]["opts"].get("title") == expected
+
+
+def test_plotlyplot_without_a_title_sends_no_pane_title(capture_send):
+    with _fake_plotly():
+        sent = capture_send(lambda v: v.plotlyplot({"data": [], "layout": {}}))
+    assert "title" not in sent["payload"]["opts"]
