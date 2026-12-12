@@ -13,6 +13,7 @@ handlers that remembered to apply it.
 """
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -196,6 +197,30 @@ class TestReadonlyAllowsReads(ReadonlyEndpointCase):
         self.assertEqual(response.code, 200)
 
 
+class TestReadonlyShutdown(ReadonlyEndpointCase):
+    """Shutting down a readonly server must not write anything to disk."""
+
+    def test_shutdown_storage_skips_saving(self):
+        self._app.state["ephemeral"] = {"jsons": {}, "reload": {}}
+        before = set(os.listdir(self._tmp_dir))
+        self._app.shutdown_storage()
+        after = set(os.listdir(self._tmp_dir))
+        self.assertEqual(before, after)
+        self.assertNotIn("ephemeral.json", after)
+
+    def test_shutdown_storage_skips_saving_workspaces(self):
+        space = self._app.workspace_env_manager.space("ws-readonly")
+        space.state["ws-ephemeral"] = {"jsons": {}, "reload": {}}
+        space.dirty_envs["ws-ephemeral"] = 1
+        ws_dir = space.env_path
+        before = set(os.listdir(ws_dir)) if os.path.isdir(ws_dir) else set()
+        self._app.shutdown_storage()
+        after = set(os.listdir(ws_dir)) if os.path.isdir(ws_dir) else set()
+        self.assertEqual(before, after)
+        self.assertNotIn("ws-ephemeral.json", after)
+        self.assertFalse(space.dirty_envs)
+
+
 class TestWritableServerStillWrites(ReadonlyEndpointCase):
     """The same requests succeed with readonly off — the guard is the only gate."""
 
@@ -218,6 +243,17 @@ class TestWritableServerStillWrites(ReadonlyEndpointCase):
         response = self.post_json("/env/anything", {"eid": "new-env"})
         self.assertEqual(response.code, 200)
         self.assertIn("new-env", self._app.state)
+
+    def test_shutdown_storage_saves_environments(self):
+        self._app.state["saved-on-stop"] = {"jsons": {}, "reload": {}}
+        self._app.shutdown_storage()
+        self.assertIn("saved-on-stop.json", os.listdir(self._tmp_dir))
+
+    def test_shutdown_storage_saves_workspaces(self):
+        space = self._app.workspace_env_manager.space("ws-writable")
+        space.state["ws-saved"] = {"jsons": {}, "reload": {}}
+        self._app.shutdown_storage()
+        self.assertIn("ws-saved.json", os.listdir(space.env_path))
 
 
 if __name__ == "__main__":
