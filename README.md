@@ -1247,6 +1247,8 @@ The following `opts` are supported:
 #### vis.learning_curve
 This function draws named machine-learning metrics as line plots. It accepts a mapping from metric names to scalar values or equal-length 1D series and forwards to [`vis.line`](#visline).
 
+The Visdom server uses metric keys for `append`, `replace`, and `remove`. The entries in `opts['legend']` are display labels and may be shared by multiple metrics. Duplicate labels require a current client and server. Recreate older curves with duplicate labels so their traces receive metric keys.
+
 For example:
 
 ```python
