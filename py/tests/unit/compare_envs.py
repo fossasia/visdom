@@ -571,6 +571,48 @@ def test_three_envs_stack_onto_one_pane(fake_socket, store):
     ]
 
 
+@pytest.mark.parametrize("eids", [["a", "b"], ["b", "a"]])
+def test_same_titled_plots_in_one_env_all_merge_once(eids, fake_socket, store):
+    """Every pane sharing the title is merged, whichever env is listed first.
+
+    The first env used to seed the merged pane once per same-titled pane,
+    prefixing its traces again each time and leaving out the others.
+    """
+    state = {
+        "a": _env(
+            _plot_pane("w1", "loss", names=("train",)),
+            _plot_pane("w2", "loss", names=("val",)),
+        ),
+        "b": _env(_plot_pane("w3", "loss", names=("train",))),
+    }
+    state["a"]["jsons"]["w2"]["content"]["data"][0]["y"] = [5, 6]
+    state["b"]["jsons"]["w3"]["content"]["data"][0]["y"] = [7, 8]
+    compare_envs(state, eids, fake_socket, store)
+    merged = _by_title(fake_socket, "loss")
+    assert sorted(_trace_names(merged)) == ["a_train", "a_val", "b_train"]
+    assert {t["name"]: t["y"] for t in merged["content"]["data"]} == {
+        "a_train": [3, 4],
+        "a_val": [5, 6],
+        "b_train": [7, 8],
+    }
+
+
+def test_three_same_titled_plots_in_the_first_env_are_prefixed_once(fake_socket, store):
+    state = {
+        "a": _env(
+            *(_plot_pane("w%d" % i, "loss", names=("r%d" % i,)) for i in range(3))
+        ),
+        "b": _env(_plot_pane("x", "loss", names=("r0",))),
+    }
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert sorted(_trace_names(_by_title(fake_socket, "loss"))) == [
+        "a_r0",
+        "a_r1",
+        "a_r2",
+        "b_r0",
+    ]
+
+
 # -- Image comparison ---------------------------------------------------------
 
 
@@ -636,6 +678,33 @@ def test_three_envs_extend_the_same_strip(fake_socket, store):
     }
     compare_envs(state, ["a", "b", "c"], fake_socket, store)
     assert len(_by_title(fake_socket, "sample")["content"]) == 3
+
+
+def test_same_titled_images_in_one_env_are_not_a_comparison(fake_socket, store):
+    """A second pane in the same env does not count as a second env."""
+    state = {
+        "a": _env(
+            _image_pane("w1", "sample", caption="epoch1"),
+            _image_pane("w2", "sample", caption="epoch2"),
+        ),
+        "b": _env(_text_pane("w3", "notes")),
+    }
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert _by_title(fake_socket, "sample") is None
+
+
+@pytest.mark.parametrize("eids", [["a", "b"], ["b", "a"]])
+def test_same_titled_images_in_one_env_each_join_the_strip(eids, fake_socket, store):
+    state = {
+        "a": _env(
+            _image_pane("w1", "sample", caption="epoch1"),
+            _image_pane("w2", "sample", caption="epoch2"),
+        ),
+        "b": _env(_image_pane("w3", "sample", caption="epoch1")),
+    }
+    compare_envs(state, eids, fake_socket, store)
+    captions = [img["caption"] for img in _by_title(fake_socket, "sample")["content"]]
+    assert sorted(captions) == ["a_epoch1", "a_epoch2", "b_epoch1"]
 
 
 # -- show_all -----------------------------------------------------------------
