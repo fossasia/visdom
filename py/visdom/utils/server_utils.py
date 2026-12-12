@@ -897,6 +897,8 @@ _TRACE_TYPES_3D = frozenset(
     ("scatter3d", "surface", "mesh3d", "cone", "streamtube", "volume", "isosurface")
 )
 
+_SCENE_AXES = ("xaxis", "yaxis", "zaxis")
+
 
 def _scene_of(content):
     """The scene a ``scene`` update merges into, or ``None`` on a 2D window.
@@ -916,18 +918,28 @@ def _scene_of(content):
     return None
 
 
+def _merged_scene_entry(current, key, val):
+    """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
+    old = current.get(key)
+    if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
+        return {**old, **val}
+    return val
+
+
 def _merge_scene(content, scene):
     """Merge a ``scene`` update into a 3D window one key at a time.
 
     ``update_window_opts`` cannot know whether its window is 3D, so it sends
     the axes it names under ``scene`` as well as at the top level. Replacing
-    the whole scene would drop the axes the update left out, so each entry
-    replaces only its own key, the way a 2D axis replaces only itself. The
-    update is ignored on a 2D window.
+    the whole scene would drop the axes the update left out, and replacing a
+    whole axis would drop its title and range, so an axis is merged setting by
+    setting and any other entry replaces its own key. The update is ignored on
+    a 2D window.
     """
     current = _scene_of(content)
     if current is not None and isinstance(scene, dict):
-        current.update(scene)
+        for key, val in scene.items():
+            current[key] = _merged_scene_entry(current, key, val)
         content["layout"]["scene"] = current
 
 
@@ -938,7 +950,10 @@ def scene_update_is_noop(content, scene):
         return True
     if "scene" not in content["layout"]:
         return False
-    return all(key in current and current[key] == val for key, val in scene.items())
+    return all(
+        key in current and current[key] == _merged_scene_entry(current, key, val)
+        for key, val in scene.items()
+    )
 
 
 def update_window(p, args):

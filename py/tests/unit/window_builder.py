@@ -255,19 +255,23 @@ def test_new_layout_keys_are_added(plot_pane):
 @pytest.fixture
 def scene_pane():
     scene = {
-        "xaxis": {"title": {"text": "x"}},
+        "xaxis": {"title": {"text": "x"}, "range": [0, 10]},
         "zaxis": {"title": {"text": "depth"}},
         "aspectmode": "cube",
     }
     return window(window_args(layout={"title": "3d", "scene": scene}))
 
 
-def test_scene_update_replaces_only_the_axes_it_names(scene_pane):
+def test_scene_update_keeps_the_title_and_range_of_the_axis_it_names(scene_pane):
     update_window(
         scene_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
     )
     scene = scene_pane["content"]["layout"]["scene"]
-    assert scene["xaxis"] == {"showticklabels": False}
+    assert scene["xaxis"] == {
+        "title": {"text": "x"},
+        "range": [0, 10],
+        "showticklabels": False,
+    }
     assert scene["zaxis"] == {"title": {"text": "depth"}}
     assert scene["aspectmode"] == "cube"
 
@@ -284,6 +288,7 @@ def test_scene_update_is_ignored_on_a_2d_pane(plot_pane):
     [
         ({"aspectmode": "cube"}, True),
         ({"zaxis": {"title": {"text": "depth"}}}, True),
+        ({"xaxis": {"range": [0, 10]}}, True),
         ({"xaxis": {"showticklabels": False}}, False),
         # a null for a key the scene does not have still adds that key
         ({"camera": None}, False),
