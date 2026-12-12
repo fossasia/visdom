@@ -3352,6 +3352,11 @@ class Visdom(object):
         if np.issubdtype(tensor.dtype, np.floating):
             tensor = 255 * tensor
         tensor = tensor.clip(0, 255).astype(np.uint8)
+        # libx264 with yuv420p needs even dimensions. Pad one frame at a
+        # time as it is encoded, so a large video is not copied whole.
+        pad_h = tensor.shape[1] % 2
+        pad_w = tensor.shape[2] % 2
+        padding = ((0, pad_h), (0, pad_w), (0, 0))
 
         # Use BGR for backward-compatibility with OpenCV
         pixelformats = {1: "gray", 3: "bgr24"}
@@ -3361,11 +3366,13 @@ class Visdom(object):
         container = av.open(content, "w", "mp4")
 
         stream = container.add_stream("h264", rate=fps)
-        stream.height = tensor.shape[1]
-        stream.width = tensor.shape[2]
+        stream.height = tensor.shape[1] + pad_h
+        stream.width = tensor.shape[2] + pad_w
         stream.pix_fmt = "yuv420p"
 
         for arr in tensor:
+            if pad_h or pad_w:
+                arr = np.pad(arr, padding, "edge")
             frame = av.VideoFrame.from_ndarray(arr, format=pixelformat)
             container.mux(stream.encode(frame))
         # Flushing the stream here causes a deprecation warning in ffmpeg
@@ -5125,7 +5132,7 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.legend`: `list` containing legend names
+        - `opts.legend`: `list` containing legend names, one per slice
         """
 
         X = np.atleast_1d(np.squeeze(X))
@@ -5136,10 +5143,27 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        labels = opts.get("legend")
+        if labels is not None:
+            assert not isstr(labels), "legend should be a list of labels"
+            # An ndarray legend is not JSON serializable as it is, and
+            # neither are byte-string labels, so those are decoded to text.
+            labels = labels.tolist() if isndarray(labels) else list(labels)
+            labels = [
+                label.decode("utf-8", errors="replace")
+                if isinstance(label, bytes)
+                else label
+                for label in labels
+            ]
+            assert len(labels) == len(
+                X
+            ), "number of legend labels must match number of values in X"
+            opts = {**opts, "legend": labels}
+
         data = [
             {
                 "values": X.tolist(),
-                "labels": opts.get("legend"),
+                "labels": labels,
                 "type": "pie",
             }
         ]
