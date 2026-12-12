@@ -355,6 +355,21 @@ def test_violin_sends_one_trace_per_column(capture_send):
     assert trace(sent, 1)["y"] == [2.0, 4.0]
 
 
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize("masked", [False, True])
+def test_violin_matrix_columns_are_flat(capture_send, masked):
+    values = np.matrix([[1.0, 2.0], [3.0, 4.0]])
+    if masked:
+        values = np.ma.array(values, mask=[[False, True], [True, False]])
+    legend = np.array(["train", "val"])
+    sent = capture_send(lambda v: v.violin(values, opts={"legend": legend}))
+
+    traces = sent["payload"]["data"]
+    assert [t["name"] for t in traces] == ["train", "val"]
+    expected = [[1.0], [4.0]] if masked else [[1.0, 3.0], [2.0, 4.0]]
+    assert [t["y"] for t in traces] == expected
+
+
 def test_violin_treats_a_vector_as_a_single_violin(capture_send):
     sent = capture_send(lambda v: v.violin(X=np.array([1.0, 2.0, 3.0])))
     assert len(sent["payload"]["data"]) == 1
