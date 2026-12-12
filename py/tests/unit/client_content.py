@@ -464,6 +464,174 @@ def test_learning_curve_sends_one_named_update_per_metric(offline_client):
     assert all(m["win"] == "w1" for m in updates)
 
 
+@pytest.mark.parametrize("update", ["append", "replace"])
+def test_learning_curve_update_keeps_the_window_title_and_labels(
+    offline_client, update
+):
+    """The defaults are for new windows; an update must not rename the pane."""
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0], "b": [2.0]}, step=[2], win="w1", update=update
+        )
+
+    for msg in sends_to(send, "update"):
+        assert not {"title", "xlabel", "ylabel"} & set(msg["opts"])
+        assert msg["layout"] == {}
+
+
+def test_learning_curve_append_to_a_missing_window_creates_it_with_defaults(
+    offline_client,
+):
+    exists = patch.object(offline_client, "win_exists", side_effect=[False, True])
+    with exists as win_exists:
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0], "b": [2.0]}, step=[1], win="w1", update="append"
+            )
+
+    # One check per metric, as line() does; learning_curve adds none.
+    assert win_exists.call_count == 2
+    (created,) = sends_to(send, "events")
+    assert created["win"] == "w1"
+    assert created["opts"]["title"] == "Learning Curve"
+    assert created["layout"]["xaxis"]["title"] == {"text": "step"}
+    assert created["layout"]["yaxis"]["title"] == {"text": "metric"}
+    (appended,) = sends_to(send, "update")
+    assert appended["name"] == "b"
+    assert "title" not in appended["opts"]
+
+
+def test_learning_curve_append_to_an_existing_window_sends_no_defaults(
+    offline_client,
+):
+    with patch.object(offline_client, "win_exists", return_value=True) as win_exists:
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append"
+            )
+
+    assert win_exists.call_count == 1
+    (msg,) = sends_to(send, "update")
+    assert not {"title", "xlabel", "ylabel", "_create_defaults"} & set(msg["opts"])
+    assert msg["layout"] == {}
+    # Used only if the window is closed before the append lands.
+    assert msg["opts_create"] == {
+        "title": "Learning Curve",
+        "xlabel": "step",
+        "ylabel": "metric",
+    }
+    assert msg["layout_create"]["title"] == {"text": "Learning Curve"}
+
+
+@pytest.mark.parametrize("exists", [None, True])
+def test_learning_curve_append_says_how_to_create_the_window(offline_client, exists):
+    """An unknown probe, or a window closed after it, can still be created."""
+    with patch.object(offline_client, "win_exists", return_value=exists):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append"
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["opts_create"]["title"] == "Learning Curve"
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "step"}
+    assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
+def test_line_append_after_an_unknown_probe_sends_layout_create(offline_client):
+    with patch.object(offline_client, "win_exists", return_value=None):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.line(
+                Y=[1.0], X=[1], win="w1", update="append", opts={"title": "t"}
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["layout_create"]["title"] == {"text": "t"}
+    assert "opts_create" not in msg
+
+
+def test_line_append_to_an_existing_window_is_unchanged(offline_client):
+    """Without learning-curve defaults, a confirmed append sends what dev did."""
+    with patch.object(offline_client, "win_exists", return_value=True):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.line(
+                Y=[1.0], X=[1], win="w1", update="append", opts={"title": "t"}
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert "layout_create" not in msg and "opts_create" not in msg
+
+
+def test_learning_curve_with_every_default_given_still_sends_its_layout(
+    offline_client,
+):
+    """Nothing to default, but the append may still have to create the window."""
+    opts = {"title": "Loss", "xlabel": "epoch", "ylabel": "loss"}
+    with patch.object(offline_client, "win_exists", return_value=True):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append", opts=opts
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert "opts_create" not in msg
+    assert msg["layout_create"]["title"] == {"text": "Loss"}
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "epoch"}
+
+
+def test_learning_curve_in_offline_mode_logs_the_defaults(tmp_path):
+    import visdom
+
+    log = tmp_path / "offline.log"
+    viz = visdom.Visdom(offline=True, log_to_filename=str(log))
+    with patch.object(viz, "win_exists") as win_exists:
+        viz.learning_curve({"a": [1.0]}, step=[1], win="w1")
+        viz.learning_curve({"a": [0.5]}, step=[2], win="w2", update="append")
+
+    win_exists.assert_not_called()
+    (_, created), (_, appended) = [
+        json.loads(line) for line in log.read_text().splitlines()
+    ]
+    assert created["opts"]["title"] == "Learning Curve"
+    assert created["layout"]["xaxis"]["title"] == {"text": "step"}
+    assert created["layout"]["yaxis"]["title"] == {"text": "metric"}
+    # Replaying the append to a missing window still builds the full layout.
+    assert "title" not in appended["opts"]
+    assert appended["opts_create"]["title"] == "Learning Curve"
+    assert appended["layout_create"]["title"] == {"text": "Learning Curve"}
+    assert appended["layout_create"]["xaxis"]["title"] == {"text": "step"}
+    assert appended["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
+def test_learning_curve_append_without_preflight_sends_defaults_to_create_only(
+    offline_client,
+):
+    """The server may create the window from this append; only then are they used."""
+    offline_client.use_preflight_checks = False
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0]}, step=[1], win="w1", update="append", opts={"xlabel": "epoch"}
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert not {"title", "ylabel", "_create_defaults"} & set(msg["opts"])
+    assert msg["opts_create"] == {"title": "Learning Curve", "ylabel": "metric"}
+    assert msg["layout"] == {}
+    assert msg["layout_create"]["title"] == {"text": "Learning Curve"}
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "epoch"}
+    assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
+def test_learning_curve_update_sends_opts_the_caller_passed(offline_client):
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0]}, step=[2], win="w1", update="append", opts={"title": "Loss"}
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["opts"]["title"] == "Loss"
+
+
 def test_learning_curve_remove_deletes_the_named_trace(offline_client):
     with patch.object(offline_client, "_send", return_value="w1") as send:
         offline_client.learning_curve({"a": [1.0]}, win="w1", update="remove")
