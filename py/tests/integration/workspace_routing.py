@@ -285,11 +285,15 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
             "/experiments/alerts",
             {"action": "clear", "eid": "main", "metric": "loss"},
         )
+        left = self.post_as("key-a", "/experiments/alerts", {"eid": "main"})
 
         self.assertEqual(read.code, 200)
         self.assertEqual([r["key"] for r in json.loads(read.body)], ["loss"])
         self.assertEqual(cleared.code, 200)
         self.assertEqual(json.loads(cleared.body), [])
+        # read back while still full: the clear removed it, not just said so
+        self.assertEqual(left.code, 200)
+        self.assertEqual(json.loads(left.body), [])
 
     def test_a_viewer_cannot_clear_an_alert_rule(self):
         response = self.post_as(
