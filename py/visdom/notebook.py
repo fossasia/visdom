@@ -22,7 +22,7 @@ import shlex
 import warnings
 from urllib.parse import urlparse, urlunparse
 
-from visdom import Visdom, _embed_size
+from visdom import Visdom, _embed_size, _without_userinfo
 from visdom.server.defaults import DEFAULT_PORT
 
 DEFAULT_SERVER = "http://localhost"
@@ -314,7 +314,9 @@ def visdom_magic(line=""):
             "%visdom: the server at {0}:{1} did not register environment {2!r}, "
             "so the frame may show an error. Start it with "
             "`python -m visdom.server -port {1}` (or check that it accepts "
-            "writes) and run this cell again.".format(server, port, args.env),
+            "writes) and run this cell again.".format(
+                _without_userinfo(server), port, args.env
+            ),
             stacklevel=2,
         )
     return client.show(height=args.height, width=args.width)

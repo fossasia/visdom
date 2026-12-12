@@ -425,6 +425,18 @@ class TestEmbedding:
         assert "'run-7'" in message
         assert "-port 9000" in message
 
+    def test_a_failed_registration_warning_leaves_out_the_credentials(self):
+        _FakeVisdom.server_is_up = False
+
+        with pytest.warns(UserWarning) as caught:
+            notebook.visdom_magic("--server http://alice:s3cret@box:9000")
+
+        [warning] = caught
+        message = str(warning.message)
+        assert "http://box:9000" in message
+        assert "alice" not in message
+        assert "s3cret" not in message
+
     def test_a_landed_registration_does_not_warn(self, recwarn):
         notebook.visdom_magic("--env run-7")
 
