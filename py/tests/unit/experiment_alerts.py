@@ -22,6 +22,7 @@ evaluated inside the one read-append-write ``log_metrics`` already makes, so
 the datastore handed to it here raises on every call it could make.
 """
 
+import json
 import math
 
 import pytest
@@ -846,6 +847,29 @@ class TestExactObservations:
         experiment = Record(build_alert("loss", "> 9007199254740992"))
         fired = evaluate(experiment, [("loss", 9007199254740993)])
         assert len(fired) == 1
+
+    @pytest.mark.parametrize("reloaded", [False, True], ids=["built", "reloaded"])
+    @pytest.mark.parametrize(
+        "value, fires",
+        [
+            (9007199254740992, False),
+            (9007199254740993, True),
+            (9007199254740994, False),
+        ],
+    )
+    def test_an_integer_equality_rule_fires_on_the_exact_value_only(
+        self, value, fires, reloaded
+    ):
+        alert = build_alert("count", "== 9007199254740993")
+        if reloaded:
+            alert = Alert.from_dict(json.loads(json.dumps(alert.to_dict())))
+        fired = evaluate(Record(alert), [("count", value)])
+        assert bool(fired) is fires
+
+    @pytest.mark.parametrize("operand", ["1" + "0" * 400, "0" * 5000 + "1"])
+    def test_an_integer_too_long_to_compare_is_refused(self, operand):
+        with pytest.raises(ValueError):
+            parse_condition("== " + operand)
 
     def test_an_integer_at_the_threshold_does_not_fire_a_greater_than_rule(self):
         experiment = Record(build_alert("loss", "> 9007199254740992"))

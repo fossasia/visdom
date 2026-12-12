@@ -19,7 +19,7 @@ A condition is a **fixed enum with a numeric operand**, never an expression:
 observation that is not a finite number -- including the ``null`` a NaN
 becomes on the wire -- and ``stalled`` catches a metric that has stopped
 improving. :func:`parse_condition` is the only thing that reads the operand,
-and it reads it with ``float()``; nothing here evaluates user text.
+and it reads it with ``int()`` or ``float()``; nothing here evaluates user text.
 
 Evaluation is a fold, not a query. Every rule carries its own running state
 -- the streak of matching observations, the best value seen so far, how many
@@ -39,6 +39,7 @@ notification on the run that already sent one.
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
@@ -160,13 +161,28 @@ def _positive_int(value: Any, field_name: str) -> int:
     return value
 
 
+# What ``int()`` reads: a sign, then digits with single underscores between them.
+_WRITTEN_INTEGER = re.compile(r"[+-]?\d(?:_?\d)*")
+
+
+def _written_number(operand: str) -> Union[int, float]:
+    """The number in ``operand``; an integer stays exact, as ``float()`` rounds past 2**53."""
+    try:
+        return int(operand)
+    except ValueError:
+        # ``int()`` refuses a written integer only for its length; ``float()`` would round it.
+        if _WRITTEN_INTEGER.fullmatch(operand):
+            raise
+        return float(operand)
+
+
 def parse_condition(text: Any) -> tuple:
     """Split a written condition into ``(condition, threshold)``.
 
     The spelling a caller writes is the one in the docs --
     ``"> 2.0"``, ``"< 0.5"``, ``"== 0"``, ``"nan"``, ``"stalled"`` -- and this
-    is the only place it is read. The operand goes through ``float()``, so the
-    worst a hostile condition can be is a ``ValueError``.
+    is the only place it is read. The operand goes through ``int()`` or
+    ``float()``, so the worst a hostile condition can be is a ``ValueError``.
 
     ``>=`` and ``<=`` are deliberately absent rather than silently accepted as
     ``>``: a rule that fires on exactly the threshold is a different rule, and
@@ -201,10 +217,10 @@ def parse_condition(text: Any) -> tuple:
                 "for example {0!r} 2.0".format(operator)
             )
         try:
-            threshold = float(operand)
+            threshold = _written_number(operand)
         except ValueError:
             raise ValueError("{0!r} is not a number to compare against".format(operand))
-        if not math.isfinite(threshold):
+        if not _is_finite_number(threshold):
             raise ValueError(
                 "a threshold must be finite, got {0!r}; use the 'nan' "
                 "condition to catch a non-finite metric".format(operand)
@@ -313,7 +329,7 @@ class Alert:
 
     key: str
     condition: str
-    threshold: Optional[float] = None
+    threshold: Optional[Union[int, float]] = None
     for_steps: int = DEFAULT_FOR_STEPS
     patience: Optional[int] = None
     goal: Optional[str] = None
@@ -355,7 +371,9 @@ class Alert:
                     "condition {0!r} needs a finite number to compare "
                     "against, got {1!r}".format(self.condition, self.threshold)
                 )
-            self.threshold = float(self.threshold)
+            # An integer is kept as it is, because ``float()`` rounds past 2**53.
+            if not isinstance(self.threshold, int):
+                self.threshold = float(self.threshold)
         elif self.threshold is not None:
             raise ValueError(
                 "condition {0!r} compares against nothing, so it takes no "
