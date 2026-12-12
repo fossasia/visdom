@@ -3532,9 +3532,14 @@ class Visdom(object):
             )
 
         opts = {} if opts is None else dict(opts)
-        opts.setdefault("title", "Learning Curve")
-        opts.setdefault("xlabel", "step")
-        opts.setdefault("ylabel", "metric")
+        create_defaults = {
+            "title": "Learning Curve",
+            "xlabel": "step",
+            "ylabel": "metric",
+        }
+        if update is None:
+            for key, val in create_defaults.items():
+                opts.setdefault(key, val)
         if opts.get("legend") is None:
             legend = names
             opts["legend"] = legend
@@ -3553,6 +3558,8 @@ class Visdom(object):
                 if update != "remove":
                     metric_opts = dict(opts)
                     metric_opts["legend"] = [name]
+                    if update == "append":
+                        metric_opts["_create_defaults"] = create_defaults
                 result = self.line(
                     X=X,
                     Y=values,
@@ -3680,6 +3687,10 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         opts = {} if opts is None else dict(opts)
+        create_defaults = opts.pop("_create_defaults", None)
+        if create_defaults and update is None:
+            for key, val in create_defaults.items():
+                opts.setdefault(key, val)
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
         else:
@@ -3865,7 +3876,13 @@ class Visdom(object):
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
             if send_layout_create:
-                data_to_send["layout_create"] = _opts2layout(opts, is3d)
+                if create_defaults:
+                    create_opts = dict(opts)
+                    for key, val in create_defaults.items():
+                        create_opts.setdefault(key, val)
+                else:
+                    create_opts = opts
+                data_to_send["layout_create"] = _opts2layout(create_opts, is3d)
             endpoint = "update"
 
         return self._send(data_to_send, endpoint=endpoint)
