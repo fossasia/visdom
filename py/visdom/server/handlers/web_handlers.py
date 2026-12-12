@@ -89,9 +89,7 @@ class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        req = _decode_json_body(self.request.body)
 
         if req.get("func") is not None:
             raise Exception(
@@ -99,6 +97,21 @@ class PostHandler(BaseHandler):
                 "If you'd like to use torch support, you'll need to download "
                 "that release. You can follow the usage instructions there, "
                 "but it is no longer officially supported."
+            )
+
+        # ``window()`` reads ``data[0]["type"]``. Say what is wrong with the
+        # request here, as a 400, instead of letting that raise a KeyError,
+        # IndexError or TypeError and answer 500. Only what ``window()`` itself
+        # needs is checked: panes such as ``table`` and ``image`` carry no
+        # ``content``, so asking for more would refuse valid plots.
+        data = req.get("data")
+        if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
+            raise tornado.web.HTTPError(
+                400, reason="'data' must be a non-empty list of traces"
+            )
+        if not isinstance(data[0], Mapping) or "type" not in data[0]:
+            raise tornado.web.HTTPError(
+                400, reason="the first entry of 'data' must be an object with a 'type'"
             )
 
         eid = extract_eid(req)
@@ -924,9 +937,7 @@ class UpdateHandler(BaseHandler):
         if self.login_enabled and not self.current_user:
             self.set_status(400)
             return
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         await ensure_env_loaded(self, extract_eid(args))
         self.wrap_func(self, args)
 
