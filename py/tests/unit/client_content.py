@@ -787,6 +787,28 @@ def test_get_env_list_reads_local_state_when_offline(offline_client):
     assert offline_client.get_env_list() == ["cached"]
 
 
+_DEEP_NESTED_JSON = "[" * 50000 + "1" + "]" * 50000
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        False,
+        None,
+        "",
+        "<html>Login</html>",
+        pytest.param(_DEEP_NESTED_JSON, id="deeply_nested"),
+        json.dumps({"error": "failed"}),
+        json.dumps("main"),
+        json.dumps(["main", 123]),
+        json.dumps([None]),
+    ],
+)
+def test_get_env_list_returns_none_on_failed_or_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_list() is None
+
+
 def test_get_env_state_returns_the_parsed_env(offline_client):
     with replies(offline_client, json.dumps({"jsons": {"w1": {}}})):
         assert offline_client.get_env_state("e1") == {"jsons": {"w1": {}}}
@@ -798,9 +820,52 @@ def test_get_env_state_returns_none_when_the_env_is_missing(offline_client, repl
         assert offline_client.get_env_state("ghost") is None
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        "",
+        "<html>Login</html>",
+        pytest.param(_DEEP_NESTED_JSON, id="deeply_nested"),
+        json.dumps(["main"]),
+        json.dumps(None),
+    ],
+)
+def test_get_env_state_returns_none_on_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_state("e1") is None
+
+
 def test_get_env_state_returns_none_when_offline(offline_client):
     offline_client.offline = True
     assert offline_client.get_env_state("e1") is None
+
+
+@pytest.mark.parametrize(
+    "reply, exc",
+    [
+        ("<html>Login</html>", json.JSONDecodeError),
+        (False, TypeError),
+        pytest.param(_DEEP_NESTED_JSON, RecursionError, id="deeply_nested"),
+    ],
+)
+def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
+    offline_client, reply, exc
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply):
+        with pytest.raises(exc):
+            offline_client.get_env_list()
+        with pytest.raises(exc):
+            offline_client.get_env_state("e1")
+
+
+def test_get_env_state_returns_none_for_missing_env_when_raise_exceptions_is_true(
+    offline_client,
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, json.dumps({"error": "no such env"})):
+        assert offline_client.get_env_state("ghost") is None
 
 
 def test_delete_envs_fans_out_one_call_per_env(offline_client):
