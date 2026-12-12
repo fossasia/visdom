@@ -24,6 +24,7 @@ import json
 import hashlib
 import ipaddress
 
+import datetime
 import math
 import re
 import base64
@@ -938,9 +939,33 @@ def _column_legend_opts(opts):
         return {}
     legend = opts.get("legend")
     if isndarray(legend):
-        legend = [_json_legend_label(label) for label in legend.tolist()]
-        opts = dict(opts, legend=legend)
+        opts = dict(opts, legend=_label_list(legend))
     return opts
+
+
+def _list_name_opts(opts):
+    """Return ``opts`` with ndarray ``rownames`` and ``columnnames`` as lists.
+
+    The caller's dict is copied, not changed, when something is converted.
+    Names are one per row or column, so an array of any shape is read flat.
+    """
+    if opts is None:
+        return {}
+    names = {
+        key: _label_list(opts[key])
+        for key in ("rownames", "columnnames")
+        if isndarray(opts.get(key))
+    }
+    return dict(opts, **names) if names else opts
+
+
+def _label_list(labels):
+    """Return an ndarray of labels as a flat list of values JSON can carry.
+
+    The elements are read one by one rather than through ``tolist()``, which
+    turns a nanosecond ``datetime64`` into a bare integer.
+    """
+    return [_json_legend_label(label) for label in labels.ravel()]
 
 
 def _json_legend_label(label):
@@ -948,8 +973,13 @@ def _json_legend_label(label):
 
     ``item()`` hands back a NumPy scalar for extended precision types, so
     those go through ``float``/``complex`` instead. One too large for a
-    double is kept as its text rather than collapsing to infinity.
+    double is kept as its text rather than collapsing to infinity. Dates and
+    times become ISO 8601 text, which Plotly reads as dates.
     """
+    if isinstance(label, (np.datetime64, np.timedelta64, datetime.timedelta)):
+        return str(label)
+    if isinstance(label, (datetime.date, datetime.time)):
+        return label.isoformat()
     if isinstance(label, bytes):
         return label.decode("utf-8", errors="replace")
     if isinstance(label, np.generic):
@@ -3595,7 +3625,7 @@ class Visdom(object):
         - `opts.markercolor`      : marker color (`np.array`; default = `None`)
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
-        - `opts.textlabels`       : text label for each point (`list`: default = `None`)
+        - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
         - `opts.legend`           : `list` or `tuple` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
@@ -3697,7 +3727,16 @@ class Visdom(object):
 
         L = opts.get("textlabels")
         if L is not None:
-            L = np.ravel(L)
+            if isndarray(L):
+                # ``opts`` is sent along with the traces, so it needs a list too.
+                opts["textlabels"] = _label_list(L)
+                # An object array keeps each label as it is. ``np.ravel`` would
+                # settle on one dtype, making text of the 1 in ``[1, "a"]`` and
+                # rounding large ``uint64`` values.
+                L = np.empty(len(opts["textlabels"]), dtype=object)
+                L[:] = opts["textlabels"]
+            else:
+                L = np.ravel(L)
             assert len(L) == X.shape[0], "textlabels and X should have same shape"
 
         _title2str(opts)
@@ -4228,8 +4267,8 @@ class Visdom(object):
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
-        - `opts.columnnames`: `list` containing x-axis labels
-        - `opts.rownames`: `list` containing y-axis labels
+        - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+        - `opts.rownames`: `list` or `ndarray` containing y-axis labels
         - `opts.nancolor`: if not None, color for plotting nan
                            (`string`; default = `None`)
         """
@@ -4260,7 +4299,7 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = {} if opts is None else opts
+        opts = _list_name_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -4514,11 +4553,11 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
 
-            - `opts.rownames`: `list` containing x-axis labels
+            - `opts.rownames`: `list` or `ndarray` containing x-axis labels
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = _column_legend_opts(opts)
+        opts = _list_name_opts(_column_legend_opts(opts))
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
