@@ -1269,22 +1269,30 @@ class CompareHandler(BaseHandler):
                 return
 
 
+# JSON permits only space, tab, line feed, and carriage return (RFC 8259).
+# ``str.strip()`` also drops a non-breaking space and other Unicode spaces,
+# which would turn a body of those into ``{}`` and let a write proceed.
+_JSON_WHITESPACE = " \t\r\n"
+
+
 def _decode_json_body(body):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
     as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
+    it needs are missing. Only JSON whitespace is trimmed, so a non-breaking
+    space or any other Unicode space stays in the text and is rejected.
+    Anything else that is not a JSON object is the caller's error: without
+    this check, malformed JSON, a bare list, or nesting past the decoder's
+    recursion limit would surface as an unhandled exception and a 500 rather
+    than a 400 naming what was wrong with the request.
     """
     try:
-        text = tornado.escape.to_basestring(body).strip()
+        text = tornado.escape.to_basestring(body).strip(_JSON_WHITESPACE)
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
@@ -1653,6 +1661,12 @@ class ExperimentLogHandler(BaseHandler):
 
     All three actions write, so the endpoint is rejected with 403 while the
     server runs in readonly mode.
+
+    The body is decoded by the shared ``_decode_json_body``. Malformed JSON, a
+    non-object body, Unicode whitespace JSON does not permit, and JSON nested
+    past the decoder's recursion limit are a 400 and store nothing. An empty
+    body, including one that holds only JSON whitespace, is read as ``{}`` and
+    logs the default experiment on ``main``.
     """
 
     VALID_ACTIONS = ("log", "metrics", "finish")
@@ -1674,6 +1688,10 @@ class ExperimentLogHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="unknown action {0!r}".format(action)
             )
+
+        raw_eid = args.get("eid")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise tornado.web.HTTPError(400, reason="'eid' must be a string")
 
         eid = extract_eid(args)
 
@@ -1767,10 +1785,7 @@ class ExperimentLogHandler(BaseHandler):
         "Experiment logging is disabled while the server is in readonly mode"
     )
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentSearchHandler(BaseHandler):
