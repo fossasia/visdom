@@ -514,6 +514,48 @@ def test_update_window_opts_sends_layout_without_content(capture_send):
     assert sent["payload"]["layout"]["xaxis"]["title"] == {"text": "x"}
 
 
+def test_update_window_opts_sends_3d_axes_under_scene(capture_send):
+    """A 3D window keeps its axes in ``scene``, so they are sent there too."""
+    sent = capture_send(
+        lambda v: v.update_window_opts("w1", {"xtick": False, "zlabel": "depth"})
+    )
+    scene = sent["payload"]["layout"]["scene"]
+    assert scene["xaxis"]["showticklabels"] is False
+    assert scene["zaxis"]["title"] == {"text": "depth"}
+    assert "yaxis" not in scene
+
+
+def test_update_window_opts_omits_scene_without_axis_opts(capture_send):
+    """An empty scene would carry nothing, so none is sent."""
+    sent = capture_send(lambda v: v.update_window_opts("w1", {"title": "T"}))
+    assert "scene" not in sent["payload"]["layout"]
+
+
+def test_update_window_opts_accepts_a_zero_tick_step(capture_send):
+    """A zero step means automatic ticks, so it must not divide into nticks."""
+    opts = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 0}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["dtick"] == 0
+    assert layout["scene"]["xaxis"]["dtick"] == 0
+    assert "nticks" not in layout["scene"]["xaxis"]
+
+
+def test_update_window_opts_accepts_date_bounds(capture_send):
+    """Date bounds are strings, so there is no span to divide into nticks."""
+    opts = {
+        "xtickmin": "2020-01-01",
+        "xtickmax": "2020-12-31",
+        "xtickstep": 86400000,
+    }
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    for axis in (layout["xaxis"], layout["scene"]["xaxis"]):
+        assert axis["range"] == ["2020-01-01", "2020-12-31"]
+        assert axis["dtick"] == 86400000
+        assert "nticks" not in axis
+
+
 def test_update_window_opts_routes_env(capture_send):
     sent = capture_send(lambda v: v.update_window_opts("w1", {}, env="e1"))
     assert sent["payload"]["eid"] == "e1"

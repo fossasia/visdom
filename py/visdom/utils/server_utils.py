@@ -893,6 +893,69 @@ def trim_plot_points(pane, ops=None):
                     )
 
 
+_TRACE_TYPES_3D = frozenset(
+    ("scatter3d", "surface", "mesh3d", "cone", "streamtube", "volume", "isosurface")
+)
+
+_SCENE_AXES = ("xaxis", "yaxis", "zaxis")
+
+
+def _scene_of(content):
+    """The scene a ``scene`` update merges into, or ``None`` on a 2D window.
+
+    A 3D window built with an empty layout (``plotlyplot`` allows that) has no
+    scene yet; its traces still make it 3D, so it gets an empty one.
+    """
+    layout = content["layout"]
+    current = layout.get("scene")
+    if isinstance(current, dict):
+        return current
+    traces = content.get("data")
+    if isinstance(traces, list) and any(
+        isinstance(t, dict) and t.get("type") in _TRACE_TYPES_3D for t in traces
+    ):
+        return {}
+    return None
+
+
+def _merged_scene_entry(current, key, val):
+    """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
+    old = current.get(key)
+    if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
+        return {**old, **val}
+    return val
+
+
+def _merge_scene(content, scene):
+    """Merge a ``scene`` update into a 3D window one key at a time.
+
+    ``update_window_opts`` cannot know whether its window is 3D, so it sends
+    the axes it names under ``scene`` as well as at the top level. Replacing
+    the whole scene would drop the axes the update left out, and replacing a
+    whole axis would drop its title and range, so an axis is merged setting by
+    setting and any other entry replaces its own key. The update is ignored on
+    a 2D window.
+    """
+    current = _scene_of(content)
+    if current is not None and isinstance(scene, dict):
+        for key, val in scene.items():
+            current[key] = _merged_scene_entry(current, key, val)
+        content["layout"]["scene"] = current
+
+
+def scene_update_is_noop(content, scene):
+    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+    current = _scene_of(content)
+    if current is None or not isinstance(scene, dict):
+        return True
+    if "scene" not in content["layout"]:
+        return False
+    return all(
+        key in current and current[key] == _merged_scene_entry(current, key, val)
+        for key, val in scene.items()
+    )
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -907,7 +970,11 @@ def update_window(p, args):
     layout_update = args.get("layout", {})
     if has_layout:
         for layout_name, layout_val in layout_update.items():
-            if layout_val is not None:
+            if layout_val is None:
+                continue
+            if layout_name == "scene":
+                _merge_scene(content, layout_val)
+            else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
     for opt_name, opt_val in opts.items():

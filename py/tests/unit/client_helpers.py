@@ -348,6 +348,35 @@ def test_axisformat3d_applies_a_lone_tick_step():
     assert axis["nticks"] is None
 
 
+@pytest.mark.parametrize("show", [True, False])
+def test_axisformat3d_carries_tick_visibility(show):
+    """``opts.xtick`` reaches a 3d axis as ``showticklabels``, as in 2d.
+
+    The option was part of the gate, so it built an axis, but the axis it
+    built had no field for it and the ticks stayed visible either way.
+    """
+    for xyz in "xyz":
+        axis = _axisformat3d(xyz, {xyz + "tick": show})
+        assert axis["showticklabels"] is show
+
+
+@pytest.mark.parametrize(
+    "plot",
+    [
+        lambda v, opts: v.scatter(np.random.rand(4, 3), opts=opts),
+        lambda v, opts: v.surf(np.random.rand(3, 3), opts=opts),
+        lambda v, opts: v.mesh(np.random.rand(4, 3), opts=opts),
+    ],
+    ids=["scatter3d", "surf", "mesh3d"],
+)
+def test_3d_plots_hide_tick_labels_on_request(capture_send, plot):
+    opts = {"xtick": False, "ytick": False, "ztick": False}
+    sent = capture_send(lambda v: plot(v, opts))
+    scene = sent["payload"]["layout"]["scene"]
+    for axis in ("xaxis", "yaxis", "zaxis"):
+        assert scene[axis]["showticklabels"] is False
+
+
 def test_opts2layout_builds_flat_axes_in_2d():
     """A 2d plot carries xaxis and yaxis at the top level."""
     layout = _opts2layout({"xlabel": "e", "ylabel": "l"})
