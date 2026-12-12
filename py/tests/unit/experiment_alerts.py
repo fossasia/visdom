@@ -145,6 +145,10 @@ class TestParseCondition:
             ("> -1e-3", (">", -0.001)),
             ("nan", ("nan", None)),
             ("stalled", ("stalled", None)),
+            ("NaN", ("nan", None)),
+            ("NAN", ("nan", None)),
+            ("Stalled", ("stalled", None)),
+            (" STALLED ", ("stalled", None)),
         ],
     )
     def test_accepted_spellings(self, text, expected):
@@ -166,6 +170,7 @@ class TestParseCondition:
             "2.0 >",
             "nan 2.0",
             "stalled 10",
+            "NaN 2.0",
             "__import__('os')",
         ],
     )
@@ -1223,3 +1228,12 @@ class TestStoreEvaluation:
         assert len(fired) == 1
         assert math.isclose(fired[0].value, 2.5)
         assert len(env["experiment"]["metrics"]) == 10011
+
+
+def test_package_exports_the_alert_api():
+    import visdom.experiments as experiments
+    from visdom.experiments import alerts
+
+    for name in ("Alert", "build_alert", "parse_condition", "condition_name"):
+        assert getattr(experiments, name) is getattr(alerts, name)
+        assert name in experiments.__all__
