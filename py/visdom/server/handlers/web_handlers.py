@@ -21,8 +21,8 @@ import jsonpatch
 import logging
 import math
 import os
+import threading
 import uuid
-import weakref
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
@@ -44,6 +44,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     ensure_env_present,
     hold_envs,
+    metadata_write_lock,
     check_readonly_message,
     reject_readonly,
     extract_eid,
@@ -1129,14 +1130,21 @@ class ForkEnvHandler(BaseHandler):
         # env it was forked from held. The copy also carries the source env's
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
-        source = await ensure_env_loaded(handler, prev_eid)
-        if source is None:
-            # the source was deleted while it was being read off the worker,
-            # so answer as though it had never been there -- indexing it here
-            # would raise, and forking whatever replaced it is not what was
-            # asked for.
-            raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        #
+        # A metadata change still waiting on its save may yet be rolled back,
+        # and nothing would take it back out of the fork, so the copy waits
+        # its turn behind it.
+        async with metadata_write_lock(handler, prev_eid):
+            source = await ensure_env_loaded(handler, prev_eid)
+            if source is None:
+                # the source was deleted while it was being read off the
+                # worker, so answer as though it had never been there --
+                # indexing it here would raise, and forking whatever replaced
+                # it is not what was asked for.
+                raise tornado.web.HTTPError(
+                    400, reason="env to be forked doesn't exist"
+                )
+            handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
 
@@ -1575,7 +1583,7 @@ def _restore_alert_state(env, before, after):
     persist.
 
     Every metadata write of one environment holds that environment's
-    :func:`_metadata_write_lock` from before ``before`` is read until the save
+    :func:`metadata_write_lock` from before ``before`` is read until the save
     has returned, so no other alert change can land between the two: ``before``
     is the last committed rule list, and restoring it reverts this request's
     change and nothing else. ``after`` is checked all the same, for a record
@@ -1626,33 +1634,6 @@ def _restore_metadata(env, written, snapshot):
     env[METADATA_KEY] = blob
 
 
-# One lock per environment for the metadata writes, keyed by the state mapping
-# the environment lives in (each workspace has its own) and the env id. Held
-# weakly, so an environment nobody is writing to costs no entry here.
-_METADATA_WRITE_LOCKS = weakref.WeakValueDictionary()
-
-
-def _metadata_write_lock(handler, eid):
-    """The lock serialising ``eid``'s metadata writes, from fold to saved file.
-
-    Without it, a second request can fold its change into the record while the
-    first one's save is still off the loop. If the first save then fails there
-    is no rollback that is right for both: restoring the first request's
-    snapshot would erase the second request's answered change, and declining to
-    restore would leave the first request's failed rule live, or its spent
-    firing unrecoverable. Holding the lock across the save means the second
-    request folds only once the first has either committed or been rolled back.
-    The storage worker already writes one environment at a time, so the wait
-    costs a request no more disk time than it was going to spend anyway.
-    """
-    key = (id(handler.state), eid)
-    lock = _METADATA_WRITE_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _METADATA_WRITE_LOCKS[key] = lock
-    return lock
-
-
 async def _write_experiment_metadata(handler, eid, mutate):
     """Apply one metadata change to ``eid``'s env; return it and whether it is new.
 
@@ -1679,10 +1660,10 @@ async def _write_experiment_metadata(handler, eid, mutate):
     rules are the part of the record a retry cannot simply send again: see
     :func:`_restore_alert_state` for what is put back, when it is not, and
     why it is only them. The whole of it, from the read to the saved file,
-    runs under :func:`_metadata_write_lock`, so writes to one environment
+    runs under :func:`metadata_write_lock`, so writes to one environment
     commit or roll back one at a time.
     """
-    async with _metadata_write_lock(handler, eid):
+    async with metadata_write_lock(handler, eid):
         is_new_env = eid not in handler.state
         await ensure_env_present(handler, eid)
         env = handler.state.get(eid)
@@ -1716,10 +1697,17 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         # Until this save succeeds the change can still be rolled back, so any
         # other save of this env made meanwhile -- the autosave, a manual save,
-        # a full save_all -- writes the metadata as it was before it, which is
+        # a full save_all -- copies the metadata as it was before it, which is
         # what a failed save puts back. This save's own copy is taken as it is
         # queued, before the rewind is registered, so it alone carries the
         # change.
+        #
+        # Those copies are written after this one, by the same single worker.
+        # So once this write succeeds, and before the worker starts the next,
+        # ``commit`` puts the change into each of them: they neither write the
+        # old rules over the new ones nor need a further save to repair it.
+        settling = threading.Lock()
+        committed = False
         rewound = []
 
         def rewind(copied, source=None):
@@ -1727,21 +1715,31 @@ async def _write_experiment_metadata(handler, eid, mutate):
             # same id meanwhile has rules of its own, not these.
             if source is not None and source is not env:
                 return
-            rewound.append(True)
-            blob, metrics = metadata_before
-            if not isinstance(blob, dict):
-                copied.pop(METADATA_KEY, None)
-                return
-            restored = copy_json_data(blob)
-            if metrics is not None:
-                restored["metrics"] = copy_json_data(metrics)
-            # the rules are folded in place, so the blob's own list already
-            # holds this request's change
-            restored["alerts"] = copy_json_data(alerts_before)
-            copied[METADATA_KEY] = restored
+            with settling:
+                if committed:
+                    return
+                rewound.append((copied, copied.get(METADATA_KEY)))
+                blob, metrics = metadata_before
+                if not isinstance(blob, dict):
+                    copied.pop(METADATA_KEY, None)
+                    return
+                restored = copy_json_data(blob)
+                if metrics is not None:
+                    restored["metrics"] = copy_json_data(metrics)
+                # the rules are folded in place, so the blob's own list already
+                # holds this request's change
+                restored["alerts"] = copy_json_data(alerts_before)
+                copied[METADATA_KEY] = restored
+
+        def commit():
+            nonlocal committed
+            with settling:
+                committed = True
+                for copied, changed in rewound:
+                    copied[METADATA_KEY] = changed
 
         provisional = getattr(handler, "provisional_metadata", None)
-        saving = save_env_off_loop(handler, eid)
+        saving = save_env_off_loop(handler, eid, on_saved=commit)
         if provisional is not None:
             provisional[eid] = rewind
         try:
@@ -1753,28 +1751,6 @@ async def _write_experiment_metadata(handler, eid, mutate):
         finally:
             if provisional is not None and provisional.get(eid) is rewind:
                 del provisional[eid]
-
-        # A save that left the change out was queued while this one was in
-        # flight, so the single storage worker may have written it after this
-        # one and put the old rules back on disk. Write the env once more, now
-        # that the change is committed, rather than leaving it to an autosave
-        # that may be turned off; the worker runs it after anything queued
-        # before it.
-        if rewound and handler.state.get(eid) is env:
-            try:
-                await save_env_off_loop(handler, eid)
-            except Exception:
-                # The overlapping save was queued after this one's, so it was
-                # written after it, and disk now holds the rules from before
-                # this change. Answering 200 would report a change disk does
-                # not hold, and with autosave off nothing would write it
-                # later. Take the change back out of the live env too, so it
-                # matches disk, and fail the request the way a failed first
-                # save does, for its sender to retry.
-                _restore_alert_state(env, alerts_before, alerts_after)
-                _restore_metadata(env, metadata_after, metadata_before)
-                handler.mark_dirty(eid)
-                raise
         return experiment, is_new_env
 
 
@@ -2575,7 +2551,7 @@ class AlertsHandler(BaseHandler):
         waits its turn behind it and answers only with rules that committed.
         With nothing in flight the lock is free and costs nothing.
         """
-        async with _metadata_write_lock(handler, eid):
+        async with metadata_write_lock(handler, eid):
             experiment = await _read_one_experiment(handler, eid)
         alerts = [] if experiment is None else experiment.get_alerts()
         handler.write_json(AlertsHandler._as_list(alerts))

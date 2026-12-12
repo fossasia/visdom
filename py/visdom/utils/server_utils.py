@@ -14,6 +14,7 @@ At the moment, this just inherited all of the floating functions
 in the previous server.py class.
 """
 
+import asyncio
 import contextlib
 import functools
 import hashlib
@@ -23,6 +24,7 @@ import logging
 import os
 import errno
 import time
+import weakref
 from collections import OrderedDict
 
 import tornado.escape
@@ -316,6 +318,33 @@ def snapshot_env(env):
     return copy_json_data(dict(env))
 
 
+# One lock per environment for the metadata writes, keyed by the state mapping
+# the environment lives in (each workspace has its own) and the env id. Held
+# weakly, so an environment nobody is writing to costs no entry here.
+_METADATA_WRITE_LOCKS = weakref.WeakValueDictionary()
+
+
+def metadata_write_lock(handler, eid):
+    """The lock serialising ``eid``'s metadata writes, from fold to saved file.
+
+    Without it, a second request can fold its change into the record while the
+    first one's save is still off the loop. If the first save then fails there
+    is no rollback that is right for both: restoring the first request's
+    snapshot would erase the second request's answered change, and declining to
+    restore would leave the first request's failed rule live, or its spent
+    firing unrecoverable. Holding the lock across the save means the second
+    request folds only once the first has either committed or been rolled back.
+    The storage worker already writes one environment at a time, so the wait
+    costs a request no more disk time than it was going to spend anyway.
+    """
+    key = (id(handler.state), eid)
+    lock = _METADATA_WRITE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _METADATA_WRITE_LOCKS[key] = lock
+    return lock
+
+
 def rewind_provisional(provisional, eid, copied, source=None):
     """Take an uncommitted metadata change of ``eid`` back out of ``copied``.
 
@@ -426,8 +455,19 @@ def _covered_dirty_counts(handler, eids):
     return {eid: dirty[eid] for eid in eids if eid in dirty}
 
 
-def save_env_off_loop(handler, eid):
-    """Persist one env off the loop, or ``None`` when there is nothing to write."""
+def _save_env_then(on_saved, save_env, eid, snapshot):
+    """Write one env, then run ``on_saved`` before the worker's next task."""
+    written = save_env(eid, snapshot)
+    on_saved()
+    return written
+
+
+def save_env_off_loop(handler, eid, on_saved=None):
+    """Persist one env off the loop, or ``None`` when there is nothing to write.
+
+    ``on_saved`` runs on the storage worker once the write has succeeded, ahead
+    of every write queued behind this one.
+    """
     env = handler.state[eid]
     snapshot = snapshot_env(env)
     if snapshot is None:
@@ -437,7 +477,10 @@ def save_env_off_loop(handler, eid):
     )
     release = _hold_unsaved(handler, [eid])
     covered = _covered_dirty_counts(handler, [eid])
-    future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    write = handler.storage.save_env
+    if on_saved is not None:
+        write = functools.partial(_save_env_then, on_saved, write)
+    future = run_on_storage_executor(handler, write, eid, snapshot)
     future.add_done_callback(release)
     if covered:
         handler.track_saved_changes(future, covered)
