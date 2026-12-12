@@ -1324,3 +1324,163 @@ def test_plotlyplot_forwards_a_pathlike_save_path(
             )
         )
     assert recorded == {"filepath": save_path, "kwargs": {"width": 320}}
+
+
+# ------------------------------------------------------------------- gif ----
+
+
+def _decode_gif_payload(sent):
+    src = content(sent)["src"]
+    assert src.startswith("data:image/gif;base64,")
+    raw = base64.b64decode(src.split(",", 1)[1])
+    return Image.open(io.BytesIO(raw))
+
+
+def test_gif_encodes_tensor_as_animated_gif_data_uri(capture_send):
+    frames = np.zeros((3, 4, 5, 3), dtype=np.uint8)
+    frames[1, :, :, 0] = 255
+    sent = capture_send(lambda v: v.gif(tensor=frames))
+    assert sent["endpoint"] == "events"
+    assert sent["payload"]["data"][0]["type"] == "image"
+    assert sent["payload"]["opts"]["width"] == 5
+    assert sent["payload"]["opts"]["height"] == 4
+    with _decode_gif_payload(sent) as im:
+        assert im.format == "GIF"
+        assert im.n_frames == 3
+        assert im.size == (5, 4)
+        assert im.info["duration"] == 100
+        assert im.info["loop"] == 0
+
+
+@pytest.mark.parametrize("nchannels", [1, 3, 4])
+def test_gif_supports_lx_cx_hx_w_and_channels(capture_send, nchannels):
+    frames = np.full((2, nchannels, 6, 7), 128, dtype=np.uint8)
+    frames[1] = 200
+    sent = capture_send(lambda v: v.gif(tensor=frames, dim="LxCxHxW"))
+    with _decode_gif_payload(sent) as im:
+        assert im.n_frames == 2
+        assert im.size == (7, 6)
+
+
+def test_gif_scales_float_tensor_and_does_not_mutate_opts(capture_send):
+    frames = np.ones((2, 3, 4, 3), dtype=np.float32)
+    frames[1] = 0.0
+    caller_opts = {"fps": 20, "loop": 2, "caption": "anim"}
+    sent = capture_send(lambda v: v.gif(tensor=frames, opts=caller_opts))
+    assert caller_opts == {"fps": 20, "loop": 2, "caption": "anim"}
+    assert content(sent)["caption"] == "anim"
+    with _decode_gif_payload(sent) as im:
+        assert im.n_frames == 2
+        assert im.info["duration"] == 50
+        assert im.info["loop"] == 2
+        assert np.array(im.convert("RGB")).mean() > 200
+
+
+def test_gif_reads_giffile_and_pathlike(capture_send, tmp_path):
+    path = tmp_path / "sample.gif"
+    buf = io.BytesIO()
+    f1 = Image.new("RGB", (8, 6), color=(255, 0, 0))
+    f2 = Image.new("RGB", (8, 6), color=(0, 255, 0))
+    f1.save(buf, format="GIF", save_all=True, append_images=[f2], duration=80, loop=0)
+    raw = buf.getvalue()
+    path.write_bytes(raw)
+
+    sent_str = capture_send(lambda v: v.gif(giffile=str(path)))
+    sent_path = capture_send(lambda v: v.gif(giffile=path))
+    assert sent_str["payload"]["opts"]["width"] == 8
+    assert sent_str["payload"]["opts"]["height"] == 6
+    assert content(sent_str)["src"] == "data:image/gif;base64," + base64.b64encode(
+        raw
+    ).decode("utf-8")
+    assert content(sent_path)["src"] == content(sent_str)["src"]
+
+
+def test_gif_store_history_switches_pane_type(capture_send):
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    sent = capture_send(lambda v: v.gif(tensor=frames, opts={"store_history": True}))
+    assert sent["payload"]["data"][0]["type"] == "image_history"
+
+
+def test_gif_rejects_unsupported_channels(offline_client):
+    frames = np.zeros((2, 4, 4, 2), dtype=np.uint8)
+    with pytest.raises(ValueError, match="Unsupported number of image channels: 2"):
+        offline_client.gif(tensor=frames)
+
+
+@requires_assertions
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({}, "should specify gif tensor or file"),
+        (dict(tensor=np.zeros((2, 4, 4))), "gif should be in 4D tensor"),
+        (dict(tensor=np.zeros((0, 4, 4, 3))), "at least one frame"),
+        (
+            dict(tensor=np.zeros((2, 4, 4, 3)), dim="XYZ"),
+            "dimension argument should be LxHxWxC or LxCxHxW",
+        ),
+        (
+            dict(tensor=np.zeros((2, 4, 4, 3)), opts={"fps": 0}),
+            "fps should be positive",
+        ),
+    ],
+)
+def test_gif_rejects_malformed_input(offline_client, kwargs, message):
+    with pytest.raises(AssertionError, match=message):
+        offline_client.gif(**kwargs)
+
+
+def test_gif_rejects_invalid_or_non_gif_file(offline_client, tmp_path):
+    bad_file = tmp_path / "corrupt.gif"
+    bad_file.write_bytes(b"not a gif at all")
+    with pytest.raises(Exception):
+        offline_client.gif(giffile=bad_file)
+
+    png_file = tmp_path / "not_a_gif.png"
+    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(png_file, format="PNG")
+    with pytest.raises(ValueError, match="Expected a GIF file"):
+        offline_client.gif(giffile=png_file)
+
+
+def test_gif_converts_integer_and_bool_frames(capture_send):
+    int_frames = np.array(
+        [[[[300, -5, 10]] * 3] * 2, [[[10, 20, 30]] * 3] * 2], dtype=np.int64
+    )
+    sent_int = capture_send(lambda v: v.gif(tensor=int_frames))
+    with _decode_gif_payload(sent_int) as im:
+        assert im.n_frames == 2
+        im.seek(0)
+        assert im.convert("RGB").getpixel((0, 0)) == (255, 0, 10)
+        im.seek(1)
+        assert im.convert("RGB").getpixel((0, 0)) == (10, 20, 30)
+
+    bool_frames = np.zeros((2, 2, 3, 1), dtype=np.bool_)
+    bool_frames[1] = True
+    sent_bool = capture_send(lambda v: v.gif(tensor=bool_frames))
+    with _decode_gif_payload(sent_bool) as im:
+        assert im.n_frames == 2
+        im.seek(0)
+        assert im.convert("L").getpixel((0, 0)) == 0
+        im.seek(1)
+        assert im.convert("L").getpixel((0, 0)) == 255
+
+
+def test_gif_loop_false_omits_repeat_and_duration_quantizes(capture_send):
+    frames = np.zeros((2, 3, 4, 3), dtype=np.uint8)
+    frames[1] = 255
+
+    sent_no_loop = capture_send(
+        lambda v: v.gif(tensor=frames, opts={"loop": False, "duration": 17})
+    )
+    with _decode_gif_payload(sent_no_loop) as im:
+        assert "loop" not in im.info
+        assert im.info["duration"] == 20
+
+    sent_sub_10 = capture_send(lambda v: v.gif(tensor=frames, opts={"duration": 3}))
+    with _decode_gif_payload(sent_sub_10) as im:
+        assert im.info["duration"] == 10
+
+
+def test_async_visdom_exposes_gif_in_proxied():
+    from visdom.async_client import _PROXIED
+
+    assert "gif" in _PROXIED

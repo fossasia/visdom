@@ -2871,6 +2871,62 @@ class Visdom(object):
             )
         return win
 
+    @staticmethod
+    def _float_to_uint8(img, normalize=False):
+        if np.issubdtype(img.dtype, np.floating):
+            finite_range = _finite_range(img, as_float=False)
+            if finite_range is not None:
+                img_min, img_max = finite_range
+            else:
+                img_min, img_max = 0.0, 0.0
+            if normalize:
+                if img_max > img_min:
+                    with np.errstate(over="ignore"):
+                        span = img_max - img_min
+                    if span > np.finfo(img.dtype).max.item():
+                        scale = max(abs(img_min), abs(img_max))
+                        img = img / scale
+                        img_min, img_max = img_min / scale, img_max / scale
+                        span = img_max - img_min
+                    img = (img - img_min) / span * 255.0
+                else:
+                    img = np.zeros_like(img)
+            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
+                img = img * 255.0
+            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
+                img = (img + 1.0) / 2.0 * 255.0
+            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
+            img = np.uint8(np.clip(img, 0, 255))
+        return img
+
+    def _send_image_payload(self, b64encoded, image_type, win, env, opts):
+        data = [
+            {
+                "content": {
+                    "src": "data:image/" + image_type + ";base64," + b64encoded,
+                    "caption": opts.get("caption"),
+                },
+                "type": "image_history" if opts.get("store_history") else "image",
+            }
+        ]
+
+        msg = {
+            "data": data,
+            "win": win,
+            "eid": env,
+            "opts": opts,
+        }
+        endpoint = "events"
+        if opts.get("store_history") and win is not None:
+            if self.use_preflight_checks:
+                if self.win_exists(win, env):
+                    endpoint = "update"
+            else:
+                msg["append"] = True
+                endpoint = "update"
+
+        return self._send(msg, endpoint=endpoint)
+
     @pytorch_wrap
     def image(self, img, win=None, env=None, opts=None):
         """
@@ -2894,30 +2950,7 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
-        if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img, as_float=False)
-            if finite_range is not None:
-                img_min, img_max = finite_range
-            else:
-                img_min, img_max = 0.0, 0.0
-            if opts.get("normalize", False):
-                if img_max > img_min:
-                    with np.errstate(over="ignore"):
-                        span = img_max - img_min
-                    if span > np.finfo(img.dtype).max.item():
-                        scale = max(abs(img_min), abs(img_max))
-                        img = img / scale
-                        img_min, img_max = img_min / scale, img_max / scale
-                        span = img_max - img_min
-                    img = (img - img_min) / span * 255.0
-                else:
-                    img = np.zeros_like(img)
-            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
-                img = img * 255.0
-            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
-                img = (img + 1.0) / 2.0 * 255.0
-            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
-            img = np.uint8(np.clip(img, 0, 255))
+        img = self._float_to_uint8(img, normalize=opts.get("normalize", False))
 
         # extract dimensions and process formats
         if img.ndim == 2:
@@ -2962,33 +2995,7 @@ class Visdom(object):
         im.save(buf, format=image_type.upper(), **imsave_args)
 
         b64encoded = b64.b64encode(buf.getvalue()).decode("utf-8")
-
-        data = [
-            {
-                "content": {
-                    "src": "data:image/" + image_type + ";base64," + b64encoded,
-                    "caption": opts.get("caption"),
-                },
-                "type": "image_history" if opts.get("store_history") else "image",
-            }
-        ]
-
-        msg = {
-            "data": data,
-            "win": win,
-            "eid": env,
-            "opts": opts,
-        }
-        endpoint = "events"
-        if opts.get("store_history") and win is not None:
-            if self.use_preflight_checks:
-                if self.win_exists(win, env):
-                    endpoint = "update"
-            else:
-                msg["append"] = True
-                endpoint = "update"
-
-        return self._send(msg, endpoint=endpoint)
+        return self._send_image_payload(b64encoded, image_type, win, env, opts)
 
     def image_select(self, win, selected, env=None):
         """
@@ -3446,6 +3453,120 @@ class Visdom(object):
         if opts.get("caption"):
             videodata += "<p>%s</p>" % html.escape(str(opts["caption"]))
         return self.text(text=videodata, win=win, env=env, opts=opts)
+
+    @pytorch_wrap
+    def gif(
+        self,
+        tensor=None,
+        dim="LxHxWxC",
+        giffile=None,
+        win=None,
+        env=None,
+        opts=None,
+    ):
+        """
+        This function displays an animated GIF. It takes as input the filename
+        or `pathlib.Path` (`os.PathLike` supported) of an existing GIF via
+        `giffile`, or a 4D `LxHxWxC` or `LxCxHxW` `tensor` containing the frames
+        in RGB/RGBA/grayscale order, as specified by `dim`.
+
+        The following `opts` are supported:
+
+        - `opts.fps`: frames per second when encoding a tensor (`number` > 0; default = `10`)
+        - `opts.duration`: per-frame duration in milliseconds, overriding `fps` when encoding a tensor (`integer` > 0)
+        - `opts.loop`: number of loops when encoding a tensor (`integer` >= 0, `0` loops forever; `boolean` also accepted; default = `0`)
+        - `opts.normalize`: min-max scale float tensor to [0, 255] (`boolean`; default = `False`)
+        - `opts.caption`: caption below the GIF (`string`; optional)
+        - `opts.store_history`: append to image history pane (`boolean`)
+        """
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+        assert (
+            tensor is not None or giffile is not None
+        ), "should specify gif tensor or file"
+
+        if tensor is None:
+            giffile = os.fsdecode(giffile)
+            bytestr = loadfile(giffile)
+            with Image.open(BytesIO(bytestr)) as im:
+                if im.format != "GIF":
+                    raise ValueError(
+                        f"Expected a GIF file, got {im.format or 'unknown format'}"
+                    )
+                opts["width"] = opts.get("width", im.size[0])
+                opts["height"] = opts.get("height", im.size[1])
+        else:
+            assert tensor.ndim == 4, "gif should be in 4D tensor"
+            assert tensor.shape[0] > 0, "gif tensor must contain at least one frame"
+            assert (
+                dim == "LxHxWxC" or dim == "LxCxHxW"
+            ), "dimension argument should be LxHxWxC or LxCxHxW"
+            if dim == "LxCxHxW":
+                tensor = tensor.transpose([0, 2, 3, 1])
+
+            nchannels = tensor.shape[-1]
+            if nchannels not in (1, 3, 4):
+                raise ValueError(
+                    f"Unsupported number of image channels: {nchannels}. "
+                    "Only 1 (grayscale), 3 (RGB), or 4 (RGBA) channels are supported."
+                )
+
+            tensor = self._float_to_uint8(
+                tensor, normalize=opts.get("normalize", False)
+            )
+            if tensor.dtype == np.bool_:
+                tensor = tensor.astype(np.uint8) * 255
+            elif np.issubdtype(tensor.dtype, np.integer) and tensor.dtype != np.uint8:
+                tensor = np.uint8(np.clip(tensor, 0, 255))
+            elif tensor.dtype != np.uint8:
+                raise TypeError(
+                    f"Unsupported tensor dtype for gif: {tensor.dtype}. "
+                    "Expected uint8, integer, bool, or float."
+                )
+            opts["width"] = opts.get("width", tensor.shape[2])
+            opts["height"] = opts.get("height", tensor.shape[1])
+
+            mode = {1: "L", 3: "RGB", 4: "RGBA"}[nchannels]
+            frames = [
+                Image.fromarray(
+                    tensor[i, :, :, 0] if nchannels == 1 else tensor[i],
+                    mode=mode,
+                )
+                for i in range(tensor.shape[0])
+            ]
+
+            if "duration" in opts and opts["duration"] is not None:
+                duration_ms = float(opts["duration"])
+                assert duration_ms > 0, "duration should be positive"
+            else:
+                fps = opts.get("fps", 10)
+                assert fps > 0, "fps should be positive"
+                duration_ms = 1000.0 / fps
+            duration = max(10, int(round(duration_ms / 10.0)) * 10)
+
+            loop_opt = opts.get("loop", 0)
+            if isinstance(loop_opt, bool):
+                loop = 0 if loop_opt else None
+            else:
+                loop = int(loop_opt)
+                assert loop >= 0, "loop count should be >= 0"
+
+            save_kwargs = {
+                "format": "GIF",
+                "save_all": True,
+                "append_images": frames[1:],
+                "duration": duration,
+            }
+            if loop is not None:
+                save_kwargs["loop"] = loop
+
+            buf = BytesIO()
+            frames[0].save(buf, **save_kwargs)
+            bytestr = buf.getvalue()
+
+        b64encoded = b64.b64encode(bytestr).decode("utf-8")
+        return self._send_image_payload(b64encoded, "gif", win, env, opts)
 
     def update_window_opts(self, win, opts, env=None):
         """
