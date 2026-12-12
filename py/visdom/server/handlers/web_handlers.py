@@ -1692,7 +1692,8 @@ async def _write_experiment_metadata(handler, eid, mutate):
         alerts_after = _alert_state_of(env)
         metadata_after = env.get(METADATA_KEY)
 
-        if eid not in handler.state:
+        filed_here = eid not in handler.state
+        if filed_here:
             handler.state[eid] = env
 
         # Until this save succeeds the change can still be rolled back, so any
@@ -1709,12 +1710,16 @@ async def _write_experiment_metadata(handler, eid, mutate):
         settling = threading.Lock()
         committed = False
         rewound = []
+        # Whether anything else changed this env while the save was in flight.
+        edited = False
 
         def rewind(copied, source=None):
+            nonlocal edited
             # Only a copy of this env: one a fork or a reload filed under the
             # same id meanwhile has rules of its own, not these.
             if source is not None and source is not env:
                 return
+            edited = edited or eid in handler.dirty_envs
             with settling:
                 if committed:
                     return
@@ -1738,6 +1743,23 @@ async def _write_experiment_metadata(handler, eid, mutate):
                 for copied, changed in rewound:
                     copied[METADATA_KEY] = changed
 
+        def drop_unused_env():
+            """Remove an env only this failed request filed, and any file of it."""
+            if (
+                not filed_here
+                or handler.state.get(eid) is not env
+                or env.get("jsons")
+                or env.get("reload")
+                or edited
+                # One mark is this save's own: a write that fails marks its env dirty.
+                or handler.dirty_envs.get(eid, 0) > 1
+            ):
+                return
+            handler.state.pop(eid, None)
+            if rewound:
+                # Queued behind the overlapping save, so it removes the empty file that wrote.
+                delete_env_off_loop(handler, eid, keep_undo=True)
+
         provisional = getattr(handler, "provisional_metadata", None)
         saving = save_env_off_loop(handler, eid, on_saved=commit)
         if provisional is not None:
@@ -1747,6 +1769,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
         except Exception:
             _restore_alert_state(env, alerts_before, alerts_after)
             _restore_metadata(env, metadata_after, metadata_before)
+            drop_unused_env()
             raise
         finally:
             if provisional is not None and provisional.get(eid) is rewind:

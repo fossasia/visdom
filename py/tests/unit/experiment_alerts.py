@@ -29,6 +29,7 @@ import sys
 
 import pytest
 
+from visdom.data_model import JSONStore
 from visdom.data_model.base import DataStore
 from visdom.experiments import ExperimentStore
 from visdom.experiments.alerts import (
@@ -1111,6 +1112,33 @@ class TestStoreEvaluation:
 
         assert [event.value for event in fired] == [2.5]
         assert env["experiment"]["alerts"][0]["fire_count"] == 1
+
+    @pytest.mark.parametrize("live", [False, True], ids=["from-disk", "live-env"])
+    def test_a_failed_write_and_its_retry_report_one_event(
+        self, tmp_path, monkeypatch, live
+    ):
+        datastore = JSONStore(str(tmp_path))
+        env = {"jsons": {}, "reload": {}}
+        provider = (lambda _eid: env) if live else None
+        store = ExperimentStore(datastore, env_provider=provider)
+        store.set_alert("run-7", build_alert("loss", "> 2.0"))
+
+        def refuse(_eid, _env):
+            raise OSError("no space left on device")
+
+        fired = []
+        with monkeypatch.context() as broken:
+            broken.setattr(datastore, "save_env", refuse)
+            with pytest.raises(OSError):
+                store.log_metrics("run-7", {"loss": 2.5}, fired=fired)
+        assert fired == []
+
+        store.log_metrics("run-7", {"loss": 2.5}, fired=fired)
+
+        assert [event.value for event in fired] == [2.5]
+        stored = ExperimentStore(JSONStore(str(tmp_path))).get_experiment("run-7")
+        assert stored.alerts[0].fire_count == 1
+        assert [metric.value for metric in stored.metrics] == [2.5]
 
     def test_a_rule_can_be_set_before_the_run_logs_anything(self):
         env = {"jsons": {}, "reload": {}}

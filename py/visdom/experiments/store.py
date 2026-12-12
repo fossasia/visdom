@@ -249,12 +249,25 @@ class ExperimentStore:
         return experiment
 
     def _write(self, env_id, env, experiment):
-        """Attach ``experiment`` to ``env`` and persist it; return the experiment."""
+        """Attach ``experiment`` to ``env`` and persist it; return the experiment.
+
+        A failed save puts the previous blob back, so a live env does not keep
+        an advanced streak that a retry would read as already fired.
+        """
+        had_metadata = METADATA_KEY in env
+        previous = env.get(METADATA_KEY)
         env[METADATA_KEY] = experiment.to_dict()
-        if self.persist is None:
-            self.datastore.save_env(env_id, env)
-        else:
-            self.persist(env_id, env)
+        try:
+            if self.persist is None:
+                self.datastore.save_env(env_id, env)
+            else:
+                self.persist(env_id, env)
+        except BaseException:
+            if had_metadata:
+                env[METADATA_KEY] = previous
+            else:
+                del env[METADATA_KEY]
+            raise
         return experiment
 
     @staticmethod
@@ -361,9 +374,11 @@ class ExperimentStore:
         for key, value in items:
             experiment.add_metric(key, value, step)
         events = alert_rules.evaluate(experiment, items, step)
+        # Handed over only once the write succeeds, so a retry cannot report a firing twice.
+        written = self._write(env_id, env, experiment)
         if fired is not None:
             fired.extend(events)
-        return self._write(env_id, env, experiment)
+        return written
 
     def update_tags(self, env_id, tags, append=False, env_data=None):
         """Replace or append organizational tags for ``env_id``.

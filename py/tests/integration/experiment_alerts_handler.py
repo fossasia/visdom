@@ -20,6 +20,7 @@ environment, with the state behind it written to disk.
 import asyncio
 import contextlib
 import json
+import os
 import threading
 from unittest import mock
 
@@ -770,8 +771,9 @@ class TestAWriteThatFails(AlertsTestCase):
         Each arrival is the request's race id and what it reached. A metadata
         write, a read of the rules and a copy of an environment ask for that
         environment's metadata ``"lock"``; a save, of one environment or of
-        several, has taken its ``"snapshot"``. Elapsed time says none of that,
-        so :meth:`race_a_failing_save` waits on these instead.
+        several, has taken its ``"snapshot"``; a window has been filed or its
+        close recorded, an ``"edit"``. Elapsed time says none of that, so
+        :meth:`race_a_failing_save` waits on these instead.
         """
         arrivals = self.arrivals
 
@@ -787,20 +789,28 @@ class TestAWriteThatFails(AlertsTestCase):
 
             return lock
 
-        def announced_save(real):
-            def save(handler, *args, **kwargs):
+        def announced_call(real, label):
+            def call(handler, *args, **kwargs):
                 # the snapshot is taken when the save is queued, so by the
                 # time this returns it has been
                 queued = real(handler, *args, **kwargs)
-                arrive(handler, "snapshot")
+                arrive(handler, label)
                 return queued
 
-            return save
+            return call
+
+        def announced_save(real):
+            return announced_call(real, "snapshot")
+
+        def announced_edit(real):
+            return announced_call(real, "edit")
 
         for module, name, announced in [
             (web_handlers, "metadata_write_lock", announced_lock),
             (web_handlers, "save_env_off_loop", announced_save),
             (web_handlers, "save_envs_off_loop", announced_save),
+            (web_handlers, "register_window", announced_edit),
+            (web_handlers, "push_deleted_many_off_loop", announced_edit),
             (socket_handlers, "metadata_write_lock", announced_lock),
         ]:
             patcher = mock.patch.object(module, name, announced(getattr(module, name)))
@@ -1238,6 +1248,62 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(saved.code, 200)
         self.assertEqual(self.live_alerts(), ["loss"])
         self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
+
+    def env_file_exists(self, eid="main"):
+        """Whether ``eid`` has a file on disk, once the worker has caught up."""
+        path = os.path.join(self.env_path, "{0}.json".format(eid))
+        self.io_loop.run_sync(
+            lambda: web_handlers.run_on_storage_executor(self._app, lambda: None)
+        )
+        return os.path.exists(path)
+
+    def test_a_manual_save_during_a_failed_first_set_leaves_no_empty_env(self):
+        # The set is the env's first write, so the manual save meanwhile
+        # wrote it with nothing in it. Once the set fails, nothing asked for
+        # that env, and it must not come back empty on the next start.
+        # Not main, which the server files at startup.
+        failed, saved = self.race_a_failing_save(
+            (
+                "/experiments/alerts",
+                {
+                    "action": "set",
+                    "eid": "fresh",
+                    "alert": {"metric": "loss", "condition": "> 2.0"},
+                },
+            ),
+            ("/save", {"data": ["fresh"]}),
+        )
+
+        self.assertEqual(failed.code, 500)
+        self.assertEqual(saved.code, 200)
+        self.assertNotIn("fresh", self._app.state)
+        self.assertFalse(self.env_file_exists("fresh"))
+
+    def test_a_failed_first_set_keeps_an_env_that_was_used_meanwhile(self):
+        # A window opened and closed while the set was in flight leaves the
+        # env as empty as the set found it, but with a close to undo. Taking
+        # the env back out would take that with it.
+        pane = {"type": "text", "content": "kept"}
+        failed, *others = self.race_a_failing_save(
+            (
+                "/experiments/alerts",
+                {
+                    "action": "set",
+                    "eid": "fresh",
+                    "alert": {"metric": "loss", "condition": "> 2.0"},
+                },
+            ),
+            ("/events", {"eid": "fresh", "win": "w", "data": [pane], "opts": {}}),
+            ("/close", {"eid": "fresh", "win": "w"}),
+            ("/save", {"data": ["fresh"]}),
+        )
+
+        self.assertEqual(failed.code, 500)
+        self.assertEqual([response.code for response in others], [200, 200, 200])
+        self.assertIn("fresh", self._app.state)
+        self.assertEqual(self.live_alerts("fresh"), [])
+        self.assertTrue(self.env_file_exists("fresh"))
+        self.assertEqual(len(self.spy.load_undo("fresh")), 1)
 
     def test_a_failed_manual_save_leaves_the_set_it_overlapped_saved(self):
         # The set is on disk by the time the manual save behind it fails, so

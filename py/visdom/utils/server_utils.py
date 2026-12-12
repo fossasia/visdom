@@ -609,7 +609,7 @@ def env_is_deleting(handler, eid):
     return eid in handler.deleting_envs
 
 
-def delete_env_off_loop(handler, eid):
+def delete_env_off_loop(handler, eid, keep_undo=False):
     """Remove one env from disk off the loop, behind any write already queued.
 
     Deleting here on the loop is what let a deleted environment come back: an
@@ -623,10 +623,14 @@ def delete_env_off_loop(handler, eid):
     The undo stack goes with it, on the worker rather than on the loop, for the
     same reason: a close or an undo already on its way to disk would otherwise
     save the stack back after a clear that ran here, leaving a deleted env's
-    undo history behind for whoever next takes its name.
+    undo history behind for whoever next takes its name. ``keep_undo`` is for a
+    caller that only withdraws a file, not an env somebody deleted.
     """
     _note_env_deleting(handler, eid)
-    future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
+    if keep_undo:
+        future = run_on_storage_executor(handler, handler.storage.delete_env, eid)
+    else:
+        future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
 
     def _settle(done):
         _note_env_deleted(handler, eid)
