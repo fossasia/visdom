@@ -49,6 +49,7 @@ from visdom import (
     _EventHandler,
     _ExperimentQueryReply,
     _ExperimentReply,
+    _ImageInput,
     _LineUpdate,
     _OptOps,
     _OptPath,
@@ -363,14 +364,18 @@ class AsyncVisdom:
         save_kwargs: Optional[Mapping[Text, Any]] = ...,
     ) -> _SendReturn: ...
     async def image(
-        self, img: Tensor, win: _OptStr = ..., env: _OptStr = ..., opts: _OptOps = ...
+        self,
+        img: _ImageInput,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
     ) -> _SendReturn: ...
     async def image_select(
         self, win: Text, selected: int, env: _OptStr = ...
     ) -> _SendReturn: ...
     async def image_heatmap(
         self,
-        img: Tensor,
+        img: _ImageInput,
         heatmap: Tensor,
         win: _OptStr = ...,
         env: _OptStr = ...,
@@ -381,7 +386,7 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def images(
         self,
-        tensor: Tensor,
+        tensor: Union[_ImageInput, List[_ImageInput]],
         nrow: int = ...,
         padding: int = ...,
         win: _OptStr = ...,

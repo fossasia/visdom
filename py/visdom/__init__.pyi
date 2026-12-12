@@ -23,6 +23,8 @@ from typing import (
     Union,
 )
 
+from PIL.Image import Image as _PILImage
+
 ### Type aliases for commonly-used types.
 # For optional 'options' parameters.
 # The options parameters can be strongly-typed with the proposed TypedDict type once that is incorporated into the standard.
@@ -58,6 +60,9 @@ _ExperimentQueryReply = Optional[_ExperimentReply]
 # Tensor = Union[torch.Tensor, numpy.ndarray, List]
 # For now, we fall back to 'Any'.
 Tensor = Any
+
+# An image as image(), image_heatmap() and images() take it.
+_ImageInput = Union[Tensor, _PILImage]
 
 # The return type of 'Visdom._send', which is turn is also the return type of most of the the plotting commands.
 # It technically can return a union of several different types, but in normal usage,
@@ -267,14 +272,18 @@ class Visdom:
         save_kwargs: Optional[Mapping[Text, Any]] = ...,
     ) -> _SendReturn: ...
     def image(
-        self, img: Tensor, win: _OptStr = ..., env: _OptStr = ..., opts: _OptOps = ...
+        self,
+        img: _ImageInput,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
     ) -> _SendReturn: ...
     def image_select(
         self, win: Text, selected: int, env: _OptStr = ...
     ) -> _SendReturn: ...
     def image_heatmap(
         self,
-        img: Tensor,
+        img: _ImageInput,
         heatmap: Tensor,
         win: _OptStr = ...,
         env: _OptStr = ...,
@@ -285,7 +294,7 @@ class Visdom:
     ) -> _SendReturn: ...
     def images(
         self,
-        tensor: Tensor,
+        tensor: Union[_ImageInput, List[_ImageInput]],
         nrow: int = ...,
         padding: int = ...,
         win: _OptStr = ...,
