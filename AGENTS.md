@@ -48,6 +48,10 @@ Version `0.3.1` · Python >= 3.12 · Apache 2.0
 
 ## PR Checklist
 
+- Before opening a PR, follow the [PR self-review workflow](.github/skills/pr-self-review/SKILL.md).
+  Check the three-PR review limit and open only ready-for-review changes. Name the coding
+  and review tools used in the short review comment on the PR.
+
 - Branch from `dev` and open PRs against `dev`. Add `pytest` tests in `py/tests/` for Python code and Playwright tests for frontend behavior
 - New test file: put it in `py/tests/unit/` or `py/tests/integration/`, and give it the matching
   `pytestmark` — CI runs `-m unit` as a gate, so an unmarked file is in neither job
