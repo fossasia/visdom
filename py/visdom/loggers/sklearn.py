@@ -59,6 +59,9 @@ class VisdomSklearnLogger:
     estimator replaces its panes instead of opening new ones. Distinct
     estimator objects always get their own panes.
 
+    Fold fits dispatched by sklearn's cross-validation helpers are not
+    logged individually, including when joblib uses its threading backend.
+
     Usage::
 
         from visdom.loggers import VisdomSklearnLogger
@@ -70,6 +73,7 @@ class VisdomSklearnLogger:
     """
 
     active = None
+    _cv_local = threading.local()
 
     def __init__(self, viz=None, env=None):
         if viz is None:
@@ -114,8 +118,80 @@ class VisdomSklearnLogger:
         cls.active = instance
         for cv_cls in (GridSearchCV, RandomizedSearchCV):
             instance._patch(cv_cls, is_cv=True)
+        instance._patch_cv_helpers()
         for _name, est_cls in all_estimators():
             instance._patch(est_cls, is_cv=False)
+
+    def _patch_cv_helpers(self):
+        """Suppress per-fold logging inside sklearn's shared CV worker."""
+
+        def wrap(original):
+            visdom_cls = self.__class__
+
+            @functools.wraps(original)
+            def patched(*args, **kwargs):
+                depth = getattr(visdom_cls._cv_local, "depth", 0)
+                visdom_cls._cv_local.depth = depth + 1
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    visdom_cls._cv_local.depth = depth
+
+            return patched
+
+        try:
+            from sklearn.model_selection import _search, _validation
+        except ImportError:
+            return
+        workers = [
+            (_validation, "_fit_and_score"),
+            (_validation, "_fit_and_predict"),
+            (_validation, "_permutation_test_score"),
+            (_search, "_fit_and_score"),
+        ]
+        for module, name in workers:
+            original = getattr(module, name, None)
+            if original is None:
+                continue
+            patched = getattr(original, "_visdom_patched_wrapper", None)
+            if patched is None:
+                patched = wrap(original)
+                original._visdom_patched_wrapper = patched
+                patched._visdom_patched_wrapper = patched
+            setattr(module, name, patched)
+        self._patch_parallel_tasks()
+
+    def _patch_parallel_tasks(self):
+        """Carry CV suppression with tasks created by sklearn's delayed helper."""
+        try:
+            from sklearn.utils.parallel import _FuncWrapper
+        except ImportError:
+            return
+        if getattr(_FuncWrapper.__call__, "_visdom_cv_patched", False):
+            return
+        original_init = _FuncWrapper.__init__
+        original_call = _FuncWrapper.__call__
+        visdom_cls = self.__class__
+
+        @functools.wraps(original_init)
+        def init(task, *args, **kwargs):
+            original_init(task, *args, **kwargs)
+            task._visdom_cv_depth = getattr(visdom_cls._cv_local, "depth", 0)
+
+        @functools.wraps(original_call)
+        def call(task, *args, **kwargs):
+            previous = getattr(visdom_cls._cv_local, "depth", 0)
+            visdom_cls._cv_local.depth = max(
+                previous, getattr(task, "_visdom_cv_depth", 0)
+            )
+            try:
+                return original_call(task, *args, **kwargs)
+            finally:
+                visdom_cls._cv_local.depth = previous
+
+        call._visdom_cv_patched = True
+        _FuncWrapper.__init__ = init
+        _FuncWrapper.__call__ = call
 
     @staticmethod
     def _fit_signature(original):
@@ -169,7 +245,7 @@ class VisdomSklearnLogger:
         @functools.wraps(original)
         def patched_fit(self_est, *args, **kwargs):
             logger = visdom_cls.active
-            if logger is None:
+            if logger is None or getattr(visdom_cls._cv_local, "depth", 0):
                 return original(self_est, *args, **kwargs)
             logger._depth += 1
             t0 = time.time()
