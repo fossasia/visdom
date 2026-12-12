@@ -1126,6 +1126,47 @@ def test_video_defaults_to_a_passive_player(capture_send, tmp_path):
     assert sent["payload"]["opts"]["autoplay"] is False
 
 
+@pytest.mark.parametrize("fps", [None, "ignored", 0, False, float("inf"), 3e-10, 12.5])
+def test_video_file_ignores_fps_without_pyav(capture_send, tmp_path, fps):
+    path = tmp_path / "clip.mp4"
+    original = b"\x00\x00\x00\x18ftypmp42\x00\xff\x80video bytes"
+    path.write_bytes(original)
+    opts = {"fps": fps, "title": 123}
+    with patch.dict(sys.modules, {"av": None}):
+        sent = capture_send(lambda v: v.video(videofile=path, opts=opts))
+    encoded = content(sent).split("data:video/mp4;base64,", 1)[1].split('"', 1)[0]
+    assert base64.b64decode(encoded) == original
+    assert path.read_bytes() == original
+    metadata = json.loads(json.dumps(sent["payload"]))["opts"]
+    assert metadata == {"fps": 25, "loop": False, "autoplay": False, "title": "123"}
+    assert opts == {"fps": fps, "title": 123}
+
+
+def test_video_tensor_takes_precedence_over_file(capture_send, offline_client):
+    tensor = np.zeros((2, 16, 16, 3), dtype=np.uint8)
+    opts = {"fps": None}
+    with patch.object(
+        offline_client, "_encode", return_value=(b"encoded", "mp4")
+    ) as encode:
+        sent = capture_send(
+            lambda v: v.video(tensor=tensor, videofile="missing.mp4", opts=opts)
+        )
+    assert encode.call_args.args[0] is tensor
+    assert encode.call_args.args[1] == 25
+    assert sent["payload"]["opts"]["fps"] == 25
+    assert base64.b64encode(b"encoded").decode("ascii") in content(sent)
+    assert opts == {"fps": None}
+
+
+def test_video_tensor_with_file_still_rejects_invalid_fps(offline_client):
+    with pytest.raises(AssertionError, match="fps should be a number"):
+        offline_client.video(
+            tensor=np.zeros((2, 16, 16, 3), dtype=np.uint8),
+            videofile="missing.mp4",
+            opts={"fps": "invalid"},
+        )
+
+
 def test_video_turns_the_playback_opts_into_tag_flags(capture_send, tmp_path):
     path = tmp_path / "clip.mp4"
     path.write_bytes(b"x")
