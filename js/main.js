@@ -951,6 +951,9 @@ const App = () => {
   };
 
   const onLayoutDelete = (layoutName) => {
+    if (layoutName === DEFAULT_LAYOUT) {
+      return;
+    }
     // Deletes the selected view, pushes to server
     let layoutLists = storeMeta.layoutLists;
     let layoutKeys = Array.from(layoutLists.get(selection.envIDs[0]).keys());

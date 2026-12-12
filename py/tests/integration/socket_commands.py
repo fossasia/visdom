@@ -26,6 +26,7 @@ race a thread pool.
 
 import asyncio
 import json
+import sys
 from unittest import mock
 
 import pytest
@@ -466,6 +467,56 @@ def test_save_layouts_without_data_is_a_noop(env):
     send(sub, cmd="save_layouts")
 
     assert env.layouts == before
+
+
+def test_save_layouts_preserves_default_current_layout(env):
+    sub = open_sub(env)
+    initial = json.dumps(
+        {
+            "main": {
+                "current": {"win_1": [0, 20, 20]},
+                "saved_view": {"win_1": [0, 10, 10]},
+            }
+        }
+    )
+    send(sub, cmd="save_layouts", data=initial)
+
+    # Simulate a stale client submitting a snapshot without "current"
+    stale_snapshot = json.dumps({"main": {"saved_view": {"win_1": [0, 10, 10]}}})
+    send(sub, cmd="save_layouts", data=stale_snapshot)
+
+    expected = {
+        "main": {
+            "current": {"win_1": [0, 20, 20]},
+            "saved_view": {"win_1": [0, 10, 10]},
+        }
+    }
+    assert json.loads(env.layouts) == expected
+    assert json.loads(env.storage.load_layouts()) == expected
+    assert json.loads(last(sub, "layout_update")["data"]) == expected
+
+
+def test_save_layouts_without_previous_current_does_not_insert_empty_layout(env):
+    sub = open_sub(env)
+    payload = json.dumps({"main": {"wide": {"win_1": [0, 10, 10]}}})
+
+    send(sub, cmd="save_layouts", data=payload)
+
+    assert env.layouts == payload
+    assert env.storage.load_layouts() == payload
+    assert last(sub, "layout_update")["data"] == payload
+
+
+def test_save_layouts_deeply_nested_json_does_not_raise_recursion_error(env):
+    sub = open_sub(env)
+    depth = sys.getrecursionlimit() + 50
+    deep_payload = '{"a":' * depth + "{}" + "}" * depth
+
+    send(sub, cmd="save_layouts", data=deep_payload)
+
+    assert env.layouts == deep_payload
+    assert env.storage.load_layouts() == deep_payload
+    assert last(sub, "layout_update")["data"] == deep_payload
 
 
 # -- layout_item_update ------------------------------------------------------
