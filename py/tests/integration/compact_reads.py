@@ -271,6 +271,18 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
             status=400,
         )
 
+    def test_inspects_a_legacy_pane_without_opening_its_workspace(self):
+        manager = self._app.workspace_env_manager
+        manager.workspace_storage("ws-a").save_env(
+            "charts", {"jsons": {"legacy": "unstructured pane"}, "reload": {}}
+        )
+        request = {"view": "summary", "eid": "charts", "win": "legacy"}
+        result = self.read("/env_state", request)
+        assert result["win"] == "legacy" and result["type"] is None
+        assert result["traces"] == []
+        self.read("/env_state", {**request, "trace_index": 0}, status=404)
+        assert manager.loaded_space("ws-a") is None
+
     def test_limits_and_errors_on_the_wire(self):
         storage = self._app.workspace_env_manager.workspace_storage("ws-a")
         store = ExperimentStore(storage)

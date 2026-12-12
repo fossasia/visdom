@@ -13,6 +13,8 @@ Use `VISDOM_MCP_URL` for the complete base URL, defaulting to `http://localhost:
 
 The reader shares the existing HTTP login and session rules, including certificate verification. It skips the normal `Visdom()` startup call to `/env/<eid>`, which can create an environment. Partial or mixed credentials are a configuration error. Require HTTPS for credentials outside loopback, reject redirects and preserve an authorization failure from the configured workspace. [Hosted setup](https://github.com/fossasia/visdom-dev/blob/main/TESTER_QUICKSTART.md)
 
+Standalone cookie login sends the same SHA-256 password digest as the browser and Python clients. The digest itself is a login credential. The server derives its stored verifier from that digest with salted PBKDF2-HMAC-SHA256.
+
 ## Tools
 
 | Tool | Input and result |
@@ -44,7 +46,7 @@ Each search page reads the current workspace. Adding or removing a matching run,
 
 ## Load and release checks
 
-Search still visits every saved environment in the chosen workspace. Compact output saves serialization and bandwidth. A named comparison only loads its selected runs. Use the existing workspace store and storage worker for file or history scans. Read unsaved pane state through the existing window-loading path.
+Search still visits every saved environment in the chosen workspace. Compact output saves serialization and bandwidth. A named comparison only loads its selected runs. After updating live experiment metadata, the write handler queues its save on the single storage worker before yielding. A compact search, comparison or history request queued behind a successful save sees the updated metadata. Dashboard inspection also reads unsaved panes from memory.
 
 A local run of `python example/benchmarks/read_requests.py` used 100 saved experiments with 1,000 observations each. Each figure below gives the full response followed by the compact response. CPU is median server time per request over three warmed batches. Peak memory is the highest resident size of a fresh server process for each measurement.
 
