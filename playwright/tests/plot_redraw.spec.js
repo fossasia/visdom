@@ -261,3 +261,72 @@ test('a live rolling trace keeps its newest samples', async ({
   await page.reload();
   await expect.poll(xs).toEqual([3, 4, 5]);
 });
+
+test('a redraw keeps a zoom unless it changes the axis type', async ({
+  page,
+  request,
+}) => {
+  const eid = 'retyped-' + Date.now();
+  const labels = ['3', '7', '9'];
+  const draw = async (axis) => {
+    const response = await request.post('/events', {
+      data: {
+        eid,
+        win: 'matrix',
+        opts: {},
+        layout: {
+          xaxis: { ...axis },
+          yaxis: { ...axis, autorange: 'reversed' },
+        },
+        data: [
+          {
+            type: 'heatmap',
+            x: labels,
+            y: labels,
+            z: [
+              [1, 0, 0],
+              [0, 2, 0],
+              [0, 0, 3],
+            ],
+          },
+        ],
+      },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const graph = page.locator(plotSelector);
+  const zoom = (range) =>
+    graph.evaluate(
+      (el, range) =>
+        Plotly.relayout(el, { 'xaxis.range': range, 'yaxis.range': range }),
+      range
+    );
+  const axes = () =>
+    graph.evaluate((el) =>
+      [el._fullLayout.xaxis, el._fullLayout.yaxis].map((axis) => ({
+        type: axis.type,
+        range: axis.range.map((end) => Math.round(end * 10) / 10),
+      }))
+    );
+
+  // Plotly reads the labels as numbers when no type is given
+  await draw({});
+  await page.goto('/env/' + eid);
+  await expect.poll(async () => (await axes())[0].type).toBe('linear');
+  await zoom([4, 8]);
+
+  await draw({ type: 'category' });
+  await expect.poll(axes).toEqual([
+    { type: 'category', range: [-0.5, 2.5] },
+    { type: 'category', range: [2.5, -0.5] },
+  ]);
+
+  await zoom([0, 1]);
+  await draw({ type: 'category', title: { text: 'again' } });
+  await expect.poll(() => graph.evaluate((el) => el.data[0].z.length)).toBe(3);
+  await page.waitForTimeout(500);
+  expect(await axes()).toEqual([
+    { type: 'category', range: [0, 1] },
+    { type: 'category', range: [0, 1] },
+  ]);
+});

@@ -1478,3 +1478,52 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
     assert first["x"] == [0.0, 1.0, 2.0]
     assert first["y"] == [0.0, 1.0, 2.0]
     assert second["y"] == [0.0, 2.0, 4.0]
+
+
+def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):
+    sent = capture_send(
+        lambda v: v.confusion_matrix(y_true=[3, 7, 9], y_pred=[3, 9, 9])
+    )
+    layout = sent["payload"]["layout"]
+    assert sent["payload"]["data"][0]["x"] == ["3", "7", "9"]
+    assert layout["xaxis"]["type"] == "category"
+    assert layout["yaxis"]["type"] == "category"
+    # "9" on a category axis is position 9 to an annotation, off the matrix
+    placed = [(note["x"], note["y"]) for note in layout["annotations"]]
+    assert placed == [(x, y) for y in range(3) for x in range(3)]
+
+
+def test_confusion_matrix_keeps_an_explicit_axis_type(capture_send):
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=[[1, 0], [0, 1]], opts={"xtype": "linear"})
+    )
+    assert sent["payload"]["layout"]["xaxis"]["type"] == "linear"
+    assert sent["payload"]["layout"]["yaxis"]["type"] == "category"
+
+
+def test_confusion_matrix_keeps_an_axis_type_given_beside_layoutopts(capture_send):
+    axis = {"tickangle": 45}
+    opts = {
+        "xtype": "linear",
+        "ytype": "linear",
+        "layoutopts": {"plotly": {"xaxis": dict(axis), "yaxis": dict(axis)}},
+    }
+    sent = capture_send(lambda v: v.confusion_matrix(cm=[[1, 0], [0, 1]], opts=opts))
+    for name in ("xaxis", "yaxis"):
+        assert sent["payload"]["layout"][name]["type"] == "linear"
+        assert sent["payload"]["layout"][name]["tickangle"] == 45
+
+
+def test_confusion_matrix_leaves_the_type_of_a_ranged_x_axis_to_plotly(capture_send):
+    # on a category axis the range 3..9 would be positions, past the three cells
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            y_true=[3, 7, 9], y_pred=[3, 9, 9], opts={"xtickmin": 3, "xtickmax": 9}
+        )
+    )
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["range"] == [3, 9]
+    assert "type" not in layout["xaxis"]
+    # and there an annotation is placed by label, like the cell it sits on
+    assert [note["x"] for note in layout["annotations"][:3]] == ["3", "7", "9"]
+    assert layout["yaxis"]["type"] == "category"

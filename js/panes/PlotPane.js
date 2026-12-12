@@ -43,6 +43,16 @@ const smoothingCopy = (trace) => {
   return copy;
 };
 
+// Whether a redraw should keep the axis the user zoomed. A range only means
+// something on the axis type it was made on: 3 to 9 is values on a linear axis
+// and positions on a category one, so a redraw that sets another type wins.
+const keepsZoom = (oldAxis, newAxis) => {
+  if (!oldAxis || oldAxis.autorange !== false) return false;
+  if (!newAxis) return true;
+  if (newAxis.autorange === false) return false;
+  return !newAxis.type || newAxis.type === oldAxis.type;
+};
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -242,19 +252,13 @@ var PlotPane = (props) => {
       }
 
       // Copy user modified zooms
-      let old_x = previousContent.layout.xaxis;
-      let new_x = content.layout.xaxis;
-      let new_range_set = new_x !== undefined && new_x.autorange === false;
-      if (old_x !== undefined && old_x.autorange === false && !new_range_set) {
-        // Take the old x axis layout if changed
-        content.layout.xaxis = old_x;
-      }
-      let old_y = previousContent.layout.yaxis;
-      let new_y = content.layout.yaxis;
-      new_range_set = new_y !== undefined && new_y.autorange === false;
-      if (old_y !== undefined && old_y.autorange === false && !new_range_set) {
-        // Take the old y axis layout if changed
-        content.layout.yaxis = old_y;
+      for (const axis of ['xaxis', 'yaxis']) {
+        const oldAxis = previousContent.layout[axis];
+        const newAxis = content.layout[axis];
+        if (keepsZoom(oldAxis, newAxis)) {
+          // Take the old axis layout if changed
+          content.layout[axis] = oldAxis;
+        }
       }
     }
 
