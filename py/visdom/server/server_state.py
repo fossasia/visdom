@@ -132,6 +132,10 @@ class StateAccessorsMixin:
         return self.server_state.held_envs
 
     @property
+    def metadata_locks(self):
+        return self.server_state.metadata_locks
+
+    @property
     def provisional_metadata(self):
         return self.server_state.provisional_metadata
 

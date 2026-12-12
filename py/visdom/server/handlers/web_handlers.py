@@ -21,6 +21,7 @@ import jsonpatch
 import logging
 import math
 import os
+import threading
 import uuid
 from collections import OrderedDict
 
@@ -42,6 +43,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     ensure_env_present,
     hold_envs,
+    metadata_write_lock,
     check_readonly_message,
     reject_readonly,
     extract_eid,
@@ -1122,14 +1124,21 @@ class ForkEnvHandler(BaseHandler):
         # env it was forked from held. The copy also carries the source env's
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
-        source = await ensure_env_loaded(handler, prev_eid)
-        if source is None:
-            # the source was deleted while it was being read off the worker,
-            # so answer as though it had never been there -- indexing it here
-            # would raise, and forking whatever replaced it is not what was
-            # asked for.
-            raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        #
+        # A metadata change still waiting on its save may yet be rolled back,
+        # and nothing would take it back out of the fork, so the copy waits
+        # its turn behind it.
+        async with metadata_write_lock(handler, prev_eid):
+            source = await ensure_env_loaded(handler, prev_eid)
+            if source is None:
+                # the source was deleted while it was being read off the
+                # worker, so answer as though it had never been there --
+                # indexing it here would raise, and forking whatever replaced
+                # it is not what was asked for.
+                raise tornado.web.HTTPError(
+                    400, reason="env to be forked doesn't exist"
+                )
+            handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
 
@@ -1544,26 +1553,10 @@ async def _write_experiment_metadata(handler, eid, mutate):
     filed under ``state`` and before anything is queued, so a change the store
     rejects leaves behind neither a new environment nor a write.
     """
-    # One writer per environment from the read to the end of its save. A second
-    # write that began while the first waited on its save would be undone by
-    # the first one's rollback, and its save would have reported success for a
-    # change that is then gone from the live env.
-    #
-    # Each entry counts the requests holding or waiting on its lock, and the
-    # last of them to leave drops it, so a request for an env that does not
-    # exist, or one since deleted, leaves nothing behind in the registry.
-    locks = handler.server_state.metadata_locks
-    entry = locks.get(eid)
-    if entry is None:
-        entry = locks[eid] = [asyncio.Lock(), 0]
-    entry[1] += 1
-    try:
-        async with entry[0]:
-            return await _write_experiment_metadata_locked(handler, eid, mutate)
-    finally:
-        entry[1] -= 1
-        if entry[1] == 0 and locks.get(eid) is entry:
-            del locks[eid]
+    # One writer per environment from the read to the end of its save; see
+    # :func:`metadata_write_lock`.
+    async with metadata_write_lock(handler, eid):
+        return await _write_experiment_metadata_locked(handler, eid, mutate)
 
 
 async def _write_experiment_metadata_locked(handler, eid, mutate):
@@ -1601,22 +1594,45 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
 
     # Until this save succeeds the change can still be rolled back, so every
     # other save of this env made meanwhile -- the autosave, a full save_all --
-    # writes the metadata as it was before. The snapshot for this save is taken
+    # copies the metadata as it was before. The snapshot for this save is taken
     # as it is queued, before the rewind is registered, so it alone carries
-    # the change. A save that was rewound may land after this one, so the env
-    # is written again once the change is safe.
+    # the change.
+    #
+    # Those copies are written after this one, by the same single worker. So
+    # once this write succeeds, and before the worker starts the next,
+    # ``commit`` puts the change into each of them: they neither write the old
+    # metadata over the new nor need a further save to repair it.
+    settling = threading.Lock()
+    committed = False
     rewound = []
+    # Whether anything else changed this env while the save was in flight. An
+    # edit stays marked until a save covering it lands, and any such save takes
+    # its copy through ``rewind`` first, so looking there and once more in
+    # ``take_back`` misses none.
+    edited = False
 
     def rewind(copied, source=None):
+        nonlocal edited
         # Only a copy of this env: one a fork or a reload filed under the
         # same id meanwhile has metadata of its own, not this.
         if source is not None and source is not env:
             return
-        rewound.append(True)
-        if had_metadata:
-            copied[METADATA_KEY] = copy_json_data(previous_metadata)
-        else:
-            copied.pop(METADATA_KEY, None)
+        edited = edited or eid in handler.dirty_envs
+        with settling:
+            if committed:
+                return
+            rewound.append((copied, copied.get(METADATA_KEY)))
+            if had_metadata:
+                copied[METADATA_KEY] = copy_json_data(previous_metadata)
+            else:
+                copied.pop(METADATA_KEY, None)
+
+    def commit():
+        nonlocal committed
+        with settling:
+            committed = True
+            for copied, changed in rewound:
+                copied[METADATA_KEY] = changed
 
     def take_back():
         """Put the env back as it was before this request changed it."""
@@ -1624,23 +1640,29 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
             env[METADATA_KEY] = previous_metadata
         else:
             env.pop(METADATA_KEY, None)
-        # Only an env this request filed and nothing else has put a window in.
+        # Only an env this request filed and nothing else has used since. One
+        # whose only window was opened and closed again is empty too, but that
+        # window can still be brought back, so it is not this request's to drop.
+        # One mark is this save's own: a write that fails marks its env dirty.
         if (
             filed_here
             and handler.state.get(eid) is env
             and not env.get("jsons")
             and not env.get("reload")
+            and not edited
+            and handler.dirty_envs.get(eid, 0) <= 1
         ):
             handler.state.pop(eid, None)
             if rewound:
                 # A save made meanwhile wrote this env without the change, as
                 # an empty file nothing else asked for. Left there, it comes
                 # back as an empty env on the next start. The delete is queued
-                # behind that save, so it removes what the save wrote.
-                delete_env_off_loop(handler, eid)
+                # behind that save, so it removes what the save wrote, and
+                # nothing but that: the undo history is not from this request.
+                delete_env_off_loop(handler, eid, keep_undo=True)
 
     provisional = handler.server_state.provisional_metadata
-    saving = save_env_off_loop(handler, eid)
+    saving = save_env_off_loop(handler, eid, on_saved=commit)
     provisional[eid] = rewind
     try:
         await saving
@@ -1650,24 +1672,6 @@ async def _write_experiment_metadata_locked(handler, eid, mutate):
     finally:
         if provisional.get(eid) is rewind:
             del provisional[eid]
-    # A save that left the change out was queued while this one was in
-    # flight, so the single storage worker may have written it after this one
-    # and put the old metadata back on disk. Write the env once more, now that
-    # the change is committed, rather than leaving it to an autosave that may
-    # be turned off; the worker runs it after anything queued before it.
-    if rewound and handler.state.get(eid) is env:
-        try:
-            await save_env_off_loop(handler, eid)
-        except Exception:
-            # The overlapping save was queued after this one's, so it was
-            # written after it, and disk now holds the metadata from before
-            # this change. Answering 200 would report a change disk does not
-            # hold, and with autosave off nothing would write it later. Take
-            # the change back out of the live env too, so it matches disk, and
-            # fail the request the way a failed first save does, for its
-            # sender to retry; a firing it made is not dispatched.
-            take_back()
-            raise
     return experiment, is_new_env
 
 
@@ -2475,8 +2479,13 @@ class AlertsHandler(BaseHandler):
 
     @staticmethod
     async def _write_alerts(handler, eid):
-        """Answer with ``eid``'s rules, reading no environment it need not."""
-        experiment = await _read_one_experiment(handler, eid)
+        """Answer with ``eid``'s rules, reading no environment it need not.
+
+        A write still waiting on its save may yet be rolled back, so the read
+        waits its turn behind it and answers only with rules that committed.
+        """
+        async with metadata_write_lock(handler, eid):
+            experiment = await _read_one_experiment(handler, eid)
         alerts = [] if experiment is None else experiment.get_alerts()
         handler.write_json(AlertsHandler._as_list(alerts))
 
@@ -2554,6 +2563,14 @@ class AlertsHandler(BaseHandler):
             )
             return
 
+        # Checked before ``extract_eid``, which escapes the value and would
+        # raise on anything without ``strip``, answering with a 500 rather
+        # than saying what was wrong with the request.
+        if args.get("eid") is not None and not isinstance(args.get("eid"), str):
+            AlertsHandler._refuse(
+                handler, 400, "'eid' must be a string naming an environment"
+            )
+            return
         eid = extract_eid(args)
 
         if action == "get":
@@ -2589,7 +2606,14 @@ class AlertsHandler(BaseHandler):
             metric, condition = target
 
             def mutate(store):
-                return store.clear_alerts(eid, metric, condition)
+                # ``None`` is how a mutation says it changed nothing, so a
+                # clear that matched no rule queues no write of the whole
+                # environment. Counted, as clearing only ever removes.
+                before = len(store.get_alerts(eid))
+                experiment = store.clear_alerts(eid, metric, condition)
+                if len(experiment.get_alerts()) == before:
+                    return None
+                return experiment
 
         try:
             # A rule shares the environment file with the experiment it watches
@@ -2609,6 +2633,11 @@ class AlertsHandler(BaseHandler):
             return
         except (TypeError, ValueError) as error:
             AlertsHandler._refuse(handler, 400, error)
+            return
+
+        if experiment is None:
+            # A clear that matched nothing: the rules are as they were.
+            await AlertsHandler._write_alerts(handler, eid)
             return
 
         handler.mark_dirty(eid)

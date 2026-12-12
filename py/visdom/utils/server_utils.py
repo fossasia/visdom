@@ -14,6 +14,7 @@ At the moment, this just inherited all of the floating functions
 in the previous server.py class.
 """
 
+import asyncio
 import contextlib
 import functools
 import hashlib
@@ -315,6 +316,36 @@ def snapshot_env(env):
     return copy_json_data(dict(env))
 
 
+@contextlib.asynccontextmanager
+async def metadata_write_lock(handler, eid):
+    """Hold ``eid``'s metadata from the read of a change to the end of its save.
+
+    A second write that began while the first waited on its save would be undone
+    by the first one's rollback, and its save would have reported success for a
+    change that is then gone from the live env. A read or a copy made in that
+    time would carry a change that may yet be refused, so those take it too.
+
+    Each entry counts the requests holding or waiting on its lock, and the last
+    of them to leave drops it, so a request for an env that does not exist, or
+    one since deleted, leaves nothing behind in the registry.
+    """
+    locks = getattr(handler, "metadata_locks", None)
+    if locks is None:
+        yield
+        return
+    entry = locks.get(eid)
+    if entry is None:
+        entry = locks[eid] = [asyncio.Lock(), 0]
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if entry[1] == 0 and locks.get(eid) is entry:
+            del locks[eid]
+
+
 def rewind_provisional(provisional, eid, copied, source=None):
     """Put ``eid``'s last persisted metadata back into ``copied``.
 
@@ -423,8 +454,19 @@ def _covered_dirty_counts(handler, eids):
     return {eid: dirty[eid] for eid in eids if eid in dirty}
 
 
-def save_env_off_loop(handler, eid):
-    """Persist one env off the loop, or ``None`` when there is nothing to write."""
+def _save_env_then(on_saved, save_env, eid, snapshot):
+    """Write one env, then run ``on_saved`` before the worker's next task."""
+    written = save_env(eid, snapshot)
+    on_saved()
+    return written
+
+
+def save_env_off_loop(handler, eid, on_saved=None):
+    """Persist one env off the loop, or ``None`` when there is nothing to write.
+
+    ``on_saved`` runs on the storage worker once the write has succeeded, ahead
+    of every write queued behind this one.
+    """
     env = handler.state[eid]
     snapshot = snapshot_env(env)
     if snapshot is None:
@@ -434,7 +476,10 @@ def save_env_off_loop(handler, eid):
     )
     release = _hold_unsaved(handler, [eid])
     covered = _covered_dirty_counts(handler, [eid])
-    future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    write = handler.storage.save_env
+    if on_saved is not None:
+        write = functools.partial(_save_env_then, on_saved, write)
+    future = run_on_storage_executor(handler, write, eid, snapshot)
     future.add_done_callback(release)
     if covered:
         handler.track_saved_changes(future, covered)
@@ -563,7 +608,7 @@ def env_is_deleting(handler, eid):
     return eid in handler.deleting_envs
 
 
-def delete_env_off_loop(handler, eid):
+def delete_env_off_loop(handler, eid, keep_undo=False):
     """Remove one env from disk off the loop, behind any write already queued.
 
     Deleting here on the loop is what let a deleted environment come back: an
@@ -577,10 +622,14 @@ def delete_env_off_loop(handler, eid):
     The undo stack goes with it, on the worker rather than on the loop, for the
     same reason: a close or an undo already on its way to disk would otherwise
     save the stack back after a clear that ran here, leaving a deleted env's
-    undo history behind for whoever next takes its name.
+    undo history behind for whoever next takes its name. ``keep_undo`` is for a
+    caller that only withdraws a file, not an env somebody deleted.
     """
     _note_env_deleting(handler, eid)
-    future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
+    if keep_undo:
+        future = run_on_storage_executor(handler, handler.storage.delete_env, eid)
+    else:
+        future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
 
     def _settle(done):
         _note_env_deleted(handler, eid)

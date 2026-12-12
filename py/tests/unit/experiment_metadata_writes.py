@@ -32,6 +32,8 @@ def make_handler(path):
     server_state = SimpleNamespace(metadata_locks={}, provisional_metadata={})
     handler = SimpleNamespace(
         server_state=server_state,
+        metadata_locks=server_state.metadata_locks,
+        dirty_envs={},
         state={"main": {"jsons": {}, "reload": {}}},
         storage=JSONStore(str(path)),
         marked=[],
@@ -60,7 +62,7 @@ def test_a_later_write_waits_for_an_earlier_save_to_finish(monkeypatch, tmp_path
     async def ensure(_handler, _eid):
         return None
 
-    async def save(_handler, _eid):
+    async def save(_handler, _eid, on_saved):
         nonlocal release
         seen.append(handler.state["main"].get(METADATA_KEY))
         if len(seen) == 1:
@@ -104,7 +106,7 @@ def test_a_lock_is_dropped_once_no_request_holds_it(monkeypatch, tmp_path):
     async def ensure(_handler, _eid):
         return None
 
-    async def save(_handler, _eid):
+    async def save(_handler, _eid, on_saved):
         return None
 
     def missing(_store):
@@ -127,7 +129,7 @@ def full_save_during(monkeypatch, handler, outcome):
     async def ensure(_handler, _eid):
         return None
 
-    async def save(_handler, _eid):
+    async def save(_handler, _eid, on_saved):
         snapshot = snapshot_state(
             handler.state, handler.server_state.provisional_metadata
         )
@@ -136,6 +138,7 @@ def full_save_during(monkeypatch, handler, outcome):
             taken.update(snapshot)
             if outcome is not None:
                 raise outcome
+        on_saved()
 
     monkeypatch.setattr(web_handlers, "ensure_env_present", ensure)
     monkeypatch.setattr(web_handlers, "save_env_off_loop", save)
@@ -162,7 +165,7 @@ def test_a_full_save_during_a_metadata_save_keeps_the_old_metadata(
     assert handler.server_state.provisional_metadata == {}
 
 
-def test_a_metadata_save_that_succeeds_is_queued_again_after_a_rewound_one(
+def test_a_metadata_save_that_succeeds_is_carried_by_a_full_save_behind_it(
     monkeypatch, tmp_path
 ):
     handler = make_handler(tmp_path)
@@ -170,12 +173,12 @@ def test_a_metadata_save_that_succeeds_is_queued_again_after_a_rewound_one(
 
     run(web_handlers._write_experiment_metadata(handler, "main", setter(handler, "A")))
 
-    assert taken["main"][METADATA_KEY] == "before"
+    # The copy was taken without "A", while its save could still fail. It is
+    # written after that save, so once "A" is committed the copy carries it
+    # too, and "A" needs no second write of its own.
+    assert handler.saved == ["before"]
+    assert taken["main"][METADATA_KEY] == "A"
     assert handler.state["main"][METADATA_KEY] == "A"
-    # The save that left "A" out may have landed after the one that wrote it,
-    # so the env is written once more with the committed metadata -- without
-    # relying on an autosave, which may be off.
-    assert handler.saved == ["before", "A"]
     assert handler.marked == []
     assert handler.server_state.provisional_metadata == {}
 
