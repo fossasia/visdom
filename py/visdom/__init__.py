@@ -32,7 +32,7 @@ import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
 import numbers
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote, unquote, urlparse, urlunparse
 import logging
 import warnings
 import time
@@ -1189,16 +1189,25 @@ class _NotebookEmbed:
         )
 
 
+_SOCKS_PROXY_SCHEMES = frozenset({"socks4", "socks4a", "socks5", "socks5h"})
+
+
 def _parse_proxy_url(proxy_url):
-    """Extract ``(host, port)`` from a proxy URL or ``host:port`` string."""
+    """Extract ``(host, port, auth, proxy_type)`` from a proxy URL or ``host:port``."""
     if not isinstance(proxy_url, str):
-        return None, None
+        return None, None, None, None
     proxy_url = proxy_url.strip()
     if not proxy_url:
-        return None, None
-    candidate = proxy_url if "://" in proxy_url else "http://{}".format(proxy_url)
+        return None, None, None, None
+    has_scheme = "://" in proxy_url
+    candidate = proxy_url if has_scheme else "http://{}".format(proxy_url)
     parsed = urlparse(candidate)
-    return parsed.hostname, parsed.port
+    auth = None
+    if parsed.username is not None or parsed.password is not None:
+        auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
+    scheme = parsed.scheme.lower()
+    proxy_type = scheme if has_scheme and scheme in _SOCKS_PROXY_SCHEMES else None
+    return parsed.hostname, parsed.port, auth, proxy_type
 
 
 class Visdom(object):
@@ -1280,13 +1289,26 @@ class Visdom(object):
         self._last_post_time = time.time()
         self.session_idle_timeout = session_idle_timeout
         self.session_idle_check_interval = session_idle_check_interval
-        self.proxies = proxies
+        self.proxies = (
+            {
+                k: v.strip()
+                for k, v in proxies.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+            if proxies is not None
+            else None
+        )
         self.http_proxy_host = None
         self.http_proxy_port = None
-        if proxies is not None and "http" in proxies:
-            self.http_proxy_host, self.http_proxy_port = _parse_proxy_url(
-                proxies["http"]
-            )
+        self.http_proxy_auth = None
+        self.http_proxy_type = None
+        if self.proxies and "http" in self.proxies:
+            (
+                self.http_proxy_host,
+                self.http_proxy_port,
+                self.http_proxy_auth,
+                self.http_proxy_type,
+            ) = _parse_proxy_url(self.proxies["http"])
 
         if http_proxy_host is not None or http_proxy_port is not None:
             warnings.warn(
@@ -1566,6 +1588,10 @@ class Visdom(object):
                     "http_proxy_host": self.http_proxy_host,
                     "http_proxy_port": self.http_proxy_port,
                 }
+                if getattr(self, "http_proxy_auth", None) is not None:
+                    connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
+                if getattr(self, "http_proxy_type", None) is not None:
+                    connect_kwargs["proxy_type"] = self.http_proxy_type
                 if ws_scheme == "wss":
                     if isinstance(self.ssl_verify, str):
                         connect_kwargs["sslopt"] = {
