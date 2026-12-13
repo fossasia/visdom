@@ -1,8 +1,9 @@
 #!/bin/sh
 
 mkdir -p py/visdom/static/js
-wget "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/es5/tex-mml-svg.js" -O py/visdom/static/js/mathjax-tex-mml-svg.js
-wget https://cdn.rawgit.com/plotly/plotly.js/master/dist/plotly.min.js -O py/visdom/static/js/plotly-plotly.min.js
+mkdir -p py/visdom/static/js/mathjax/3.2.2/es5
+wget "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/es5/tex-mml-svg.js" -O py/visdom/static/js/mathjax/3.2.2/es5/tex-mml-svg.js
+wget https://unpkg.com/plotly.js@3.7.0/dist/plotly.min.js -O py/visdom/static/js/plotly-plotly.min.js
 wget https://unpkg.com/sjcl@1.0.7/sjcl.js -O py/visdom/static/js/sjcl.js
 wget https://d3js.org/d3.v3.min.js -O py/visdom/static/js/d3.v3.min.js
 wget https://d3js.org/d3-selection-multi.v1.js -O py/visdom/static/js/d3-selection-multi.v1.js
