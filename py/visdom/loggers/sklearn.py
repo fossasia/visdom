@@ -5,6 +5,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import datetime
 import functools
 import html
@@ -199,6 +200,7 @@ class VisdomSklearnLogger:
                 # Joblib may consume later batches on a callback thread.
                 for task, args, kwargs in iterable:
                     if isinstance(task, _FuncWrapper):
+                        task = copy.copy(task)
                         task._visdom_cv_depth = max(
                             depth, getattr(task, "_visdom_cv_depth", 0)
                         )

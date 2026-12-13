@@ -916,6 +916,34 @@ def test_nested_parallel_cv_fits_are_suppressed(n_estimators, monkeypatch):
         log.assert_called_once()
 
 
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_reused_parallel_task_logs_after_cv(n_jobs, monkeypatch):
+    from sklearn.utils.parallel import Parallel, delayed
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Est(LogisticRegression):
+        pass
+
+    logger._patch(Est, is_cv=False)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    task = delayed(Est().fit)(X, y)
+
+    def scorer(estimator, X_test, y_test):
+        Parallel(n_jobs=n_jobs)([task])
+        return estimator.score(X_test, y_test)
+
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            cross_val_score(Est(), X, y, cv=3, scoring=scorer, n_jobs=1)
+            log.assert_not_called()
+            Parallel(n_jobs=n_jobs)([task])
+        log.assert_called_once()
+
+
 def test_parallel_task_suppression_is_scoped_and_restored(monkeypatch):
     from sklearn.utils.parallel import Parallel, delayed
 
