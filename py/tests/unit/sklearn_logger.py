@@ -826,6 +826,40 @@ def test_cv_helpers_suppress_folds(helper, kwargs, n_jobs, monkeypatch):
         log.assert_called_once()
 
 
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_incremental_learning_curve_suppresses_folds(n_jobs, monkeypatch):
+    from sklearn.neural_network import _multilayer_perceptron
+    from sklearn.preprocessing import LabelBinarizer
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Labels(LabelBinarizer):
+        pass
+
+    logger._patch(Labels, is_cv=False)
+    monkeypatch.setattr(_multilayer_perceptron, "LabelBinarizer", Labels)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            sizes, train_scores, test_scores = learning_curve(
+                MLPClassifier(hidden_layer_sizes=(2,), random_state=0),
+                X,
+                y,
+                cv=3,
+                train_sizes=[0.5, 1.0],
+                exploit_incremental_learning=True,
+                n_jobs=n_jobs,
+            )
+        np.testing.assert_array_equal(sizes, [8, 16])
+        assert train_scores.shape == test_scores.shape == (2, 3)
+        log.assert_not_called()
+        Labels().fit(y)
+        log.assert_called_once()
+
+
 def test_cv_suppression_survives_logger_replacement_and_exception(monkeypatch):
     from sklearn.model_selection import _validation
 
@@ -858,7 +892,8 @@ def test_cv_suppression_survives_logger_replacement_and_exception(monkeypatch):
     assert getattr(VisdomSklearnLogger._cv_local, "depth", 0) == 0
 
 
-def test_nested_parallel_cv_fits_are_suppressed(monkeypatch):
+@pytest.mark.parametrize("n_estimators", [2, 12])
+def test_nested_parallel_cv_fits_are_suppressed(n_estimators, monkeypatch):
     from sklearn.ensemble import VotingClassifier
 
     logger = _logger()
@@ -871,7 +906,7 @@ def test_nested_parallel_cv_fits_are_suppressed(monkeypatch):
     logger._patch(Est, is_cv=False)
     X = np.arange(48, dtype=float).reshape(24, 2)
     y = np.array([0, 1] * 12)
-    voting = VotingClassifier([("a", Est()), ("b", Est())], n_jobs=2)
+    voting = VotingClassifier([(str(i), Est()) for i in range(n_estimators)], n_jobs=2)
     with patch.object(logger, "_log_plain") as log:
         with parallel_backend("threading"):
             scores = cross_val_score(voting, X, y, cv=3, n_jobs=1)

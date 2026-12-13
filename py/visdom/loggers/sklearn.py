@@ -147,6 +147,7 @@ class VisdomSklearnLogger:
             (_validation, "_fit_and_score"),
             (_validation, "_fit_and_predict"),
             (_validation, "_permutation_test_score"),
+            (_validation, "_incremental_fit_estimator"),
             (_search, "_fit_and_score"),
         ]
         for module, name in workers:
@@ -164,13 +165,14 @@ class VisdomSklearnLogger:
     def _patch_parallel_tasks(self):
         """Carry CV suppression with tasks created by sklearn's delayed helper."""
         try:
-            from sklearn.utils.parallel import _FuncWrapper
+            from sklearn.utils.parallel import Parallel, _FuncWrapper
         except ImportError:
             return
         if getattr(_FuncWrapper.__call__, "_visdom_cv_patched", False):
             return
         original_init = _FuncWrapper.__init__
         original_call = _FuncWrapper.__call__
+        original_parallel_call = Parallel.__call__
         visdom_cls = self.__class__
 
         @functools.wraps(original_init)
@@ -189,9 +191,25 @@ class VisdomSklearnLogger:
             finally:
                 visdom_cls._cv_local.depth = previous
 
+        @functools.wraps(original_parallel_call)
+        def parallel_call(parallel, iterable):
+            depth = getattr(visdom_cls._cv_local, "depth", 0)
+
+            def tasks():
+                # Joblib may consume later batches on a callback thread.
+                for task, args, kwargs in iterable:
+                    if isinstance(task, _FuncWrapper):
+                        task._visdom_cv_depth = max(
+                            depth, getattr(task, "_visdom_cv_depth", 0)
+                        )
+                    yield task, args, kwargs
+
+            return original_parallel_call(parallel, tasks())
+
         call._visdom_cv_patched = True
         _FuncWrapper.__init__ = init
         _FuncWrapper.__call__ = call
+        Parallel.__call__ = parallel_call
 
     @staticmethod
     def _fit_signature(original):
