@@ -209,3 +209,61 @@ def test_video_preserves_large_frame_durations(capture_send, fps):
     tensor = np.zeros((8, 16, 16, 3), dtype=np.uint8)
     sent = capture_send(lambda client: client.video(tensor=tensor, opts={"fps": fps}))
     assert _encoded_video_rate(sent) == fps
+
+
+@pytest.mark.parametrize("height,width", [(15, 15), (16, 15), (15, 16), (1, 1)])
+def test_video_encodes_frames_with_odd_dimensions(capture_send, height, width):
+    tensor = np.zeros((2, height, width, 3), dtype=np.uint8)
+    tensor[:, -1, :, :] = 255
+    tensor[:, :, -1, :] = 255
+    sent = capture_send(lambda client: client.video(tensor=tensor))
+    html = sent["payload"]["data"][0]["content"]
+    encoded = re.search(r"data:video/mp4;base64,([^\"]+)", html).group(1)
+    with av.open(io.BytesIO(base64.b64decode(encoded))) as container:
+        pixels = next(container.decode(video=0)).to_ndarray(format="rgb24")
+    assert pixels.shape[0] == height + height % 2
+    assert pixels.shape[1] == width + width % 2
+    if height > 1 and width > 1:
+        assert np.max(pixels[: height - 1, : width - 1]) <= 32
+    assert np.min(pixels[-1, -1]) >= 223
+
+
+def test_video_pads_one_frame_at_a_time(capture_send, monkeypatch):
+    padded_shapes = []
+    real_pad = np.pad
+
+    def recording_pad(array, *args, **kwargs):
+        padded_shapes.append(np.shape(array))
+        return real_pad(array, *args, **kwargs)
+
+    monkeypatch.setattr(np, "pad", recording_pad)
+    tensor = np.zeros((3, 15, 15, 3), dtype=np.uint8)
+    capture_send(lambda client: client.video(tensor=tensor))
+    assert padded_shapes == [(15, 15, 3)] * 3
+
+
+@pytest.mark.parametrize("fps", [fractions.Fraction(30000, 1001), 30000 / 1001])
+def test_video_pads_odd_frames_at_fractional_fps(capture_send, fps):
+    expected = fractions.Fraction(30000, 1001)
+    tensor = np.zeros((3, 15, 17, 3), dtype=np.uint8)
+    tensor[:, -1, :, :] = 255
+    tensor[:, :, -1, :] = 255
+    sent = capture_send(lambda client: client.video(tensor=tensor, opts={"fps": fps}))
+    html = sent["payload"]["data"][0]["content"]
+    encoded = re.search(r"data:video/mp4;base64,([^\"]+)", html).group(1)
+    with av.open(io.BytesIO(base64.b64decode(encoded))) as container:
+        assert container.streams.video[0].average_rate == expected
+        frames = list(container.decode(video=0))
+        assert len(frames) == 3
+        for frame in frames:
+            pixels = frame.to_ndarray(format="rgb24")
+            assert pixels.shape == (16, 18, 3)
+            assert np.max(pixels[:-2, :-2]) <= 32
+            assert np.min(pixels[-2:, :]) >= 223
+            assert np.min(pixels[:, -2:]) >= 223
+        timestamps = [frame.pts * frame.time_base for frame in frames]
+        assert (
+            timestamps[1] - timestamps[0]
+            == timestamps[2] - timestamps[1]
+            == 1 / expected
+        )
