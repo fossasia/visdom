@@ -319,6 +319,17 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _json_strings(value):
+    """``value`` with an ndarray turned into a list and bytes decoded to text."""
+    if isndarray(value):
+        value = value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_json_strings(item) for item in value]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def _title2str(opts):
     if opts.get("title") is not None:
         if isnum(opts.get("title")):
@@ -5264,10 +5275,10 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
-        # opts are sent along with the plot, and an ndarray is not JSON serializable.
+        # opts are sent along with the plot, so they have to be JSON serializable too.
         for key in ("labels", "nodecolor", "linkcolor"):
-            if isndarray(opts.get(key)):
-                opts[key] = opts[key].tolist()
+            if opts.get(key) is not None:
+                opts[key] = _json_strings(opts[key])
 
         source = np.asarray(source)
         target = np.asarray(target)
@@ -5313,7 +5324,7 @@ class Visdom(object):
 
         node = {"pad": pad, "thickness": thickness}
         if labels is not None:
-            node["label"] = list(labels)
+            node["label"] = _json_strings(list(labels))
         if opts.get("nodecolor") is not None:
             node["color"] = opts.get("nodecolor")
 
