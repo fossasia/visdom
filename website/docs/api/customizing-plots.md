@@ -39,8 +39,8 @@ The following `opts` are generic in the sense that they are the same for all vis
 | `opts.xtick` | Show ticks on x-axis (`boolean`) |
 | `opts.xtickmin` | First tick on x-axis (`number`) |
 | `opts.xtickmax` | Last tick on x-axis (`number`) |
-| `opts.xtickvals` | Locations of ticks on x-axis (`table` of `number`s) |
-| `opts.xticklabels` | Tick labels on x-axis (`table` of `string`s) |
+| `opts.xtickvals` | Locations of ticks on x-axis (`list` or NumPy array of `number`s) |
+| `opts.xticklabels` | Tick labels on x-axis (`list` or NumPy array of `string`s) |
 | `opts.xtickstep` | Distances between ticks on x-axis (`number`) |
 | `opts.xtickfont` | Font for x-axis labels (dict of [font information](https://plot.ly/javascript/reference/#layout-font)) |
 | `opts.ytype` | Type of y-axis (`'linear'` or `'log'`) |
@@ -48,8 +48,8 @@ The following `opts` are generic in the sense that they are the same for all vis
 | `opts.ytick` | Show ticks on y-axis (`boolean`) |
 | `opts.ytickmin` | First tick on y-axis (`number`) |
 | `opts.ytickmax` | Last tick on y-axis (`number`) |
-| `opts.ytickvals` | Locations of ticks on y-axis (`table` of `number`s) |
-| `opts.yticklabels` | Tick labels on y-axis (`table` of `string`s) |
+| `opts.ytickvals` | Locations of ticks on y-axis (`list` or NumPy array of `number`s) |
+| `opts.yticklabels` | Tick labels on y-axis (`list` or NumPy array of `string`s) |
 | `opts.ytickstep` | Distances between ticks on y-axis (`number`) |
 | `opts.ytickfont` | Font for y-axis labels (dict of [font information](https://plot.ly/javascript/reference/#layout-font)) |
 | `opts.marginleft` | Left margin (in pixels) |

@@ -29,6 +29,7 @@ Several of these functions are unusual enough to trip up a reader:
 import base64
 import binascii
 import builtins
+import json
 import sys
 import tracemalloc
 import types
@@ -53,9 +54,11 @@ from visdom import (
     _normalize_title_strings,
     _opts2layout,
     _scrub_dict,
+    _tick_opts,
     _title2str,
     _to_numpy,
 )
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -1249,3 +1252,113 @@ def test_finite_range_allocates_nothing_without_an_infinity(spelling):
 def test_finite_range_falls_back_to_the_mask_for_an_infinity():
     """The slow path is the only way to get the finite extremes past an inf."""
     assert _finite_range(np.array([-np.inf, 1.0, 4.0, np.inf])) == (1.0, 4.0)
+
+
+# ------------------------------------------------- ndarray tick options ----
+#
+# ``xtickvals``/``xticklabels`` and their y/z twins are sent to the server
+# inside ``opts`` and copied into the layout, so an ndarray there used to make
+# ``json.dumps`` raise "Object of type ndarray is not JSON serializable".
+
+TICK_KEYS = [axis + kind for axis in "xyz" for kind in ("tickvals", "ticklabels")]
+
+
+def test_tick_opts_turns_each_tick_array_into_a_list():
+    out = _tick_opts({key: np.array([1, 2]) for key in TICK_KEYS})
+    for key in TICK_KEYS:
+        assert type(out[key]) is list and out[key] == [1, 2]
+
+
+def test_tick_opts_flattens_a_2d_array():
+    out = _tick_opts({"xtickvals": np.array([[1, 2], [3, 4]])})
+    assert out["xtickvals"] == [1, 2, 3, 4]
+
+
+def test_tick_opts_makes_numpy_scalar_elements_plain_python_values():
+    """``tolist()`` keeps NumPy scalars inside an object array, and bytes
+    labels stay bytes; neither is JSON serializable."""
+    out = _tick_opts(
+        {
+            "xtickvals": np.array([np.float32(0.5), np.int64(3)], dtype=object),
+            "xticklabels": np.array([b"a", b"b"]),
+        }
+    )
+    assert out["xtickvals"] == [0.5, 3]
+    assert [type(v) for v in out["xtickvals"]] == [float, int]
+    assert out["xticklabels"] == ["a", "b"]
+
+
+def test_tick_opts_leaves_the_callers_dict_alone():
+    ticks = np.array([1, 2])
+    opts = {"xtickvals": ticks, "title": "t"}
+    out = _tick_opts(opts)
+    assert out is not opts
+    assert opts == {"xtickvals": ticks, "title": "t"}
+    assert opts["xtickvals"] is ticks
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [{}, {"title": "t"}, {"xtickvals": [1, 2], "yticklabels": ["a", "b"]}],
+    ids=["empty", "no-tick-keys", "lists"],
+)
+def test_tick_opts_passes_lists_and_missing_keys_through(opts):
+    assert _tick_opts(opts) is opts
+
+
+def test_tick_opts_turns_none_into_an_empty_dict():
+    assert _tick_opts(None) == {}
+
+
+TICKS_2D = {
+    "xtickvals": np.array([0, 1, 2]),
+    "xticklabels": np.array(["a", "b", "c"]),
+    "ytickvals": np.array([0.0, 0.5]),
+    "yticklabels": np.array(["lo", "hi"]),
+}
+TICKS_3D = dict(
+    TICKS_2D, ztickvals=np.array([0.0, 1.0]), zticklabels=np.array(["z0", "z1"])
+)
+
+
+@pytest.mark.parametrize(
+    "call, is3d",
+    [
+        (lambda v: v.line(Y=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), False),
+        (
+            lambda v: v.scatter(X=np.array([[0.0, 1.0], [1.0, 2.0]]), opts=TICKS_2D),
+            False,
+        ),
+        (lambda v: v.bar(X=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), False),
+        (lambda v: v.histogram(X=np.array([1.0, 2.0, 2.0]), opts=TICKS_2D), False),
+        (lambda v: v.heatmap(X=np.eye(3), opts=dict(TICKS_2D)), False),
+        (lambda v: v.contour(X=np.eye(3), opts=TICKS_2D), False),
+        (lambda v: v.surf(X=np.eye(3), opts=TICKS_3D), True),
+        (lambda v: v.update_window_opts(win="w", opts=TICKS_2D), False),
+    ],
+    ids=[
+        "line",
+        "scatter",
+        "bar",
+        "histogram",
+        "heatmap",
+        "contour",
+        "surf",
+        "update_window_opts",
+    ],
+)
+def test_plot_methods_send_array_ticks_as_lists(capture_send, call, is3d):
+    payload = capture_send(call)["payload"]
+    json.dumps(payload, cls=NanSafeEncoder)  # what _send does; raised before the fix
+
+    layout = payload["layout"]
+    axes = layout["scene"] if is3d else layout
+    assert axes["xaxis"]["tickvals"] == [0, 1, 2]
+    assert axes["xaxis"]["ticktext"] == ["a", "b", "c"]
+    assert axes["yaxis"]["tickvals"] == [0.0, 0.5]
+    assert axes["yaxis"]["ticktext"] == ["lo", "hi"]
+    if is3d:
+        assert axes["zaxis"]["tickvals"] == [0.0, 1.0]
+        assert axes["zaxis"]["ticktext"] == ["z0", "z1"]
+    assert payload["opts"]["xtickvals"] == [0, 1, 2]
+    assert type(payload["opts"]["xtickvals"]) is list
