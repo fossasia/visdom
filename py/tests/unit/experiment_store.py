@@ -482,7 +482,7 @@ def test_delete_experiment_uses_persist_hook(store):
     experiments = ExperimentStore(
         store,
         env_provider=live.get,
-        persist=lambda eid, env: persisted.append((eid, env)),
+        persist=lambda eid, env: persisted.append((eid, dict(env))),
     )
 
     assert experiments.delete_experiment("main") is True
@@ -490,6 +490,8 @@ def test_delete_experiment_uses_persist_hook(store):
     assert "experiment" not in live["main"]
     assert len(persisted) == 1
     assert persisted[0][0] == "main"
+    assert "experiment" not in persisted[0][1]
+    assert persisted[0][1]["jsons"] == {"w": {"id": "w"}}
     assert "experiment" in store.load_env("main")
 
 
