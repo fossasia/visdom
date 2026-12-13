@@ -5252,18 +5252,22 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.labels`     : list of node labels (alternative to the `labels` arg)
+        - `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
         - `opts.pad`        : node padding in px (`number`; default = 15)
         - `opts.thickness`  : node thickness in px (`number`; default = 20)
         - `opts.orientation`: `'h'` (default) or `'v'`
-        - `opts.nodecolor`  : node color(s) (`string` or list of strings)
-        - `opts.linkcolor`  : link color(s) (`string` or list of strings)
+        - `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+        - `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
         - `opts.layoutopts` : `dict` of additional backend layout options, e.g.
           `layoutopts = {'plotly': {'font': {'size': 10}}}`.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        # opts are sent along with the plot, and an ndarray is not JSON serializable.
+        for key in ("labels", "nodecolor", "linkcolor"):
+            if isndarray(opts.get(key)):
+                opts[key] = opts[key].tolist()
 
         source = np.asarray(source)
         target = np.asarray(target)

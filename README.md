@@ -1460,12 +1460,12 @@ by their index alone.
 
 The following `opts` are supported:
 
-- `opts.labels`     : list of node labels (alternative to the `labels` arg)
+- `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
 - `opts.pad`        : node padding in px (`number`; default = 15)
 - `opts.thickness`  : node thickness in px (`number`; default = 20)
 - `opts.orientation`: `'h'` (default) or `'v'`
-- `opts.nodecolor`  : node color(s) (`string` or list of strings)
-- `opts.linkcolor`  : link color(s) (`string` or list of strings)
+- `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+- `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout.
 
 #### vis.dual_axis_lines
