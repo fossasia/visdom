@@ -956,7 +956,7 @@ def _tick_opts(opts):
     if opts is None:
         return {}
     converted = {
-        key: [_json_legend_label(v) for v in opts[key].ravel().tolist()]
+        key: [_json_legend_label(v) for v in np.ravel(opts[key]).tolist()]
         for key in (
             axis + kind for axis in "xyz" for kind in ("tickvals", "ticklabels")
         )
@@ -5424,6 +5424,7 @@ class Visdom(object):
             opts = {}
             opts["height"] = 300
             opts["width"] = 500
+        opts = _tick_opts(opts)
         X = X.astype(float).tolist()
         Y1 = Y1.astype(float).tolist()
         Y2 = Y2.astype(float).tolist()

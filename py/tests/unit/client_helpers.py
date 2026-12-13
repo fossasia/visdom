@@ -1310,6 +1310,21 @@ def test_tick_opts_turns_none_into_an_empty_dict():
     assert _tick_opts(None) == {}
 
 
+def test_tick_opts_flattens_a_matrix():
+    """``np.matrix.ravel()`` stays 2D, which would send a nested list."""
+    assert _tick_opts({"xtickvals": np.matrix([[1, 2]])})["xtickvals"] == [1, 2]
+
+
+def test_tick_opts_decodes_bytes_in_a_matrix():
+    out = _tick_opts({"xticklabels": np.matrix([[b"a", b"b"]])})
+    assert out["xticklabels"] == ["a", "b"]
+
+
+def test_tick_opts_turns_masked_entries_into_none():
+    ticks = np.ma.masked_array([1, 2, 3], mask=[False, True, False])
+    assert _tick_opts({"xtickvals": ticks})["xtickvals"] == [1, None, 3]
+
+
 TICKS_2D = {
     "xtickvals": np.array([0, 1, 2]),
     "xticklabels": np.array(["a", "b", "c"]),
@@ -1322,19 +1337,29 @@ TICKS_3D = dict(
 
 
 @pytest.mark.parametrize(
-    "call, is3d",
+    "call, axes",
     [
-        (lambda v: v.line(Y=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), False),
+        (lambda v: v.line(Y=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), "2d"),
         (
             lambda v: v.scatter(X=np.array([[0.0, 1.0], [1.0, 2.0]]), opts=TICKS_2D),
-            False,
+            "2d",
         ),
-        (lambda v: v.bar(X=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), False),
-        (lambda v: v.histogram(X=np.array([1.0, 2.0, 2.0]), opts=TICKS_2D), False),
-        (lambda v: v.heatmap(X=np.eye(3), opts=dict(TICKS_2D)), False),
-        (lambda v: v.contour(X=np.eye(3), opts=TICKS_2D), False),
-        (lambda v: v.surf(X=np.eye(3), opts=TICKS_3D), True),
-        (lambda v: v.update_window_opts(win="w", opts=TICKS_2D), False),
+        (lambda v: v.bar(X=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), "2d"),
+        (lambda v: v.histogram(X=np.array([1.0, 2.0, 2.0]), opts=TICKS_2D), "2d"),
+        (lambda v: v.heatmap(X=np.eye(3), opts=dict(TICKS_2D)), "2d"),
+        (lambda v: v.contour(X=np.eye(3), opts=TICKS_2D), "2d"),
+        (lambda v: v.surf(X=np.eye(3), opts=TICKS_3D), "3d"),
+        (lambda v: v.update_window_opts(win="w", opts=TICKS_2D), "2d"),
+        # Builds its own layout without tick options, but still sends opts.
+        (
+            lambda v: v.dual_axis_lines(
+                X=np.array([0.0, 1.0]),
+                Y1=np.array([1.0, 2.0]),
+                Y2=np.array([3.0, 4.0]),
+                opts=dict(TICKS_2D),
+            ),
+            None,
+        ),
     ],
     ids=[
         "line",
@@ -1345,20 +1370,23 @@ TICKS_3D = dict(
         "contour",
         "surf",
         "update_window_opts",
+        "dual_axis_lines",
     ],
 )
-def test_plot_methods_send_array_ticks_as_lists(capture_send, call, is3d):
+def test_plot_methods_send_array_ticks_as_lists(capture_send, call, axes):
     payload = capture_send(call)["payload"]
     json.dumps(payload, cls=NanSafeEncoder)  # what _send does; raised before the fix
 
-    layout = payload["layout"]
-    axes = layout["scene"] if is3d else layout
-    assert axes["xaxis"]["tickvals"] == [0, 1, 2]
-    assert axes["xaxis"]["ticktext"] == ["a", "b", "c"]
-    assert axes["yaxis"]["tickvals"] == [0.0, 0.5]
-    assert axes["yaxis"]["ticktext"] == ["lo", "hi"]
-    if is3d:
-        assert axes["zaxis"]["tickvals"] == [0.0, 1.0]
-        assert axes["zaxis"]["ticktext"] == ["z0", "z1"]
     assert payload["opts"]["xtickvals"] == [0, 1, 2]
     assert type(payload["opts"]["xtickvals"]) is list
+    if axes is None:
+        return
+    layout = payload["layout"]
+    scene = layout["scene"] if axes == "3d" else layout
+    assert scene["xaxis"]["tickvals"] == [0, 1, 2]
+    assert scene["xaxis"]["ticktext"] == ["a", "b", "c"]
+    assert scene["yaxis"]["tickvals"] == [0.0, 0.5]
+    assert scene["yaxis"]["ticktext"] == ["lo", "hi"]
+    if axes == "3d":
+        assert scene["zaxis"]["tickvals"] == [0.0, 1.0]
+        assert scene["zaxis"]["ticktext"] == ["z0", "z1"]
