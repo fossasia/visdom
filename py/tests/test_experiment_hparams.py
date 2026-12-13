@@ -253,6 +253,96 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
         )
 
 
+class TestHparamsEndpointValidation(tornado.testing.AsyncHTTPTestCase):
+    """POST /experiments/hparams answers 400 for a body it cannot read.
+
+    The body used to be decoded with a bare ``json_decode`` and its ``eid``,
+    ``win`` and ``opts`` used as given, so a body that was not JSON, was not an
+    object, or carried one of those under the wrong type escaped as the
+    exception it raised and a 500. These tests hold every one of those shapes
+    to a 400 naming the field, and to the guarantee that comes with it: a
+    refused request registers no pane and brings no env into being.
+    """
+
+    def setUp(self):
+        self._tmp_dir = tempfile.mkdtemp(prefix="visdom_exp_hparams_valid_")
+        super().setUp()
+        seed_experiments(ExperimentStore(self._app.storage))
+
+    def tearDown(self):
+        super().tearDown()
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    def get_app(self):
+        self._app = Application(port=self.get_http_port(), env_path=self._tmp_dir)
+        return self._app
+
+    def hparams_raw(self, body):
+        """POST a body exactly as given, so a test can send JSON that is not."""
+        return self.fetch(
+            "/experiments/hparams",
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def hparams(self, body):
+        return self.hparams_raw(json.dumps(body))
+
+    def test_a_body_that_is_not_json_is_400(self):
+        resp = self.hparams_raw("{not json")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_body_that_is_not_an_object_is_400(self):
+        resp = self.hparams_raw("[1, 2, 3]")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be an object", resp.reason)
+
+    def test_a_blank_body_names_no_selection_so_it_is_400(self):
+        """Decoded as an empty object, a blank body is a missing selection."""
+        for body in (b"", b"   "):
+            resp = self.hparams_raw(body)
+            self.assertEqual(resp.code, 400)
+            self.assertIn("a query, env_ids, or both is required", resp.reason)
+
+    def test_a_non_string_eid_is_400(self):
+        for eid in (5, ["main"], True):
+            resp = self.hparams({"query": "lr < 0.01", "eid": eid})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'eid' must be a string", resp.reason)
+        # the app brings a materialized ``main`` into being on its own; a
+        # refused request brings nothing else in, and no pane into it.
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_a_win_that_is_not_a_non_empty_string_is_400(self):
+        for win in (5, ["hp1"], {}, ""):
+            resp = self.hparams({"query": "lr < 0.01", "win": win})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'win' must be a non-empty string", resp.reason)
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_opts_that_are_not_an_object_are_400(self):
+        for opts in (5, "sweep", ["lr"]):
+            resp = self.hparams({"query": "lr < 0.01", "opts": opts})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'opts' must be an object", resp.reason)
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_the_requests_the_client_sends_still_answer(self):
+        """A named win with pane options still creates the titled pane."""
+        resp = self.hparams(
+            {"query": "lr < 0.01", "win": "hp9", "opts": {"title": "Sweep"}}
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.body.decode(), "hp9")
+        window = self._app.state["main"]["jsons"]["hp9"]
+        self.assertEqual(window["title"], "Sweep")
+
+
 if __name__ == "__main__":
     unittest.main()
 
