@@ -257,6 +257,15 @@ class TestCreateOnAppendLayout(VisdomHTTPTestCase):
         self.append_scatter("made", layout={}, layout_create={"title": "from create"})
         self.assertEqual(self.layout_of("made"), {"title": "from create"})
 
+    def test_layout_create_sets_pane_title_when_opts_has_no_title(self):
+        self.append_scatter(
+            "made_title",
+            opts={},
+            layout={},
+            layout_create={"title": {"text": "Learning Curve"}},
+        )
+        self.assertEqual(self.get_win_data("made_title")["title"], "Learning Curve")
+
     def test_layout_create_leaves_an_existing_window_alone(self):
         """The append contract: a window that is already there is never restyled."""
         win = self.create_window(self.SCATTER, layout={"title": "original"})

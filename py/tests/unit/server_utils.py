@@ -29,6 +29,7 @@ from visdom.utils.server_utils import (
     snapshot_state,
     stringify,
     recursive_order,
+    window,
 )
 
 from testutils import FakeHandler, FakeSocket
@@ -154,6 +155,25 @@ def test_layout_create_only_fills_in_the_empty_layout_an_append_sends():
     assert create_args_for_append(both)["layout"] == {"title": "explicit"}
 
     assert create_args_for_append({"data": []})["layout"] == {}
+
+
+def test_window_falls_back_to_layout_title_when_opts_omits_title():
+    """Create-on-append / log replay may carry the title only in layout."""
+    base = {"win": "w1", "data": [{"type": "scatter", "x": [1], "y": [2]}], "opts": {}}
+    assert window(dict(base, layout={"title": {"text": "From Layout"}}))["title"] == (
+        "From Layout"
+    )
+    assert window(dict(base, layout={"title": "Plain Title"}))["title"] == "Plain Title"
+    assert (
+        window(
+            dict(
+                base,
+                opts={"title": ""},
+                layout={"title": {"text": "Ignored"}},
+            )
+        )["title"]
+        == ""
+    )
 
 
 # --------------------------------------------------------------- stringify ----

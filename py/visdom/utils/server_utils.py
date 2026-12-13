@@ -981,11 +981,22 @@ def window(args):
     ptype = args["data"][0]["type"]
     is_visdom_type = "content" in args["data"][0]
 
+    title = opts.get("title")
+    if title is None:
+        layout = args.get("layout")
+        layout_title = layout.get("title") if isinstance(layout, dict) else None
+        if isinstance(layout_title, dict):
+            title = layout_title.get("text") or ""
+        elif isinstance(layout_title, str):
+            title = layout_title
+        else:
+            title = ""
+
     p = {
         "command": "window",
         "version": version,
         "id": str(uid),
-        "title": opts.get("title", ""),
+        "title": title,
         "inflate": opts.get("inflate", True),
         "width": opts.get("width"),
         "height": opts.get("height"),
