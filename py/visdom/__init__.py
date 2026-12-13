@@ -3616,6 +3616,7 @@ class Visdom(object):
             )
 
         send_layout_create = False
+        named_update = update is not None and name is not None
 
         if update == "remove":
             assert win is not None
@@ -3755,7 +3756,9 @@ class Visdom(object):
         for position, k in enumerate(labels):
             ind = runs[position]
             if run_lengths[position]:
-                if opts.get("legend") is not None:
+                if named_update and name in (opts.get("legend") or ()):
+                    trace_name = name
+                elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
                 elif len(labels) == 1 and name is not None:
                     trace_name = name
@@ -3851,6 +3854,10 @@ class Visdom(object):
                     endpoint = "update"
             return self._send(data_to_send, endpoint=endpoint)
 
+        sent_opts = opts
+        if update and name is not None and name in (opts.get("legend") or ()):
+            sent_opts = {key: val for key, val in opts.items() if key != "legend"}
+
         # Only send updates to the layout on the first plot, future updates
         # need to use `update_window_opts`
         data_to_send = {
@@ -3858,7 +3865,7 @@ class Visdom(object):
             "win": win,
             "eid": env,
             "layout": _opts2layout(opts, is3d) if update is None else {},
-            "opts": opts,
+            "opts": sent_opts,
         }
         endpoint = "events"
         if update:
