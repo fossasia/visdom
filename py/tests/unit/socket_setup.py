@@ -341,3 +341,48 @@ def test_websocket_runner_forwards_proxy_auth_and_type(tmp_path):
         proxy_type="socks5",
         ping_timeout=100.0,
     )
+
+
+def test_legacy_proxy_args_clear_parsed_auth_and_type(tmp_path):
+    with pytest.warns(DeprecationWarning):
+        client = Visdom(
+            proxies={"http": "socks5://user:pass@127.0.0.1:1080"},
+            http_proxy_host="127.0.0.2",
+            http_proxy_port=3128,
+            offline=True,
+            log_to_filename=str(tmp_path / "vis.log"),
+        )
+    assert client.http_proxy_host == "127.0.0.2"
+    assert client.http_proxy_port == 3128
+    assert client.http_proxy_auth is None
+    assert client.http_proxy_type is None
+
+
+def test_websocket_runner_defaults_port_for_portless_proxy(tmp_path):
+    client = Visdom(
+        proxies={"http": "http://proxy.example"},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    assert client.http_proxy_port is None
+    client.use_socket = True
+    ws = mock.Mock()
+    ws.run_forever.side_effect = lambda **kwargs: setattr(client, "use_socket", False)
+
+    with (
+        mock.patch.object(
+            Visdom,
+            "session",
+            new_callable=mock.PropertyMock,
+            return_value=SimpleNamespace(cookies={}),
+        ),
+        mock.patch.object(visdom.websocket, "WebSocketApp", return_value=ws),
+        mock.patch.object(visdom.time, "sleep"),
+    ):
+        client._run_websocket()
+
+    ws.run_forever.assert_called_once_with(
+        http_proxy_host="proxy.example",
+        http_proxy_port=80,
+        ping_timeout=100.0,
+    )

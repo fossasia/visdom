@@ -1317,6 +1317,8 @@ class Visdom(object):
             )
             self.http_proxy_host = http_proxy_host
             self.http_proxy_port = http_proxy_port
+            self.http_proxy_auth = None
+            self.http_proxy_type = None
 
         self.username = username
         if self.username:
@@ -1584,9 +1586,12 @@ class Visdom(object):
                     "Cookie": "user_password="
                     + self.session.cookies.get("user_password", "")
                 }
+                proxy_port = self.http_proxy_port
+                if self.http_proxy_host and not proxy_port:
+                    proxy_port = 1080 if getattr(self, "http_proxy_type", None) else 80
                 connect_kwargs = {
                     "http_proxy_host": self.http_proxy_host,
-                    "http_proxy_port": self.http_proxy_port,
+                    "http_proxy_port": proxy_port,
                 }
                 if getattr(self, "http_proxy_auth", None) is not None:
                     connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
