@@ -336,8 +336,9 @@ class TestHparamsEndpointValidation(tornado.testing.AsyncHTTPTestCase):
     def test_data_that_is_not_an_object_is_400(self):
         """Neither hparams route reads ``data`` -- the pane's content is built
         from the selection -- but a body that sends one that is not an object
-        still names the field rather than passing quietly."""
-        for data in (5, "junk", []):
+        still names the field rather than passing quietly. A ``null`` is
+        supplied, not omitted, so it is refused like the rest."""
+        for data in (5, "junk", [], None):
             resp = self.hparams({"query": "lr < 0.01", "data": data})
             self.assertEqual(resp.code, 400)
             self.assertIn("'data' must be an object", resp.reason)

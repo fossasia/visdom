@@ -196,12 +196,16 @@ def _validated_data(args):
     Neither hparams route reads ``data`` -- the pane's content is built from
     the selection, so the field is dead weight in a body -- but a body still
     carrying one deserves the same answer every other unread shape gets rather
-    than passing quietly: an object is accepted and ignored exactly as before,
-    and anything else is a 400 naming the field, so the field cannot look
-    meaningful where the route ignores it.
+    than passing quietly. Omitted is the one shape that stays fine: it is what
+    the client sends. An object is accepted and ignored exactly as before, and
+    anything else a body supplies under the name -- ``null`` included, which is
+    supplied, not omitted -- is a 400 naming the field, so the field cannot
+    look meaningful where the route ignores it.
     """
-    data = args.get("data")
-    if data is not None and not isinstance(data, Mapping):
+    if "data" not in args:
+        return None
+    data = args["data"]
+    if not isinstance(data, Mapping):
         raise tornado.web.HTTPError(400, reason="'data' must be an object")
     return data
 

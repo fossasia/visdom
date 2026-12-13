@@ -697,9 +697,10 @@ class TestHparamsUpdateValidation(tornado.testing.AsyncHTTPTestCase):
 
     def test_data_that_is_not_an_object_is_400_and_rebuilds_nothing(self):
         """The rebuild is built from the selection, so a body that sends a
-        ``data`` that is not an object is refused before anything is read."""
+        ``data`` that is not an object is refused before anything is read.
+        A ``null`` is supplied, not omitted, so it is refused like the rest."""
         before = dict(self._window("hp1"))
-        for data in (5, "junk", []):
+        for data in (5, "junk", [], None):
             resp = self.update_raw(
                 json.dumps({"win": "hp1", "query": "lr < 1", "data": data})
             )
