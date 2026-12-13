@@ -190,6 +190,34 @@ def _validated_opts(args):
     return opts
 
 
+def _validated_data(args):
+    """Refuse a ``data`` a hparams request has no use for.
+
+    Neither hparams route reads ``data`` -- the pane's content is built from
+    the selection, so the field is dead weight in a body -- but a body still
+    carrying one deserves the same answer every other unread shape gets rather
+    than passing quietly: an object is accepted and ignored exactly as before,
+    and anything else is a 400 naming the field, so the field cannot look
+    meaningful where the route ignores it.
+    """
+    data = args.get("data")
+    if data is not None and not isinstance(data, Mapping):
+        raise tornado.web.HTTPError(400, reason="'data' must be an object")
+    return data
+
+
+def _is_number(value):
+    """Whether ``value`` is a JSON number, which names a window beside strings.
+
+    ``window()`` files a pane under ``str(win)``, and the client's docstring
+    says ``win`` behaves as it does for the plotting methods, where a number
+    has always been accepted and stringified -- ``42`` registers the pane
+    ``"42"``. ``bool`` is an ``int`` to Python but is never a window id: a
+    body that sends one under ``win`` misnamed a field, not a pane.
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 class ExperimentHparamsHandler(BaseHandler):
     """POST ``/experiments/hparams`` — select experiments and open the pane.
 
@@ -373,13 +401,20 @@ class ExperimentHparamsHandler(BaseHandler):
         )
         eid = _validated_eid(args)
         win = args.get("win")
-        # The pane is filed under ``str(win)`` whatever it arrives as, and the
-        # update route -- the only way to retarget one -- takes a non-empty
-        # string id, so anything else would register a pane no later request
-        # can ever address again.
-        if win is not None and (not isinstance(win, str) or not win):
-            raise tornado.web.HTTPError(400, reason="'win' must be a non-empty string")
+        # The pane is filed under ``str(win)`` whatever the id arrives as, and
+        # the client takes ``win`` here as it does for the plotting methods,
+        # where a number has always been accepted and stringified -- so one
+        # keeps working here too: ``42`` registers the pane the reply names,
+        # ``"42"``. What can never address a pane -- a list, a dict, a bool,
+        # an empty string -- is refused: it would register a pane no later
+        # request could ever name again, the update route taking ids by the
+        # string they are filed under.
+        if win is not None and not ((isinstance(win, str) and win) or _is_number(win)):
+            raise tornado.web.HTTPError(
+                400, reason="'win' must be a non-empty string or a number"
+            )
         opts = _validated_opts(args)
+        _validated_data(args)
         # read before the first await, to be compared against once the last
         # one is done: the env the pane lands in has to still be the env this
         # request started with. A delete that lands while the selection is on
@@ -519,6 +554,10 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
 
         eid = _validated_eid(args)
         opts_override = _validated_opts(args)
+        # ``data`` is as dead here as on the create route -- the rebuilt content
+        # is built from the selection -- so a body that sends one that is not an
+        # object gets the same 400 naming the field, before anything is read.
+        _validated_data(args)
         # the pane's env may be known only by its file; reading its windows
         # would load that file on the loop.
         await ensure_env_loaded(handler, eid)

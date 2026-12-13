@@ -695,6 +695,25 @@ class TestHparamsUpdateValidation(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual([record["env_id"] for record in records], ["run-b"])
         self.assertEqual(self._window("hp1"), before)
 
+    def test_data_that_is_not_an_object_is_400_and_rebuilds_nothing(self):
+        """The rebuild is built from the selection, so a body that sends a
+        ``data`` that is not an object is refused before anything is read."""
+        before = dict(self._window("hp1"))
+        for data in (5, "junk", []):
+            resp = self.update_raw(
+                json.dumps({"win": "hp1", "query": "lr < 1", "data": data})
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'data' must be an object", resp.reason)
+        self.assertEqual(self._window("hp1"), before)
+
+    def test_a_body_nested_past_the_recursion_limit_is_400(self):
+        """The shared decoder turns a ``RecursionError`` into the same 400 as
+        any other unreadable body, where it used to escape as a 500."""
+        resp = self.update_raw("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
+
     def test_the_requests_the_client_sends_still_answer(self):
         """A refresh and an opts override still rebuild the pane as before."""
         resp = self.update_raw(

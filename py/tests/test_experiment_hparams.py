@@ -317,12 +317,40 @@ class TestHparamsEndpointValidation(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(self._app.state["main"]["jsons"], {})
 
     def test_a_win_that_is_not_a_non_empty_string_is_400(self):
-        for win in (5, ["hp1"], {}, ""):
+        for win in (["hp1"], {}, "", True):
             resp = self.hparams({"query": "lr < 0.01", "win": win})
             self.assertEqual(resp.code, 400)
-            self.assertIn("'win' must be a non-empty string", resp.reason)
+            self.assertIn("'win' must be a non-empty string or a number", resp.reason)
         self.assertEqual(set(self._app.state), {"main"})
         self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_a_number_names_a_window_as_it_always_has(self):
+        """``window()`` files a pane under ``str(win)``, and the client takes
+        ``win`` here as it does for the plotting methods, where a number has
+        always been accepted and stringified -- ``42`` registers ``"42"``."""
+        resp = self.hparams({"query": "lr < 0.01", "win": 42})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.body.decode(), "42")
+        self.assertIn("42", self._app.state["main"]["jsons"])
+
+    def test_data_that_is_not_an_object_is_400(self):
+        """Neither hparams route reads ``data`` -- the pane's content is built
+        from the selection -- but a body that sends one that is not an object
+        still names the field rather than passing quietly."""
+        for data in (5, "junk", []):
+            resp = self.hparams({"query": "lr < 0.01", "data": data})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'data' must be an object", resp.reason)
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_a_body_nested_past_the_recursion_limit_is_400(self):
+        """A body nested past the decoder's recursion limit is as unreadable
+        as one that is not JSON at all; the ``RecursionError`` it raises used
+        to escape the shared decoder and reach the client as a 500."""
+        resp = self.hparams_raw("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
 
     def test_opts_that_are_not_an_object_are_400(self):
         for opts in (5, "sweep", ["lr"]):
