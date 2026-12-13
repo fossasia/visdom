@@ -1206,7 +1206,12 @@ def _parse_proxy_url(proxy_url):
     if parsed.username is not None or parsed.password is not None:
         auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
     scheme = parsed.scheme.lower()
-    proxy_type = scheme if has_scheme and scheme in _SOCKS_PROXY_SCHEMES else None
+    if not has_scheme or scheme == "http":
+        proxy_type = None
+    elif scheme in _SOCKS_PROXY_SCHEMES:
+        proxy_type = scheme
+    else:
+        proxy_type = scheme
     return parsed.hostname, parsed.port, auth, proxy_type
 
 
@@ -1586,17 +1591,23 @@ class Visdom(object):
                     "Cookie": "user_password="
                     + self.session.cookies.get("user_password", "")
                 }
+                proxy_type = getattr(self, "http_proxy_type", None)
+                if proxy_type is not None and proxy_type not in _SOCKS_PROXY_SCHEMES:
+                    self.use_socket = False
+                    raise ValueError(
+                        "Unsupported WebSocket proxy scheme: {}".format(proxy_type)
+                    )
                 proxy_port = self.http_proxy_port
                 if self.http_proxy_host and not proxy_port:
-                    proxy_port = 1080 if getattr(self, "http_proxy_type", None) else 80
+                    proxy_port = 1080 if proxy_type else 80
                 connect_kwargs = {
                     "http_proxy_host": self.http_proxy_host,
                     "http_proxy_port": proxy_port,
                 }
                 if getattr(self, "http_proxy_auth", None) is not None:
                     connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
-                if getattr(self, "http_proxy_type", None) is not None:
-                    connect_kwargs["proxy_type"] = self.http_proxy_type
+                if proxy_type is not None:
+                    connect_kwargs["proxy_type"] = proxy_type
                 if ws_scheme == "wss":
                     if isinstance(self.ssl_verify, str):
                         connect_kwargs["sslopt"] = {

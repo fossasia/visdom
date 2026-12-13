@@ -386,3 +386,33 @@ def test_websocket_runner_defaults_port_for_portless_proxy(tmp_path):
         http_proxy_port=80,
         ping_timeout=100.0,
     )
+
+
+def test_websocket_runner_rejects_https_proxy_scheme(tmp_path):
+    client = Visdom(
+        proxies={"http": "https://user:pass@proxy.example:8443"},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    client.use_socket = True
+
+    with (
+        mock.patch.object(
+            Visdom,
+            "session",
+            new_callable=mock.PropertyMock,
+            return_value=SimpleNamespace(cookies={}),
+        ),
+        mock.patch.object(visdom.websocket, "WebSocketApp") as websocket_app,
+        mock.patch.object(visdom.websocket, "create_connection") as create_conn,
+        mock.patch.object(visdom.time, "sleep"),
+    ):
+        with mock.patch.object(visdom.logger, "error") as log_error:
+            client._run_websocket()
+
+    assert not client.use_socket
+    websocket_app.assert_not_called()
+    create_conn.assert_not_called()
+    assert "Unsupported WebSocket proxy scheme: https" in str(
+        log_error.call_args.args[0]
+    )
