@@ -475,7 +475,10 @@ def test_learning_curve_update_keeps_the_window_title_and_labels(
         )
 
     for msg in sends_to(send, "update"):
-        assert not {"title", "xlabel", "ylabel"} & set(msg["opts"])
+        # Defaults may go in opts for an older server, but only as create-only
+        # keys, which a server drops when the window is already there.
+        defaults = {"title", "xlabel", "ylabel"} & set(msg["opts"])
+        assert defaults <= set(msg.get("opts_create", ()))
         assert msg["layout"] == {}
 
 
@@ -536,6 +539,8 @@ def test_learning_curve_append_says_how_to_create_the_window(offline_client, exi
     assert msg["opts_create"]["title"] == "Learning Curve"
     assert msg["layout_create"]["xaxis"]["title"] == {"text": "step"}
     assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+    # Only a window known to exist keeps the defaults out of opts.
+    assert ("title" in msg["opts"]) == (exists is None)
 
 
 def test_line_append_after_an_unknown_probe_sends_layout_create(offline_client):
@@ -596,17 +601,21 @@ def test_learning_curve_in_offline_mode_logs_the_defaults(tmp_path):
     assert created["layout"]["xaxis"]["title"] == {"text": "step"}
     assert created["layout"]["yaxis"]["title"] == {"text": "metric"}
     # Replaying the append to a missing window still builds the full layout.
-    assert "title" not in appended["opts"]
+    assert appended["opts"]["title"] == "Learning Curve"
     assert appended["opts_create"]["title"] == "Learning Curve"
     assert appended["layout_create"]["title"] == {"text": "Learning Curve"}
     assert appended["layout_create"]["xaxis"]["title"] == {"text": "step"}
     assert appended["layout_create"]["yaxis"]["title"] == {"text": "metric"}
 
 
-def test_learning_curve_append_without_preflight_sends_defaults_to_create_only(
+def test_learning_curve_append_without_preflight_marks_its_defaults_create_only(
     offline_client,
 ):
-    """The server may create the window from this append; only then are they used."""
+    """The server may create the window from this append; only then are they used.
+
+    They go in opts as well, so a server that doesn't read opts_create still
+    names the pane it creates.
+    """
     offline_client.use_preflight_checks = False
     with patch.object(offline_client, "_send", return_value="w1") as send:
         offline_client.learning_curve(
@@ -614,7 +623,10 @@ def test_learning_curve_append_without_preflight_sends_defaults_to_create_only(
         )
 
     (msg,) = sends_to(send, "update")
-    assert not {"title", "ylabel", "_create_defaults"} & set(msg["opts"])
+    assert "_create_defaults" not in msg["opts"]
+    assert msg["opts"]["title"] == "Learning Curve"
+    assert msg["opts"]["xlabel"] == "epoch"
+    assert msg["opts"]["ylabel"] == "metric"
     assert msg["opts_create"] == {"title": "Learning Curve", "ylabel": "metric"}
     assert msg["layout"] == {}
     assert msg["layout_create"]["title"] == {"text": "Learning Curve"}

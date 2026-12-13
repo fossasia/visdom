@@ -286,6 +286,22 @@ class TestCreateOnAppendLayout(VisdomHTTPTestCase):
         )
         self.assertEqual(self.get_win_data("both")["title"], "opts")
 
+    def test_opts_create_keys_never_change_an_existing_pane(self):
+        """A client also sends them in opts; for a window that's there they're dropped."""
+        win = self.create_window(self.SCATTER, opts={"title": "mine"})
+        resp = self.update(
+            win,
+            self.SCATTER,
+            append=True,
+            layout={},
+            opts={"title": "default", "width": 300},
+            opts_create={"title": "default"},
+        )
+        self.assertEqual(resp.code, 200, resp.body)
+        pane = self.get_win_data(win)
+        self.assertEqual(pane["title"], "mine")
+        self.assertEqual(pane["width"], 300)
+
     def test_opts_create_must_be_an_object(self):
         resp = self.update("bad", self.SCATTER, append=True, opts_create="t")
         self.assertEqual(resp.code, 400)
@@ -307,7 +323,7 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
     with the window genuinely absent and compare what gets created.
     """
 
-    def client(self, use_preflight_checks):
+    def client(self, use_preflight_checks, server_reads_opts_create=True):
         with (
             mock.patch.object(visdom.Visdom, "_handle_post", return_value=True),
             mock.patch.object(visdom.Visdom, "_start_session_reaper"),
@@ -323,6 +339,11 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         def post(url, data=None):
             endpoint = url.rsplit("/", 1)[1]
             vis.requests.append(endpoint)
+            if not server_reads_opts_create:
+                # What a server from before opts_create sees: it ignores the key.
+                body = json.loads(data)
+                body.pop("opts_create", None)
+                data = json.dumps(body)
             resp = self.fetch("/" + endpoint, method="POST", body=data)
             self.assertEqual(resp.code, 200, resp.body)
             return resp.body.decode()
@@ -382,6 +403,29 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         self.assertEqual(raced["title"], "Learning Curve")
         self.assertEqual(raced["content"]["layout"]["xaxis"]["title"], {"text": "step"})
         self.assertSamePane(probed, raced)
+
+    def test_learning_curve_append_names_the_pane_on_a_server_without_opts_create(
+        self,
+    ):
+        vis = self.client(False, server_reads_opts_create=False)
+        vis.learning_curve({"loss": [0.9]}, step=[1], win="lc_old", update="append")
+        self.assertEqual(vis.requests, ["update"])
+        pane = self.get_win_data("lc_old")
+        self.assertEqual(pane["title"], "Learning Curve")
+        layout = pane["content"]["layout"]
+        self.assertEqual(layout["title"], {"text": "Learning Curve"})
+        self.assertEqual(layout["xaxis"]["title"], {"text": "step"})
+        self.assertEqual(layout["yaxis"]["title"], {"text": "metric"})
+
+    def test_learning_curve_append_without_preflight_keeps_the_pane_title(self):
+        vis = self.client(False)
+        vis.learning_curve(
+            {"loss": [0.9]}, step=[1], win="lc_mine", opts={"title": "Mine"}
+        )
+        vis.learning_curve({"loss": [0.5]}, step=[2], win="lc_mine", update="append")
+        pane = self.get_win_data("lc_mine")
+        self.assertEqual(pane["title"], "Mine")
+        self.assertEqual(pane["content"]["data"][0]["y"], [0.9, 0.5])
 
     def test_learning_curve_append_with_a_plotly_title_creates_the_same_pane(self):
         """The layout is titled by layoutopts, the pane by opts, either way."""

@@ -1688,9 +1688,10 @@ components:
           description: >
             Options to use only if this request has to create the window, as
             `layout_create` is for the layout: defaults such as a pane title,
-            which an append leaves out of `opts` so that it never renames a
-            window that is already there. Keys in `opts` win over them.
-            Ignored when the window already exists.
+            which must never rename a window that is already there. Keys in
+            `opts` win over them. When the window already exists, these keys
+            are dropped from `opts` as well, so a client can also send them in
+            `opts` for servers that don't read `opts_create`.
 
     GetWindowDataRequest:
       type: object

@@ -3624,6 +3624,7 @@ class Visdom(object):
         # Set by learning_curve on an append: the defaults it would create
         # the window with, which it leaves out of opts so as not to rename it.
         create_defaults = None
+        known_to_exist = False
         if opts and "_create_defaults" in opts:
             opts = dict(opts)
             create_defaults = opts.pop("_create_defaults")
@@ -3659,6 +3660,7 @@ class Visdom(object):
                         # The probe failed, or the window may be closed before
                         # the append lands: say how to create it, just in case.
                         send_layout_create = True
+                        known_to_exist = exists is True
             # case when X is 1 dimensional and corresponding values on y-axis
             # are passed in parameter Y
             if name:
@@ -3893,6 +3895,10 @@ class Visdom(object):
                 if create_defaults:
                     # The pane title too, as if the window were created first.
                     data_to_send["opts_create"] = create_defaults
+                    if not known_to_exist:
+                        # For a server that ignores opts_create. One that reads
+                        # it drops these keys if the window is already there.
+                        data_to_send["opts"] = dict(create_defaults, **sent_opts)
             endpoint = "update"
 
         return self._send(data_to_send, endpoint=endpoint)

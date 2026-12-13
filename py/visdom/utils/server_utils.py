@@ -965,9 +965,9 @@ def create_args_for_append(args):
     request omits it entirely.
 
     ``opts_create`` does the same for opts: defaults such as a pane title,
-    which the client leaves out of ``opts`` so that an append doesn't change
-    an existing window. ``opts`` wins over them, as on the call that creates a
-    window.
+    which must not change an existing window (``UpdateHandler`` drops them
+    from ``opts`` when the window is there). ``opts`` wins over them, as on
+    the call that creates a window.
     """
     layout = args.get("layout")
     if not layout:
