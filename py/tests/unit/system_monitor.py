@@ -555,8 +555,9 @@ def _fake_nvml(devices=((40, 512 * MB), (90, 1024 * MB))):
     nvml.nvmlDeviceGetUtilizationRates.side_effect = lambda h: SimpleNamespace(
         gpu=devices[h][0]
     )
-    nvml.nvmlDeviceGetMemoryInfo.side_effect = lambda h: SimpleNamespace(
-        used=devices[h][1]
+    # v1 also counts 300 MB the driver reserves
+    nvml.nvmlDeviceGetMemoryInfo.side_effect = lambda h, version=None: SimpleNamespace(
+        used=devices[h][1] + (0 if version else 300 * MB)
     )
     return nvml
 
@@ -599,6 +600,19 @@ class TestGpu(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             reader = _gpu_reader()
         self.assertEqual(_read(reader), [(40, 512.0), (90, 1024.0)])
+
+    def test_old_nvidia_driver_falls_back_to_v1(self):
+        nvml = _fake_nvml(((40, 512 * MB),))
+        v1 = nvml.nvmlDeviceGetMemoryInfo.side_effect
+
+        def mem_info(h, version=None):
+            if version is not None:
+                raise RuntimeError("function not found")
+            return v1(h)
+
+        nvml.nvmlDeviceGetMemoryInfo.side_effect = mem_info
+        with patch.dict(sys.modules, {"pynvml": nvml, "amdsmi": None}):
+            self.assertEqual(_read(_gpu_reader()), [(40, 812)])
 
     def test_amd_is_used_when_nvidia_is_absent(self):
         modules = {"pynvml": None, "amdsmi": _fake_amdsmi()}

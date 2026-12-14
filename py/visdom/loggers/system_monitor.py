@@ -62,7 +62,14 @@ class _NvmlReader:
         return self._nvml.nvmlDeviceGetUtilizationRates(handle).gpu
 
     def mem(self, handle):
-        return self._nvml.nvmlDeviceGetMemoryInfo(handle).used / MB
+        # v1 counts driver-reserved memory as used; old drivers lack v2
+        try:
+            info = self._nvml.nvmlDeviceGetMemoryInfo(
+                handle, version=self._nvml.nvmlMemory_v2
+            )
+        except Exception:
+            info = self._nvml.nvmlDeviceGetMemoryInfo(handle)
+        return info.used / MB
 
     def close(self):
         self._nvml.nvmlShutdown()
