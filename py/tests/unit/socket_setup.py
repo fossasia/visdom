@@ -413,6 +413,26 @@ def test_websocket_runner_rejects_https_proxy_scheme(tmp_path):
     assert not client.use_socket
     websocket_app.assert_not_called()
     create_conn.assert_not_called()
-    assert "Unsupported WebSocket proxy scheme: https" in str(
-        log_error.call_args.args[0]
-    )
+    log_msg = str(log_error.call_args.args[0])
+    assert "Unsupported WebSocket proxy scheme: https" in log_msg
+    assert "disabling socket" in log_msg
+    assert "attempting restart" not in log_msg
+
+
+@pytest.mark.parametrize(
+    "bad_proxy",
+    [
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:99999",
+        "http://[::1",
+        "http://",
+        ":8080",
+    ],
+)
+def test_init_rejects_invalid_proxy_url_with_context(tmp_path, bad_proxy):
+    with pytest.raises(ValueError, match=r"proxies\['http'\]"):
+        Visdom(
+            proxies={"http": bad_proxy},
+            offline=True,
+            log_to_filename=str(tmp_path / "vis.log"),
+        )

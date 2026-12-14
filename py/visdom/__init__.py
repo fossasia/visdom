@@ -1201,7 +1201,22 @@ def _parse_proxy_url(proxy_url):
         return None, None, None, None
     has_scheme = "://" in proxy_url
     candidate = proxy_url if has_scheme else "http://{}".format(proxy_url)
-    parsed = urlparse(candidate)
+    try:
+        parsed = urlparse(candidate)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            "Invalid HTTP proxy URL in proxies['http'] ({!r}): {}".format(
+                proxy_url, exc
+            )
+        ) from exc
+    if not host:
+        raise ValueError(
+            "Invalid HTTP proxy URL in proxies['http'] ({!r}): missing host".format(
+                proxy_url
+            )
+        )
     auth = None
     if parsed.username is not None or parsed.password is not None:
         auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
@@ -1212,7 +1227,7 @@ def _parse_proxy_url(proxy_url):
         proxy_type = scheme
     else:
         proxy_type = scheme
-    return parsed.hostname, parsed.port, auth, proxy_type
+    return host, port, auth, proxy_type
 
 
 class Visdom(object):
@@ -1640,7 +1655,10 @@ class Visdom(object):
                     ws.run_forever(ping_timeout=100.0, **connect_kwargs)
                     ws.close()
             except Exception as e:
-                logger.error("Socket had error {}, attempting restart".format(e))
+                if self.use_socket:
+                    logger.error("Socket had error {}, attempting restart".format(e))
+                else:
+                    logger.error("Socket had error {}, disabling socket".format(e))
             if self.use_socket:
                 time.sleep(3)
 
