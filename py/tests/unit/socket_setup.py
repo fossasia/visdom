@@ -423,6 +423,7 @@ def test_websocket_runner_rejects_https_proxy_scheme(tmp_path):
     "bad_proxy",
     [
         "http://127.0.0.1:notaport",
+        "http://user:supersecret@127.0.0.1:notaport",
         "http://127.0.0.1:99999",
         "http://[::1",
         "http://",
@@ -430,9 +431,10 @@ def test_websocket_runner_rejects_https_proxy_scheme(tmp_path):
     ],
 )
 def test_init_rejects_invalid_proxy_url_with_context(tmp_path, bad_proxy):
-    with pytest.raises(ValueError, match=r"proxies\['http'\]"):
+    with pytest.raises(ValueError, match=r"proxies\['http'\]") as exc_info:
         Visdom(
             proxies={"http": bad_proxy},
             offline=True,
             log_to_filename=str(tmp_path / "vis.log"),
         )
+    assert "supersecret" not in str(exc_info.value)

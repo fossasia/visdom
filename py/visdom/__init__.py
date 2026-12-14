@@ -1207,16 +1207,10 @@ def _parse_proxy_url(proxy_url):
         port = parsed.port
     except ValueError as exc:
         raise ValueError(
-            "Invalid HTTP proxy URL in proxies['http'] ({!r}): {}".format(
-                proxy_url, exc
-            )
+            "Invalid HTTP proxy URL in proxies['http']: {}".format(exc)
         ) from exc
     if not host:
-        raise ValueError(
-            "Invalid HTTP proxy URL in proxies['http'] ({!r}): missing host".format(
-                proxy_url
-            )
-        )
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']: missing host")
     auth = None
     if parsed.username is not None or parsed.password is not None:
         auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
