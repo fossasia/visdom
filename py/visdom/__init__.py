@@ -8,6 +8,7 @@
 
 from visdom.utils.shared_utils import (
     get_new_window_id,
+    get_rand_id,
     _coerce_image_slider_index,
     _normalize_table_data,
 )
@@ -221,10 +222,6 @@ class _KeySession(requests.Session):
             for name in KEY_HEADERS:
                 prepared_request.headers.pop(name, None)
         super().rebuild_auth(prepared_request, response)
-
-
-def get_rand_id():
-    return str(hex(int(time.time() * 10000000))[2:])
 
 
 def isstr(s):
@@ -924,6 +921,49 @@ def _curve_legend(legend, default_legend, required=None):
             )
         return list(default_legend[:required])
     return list(legend[:required])
+
+
+def _column_legend_opts(opts):
+    """Return ``opts`` with an ndarray ``legend`` converted to a list.
+
+    ``bar``, ``boxplot`` and ``violin`` name one series per column from
+    ``opts.legend``. An ndarray there cannot be tested for truth and is not
+    JSON serializable, so it is replaced by its ``tolist()`` in a copy of
+    ``opts``; the caller's dict is left as it was. Byte-string labels, as in
+    ``np.array([b"a", b"b"])``, are decoded to text since JSON has no bytes.
+    NumPy scalars that ``tolist()`` keeps, such as ``longdouble`` entries of
+    an object array, are turned into plain Python values.
+    """
+    if opts is None:
+        return {}
+    legend = opts.get("legend")
+    if isndarray(legend):
+        legend = [_json_legend_label(label) for label in legend.tolist()]
+        opts = dict(opts, legend=legend)
+    return opts
+
+
+def _json_legend_label(label):
+    """Return ``label`` as a value JSON can carry.
+
+    ``item()`` hands back a NumPy scalar for extended precision types, so
+    those go through ``float``/``complex`` instead. One too large for a
+    double is kept as its text rather than collapsing to infinity.
+    """
+    if isinstance(label, bytes):
+        return label.decode("utf-8", errors="replace")
+    if isinstance(label, np.generic):
+        label = label.item()
+        if isinstance(label, np.complexfloating):
+            label = str(label)
+        elif isinstance(label, np.floating):
+            as_float = float(label)
+            if np.isfinite(label) and not np.isfinite(as_float):
+                return str(label)
+            label = as_float
+    if isinstance(label, complex):
+        return str(label)
+    return label
 
 
 def _trapz_area(y, x):
@@ -1698,7 +1738,7 @@ class Visdom(object):
             self.env_list.add(msg["eid"])
 
         if "win" in msg and msg["win"] is None and create:
-            msg["win"] = "window_" + get_rand_id()
+            msg["win"] = get_new_window_id()
 
         if not from_log:
             self._log(msg, endpoint)
@@ -3311,6 +3351,11 @@ class Visdom(object):
         if np.issubdtype(tensor.dtype, np.floating):
             tensor = 255 * tensor
         tensor = tensor.clip(0, 255).astype(np.uint8)
+        # libx264 with yuv420p needs even dimensions. Pad one frame at a
+        # time as it is encoded, so a large video is not copied whole.
+        pad_h = tensor.shape[1] % 2
+        pad_w = tensor.shape[2] % 2
+        padding = ((0, pad_h), (0, pad_w), (0, 0))
 
         # Use BGR for backward-compatibility with OpenCV
         pixelformats = {1: "gray", 3: "bgr24"}
@@ -3320,11 +3365,13 @@ class Visdom(object):
         container = av.open(content, "w", "mp4")
 
         stream = container.add_stream("h264", rate=fps)
-        stream.height = tensor.shape[1]
-        stream.width = tensor.shape[2]
+        stream.height = tensor.shape[1] + pad_h
+        stream.width = tensor.shape[2] + pad_w
         stream.pix_fmt = "yuv420p"
 
         for arr in tensor:
+            if pad_h or pad_w:
+                arr = np.pad(arr, padding, "edge")
             frame = av.VideoFrame.from_ndarray(arr, format=pixelformat)
             container.mux(stream.encode(frame))
         # Flushing the stream here causes a deprecation warning in ffmpeg
@@ -3568,6 +3615,7 @@ class Visdom(object):
             )
 
         send_layout_create = False
+        named_update = update is not None and name is not None
 
         if update == "remove":
             assert win is not None
@@ -3707,7 +3755,9 @@ class Visdom(object):
         for position, k in enumerate(labels):
             ind = runs[position]
             if run_lengths[position]:
-                if opts.get("legend") is not None:
+                if named_update and name in (opts.get("legend") or ()):
+                    trace_name = name
+                elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
                 elif len(labels) == 1 and name is not None:
                     trace_name = name
@@ -3803,6 +3853,10 @@ class Visdom(object):
                     endpoint = "update"
             return self._send(data_to_send, endpoint=endpoint)
 
+        sent_opts = opts
+        if update and name is not None and name in (opts.get("legend") or ()):
+            sent_opts = {key: val for key, val in opts.items() if key != "legend"}
+
         # Only send updates to the layout on the first plot, future updates
         # need to use `update_window_opts`
         data_to_send = {
@@ -3810,7 +3864,7 @@ class Visdom(object):
             "win": win,
             "eid": env,
             "layout": _opts2layout(opts, is3d) if update is None else {},
-            "opts": opts,
+            "opts": sent_opts,
         }
         endpoint = "events"
         if update:
@@ -4477,7 +4531,7 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
@@ -4543,7 +4597,7 @@ class Visdom(object):
                 "x": positions,
                 "type": "bar",
             }
-            if opts.get("legend"):
+            if opts.get("legend") is not None:
                 _data["name"] = opts["legend"][k]
             data.append(_data)
 
@@ -4671,7 +4725,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4691,7 +4745,7 @@ class Visdom(object):
                 ),
                 "type": "box",
             }
-            if opts.get("legend"):
+            if opts.get("legend") is not None:
                 _data["name"] = opts["legend"][k]
             else:
                 _data["name"] = "column " + str(k)
@@ -5084,7 +5138,7 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.legend`: `list` containing legend names
+        - `opts.legend`: `list` containing legend names, one per slice
         """
 
         X = np.atleast_1d(np.squeeze(X))
@@ -5095,10 +5149,27 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        labels = opts.get("legend")
+        if labels is not None:
+            assert not isstr(labels), "legend should be a list of labels"
+            # An ndarray legend is not JSON serializable as it is, and
+            # neither are byte-string labels, so those are decoded to text.
+            labels = labels.tolist() if isndarray(labels) else list(labels)
+            labels = [
+                label.decode("utf-8", errors="replace")
+                if isinstance(label, bytes)
+                else label
+                for label in labels
+            ]
+            assert len(labels) == len(
+                X
+            ), "number of legend labels must match number of values in X"
+            opts = {**opts, "legend": labels}
+
         data = [
             {
                 "values": X.tolist(),
-                "labels": opts.get("legend"),
+                "labels": labels,
                 "type": "pie",
             }
         ]
@@ -5667,7 +5738,7 @@ class Visdom(object):
         if X.ndim == 1:
             X = X[:, None]
 
-        opts = {} if opts is None else opts
+        opts = _column_legend_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5709,7 +5780,11 @@ class Visdom(object):
         data = []
         for k in range(X.shape[1]):
             col_data = X.take(k, 1).tolist()
-            label = opts["legend"][k] if opts.get("legend") else "column " + str(k)
+            label = (
+                opts["legend"][k]
+                if opts.get("legend") is not None
+                else "column " + str(k)
+            )
 
             trace = {
                 "type": "violin",
