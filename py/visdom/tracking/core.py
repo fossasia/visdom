@@ -71,28 +71,33 @@ def _slugify(name: str) -> str:
     return safe or "run"
 
 
-def _json_safe(value: Any, _depth: int = 0, _max_depth: int = 20) -> Any:
+def _json_safe(
+    value: Any, _depth: int = 0, _max_depth: int = 20, non_finite_as_null: bool = False
+) -> Any:
     """Convert values to JSON-safe copies, including NumPy values.
 
     Mutable inputs are copied so later changes do not alter logged events.
-    Non-finite floats become strings, and ``_max_depth`` limits recursion.
+    Non-finite floats become strings, or ``None`` with ``non_finite_as_null``,
+    and ``_max_depth`` limits recursion.
     """
     if _depth > _max_depth:
         return "<max nesting depth exceeded>"
 
     if isinstance(value, (np.floating, np.integer, np.bool_)):
         try:
-            return _json_safe(value.item(), _depth, _max_depth)
+            return _json_safe(value.item(), _depth, _max_depth, non_finite_as_null)
         except Exception:
             pass  # fall through to the str() fallback below
 
     if isinstance(value, np.ndarray):
         try:
-            return _json_safe(value.tolist(), _depth, _max_depth)
+            return _json_safe(value.tolist(), _depth, _max_depth, non_finite_as_null)
         except Exception:
             pass  # fall through to the str() fallback below
 
     if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        if non_finite_as_null:
+            return None
         if math.isnan(value):
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
@@ -100,9 +105,14 @@ def _json_safe(value: Any, _depth: int = 0, _max_depth: int = 20) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, dict):
-        return {str(k): _json_safe(v, _depth + 1, _max_depth) for k, v in value.items()}
+        return {
+            str(k): _json_safe(v, _depth + 1, _max_depth, non_finite_as_null)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_json_safe(v, _depth + 1, _max_depth) for v in value]
+        return [
+            _json_safe(v, _depth + 1, _max_depth, non_finite_as_null) for v in value
+        ]
     try:
         return str(value)
     except Exception as e:
@@ -298,7 +308,17 @@ class RunTracker:
             "delta_from_prev": round(now_mono - self._last_event_monotonic, 6),
         }
         if data:
-            event["data"] = _json_safe(data)
+            # Captured calls keep NaN and Inf as null, the way the client sends
+            # them, so a restored plot has the same gaps as the live one.
+            is_plot = event_type == "plot_update"
+            event["data"] = {
+                str(key): _json_safe(
+                    value,
+                    _depth=1,
+                    non_finite_as_null=is_plot and key in self._HEAVY_PAYLOAD_KEYS,
+                )
+                for key, value in data.items()
+            }
         return event, now_mono
 
     def _commit_event(self, event: dict, now_mono: float) -> None:

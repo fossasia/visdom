@@ -398,6 +398,14 @@ class TestNonFiniteValues(unittest.TestCase):
         )
         self.assertEqual(msg["data"][0]["x"], ["NaN", "Infinity"])
 
+    def test_other_event_data_still_names_non_finite_values(self):
+        run = RunTracker("exp", out_dir=self._tmp.name, record_data=True)
+        event = run.log_event("epoch", loss=float("nan"), call=float("inf"))
+        update = run.log_plot_update("line", "w", loss=float("nan"))
+        run.finish()
+        self.assertEqual(event["data"], {"loss": "NaN", "call": "Infinity"})
+        self.assertEqual(update["data"]["loss"], "NaN")
+
 
 class TestHookLockSerialization(unittest.TestCase):
     """Two TrackedVisdom proxies (or threads driving one)

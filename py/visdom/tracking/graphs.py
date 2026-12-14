@@ -16,7 +16,6 @@ import weakref
 from typing import Any
 
 from visdom.tracking.core import RunAlreadyFinishedError
-from visdom.utils.shared_utils import _sanitize_nans
 
 GRAPH_METHODS = frozenset(
     {
@@ -256,10 +255,7 @@ class TrackedVisdom:
         try:
             if kind == "plot_update":
                 if calls:
-                    # Record NaN and Inf as null, the way the client sends
-                    # them. The event log would otherwise store them as text,
-                    # and a restored plot would get "NaN" in place of a gap.
-                    extra["calls"] = _sanitize_nans(calls)
+                    extra["calls"] = calls
                 self._run.log_plot_update(method, win, **extra)
             else:
                 self._run.log_event(kind, win=win, method=method, **extra)
