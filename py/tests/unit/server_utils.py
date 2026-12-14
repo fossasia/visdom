@@ -165,6 +165,12 @@ def test_window_falls_back_to_layout_title_when_opts_omits_title():
     )
     assert window(dict(base, layout={"title": "Plain Title"}))["title"] == "Plain Title"
     assert (
+        window(dict(base, layout={"title": {"text": 123}}))["title"] == ""
+    )
+    assert (
+        window(dict(base, layout={"title": {"text": ["bad"]}}))["title"] == ""
+    )
+    assert (
         window(
             dict(
                 base,

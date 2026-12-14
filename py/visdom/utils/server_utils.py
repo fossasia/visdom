@@ -986,7 +986,8 @@ def window(args):
         layout = args.get("layout")
         layout_title = layout.get("title") if isinstance(layout, dict) else None
         if isinstance(layout_title, dict):
-            title = layout_title.get("text") or ""
+            text = layout_title.get("text")
+            title = text if isinstance(text, str) else ""
         elif isinstance(layout_title, str):
             title = layout_title
         else:
