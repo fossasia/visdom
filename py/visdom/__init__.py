@@ -951,17 +951,23 @@ def _tick_opts(opts):
     copied into the layout by ``_axisformat``/``_axisformat3d``. An ndarray
     there is not JSON serializable, so each one is flattened to a list in a
     copy of ``opts``, its elements made JSON-safe by ``_json_legend_label``;
-    the caller's dict is left as it was.
+    the caller's dict is left as it was. ``datetime64`` arrays become ISO 8601
+    strings, with NaT as ``None``: ``tolist()`` would give integers for
+    nanoseconds and ``datetime``/``date`` objects, which JSON rejects, otherwise.
     """
     if opts is None:
         return {}
-    converted = {
-        key: [_json_legend_label(v) for v in np.ravel(opts[key]).tolist()]
-        for key in (
-            axis + kind for axis in "xyz" for kind in ("tickvals", "ticklabels")
-        )
-        if isndarray(opts.get(key))
-    }
+    converted = {}
+    for key in (axis + kind for axis in "xyz" for kind in ("tickvals", "ticklabels")):
+        if not isndarray(opts.get(key)):
+            continue
+        values = np.ravel(opts[key])
+        if np.issubdtype(values.dtype, np.datetime64):
+            nat = np.isnat(np.asarray(values)).tolist()
+            strings = np.datetime_as_string(values).tolist()
+            converted[key] = [None if n else s for s, n in zip(strings, nat)]
+        else:
+            converted[key] = [_json_legend_label(v) for v in values.tolist()]
     return dict(opts, **converted) if converted else opts
 
 

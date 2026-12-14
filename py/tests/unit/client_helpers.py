@@ -1325,6 +1325,38 @@ def test_tick_opts_turns_masked_entries_into_none():
     assert _tick_opts({"xtickvals": ticks})["xtickvals"] == [1, None, 3]
 
 
+@pytest.mark.parametrize(
+    "unit, expected",
+    [
+        ("ns", "2024-01-02T03:04:05.000000000"),
+        ("s", "2024-01-02T03:04:05"),
+        ("D", "2024-01-02"),
+    ],
+)
+def test_tick_opts_turns_datetime64_into_iso_strings(unit, expected):
+    """``tolist()`` gives ints for ns and datetime/date objects otherwise."""
+    ticks = np.array(["2024-01-02T03:04:05"], dtype="datetime64[%s]" % unit)
+    out = _tick_opts({"xtickvals": ticks})
+    assert out["xtickvals"] == [expected]
+    json.dumps(out, cls=NanSafeEncoder)
+
+
+def test_tick_opts_turns_nat_into_none():
+    ticks = np.array(["2024-01-02", "NaT"], dtype="datetime64[D]")
+    assert _tick_opts({"xtickvals": ticks})["xtickvals"] == ["2024-01-02", None]
+
+
+def test_line_sends_datetime64_ticks_as_strings(capture_send):
+    ticks = np.array(["2024-01-01", "2024-01-02"], dtype="datetime64[D]")
+    sent = capture_send(
+        lambda v: v.line(Y=np.array([1.0, 2.0]), opts={"xtickvals": ticks})
+    )
+    payload = sent["payload"]
+    json.dumps(payload, cls=NanSafeEncoder)  # what _send does
+    assert payload["layout"]["xaxis"]["tickvals"] == ["2024-01-01", "2024-01-02"]
+    assert payload["opts"]["xtickvals"] == ["2024-01-01", "2024-01-02"]
+
+
 TICKS_2D = {
     "xtickvals": np.array([0, 1, 2]),
     "xticklabels": np.array(["a", "b", "c"]),
