@@ -434,7 +434,7 @@ class TestRank(unittest.TestCase):
         logger.viz.line.assert_not_called()
         dist.get_rank.assert_not_called()
 
-    def test_rejected_log_metrics_disables_further_metric_calls_but_finishes(self):
+    def test_rejected_log_metrics_disables_further_calls_but_finishes(self):
         logger = _logger(params={"lr": 0.01})
         logger.viz.experiment.return_value = {"env_id": "test_env"}
         logger.viz.log_metrics.return_value = {"error": "rejected"}

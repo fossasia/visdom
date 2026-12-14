@@ -162,9 +162,16 @@ class VisdomLogger:
                     env=self.env,
                     update="append",
                 )
-            if self._tracking and self._log_metrics_enabled and math.isfinite(value):
-                reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
-                if not self._check_experiment_reply(reply, "log metric {!r}".format(name)):
+            if (
+                self._tracking
+                and self._log_metrics_enabled
+                and math.isfinite(value)
+            ):
+                reply = self.viz.log_metrics(
+                    {name: value}, step=x_val, env=self.env
+                )
+                msg = "log metric {!r}".format(name)
+                if not self._check_experiment_reply(reply, msg):
                     self._log_metrics_enabled = False
         except Exception as e:
             warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
