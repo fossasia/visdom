@@ -1154,11 +1154,18 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     @check_auth
     def get(self, eid):
+        original_eid = eid
         eid = escape_eid(eid)
+
         if eid not in self.state:
             raise tornado.web.HTTPError(
                 404, reason=f"Environment '{eid}' not found"
             )
+
+        if original_eid != eid:
+            self.redirect(f"/env/{eid}")
+            return
+
         self.render(
             "index.html",
             wrap_socket=self.wrap_socket,
