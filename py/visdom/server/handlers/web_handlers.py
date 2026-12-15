@@ -22,11 +22,10 @@ import logging
 import math
 import os
 import uuid
-from urllib.parse import quote
-from visdom.utils.server_utils import escape_eid
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
+from urllib.parse import quote
 
 import tornado.escape
 from visdom.utils.shared_utils import (
@@ -1156,19 +1155,30 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     @check_auth
     def get(self, eid):
+        requested_eid = eid
         eid = escape_eid(eid)
-
         if eid not in self.state:
-            raise tornado.web.HTTPError(
-                404, reason=f"Environment '{eid}' not found"
-            )
+            raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
 
-        base_url = self.server_state.base_url.rstrip("/")
-        target_path = f"{base_url}/env/{quote(eid, safe='')}"
-
-        if self.request.path != target_path:
-            self.redirect(target_path)
-            return
+        # Browsers remove dot-only path segments, including percent-encoded
+        # ones. Preserve the existing direct response for these IDs instead
+        # of redirecting to a URL that resolves to a different page.
+        if eid in (".", ".."):
+            if requested_eid != eid:
+                raise tornado.web.HTTPError(404, reason="Environment not found")
+        else:
+            target_path = f"{self.server_state.base_url}/env/{quote(eid, safe='')}"
+            if self.request.path != target_path:
+                # A Location beginning with // is interpreted as a host.
+                # The leading dot keeps it on this origin and browsers remove
+                # it while preserving the registered double-slash path.
+                location = (
+                    f"/.{target_path}" if target_path.startswith("//") else target_path
+                )
+                if self.request.query:
+                    location += f"?{self.request.query}"
+                self.redirect(location)
+                return
 
         self.render(
             "index.html",
