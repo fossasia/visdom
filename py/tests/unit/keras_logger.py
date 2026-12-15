@@ -14,10 +14,11 @@ Callback hooks directly against a mocked viz -- no real model or training
 loop needed.
 """
 
+import datetime
 import unittest
 from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -36,6 +37,27 @@ def _logger(**kwargs):
 
 
 class TestInit(unittest.TestCase):
+    def test_tracked_loggers_created_in_the_same_second_get_distinct_envs(self):
+        viz = Mock(env="main")
+        with patch("visdom.loggers.keras.datetime") as clock:
+            clock.datetime.now.return_value = datetime.datetime(2026, 1, 2, 3, 4, 5)
+            for params in ({}, {"lr": 0.01}):
+                with self.subTest(params=params):
+                    first = VisdomKerasLogger(viz, params=params)
+                    second = VisdomKerasLogger(viz, params=params)
+                    self.assertNotEqual(first.env, second.env)
+
+    def test_tracking_respects_configured_envs(self):
+        viz = Mock(env="project")
+        self.assertEqual(VisdomKerasLogger(viz, params={}).env, "project")
+        self.assertEqual(VisdomKerasLogger(viz, env="main", params={}).env, "main")
+
+    def test_plot_only_logger_keeps_timestamp_name(self):
+        with patch("visdom.loggers.keras.datetime") as clock:
+            clock.datetime.now.return_value = datetime.datetime(2026, 1, 2, 3, 4, 5)
+            logger = VisdomKerasLogger(Mock(env="main"))
+        self.assertEqual(logger.env, "keras_20260102_030405")
+
     def test_log_every_none_is_allowed(self):
         self.assertIsNone(_logger().log_every)
 
