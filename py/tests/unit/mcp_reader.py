@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2017-present, The Visdom Authors
 
-import hashlib
 import json
 
 import pytest
@@ -69,7 +68,7 @@ def test_discovery_is_lazy_and_hosted_requests_keep_scope():
     ],
 )
 def test_bad_health_stops_before_any_data_call(status, headers, error):
-    reader = Reader("https://example.test/vis")
+    reader = Reader("https://example.test/vis", api_key="key", workspace="alpha")
     wire = Recorded([(status, headers, {})])
     reader.session.mount("https://", wire)
     with pytest.raises(ReaderError, match=error):
@@ -77,96 +76,58 @@ def test_bad_health_stops_before_any_data_call(status, headers, error):
     assert len(wire.calls) == 1
 
 
-def test_cookie_login_uses_existing_password_format():
-    reader = Reader(
-        "http://localhost:8097/vis/", username="tester", password="local-pass"
-    )
-    wire = Recorded([OK, (200, {}, {}), (404, {}, {"error": "Run not found"})])
+def test_default_local_connection_reads_without_credentials(monkeypatch):
+    for name in (
+        "VISDOM_MCP_URL",
+        "VISDOM_API_KEY",
+        "VISDOM_WORKSPACE",
+        "VISDOM_USERNAME",
+        "VISDOM_PASSWORD",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(requests.sessions, "get_netrc_auth", lambda url: ("u", "p"))
+    reader = Reader.from_environment()
+    wire = Recorded([OK, (200, VERSION, {"environments": ["main"]})])
     reader.session.mount("http://", wire)
-    with pytest.raises(ReaderError, match="404"):
-        reader.read("experiments/history", {"eid": "no", "metric": "loss"})
-    assert wire.calls[0].method == "GET" and wire.calls[0].url.endswith("/health")
-    assert json.loads(wire.calls[1].body) == {
-        "username": "tester",
-        "password": hashlib.sha256(b"local-pass").hexdigest(),
-    }
-    assert wire.calls[1].url == "http://localhost:8097/vis/"
+    assert reader.read("env_state", {}) == {"environments": ["main"]}
+    assert [(r.method, r.url) for r in wire.calls] == [
+        ("GET", "http://localhost:8097/health"),
+        ("POST", "http://localhost:8097/env_state"),
+    ]
+    for request in wire.calls:
+        for header in ("Authorization", "Cookie", "X-API-KEY", "X-Visdom-Workspace"):
+            assert header not in request.headers
 
 
-def test_remote_cookie_login_requires_https():
-    with pytest.raises(ValueError, match="Credentials require HTTPS"):
-        Reader("http://example.test", username="tester", password="local-pass")
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"VISDOM_USERNAME": "tester"},
+        {"VISDOM_PASSWORD": "unused"},
+        {"VISDOM_USERNAME": "tester", "VISDOM_PASSWORD": "unused"},
+    ],
+)
+def test_password_settings_fail_before_connecting(monkeypatch, settings):
+    for name in ("VISDOM_USERNAME", "VISDOM_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match="password login") as error:
+        Reader.from_environment()
+    assert "unused" not in str(error.value)
 
 
 @pytest.mark.parametrize("status", [307, 308])
-def test_login_redirect_never_forwards_the_password_digest(status):
-    reader = Reader(
-        "https://example.test/vis", username="tester", password="local-pass"
-    )
+def test_read_redirect_never_forwards_the_workspace_key(status):
+    reader = Reader("https://example.test/vis", api_key="key", workspace="alpha")
     wire = Recorded([OK, (status, {"Location": "https://other.test/"}, {})])
     reader.session.mount("https://", wire)
-    try:
-        with pytest.raises(ReaderError, match="redirect"):
-            reader.read("env_state", {})
-        assert [r.url for r in wire.calls] == [
-            "https://example.test/vis/health",
-            "https://example.test/vis/",
-        ]
-    finally:
-        reader.close()
-
-
-@pytest.mark.parametrize("status", [400, 401, 403])
-def test_rejected_password_returns_a_login_error(status):
-    reader = Reader("http://localhost", username="tester", password="incorrect")
-    wire = Recorded([OK, (status, {}, {})])
-    reader.session.mount("http://", wire)
-    with pytest.raises(ReaderError, match="username or password"):
+    with pytest.raises(ReaderError, match="redirect"):
         reader.read("env_state", {})
-    assert len(wire.calls) == 2
-
-
-def test_cookie_session_renews_once_and_reuses_the_new_login():
-    reader = Reader("http://localhost", username="tester", password="local-pass")
-    data = (200, VERSION, {"environments": ["main"]})
-    login = (200, {}, {})
-    wire = Recorded([OK, login, data, (401, {}, {}), login, data, data])
-    reader.session.mount("http://", wire)
-
-    for _ in range(3):
-        assert reader.read("env_state", {}) == {"environments": ["main"]}
-
-    assert [r.path_url for r in wire.calls] == [
-        "/health",
-        "/",
-        "/env_state",
-        "/env_state",
-        "/",
-        "/env_state",
-        "/env_state",
+    assert [r.url for r in wire.calls] == [
+        "https://example.test/vis/health",
+        "https://example.test/vis/env_state",
     ]
-    assert wire.calls[1].body == wire.calls[4].body
-    assert wire.calls[3].body == wire.calls[5].body
-
-
-def test_persistent_cookie_refusal_is_bounded_and_reported():
-    reader = Reader("http://localhost", username="tester", password="local-pass")
-    denied = (401, {}, {})
-    login = (200, {}, {})
-    wire = Recorded([OK, login, denied, login, denied, login, (200, VERSION, {})])
-    reader.session.mount("http://", wire)
-
-    with pytest.raises(ReaderError, match="401"):
-        reader.read("env_state", {})
-    assert [r.path_url for r in wire.calls] == [
-        "/health",
-        "/",
-        "/env_state",
-        "/",
-        "/env_state",
-    ]
-    assert reader.read("env_state", {}) == {}
-    assert [r.path_url for r in wire.calls[-2:]] == ["/", "/env_state"]
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -179,13 +140,14 @@ def test_workspace_key_refusals_are_not_retried(status):
     assert [r.path_url for r in wire.calls] == ["/health", "/env_state"]
 
 
-def test_cookie_permission_denial_does_not_repeat_the_login():
-    reader = Reader("http://localhost", username="tester", password="local-pass")
-    wire = Recorded([OK, (200, {}, {}), (403, {}, {})])
+@pytest.mark.parametrize("status", [401, 403])
+def test_local_access_refusal_does_not_attempt_login(status):
+    reader = Reader()
+    wire = Recorded([OK, (status, {}, {})])
     reader.session.mount("http://", wire)
-    with pytest.raises(ReaderError, match="403"):
+    with pytest.raises(ReaderError, match=f"{status}.*password login"):
         reader.read("env_state", {})
-    assert [r.path_url for r in wire.calls] == ["/health", "/", "/env_state"]
+    assert [r.path_url for r in wire.calls] == ["/health", "/env_state"]
 
 
 @pytest.mark.parametrize(
@@ -193,11 +155,10 @@ def test_cookie_permission_denial_does_not_repeat_the_login():
     [
         ("http://example.test", {"api_key": "k", "workspace": "w"}),
         ("https://example.test", {"workspace": "w"}),
-        ("http://localhost", {"username": "u"}),
-        (
-            "http://localhost",
-            {"api_key": "k", "workspace": "w", "username": "u", "password": "p"},
-        ),
+        ("http://localhost", {"api_key": "k"}),
+        ("https://example.test", {}),
+        ("http://example.test", {}),
+        ("http://u:p@localhost:8097", {}),
         ("https://visdom.dev/vis/", {}),
         ("https://u:p@example.test", {}),
     ],

@@ -9,11 +9,11 @@ A researcher should be able to ask “Between baseline and tuned, which finished
 
 An MCP client starts the optional `visdom-mcp` command over standard input and output. The command reads one configured Visdom URL over HTTP. It makes its first request when a tool is called. Tool discovery and idle time generate zero requests to Visdom. Diagnostics go to standard error. [MCP stdio transport](https://modelcontextprotocol.io/specification/latest/basic/transports/stdio)
 
-Use `VISDOM_MCP_URL` for the complete base URL, defaulting to `http://localhost:8097`. For visdom.dev, set it to `https://visdom.dev/vis/` and supply both `VISDOM_API_KEY` and `VISDOM_WORKSPACE`. The reader sends the existing `X-API-KEY` and `X-Visdom-Workspace` headers on that connection. Standalone servers with login enabled use the existing Visdom cookie login with `VISDOM_USERNAME` and `VISDOM_PASSWORD`. Credentials come from process configuration. Tool arguments select data inside that connection.
+Use `VISDOM_MCP_URL` for the complete base URL. The default `http://localhost:8097` works without credentials when the local server has login disabled. Only loopback connections may omit credentials. The reader rejects nonempty `VISDOM_USERNAME` or `VISDOM_PASSWORD` settings at startup and skips implicit login from `.netrc`. Password-protected standalone servers remain inaccessible through MCP.
 
-The reader shares the existing HTTP login and session rules, including certificate verification. It skips the normal `Visdom()` startup call to `/env/<eid>`, which can create an environment. Partial or mixed credentials are a configuration error. Require HTTPS for credentials outside loopback, reject redirects and preserve an authorization failure from the configured workspace. [Hosted setup](https://github.com/fossasia/visdom-dev/blob/main/TESTER_QUICKSTART.md)
+Remote connections require HTTPS and both `VISDOM_API_KEY` and `VISDOM_WORKSPACE`. For visdom.dev, set the URL to `https://visdom.dev/vis/`. The reader sends the existing `X-API-KEY` and `X-Visdom-Workspace` headers. Credentials come from process configuration. Tool arguments select data inside that connection. [Hosted setup](https://github.com/fossasia/visdom-dev/blob/main/TESTER_QUICKSTART.md)
 
-Standalone cookie login sends the same SHA-256 password digest as the browser and Python clients. The digest itself is a login credential. The server derives its stored verifier from that digest with salted PBKDF2-HMAC-SHA256.
+The reader verifies TLS certificates, refuses redirects and reports access errors without retrying or attempting a login. It skips the normal `Visdom()` startup call to `/env/<eid>`, which can create an environment.
 
 ## Tools
 

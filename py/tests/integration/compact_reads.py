@@ -34,28 +34,28 @@ class TestStandaloneRead(auth.LoginTestCase):
         )
         assert response.code == 403 and b"environments" not in response.body
 
-    def test_cookie_authentication_on_a_real_server(self):
-        async def exercise():
-            for password in ("incorrect", auth.PASSWORD):
-                reader = Reader(
-                    self.get_url("/"), username=auth.USERNAME, password=password
-                )
-                try:
-                    if password == auth.PASSWORD:
-                        reply = await asyncio.to_thread(reader.read, "env_state", {})
-                        assert "main" in reply["environments"]
-                    else:
-                        with pytest.raises(ReaderError, match="username or password"):
-                            await asyncio.to_thread(reader.read, "env_state", {})
-                finally:
-                    reader.close()
-
-        self.io_loop.run_sync(exercise, timeout=10)
+    @gen_test
+    async def test_reader_cannot_access_a_password_protected_server(self):
+        reader = Reader(self.get_url("/"))
+        try:
+            with pytest.raises(ReaderError, match="401.*password login"):
+                await asyncio.to_thread(reader.read, "env_state", {})
+        finally:
+            reader.close()
 
 
 class TestWorkspaceReads(VisdomHTTPTestCase):
     def get_app(self):
         return with_gateway(super().get_app(), Gateway())
+
+    @gen_test
+    async def test_reader_uses_a_workspace_key(self):
+        reader = Reader(self.get_url("/"), api_key="key-v", workspace="alpha")
+        try:
+            reply = await asyncio.to_thread(reader.read, "env_state", {})
+            assert reply["environments"] == []
+        finally:
+            reader.close()
 
     def post_workspace(self, path, key, body):
         return self.http_client.fetch(

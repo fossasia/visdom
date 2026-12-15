@@ -1732,12 +1732,17 @@ add a stdio server with the following command and environment.
 ```
 
 Use the full path to the installed command if the client uses a different
-Python environment. For a login-protected standalone server, provide
-`VISDOM_USERNAME` and `VISDOM_PASSWORD` in the process environment.
-For a hosted deployment running this version, use a separate connection with
-`VISDOM_MCP_URL=https://visdom.dev/vis/`, `VISDOM_WORKSPACE` set to its slug,
-and `VISDOM_API_KEY` supplied through the client's secret settings. Each
-connection reads one configured server and workspace.
+Python environment. The default URL is `http://localhost:8097`. A local server
+without login needs no credentials. Only loopback addresses allow this mode.
+
+For a hosted deployment running this version, set `VISDOM_MCP_URL` to its
+HTTPS base URL (for example, `https://visdom.dev/vis/`), `VISDOM_WORKSPACE`
+to the workspace slug and `VISDOM_API_KEY` through the client's secret settings.
+Each connection reads one configured workspace.
+
+MCP cannot sign in to password-protected standalone servers. Leave
+`VISDOM_USERNAME` and `VISDOM_PASSWORD` unset in the MCP process. The browser
+and regular Python client still support password login.
 
 - `search_runs` finds tracked runs by query, including tags and latest metrics.
 - `get_run` returns settings, tags, status and the latest samples.
