@@ -1344,7 +1344,11 @@ def test_plotlyplot_pane_title_is_the_title_text(capture_send, title, expected):
         sent = capture_send(
             lambda v: v.plotlyplot({"data": [], "layout": {"title": title}})
         )
-    assert sent["payload"]["opts"].get("title") == expected
+    opts = sent["payload"]["opts"]
+    if expected is None:
+        assert "title" not in opts
+    else:
+        assert opts["title"] == expected
 
 
 def test_plotlyplot_without_a_title_sends_no_pane_title(capture_send):
