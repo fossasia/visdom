@@ -150,7 +150,9 @@ Follow the [self-review workflow](.github/skills/pr-self-review/SKILL.md).
 Review the final diff yourself and run the relevant checks. If you used a coding
 agent, have it review the final diff too. After opening the PR, post one short
 TL;DR comment with the reviewed commit, fixes, test results and remaining questions.
-Update it after new pushes and follow the [review attribution rules](#ai-usage-guidelines).
+If AI helped with the review, name the tools you used in the final
+[review attribution line](#ai-usage-guidelines).
+After each push, review the new diff and update the same comment.
 
 1. Fork the repo, create your branch from `dev`, and target `dev` when opening your pull request.
 2. If you've added code that should be tested, add tests. For Python, see [Python Tests](#python-tests) below.

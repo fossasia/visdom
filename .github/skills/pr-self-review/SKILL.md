@@ -23,8 +23,8 @@ description: Review a Visdom branch before opening a pull request and prepare a 
    [attribution rules](../../../AGENTS.md#ai-attribution-rules) for both the
    description and the review. Keep the author line above any automated summaries.
    Recheck the open PR count immediately before opening a ready PR when authorized.
-5. Before posting or updating a self-review, confirm the PR head is the commit you
-   reviewed. If it changed, review the new diff first. When authorized, post one
-   TL;DR with the commit, fixes, test results and remaining questions. End it with
-   the review attribution when applicable. Update that comment after material
-   changes. Otherwise hand the author the prepared text.
+5. Confirm the PR head matches the commit you reviewed. Prepare one TL;DR with
+   that commit, fixes, test results and remaining questions. When applicable,
+   name the tools used for the review in the final attribution line. After each
+   push, review the new diff and update the same comment with the new commit.
+   Only post or edit when authorized. Otherwise give the text to the author.
