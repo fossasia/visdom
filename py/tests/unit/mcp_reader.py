@@ -93,6 +93,29 @@ def test_cookie_login_uses_existing_password_format():
     assert wire.calls[1].url == "http://localhost:8097/vis/"
 
 
+def test_remote_cookie_login_requires_https():
+    with pytest.raises(ValueError, match="Credentials require HTTPS"):
+        Reader("http://example.test", username="tester", password="local-pass")
+
+
+@pytest.mark.parametrize("status", [307, 308])
+def test_login_redirect_never_forwards_the_password_digest(status):
+    reader = Reader(
+        "https://example.test/vis", username="tester", password="local-pass"
+    )
+    wire = Recorded([OK, (status, {"Location": "https://other.test/"}, {})])
+    reader.session.mount("https://", wire)
+    try:
+        with pytest.raises(ReaderError, match="redirect"):
+            reader.read("env_state", {})
+        assert [r.url for r in wire.calls] == [
+            "https://example.test/vis/health",
+            "https://example.test/vis/",
+        ]
+    finally:
+        reader.close()
+
+
 @pytest.mark.parametrize("status", [400, 401, 403])
 def test_rejected_password_returns_a_login_error(status):
     reader = Reader("http://localhost", username="tester", password="incorrect")
