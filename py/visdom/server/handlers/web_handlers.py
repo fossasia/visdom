@@ -22,6 +22,8 @@ import logging
 import math
 import os
 import uuid
+from urllib.parse import quote
+from visdom.utils.server_utils import escape_eid
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
@@ -1154,51 +1156,24 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     @check_auth
     def get(self, eid):
+        eid = escape_eid(eid)
+
         if eid not in self.state:
-            raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
+            raise tornado.web.HTTPError(
+                404, reason=f"Environment '{eid}' not found"
+            )
+
+        base_url = self.server_state.base_url.rstrip("/")
+        target_path = f"{base_url}/env/{quote(eid, safe='')}"
+
+        if self.request.path != target_path:
+            self.redirect(target_path)
+            return
+
         self.render(
             "index.html",
             wrap_socket=self.wrap_socket,
         )
-
-    @check_auth
-    async def post(self, args):
-        msg_args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        if "sid" in msg_args:
-            sid = msg_args["sid"]
-            if sid in self.subs:
-                eid = escape_eid(args)
-                try:
-                    with hold_envs(self, [eid]):
-                        undo_count = await warm_env(self, eid)
-                    load_env(
-                        self.state,
-                        eid,
-                        self.subs[sid],
-                        self.storage,
-                        undo_count,
-                        warmed=True,
-                    )
-                except ValueError:
-                    notify(
-                        self,
-                        "Could not load environment: invalid environment JSON format",
-                        type="error",
-                        target_subs=[self.subs[sid]],
-                    )
-                    return
-        if "eid" in msg_args:
-            eid = escape_eid(msg_args["eid"])
-            if eid not in self.state:
-                if self.readonly:
-                    reject_readonly(self)
-                    return
-                self.state[eid] = {"jsons": {}, "reload": {}}
-                broadcast_envs(self)
-
-
 class CompareHandler(BaseHandler):
     @check_auth
     def get(self, eids):
