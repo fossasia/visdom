@@ -1751,7 +1751,9 @@ and regular Python client still support password login.
   `statistic="min"` and `order="ascending"` to find the lowest recorded loss.
   Use `statistic="last"` to rank by the final logged sample.
 - `list_environments` and `inspect_environment` also read plot-only dashboards.
-  Select a window and trace index to page through its x/y coordinates.
+  Pass the exact `win` string from the listing as `window_id` and select a trace
+  index to page through its x/y coordinates. If a numeric ID such as `19` and
+  the text ID `"19"` coexist, the numeric one gets a `#` prefix until unique.
 
 List and history calls return `next_offset` when another page is available.
 Each search page reads the current workspace. If runs are added, removed or

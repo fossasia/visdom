@@ -103,8 +103,8 @@ def create_server(reader):
     ) -> read_result:
         """List windows or traces (default 20, maximum 50 per page).
 
-        Supply window_id and trace_index to read plotted x/y values (default 100,
-        maximum 500 per page).
+        Use the exact win string from the listing as window_id. Add trace_index
+        to read plotted x/y values (default 100, maximum 500 per page).
         """
         if trace_index is None and limit is not None and limit > ROW_MAX:
             raise ValueError(f"Window and trace listings accept at most {ROW_MAX} rows")

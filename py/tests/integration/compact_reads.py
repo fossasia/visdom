@@ -44,6 +44,42 @@ class TestStandaloneRead(auth.LoginTestCase):
             reader.close()
 
 
+class TestWindowIds(VisdomHTTPTestCase):
+    def add_plot(self, win):
+        plot = {"id": win, "type": "plot", "content": {"data": [{"x": [0], "y": [7]}]}}
+        response = self.post_json(
+            "/win_data", {"eid": "main", "win": win, "data": json.dumps(plot)}
+        )
+        assert response.code == 200, response.body
+
+    def inspect(self, **args):
+        response = self.post_json(
+            "/env_state", dict(view="summary", eid="main", **args)
+        )
+        assert response.code == 200, response.body
+        return json.loads(response.body)
+
+    def test_numeric_window_can_be_read_by_its_listed_string_id(self):
+        self.add_plot(19)
+        assert self.inspect()["windows"][0]["win"] == "19"
+        assert self.inspect(win="19")["traces"][0]["point_count"] == 1
+        assert self.inspect(win="19", trace_index=0)["points"] == [{"x": 0, "y": 7}]
+
+    def test_mixed_ids_page_and_round_trip_without_renaming_live_windows(self):
+        self.add_plot(19)
+        self.create_text_window(win="19")
+        assert self.inspect(win="#19")["type"] == "plot"
+        self.create_text_window(win="#19")
+        first = self.inspect(limit=1)
+        rest = self.inspect(offset=first["next_offset"])
+        windows = first["windows"] + rest["windows"]
+        assert [w["win"] for w in windows] == ["##19", "#19", "19"]
+        assert self.inspect(win="19")["type"] == "text"
+        assert self.inspect(win="#19")["type"] == "text"
+        assert self.inspect(win="##19", trace_index=0)["points"] == [{"x": 0, "y": 7}]
+        assert set(self.panes()) == {19, "19", "#19"}
+
+
 class TestWorkspaceReads(VisdomHTTPTestCase):
     def get_app(self):
         return with_gateway(super().get_app(), Gateway())

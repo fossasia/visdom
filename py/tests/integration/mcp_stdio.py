@@ -28,14 +28,15 @@ class TestReadTools(VisdomHTTPTestCase):
                 store.log_metric(name, "loss", value, step)
         self._app.state["plot-only"] = {
             "jsons": {
-                "chart": {
+                "chart": {"type": "text"},
+                19: {
                     "type": "plot",
                     "content": {
                         "data": [
                             {"type": "scatter", "name": "curve", "x": [1], "y": [3]}
                         ]
                     },
-                }
+                },
             },
             "reload": {},
         }
@@ -109,11 +110,13 @@ class TestReadTools(VisdomHTTPTestCase):
                 )
             )["ranking"][0]["env_id"] == "tuned"
             assert "plot-only" in (await call("list_environments"))["environments"]
+            windows = (await call("inspect_environment", **metadata))["windows"]
+            assert [w["win"] for w in windows] == ["19", "chart"]
             assert (
                 await call(
                     "inspect_environment",
                     env_id="plot-only",
-                    window_id="chart",
+                    window_id=windows[0]["win"],
                     trace_index=0,
                     limit=500,
                 )

@@ -102,6 +102,23 @@ def history(storage, args):
     return views.history(run, metric, offset, limit)
 
 
+def _window_index(panes):
+    """Expose string IDs for compact reads without changing live pane keys."""
+    windows = panes
+    for key in panes:
+        if isinstance(key, str):
+            continue
+        # /win_data can leave numeric keys alongside literal "19" or "#19".
+        # Copy only for these dashboards so literal names always take precedence.
+        if windows is panes:
+            windows = panes.copy()
+        name = str(key)
+        while name in windows:
+            name = "#" + name
+        windows[name] = windows.pop(key)
+    return windows
+
+
 def _window(win, pane):
     if not isinstance(pane, dict):
         return {"win": win, "title": "", "type": None}
@@ -162,6 +179,8 @@ def _environment_view(ids, env, args):
     panes = env.get("jsons")
     if not isinstance(panes, dict):
         raise ValueError("Invalid environment window data")
+    if win is None or win not in panes:
+        panes = _window_index(panes)
     if win is None:
         keys = sorted(panes)
         rows = (_window(key, panes[key]) for key in keys[offset : offset + limit])
