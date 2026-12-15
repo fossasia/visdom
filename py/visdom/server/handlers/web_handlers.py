@@ -52,6 +52,7 @@ from visdom.utils.server_utils import (
     warm_env,
     window,
     register_window,
+    _coordinate_rows,
     broadcast_envs,
     broadcast_tags,
     escape_eid,
@@ -149,42 +150,65 @@ class UpdateHandler(BaseHandler):
         return owner.get(prop) if isinstance(owner, dict) else None
 
     @staticmethod
+    def point_count(trace):
+        """Number of points in a trace, counting a multicategory axis by row."""
+        rows = _coordinate_rows(trace, "x")
+        return len(rows[0][1]) if rows else 0
+
+    @staticmethod
     def point_props_are_appendable(target, new_trace):
-        """Whether the new labels and sizes only extend lists already in step."""
+        """Whether the labels and sizes are lists already in step, or not lists."""
+        plotted = UpdateHandler.point_count(target)
         for parent, prop, _ in UpdateHandler.POINT_PROPS:
-            new = UpdateHandler.point_prop(new_trace, parent, prop)
-            if new is None:
-                continue
             current = UpdateHandler.point_prop(target, parent, prop)
             if isinstance(current, list):
-                if len(current) != len(target.get("x") or ()):
+                if len(current) != plotted:
                     return False
-            elif isinstance(new, list):
+            elif isinstance(UpdateHandler.point_prop(new_trace, parent, prop), list):
                 return False
         return True
 
     @staticmethod
+    def coordinates_are_appendable(target, new_trace):
+        """Whether every axis is a list on both sides, so extending cannot fail."""
+        axes = ("x", "y", "z") if target.get("type") == "scatter3d" else ("x", "y")
+        return all(
+            isinstance(trace.get(axis), list)
+            for trace in (target, new_trace)
+            for axis in axes
+        )
+
+    @staticmethod
     def update_point_props(trace, idx, new_trace, append, record_ops=None):
         """Carry labels and sizes over, called before the coordinates change."""
+        plotted = UpdateHandler.point_count(trace)
+        added = UpdateHandler.point_count(new_trace)
         for parent, prop, default in UpdateHandler.POINT_PROPS:
             new = UpdateHandler.point_prop(new_trace, parent, prop)
             current = UpdateHandler.point_prop(trace, parent, prop)
-            # Two shared values mean the update has nothing per-point to add.
-            if new is None or not (isinstance(new, list) or isinstance(current, list)):
+            if not isinstance(new, list) and not isinstance(current, list):
                 continue
             owner = trace if parent is None else trace.setdefault(parent, {})
-            if not append:
-                # A shared value may just be the client's default, so keep the list.
-                if isinstance(new, list):
-                    owner[prop] = new
+            if isinstance(new, list):
+                values = new[:added]
+                values += [default] * (added - len(values))
+            elif append:
+                values = [default if new is None else new] * added
+            else:
+                # The old values only still line up when the point count is the same.
+                if plotted != added:
+                    owner.pop(prop)
+                    if new is not None:
+                        owner[prop] = new
                 continue
-            plotted, added = len(trace["x"]), len(new_trace["x"])
-            values = new[:added] if isinstance(new, list) else [new] * added
+            if not append:
+                owner[prop] = values
+                continue
             if not isinstance(current, list):
                 # Points already plotted keep the value they were sharing.
                 current = [default if current is None else current] * plotted
                 owner[prop] = current
-            # Earlier appends may have left the list out of step with the points.
+            # A plot saved before labels were carried over can be out of step.
             del current[plotted:]
             current += [default] * (plotted - len(current))
             if record_ops is not None:
@@ -321,6 +345,8 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
                 return False
+            if not UpdateHandler.coordinates_are_appendable(target, new_trace):
+                return False
             if not UpdateHandler.point_props_are_appendable(target, new_trace):
                 return False
         return True
@@ -347,7 +373,8 @@ class UpdateHandler(BaseHandler):
         if not isinstance(new_marker, dict) or not isinstance(target_marker, dict):
             return False
         return all(
-            prop in target_marker
+            isinstance(target_marker.get(prop), list)
+            and isinstance(new_marker[prop], list)
             for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
             if prop in new_marker
         )
@@ -443,14 +470,20 @@ class UpdateHandler(BaseHandler):
         if "old_content" in p:
             old_p["old_content"] = copy_json_data(p["old_content"])
 
-        p = UpdateHandler.update(
-            p,
-            args,
-            max_text_lines,
-            max_old_content,
-            max_image_history,
-            max_plot_history,
-        )
+        try:
+            p = UpdateHandler.update(
+                p,
+                args,
+                max_text_lines,
+                max_old_content,
+                max_image_history,
+                max_plot_history,
+            )
+        except Exception:
+            # Undo a half-applied update, since browsers are never told about it.
+            p.clear()
+            p.update(old_p)
+            raise
         # ``update()`` hands the pane straight back when it turns an update
         # down: a ``/update`` aimed at a table, an image slider move on a pane
         # holding no frames, a heatmap append whose shape does not line up with

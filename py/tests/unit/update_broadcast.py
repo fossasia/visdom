@@ -1200,7 +1200,8 @@ def labelled_args(text=None, size=None, **extra):
     [
         (["a", "b"], ["c", "d"], ["a", "b", "c", "d"], True),
         (["a", "b"], "c", ["a", "b", "c", "c"], True),
-        (["a", "b"], None, ["a", "b"], True),
+        (["a", "b"], None, ["a", "b", "", ""], True),
+        (["a", "b"], ["c"], ["a", "b", "c", ""], True),
         ("a", "c", "a", True),
         (None, ["c", "d"], ["", "", "c", "d"], False),
         ("a", ["c", "d"], ["a", "a", "c", "d"], False),
@@ -1221,6 +1222,8 @@ def test_append_keeps_text_labels_in_step_with_points(old, new, expected, fast):
     [
         ([5, 10], [20, 30], [5, 10, 20, 30], True),
         ([5, 10], 20, [5, 10, 20, 20], True),
+        ([5, 10], None, [5, 10, 6, 6], True),
+        ([5, 10], [20], [5, 10, 20, 6], True),
         (10, 20, 10, True),
         (10, [20, 30], [10, 10, 20, 30], False),
         (None, [20, 30], [6, 6, 20, 30], False),
@@ -1251,13 +1254,71 @@ def test_replace_swaps_labels_and_sizes():
     assert trace["marker"]["size"] == [20, 30]
 
 
-def test_replace_without_per_point_values_keeps_the_existing_ones():
+def test_replace_pads_short_labels_and_sizes():
+    pane = labelled_pane()
+    args = labelled_args(text=["c"], size=[20], append=False)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["c", ""]
+    assert trace["marker"]["size"] == [20, 6]
+
+
+def test_replace_of_the_same_points_keeps_labels_and_sizes_not_resent():
     pane = labelled_pane(text=["a", "b"], size=[5, 10])
     args = labelled_args(size=10, append=False)
     pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
     trace = pane["content"]["data"][0]
     assert trace["text"] == ["a", "b"]
     assert trace["marker"]["size"] == [5, 10]
+
+
+@pytest.mark.parametrize("size, marker", [(10, {"size": 10}), (None, {})])
+def test_replace_with_another_point_count_drops_old_labels_and_sizes(size, marker):
+    pane = labelled_pane(text=["a", "b", "c"], size=[5, 10, 15], n_points=3)
+    before = copy.deepcopy(pane)
+    args = labelled_args(size=size, append=False)
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert "text" not in trace
+    assert trace["marker"] == marker
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_replace_counts_multicategory_points_within_a_row():
+    pane = labelled_pane(text=["a", "b"])
+    args = labelled_args(text=["c", "d", "e"], append=False)
+    args["data"][0].update(x=[["A", "A", "B"], ["p", "q", "r"]], y=[1, 2, 3])
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["text"] == ["c", "d", "e"]
+
+
+@pytest.mark.parametrize(
+    "append, bad",
+    [
+        (True, "missing-y"),
+        (True, "null-y"),
+        (True, "null-color"),
+        (False, "missing-y"),
+    ],
+)
+def test_a_failed_update_leaves_the_pane_untouched(append, bad):
+    pane = plot_pane(traces=2, marker=True, n_points=2)
+    for trace in pane["content"]["data"]:
+        trace["text"] = ["a", "b"]
+    args = trace_append_args(traces=2, marker=True, n_points=2, append=append)
+    for trace in args["data"]:
+        trace["text"] = ["c", "d"]
+    last = args["data"][1]
+    if bad == "missing-y":
+        del last["y"]
+    elif bad == "null-y":
+        last["y"] = None
+    else:
+        last["marker"] = {"color": None}
+    before = copy.deepcopy(pane)
+    with pytest.raises((KeyError, TypeError)):
+        UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane == before
 
 
 def test_rolling_limit_keeps_appended_labels_and_sizes_aligned():
