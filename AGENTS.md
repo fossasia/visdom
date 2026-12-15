@@ -46,16 +46,25 @@ Version `0.3.1` · Python >= 3.12 · Apache 2.0
 - Visual tests: `npm run test:init` then `npm run test:visual`
 - Pre-commit: `pre-commit run --all-files`
 
+## AI Attribution Rules
+
+1. **PR authoring** — If AI helped create the PR, put one line at the end of
+   the author-written description, above any bot-generated summaries.
+   `Created with <Model> in <Harness/IDE>, run from <Environment>.`
+2. **PR reviews** — If AI helped review the PR, end the review summary, change
+   request or inline comment with
+   `Reviewed with <Model> in <Harness/IDE>, run from <Environment>.`
+
+Name only the tools you used. Include the model version when known. Omit any
+unknown details and their connecting words. For example, if you only know the
+model, write `Reviewed with <Model>.`
+
 ## PR Checklist
 
 - Before opening a PR, follow the [PR self-review workflow](.github/skills/pr-self-review/SKILL.md).
-  Check the three-PR review limit and open only ready-for-review changes. Name the coding
-  and review tools used in the short review comment on the PR.
-- If a coding agent helped prepare the change, append this line to the end of the
-  PR description when creating or updating it: `Coding agent: <tool> (<model and version>)`.
-  Use the model name shown by the tool. List each tool and model if you used more
-  than one. If the tool hides the model, write `model not shown`.
-
+  Check the [open PR limit](CONTRIBUTING.md#pull-requests) and open only ready-for-review changes.
+- Use the [PR template](PULL_REQUEST_TEMPLATE.md) and follow the [attribution rules](#ai-attribution-rules)
+  when writing or updating descriptions and reviews.
 - Branch from `dev` and open PRs against `dev`. Add `pytest` tests in `py/tests/` for Python code and Playwright tests for frontend behavior
 - New test file: put it in `py/tests/unit/` or `py/tests/integration/`, and give it the matching
   `pytestmark` — CI runs `-m unit` as a gate, so an unmarked file is in neither job

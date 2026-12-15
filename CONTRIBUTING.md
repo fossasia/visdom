@@ -128,9 +128,14 @@ We welcome the use of AI tools to assist in writing, debugging, or understanding
 
 Blindly copy-pasting AI-generated code that you cannot explain or debug is not permitted. As the contributor, you are responsible for the correctness and maintenance of the code you submit.
 
-In the PR template, mark whether you used an AI coding tool to prepare the change.
-If you did, end the PR description with `Coding agent: TOOL (MODEL AND VERSION)`.
-List each tool with the model name and version it displayed.
+Mark whether you used AI in the [PR template](PULL_REQUEST_TEMPLATE.md).
+If you did, end your part of the description, above any automated summaries,
+with `Created with <Model> in <Harness/IDE>, run from <Environment>.`
+
+If AI helped with a review, end the review summary, change request or
+inline comment with `Reviewed with <Model> in <Harness/IDE>, run from <Environment>.`
+Name only tools you used. Include the model version when known and omit unknown
+details. See the [attribution rules](AGENTS.md#ai-attribution-rules).
 
 
 ## Pull Requests
@@ -141,11 +146,11 @@ each PR ready for review. Keep work in progress on your fork instead of opening
 a draft. Once you have three open PRs, wait for review and address the feedback.
 Open another when a reviewed PR merges or closes and a slot is available.
 
-Review the final diff yourself and run the checks that cover your change.
-If you used a tool to generate or independently review code, have it review
-the final diff before opening the PR. After opening, name the tools you used
-in one short TL;DR comment on that PR. Say what you checked, what you fixed,
-which tests passed, and what still needs a reviewer's attention. Update that comment if a later push changes the result.
+Follow the [self-review workflow](.github/skills/pr-self-review/SKILL.md).
+Review the final diff yourself and run the relevant checks. If you used a coding
+agent, have it review the final diff too. After opening the PR, post one short
+TL;DR comment with the reviewed commit, fixes, test results and remaining questions.
+Update it after new pushes and follow the [review attribution rules](#ai-usage-guidelines).
 
 1. Fork the repo, create your branch from `dev`, and target `dev` when opening your pull request.
 2. If you've added code that should be tested, add tests. For Python, see [Python Tests](#python-tests) below.

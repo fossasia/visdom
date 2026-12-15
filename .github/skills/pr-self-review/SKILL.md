@@ -19,9 +19,12 @@ description: Review a Visdom branch before opening a pull request and prepare a 
 3. Verify each reported problem against the actual code. Fix confirmed issues,
    run the relevant checks, and re-review the final changes. Record the short
    commit ID, names of the tools actually used, and any checks you could not run.
-4. Format the PR description using the [PR checklist](../../../AGENTS.md#pr-checklist),
-   including its coding-agent disclosure when applicable.
-   When authorized to open the PR, open it ready for review. When authorized to
-   comment, post a single TL;DR on that same PR. Include the reviewed commit,
-   tools used, fixes, test results, and remaining questions. Update that comment
-   after material changes. Otherwise hand the author the prepared text.
+4. Fill out the [PR template](../../../PULL_REQUEST_TEMPLATE.md). Follow the
+   [attribution rules](../../../AGENTS.md#ai-attribution-rules) for both the
+   description and the review. Keep the author line above any automated summaries.
+   Recheck the open PR count immediately before opening a ready PR when authorized.
+5. Before posting or updating a self-review, confirm the PR head is the commit you
+   reviewed. If it changed, review the new diff first. When authorized, post one
+   TL;DR with the commit, fixes, test results and remaining questions. End it with
+   the review attribution when applicable. Update that comment after material
+   changes. Otherwise hand the author the prepared text.

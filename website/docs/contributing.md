@@ -10,7 +10,15 @@ We want to make contributing to this project as easy and transparent as possible
 
 ## Pull Requests
 
-We actively welcome your pull requests.
+Keep at most three PRs open at a time. Keep drafts on your fork and open a PR
+when it is ready for review. At the limit, address feedback and wait for a
+reviewed PR to merge or close before opening another.
+
+Review your diff, run the relevant checks and complete the PR template. If AI
+helped, add the author attribution above any automated summaries. Post one short
+self-review comment with the commit, fixes, checks and open questions. Add review
+attribution when applicable. See the [contributor guide](https://github.com/fossasia/visdom/blob/dev/CONTRIBUTING.md#ai-usage-guidelines)
+for both formats.
 
 1. Fork the repo, create your branch from `dev`, and target `dev` when opening your pull request.
 2. If you've added code that should be tested, add tests.
