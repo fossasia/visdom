@@ -139,6 +139,65 @@ class UpdateHandler(BaseHandler):
     #: what the append actually does.
     APPENDABLE_MARKER_PROPS = ("color",)
 
+    #: Per-point properties as (parent key, property, value Plotly defaults to).
+    POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
+
+    @staticmethod
+    def point_prop(trace, parent, prop):
+        """Read a per-point property, or None when the trace does not have it."""
+        owner = trace if parent is None else trace.get(parent)
+        return owner.get(prop) if isinstance(owner, dict) else None
+
+    @staticmethod
+    def point_props_are_appendable(target, new_trace):
+        """Whether the new labels and sizes only extend lists already in step."""
+        for parent, prop, _ in UpdateHandler.POINT_PROPS:
+            new = UpdateHandler.point_prop(new_trace, parent, prop)
+            if new is None:
+                continue
+            current = UpdateHandler.point_prop(target, parent, prop)
+            if isinstance(current, list):
+                if len(current) != len(target.get("x") or ()):
+                    return False
+            elif isinstance(new, list):
+                return False
+        return True
+
+    @staticmethod
+    def update_point_props(trace, idx, new_trace, append, record_ops=None):
+        """Carry labels and sizes over, called before the coordinates change."""
+        for parent, prop, default in UpdateHandler.POINT_PROPS:
+            new = UpdateHandler.point_prop(new_trace, parent, prop)
+            current = UpdateHandler.point_prop(trace, parent, prop)
+            # Two shared values mean the update has nothing per-point to add.
+            if new is None or not (isinstance(new, list) or isinstance(current, list)):
+                continue
+            owner = trace if parent is None else trace.setdefault(parent, {})
+            if not append:
+                # A shared value may just be the client's default, so keep the list.
+                if isinstance(new, list):
+                    owner[prop] = new
+                continue
+            plotted, added = len(trace["x"]), len(new_trace["x"])
+            values = new[:added] if isinstance(new, list) else [new] * added
+            if not isinstance(current, list):
+                # Points already plotted keep the value they were sharing.
+                current = [default if current is None else current] * plotted
+                owner[prop] = current
+            # Earlier appends may have left the list out of step with the points.
+            del current[plotted:]
+            current += [default] * (plotted - len(current))
+            if record_ops is not None:
+                path = "/content/data/%d/%s" % (
+                    idx,
+                    prop if parent is None else parent + "/" + prop,
+                )
+                for at, value in enumerate(values, plotted):
+                    record_ops.append(
+                        {"op": "add", "path": "%s/%d" % (path, at), "value": value}
+                    )
+            current += values
+
     @staticmethod
     def resolve_trace_idxs(pdata, name):
         """Which traces of ``pdata`` an update naming ``name`` applies to.
@@ -261,6 +320,8 @@ class UpdateHandler(BaseHandler):
             if target.get("type") not in UpdateHandler.APPENDABLE_TRACE_TYPES:
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
+                return False
+            if not UpdateHandler.point_props_are_appendable(target, new_trace):
                 return False
         return True
 
@@ -669,6 +730,9 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            UpdateHandler.update_point_props(
+                pdata[idx], idx, new_trace, append, record_ops
+            )
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":

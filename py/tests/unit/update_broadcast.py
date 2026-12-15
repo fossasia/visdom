@@ -1172,3 +1172,101 @@ def test_rolling_limit_rebases_selected_point_indices():
     assert trace["x"] == [2, 3]
     assert trace["selectedpoints"] == [1]
     assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def labelled_pane(text=None, size=None, n_points=2):
+    """A scatter pane with the given labels and marker sizes."""
+    pane = plot_pane(n_points=n_points)
+    trace = pane["content"]["data"][0]
+    if text is not None:
+        trace["text"] = text
+    if size is not None:
+        trace["marker"] = {"size": size}
+    return pane
+
+
+def labelled_args(text=None, size=None, **extra):
+    """An update of two points with the given labels and marker sizes."""
+    args = trace_append_args(n_points=2, **extra)
+    if text is not None:
+        args["data"][0]["text"] = text
+    if size is not None:
+        args["data"][0]["marker"] = {"size": size}
+    return args
+
+
+@pytest.mark.parametrize(
+    "old, new, expected, fast",
+    [
+        (["a", "b"], ["c", "d"], ["a", "b", "c", "d"], True),
+        (["a", "b"], "c", ["a", "b", "c", "c"], True),
+        (["a", "b"], None, ["a", "b"], True),
+        ("a", "c", "a", True),
+        (None, ["c", "d"], ["", "", "c", "d"], False),
+        ("a", ["c", "d"], ["a", "a", "c", "d"], False),
+        (["a"], ["c", "d"], ["a", "", "c", "d"], False),
+        (["a", "b", "extra"], ["c", "d"], ["a", "b", "c", "d"], False),
+    ],
+)
+def test_append_keeps_text_labels_in_step_with_points(old, new, expected, fast):
+    pane, args = labelled_pane(text=old), labelled_args(text=new)
+    assert UpdateHandler.appendable(pane, args) is fast
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["text"] == expected
+
+
+@pytest.mark.parametrize(
+    "old, new, expected, fast",
+    [
+        ([5, 10], [20, 30], [5, 10, 20, 30], True),
+        ([5, 10], 20, [5, 10, 20, 20], True),
+        (10, 20, 10, True),
+        (10, [20, 30], [10, 10, 20, 30], False),
+        (None, [20, 30], [6, 6, 20, 30], False),
+    ],
+)
+def test_append_keeps_marker_sizes_in_step_with_points(old, new, expected, fast):
+    pane, args = labelled_pane(size=old), labelled_args(size=new)
+    assert UpdateHandler.appendable(pane, args) is fast
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["size"] == expected
+
+
+def test_labels_realign_after_an_append_without_any():
+    pane = labelled_pane(text=["a", "b"])
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(), *CAPS)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(text=["e", "f"]), *CAPS)
+    assert pane["content"]["data"][0]["text"] == ["a", "b", "", "", "e", "f"]
+
+
+def test_replace_swaps_labels_and_sizes():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    args = labelled_args(text=["c", "d"], size=[20, 30], append=False)
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["c", "d"]
+    assert trace["marker"]["size"] == [20, 30]
+
+
+def test_replace_without_per_point_values_keeps_the_existing_ones():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    args = labelled_args(size=10, append=False)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["a", "b"]
+    assert trace["marker"]["size"] == [5, 10]
+
+
+def test_rolling_limit_keeps_appended_labels_and_sizes_aligned():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    pane["max_points"] = 3
+    before = copy.deepcopy(pane)
+    args = labelled_args(text=["c", "d"], size=[20, 30])
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["b", "c", "d"]
+    assert trace["marker"]["size"] == [10, 20, 30]
+    assert jsonpatch.apply_patch(before, ops) == pane
