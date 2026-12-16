@@ -24,7 +24,7 @@ import os
 import uuid
 from collections import OrderedDict
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 
 import tornado.escape
 from visdom.utils.shared_utils import (
@@ -110,6 +110,8 @@ class PostHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="the first entry of 'data' must be an object with a 'type'"
             )
+        if "opts" in req and not isinstance(req["opts"], Mapping):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
 
         eid = extract_eid(req)
         await ensure_env_loaded(self, eid)
@@ -123,6 +125,8 @@ class ExistsHandler(BaseHandler):
     def wrap_func(handler, args):
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
+        if not isinstance(args["win"], Hashable):
+            raise tornado.web.HTTPError(400, reason="'win' must be hashable")
         eid = extract_eid(args)
         if eid in handler.state and args["win"] in handler.state[eid]["jsons"]:
             handler.write("true")
@@ -802,6 +806,8 @@ class UpdateHandler(BaseHandler):
     def wrap_func(handler, args):
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
+        if not isinstance(args["win"], Hashable):
+            raise tornado.web.HTTPError(400, reason="'win' must be hashable")
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:

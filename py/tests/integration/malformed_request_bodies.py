@@ -80,6 +80,16 @@ class TestEventsMalformedBody(VisdomHTTPTestCase):
 
         self.assertEqual(self._app.state["main"]["jsons"], {})
 
+    def test_non_object_opts_is_a_bad_request(self):
+        for opts in ("text", [1, 2], 7, None):
+            resp = self.post_json(
+                "/events",
+                {"data": [{"type": "text", "content": "hello"}], "opts": opts},
+            )
+
+            self.assertEqual(resp.code, 400, opts)
+            self.assertIn("opts", resp.reason)
+
     def test_a_trace_without_content_is_still_accepted(self):
         for trace in ({"type": "table"}, {"type": "image"}):
             resp = self.post_json("/events", {"data": [trace], "layout": {}})
@@ -118,6 +128,16 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
 
         self.assertEqual(resp.code, 400)
         self.assertIn("win", resp.reason)
+
+    def test_unhashable_win_is_a_bad_request(self):
+        for win in (["w"], {"id": "w"}):
+            resp = self.post_json(
+                "/update",
+                {"win": win, "data": [{"type": "text", "content": "b"}]},
+            )
+
+            self.assertEqual(resp.code, 400, win)
+            self.assertIn("win", resp.reason)
 
     def test_a_valid_update_still_works(self):
         win = self.create_window([{"type": "text", "content": "a"}], win="w")
