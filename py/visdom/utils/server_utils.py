@@ -1,6 +1,7 @@
-#!/usr/bin/env python3
-
-# Copyright 2017-present, The Visdom Authors
+869
+                        destWidJson["content"]["data"][dataIdx]["name"] = (
+                            "{}_{}".format(eidNums[eid], data["name"])
+                        )
 # All rights reserved.
 #
 # This source code is licensed under the license found in the
