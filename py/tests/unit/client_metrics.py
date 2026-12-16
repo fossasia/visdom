@@ -342,13 +342,8 @@ def test_trapz_area_returns_a_plain_float():
 
 
 def test_trapz_area_falls_back_when_numpy_has_no_trapezoid():
-    """numpy < 2.0 has only np.trapz, and np.trapezoid is what 2.0 renamed it to.
-
-    np.trapz was removed outright in numpy 2.0, so on the version this suite
-    runs against the fallback branch is unreachable without standing both
-    attributes up by hand.
-    """
-    with patch.object(np, "trapezoid", None):
+    """Exercise the fallback whether or not NumPy provides np.trapezoid."""
+    with patch.object(np, "trapezoid", None, create=True):
         with patch.object(np, "trapz", lambda y, x: 42.0, create=True):
             assert _trapz_area(np.array([0.0, 1.0]), np.array([0.0, 1.0])) == 42.0
 
