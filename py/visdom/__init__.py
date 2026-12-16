@@ -319,6 +319,17 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _json_strings(value):
+    """``value`` with an ndarray turned into a list and bytes decoded to text."""
+    if isndarray(value):
+        value = value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_json_strings(item) for item in value]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def _title2str(opts):
     if opts.get("title") is not None:
         if isnum(opts.get("title")):
@@ -5252,18 +5263,22 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.labels`     : list of node labels (alternative to the `labels` arg)
+        - `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
         - `opts.pad`        : node padding in px (`number`; default = 15)
         - `opts.thickness`  : node thickness in px (`number`; default = 20)
         - `opts.orientation`: `'h'` (default) or `'v'`
-        - `opts.nodecolor`  : node color(s) (`string` or list of strings)
-        - `opts.linkcolor`  : link color(s) (`string` or list of strings)
+        - `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+        - `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
         - `opts.layoutopts` : `dict` of additional backend layout options, e.g.
           `layoutopts = {'plotly': {'font': {'size': 10}}}`.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        # opts are sent along with the plot, so they have to be JSON serializable too.
+        for key in ("labels", "nodecolor", "linkcolor"):
+            if opts.get(key) is not None:
+                opts[key] = _json_strings(opts[key])
 
         source = np.asarray(source)
         target = np.asarray(target)
@@ -5309,7 +5324,7 @@ class Visdom(object):
 
         node = {"pad": pad, "thickness": thickness}
         if labels is not None:
-            node["label"] = list(labels)
+            node["label"] = _json_strings(list(labels))
         if opts.get("nodecolor") is not None:
             node["color"] = opts.get("nodecolor")
 
