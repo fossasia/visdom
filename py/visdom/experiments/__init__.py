@@ -6,6 +6,13 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+from visdom.experiments.alerts import (
+    Alert,
+    build_alert,
+    condition_name,
+    MAX_ALERTS_PER_ENV,
+    parse_condition,
+)
 from visdom.experiments.compare import (
     ComparableExperiment,
     SECTIONS,
@@ -54,6 +61,7 @@ from visdom.experiments.tags import (
 )
 
 __all__ = [
+    "Alert",
     "And",
     "ComparableExperiment",
     "Comparison",
@@ -65,6 +73,7 @@ __all__ = [
     "ExperimentLike",
     "ExperimentStore",
     "LiveUpdateQueue",
+    "MAX_ALERTS_PER_ENV",
     "MAX_QUERY_DEPTH",
     "MAX_QUERY_LENGTH",
     "METADATA_KEY",
@@ -78,9 +87,12 @@ __all__ = [
     "Tag",
     "normalize_tags",
     "tags_to_mapping",
+    "build_alert",
     "build_comparison",
     "build_record",
+    "condition_name",
     "flatten_experiments",
+    "parse_condition",
     "parse_query",
     "resolve_targets",
     "retarget_experiment",
