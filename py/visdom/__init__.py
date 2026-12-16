@@ -36,6 +36,7 @@ import operator
 from urllib.parse import quote, urlparse, urlunparse
 import logging
 import warnings
+import datetime
 import time
 import errno
 from collections import OrderedDict
@@ -966,6 +967,7 @@ def _tick_opts(opts):
     the caller's dict is left as it was. ``datetime64`` arrays become ISO 8601
     strings, with NaT as ``None``: ``tolist()`` would give integers for
     nanoseconds and ``datetime``/``date`` objects, which JSON rejects, otherwise.
+    ``date``/``datetime`` objects in an object array become ISO strings too.
     """
     if opts is None:
         return {}
@@ -979,7 +981,10 @@ def _tick_opts(opts):
             strings = np.datetime_as_string(values).tolist()
             converted[key] = [None if n else s for s, n in zip(strings, nat)]
         else:
-            converted[key] = [_json_legend_label(v) for v in values.tolist()]
+            converted[key] = [
+                v.isoformat() if isinstance(v, datetime.date) else _json_legend_label(v)
+                for v in values.tolist()
+            ]
     return dict(opts, **converted) if converted else opts
 
 

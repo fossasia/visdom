@@ -29,6 +29,7 @@ Several of these functions are unusual enough to trip up a reader:
 import base64
 import binascii
 import builtins
+import datetime
 import json
 import sys
 import tracemalloc
@@ -1338,6 +1339,17 @@ def test_tick_opts_turns_datetime64_into_iso_strings(unit, expected):
     ticks = np.array(["2024-01-02T03:04:05"], dtype="datetime64[%s]" % unit)
     out = _tick_opts({"xtickvals": ticks})
     assert out["xtickvals"] == [expected]
+    json.dumps(out, cls=NanSafeEncoder)
+
+
+def test_tick_opts_turns_date_objects_into_iso_strings():
+    """An object array of ``date``/``datetime`` objects is not JSON serializable."""
+    ticks = np.array(
+        [datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5)],
+        dtype=object,
+    )
+    out = _tick_opts({"xtickvals": ticks})
+    assert out["xtickvals"] == ["2024-01-02", "2024-01-02T03:04:05"]
     json.dumps(out, cls=NanSafeEncoder)
 
 
