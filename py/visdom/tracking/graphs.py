@@ -215,7 +215,14 @@ class TrackedVisdom:
                 if record_data:
                     object.__setattr__(self, "_captured_calls", [])
                     prev_hook = self._vis._on_send
-                    self._vis._on_send = self._capture_send
+                    owner = threading.current_thread()
+
+                    def capture(msg, endpoint):
+                        # Untracked plots on the same client bypass the hook lock.
+                        if threading.current_thread() is owner:
+                            self._capture_send(msg, endpoint)
+
+                    self._vis._on_send = capture
                 try:
                     try:
                         result = bound_method(*args, **kwargs)
