@@ -7,6 +7,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
     get_new_window_id,
     get_rand_id,
     _coerce_image_slider_index,
@@ -4239,7 +4240,8 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
+        - `opts.colormap`: colormap (`string`; default = `'Viridis'`, or the
+                           existing colormap when appending or prepending)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
         - `opts.columnnames`: `list` containing x-axis labels
@@ -4275,7 +4277,10 @@ class Visdom(object):
 
         assert X.ndim == 2, "data should be two-dimensional"
         opts = {} if opts is None else opts
-        opts["colormap"] = opts.get("colormap", "Viridis")
+        if not is_appending:
+            # An append leaves the colormap out unless it was asked for: the
+            # server ignores a missing one, so the plot keeps its own.
+            opts["colormap"] = opts.get("colormap", DEFAULT_HEATMAP_COLORMAP)
         _title2str(opts)
         _assert_opts(opts)
 

@@ -39,6 +39,7 @@ from visdom.server.defaults import (
     DEFAULT_PORT,
 )
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
     warn_once,
     copy_json_data,
     get_rand_id,
@@ -963,11 +964,34 @@ def create_args_for_append(args):
     it. Clients that don't send the key are unaffected -- the layout stays
     whatever ``layout`` held, defaulting to ``{}`` rather than raising when the
     request omits it entirely.
+
+    A heatmap append likewise sends a null ``colorscale`` when the caller named
+    no colormap, so that an existing plot keeps its own. A new window has none
+    to keep, so it gets the default one.
     """
     layout = args.get("layout")
     if not layout:
         layout = args.get("layout_create")
-    return dict(args, layout=layout if isinstance(layout, dict) else {})
+    created = dict(args, layout=layout if isinstance(layout, dict) else {})
+    if isinstance(args.get("data"), list):
+        created["data"] = [_with_default_colorscale(t) for t in args["data"]]
+    return created
+
+
+def _with_default_colorscale(trace):
+    """Fill in the null ``colorscale`` of a heatmap trace.
+
+    A trace without the key is left alone: that is a client that never set one,
+    not one that deferred to the existing plot.
+    """
+    if (
+        isinstance(trace, dict)
+        and trace.get("type") == "heatmap"
+        and "colorscale" in trace
+        and trace["colorscale"] is None
+    ):
+        return dict(trace, colorscale=DEFAULT_HEATMAP_COLORMAP)
+    return trace
 
 
 def window(args):

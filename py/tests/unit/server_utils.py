@@ -156,6 +156,23 @@ def test_layout_create_only_fills_in_the_empty_layout_an_append_sends():
     assert create_args_for_append({"data": []})["layout"] == {}
 
 
+def test_a_created_heatmap_gets_the_default_for_a_null_colorscale_only():
+    traces = [
+        {"type": "heatmap", "colorscale": None},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    args = {"data": traces}
+    assert create_args_for_append(args)["data"] == [
+        {"type": "heatmap", "colorscale": "Viridis"},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    assert traces[0]["colorscale"] is None, "the request itself is left alone"
+
+
 # --------------------------------------------------------------- stringify ----
 
 

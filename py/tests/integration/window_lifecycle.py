@@ -439,6 +439,23 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
                         np.concatenate(pieces, axis=axis).tolist(),
                     )
 
+    def test_heatmap_appends_keep_the_colormap_unless_given_another(self):
+        vis = self.client(use_preflight_checks=False)
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            with self.subTest(update=update):
+                extra = np.ones((1, 2) if update.endswith("Row") else (2, 1))
+                vis.heatmap(np.ones((2, 2)), win=update, opts=dict(colormap="Electric"))
+                vis.heatmap(extra, win=update, update=update)
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["colorscale"], "Electric")
+                self.assertEqual(
+                    np.shape(trace["z"]), (3, 2) if extra.shape[0] == 1 else (2, 3)
+                )
+
+                vis.heatmap(extra, win=update, update=update, opts=dict(colormap="Hot"))
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["colorscale"], "Hot")
+
 
 class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
     client = TestClientCreatesWithoutPreflight.client
