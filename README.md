@@ -1267,6 +1267,8 @@ vis.learning_curve(
 ```
 
 
+For custom labels, use a metric-name mapping such as `opts={"legend": {"train_loss": "Training loss", "val_loss": "Validation loss"}}`. Pass the same mapping on updates and removals: metric order can change, and a subset of metrics can be updated without shifting labels. Missing mapping keys keep their metric names. Labels must be unique strings, and a fallback metric name cannot reuse an explicitly mapped label, even across separate calls. List/tuple legends remain positional when creating a plot. Updates and removals with list/tuple legends target metric names, as before, and warn when the list differs from the supplied metric names. Use the mapping form to update or remove traces whose display labels differ from their metric names.
+
 #### vis.stem
 This function draws a stem plot. It takes as input an `N` or `NxM` tensor
 `X` that specifies the values of the `N` points in the `M` time series.
@@ -1460,12 +1462,12 @@ by their index alone.
 
 The following `opts` are supported:
 
-- `opts.labels`     : list of node labels (alternative to the `labels` arg)
+- `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
 - `opts.pad`        : node padding in px (`number`; default = 15)
 - `opts.thickness`  : node thickness in px (`number`; default = 20)
 - `opts.orientation`: `'h'` (default) or `'v'`
-- `opts.nodecolor`  : node color(s) (`string` or list of strings)
-- `opts.linkcolor`  : link color(s) (`string` or list of strings)
+- `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+- `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout.
 
 #### vis.dual_axis_lines
