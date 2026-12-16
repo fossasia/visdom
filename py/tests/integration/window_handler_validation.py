@@ -237,11 +237,33 @@ class TestDeeplyNestedBodies(VisdomHTTPTestCase):
     """A body nested past the recursion limit is bad JSON, not a crash."""
 
     def test_every_window_route_answers_400_not_500(self):
-        body = "[" * 100000 + "]" * 100000
+        # Unterminated, so the parse fails on every Python: where the
+        # recursion limit ends it early the failure is the depth, and
+        # where it does not, there is no closing bracket to find. Either
+        # way it is the decoder that refuses the body, deterministically.
+        body = "[" * 100000
         for path in ("/win_exists", "/close", "/win_data"):
             resp = post_raw(self, path, body)
             self.assertEqual(resp.code, 400)
             self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_deep_balanced_body_is_still_never_a_500(self):
+        # A balanced body this deep decodes on Pythons whose parser reads
+        # past it, and the object rule then refuses the array -- on the
+        # others the decoder refuses the depth first. Which of the two
+        # rules fires depends on the Python, so only the code is
+        # version-independent.
+        body = "[" * 100000 + "]" * 100000
+        for path in ("/win_exists", "/close", "/win_data"):
+            resp = post_raw(self, path, body)
+            self.assertEqual(resp.code, 400)
+
+    def test_a_body_that_decodes_to_a_non_object_is_refused_as_one(self):
+        # The object rule itself, asserted on a body every Python decodes.
+        for path in ("/win_exists", "/close", "/win_data"):
+            resp = post_raw(self, path, "[1, 2, 3]")
+            self.assertEqual(resp.code, 400)
+            self.assertIn("request body must be an object", resp.reason)
 
 
 class TestValidationLeavesNoDamage(VisdomHTTPTestCase):
