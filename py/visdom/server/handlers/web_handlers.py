@@ -66,6 +66,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     check_max_points,
     trim_plot_points,
+    with_default_colorscale,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
@@ -566,7 +567,7 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.append(new_data[0])
+            pdata.append(with_default_colorscale(new_data[0]))
             return p
 
         # update heatmap

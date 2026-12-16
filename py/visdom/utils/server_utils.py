@@ -974,11 +974,11 @@ def create_args_for_append(args):
         layout = args.get("layout_create")
     created = dict(args, layout=layout if isinstance(layout, dict) else {})
     if isinstance(args.get("data"), list):
-        created["data"] = [_with_default_colorscale(t) for t in args["data"]]
+        created["data"] = [with_default_colorscale(t) for t in args["data"]]
     return created
 
 
-def _with_default_colorscale(trace):
+def with_default_colorscale(trace):
     """Fill in the null ``colorscale`` of a heatmap trace.
 
     A trace without the key is left alone: that is a client that never set one,

@@ -4276,7 +4276,9 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = {} if opts is None else opts
+        # Copied so a filled-in default cannot reach a later append that reuses
+        # the caller's dict, where it would pass for a colormap they chose.
+        opts = {} if opts is None else dict(opts)
         if not is_appending:
             # An append leaves the colormap out unless it was asked for: the
             # server ignores a missing one, so the plot keeps its own.

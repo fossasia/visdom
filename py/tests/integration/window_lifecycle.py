@@ -456,6 +456,33 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
                 trace = self.get_win_data(update)["content"]["data"][0]
                 self.assertEqual(trace["colorscale"], "Hot")
 
+    def test_heatmap_append_with_reused_opts_keeps_the_current_colormap(self):
+        vis = self.client(use_preflight_checks=False)
+        opts = dict(title="Heat")
+        vis.heatmap(np.ones((2, 2)), win="hm", opts=opts)
+        self.assertEqual(opts, {"title": "Heat"})
+
+        row = np.ones((1, 2))
+        vis.heatmap(row, win="hm", update="appendRow", opts=dict(colormap="Hot"))
+        vis.heatmap(row, win="hm", update="appendRow", opts=opts)
+        trace = self.get_win_data("hm")["content"]["data"][0]
+        self.assertEqual(trace["colorscale"], "Hot")
+
+    def test_heatmap_append_after_a_remove_gets_the_default_colormap(self):
+        vis = self.client(use_preflight_checks=False)
+        data = np.ones((2, 2))
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            for given, expected in ((None, "Viridis"), ("Hot", "Hot")):
+                with self.subTest(update=update, given=given):
+                    win = "{}_{}".format(update, given)
+                    vis.heatmap(data, win=win)
+                    vis.heatmap(None, win=win, update="remove")
+                    self.assertEqual(self.get_win_data(win)["content"]["data"], [])
+                    opts = {} if given is None else dict(colormap=given)
+                    vis.heatmap(data, win=win, update=update, opts=opts)
+                    trace = self.get_win_data(win)["content"]["data"][0]
+                    self.assertEqual(trace["colorscale"], expected)
+
 
 class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
     client = TestClientCreatesWithoutPreflight.client
