@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -761,7 +762,16 @@ def test_slider_index_rejects_non_numbers(index):
         _coerce_image_slider_index(index)
 
 
-@pytest.mark.parametrize("index", [2.5, float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "index",
+    [
+        2.5,
+        float("nan"),
+        float("inf"),
+        Fraction(2**54 - 1, 2**54),  # Rounds to 1.0 as a Python float.
+        np.nextafter(np.longdouble(1), np.longdouble(0)),
+    ],
+)
 def test_slider_index_rejects_unusable_floats(index):
     """A fractional or non-finite float cannot name a frame."""
     with pytest.raises(ValueError):

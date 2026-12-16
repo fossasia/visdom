@@ -106,8 +106,10 @@ def _coerce_image_slider_index(index):
     if isinstance(index, numbers.Real):
         if not math.isfinite(index):
             raise ValueError("image slider index must be finite")
-        if float(index).is_integer():
-            return int(index)
+        # Converting to float first can round a fractional index to a whole frame.
+        frame = int(index)
+        if index == frame:
+            return frame
         raise ValueError(
             "image slider index must be an integer, got {!r}".format(index)
         )
