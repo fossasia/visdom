@@ -32,6 +32,7 @@ import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
 import numbers
+import operator
 from urllib.parse import quote, urlparse, urlunparse
 import logging
 import warnings
@@ -317,6 +318,17 @@ def _finite_range(ar, *, as_float=True):
     if as_float:
         return float(ar_min), float(ar_max)
     return ar_min.item(), ar_max.item()
+
+
+def _json_strings(value):
+    """``value`` with an ndarray turned into a list and bytes decoded to text."""
+    if isndarray(value):
+        value = value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_json_strings(item) for item in value]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 def _title2str(opts):
@@ -2939,10 +2951,19 @@ class Visdom(object):
                 img = np.transpose(img, (1, 2, 0))
                 im = Image.fromarray(img, mode="RGBA")
             else:
-                raise ValueError(
+                message = (
                     f"Unsupported number of image channels: {nchannels}. "
                     "Only 1 (grayscale), 3 (RGB), or 4 (RGBA) channels are supported."
                 )
+                # (8, 8, 3) may be an HxWxC image or an 8-channel feature map,
+                # so the transpose is offered, not asserted.
+                if img.shape[0] > 4 and img.shape[1] > 4 and img.shape[2] in (1, 3, 4):
+                    message += (
+                        f" If shape {img.shape} is HxWxC (channels last), use"
+                        " np.transpose(img, (2, 0, 1)), or img.permute(2, 0, 1)"
+                        " for a torch tensor, first."
+                    )
+                raise ValueError(message)
         else:
             raise ValueError(
                 f"Unsupported image dimensions: {img.ndim}. "
@@ -3204,12 +3225,39 @@ class Visdom(object):
             if tensor.shape[0] == 1:  # if single-channel, convert to 3-channel
                 tensor = np.repeat(tensor, 3, 0)
             return self.image(tensor, win, env, opts)
+        if tensor.ndim == 4 and tensor.shape[1] not in (1, 3, 4):
+            # Checked before the grid, so the message names the batch's shape.
+            message = (
+                f"Unsupported number of image channels: {tensor.shape[1]}. "
+                "Only 1 (grayscale), 3 (RGB), or 4 (RGBA) channels are supported."
+            )
+            if (
+                tensor.shape[1] > 4  # both sides look like an image's,
+                and tensor.shape[2] > 4  # as in image()
+                and tensor.shape[3] in (1, 3, 4)
+                and tensor.size
+            ):
+                message += (
+                    f" If shape {tensor.shape} is NxHxWxC (channels last), use"
+                    " np.transpose(batch, (0, 3, 1, 2)), or batch.permute(0, 3, 1, 2)"
+                    " for a torch tensor, first."
+                )
+            raise ValueError(message)
         if tensor.ndim == 4 and tensor.shape[1] == 1:  # single-channel images
             tensor = np.repeat(tensor, 3, 1)
 
         # make 4D tensor of images into a grid
         nmaps = tensor.shape[0]
-        xmaps = min(nrow, nmaps)
+        if nmaps == 0:
+            raise ValueError("images() needs at least one image")
+        # Any integer index value, such as np.array(2) or torch.tensor(2).
+        try:
+            rows = 0 if isinstance(nrow, bool) else operator.index(nrow)
+        except TypeError:
+            rows = 0
+        if rows < 1:
+            raise ValueError("nrow should be a positive integer, got {!r}".format(nrow))
+        xmaps = min(rows, nmaps)
         ymaps = int(math.ceil(float(nmaps) / xmaps))
         height = int(tensor.shape[2] + 2 * padding)
         width = int(tensor.shape[3] + 2 * padding)
@@ -3488,6 +3536,13 @@ class Visdom(object):
         `step` can be a scalar or a 1D series matching the metric length. When
         `update='append'`, `step` must be specified to avoid repeatedly appending
         points at the same x-coordinate.
+
+        `opts.legend` can map metric names to display labels. Reuse this mapping
+        on updates to keep labels attached to their metrics when the order changes
+        or only a subset is updated. Missing keys use the metric name, which
+        cannot match another metric's mapped label. List/tuple legends are
+        positional at creation. Updates use metric names and warn if the supplied
+        labels differ from the current metric names.
         """
         _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
@@ -3537,17 +3592,43 @@ class Visdom(object):
         if opts.get("legend") is None:
             legend = names
             opts["legend"] = legend
+        elif isinstance(opts["legend"], Mapping):
+            mapping = opts["legend"]
+            labels = mapping.values()
+            assert all(
+                isinstance(label, str) for label in labels
+            ), "legend mapping values should be strings"
+            reserved_labels = set(labels)
+            assert len(reserved_labels) == len(
+                mapping
+            ), "legend labels should be unique"
+            assert all(
+                name in mapping or name not in reserved_labels for name in names
+            ), "legend labels should be unique"
+            legend = [mapping.get(name, name) for name in names]
+            assert len(set(legend)) == len(legend), "legend labels should be unique"
+            opts["legend"] = legend
         else:
             legend = opts["legend"]
             assert isinstance(legend, (tuple, list)), "legend should be a list or tuple"
-            assert len(legend) >= len(
-                names
-            ), "legend should have at least as many entries as metrics"
+            if update is None:
+                assert len(legend) >= len(
+                    names
+                ), "legend should have at least as many entries as metrics"
+            else:
+                if list(legend) != names:
+                    warnings.warn(
+                        "Positional legends do not select traces on learning_curve updates. "
+                        "Use a metric-name mapping for custom labels.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                legend = names
 
         if update is not None:
             result = None
-            # Send one named update per metric so mapping order cannot swap traces.
-            for name, values in zip(names, series):
+            # A keyed legend keeps custom trace names stable across updates.
+            for name, values in zip(legend, series):
                 metric_opts = None
                 if update != "remove":
                     metric_opts = dict(opts)
@@ -5251,18 +5332,22 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.labels`     : list of node labels (alternative to the `labels` arg)
+        - `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
         - `opts.pad`        : node padding in px (`number`; default = 15)
         - `opts.thickness`  : node thickness in px (`number`; default = 20)
         - `opts.orientation`: `'h'` (default) or `'v'`
-        - `opts.nodecolor`  : node color(s) (`string` or list of strings)
-        - `opts.linkcolor`  : link color(s) (`string` or list of strings)
+        - `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+        - `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
         - `opts.layoutopts` : `dict` of additional backend layout options, e.g.
           `layoutopts = {'plotly': {'font': {'size': 10}}}`.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        # opts are sent along with the plot, so they have to be JSON serializable too.
+        for key in ("labels", "nodecolor", "linkcolor"):
+            if opts.get(key) is not None:
+                opts[key] = _json_strings(opts[key])
 
         source = np.asarray(source)
         target = np.asarray(target)
@@ -5308,7 +5393,7 @@ class Visdom(object):
 
         node = {"pad": pad, "thickness": thickness}
         if labels is not None:
-            node["label"] = list(labels)
+            node["label"] = _json_strings(list(labels))
         if opts.get("nodecolor") is not None:
             node["color"] = opts.get("nodecolor")
 
