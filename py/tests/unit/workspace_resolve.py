@@ -225,3 +225,111 @@ def test_a_remembered_refusal_is_raised_without_a_thread(gateway):
 
     assert refused.value.status_code == 403
     assert gateway.call_count == 1
+
+
+def test_storage_refusal_matches_any_spelling_of_the_workspace_id(gateway):
+    workspace_id = "12345678-1234-5678-1234-567812345678"
+    manager = WorkspaceManager(gateway_url="http://gateway:8085", cache_ttl=0)
+    gateway.return_value = answer(
+        200,
+        {
+            "workspace_id": workspace_id.upper(),
+            "role": "member",
+            "storage_full": "out of room",
+        },
+    )
+
+    manager.resolve("key-a", "alpha")
+    assert manager.storage_refusal(workspace_id) == "out of room"
+    assert manager.storage_refusal(workspace_id.replace("-", "")) == "out of room"
+
+    gateway.return_value = answer(
+        200, {"workspace_id": workspace_id.replace("-", ""), "role": "member"}
+    )
+    manager.resolve_session("token", "alpha")
+    assert manager.storage_refusal(workspace_id) is None
+    assert manager.storage_refusal(workspace_id.upper()) is None
+
+
+def test_forgetting_a_slug_clears_remembered_refusals_and_storage_state(gateway):
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gateway.side_effect = [
+        answer(200, {"workspace_id": "ws-a", "role": "member", "storage_full": "full"}),
+        answer(403, {"detail": "Not a member"}),
+        answer(200, {"workspace_id": "ws-b", "role": "member", "storage_full": "full"}),
+        answer(403, {"detail": "Not a member"}),
+        answer(200, {"workspace_id": "ws-a", "role": "member"}),
+    ]
+
+    manager.resolve("key-a", "alpha")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "alpha")
+    manager.resolve("key-b", "beta")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "beta")
+
+    manager.forget("alpha")
+
+    assert manager.storage_refusal("ws-a") is None
+    assert manager.storage_refusal("ws-b") == "full"
+    assert manager.resolve("key-denied", "alpha") == ("ws-a", "member")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "beta")
+    assert gateway.call_count == 5
+
+
+def test_forgetting_a_slug_keeps_storage_state_when_another_slug_still_uses_it(gateway):
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gateway.return_value = answer(
+        200, {"workspace_id": "ws-a", "role": "member", "storage_full": "full"}
+    )
+
+    manager.resolve("key-a", "alpha")
+    manager.resolve("key-a", "alias")
+    manager.forget("alpha")
+
+    assert manager.storage_refusal("ws-a") == "full"
+
+    manager.forget("alias")
+    assert manager.storage_refusal("ws-a") is None
+
+
+def test_forgetting_a_workspace_clears_storage_state_and_errors(gateway):
+    workspace_id = "12345678-1234-5678-1234-567812345678"
+    other_id = "87654321-4321-8765-4321-876543218765"
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gateway.side_effect = [
+        answer(
+            200,
+            {
+                "workspace_id": workspace_id.upper(),
+                "role": "member",
+                "storage_full": "full",
+            },
+        ),
+        answer(403, {"detail": "Not a member"}),
+        answer(
+            200, {"workspace_id": other_id, "role": "member", "storage_full": "full"}
+        ),
+        answer(403, {"detail": "Not a member"}),
+        answer(404, {"detail": "Workspace not found"}),
+    ]
+
+    manager.resolve("key-a", "alpha")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "alpha")
+    manager.resolve("key-b", "beta")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "beta")
+
+    manager.forget_workspace(workspace_id)
+
+    assert manager.storage_refusal(workspace_id) is None
+    assert manager.storage_refusal(other_id) == "full"
+    with pytest.raises(WorkspaceAuthError) as refused:
+        manager.resolve("key-denied", "alpha")
+    assert refused.value.status_code == 404
+    with pytest.raises(WorkspaceAuthError) as beta_refused:
+        manager.resolve("key-denied", "beta")
+    assert beta_refused.value.status_code == 403
+    assert gateway.call_count == 5

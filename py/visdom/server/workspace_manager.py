@@ -86,19 +86,43 @@ class WorkspaceManager:
 
     def forget(self, workspace_slug):
         with self._lock:
-            self._cache = {
+            removed_ids = set()
+            kept = {}
+            for key, value in self._cache.items():
+                if key[2] == workspace_slug:
+                    removed_ids.add(canonical_id(value[0]))
+                else:
+                    kept[key] = value
+            self._cache = kept
+            self._errors = {
                 key: value
-                for key, value in self._cache.items()
+                for key, value in self._errors.items()
                 if key[2] != workspace_slug
             }
+            still_cached = {canonical_id(value[0]) for value in self._cache.values()}
+            for workspace_id in removed_ids - still_cached:
+                self._full.pop(workspace_id, None)
 
     def forget_workspace(self, workspace_id):
+        target = canonical_id(workspace_id)
         with self._lock:
-            self._cache = {
-                key: value
-                for key, value in self._cache.items()
-                if canonical_id(value[0]) != canonical_id(workspace_id)
-            }
+            removed_slugs = set()
+            kept = {}
+            for key, value in self._cache.items():
+                if canonical_id(value[0]) == target:
+                    removed_slugs.add(key[2])
+                else:
+                    kept[key] = value
+            self._cache = kept
+            still_cached_slugs = {key[2] for key in self._cache}
+            evicted_slugs = removed_slugs - still_cached_slugs
+            if evicted_slugs:
+                self._errors = {
+                    key: value
+                    for key, value in self._errors.items()
+                    if key[2] not in evicted_slugs
+                }
+            self._full.pop(target, None)
 
     async def resolve_off_loop(self, method, credential, workspace_slug):
         """Resolve as ``method`` would, without blocking the loop on a cache miss."""
@@ -147,15 +171,17 @@ class WorkspaceManager:
             )
 
     def storage_refusal(self, workspace_id):
+        key = canonical_id(workspace_id)
         with self._lock:
-            return self._full.get(workspace_id)
+            return self._full.get(key)
 
     def _note_storage(self, workspace_id, refusal):
+        key = canonical_id(workspace_id)
         with self._lock:
             if _filled(refusal):
-                self._full[workspace_id] = refusal
+                self._full[key] = refusal
             else:
-                self._full.pop(workspace_id, None)
+                self._full.pop(key, None)
 
     def _fetch(self, endpoint, headers, workspace_slug):
         url = f"{self.gateway_url}/api/v1/visdom/{endpoint}"
