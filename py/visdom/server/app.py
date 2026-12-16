@@ -724,6 +724,8 @@ class Application(tornado.web.Application):
         so the reload writer and an ongoing autosave writer never share the same
         ``.tmp`` file at once.
         """
+        if self.server_state._storage_shut_down:
+            return
         executor = self.server_state.storage_executor
         futures = []
         try:
@@ -738,8 +740,15 @@ class Application(tornado.web.Application):
                     space_snap = snapshot_state(space.state)
                     futures.append(executor.submit(space.storage.save_all, space_snap))
 
+            first_error = None
             for fut in futures:
-                fut.result()
+                try:
+                    fut.result()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
 
             self.server_state.dirty_envs.clear()
             self.server_state.saving_envs.clear()
