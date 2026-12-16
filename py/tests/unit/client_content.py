@@ -413,6 +413,38 @@ def test_table_rejects_bad_torch_tensor_dimensions(capture_send):
         capture_send(lambda v: v.table([torch.tensor([[1, 2]])], headers=["a", "b"]))
 
 
+def test_table_accepts_sparse_torch_tensors(capture_send):
+    torch = pytest.importorskip("torch")
+    sparse_data = torch.tensor([[1.0, 0.0], [0.0, 2.0]]).to_sparse()
+    sparse_headers = torch.tensor([0, 1]).to_sparse()
+    sent = capture_send(lambda v: v.table(sparse_data, headers=sparse_headers))
+    assert block(sent)["content"] == {
+        "headers": [0, 1],
+        "rows": [[1.0, 0.0], [0.0, 2.0]],
+    }
+
+    sparse_rows = [
+        torch.tensor([1.0, 0.0]).to_sparse(),
+        torch.tensor([0.0, 2.0]).to_sparse(),
+    ]
+    row_sent = capture_send(lambda v: v.table(sparse_rows, headers=["a", "b"]))
+    assert block(row_sent)["content"]["rows"] == [[1.0, 0.0], [0.0, 2.0]]
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max <= np.finfo(np.float64).max,
+    reason="longdouble is no wider than float64 on this platform",
+)
+def test_table_preserves_out_of_float_range_longdouble_as_string(capture_send):
+    huge = np.longdouble("1e400")
+    tiny = np.longdouble("1e-400")
+    sent = capture_send(lambda v: v.table([[huge, tiny]], headers=["huge", "tiny"]))
+    rows = block(sent)["content"]["rows"]
+    assert rows == [[str(huge), str(tiny)]]
+    assert all(type(cell) is str for cell in rows[0])
+    json.dumps(sent["payload"])
+
+
 # ------------------------------------------------------------ html_table ----
 
 

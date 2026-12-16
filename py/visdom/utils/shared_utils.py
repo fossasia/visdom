@@ -131,6 +131,14 @@ def _is_torch_tensor(value):
     return bool(kinds) and isinstance(value, kinds)
 
 
+def _dense_tensor(tensor):
+    torch = sys.modules.get("torch")
+    strided = getattr(torch, "strided", None)
+    if strided is not None and getattr(tensor, "layout", strided) != strided:
+        tensor = tensor.to_dense()
+    return tensor
+
+
 def _table_cell_to_native(cell):
     """Coerce a single table cell/header to a JSON-serializable native
     type. Handles numpy scalars, 0-D arrays, and 0-D torch tensors that
@@ -138,7 +146,7 @@ def _table_cell_to_native(cell):
     """
     if _is_torch_tensor(cell):
         if cell.ndim == 0:
-            cell = cell.item()
+            cell = _dense_tensor(cell).item()
     elif isinstance(cell, np.ndarray):
         if cell.ndim == 0:
             if np.ma.is_masked(cell):
@@ -147,7 +155,12 @@ def _table_cell_to_native(cell):
     elif isinstance(cell, np.generic):
         cell = cell.item()
     if isinstance(cell, np.floating):
-        cell = float(cell)
+        as_float = float(cell)
+        if (math.isinf(as_float) and np.isfinite(cell)) or (
+            as_float == 0 and cell != 0
+        ):
+            return str(cell)
+        cell = as_float
     if cell is None or isinstance(cell, (str, int, float, bool)):
         return cell
     return str(cell)
@@ -173,7 +186,7 @@ def _normalize_table_data(data, headers):
         assert (
             data.ndim == 2
         ), "`data` as a tensor must be 2-dimensional (rows x columns)"
-        data = data.detach().cpu().tolist()
+        data = _dense_tensor(data).detach().cpu().tolist()
     elif isinstance(data, np.ndarray):
         assert (
             data.ndim == 2
@@ -187,7 +200,7 @@ def _normalize_table_data(data, headers):
 
     if _is_torch_tensor(headers):
         assert headers.ndim == 1, "`headers` as a tensor must be 1-dimensional"
-        headers = headers.detach().cpu().tolist()
+        headers = _dense_tensor(headers).detach().cpu().tolist()
     elif isinstance(headers, np.ndarray):
         assert headers.ndim == 1, "`headers` as a numpy array must be 1-dimensional"
         headers = headers.tolist()
@@ -220,7 +233,7 @@ def _normalize_table_data(data, headers):
             normalized_rows = []
             for row in data:
                 if _is_torch_tensor(row) and row.ndim == 1:
-                    normalized_rows.append(row.detach().cpu().tolist())
+                    normalized_rows.append(_dense_tensor(row).detach().cpu().tolist())
                 elif isinstance(row, np.ndarray) and row.ndim == 1:
                     normalized_rows.append(row.tolist())
                 else:
