@@ -21,7 +21,6 @@ Application belongs.
 """
 
 import json
-import sys
 from unittest import mock
 
 import pytest
@@ -269,9 +268,16 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
             self.assertIsNone(self.read_experiment("main"))
 
     def test_deeply_nested_json_is_400(self):
-        """Nesting past the decoder limit is a 400, not an uncaught 500."""
-        depth = sys.getrecursionlimit() * 10
-        resp = self.post_raw("[" * depth + "]" * depth)
+        """A decoder RecursionError is a 400, not an uncaught 500.
+
+        Python 3.14 decodes a deeply nested array, so the limit is simulated.
+        The body would otherwise log ``main``; the refusal must store nothing.
+        """
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = self.post_raw('{"eid": "main"}')
         self.assertEqual(resp.code, 400)
         self.assertIn("JSON", resp.reason)
         self.assertIsNone(self.read_experiment("main"))
