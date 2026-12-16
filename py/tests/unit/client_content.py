@@ -330,6 +330,89 @@ def test_table_rejects_rows_that_are_not_one_dimensional(capture_send):
         capture_send(lambda v: v.table([np.array([[1, 2]])], headers=["a", "b"]))
 
 
+def test_table_unwraps_zero_dim_numpy_cells(capture_send):
+    sent = capture_send(
+        lambda v: v.table(
+            [
+                [
+                    np.array(0.5),
+                    np.array(7),
+                    np.array(True),
+                    np.ma.masked,
+                    np.longdouble(1.25),
+                ]
+            ],
+            headers=[np.array("loss"), "step", "ok", "missing", "wide"],
+        )
+    )
+    content = block(sent)["content"]
+    assert content["headers"] == ["loss", "step", "ok", "missing", "wide"]
+    assert content["rows"] == [[0.5, 7, True, None, 1.25]]
+    assert [type(cell) for cell in content["rows"][0]] == [
+        float,
+        int,
+        bool,
+        type(None),
+        float,
+    ]
+    json.dumps(sent["payload"])
+
+
+def test_table_accepts_2d_torch_tensor_and_tensor_headers(capture_send):
+    torch = pytest.importorskip("torch")
+    weights = torch.tensor([[1.0, 2.5], [3.0, 4.5]], requires_grad=True)
+    sent = capture_send(lambda v: v.table(weights, headers=torch.tensor([0, 1])))
+    content = block(sent)["content"]
+    assert content == {"headers": [0, 1], "rows": [[1.0, 2.5], [3.0, 4.5]]}
+    json.dumps(sent["payload"])
+
+
+def test_table_accepts_1d_torch_tensor_rows(capture_send):
+    torch = pytest.importorskip("torch")
+    matrix = torch.tensor([[1.5, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
+    as_tensor = capture_send(lambda v: v.table(matrix, headers=["a", "b"]))
+    as_rows = capture_send(lambda v: v.table(list(matrix), headers=["a", "b"]))
+    assert block(as_rows)["content"] == block(as_tensor)["content"]
+    assert block(as_rows)["content"]["rows"] == [[1.5, 2.0], [3.0, 4.0]]
+
+
+def test_table_unwraps_scalar_torch_cells_in_lists_and_dicts(capture_send):
+    torch = pytest.importorskip("torch")
+    loss = (torch.ones(2, requires_grad=True) * 0.25).sum()
+    row_sent = capture_send(
+        lambda v: v.table(
+            [["resnet", loss, torch.tensor(7), torch.tensor(True)]],
+            headers=["model", "loss", "epoch", "best"],
+        )
+    )
+    rows = block(row_sent)["content"]["rows"]
+    assert rows == [["resnet", 0.5, 7, True]]
+    assert [type(cell) for cell in rows[0]] == [str, float, int, bool]
+    json.dumps(row_sent["payload"])
+
+    dict_sent = capture_send(
+        lambda v: v.table(
+            [{"loss": loss, "lr": torch.tensor(0.25, dtype=torch.bfloat16)}]
+        )
+    )
+    assert block(dict_sent)["content"] == {
+        "headers": ["loss", "lr"],
+        "rows": [[0.5, 0.25]],
+    }
+    json.dumps(dict_sent["payload"])
+
+
+@requires_assertions
+def test_table_rejects_bad_torch_tensor_dimensions(capture_send):
+    torch = pytest.importorskip("torch")
+    with pytest.raises(AssertionError, match="2-dimensional"):
+        capture_send(lambda v: v.table(torch.tensor([1, 2]), headers=["a", "b"]))
+    with pytest.raises(AssertionError, match="1-dimensional"):
+        capture_send(lambda v: v.table([[1, 2]], headers=torch.tensor([[0, 1]])))
+    with pytest.raises(AssertionError, match="1-D tensor"):
+        capture_send(lambda v: v.table([torch.tensor([[1, 2]])], headers=["a", "b"]))
+
+
 # ------------------------------------------------------------ html_table ----
 
 
@@ -369,6 +452,26 @@ def test_html_table_accepts_1d_numpy_rows(capture_send):
 def test_html_table_accepts_tuple_rows(capture_send):
     sent = capture_send(lambda v: v.html_table([("x", "y")], ["a", "b"]))
     assert "<td>x</td><td>y</td>" in block(sent)["content"]
+
+
+def test_html_table_accepts_torch_tensors_and_scalar_cells(capture_send):
+    torch = pytest.importorskip("torch")
+    matrix_sent = capture_send(
+        lambda v: v.html_table(torch.tensor([[1, 2], [3, 4]]), ["a", "b"])
+    )
+    html = block(matrix_sent)["content"]
+    assert "<tr><td>1</td><td>2</td></tr>" in html
+    assert "<tr><td>3</td><td>4</td></tr>" in html
+
+    scalar_sent = capture_send(
+        lambda v: v.html_table(
+            [["epoch 1", torch.tensor(0.5, requires_grad=True)]],
+            ["step", "loss"],
+        )
+    )
+    scalar_html = block(scalar_sent)["content"]
+    assert "<tr><td>epoch 1</td><td>0.5</td></tr>" in scalar_html
+    assert "tensor(" not in scalar_html
 
 
 @requires_assertions

@@ -21,6 +21,7 @@ import threading
 import uuid
 import warnings
 import os
+import sys
 
 import numpy as np
 
@@ -117,13 +118,36 @@ def _coerce_image_slider_index(index):
     )
 
 
+def _is_torch_tensor(value):
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return False
+    nn = getattr(torch, "nn", None)
+    kinds = tuple(
+        kind
+        for kind in (getattr(torch, "Tensor", None), getattr(nn, "Parameter", None))
+        if isinstance(kind, type)
+    )
+    return bool(kinds) and isinstance(value, kinds)
+
+
 def _table_cell_to_native(cell):
     """Coerce a single table cell/header to a JSON-serializable native
-    type. Handles numpy scalars that json.dumps and NanSafeEncoder cannot
-    serialize on their own.
+    type. Handles numpy scalars, 0-D arrays, and 0-D torch tensors that
+    json.dumps and NanSafeEncoder cannot serialize on their own.
     """
-    if isinstance(cell, np.generic):
+    if _is_torch_tensor(cell):
+        if cell.ndim == 0:
+            cell = cell.item()
+    elif isinstance(cell, np.ndarray):
+        if cell.ndim == 0:
+            if np.ma.is_masked(cell):
+                return None
+            cell = cell.item()
+    elif isinstance(cell, np.generic):
         cell = cell.item()
+    if isinstance(cell, np.floating):
+        cell = float(cell)
     if cell is None or isinstance(cell, (str, int, float, bool)):
         return cell
     return str(cell)
@@ -134,34 +158,42 @@ def _normalize_table_data(data, headers):
     used by both `table()` and `html_table()` so that the two can
     accept identical set of input shapes:
 
-    - `data`: a 2D list/tuple of rows (each a list, tuple or 1-D numpy
-      array), a 2D numpy array, or a list of dicts (in which case
-      `headers` is derived from the first dict's keys unless `headers` is
-      explicitly given). A row that is itself a multi-dimensional array is
-      rejected.
-    - `headers`: a list/tuple/1D numpy array of column names. Optional
-      only when `data` is a list of dicts.
+    - `data`: a 2D list/tuple of rows (each a list, tuple, 1-D numpy
+      array, or 1-D torch tensor), a 2D numpy array or torch tensor, or
+      a list of dicts (in which case `headers` is derived from the first
+      dict's keys unless `headers` is explicitly given). A row that is
+      itself a multi-dimensional array or tensor is rejected.
+    - `headers`: a list/tuple/1D numpy array/1D torch tensor of column
+      names. Optional only when `data` is a list of dicts.
 
     Returns a `(headers, rows)` tuple, both already coerced to native
     (JSON/HTML-safe) types via `_table_cell_to_native`.
     """
-    if isinstance(data, np.ndarray):
+    if _is_torch_tensor(data):
+        assert (
+            data.ndim == 2
+        ), "`data` as a tensor must be 2-dimensional (rows x columns)"
+        data = data.detach().cpu().tolist()
+    elif isinstance(data, np.ndarray):
         assert (
             data.ndim == 2
         ), "`data` as a numpy array must be 2-dimensional (rows x columns)"
         data = data.tolist()
     elif data is not None and not isinstance(data, (list, tuple)):
         raise AssertionError(
-            "`data` must be a list, tuple, or numpy array (got %s)"
+            "`data` must be a list, tuple, numpy array, or tensor (got %s)"
             % type(data).__name__
         )
 
-    if isinstance(headers, np.ndarray):
+    if _is_torch_tensor(headers):
+        assert headers.ndim == 1, "`headers` as a tensor must be 1-dimensional"
+        headers = headers.detach().cpu().tolist()
+    elif isinstance(headers, np.ndarray):
         assert headers.ndim == 1, "`headers` as a numpy array must be 1-dimensional"
         headers = headers.tolist()
     elif headers is not None and not isinstance(headers, (list, tuple)):
         raise AssertionError(
-            "`headers` must be a list, tuple, or numpy array (got %s)"
+            "`headers` must be a list, tuple, numpy array, or tensor (got %s)"
             % type(headers).__name__
         )
 
@@ -185,16 +217,18 @@ def _normalize_table_data(data, headers):
     else:
         assert has_headers, "headers required when data rows are lists/tuples"
         if has_data:
-            # Iterating a 2-D array -- list(arr), or a comprehension over it --
-            # yields 1-D arrays, so accept those rows the same way the 2-D array
-            # itself is accepted above.
-            data = [
-                row.tolist() if isinstance(row, np.ndarray) and row.ndim == 1 else row
-                for row in data
-            ]
+            normalized_rows = []
+            for row in data:
+                if _is_torch_tensor(row) and row.ndim == 1:
+                    normalized_rows.append(row.detach().cpu().tolist())
+                elif isinstance(row, np.ndarray) and row.ndim == 1:
+                    normalized_rows.append(row.tolist())
+                else:
+                    normalized_rows.append(row)
+            data = normalized_rows
             assert all(
                 isinstance(row, (list, tuple)) for row in data
-            ), "each row in `data` should be a list, tuple or 1-D numpy array"
+            ), "each row in `data` should be a list, tuple, 1-D numpy array, or 1-D tensor"
         headers = list(headers)
         rows = [list(r) for r in data] if has_data else []
 
