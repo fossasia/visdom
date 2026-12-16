@@ -89,7 +89,9 @@ def _float_to_uint8(img, normalize):
     """Scale a float image in floating point, keeping its own precision."""
     # An image with no finite value at all is all NaN or infinity, which the
     # saturation step turns into 0 and 255 whatever the range is said to be.
-    low, high = _finite_range(img) or (0.0, 0.0)
+    # The range keeps the image's own precision: a longdouble extreme is past
+    # what a Python float can hold.
+    low, high = _finite_range(img, as_float=False) or (0.0, 0.0)
     target = (low, high) if normalize else _known_range(low, high)
     if target is not None:
         img = _stretch_to_bytes(img, *target)
@@ -102,7 +104,16 @@ def _stretch_to_bytes(img, low, high):
         # Nothing to stretch, so every finite pixel is 0. NaN and the
         # infinities are left for the saturation step, as in a stretched image.
         return np.where(np.isfinite(img), 0.0, img)
-    return (img - low) / (high - low) * 255.0
+    with np.errstate(over="ignore"):
+        span = high - low
+    if span > np.finfo(img.dtype).max.item():
+        # The range is wider than the dtype can hold, e.g. [-max, max], so the
+        # offsets would overflow to infinity. Bring the image into [-1, 1] first.
+        scale = max(abs(low), abs(high))
+        img = img / scale
+        low, high = low / scale, high / scale
+        span = high - low
+    return (img - low) / span * 255.0
 
 
 def _saturate(img):
