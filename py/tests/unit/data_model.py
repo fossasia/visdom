@@ -1305,14 +1305,24 @@ def test_a_corrupt_file_that_cannot_be_moved_is_left_alone(
         assert fn.read() == damaged
 
 
-def test_json_nested_too_deep_to_decode_counts_as_corrupt(store, env_path):
-    """The decoder gives up with RecursionError, not ValueError, on such a file."""
+def test_json_nested_too_deep_to_decode_counts_as_corrupt(store, env_path, monkeypatch):
+    """A RecursionError from the decoder sets the file aside like a ValueError."""
+    store.save_env("run", _env())
     path = os.path.join(env_path, "run.json")
-    with open(path, "w") as fn:
-        fn.write("[" * 100000 + "]" * 100000)
+    with open(path, "rb") as fn:
+        original = fn.read()
+
+    def too_deep(fn):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(data_model_base.json, "load", too_deep)
 
     assert store.load_env("run") == {"jsons": {}, "reload": {}}
+
     assert not os.path.exists(path)
+    (moved,) = [n for n in os.listdir(env_path) if n.startswith("run.json.corrupt-")]
+    with open(os.path.join(env_path, moved), "rb") as fn:
+        assert fn.read() == original
 
 
 @pytest.mark.skipif(os.name == "nt", reason="long-name limits differ on Windows")
