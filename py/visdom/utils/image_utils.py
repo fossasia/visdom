@@ -24,7 +24,9 @@ An integer image that the clip changes, such as a 16-bit depth map, issues a
 ``UserWarning`` that points at ``normalize``.
 """
 
+import functools
 import os
+import threading
 import warnings
 
 import numpy as np
@@ -34,6 +36,10 @@ from visdom.utils.shared_utils import _finite_range
 #: The visdom package directory. The clip warning is reported against the first
 #: frame outside it, which is the caller's own line however deep the call runs.
 _PACKAGE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "")
+
+#: The caller's line, for a call that runs on a worker thread, whose own stack
+#: does not reach the caller. Set by ``from_call_site``.
+_call_site = threading.local()
 
 #: Value ranges an image is recognised as being in, tried in order. The first
 #: one the whole image fits in is stretched onto [0, 255]; an image that fits
@@ -72,6 +78,27 @@ def image_to_uint8(img, normalize=False):
             "float values.".format(img.dtype)
         )
     return convert(img, normalize)
+
+
+def from_call_site(func, frame):
+    """Wrap ``func`` so that its clip warning is reported against ``frame``.
+
+    ``AsyncVisdom`` runs each call on a worker thread, where the first frame
+    outside visdom is the thread pool's. Every clip would be reported there, and
+    the default filter would then show one warning per dtype for the process.
+    Only the line and the module's namespace are kept, not the frame's locals.
+    """
+    site = (frame.f_code.co_filename, frame.f_lineno, frame.f_globals)
+
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        _call_site.current = site
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _call_site.current = None
+
+    return run
 
 
 def _known_range(low, high):
@@ -146,12 +173,23 @@ def _warn_clipped(dtype):
     The message names only the dtype, never the range, so Python's default
     filter shows it once per calling line instead of on every frame of a loop.
     """
-    warnings.warn(
+    message = (
         "{} image values outside [0, 255] are clipped to 0 and 255. Pass "
         "opts.normalize=True to stretch the image's own range onto [0, 255] "
-        "instead, e.g. for a depth map.".format(dtype),
+        "instead, e.g. for a depth map.".format(dtype)
+    )
+    site = getattr(_call_site, "current", None)
+    if site is None:
+        warnings.warn(message, UserWarning, skip_file_prefixes=(_PACKAGE_DIR,))
+        return
+    filename, lineno, namespace = site
+    warnings.warn_explicit(
+        message,
         UserWarning,
-        skip_file_prefixes=(_PACKAGE_DIR,),
+        filename,
+        lineno,
+        module=namespace.get("__name__"),
+        registry=namespace.setdefault("__warningregistry__", {}),
     )
 
 
