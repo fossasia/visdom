@@ -19,10 +19,13 @@ Every test runs through the ``capture_send`` fixture, which patches ``_send``
 on an ``offline_client`` — no server, no I/O, no sockets.
 """
 
+import json
 import math
 
 import numpy as np
 import pytest
+
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -286,6 +289,32 @@ def test_pie_sends_values_and_legend_labels(capture_send):
     assert trace(sent)["labels"] == ["a", "b", "c"]
 
 
+def test_pie_sends_an_ndarray_legend_as_a_list(capture_send):
+    sent = capture_send(
+        lambda v: v.pie(X=np.array([1, 2]), opts=dict(legend=np.array(["a", "b"])))
+    )
+    assert trace(sent)["labels"] == ["a", "b"]
+    assert sent["payload"]["opts"]["legend"] == ["a", "b"]
+    # _send encodes the whole message, opts included.
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.parametrize("legend", [np.array([b"one", b"two"]), [b"one", b"two"]])
+def test_pie_decodes_byte_string_labels(capture_send, legend):
+    sent = capture_send(lambda v: v.pie(X=np.array([1, 2]), opts=dict(legend=legend)))
+    assert trace(sent)["labels"] == ["one", "two"]
+    assert sent["payload"]["opts"]["legend"] == ["one", "two"]
+    # The whole outgoing message must encode, trace and opts alike.
+    json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+
+
+def test_pie_leaves_the_callers_legend_untouched(capture_send):
+    legend = np.array(["a", "b"])
+    opts = dict(legend=legend)
+    capture_send(lambda v: v.pie(X=np.array([1, 2]), opts=opts))
+    assert opts["legend"] is legend
+
+
 def test_pie_leaves_labels_unset_without_a_legend(capture_send):
     """Plotly falls back to numbering the slices itself."""
     sent = capture_send(lambda v: v.pie(X=np.array([1, 2])))
@@ -313,6 +342,13 @@ def test_pie_carries_the_layout_built_from_opts(capture_send):
 def test_pie_rejects_malformed_input(offline_client, X, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.pie(X=X)
+
+
+@requires_assertions
+@pytest.mark.parametrize("legend", [["a"], ["a", "b", "c"], "ab"])
+def test_pie_rejects_a_legend_that_does_not_fit_the_slices(offline_client, legend):
+    with pytest.raises(AssertionError, match="legend"):
+        offline_client.pie(X=np.array([1, 2]), opts=dict(legend=legend))
 
 
 # ------------------------------------------------------------------ mesh ----
