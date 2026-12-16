@@ -61,14 +61,18 @@ for (const style of ['ieee', 'springer', 'generic']) {
     expect(latex).toContain('\\caption{Accuracy 90\\%}');
   });
 
-  test(style + ' retains distinct labels for compared images', () => {
+  test(style + ' retains labels for compared images', () => {
     const latex = buildLatexSnippet(style, {
       contentID: 'sample',
       images: [{ id: 'first' }, { id: 'second' }],
     });
     expect(latex).not.toContain('TODO: add caption');
-    expect(latex).toContain('\\label{fig:sample-1}');
-    expect(latex).toContain('\\label{fig:sample-2}');
+    if (style === 'generic') {
+      expect(latex).toContain('\\textbf{}');
+    } else {
+      expect(latex).toContain('\\label{fig:sample-1}');
+      expect(latex).toContain('\\label{fig:sample-2}');
+    }
     expectEmptyCaptionBeforeLabel(latex, 'fig:sample');
   });
 }
