@@ -506,6 +506,54 @@ def test_html_table_accepts_torch_tensors_and_scalar_cells(capture_send):
     assert "tensor(" not in scalar_html
 
 
+@pytest.mark.parametrize("method", ["table", "html_table"])
+def test_tables_accept_quantized_torch_tensors(capture_send, method):
+    torch = pytest.importorskip("torch")
+    quantized = torch.quantize_per_tensor(
+        torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+        scale=0.5,
+        zero_point=0,
+        dtype=torch.quint8,
+    )
+    q_headers = torch.quantize_per_tensor(
+        torch.tensor([0.5, 1.5]),
+        scale=0.5,
+        zero_point=0,
+        dtype=torch.quint8,
+    )
+    q_scalar = torch.quantize_per_tensor(
+        torch.tensor(2.5),
+        scale=0.5,
+        zero_point=0,
+        dtype=torch.quint8,
+    )
+
+    matrix_sent = capture_send(
+        lambda v: getattr(v, method)(quantized, headers=q_headers)
+    )
+    rows_sent = capture_send(
+        lambda v: getattr(v, method)(list(quantized), headers=["a", "b"])
+    )
+    scalar_sent = capture_send(
+        lambda v: getattr(v, method)([["q", q_scalar]], headers=["k", "v"])
+    )
+
+    if method == "table":
+        assert block(matrix_sent)["content"] == {
+            "headers": [0.5, 1.5],
+            "rows": [[1.0, 2.0], [3.0, 4.0]],
+        }
+        assert block(rows_sent)["content"]["rows"] == [[1.0, 2.0], [3.0, 4.0]]
+        assert block(scalar_sent)["content"]["rows"] == [["q", 2.5]]
+    else:
+        matrix_html = block(matrix_sent)["content"]
+        assert "<th>0.5</th><th>1.5</th>" in matrix_html
+        assert "<tr><td>1.0</td><td>2.0</td></tr>" in matrix_html
+        assert "<tr><td>3.0</td><td>4.0</td></tr>" in matrix_html
+        assert "<tr><td>1.0</td><td>2.0</td></tr>" in block(rows_sent)["content"]
+        assert "<tr><td>q</td><td>2.5</td></tr>" in block(scalar_sent)["content"]
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "data,headers",

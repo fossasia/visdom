@@ -131,7 +131,9 @@ def _is_torch_tensor(value):
     return bool(kinds) and isinstance(value, kinds)
 
 
-def _dense_tensor(tensor):
+def _prepare_tensor(tensor):
+    if getattr(tensor, "is_quantized", False):
+        tensor = tensor.dequantize()
     torch = sys.modules.get("torch")
     strided = getattr(torch, "strided", None)
     if strided is not None and getattr(tensor, "layout", strided) != strided:
@@ -146,7 +148,7 @@ def _table_cell_to_native(cell):
     """
     if _is_torch_tensor(cell):
         if cell.ndim == 0:
-            cell = _dense_tensor(cell).item()
+            cell = _prepare_tensor(cell).item()
     elif isinstance(cell, np.ndarray):
         if cell.ndim == 0:
             if np.ma.is_masked(cell):
@@ -186,7 +188,7 @@ def _normalize_table_data(data, headers):
         assert (
             data.ndim == 2
         ), "`data` as a tensor must be 2-dimensional (rows x columns)"
-        data = _dense_tensor(data).detach().cpu().tolist()
+        data = _prepare_tensor(data).detach().cpu().tolist()
     elif isinstance(data, np.ndarray):
         assert (
             data.ndim == 2
@@ -200,7 +202,7 @@ def _normalize_table_data(data, headers):
 
     if _is_torch_tensor(headers):
         assert headers.ndim == 1, "`headers` as a tensor must be 1-dimensional"
-        headers = _dense_tensor(headers).detach().cpu().tolist()
+        headers = _prepare_tensor(headers).detach().cpu().tolist()
     elif isinstance(headers, np.ndarray):
         assert headers.ndim == 1, "`headers` as a numpy array must be 1-dimensional"
         headers = headers.tolist()
@@ -233,7 +235,7 @@ def _normalize_table_data(data, headers):
             normalized_rows = []
             for row in data:
                 if _is_torch_tensor(row) and row.ndim == 1:
-                    normalized_rows.append(_dense_tensor(row).detach().cpu().tolist())
+                    normalized_rows.append(_prepare_tensor(row).detach().cpu().tolist())
                 elif isinstance(row, np.ndarray) and row.ndim == 1:
                     normalized_rows.append(row.tolist())
                 else:
