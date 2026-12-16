@@ -10,7 +10,6 @@ import datetime
 import functools
 import html
 import inspect
-import threading
 import time
 import warnings
 import weakref
@@ -35,49 +34,42 @@ _FIT_DEPTH = contextvars.ContextVar("_visdom_sklearn_fit_depth", default=0)
 
 
 def _enable_thread_context_propagation():
-    """Propagate active fit nesting depth into spawned and pooled worker threads."""
-    if not getattr(threading.Thread.start, "_visdom_ctx_patched", False):
-        orig_start = threading.Thread.start
-
-        @functools.wraps(orig_start)
-        def patched_start(self, *args, **kwargs):
-            if _FIT_DEPTH.get() > 0:
-                ctx = contextvars.copy_context()
-                orig_run = self.run
-
-                @functools.wraps(orig_run)
-                def run_with_ctx(*r_args, **r_kwargs):
-                    return ctx.run(orig_run, *r_args, **r_kwargs)
-
-                self.run = run_with_ctx
-            return orig_start(self, *args, **kwargs)
-
-        patched_start._visdom_ctx_patched = True
-        threading.Thread.start = patched_start
-
+    """Propagate fit nesting depth only through joblib threading tasks."""
     try:
         from joblib._parallel_backends import ThreadingBackend
-
-        if not getattr(ThreadingBackend.apply_async, "_visdom_ctx_patched", False):
-            orig_apply = ThreadingBackend.apply_async
-
-            @functools.wraps(orig_apply)
-            def patched_apply(self, func, callback=None):
-                if _FIT_DEPTH.get() > 0:
-                    ctx = contextvars.copy_context()
-                    orig_func = func
-
-                    @functools.wraps(orig_func)
-                    def func_with_ctx(*f_args, **f_kwargs):
-                        return ctx.run(orig_func, *f_args, **f_kwargs)
-
-                    func = func_with_ctx
-                return orig_apply(self, func, callback=callback)
-
-            patched_apply._visdom_ctx_patched = True
-            ThreadingBackend.apply_async = patched_apply
     except ImportError:
-        pass
+        return
+
+    original_submit = getattr(ThreadingBackend, "submit", None)
+    if original_submit is None or getattr(
+        original_submit, "_visdom_fit_depth_patched", False
+    ):
+        return
+
+    @functools.wraps(original_submit)
+    def patched_submit(self, func, callback=None):
+        fit_depth = _FIT_DEPTH.get()
+        if fit_depth == 0:
+            return original_submit(self, func, callback=callback)
+
+        def wrap_with_fit_depth(function):
+            def wrapped(*function_args, **function_kwargs):
+                token = _FIT_DEPTH.set(fit_depth)
+                try:
+                    return function(*function_args, **function_kwargs)
+                finally:
+                    _FIT_DEPTH.reset(token)
+
+            return wrapped
+
+        return original_submit(
+            self,
+            wrap_with_fit_depth(func),
+            callback=wrap_with_fit_depth(callback) if callback is not None else None,
+        )
+
+    patched_submit._visdom_fit_depth_patched = True
+    ThreadingBackend.submit = patched_submit
 
 
 class VisdomSklearnLogger:
@@ -134,10 +126,6 @@ class VisdomSklearnLogger:
     @property
     def _depth(self):
         return _FIT_DEPTH.get()
-
-    @_depth.setter
-    def _depth(self, value):
-        _FIT_DEPTH.set(value)
 
     @classmethod
     def autolog(cls, viz=None, env=None):
@@ -243,12 +231,12 @@ class VisdomSklearnLogger:
             logger = visdom_cls.active
             if logger is None:
                 return original(self_est, *args, **kwargs)
-            logger._depth += 1
             t0 = time.time()
+            depth_token = _FIT_DEPTH.set(logger._depth + 1)
             try:
                 result = original(self_est, *args, **kwargs)
             finally:
-                logger._depth -= 1
+                _FIT_DEPTH.reset(depth_token)
             duration = time.time() - t0
             if logger._depth == 0:
                 try:
@@ -283,11 +271,11 @@ class VisdomSklearnLogger:
             logger = visdom_cls.active
             if logger is None:
                 return original(*args, **kwargs)
-            logger._depth += 1
+            depth_token = _FIT_DEPTH.set(logger._depth + 1)
             try:
                 return original(*args, **kwargs)
             finally:
-                logger._depth -= 1
+                _FIT_DEPTH.reset(depth_token)
 
         patched_func._visdom_patched = True
         setattr(module, func_name, patched_func)

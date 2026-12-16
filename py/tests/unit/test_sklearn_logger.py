@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2017-present, The Visdom Authors
 # All rights reserved.
 #
@@ -12,7 +13,7 @@ import pytest
 sklearn = pytest.importorskip("sklearn")
 joblib = pytest.importorskip("joblib")
 
-from joblib import parallel_backend
+from joblib import Parallel, delayed, parallel_backend
 from sklearn.datasets import make_classification
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import (
@@ -27,6 +28,8 @@ from sklearn.model_selection import (
 )
 
 from visdom.loggers import VisdomSklearnLogger
+
+pytestmark = pytest.mark.unit
 
 
 class DummyVisdom:
@@ -163,6 +166,41 @@ def test_permutation_test_score_suppresses_fold_logging(dummy_viz, sample_data):
     assert dummy_viz.calls == []
 
 
+def test_unrelated_threaded_fit_logs_during_cv_task(dummy_viz, sample_data):
+    """A user-created thread must remain outside the sklearn CV fit-depth context."""
+    X, y = sample_data
+    thread_errors = []
+    thread_started = False
+
+    def fit_unrelated_estimator():
+        try:
+            LogisticRegression(max_iter=200).fit(X, y)
+        except Exception as error:
+            thread_errors.append(error)
+
+    def scoring(estimator, X_fold, y_fold):
+        nonlocal thread_started
+        if not thread_started:
+            thread_started = True
+            thread = threading.Thread(target=fit_unrelated_estimator)
+            thread.start()
+            thread.join()
+        return estimator.score(X_fold, y_fold)
+
+    scores = sklearn.model_selection.cross_val_score(
+        LogisticRegression(max_iter=200),
+        X,
+        y,
+        cv=3,
+        n_jobs=1,
+        scoring=scoring,
+    )
+
+    assert len(scores) == 3
+    assert thread_errors == []
+    assert dummy_viz.windows == ["LogisticRegression_1_summary"]
+
+
 def test_threaded_grid_search_logs_only_outer_search(dummy_viz, sample_data):
     X, y = sample_data
     gs = GridSearchCV(
@@ -185,10 +223,15 @@ def test_threaded_grid_search_logs_only_outer_search(dummy_viz, sample_data):
 
 
 def test_repeated_threaded_search_with_pool_reuse(dummy_viz, sample_data):
-    """Ensure reused joblib worker threads still inherit active fit depth."""
+    """Ensure reused joblib worker threads do not retain stale fit depth."""
     X, y = sample_data
 
     with parallel_backend("threading", n_jobs=2):
+        barrier = threading.Barrier(2)
+        Parallel(n_jobs=2, batch_size=1)(
+            delayed(barrier.wait)(timeout=10) for _ in range(2)
+        )
+
         gs1 = GridSearchCV(
             LogisticRegression(max_iter=200),
             param_grid={"C": [0.1, 1.0]},
@@ -217,11 +260,11 @@ def test_repeated_threaded_search_with_pool_reuse(dummy_viz, sample_data):
 
 
 def test_depth_recovers_after_exception(dummy_viz, sample_data):
-    """Ensure _depth resets cleanly if a CV helper raises an error."""
+    """Ensure fit depth resets cleanly if a CV helper raises an error."""
     X, y = sample_data
 
     with pytest.raises(ValueError):
-        cross_val_score(LogisticRegression(), X, y, cv=9999)
+        sklearn.model_selection.cross_val_score(LogisticRegression(), X, y, cv=9999)
 
     clf = LogisticRegression(max_iter=200)
     clf.fit(X, y)
