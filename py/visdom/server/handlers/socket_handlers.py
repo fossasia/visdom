@@ -24,7 +24,7 @@ import tornado.ioloop
 import tornado.escape
 from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandler
 from visdom.server.workspace_manager import WorkspaceAuthError
-from visdom.utils.shared_utils import get_rand_id, NanSafeEncoder
+from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
     check_auth,
     broadcast_envs,
@@ -207,6 +207,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 if popped:
                     win_id, p_data = popped
                     env = self.state[eid]["jsons"]
+                    if win_id in env:
+                        # A window was created under this id since the close,
+                        # usually by an append to it. Restoring over it would
+                        # lose that window, so the pane comes back under a new id.
+                        win_id = p_data["id"] = get_new_window_id()
                     max_i = max((p.get("i", -1) for p in env.values()), default=-1)
                     p_data["i"] = max_i + 1
                     env[win_id] = p_data
@@ -879,10 +884,12 @@ class SocketFailureReason(Enum):
         return resp
 
 
-def _spawn_socket(cls, server_state, request):
+def _spawn_socket(cls, server_state, request, application):
     """Construct a polling socket wrapper using shared server state."""
     wrapper = cls()
     wrapper.request = request
+    # Signed-cookie verification needs the application before open() runs.
+    wrapper.application = application
     wrapper.initialize(server_state)
     return wrapper
 
@@ -916,7 +923,10 @@ def WrapSocketWrapper(BaseWrapper):
                 # below gives it one. Without it every polling client raised
                 # AttributeError here and never got a sid back.
                 new_sub = _spawn_socket(
-                    VisSocketWrapper, self.server_state, self.request
+                    VisSocketWrapper,
+                    self.server_state,
+                    self.request,
+                    self.application,
                 )
                 self.write(json.dumps(_spawned(new_sub)))
                 return
@@ -963,7 +973,9 @@ def WrapSocketWrapper(BaseWrapper):
         @check_auth
         def _get(self):
             """Create a new socket wrapper for this requester, return the id"""
-            new_sub = _spawn_socket(SocketWrapper, self.server_state, self.request)
+            new_sub = _spawn_socket(
+                SocketWrapper, self.server_state, self.request, self.application
+            )
             self.write(json.dumps(_spawned(new_sub)))
 
         WrappedSocketWrap.get = _get
