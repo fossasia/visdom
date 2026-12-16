@@ -70,9 +70,18 @@ const safeJsonParse = (raw, fallback, onError) => {
   }
 };
 
+// Only a /compare/ page joins several envs with '+'; an env name may contain
+// it too. The route is whichever of /env/ and /compare/ comes first.
+const isComparePage = () => {
+  const path = window.location.pathname || '';
+  const env = path.indexOf('/env/');
+  const compare = path.indexOf('/compare/');
+  return compare !== -1 && (env === -1 || compare < env);
+};
+
 var use_envs = null;
 if (ACTIVE_ENV !== '') {
-  if (ACTIVE_ENV.indexOf('+') > -1) {
+  if (isComparePage()) {
     // Compare case
     use_envs = ACTIVE_ENV.split('+');
   } else {
@@ -795,7 +804,6 @@ const App = () => {
     setStoreData((prev) => {
       let layoutMap = envLayoutList.get(layoutID);
       let sorted = sortLayout(prev.layout);
-      let old_sorted = sorted.slice();
       let newPanes = Object.assign({}, prev.panes);
 
       // Sort out things that were filtered away
@@ -814,7 +822,7 @@ const App = () => {
             return diff;
           }
         }
-        return old_sorted.indexOf(a) - old_sorted.indexOf(b); // stable sort
+        return 0; // Stable sort preserves the existing order for ties.
       });
 
       // The bin packer indexes its dimensions by pane order, so initialize it
