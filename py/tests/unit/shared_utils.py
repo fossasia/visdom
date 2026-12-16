@@ -745,6 +745,7 @@ def test_new_window_id_is_prefixed():
         (2.0, 2),
         (np.int32(4), 4),
         (np.float64(5.0), 5),
+        (np.longdouble(2) ** 64, 2**64),
         (np.array([6]), 6),
     ],
 )
