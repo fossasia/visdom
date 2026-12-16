@@ -112,9 +112,7 @@ def test_autoreload_hook_failure_preserves_serving_state(tmp_path, monkeypatch):
         def failing_save_all(state):
             raise OSError("Simulated disk full")
 
-        monkeypatch.setattr(
-            app.server_state.storage, "save_all", failing_save_all
-        )
+        monkeypatch.setattr(app.server_state.storage, "save_all", failing_save_all)
 
         # Triggering reload hook raises and resets _reload_attempted
         with pytest.raises(OSError, match="Simulated disk full"):
@@ -137,5 +135,3 @@ def test_application_explicit_autoreload_false(tmp_path):
     assert app.settings.get("debug") is True
     assert app.settings.get("autoreload") is False
     assert app.save_before_reload not in autoreload._reload_hooks
-
-

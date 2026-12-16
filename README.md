@@ -1074,8 +1074,8 @@ to support the Theano codec in an OGG container (Chrome supports this).
 
 #### vis.svg
 This function draws an SVG object. It takes as input a SVG string `svgstr` or
-the name of an SVG file `svgfile`. The function does not support any specific
-`opts`.
+the name or `pathlib.Path` of an SVG file `svgfile` (`os.PathLike` and `bytes`
+paths are accepted too). The function does not support any specific `opts`.
 
 #### vis.matplot
 This function draws a Matplotlib `plot`. The function supports
@@ -1093,7 +1093,7 @@ This function draws a Plotly `Figure` object. It does not explicitly take option
 
 > **Note** You must have the `plotly` Python package installed to use this function. It can typically be installed by running `pip install plotly`.
 
-**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. Both require the optional `kaleido` package: `pip install kaleido`.
+**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. `save_path` and the `filepath` argument accept `pathlib.Path`, `os.PathLike`, and `bytes` paths, not just strings. Both methods require the optional `kaleido` package: `pip install kaleido`.
 
 ```python
 import plotly.graph_objects as go
@@ -1158,6 +1158,7 @@ The following `opts` are supported:
 - `opts.aspectratio`      : per-axis scale for `manual` mode, a dict `{'x': .., 'y': .., 'z': ..}` (`dict`; default = `None`).
 - `opts.layoutopts`       : dict of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.traceopts`        : dict mapping trace names or indices to dicts of additional options that the graph backend accepts. For example `traceopts = {'plotly': {'myTrace': {'mode': 'markers'}}}`.
+- `opts.max_points`       : keep the newest N samples per trace (positive integer, default unlimited). Set it when creating a rolling plot, then append normally. Discarded samples are also removed from saved environments.
 - `opts.webgl`            : use WebGL for plotting (`boolean`; default = `false`). It is faster if a plot contains too many points. Use sparingly as browsers won't allow more than a couple of WebGL contexts on a single page.
 
 `opts.markercolor` is a Tensor with Integer values. The tensor can be of size `N` or `N x 3` or `K` or `K x 3`.
@@ -1186,6 +1187,7 @@ This function draws a line plot. It takes as input an `N` or `NxM` tensor
 to plot. It also takes an optional `X` tensor that specifies the
 corresponding x-axis values; `X` can be an `N` tensor (in which case all
 lines will share the same x-axis values) or have the same size as `Y`.
+An `N x 1` column vector is accepted wherever an `N` tensor is, for `X`, `Y` and `Z`.
 
 `update` can be used to efficiently update the data of an existing plot. Use 'append' to append data, 'replace' to use new data, or 'remove' to remove the trace specified by `name`. If updating a single trace, use `name` to specify the name of the trace to be updated. Update data that is all NaN is ignored (can be used for masking update).
 
@@ -1206,6 +1208,7 @@ The following `opts` are supported:
 - `opts.aspectratio` : per-axis scale `{'x': .., 'y': .., 'z': ..}` for `manual` mode (`dict`; default = `None`).
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.traceopts`   : `dict` mapping trace names or indices to `dict`s of additional options that plot.ly accepts for a trace.
+- `opts.max_points`       : keep the newest N samples per trace (positive integer, default unlimited). Set it when creating a rolling plot, then append normally. Discarded samples are also removed from saved environments.
 - `opts.webgl`       : use WebGL for plotting (`boolean`; default = `false`). It is faster if a plot contains too many points. Use sparingly as browsers won't allow more than a couple of WebGL contexts on a single page.
 
 #### vis.roc_curve
@@ -1263,6 +1266,8 @@ vis.learning_curve(
 )
 ```
 
+
+For custom labels, use a metric-name mapping such as `opts={"legend": {"train_loss": "Training loss", "val_loss": "Validation loss"}}`. Pass the same mapping on updates and removals: metric order can change, and a subset of metrics can be updated without shifting labels. Missing mapping keys keep their metric names. Labels must be unique strings, and a fallback metric name cannot reuse an explicitly mapped label, even across separate calls. List/tuple legends remain positional when creating a plot. Updates and removals with list/tuple legends target metric names, as before, and warn when the list differs from the supplied metric names. Use the mapping form to update or remove traces whose display labels differ from their metric names.
 
 #### vis.stem
 This function draws a stem plot. It takes as input an `N` or `NxM` tensor
@@ -1457,12 +1462,12 @@ by their index alone.
 
 The following `opts` are supported:
 
-- `opts.labels`     : list of node labels (alternative to the `labels` arg)
+- `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
 - `opts.pad`        : node padding in px (`number`; default = 15)
 - `opts.thickness`  : node thickness in px (`number`; default = 20)
 - `opts.orientation`: `'h'` (default) or `'v'`
-- `opts.nodecolor`  : node color(s) (`string` or list of strings)
-- `opts.linkcolor`  : link color(s) (`string` or list of strings)
+- `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+- `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout.
 
 #### vis.dual_axis_lines

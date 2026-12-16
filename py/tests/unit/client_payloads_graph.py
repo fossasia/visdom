@@ -24,6 +24,7 @@ Everything here runs through ``capture_send`` against an ``offline_client``
 client: no server, no I/O.
 """
 
+import json
 import sys
 from unittest.mock import patch
 
@@ -188,6 +189,41 @@ def test_sankey_applies_geometry_orientation_and_colors(capture_send):
     assert trace(sent)["node"]["thickness"] == 2
     assert trace(sent)["node"]["color"] == "red"
     assert trace(sent)["link"]["color"] == "blue"
+
+
+def test_sankey_sends_ndarray_opts_as_lists(capture_send):
+    """The opts travel with the payload, so an ndarray left there can't be encoded."""
+    opts = dict(
+        labels=np.array(["a", "b"]),
+        nodecolor=np.array(["red", "green"]),
+        linkcolor=np.array(["blue"]),
+    )
+    sent = capture_send(
+        lambda v: v.sankey(source=[0], target=[1], value=[1], opts=opts)
+    )
+    assert trace(sent)["node"]["label"] == ["a", "b"]
+    assert trace(sent)["node"]["color"] == ["red", "green"]
+    assert trace(sent)["link"]["color"] == ["blue"]
+    json.dumps(sent["payload"])
+    assert all(isinstance(value, np.ndarray) for value in opts.values())
+
+
+@pytest.mark.parametrize("wrap", [np.array, list], ids=["ndarray", "list"])
+def test_sankey_decodes_byte_strings(capture_send, wrap):
+    """JSON has no bytes type, so byte-string labels and colors are sent as text."""
+    labels = wrap([b"a", b"b"])
+    colors = dict(nodecolor=wrap([b"red", b"green"]), linkcolor=wrap([b"blue"]))
+    for kwargs in (
+        dict(labels=labels, opts=colors),
+        dict(opts=dict(colors, labels=labels)),
+    ):
+        sent = capture_send(
+            lambda v: v.sankey(source=[0], target=[1], value=[1], **kwargs)
+        )
+        assert trace(sent)["node"]["label"] == ["a", "b"]
+        assert trace(sent)["node"]["color"] == ["red", "green"]
+        assert trace(sent)["link"]["color"] == ["blue"]
+        json.dumps(sent["payload"])
 
 
 def test_sankey_casts_float_indices_to_integers(capture_send):
@@ -634,6 +670,32 @@ def test_parallel_coordinates_keeps_an_explicit_size(capture_send):
     )
     assert sent["payload"]["opts"]["width"] == 123
     assert sent["payload"]["opts"]["height"] == 45
+
+
+def test_parallel_coordinates_leaves_caller_opts_alone(capture_send):
+    opts = {"title": "experiments"}
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(X=np.array([[1.0, 2.0]]), opts=opts)
+    )
+    assert sent["payload"]["opts"]["width"] == 600
+    assert sent["payload"]["opts"]["height"] == 450
+    assert opts == {"title": "experiments"}
+
+
+def test_parallel_coordinates_reuses_opts_without_stale_dimensions_or_size(
+    capture_send,
+):
+    opts = {"title": "experiments"}
+    sent_small = capture_send(
+        lambda v: v.parallel_coordinates(X=np.ones((2, 2)), opts=opts)
+    )
+    assert sent_small["payload"]["opts"]["width"] == 600
+
+    sent_wide = capture_send(
+        lambda v: v.parallel_coordinates(X=np.ones((2, 12)), opts=opts)
+    )
+    assert sent_wide["payload"]["opts"]["width"] == 12 * 140
+    assert opts == {"title": "experiments"}
 
 
 @requires_assertions
