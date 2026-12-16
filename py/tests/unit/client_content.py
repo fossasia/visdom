@@ -787,9 +787,6 @@ def test_get_env_list_reads_local_state_when_offline(offline_client):
     assert offline_client.get_env_list() == ["cached"]
 
 
-_DEEP_NESTED_JSON = "[" * 50000 + "1" + "]" * 50000
-
-
 @pytest.mark.parametrize(
     "reply",
     [
@@ -797,7 +794,6 @@ _DEEP_NESTED_JSON = "[" * 50000 + "1" + "]" * 50000
         None,
         "",
         "<html>Login</html>",
-        pytest.param(_DEEP_NESTED_JSON, id="deeply_nested"),
         json.dumps({"error": "failed"}),
         json.dumps("main"),
         json.dumps(["main", 123]),
@@ -826,7 +822,6 @@ def test_get_env_state_returns_none_when_the_env_is_missing(offline_client, repl
         None,
         "",
         "<html>Login</html>",
-        pytest.param(_DEEP_NESTED_JSON, id="deeply_nested"),
         json.dumps(["main"]),
         json.dumps(None),
     ],
@@ -846,7 +841,6 @@ def test_get_env_state_returns_none_when_offline(offline_client):
     [
         ("<html>Login</html>", json.JSONDecodeError),
         (False, TypeError),
-        pytest.param(_DEEP_NESTED_JSON, RecursionError, id="deeply_nested"),
     ],
 )
 def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
@@ -858,6 +852,28 @@ def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
             offline_client.get_env_list()
         with pytest.raises(exc):
             offline_client.get_env_state("e1")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(lambda c: c.get_env_list(), id="get_env_list"),
+        pytest.param(lambda c: c.get_env_state("e1"), id="get_env_state"),
+    ],
+)
+def test_env_queries_handle_json_recursion_error(offline_client, query):
+    with replies(offline_client, "{}"), patch(
+        "visdom.json.loads",
+        side_effect=RecursionError("maximum recursion depth exceeded"),
+    ):
+        assert query(offline_client) is None
+
+        offline_client.raise_exceptions = False
+        assert query(offline_client) is None
+
+        offline_client.raise_exceptions = True
+        with pytest.raises(RecursionError):
+            query(offline_client)
 
 
 def test_get_env_state_returns_none_for_missing_env_when_raise_exceptions_is_true(
