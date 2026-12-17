@@ -508,6 +508,25 @@ def test_table_preserves_dict_lookup_with_numpy_date_headers(capture_send):
     }
 
 
+@pytest.mark.parametrize("method", ["table", "html_table"])
+def test_tables_preserve_nat_and_iso_temporal_strings(capture_send, method):
+    nat_array = np.array([["NaT", "2026-01-01T12:30:00"]], dtype="datetime64[s]")
+    nat_ns = np.array([["NaT"]], dtype="datetime64[ns]")
+    sent_s = capture_send(
+        lambda v: getattr(v, method)(nat_array, headers=["missing", "stamp"])
+    )
+    sent_ns = capture_send(lambda v: getattr(v, method)(nat_ns, headers=["ns"]))
+
+    if method == "table":
+        assert block(sent_s)["content"]["rows"] == [["NaT", "2026-01-01T12:30:00"]]
+        assert block(sent_ns)["content"]["rows"] == [["NaT"]]
+    else:
+        html_s = block(sent_s)["content"]
+        assert "<td>NaT</td>" in html_s
+        assert "<td>2026-01-01T12:30:00</td>" in html_s
+        assert "<td>NaT</td>" in block(sent_ns)["content"]
+
+
 # ------------------------------------------------------------ html_table ----
 
 

@@ -146,16 +146,44 @@ def _is_numpy_temporal_dtype(dtype):
 
 
 def _ndarray_to_list(arr):
-    values = arr.tolist()
     if not _is_numpy_temporal_dtype(arr.dtype):
-        return values
-    raw = arr.data if np.ma.isMaskedArray(arr) else arr
+        return arr.tolist()
+    if np.ma.isMaskedArray(arr):
+        mask = np.ma.getmaskarray(arr)
+        if arr.ndim == 1:
+            return [None if m else str(v) for v, m in zip(arr.data, mask)]
+        return [
+            [None if m else str(v) for v, m in zip(row, mrow)]
+            for row, mrow in zip(arr.data, mask)
+        ]
     if arr.ndim == 1:
-        return [str(r) if type(v) is int else v for v, r in zip(values, raw)]
-    return [
-        [str(r) if type(v) is int else v for v, r in zip(vrow, rrow)]
-        for vrow, rrow in zip(values, raw)
-    ]
+        return [str(v) for v in arr]
+    return [[str(v) for v in row] for row in arr]
+
+
+def _temporal_header_keys(arr):
+    raw = arr.data if np.ma.isMaskedArray(arr) else arr
+    mask = np.ma.getmaskarray(arr) if np.ma.isMaskedArray(arr) else None
+    native_values = arr.tolist()
+    keys_per_header = []
+    for idx, (raw_h, native_h) in enumerate(zip(raw, native_values)):
+        if mask is not None and mask[idx]:
+            keys_per_header.append((None,))
+            continue
+        candidates = []
+        if native_h is not None and type(native_h) is not int:
+            candidates.append(native_h)
+        candidates.append(str(raw_h))
+        candidates.append(raw_h)
+        keys_per_header.append(tuple(candidates))
+    return keys_per_header
+
+
+def _lookup_dict_header(row, candidates):
+    for key in candidates:
+        if key in row:
+            return row[key]
+    return ""
 
 
 def _table_cell_to_native(cell):
@@ -221,11 +249,14 @@ def _normalize_table_data(data, headers):
             % type(data).__name__
         )
 
+    header_lookup_keys = None
     if _is_torch_tensor(headers):
         assert headers.ndim == 1, "`headers` as a tensor must be 1-dimensional"
         headers = _prepare_tensor(headers).detach().cpu().tolist()
     elif isinstance(headers, np.ndarray):
         assert headers.ndim == 1, "`headers` as a numpy array must be 1-dimensional"
+        if _is_numpy_temporal_dtype(headers.dtype):
+            header_lookup_keys = _temporal_header_keys(headers)
         headers = _ndarray_to_list(headers)
     elif headers is not None and not isinstance(headers, (list, tuple)):
         raise AssertionError(
@@ -249,7 +280,13 @@ def _normalize_table_data(data, headers):
             isinstance(row, dict) for row in data
         ), "all rows in `data` must be dicts if the first row is a dict"
         headers = list(headers) if has_headers else list(data[0].keys())
-        rows = [[row.get(h, "") for h in headers] for row in data]
+        if has_headers and header_lookup_keys is not None:
+            rows = [
+                [_lookup_dict_header(row, keys) for keys in header_lookup_keys]
+                for row in data
+            ]
+        else:
+            rows = [[row.get(h, "") for h in headers] for row in data]
     else:
         assert has_headers, "headers required when data rows are lists/tuples"
         if has_data:
