@@ -141,6 +141,26 @@ def _prepare_tensor(tensor):
     return tensor
 
 
+def _is_numpy_temporal_dtype(dtype):
+    return np.issubdtype(dtype, np.datetime64) or np.issubdtype(dtype, np.timedelta64)
+
+
+def _ndarray_to_list(arr):
+    if not _is_numpy_temporal_dtype(arr.dtype):
+        return arr.tolist()
+    if np.ma.isMaskedArray(arr):
+        mask = np.ma.getmaskarray(arr)
+        if arr.ndim == 1:
+            return [None if m else str(v) for v, m in zip(arr.data, mask)]
+        return [
+            [None if m else str(v) for v, m in zip(row, mrow)]
+            for row, mrow in zip(arr.data, mask)
+        ]
+    if arr.ndim == 1:
+        return [str(v) for v in arr]
+    return [[str(v) for v in row] for row in arr]
+
+
 def _table_cell_to_native(cell):
     """Coerce a single table cell/header to a JSON-serializable native
     type. Handles numpy scalars, 0-D arrays, and 0-D torch tensors that
@@ -153,7 +173,11 @@ def _table_cell_to_native(cell):
         if cell.ndim == 0:
             if np.ma.is_masked(cell):
                 return None
+            if _is_numpy_temporal_dtype(cell.dtype):
+                return str(cell)
             cell = cell.item()
+    elif isinstance(cell, (np.datetime64, np.timedelta64)):
+        return str(cell)
     elif isinstance(cell, np.generic):
         cell = cell.item()
     if isinstance(cell, np.floating):
@@ -193,7 +217,7 @@ def _normalize_table_data(data, headers):
         assert (
             data.ndim == 2
         ), "`data` as a numpy array must be 2-dimensional (rows x columns)"
-        data = data.tolist()
+        data = _ndarray_to_list(data)
     elif data is not None and not isinstance(data, (list, tuple)):
         raise AssertionError(
             "`data` must be a list, tuple, numpy array, or tensor (got %s)"
@@ -205,7 +229,7 @@ def _normalize_table_data(data, headers):
         headers = _prepare_tensor(headers).detach().cpu().tolist()
     elif isinstance(headers, np.ndarray):
         assert headers.ndim == 1, "`headers` as a numpy array must be 1-dimensional"
-        headers = headers.tolist()
+        headers = _ndarray_to_list(headers)
     elif headers is not None and not isinstance(headers, (list, tuple)):
         raise AssertionError(
             "`headers` must be a list, tuple, numpy array, or tensor (got %s)"
@@ -237,7 +261,7 @@ def _normalize_table_data(data, headers):
                 if _is_torch_tensor(row) and row.ndim == 1:
                     normalized_rows.append(_prepare_tensor(row).detach().cpu().tolist())
                 elif isinstance(row, np.ndarray) and row.ndim == 1:
-                    normalized_rows.append(row.tolist())
+                    normalized_rows.append(_ndarray_to_list(row))
                 else:
                     normalized_rows.append(row)
             data = normalized_rows

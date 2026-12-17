@@ -445,6 +445,53 @@ def test_table_preserves_out_of_float_range_longdouble_as_string(capture_send):
     json.dumps(sent["payload"])
 
 
+@pytest.mark.parametrize("method", ["table", "html_table"])
+def test_tables_preserve_numpy_datetime_and_timedelta_as_strings(capture_send, method):
+    ts_ns = np.datetime64("2026-01-01T00:00:00.000000001", "ns")
+    td_ns = np.timedelta64(123456789, "ns")
+
+    scalar_sent = capture_send(
+        lambda v: getattr(v, method)(
+            [[ts_ns, np.array(ts_ns), td_ns, np.array(td_ns)]],
+            headers=["ts", "ts0d", "td", "td0d"],
+        )
+    )
+    array_sent = capture_send(
+        lambda v: getattr(v, method)(
+            np.array([[ts_ns]], dtype="datetime64[ns]"),
+            headers=np.array([td_ns], dtype="timedelta64[ns]"),
+        )
+    )
+    row_sent = capture_send(
+        lambda v: getattr(v, method)(
+            [np.array([ts_ns], dtype="datetime64[ns]")],
+            headers=["ts"],
+        )
+    )
+
+    expected_ts = str(ts_ns)
+    expected_td = str(td_ns)
+    if method == "table":
+        rows = block(scalar_sent)["content"]["rows"]
+        assert rows == [[expected_ts, expected_ts, expected_td, expected_td]]
+        assert all(type(cell) is str for cell in rows[0])
+        assert block(array_sent)["content"] == {
+            "headers": [expected_td],
+            "rows": [[expected_ts]],
+        }
+        assert block(row_sent)["content"]["rows"] == [[expected_ts]]
+        json.dumps(scalar_sent["payload"])
+        json.dumps(array_sent["payload"])
+    else:
+        scalar_html = block(scalar_sent)["content"]
+        assert f"<td>{expected_ts}</td>" in scalar_html
+        assert f"<td>{expected_td}</td>" in scalar_html
+        array_html = block(array_sent)["content"]
+        assert f"<th>{expected_td}</th>" in array_html
+        assert f"<td>{expected_ts}</td>" in array_html
+        assert f"<td>{expected_ts}</td>" in block(row_sent)["content"]
+
+
 # ------------------------------------------------------------ html_table ----
 
 
