@@ -57,9 +57,15 @@ export function updateMetricAlerts(body) {
     .then(readAlertReply);
 }
 
+// JSON.parse rounds an integer past 2^53, so such a threshold is kept as text.
+// A quote inside a JSON string is escaped, so only the field itself matches.
+const parseRules = (text) =>
+  JSON.parse(text.replace(/("threshold":\s*)(-?\d{16,})(?=[\s,}])/g, '$1"$2"'));
+
 function readAlertReply(res) {
   return res
-    .json()
+    .text()
+    .then(parseRules)
     .catch(() => ({}))
     .then((data) => {
       if (!res.ok) throw new Error(data.error || res.statusText);
