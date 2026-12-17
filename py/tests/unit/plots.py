@@ -1527,3 +1527,42 @@ def test_confusion_matrix_leaves_the_type_of_a_ranged_x_axis_to_plotly(capture_s
     # and there an annotation is placed by label, like the cell it sits on
     assert [note["x"] for note in layout["annotations"][:3]] == ["3", "7", "9"]
     assert layout["yaxis"]["type"] == "category"
+
+
+@pytest.mark.parametrize(
+    "axis, expected",
+    [
+        ({"categoryorder": "array", "categoryarray": ["B", "A"]}, [1, 0, 2]),
+        ({"categoryarray": ["C", "B", "A"]}, [2, 1, 0]),
+        # a category without a cell still takes up a position
+        ({"categoryarray": ["Z", "B"]}, [2, 1, 3]),
+        ({"categoryorder": "category ascending"}, [0, 1, 2]),
+        ({"categoryorder": "category descending"}, [2, 1, 0]),
+        ({"categoryorder": "total ascending"}, [1, 0, 2]),
+        ({"categoryorder": "max descending"}, [1, 2, 0]),
+        ({"categoryorder": "trace"}, [0, 1, 2]),
+        # left for Plotly to look up
+        ({"categoryorder": "median ascending"}, ["A", "B", "C"]),
+    ],
+)
+def test_confusion_matrix_annotations_follow_the_category_order(
+    capture_send, axis, expected
+):
+    cm = np.array([[2, 1, 0], [2, 0, 0], [1, 1, 9]])
+    for name, counts in (("xaxis", cm), ("yaxis", cm.T)):
+        opts = {"layoutopts": {"plotly": {name: dict(axis)}}}
+        sent = capture_send(
+            lambda v: v.confusion_matrix(cm=counts, labels=["A", "B", "C"], opts=opts)
+        )
+        notes = sent["payload"]["layout"]["annotations"]
+        along = notes[:3] if name == "xaxis" else notes[::3]
+        assert [note[name[0]] for note in along] == expected
+
+
+def test_confusion_matrix_annotations_follow_numeric_categories(capture_send):
+    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryarray": [9, 7.0, "3"]}}}}
+    sent = capture_send(
+        lambda v: v.confusion_matrix(y_true=[3, 7, 9], y_pred=[3, 9, 9], opts=opts)
+    )
+    notes = sent["payload"]["layout"]["annotations"]
+    assert [note["x"] for note in notes[:3]] == [2, 1, 0]

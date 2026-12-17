@@ -40,7 +40,7 @@ import errno
 from collections import OrderedDict
 from collections.abc import Mapping
 from io import BytesIO, StringIO
-from functools import wraps
+from functools import reduce, wraps
 import html
 
 try:
@@ -936,6 +936,46 @@ def _average_precision(precision, recall):
     precision = np.asarray(precision)
     recall = np.asarray(recall)
     return float(np.sum(np.diff(recall) * precision[1:]))
+
+
+def _category_positions(axis, labels, lines):
+    """Where an annotation for each of ``labels`` goes on a heatmap axis.
+
+    ``lines`` holds the cell values at each label. A category axis takes
+    positions, counted in the order Plotly displays the categories; any other
+    axis takes the labels themselves. So do the orders not worked out here
+    (``median``, ``geometric mean``), where Plotly looks the label up, which
+    it can do for any label that does not read as a number.
+    """
+    if axis.get("type") != "category":
+        return labels
+    given = axis.get("categoryarray")
+    given = list(given) if isinstance(given, (list, tuple)) else []
+    order = axis.get("categoryorder") or ("array" if given else "trace")
+    key, _, direction = order.rpartition(" ")
+    descending = direction == "descending"
+
+    if order == "array":
+        # Entries without a cell still take up a position, and labels left out
+        # of the array follow it. JSON has one spelling for 3 and 3.0.
+        names = [
+            str(int(c)) if isinstance(c, float) and c.is_integer() else str(c)
+            for c in given
+        ]
+        shown = list(dict.fromkeys(names + labels))
+    elif key == "category":
+        shown = sorted(labels, reverse=descending)
+    elif key in ("total", "sum", "mean", "min", "max"):
+        # One addition at a time, as Plotly does, so that ties fall alike.
+        fold = {"min": min, "max": max}.get(key, lambda a, b: a + b)
+        score = {n: reduce(fold, line) for n, line in zip(labels, lines)}
+        shown = sorted(labels, key=score.get, reverse=descending)
+    elif key:
+        return labels
+    else:
+        shown = labels
+    position = {name: at for at, name in enumerate(shown)}
+    return [position[name] for name in labels]
 
 
 def _compute_confusion_matrix(y_true, y_pred, labels):
@@ -4422,12 +4462,9 @@ class Visdom(object):
 
         # An annotation is placed by position on a category axis, where "3"
         # would be read as the fourth cell rather than as the class named 3.
-        columns, rows = (
-            range(len(str_labels))
-            if layout[axis].get("type") == "category"
-            else str_labels
-            for axis in ("xaxis", "yaxis")
-        )
+        cells = cm.tolist()
+        columns = _category_positions(layout["xaxis"], str_labels, zip(*cells))
+        rows = _category_positions(layout["yaxis"], str_labels, cells)
 
         annotations = []
         max_val = float(cm.max()) if cm.size > 0 else 1.0
