@@ -18,8 +18,13 @@ from visdom.experiments.compare import (
     SECTIONS,
     build_comparison,
 )
+from visdom.experiments.importer import (
+    ExperimentImportError,
+    parse_experiment,
+)
 from visdom.experiments.models import (
     Experiment,
+    ExperimentExistsError,
     LazyMetricList,
     ExperimentFinishedError,
     Metric,
@@ -69,7 +74,9 @@ __all__ = [
     "DEFAULT_SORT_FIELD",
     "Experiment",
     "LazyMetricList",
+    "ExperimentExistsError",
     "ExperimentFinishedError",
+    "ExperimentImportError",
     "ExperimentLike",
     "ExperimentStore",
     "LiveUpdateQueue",
@@ -93,6 +100,7 @@ __all__ = [
     "condition_name",
     "flatten_experiments",
     "parse_condition",
+    "parse_experiment",
     "parse_query",
     "resolve_targets",
     "retarget_experiment",

@@ -21,13 +21,16 @@ import math
 
 from visdom.data_model.base import DataStore
 from visdom.experiments.compare import build_comparison
+from visdom.experiments.importer import parse_experiment
 from visdom.experiments.models import (
     Experiment,
+    ExperimentExistsError,
     ExperimentFinishedError,
     STATUS_FINISHED,
 )
 from visdom.experiments.query import Query, build_record
 from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
+from visdom.utils.server_utils import LazyEnvData
 
 METADATA_KEY = "experiment"
 
@@ -183,8 +186,8 @@ class ExperimentStore:
         self.env_provider = env_provider
         self.persist = persist
 
-    def _read(self, env_id):
-        """Return ``(env, Experiment|None)`` for ``env_id``.
+    def _read_env(self, env_id, strict=False, _provided_env=_MISSING):
+        """Return ``env_id``'s env, ready to be written back.
 
         The live env is preferred when an ``env_provider`` serves it; only then
         is the file read. The env always has ``jsons``/``reload`` keys so that
@@ -194,6 +197,33 @@ class ExperimentStore:
         mutated through the mapping interface and never copied — a write must
         land in the same object the server is serving.
 
+        A backend answers ``{}`` both for an env it does not have and for one it
+        could not read, and writing back over the latter loses its windows.
+        ``strict`` tells the two apart and raises ``ValueError`` for the second,
+        as reading such an env through ``LazyEnvData`` already does.
+        """
+        env = (
+            self.env_provider(env_id)
+            if _provided_env is _MISSING and self.env_provider is not None
+            else None if _provided_env is _MISSING else _provided_env
+        )
+        if env is None:
+            env = self.datastore.load_env(env_id)
+            if strict and not env and self.datastore.env_exists(env_id):
+                raise ValueError(
+                    "env {0!r} is stored but could not be read".format(env_id)
+                )
+            if not isinstance(env, dict):
+                env = {}
+        if "jsons" not in env:
+            env["jsons"] = {}
+        if "reload" not in env:
+            env["reload"] = {}
+        return env
+
+    def _read(self, env_id):
+        """Return ``(env, Experiment|None)`` for ``env_id``; see :meth:`_read_env`.
+
         The env an experiment is stored under is the authoritative one, so the
         loaded experiment is re-pointed at ``env_id`` rather than trusting the
         ``env_id`` recorded in the blob. Forking an environment deep-copies the
@@ -201,15 +231,7 @@ class ExperimentStore:
         the env it was forked from; a comparison keyed by experiment env_id
         would then fold the fork and its parent into one column.
         """
-        env = self.env_provider(env_id) if self.env_provider is not None else None
-        if env is None:
-            env = self.datastore.load_env(env_id)
-            if not isinstance(env, dict):
-                env = {}
-        if "jsons" not in env:
-            env["jsons"] = {}
-        if "reload" not in env:
-            env["reload"] = {}
+        env = self._read_env(env_id)
         blob = env.get(METADATA_KEY)
         experiment = Experiment.from_dict(blob) if isinstance(blob, dict) else None
         if experiment is not None:
@@ -396,6 +418,66 @@ class ExperimentStore:
         self._reject_if_terminal(env_id, experiment, "finish")
         experiment.finish(status)
         return self._write(env_id, env, experiment)
+
+    def import_experiment(self, data, overwrite=False):
+        """Store the historical experiment ``data`` describes.
+
+        ``data`` is the :meth:`Experiment.to_dict` form, under the restrictions
+        :mod:`~visdom.experiments.importer` lists. Its ``env_id`` names the
+        environment it is imported into, normalised as the server normalises
+        ids: ``a/b`` and ``a_b`` are one environment, to ``overwrite`` as well.
+        Unlike the logging methods this records the run's own status and times
+        rather than the current ones, so a finished run arrives finished.
+
+        An environment that already has an experiment raises
+        :class:`ExperimentExistsError` unless ``overwrite`` is ``True``, which
+        replaces that experiment outright, terminal or not; nothing of the two
+        is merged. Either way only the metadata is written: the environment's
+        windows are kept. Everything is validated before the environment is
+        touched, and a save that fails regardless is undone in memory before
+        its error is raised, so a failed import leaves no metadata behind.
+
+        What is already there is looked for, not parsed: metadata too malformed
+        to read still counts as an experiment, and can still be overwritten.
+
+        Raises :class:`~visdom.experiments.importer.ExperimentImportError` if
+        ``data`` is not a valid experiment, and a plain ``ValueError`` if the
+        environment is stored but cannot be read. ``overwrite`` does not lift
+        the latter, since it would cost the environment its windows.
+        """
+        if not isinstance(overwrite, bool):
+            raise TypeError("overwrite must be a boolean")
+        experiment = parse_experiment(data)
+        env_id = experiment.env_id
+        live_env = self.env_provider(env_id) if self.env_provider is not None else None
+        lazy_state = None
+        if isinstance(live_env, LazyEnvData):
+            lazy_state = (live_env._raw_dict, live_env.last_access)
+            original_env = (
+                dict(live_env._raw_dict) if live_env._raw_dict is not None else None
+            )
+        elif live_env is not None:
+            original_env = dict(live_env)
+        else:
+            original_env = None
+        env = self._read_env(env_id, strict=True, _provided_env=live_env)
+        if env.get(METADATA_KEY) is not None and not overwrite:
+            raise ExperimentExistsError(
+                "env {0!r} already has an experiment; "
+                "pass overwrite=True to replace it".format(env_id)
+            )
+        try:
+            return self._write(env_id, env, experiment)
+        except Exception:
+            if isinstance(live_env, LazyEnvData):
+                live_env._raw_dict = (
+                    None if original_env is None else original_env
+                )
+                live_env.last_access = lazy_state[1]
+            elif live_env is not None:
+                live_env.clear()
+                live_env.update(original_env)
+            raise
 
     def get_experiment(self, env_id):
         """Return ``env_id``'s :class:`Experiment`, or ``None`` if it has none.

@@ -37,6 +37,10 @@ class ExperimentFinishedError(Exception):
     """Raised when logging to an experiment already in a terminal state."""
 
 
+class ExperimentExistsError(Exception):
+    """Raised when importing over an experiment without asking to overwrite."""
+
+
 def infer_dtype(value: Any) -> str:
     """Return a stable dtype tag (``bool``/``int``/``float``/``str``) for ``value``.
 
