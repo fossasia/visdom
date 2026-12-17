@@ -37,6 +37,7 @@ from visdom.utils.shared_utils import (
 from visdom.utils.server_utils import (
     check_auth,
     check_readonly,
+    cover_heatmap,
     create_args_for_append,
     delete_env_off_loop,
     ensure_env_loaded,
@@ -66,6 +67,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     check_max_points,
     trim_plot_points,
+    split_nan_background,
     with_default_colorscale,
 )
 from visdom.server import internal, metrics
@@ -572,8 +574,10 @@ class UpdateHandler(BaseHandler):
             return p
 
         # update heatmap
-        if len(idxs) == 1 and pdata[idxs[0]]["type"] == "heatmap":
-            plot = pdata[idxs[0]]
+        background, plots = split_nan_background([pdata[i] for i in idxs])
+        if len(plots) == 1 and plots[0]["type"] == "heatmap":
+            plot = plots[0]
+            new_background, new_data = split_nan_background(new_data)
             new_data = new_data[0]
             dz = new_data["z"]
             updateDir = args["updateDir"]
@@ -652,6 +656,15 @@ class UpdateHandler(BaseHandler):
             for k in new_data:
                 if new_data[k] is not None or not append:
                     plot[k] = new_data[k]
+
+            # Redraw the nan background to cover the merged values. An append
+            # that names no ``nancolor`` keeps the plot's, like the colormap.
+            if background is not None or new_background is not None:
+                if new_background is None and append:
+                    new_background = background
+                p["content"]["data"] = [plot]
+                if new_background is not None:
+                    p["content"]["data"].insert(0, cover_heatmap(new_background, plot))
 
             return p
 

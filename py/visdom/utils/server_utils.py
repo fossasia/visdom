@@ -14,6 +14,7 @@ At the moment, this just inherited all of the floating functions
 in the previous server.py class.
 """
 
+import copy
 import contextlib
 import functools
 import hashlib
@@ -992,6 +993,34 @@ def with_default_colorscale(trace):
     ):
         return dict(trace, colorscale=DEFAULT_HEATMAP_COLORMAP)
     return trace
+
+
+def split_nan_background(traces):
+    """Split heatmap ``traces`` into their nan background and the rest.
+
+    ``opts.nancolor`` draws a single-color heatmap under the values, whose nans
+    are transparent. The background is ``None`` when there is not one.
+    """
+    if len(traces) == 2 and all(t.get("type") == "heatmap" for t in traces):
+        scale = traces[0].get("colorscale")
+        if (
+            traces[0].get("showscale") is False
+            and isinstance(scale, list)
+            and len(scale) == 2
+            and scale[0][1] == scale[1][1]
+        ):
+            return traces[0], traces[1:]
+    return None, traces
+
+
+def cover_heatmap(background, plot):
+    """Return the nan ``background`` resized and labeled to match ``plot``."""
+    return dict(
+        background,
+        z=[[0] * len(row) for row in plot["z"]],
+        x=copy.copy(plot.get("x")),
+        y=copy.copy(plot.get("y")),
+    )
 
 
 def window(args):

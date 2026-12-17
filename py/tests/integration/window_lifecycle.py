@@ -492,6 +492,91 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
                                 traces[0]["colorscale"], [[0, "red"], [1, "red"]]
                             )
 
+                        vis.heatmap(data, win=win, update=update, opts=opts)
+                        again = self.get_win_data(win)["content"]["data"]
+                        size = (4, 2) if update.endswith("Row") else (2, 4)
+                        self.assertEqual(
+                            [np.shape(trace["z"]) for trace in again],
+                            [size] * len(traces),
+                        )
+                        self.assertEqual(
+                            [trace["colorscale"] for trace in again],
+                            [trace["colorscale"] for trace in traces],
+                        )
+
+    def test_heatmap_updates_keep_the_nan_background_under_the_values(self):
+        vis = self.client(use_preflight_checks=False)
+        data = np.array([[1.0, np.nan], [3.0, 4.0]])
+        extra = {"Row": np.array([[5.0, 6.0]]), "Column": np.array([[5.0], [6.0]])}
+        names = dict(columnnames=["a", "b"], rownames=["c", "d"])
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            axis = 0 if update.endswith("Row") else 1
+            new = extra["Row" if axis == 0 else "Column"]
+            new_names = (
+                dict(names, rownames=["e"])
+                if axis == 0
+                else dict(names, columnnames=["e"])
+            )
+            for before, after, color in (
+                ("red", "red", "red"),
+                ("red", None, "red"),
+                ("red", "blue", "blue"),
+                (None, "red", "red"),
+            ):
+                for named in (False, True):
+                    with self.subTest(
+                        update=update, before=before, after=after, named=named
+                    ):
+                        win = "{}_{}_{}_{}".format(update, before, after, named)
+                        opts = dict(names if named else {}, colormap="Electric")
+                        vis.heatmap(data, win=win, opts=dict(opts, nancolor=before))
+                        opts = dict(new_names if named else {}, nancolor=after)
+                        vis.heatmap(new, win=win, update=update, opts=opts)
+
+                        pieces = [new, data] if "prepend" in update else [data, new]
+                        expected = np.concatenate(pieces, axis=axis)
+                        traces = self.get_win_data(win)["content"]["data"]
+                        self.assertEqual(len(traces), 2)
+                        background, values = traces
+                        np.testing.assert_array_equal(
+                            np.array(values["z"], dtype=float), expected
+                        )
+                        np.testing.assert_array_equal(
+                            background["z"], np.zeros_like(expected)
+                        )
+                        self.assertEqual(values["colorscale"], "Electric")
+                        self.assertEqual(
+                            background["colorscale"], [[0, color], [1, color]]
+                        )
+                        for labels, size in (("x", 1), ("y", 0)):
+                            self.assertEqual(background[labels], values[labels])
+                            if named:
+                                self.assertEqual(
+                                    len(values[labels]), expected.shape[size]
+                                )
+
+    def test_a_refused_heatmap_append_leaves_the_nan_background_alone(self):
+        vis = self.client(use_preflight_checks=False)
+        vis.heatmap(np.ones((2, 2)), win="hm", opts=dict(nancolor="red"))
+        before = self.get_win_data("hm")["content"]["data"]
+        opts = dict(nancolor="blue")
+        vis.heatmap(np.ones((1, 3)), win="hm", update="appendRow", opts=opts)
+        self.assertEqual(self.get_win_data("hm")["content"]["data"], before)
+
+    def test_replacing_a_heatmap_follows_the_nancolor_it_is_given(self):
+        vis = self.client(use_preflight_checks=False)
+        for before, after in (("red", "blue"), ("red", None), (None, "blue")):
+            with self.subTest(before=before, after=after):
+                vis.heatmap(np.ones((2, 2)), win="hm", opts=dict(nancolor=before))
+                opts = dict(nancolor=after)
+                vis.heatmap(np.full((1, 3), 5.0), win="hm", update="replace", opts=opts)
+                traces = self.get_win_data("hm")["content"]["data"]
+                self.assertEqual(traces[-1]["z"], [[5.0, 5.0, 5.0]])
+                self.assertEqual(len(traces), 1 if after is None else 2)
+                if after is not None:
+                    self.assertEqual(traces[0]["z"], [[0, 0, 0]])
+                    self.assertEqual(traces[0]["colorscale"][0][1], after)
+
 
 class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
     client = TestClientCreatesWithoutPreflight.client
