@@ -1980,7 +1980,7 @@ class ExperimentLogHandler(BaseHandler):
 
         ExperimentLogHandler._dispatch_alerts(handler, eid, fired)
 
-        handler.write_json(experiment.to_dict())
+        handler.write_json(experiment.to_dict(public=True))
 
     @staticmethod
     def _dispatch_alerts(handler, eid, fired):
@@ -2195,7 +2195,7 @@ class ExperimentSearchHandler(BaseHandler):
 
         handler.write_json(
             {
-                "experiments": [e.to_dict() for e in page],
+                "experiments": [e.to_dict(public=True) for e in page],
                 "total": total,
                 "limit": limit,
                 "offset": offset,
@@ -2549,7 +2549,7 @@ class AlertsHandler(BaseHandler):
 
     @staticmethod
     def _as_list(alerts):
-        return [alert.to_dict() for alert in alerts]
+        return [alert.to_public_dict() for alert in alerts]
 
     @staticmethod
     def _refuse(handler, status, error):

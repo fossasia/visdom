@@ -816,7 +816,9 @@ paths:
         how many times it has fired, and the step it last fired at. Rules are
         stored inside the existing `Experiment` metadata; no separate rule
         index or persistence format is maintained. An environment without
-        rules returns an empty list.
+        rules returns an empty list. A webhook `url` is returned with its path
+        and query removed, leaving only the scheme and host, because the path
+        of a Slack or Discord URL is the secret that posts to the channel.
       parameters:
         - in: query
           name: eid
@@ -1799,7 +1801,7 @@ components:
         <threshold>"` -- just `condition` for `nan` and `stalled`, which have
         no operand -- together with whichever of `for_steps`, `patience`,
         `goal`, `action` and `message` are to be kept. A `webhook` rule is
-        re-stated with its stored `url` as well, since that is where it posts;
+        re-stated with its full `url` as well, which a response does not carry;
         a `toast` rule has no url to send. The fold state is not sent and could
         not be: re-stating a rule starts it over.
 
@@ -1847,8 +1849,8 @@ components:
         url:
           type: string
           description: >-
-            Where a `webhook` rule posts to. Empty for a `toast` rule, which
-            posts nowhere.
+            Where a `webhook` rule posts to, cut to its scheme and host in every
+            response. Empty for a `toast` rule, which posts nowhere.
         message:
           type: string
           description: The caller's own notification text, or empty.

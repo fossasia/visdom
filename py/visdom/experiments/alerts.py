@@ -641,6 +641,16 @@ class Alert:
             "since_best": self.since_best,
         }
 
+    def to_public_dict(self) -> dict:
+        """The rule as a read returns it, with the webhook's path and query cut.
+
+        For Slack and Discord the secret is in the path of the URL, so anyone
+        who can read an environment could copy it and post to that channel.
+        The server keeps the full URL, which it needs to post after a reload;
+        only the scheme and host are shown.
+        """
+        return public_rule(self.to_dict())
+
     @classmethod
     def from_dict(cls, data: dict) -> "Alert":
         return cls(
@@ -661,6 +671,33 @@ class Alert:
             best=data.get("best"),
             since_best=data.get("since_best", 0),
         )
+
+
+def public_url(url: Any) -> Any:
+    """``url`` cut to its scheme and host, the form an API response shows.
+
+    The port goes with the path and query, so what a read returns is exactly
+    the scheme and host the API describes. An IPv6 host keeps its brackets.
+    """
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if not parts.scheme or not host:
+        return None
+    if ":" in host:
+        host = "[{0}]".format(host)
+    return "{0}://{1}".format(parts.scheme, host)
+
+
+def public_rule(data: Any) -> Any:
+    """A copy of one stored rule dict with its webhook URL made public."""
+    if not isinstance(data, dict) or not data.get("url"):
+        return data
+    return dict(data, url=public_url(data["url"]))
 
 
 @dataclass(frozen=True)

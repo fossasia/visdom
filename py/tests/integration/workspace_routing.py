@@ -14,6 +14,7 @@ from unittest import mock
 
 import pytest
 
+from visdom.experiments import ExperimentStore, build_alert
 from visdom.server.app import Application
 from visdom.server.handlers.socket_handlers import (
     WS_POLICY_VIOLATION,
@@ -256,6 +257,31 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
                 self.assertEqual(
                     [rule["key"] for rule in json.loads(response.body)], [key]
                 )
+
+    def test_a_viewer_never_sees_the_path_of_a_webhook_url(self):
+        self.seed_alert_rule()
+        space = self.space("ws-a")
+        url = "https://hooks.example.com/services/T0/B0/SECRET?token=abc"
+        ExperimentStore(space.storage, env_provider=space.state.get).set_alert(
+            "main", build_alert("loss", "nan", action="webhook", url=url)
+        )
+
+        for path, body in [
+            ("/experiments/alerts", {"action": "get", "eid": "main"}),
+            ("/experiments/search", {"query": ""}),
+            ("/experiments/compare", {"env_ids": ["main"]}),
+        ]:
+            with self.subTest(path=path):
+                response = self.post_as("key-v", path, body)
+
+                self.assertEqual(response.code, 200)
+                self.assertIn("https://hooks.example.com", response.body.decode())
+                self.assertNotIn("SECRET", response.body.decode())
+                self.assertNotIn("token", response.body.decode())
+
+        # what delivery posts to is the stored rule, url and all
+        stored = space.state["main"]["experiment"]["alerts"]
+        self.assertEqual(stored[1]["url"], url)
 
     def test_an_unreadable_alert_body_is_not_taken_for_a_read(self):
         # A body nobody can decode is not a read anybody can vouch for, so the
