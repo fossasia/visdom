@@ -43,14 +43,104 @@ const smoothingCopy = (trace) => {
   return copy;
 };
 
-// Whether a redraw should keep the axis the user zoomed. A range only means
-// something on the axis type it was made on: 3 to 9 is values on a linear axis
-// and positions on a category one, so a redraw that sets another type wins.
-const keepsZoom = (oldAxis, newAxis) => {
-  if (!oldAxis || oldAxis.autorange !== false) return false;
-  if (!newAxis) return true;
-  if (newAxis.autorange === false) return false;
-  return !newAxis.type || newAxis.type === oldAxis.type;
+const AXIS_ATTR = { x: 'xaxis', y: 'yaxis' };
+
+// Match Plotly ISO date strings (requiring at least YYYY-MM) so bare numbers
+// stay numeric and categorical labels such as "train" stay categorical.
+const ISO_DATE_RE = new RegExp(
+  '^\\s*-?\\d{4}-(?:0?[1-9]|1[0-2])' +
+    '(?:-(?:0?[1-9]|[12]\\d|3[01])' +
+    '(?:[Tt ]\\d{1,2}(?::\\d{1,2}(?::\\d{1,2}(?:\\.\\d+)?)?)?' +
+    '(?:[Zz]|[+-]\\d{2}:?\\d{2})?)?)?\\s*$'
+);
+
+const isDateLikeValue = (val) =>
+  val instanceof Date || (typeof val === 'string' && ISO_DATE_RE.test(val));
+
+const isNumericValue = (val) =>
+  (typeof val === 'number' && !Number.isNaN(val)) ||
+  (typeof val === 'string' &&
+    val.trim() !== '' &&
+    Number.isFinite(Number(val)));
+
+const inferDataAxisType = (plotContent, axisCoord) => {
+  const axisAttr = AXIS_ATTR[axisCoord];
+  const traces = Array.isArray(plotContent?.data) ? plotContent.data : [];
+  const values = [];
+  for (const trace of traces) {
+    if (!trace) continue;
+    const traceAxis = trace[axisAttr];
+    if (traceAxis && traceAxis !== axisCoord) continue;
+    const seq = trace[axisCoord];
+    if (
+      ArrayBuffer.isView(seq) &&
+      !(seq instanceof DataView) &&
+      seq.length > 0
+    ) {
+      return 'linear';
+    }
+    if (Array.isArray(seq) && seq.length > 0) {
+      for (const item of seq) {
+        if (item !== null && item !== undefined) {
+          values.push(item);
+        }
+      }
+      if (values.length > 0) break;
+    }
+  }
+  if (values.length === 0) return 'linear';
+  if (values.some((v) => Array.isArray(v))) return 'multicategory';
+
+  let dateCount = 0;
+  let numericCount = 0;
+  for (const val of values) {
+    if (isDateLikeValue(val)) {
+      dateCount += 1;
+    } else if (isNumericValue(val)) {
+      numericCount += 1;
+    }
+  }
+  if (dateCount > values.length / 2) return 'date';
+  if (numericCount > values.length / 2) return 'linear';
+  return 'category';
+};
+
+const resolveAxisType = (axis, plotContent, axisCoord, renderedType) => {
+  if (axis?.type && axis.type !== '-') return axis.type;
+  if (renderedType && renderedType !== '-') return renderedType;
+  return inferDataAxisType(plotContent, axisCoord);
+};
+
+const mergeAxisZoom = (
+  oldAxis,
+  newAxis,
+  oldContent,
+  newContent,
+  axisCoord,
+  renderedOldType
+) => {
+  const newRangeSet = newAxis !== undefined && newAxis.autorange === false;
+  if (oldAxis === undefined || oldAxis.autorange !== false || newRangeSet) {
+    return newAxis;
+  }
+  const oldType = resolveAxisType(
+    oldAxis,
+    oldContent,
+    axisCoord,
+    renderedOldType
+  );
+  const newType = resolveAxisType(newAxis, newContent, axisCoord);
+  if (oldType !== newType) {
+    return newAxis;
+  }
+  return newAxis !== undefined
+    ? {
+        ...oldAxis,
+        ...newAxis,
+        autorange: oldAxis.autorange,
+        range: oldAxis.range,
+      }
+    : oldAxis;
 };
 
 var PlotPane = (props) => {
@@ -251,14 +341,31 @@ var PlotPane = (props) => {
         trace.visible = trace_visibility_by_name[trace.name];
       }
 
-      // Copy user modified zooms
-      for (const axis of ['xaxis', 'yaxis']) {
-        const oldAxis = previousContent.layout[axis];
-        const newAxis = content.layout[axis];
-        if (keepsZoom(oldAxis, newAxis)) {
-          // Take the old axis layout if changed
-          content.layout[axis] = oldAxis;
-        }
+      // Copy user modified zooms only when the axis type has not changed
+      const prevLayout = previousContent.layout || {};
+      const nextLayout = content.layout || (content.layout = {});
+      const fullLayout = plotlyRef.current?._fullLayout;
+      const mergedX = mergeAxisZoom(
+        prevLayout.xaxis,
+        nextLayout.xaxis,
+        previousContent,
+        content,
+        'x',
+        fullLayout?.xaxis?.type
+      );
+      if (mergedX !== nextLayout.xaxis) {
+        nextLayout.xaxis = mergedX;
+      }
+      const mergedY = mergeAxisZoom(
+        prevLayout.yaxis,
+        nextLayout.yaxis,
+        previousContent,
+        content,
+        'y',
+        fullLayout?.yaxis?.type
+      );
+      if (mergedY !== nextLayout.yaxis) {
+        nextLayout.yaxis = mergedY;
       }
     }
 
