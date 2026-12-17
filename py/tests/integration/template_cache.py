@@ -113,6 +113,7 @@ def test_autoreload_hook_failure_preserves_serving_state(tmp_path, monkeypatch):
             raise OSError("Simulated disk full")
 
         monkeypatch.setattr(app.server_state.storage, "save_all", failing_save_all)
+        monkeypatch.setattr(autoreload, "_reload_attempted", True)
 
         # Triggering reload hook raises and resets _reload_attempted
         with pytest.raises(OSError, match="Simulated disk full"):
