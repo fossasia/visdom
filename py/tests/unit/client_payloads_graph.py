@@ -24,6 +24,7 @@ Everything here runs through ``capture_send`` against an ``offline_client``
 client: no server, no I/O.
 """
 
+import json
 import sys
 from unittest.mock import patch
 
@@ -188,6 +189,41 @@ def test_sankey_applies_geometry_orientation_and_colors(capture_send):
     assert trace(sent)["node"]["thickness"] == 2
     assert trace(sent)["node"]["color"] == "red"
     assert trace(sent)["link"]["color"] == "blue"
+
+
+def test_sankey_sends_ndarray_opts_as_lists(capture_send):
+    """The opts travel with the payload, so an ndarray left there can't be encoded."""
+    opts = dict(
+        labels=np.array(["a", "b"]),
+        nodecolor=np.array(["red", "green"]),
+        linkcolor=np.array(["blue"]),
+    )
+    sent = capture_send(
+        lambda v: v.sankey(source=[0], target=[1], value=[1], opts=opts)
+    )
+    assert trace(sent)["node"]["label"] == ["a", "b"]
+    assert trace(sent)["node"]["color"] == ["red", "green"]
+    assert trace(sent)["link"]["color"] == ["blue"]
+    json.dumps(sent["payload"])
+    assert all(isinstance(value, np.ndarray) for value in opts.values())
+
+
+@pytest.mark.parametrize("wrap", [np.array, list], ids=["ndarray", "list"])
+def test_sankey_decodes_byte_strings(capture_send, wrap):
+    """JSON has no bytes type, so byte-string labels and colors are sent as text."""
+    labels = wrap([b"a", b"b"])
+    colors = dict(nodecolor=wrap([b"red", b"green"]), linkcolor=wrap([b"blue"]))
+    for kwargs in (
+        dict(labels=labels, opts=colors),
+        dict(opts=dict(colors, labels=labels)),
+    ):
+        sent = capture_send(
+            lambda v: v.sankey(source=[0], target=[1], value=[1], **kwargs)
+        )
+        assert trace(sent)["node"]["label"] == ["a", "b"]
+        assert trace(sent)["node"]["color"] == ["red", "green"]
+        assert trace(sent)["link"]["color"] == ["blue"]
+        json.dumps(sent["payload"])
 
 
 def test_sankey_casts_float_indices_to_integers(capture_send):
