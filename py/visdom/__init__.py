@@ -383,10 +383,13 @@ def _axis_range(axis, opts):
         return None
     if opts.get(axis + "type") != "log":
         return limits
-    try:
-        exponents = [math.log10(limit) for limit in limits]
-    except (TypeError, ValueError):
-        exponents = None
+    exponents = None
+    # A bool would pass for 0 or 1.
+    if not any(isinstance(limit, (bool, np.bool_)) for limit in limits):
+        try:
+            exponents = [math.log10(limit) for limit in limits]
+        except (TypeError, ValueError):
+            pass
     if exponents is None or not all(math.isfinite(e) for e in exponents):
         warnings.warn(
             "{0}tickmin and {0}tickmax should be finite positive numbers on a "
@@ -417,23 +420,17 @@ def _axisformat(xy, opts):
 def _axisformat3d(xyz, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xyz + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xyz + "tickmin") is not None
-            and opts.get(xyz + "tickmax") is not None
-        )
-        has_step = has_ticks and opts.get(xyz + "tickstep") is not None
+        tick_range = _axis_range(xyz, opts)
+        has_step = tick_range is not None and opts.get(xyz + "tickstep") is not None
         label = opts.get(xyz + "label")
         return {
             "type": opts.get(xyz + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": _axis_range(xyz, opts),
+            "range": tick_range,
             "tickvals": opts.get(xyz + "tickvals"),
             "ticktext": opts.get(xyz + "ticklabels"),
             "nticks": (
-                (
-                    (opts.get(xyz + "tickmax") - opts.get(xyz + "tickmin"))
-                    / opts.get(xyz + "tickstep")
-                )
+                (tick_range[1] - tick_range[0]) / opts.get(xyz + "tickstep")
                 if has_step
                 else None
             ),

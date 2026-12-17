@@ -322,7 +322,7 @@ def test_tick_limits_are_converted_only_on_the_log_axis():
 
 
 @pytest.mark.parametrize("axisformat", [_axisformat, _axisformat3d])
-@pytest.mark.parametrize("low", [0, -1, float("nan"), "a"])
+@pytest.mark.parametrize("low", [0, -1, float("nan"), "a", True, np.True_])
 def test_a_tick_limit_a_log_axis_cannot_show_is_ignored(axisformat, low):
     """It warns and leaves the axis to autorange."""
     opts = {"xtype": "log", "xtickmin": low, "xtickmax": 10}
@@ -355,6 +355,21 @@ def test_axisformat3d_computes_nticks_from_the_step():
     axis = _axisformat3d("z", {"ztickmin": 0, "ztickmax": 10, "ztickstep": 2})
     assert axis["nticks"] == 5.0
     assert isinstance(axis["nticks"], float)
+
+
+def test_axisformat3d_computes_log_nticks_from_the_exponents():
+    """On a log axis the span and the step are both in powers of ten."""
+    opts = {"ztype": "log", "ztickmin": 1, "ztickmax": 1000, "ztickstep": 1}
+    assert _axisformat3d("z", opts)["nticks"] == pytest.approx(3)
+
+
+@pytest.mark.parametrize("low", [0, "a"])
+def test_axisformat3d_drops_nticks_with_a_rejected_log_range(low):
+    opts = {"ztype": "log", "ztickmin": low, "ztickmax": 10, "ztickstep": 1}
+    with pytest.warns(UserWarning, match="ztickmin and ztickmax"):
+        axis = _axisformat3d("z", opts)
+    assert axis["range"] is None
+    assert axis["nticks"] is None
 
 
 def test_axisformat3d_needs_bounds_before_it_uses_a_step():
