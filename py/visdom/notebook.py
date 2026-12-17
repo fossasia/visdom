@@ -122,27 +122,25 @@ def _normalize_server(server):
     Anything after the host is refused rather than dropped: a dashboard under
     a proxy path is a different address, and framing the server root instead
     would show whatever else answers there. That path goes in ``--base-url``.
+
+    No error quotes the url: it can carry a password, and a notebook is saved
+    and shared with its output.
     """
     text = server.strip()
-    if "://" in text:
-        parsed = urlparse(text)
-        if parsed.scheme not in ("http", "https"):
-            raise ValueError(
-                "%visdom: --server must be an http or https url, got {0!r}".format(
-                    server
-                )
-            )
-    else:
-        parsed = urlparse("http://{0}".format(text))
+    try:
+        parsed = urlparse(text if "://" in text else "http://{0}".format(text))
+    except ValueError:
+        # Its own message can quote the part that holds the password.
+        raise ValueError("%visdom: --server is not a valid url") from None
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("%visdom: --server must be an http or https url")
 
     try:
         port = parsed.port
     except ValueError:
         # urlparse reads the port only when asked, and raises for both a
         # non-numeric one and one out of range.
-        raise ValueError(
-            "%visdom: --server does not name a usable port: {0!r}".format(server)
-        ) from None
+        raise ValueError("%visdom: --server does not name a usable port") from None
     if port is not None and not 1 <= port <= MAX_PORT:
         raise ValueError(
             "%visdom: --server names port {0}; it must be between 1 and {1}".format(
@@ -150,11 +148,11 @@ def _normalize_server(server):
             )
         )
     if not parsed.hostname:
-        raise ValueError("%visdom: --server names no host: {0!r}".format(server))
+        raise ValueError("%visdom: --server names no host")
     if parsed.path.strip("/") or parsed.params or parsed.query or parsed.fragment:
         raise ValueError(
             "%visdom: --server is a scheme, a host and a port, with nothing "
-            "after them, got {0!r}".format(server)
+            "after them; a proxy path goes in --base-url"
         )
 
     netloc = parsed.netloc

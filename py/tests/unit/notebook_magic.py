@@ -261,6 +261,29 @@ class TestServerUrl:
         with pytest.raises(ValueError, match="no host"):
             notebook._normalize_server(given)
 
+    @pytest.mark.parametrize(
+        "given, match",
+        [
+            ("htps://alice:s3cret@box", "http or https"),
+            ("http://alice:s3cret@box:http", "usable port"),
+            ("http://alice:s3cret@box:99999", "usable port"),
+            ("http://alice:s3cret@box:0", "between 1 and 65535"),
+            ("alice:s3cret@box/visdom", "nothing"),
+            ("http://alice:s3cret@box/?env=main", "nothing"),
+            ("http://alice:s3cret@", "no host"),
+            ("http://alice:s3cret@[box", "valid url"),
+            # urlparse quotes the whole of a host it cannot normalize
+            ("http://alice:s3cret@box\u2100", "valid url"),
+        ],
+    )
+    def test_an_invalid_server_error_leaves_out_the_credentials(self, given, match):
+        with pytest.raises(ValueError, match=match) as caught:
+            notebook.visdom_magic("--server '{0}'".format(given))
+
+        assert "alice" not in str(caught.value)
+        assert "s3cret" not in str(caught.value)
+        assert _FakeVisdom.built == []
+
 
 class TestPort:
     def test_the_url_names_it(self):
