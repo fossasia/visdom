@@ -852,6 +852,104 @@ class TestExperimentRules:
         assert experiment.alerts[0].threshold == 9.0
         assert experiment.alerts[0].streak == 0
 
+    def test_a_rule_read_back_and_set_again_is_rearmed_too(self):
+        # Editing a rule means reading it, changing it and setting it again,
+        # so the rule handed in is routinely one that has been folding all
+        # run. Its state cannot be assumed to be clean just because the
+        # docstring says a replacement starts clean.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        stored = experiment.get_alerts("loss")[0]
+        feed(stored, [2.5, 2.5])
+        assert (stored.streak, stored.fire_count) == (2, 1)
+
+        stored.threshold = 1.0
+        replacement = experiment.set_alert(stored)
+        assert replacement.threshold == 1.0
+        assert (replacement.streak, replacement.fire_count) == (0, 0)
+        assert (replacement.best, replacement.since_best) == (None, 0)
+        assert experiment.get_alerts("loss") == [replacement]
+
+    def test_a_first_attachment_is_rearmed_as_well(self):
+        # A rule arrives with state whether it is replacing one or not, and
+        # there is only one place it can be cleared. A rule folded in one
+        # experiment and then set on another used to go in as it stood, so the
+        # second experiment started life holding a spent streak.
+        source = Experiment(env_id="run-7")
+        source.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        folded = source.get_alerts("loss")[0]
+        feed(folded, [2.5, 2.5])
+        assert (folded.streak, folded.fire_count) == (2, 1)
+
+        other = Experiment(env_id="run-8")
+        attached = other.set_alert(folded)
+        assert (attached.streak, attached.fire_count) == (0, 0)
+        assert other.get_alerts("loss") == [attached]
+
+    def test_two_experiments_given_one_rule_do_not_share_its_state(self):
+        # The consequence of storing the caller's own object: the two records
+        # would hold the same rule, so an observation logged against either
+        # run would advance one streak and fire one of the two rules at a
+        # moment that had nothing to do with it.
+        rule = build_alert("loss", "> 2.0")
+        first = Experiment(env_id="run-7")
+        second = Experiment(env_id="run-8")
+        first.set_alert(rule)
+        second.set_alert(rule)
+
+        # the attached rules themselves are what observations fold into
+        assert first.alerts[0] is not second.alerts[0]
+        feed(first.alerts[0], [2.5])
+        assert first.alerts[0].fire_count == 1
+        assert second.alerts[0].fire_count == 0
+
+    def test_get_alerts_hands_back_detached_copies(self):
+        # Editing a rule read with get_alerts must not reach the attached one,
+        # and an edit that is refused leaves the attached rule as it was.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        feed(experiment.alerts[0], [2.5])
+
+        read = experiment.get_alerts("loss")[0]
+        assert read is not experiment.alerts[0]
+        assert read.streak == 1
+        read.threshold = 9.0
+        read.for_steps = 0
+        assert experiment.alerts[0].threshold == 2.0
+        with pytest.raises(ValueError):
+            experiment.set_alert(read)
+        assert experiment.alerts[0].threshold == 2.0
+        assert experiment.alerts[0].streak == 1
+        assert experiment.alerts[0].for_steps == 2
+
+    def test_a_rule_loaded_from_the_record_keeps_the_streak_it_was_saved_with(
+        self,
+    ):
+        # The other half of rearming on attachment: the restore path is
+        # from_dict, not set_alert, so a restarted server picks a streak up
+        # where it left off rather than re-arming every rule it reloads.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        feed(experiment.alerts[0], [2.5])
+
+        restored = Experiment.from_dict(json.loads(json.dumps(experiment.to_dict())))
+        assert restored.get_alerts("loss")[0].streak == 1
+
+    def test_a_replacement_can_fire_where_the_rule_it_replaced_already_had(self):
+        # The consequence of carrying a streak over, and the reason this is
+        # not only tidiness: a rule fires as its streak is completed and not
+        # again until it breaks, so a replacement that inherited a streak
+        # which had already fired would stay silent through a run that went
+        # on matching it -- the one run its author wanted to hear about.
+        experiment = Experiment(env_id="run-7")
+        experiment.set_alert(build_alert("loss", "> 2.0", for_steps=2))
+        evaluate(experiment, [("loss", 2.5)], step=1)
+        assert len(evaluate(experiment, [("loss", 2.5)], step=2)) == 1
+
+        experiment.set_alert(experiment.get_alerts("loss")[0])
+        assert evaluate(experiment, [("loss", 2.5)], step=3) == []
+        assert [e.step for e in evaluate(experiment, [("loss", 2.5)], step=4)] == [4]
+
     def test_the_number_of_rules_is_bounded(self):
         experiment = Experiment(env_id="run-7")
         for index in range(MAX_ALERTS_PER_ENV):

@@ -87,6 +87,19 @@ DEFAULT_GOAL = GOAL_MIN
 MAX_ALERTS_PER_ENV = 20
 MAX_MESSAGE_LENGTH = 200
 
+# The fields that are the fold's running state rather than the rule its
+# author wrote. They are stored with the rule so that a restart finds the
+# streak it left off at, and they are what :meth:`Alert.rearmed` -- and so
+# every replacement of a rule -- starts over from.
+STATE_FIELDS = (
+    "streak",
+    "fire_count",
+    "last_fired_at",
+    "last_fired_step",
+    "best",
+    "since_best",
+)
+
 # ``==`` on two floats is exact, which is the right answer for the integral
 # and interned values a threshold is actually written against (``== 0``) and
 # the wrong one for everything else. Documented rather than fudged with a
@@ -554,6 +567,28 @@ class Alert:
         part of the identity and only a repeat of both replaces.
         """
         return (self.key, self.condition)
+
+    def rearmed(self) -> "Alert":
+        """A copy of this rule with the fold's running state back at its start.
+
+        What a replacement is built from. Re-stating a rule is how its author
+        changes it, and the rule they get back has to be judged by the
+        observations it sees rather than by the ones the rule it replaced saw:
+        a streak only fires as it is completed, so a replacement that
+        inherited a streak which had already fired would stay silent for the
+        whole run that follows. The rule handed in may even be one the caller
+        read off the record, state and all.
+
+        Loading a rule from storage and forking an environment keep the state
+        they find, and go through :meth:`from_dict` rather than through here.
+        """
+        return Alert.from_dict(
+            {
+                name: value
+                for name, value in self.to_dict().items()
+                if name not in STATE_FIELDS
+            }
+        )
 
     def to_dict(self) -> dict:
         return {
