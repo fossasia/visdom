@@ -53,11 +53,16 @@ def test_overlay_rescaling_preserves_missing_and_infinite_values(
             return np.asarray(png).copy()
 
     if matplotlib:
-        pytest.importorskip("matplotlib.cm")
+        cm = pytest.importorskip("matplotlib.cm")
     with nullcontext() if matplotlib else patch.dict(sys.modules, {"matplotlib": None}):
         with np.errstate(over="raise", invalid="raise"):
             actual = render(heatmap)
         expected = render(np.array([normalized], dtype=np.float32))
+    # Every reference includes a full-strength sample. At the default alpha
+    # its pixel is halfway between the gray base and the colormap endpoint.
+    endpoint = cm.jet(1.0)[:3] if matplotlib else (1.0, 0.0, 0.0)
+    pixel = [(100 + int(channel * 255)) // 2 for channel in endpoint]
+    np.testing.assert_array_equal(expected[0, normalized.index(1.0)], pixel)
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(heatmap, original)
     np.testing.assert_array_equal(image, 100)
