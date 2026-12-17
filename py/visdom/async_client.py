@@ -923,6 +923,7 @@ _PROXIED = frozenset(
         "audio",
         "bar",
         "boxplot",
+        "calibration_curve",
         "check_connection",
         "clear_alert",
         "close",
