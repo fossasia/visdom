@@ -306,6 +306,32 @@ def test_axisformat_sets_a_range_only_when_both_bounds_are_given():
     assert _axisformat("x", {"xtickmax": 10})["range"] is None
 
 
+@pytest.mark.parametrize("axisformat", [_axisformat, _axisformat3d])
+def test_tick_limits_on_a_log_axis_become_exponents(axisformat):
+    """Plotly reads a log axis range as powers of ten, not as data values."""
+    opts = {"xtype": "log", "xtickmin": 0.01, "xtickmax": np.int64(1000)}
+    assert axisformat("x", opts)["range"] == pytest.approx([-2, 3])
+    assert opts == {"xtype": "log", "xtickmin": 0.01, "xtickmax": 1000}
+
+
+def test_tick_limits_are_converted_only_on_the_log_axis():
+    opts = {"xtickmin": 1, "xtickmax": 10, "ytype": "log"}
+    opts.update(ytickmin=1, ytickmax=10)
+    assert _axisformat("x", opts)["range"] == [1, 10]
+    assert _axisformat("y", opts)["range"] == [0, 1]
+
+
+@pytest.mark.parametrize("axisformat", [_axisformat, _axisformat3d])
+@pytest.mark.parametrize("low", [0, -1, float("nan"), "a"])
+def test_a_tick_limit_a_log_axis_cannot_show_is_ignored(axisformat, low):
+    """It warns and leaves the axis to autorange."""
+    opts = {"xtype": "log", "xtickmin": low, "xtickmax": 10}
+    with pytest.warns(UserWarning, match="xtickmin and xtickmax"):
+        axis = axisformat("x", opts)
+    assert axis["range"] is None
+    assert axis["type"] == "log"
+
+
 def test_axisformat_keeps_the_axes_independent():
     """The xy prefix means a y option never leaks onto the x axis."""
     opts = {"xlabel": "epoch", "ylabel": "loss"}
