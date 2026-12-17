@@ -152,19 +152,56 @@ class UpdateHandler(BaseHandler):
     @staticmethod
     def point_count(trace):
         """Number of points in a trace, counting a multicategory axis by row."""
-        rows = _coordinate_rows(trace, "x")
+        # A trace placed by ``x0``/``dx`` has no ``x`` of its own.
+        rows = _coordinate_rows(trace, "x") or _coordinate_rows(trace, "y")
         return len(rows[0][1]) if rows else 0
 
     @staticmethod
-    def point_props_are_appendable(target, new_trace):
+    def is_explicit(args, opt):
+        """Whether the caller chose ``opt`` rather than getting its default.
+
+        Clients that don't send ``explicit_opts`` are taken to have chosen
+        nothing, so a default they filled in never restyles an existing trace.
+        """
+        explicit = args.get("explicit_opts")
+        return isinstance(explicit, list) and opt in explicit
+
+    @staticmethod
+    def updated_mode(trace, new_trace, args):
+        """The display mode ``trace`` should have once ``new_trace`` is applied."""
+        current, new = trace.get("mode"), new_trace.get("mode")
+        if not isinstance(new, str) or new == current:
+            return current
+        if UpdateHandler.is_explicit(args, "mode"):
+            return new
+        # First labels on a trace: show them without dropping its lines/markers.
+        if (
+            isinstance(new_trace.get("text"), list)
+            and trace.get("text") is None
+            and "text" in new.split("+")
+        ):
+            if not isinstance(current, str) or current in ("", "none"):
+                return new
+            if "text" not in current.split("+"):
+                return current + "+text"
+        return current
+
+    @staticmethod
+    def point_props_are_appendable(target, new_trace, args):
         """Whether the labels and sizes are lists already in step, or not lists."""
+        if UpdateHandler.updated_mode(target, new_trace, args) != target.get("mode"):
+            return False
         plotted = UpdateHandler.point_count(target)
+        resized = UpdateHandler.is_explicit(args, "markersize")
         for parent, prop, _ in UpdateHandler.POINT_PROPS:
             current = UpdateHandler.point_prop(target, parent, prop)
+            new = UpdateHandler.point_prop(new_trace, parent, prop)
             if isinstance(current, list):
                 if len(current) != plotted:
                     return False
-            elif isinstance(UpdateHandler.point_prop(new_trace, parent, prop), list):
+            elif isinstance(new, list):
+                return False
+            elif prop == "size" and resized and new != current:
                 return False
         return True
 
@@ -179,28 +216,40 @@ class UpdateHandler(BaseHandler):
         )
 
     @staticmethod
-    def update_point_props(trace, idx, new_trace, append, record_ops=None):
+    def update_point_props(trace, idx, new_trace, args, record_ops=None):
         """Carry labels and sizes over, called before the coordinates change."""
+        append = args.get("append")
+        mode = UpdateHandler.updated_mode(trace, new_trace, args)
+        if mode != trace.get("mode"):
+            trace["mode"] = mode
+        resized = UpdateHandler.is_explicit(args, "markersize")
         plotted = UpdateHandler.point_count(trace)
         added = UpdateHandler.point_count(new_trace)
         for parent, prop, default in UpdateHandler.POINT_PROPS:
             new = UpdateHandler.point_prop(new_trace, parent, prop)
             current = UpdateHandler.point_prop(trace, parent, prop)
+            chosen = prop == "size" and resized and new is not None
             if not isinstance(new, list) and not isinstance(current, list):
-                continue
+                if not chosen or new == current:
+                    continue
             owner = trace if parent is None else trace.setdefault(parent, {})
             if isinstance(new, list):
                 values = new[:added]
                 values += [default] * (added - len(values))
             elif append:
                 values = [default if new is None else new] * added
-            else:
-                # The old values only still line up when the point count is the same.
-                if plotted != added:
-                    owner.pop(prop)
-                    if new is not None:
-                        owner[prop] = new
+            elif chosen:
+                owner[prop] = new
                 continue
+            elif plotted != added:
+                # The old values no longer line up with the points.
+                owner.pop(prop)
+                if new is not None:
+                    owner[prop] = new
+                continue
+            else:
+                # Kept, but a plot saved out of step is brought back in line.
+                values = current[:added] + [default] * (added - len(current))
             if not append:
                 owner[prop] = values
                 continue
@@ -347,7 +396,7 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
-            if not UpdateHandler.point_props_are_appendable(target, new_trace):
+            if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
                 return False
         return True
 
@@ -764,7 +813,7 @@ class UpdateHandler(BaseHandler):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
             UpdateHandler.update_point_props(
-                pdata[idx], idx, new_trace, append, record_ops
+                pdata[idx], idx, new_trace, args, record_ops
             )
             # handle data for plotting
             axes = ["x", "y"]

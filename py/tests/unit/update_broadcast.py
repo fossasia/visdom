@@ -1331,3 +1331,81 @@ def test_rolling_limit_keeps_appended_labels_and_sizes_aligned():
     assert trace["text"] == ["b", "c", "d"]
     assert trace["marker"]["size"] == [10, 20, 30]
     assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("append", [True, False])
+@pytest.mark.parametrize(
+    "current, sent, explicit, expected",
+    [
+        ("markers", "markers+text", [], "markers+text"),
+        ("lines", "markers+text", [], "lines+text"),
+        (None, "markers+text", [], "markers+text"),
+        ("markers", "text", ["mode"], "text"),
+        ("markers+text", "markers", [], "markers+text"),
+        ("markers", "lines", [], "markers"),
+    ],
+)
+def test_first_labels_update_the_display_mode(
+    append, current, sent, explicit, expected
+):
+    pane = plot_pane(n_points=2)
+    pane["content"]["data"][0]["mode"] = current
+    args = labelled_args(text=["c", "d"], append=append, explicit_opts=explicit)
+    args["data"][0]["mode"] = sent
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == expected
+
+
+def test_labels_hidden_by_the_mode_stay_hidden_on_a_later_append():
+    pane = labelled_pane(text=["a", "b"])
+    pane["content"]["data"][0]["mode"] = "markers"
+    args = labelled_args(text=["c", "d"])
+    args["data"][0]["mode"] = "markers+text"
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == "markers"
+
+
+@pytest.mark.parametrize(
+    "append, old, new, expected",
+    [
+        (False, [5, 10], 30, 30),
+        (False, [5, 10], 10, 10),
+        (False, 10, 30, 30),
+        (True, [5, 10], 30, [5, 10, 30, 30]),
+        (True, 10, 30, [10, 10, 30, 30]),
+        (True, 10, 10, 10),
+    ],
+)
+def test_an_explicit_marker_size_is_applied(append, old, new, expected):
+    pane = labelled_pane(size=old)
+    args = labelled_args(size=new, append=append, explicit_opts=["markersize"])
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["size"] == expected
+
+
+def test_replace_counts_points_on_an_implicit_x_axis():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    trace = pane["content"]["data"][0]
+    del trace["x"]
+    trace.update(x0=10, dx=2)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(append=False), *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["a", "b"]
+    assert trace["marker"]["size"] == [5, 10]
+
+
+@pytest.mark.parametrize(
+    "text, size, kept_text, kept_size",
+    [
+        (["a"], [5], ["a", ""], [5, 6]),
+        (["a", "b", "extra"], [5, 10, 15], ["a", "b"], [5, 10]),
+    ],
+)
+def test_replace_realigns_kept_labels_and_sizes(text, size, kept_text, kept_size):
+    pane = labelled_pane(text=text, size=size)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(append=False), *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == kept_text
+    assert trace["marker"]["size"] == kept_size

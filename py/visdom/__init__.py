@@ -3681,6 +3681,13 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         opts = {} if opts is None else dict(opts)
+        explicit_opts = [
+            opt
+            for opt in ("mode", "markersize")
+            if opts.get(opt) is not None
+            # ``line`` always fills in a mode, derived from ``opts.markers``.
+            and not (opt == "mode" and "markers" in opts)
+        ]
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
         else:
@@ -3871,6 +3878,9 @@ class Visdom(object):
         if update:
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
+            if explicit_opts:
+                # The trace also carries defaults, which must not restyle a plot.
+                data_to_send["explicit_opts"] = explicit_opts
             if send_layout_create:
                 data_to_send["layout_create"] = _opts2layout(opts, is3d)
             endpoint = "update"
