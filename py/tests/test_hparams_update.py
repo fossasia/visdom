@@ -709,11 +709,24 @@ class TestHparamsUpdateValidation(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(self._window("hp1"), before)
 
     def test_a_body_nested_past_the_recursion_limit_is_400(self):
-        """The shared decoder turns a ``RecursionError`` into the same 400 as
-        any other unreadable body, where it used to escape as a 500."""
-        resp = self.update_raw("[" * 100_000 + "]" * 100_000)
+        """Unterminated, so the parse fails on every Python: where the
+        recursion limit ends it early the failure is the depth, and where
+        it does not, there is no closing bracket to find. Either way it is
+        the decoder that refuses the body, where the ``RecursionError`` it
+        raises used to escape as a 500."""
+        resp = self.update_raw("[" * 100_000)
         self.assertEqual(resp.code, 400)
         self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_deep_balanced_body_is_still_never_a_500(self):
+        """A balanced body this deep decodes on Pythons whose parser reads
+        past it, and the object rule then refuses the array -- on the
+        others the decoder refuses the depth first. Which of the two rules
+        fires depends on the Python, so only the code is asserted here. The
+        object rule itself is asserted separately, on a body every Python
+        decodes, by ``test_a_body_that_is_not_an_object_is_400`` above."""
+        resp = self.update_raw("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(resp.code, 400)
 
     def test_the_requests_the_client_sends_still_answer(self):
         """A refresh and an opts override still rebuild the pane as before."""

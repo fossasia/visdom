@@ -346,12 +346,25 @@ class TestHparamsEndpointValidation(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(self._app.state["main"]["jsons"], {})
 
     def test_a_body_nested_past_the_recursion_limit_is_400(self):
-        """A body nested past the decoder's recursion limit is as unreadable
-        as one that is not JSON at all; the ``RecursionError`` it raises used
-        to escape the shared decoder and reach the client as a 500."""
-        resp = self.hparams_raw("[" * 100_000 + "]" * 100_000)
+        """Unterminated, so the parse fails on every Python: where the
+        recursion limit ends it early the failure is the depth, and where
+        it does not, there is no closing bracket to find. Either way it is
+        the decoder that refuses the body -- as unreadable as one that is
+        not JSON at all, where the ``RecursionError`` it raises used to
+        escape the shared decoder and reach the client as a 500."""
+        resp = self.hparams_raw("[" * 100_000)
         self.assertEqual(resp.code, 400)
         self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_deep_balanced_body_is_still_never_a_500(self):
+        """A balanced body this deep decodes on Pythons whose parser reads
+        past it, and the object rule then refuses the array -- on the
+        others the decoder refuses the depth first. Which of the two rules
+        fires depends on the Python, so only the code is asserted here. The
+        object rule itself is asserted separately, on a body every Python
+        decodes, by ``test_a_body_that_is_not_an_object_is_400`` above."""
+        resp = self.hparams_raw("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(resp.code, 400)
 
     def test_opts_that_are_not_an_object_are_400(self):
         for opts in (5, "sweep", ["lr"]):
