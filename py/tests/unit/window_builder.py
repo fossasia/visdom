@@ -276,6 +276,21 @@ def test_scene_update_keeps_the_title_and_range_of_the_axis_it_names(scene_pane)
     assert scene["aspectmode"] == "cube"
 
 
+def test_scene_update_drops_the_tick_count_of_the_step_it_replaces(scene_pane):
+    title = scene_pane["content"]["layout"]["scene"]["zaxis"]["title"]
+    axis = {"range": [0, 10], "dtick": 5, "nticks": 2}
+    update_window(scene_pane, {"layout": {"scene": {"zaxis": axis}}})
+    assert scene_pane["content"]["layout"]["scene"]["zaxis"]["nticks"] == 2
+
+    args = {"layout": {"scene": {"zaxis": {"range": [0, 10], "dtick": 0}}}}
+    update_window(scene_pane, args)
+    assert scene_pane["content"]["layout"]["scene"]["zaxis"] == {
+        "title": title,
+        "range": [0, 10],
+        "dtick": 0,
+    }
+
+
 def test_scene_update_is_ignored_on_a_2d_pane(plot_pane):
     update_window(
         plot_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}

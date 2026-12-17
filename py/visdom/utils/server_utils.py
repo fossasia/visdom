@@ -922,7 +922,11 @@ def _merged_scene_entry(current, key, val):
     """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
     old = current.get(key)
     if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
-        return {**old, **val}
+        merged = {**old, **val}
+        # ``nticks`` is worked out from the step, so it goes when the step does.
+        if "dtick" in val and "nticks" not in val:
+            merged.pop("nticks", None)
+        return merged
     return val
 
 

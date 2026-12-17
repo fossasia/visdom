@@ -541,6 +541,13 @@ def test_update_window_opts_accepts_a_zero_tick_step(capture_send):
     assert "nticks" not in layout["scene"]["xaxis"]
 
 
+def test_update_window_opts_lets_layoutopts_remove_the_scene(capture_send):
+    opts = {"title": "T", "layoutopts": {"plotly": {"scene": None}}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"]["title"] == {"text": "T"}
+    assert "scene" not in sent["payload"]["layout"]
+
+
 def test_update_window_opts_accepts_date_bounds(capture_send):
     """Date bounds are strings, so there is no span to divide into nticks."""
     opts = {

@@ -3424,7 +3424,8 @@ class Visdom(object):
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D
         # window's scene and ignores them on a 2D one.
-        scene = _opts2layout(opts, is3d=True)["scene"]
+        # ``layoutopts`` can take the scene out with a ``None``.
+        scene = _opts2layout(opts, is3d=True).get("scene")
         if scene:
             layout["scene"] = scene
         data_to_send = {
