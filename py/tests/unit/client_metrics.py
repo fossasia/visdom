@@ -123,6 +123,52 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
     np.testing.assert_array_equal(fps, [0.0, 1.0, 1.0])
 
 
+@pytest.mark.parametrize(
+    "y_true",
+    [
+        np.array([0.0, 1.0, np.nan]),
+        np.array([0.0, 1.0, np.inf]),
+        np.array([0.0, 1.0, -np.inf]),
+        np.array([0, 1, None], dtype=object),
+        np.array(["spam", "ham", None], dtype=object),
+        np.array(["spam", "ham", np.nan], dtype=object),
+    ],
+)
+def test_binary_clf_curve_rejects_missing_or_non_finite_y_true(y_true):
+    """Non-finite or missing labels in y_true must raise rather than act as negatives."""
+    scores = np.array([0.1, 0.9, 0.8])
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        _binary_clf_curve(y_true, scores)
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        _compute_roc_curve(y_true, scores)
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        _compute_pr_curve(y_true, scores)
+
+
+def test_binary_clf_curve_omits_masked_entries():
+    """Masked elements in y_true or y_score are excluded before curve computation."""
+    y_true = np.ma.masked_array([0.0, 1.0, np.nan], mask=[False, False, True])
+    y_score = np.ma.masked_array([0.1, 0.9, 0.5], mask=[False, False, False])
+    fpr, tpr = _compute_roc_curve(y_true, y_score)
+    np.testing.assert_array_equal(fpr, [0.0, 0.0, 1.0])
+    np.testing.assert_array_equal(tpr, [0.0, 1.0, 1.0])
+
+    precision, recall = _compute_pr_curve(
+        np.array([0, 1, 1]),
+        np.ma.masked_array([0.1, 0.9, 0.2], mask=[False, False, True]),
+    )
+    np.testing.assert_array_equal(precision, [1.0, 1.0, 0.5])
+    np.testing.assert_array_equal(recall, [0.0, 1.0, 1.0])
+
+
+def test_binary_clf_curve_rejects_all_masked_inputs():
+    """When every sample is masked, the curve raises the empty-input ValueError."""
+    y_true = np.ma.masked_array([0, 1], mask=[True, True])
+    y_score = np.array([0.2, 0.8])
+    with pytest.raises(ValueError, match="y_true and y_score should be non-empty"):
+        _binary_clf_curve(y_true, y_score)
+
+
 def test_roc_curve_starts_at_origin_and_ends_at_one():
     """np.r_ prepends the origin, and both rates reach 1 at the last point."""
     fpr, tpr = _compute_roc_curve(

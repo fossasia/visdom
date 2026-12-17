@@ -814,29 +814,56 @@ def pytorch_wrap(f):
 
 def _binary_clf_curve(y_true, y_score, pos_label=1):
     """Compute true/false positives per distinct score threshold."""
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+    y_true_masked = np.ma.isMaskedArray(y_true)
+    y_score_masked = np.ma.isMaskedArray(y_score)
+    y_true_arr = np.asarray(y_true)
+    y_score_arr = np.asarray(y_score)
 
-    if y_true.ndim != 1:
+    if y_true_arr.ndim != 1:
         raise ValueError("y_true should have 1 dim")
-    if y_score.ndim != 1:
+    if y_score_arr.ndim != 1:
         raise ValueError("y_score should have 1 dim")
-    if y_true.shape[0] != y_score.shape[0]:
+    if y_true_arr.shape[0] != y_score_arr.shape[0]:
         raise ValueError("y_true and y_score should match")
-    if y_true.shape[0] == 0:
+
+    if y_true_masked or y_score_masked:
+        mask = np.zeros(y_true_arr.shape[0], dtype=bool)
+        if y_true_masked:
+            mask |= np.ma.getmaskarray(y_true)
+        if y_score_masked:
+            mask |= np.ma.getmaskarray(y_score)
+        if mask.any():
+            keep = ~mask
+            y_true_arr = y_true_arr[keep]
+            y_score_arr = y_score_arr[keep]
+
+    if y_true_arr.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
-    if not np.all(np.isfinite(y_score)):
+    if not np.all(np.isfinite(y_score_arr)):
         raise ValueError("y_score should only contain finite values")
 
-    y_true = y_true == pos_label
-    desc_score_indices = np.argsort(y_score, kind="mergesort")[::-1]
-    y_score = y_score[desc_score_indices]
-    y_true = y_true[desc_score_indices]
+    if y_true_arr.dtype.kind == "f":
+        if not np.all(np.isfinite(y_true_arr)):
+            raise ValueError("y_true should only contain finite values")
+    elif y_true_arr.dtype.kind == "M":
+        if np.isnat(y_true_arr).any():
+            raise ValueError("y_true should only contain finite values")
+    elif y_true_arr.dtype == object:
+        for val in y_true_arr.tolist():
+            if _is_missing(val) or (
+                isinstance(val, (float, np.floating)) and not math.isfinite(val)
+            ):
+                raise ValueError("y_true should only contain finite values")
 
-    distinct_value_indices = np.where(y_score[1:] != y_score[:-1])[0]
-    threshold_idxs = np.r_[distinct_value_indices, y_true.size - 1]
+    y_true_pos = y_true_arr == pos_label
+    desc_score_indices = np.argsort(y_score_arr, kind="mergesort")[::-1]
+    y_score_arr = y_score_arr[desc_score_indices]
+    y_true_pos = y_true_pos[desc_score_indices]
 
-    tps = np.cumsum(y_true, dtype=float)[threshold_idxs]
+    distinct_value_indices = np.where(y_score_arr[1:] != y_score_arr[:-1])[0]
+    threshold_idxs = np.r_[distinct_value_indices, y_true_pos.size - 1]
+
+    tps = np.cumsum(y_true_pos, dtype=float)[threshold_idxs]
     fps = 1 + threshold_idxs - tps
     return fps, tps
 
