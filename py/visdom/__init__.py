@@ -963,9 +963,10 @@ def _label_list(labels):
     """Return an ndarray of labels as a flat list of values JSON can carry.
 
     The elements are read one by one rather than through ``tolist()``, which
-    turns a nanosecond ``datetime64`` into a bare integer.
+    turns a nanosecond ``datetime64`` into a bare integer. ``flat`` is used as
+    ``ravel()`` leaves an ``np.matrix`` two-dimensional.
     """
-    return [_json_legend_label(label) for label in labels.ravel()]
+    return [_json_legend_label(label) for label in labels.flat]
 
 
 def _json_legend_label(label):

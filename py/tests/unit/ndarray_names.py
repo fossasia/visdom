@@ -44,11 +44,13 @@ def test_scatter_accepts_ndarray_textlabels(capture_send, values):
     json.dumps(payload)
 
 
-def test_wrong_number_of_ndarray_names_is_still_rejected(offline_client):
+@pytest.mark.parametrize("names", [["a"], [["a", "b"], ["c", "d"]]])
+def test_wrong_number_of_ndarray_names_is_still_rejected(offline_client, names):
+    names = np.array(names)
     with pytest.raises(AssertionError, match="number of row names"):
-        offline_client.bar(np.array([1, 2]), opts={"rownames": np.array(["a"])})
+        offline_client.bar(np.array([1, 2]), opts={"rownames": names})
     with pytest.raises(AssertionError, match="number of column names"):
-        offline_client.heatmap(np.eye(2), opts={"columnnames": np.array(["a"])})
+        offline_client.heatmap(np.eye(2), opts={"columnnames": names})
 
 
 DAYS = ["2024-01-01", "2024-01-02"]
@@ -89,19 +91,15 @@ def test_date_labels_are_sent_as_iso_text(capture_send, labels, expected):
     json.dumps([heatmap, bar, scatter])
 
 
-def test_a_column_of_names_is_read_flat(capture_send):
-    names = np.array([[b"a"], [b"b"]])
+@pytest.mark.filterwarnings("ignore:the matrix subclass")
+@pytest.mark.parametrize("array", [np.array, np.matrix])
+def test_a_column_of_names_is_read_flat(capture_send, array):
+    names = array([[b"a"], [b"b"]])
     payload = capture_send(
         lambda v: v.heatmap(np.eye(2), opts={"rownames": names, "columnnames": names})
     )["payload"]
     assert payload["data"][0]["x"] == payload["data"][0]["y"] == ["a", "b"]
     json.dumps(payload)
-
-
-def test_a_table_of_names_is_rejected(offline_client):
-    names = np.array([["a", "b"], ["c", "d"]])
-    with pytest.raises(AssertionError, match="number of row names"):
-        offline_client.bar(np.array([1, 2]), opts={"rownames": names})
 
 
 @pytest.mark.parametrize(
