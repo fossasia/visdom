@@ -23,13 +23,16 @@ do not belong in CI.
 
 import copy
 import json
+import types
 
 import jsonpatch
 import pytest
+from tornado.web import HTTPError
 
 from visdom.server.handlers import web_handlers
 from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.server_utils import window, NanSafeEncoder
+from visdom.utils import shared_utils
 
 from testutils.fakes import FakeHandler
 from testutils.payloads import plot_data, window_args
@@ -534,13 +537,17 @@ def test_repeated_append_broadcasts_carry_consecutive_versions():
     assert stored["version"] == 6
 
 
-def test_append_calls_neither_deepcopy_nor_make_patch(monkeypatch):
+def test_append_calls_neither_a_deep_copy_nor_make_patch(monkeypatch):
     """The regression guard: an append must not pay for either of them.
 
     Both are O(points already plotted), so if one creeps back onto this path
     the per-append cost starts tracking the size of the plot again -- #1805
     exactly. Asserting on wall-clock would be flaky on CI's shared runners;
     asserting the calls never happen is not.
+
+    The copy the general path takes is ``copy_json_data`` rather than
+    ``copy.deepcopy`` now, which is faster but still O(points) -- the guard is
+    that the append reaches neither.
     """
     handler = FakeHandler()
     handler.add_sub()
@@ -549,7 +556,7 @@ def test_append_calls_neither_deepcopy_nor_make_patch(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("an append must not reach this")
 
-    monkeypatch.setattr(web_handlers.copy, "deepcopy", forbidden)
+    monkeypatch.setattr(web_handlers, "copy_json_data", forbidden)
     monkeypatch.setattr(web_handlers.jsonpatch, "make_patch", forbidden)
 
     UpdateHandler.wrap_func(handler, append_args())
@@ -591,6 +598,32 @@ def test_a_replacing_update_still_rebinds_the_series():
 
     assert pane["content"]["data"][0]["x"] is not xs
     assert pane["content"]["data"][0]["x"] == [100.0, 101.0, 102.0]
+
+
+def test_a_replacing_update_copies_the_pane_as_json(monkeypatch):
+    """The diffed path still needs a copy, and a pane is JSON.
+
+    An update that is not a pure append has to keep the pane as it was to diff
+    against, so the copy cannot go away -- but it does not need
+    ``copy.deepcopy``'s per-element generality to take it. The patch this
+    produces is pinned against the deepcopy mirror by
+    ``test_direct_patch_matches_the_diffed_patch``; what this adds is that the
+    copy taken on the way there walks the pane as JSON.
+    """
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a JSON pane must not need copy.deepcopy")
+
+    guarded_copy = types.SimpleNamespace(copy=copy.copy, deepcopy=forbidden)
+    monkeypatch.setattr(shared_utils, "copy", guarded_copy)
+    monkeypatch.setattr(web_handlers, "copy", guarded_copy, raising=False)
+    pane = plot_pane(n_points=5)
+    args = trace_append_args(n_points=3)
+    args["append"] = False
+
+    _, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+
+    assert any(op["path"].startswith("/content/data/0/x") for op in ops), ops
 
 
 def test_named_append_patches_only_the_trace_it_names():
@@ -983,3 +1016,159 @@ def test_a_non_empty_append_in_the_same_loop_still_broadcasts():
     assert sub.commands() == ["window_update", "window_update"]
     assert pane["version"] == version + 2
     assert pane["content"]["data"][0]["x"][-2:] == [1.0, 3.0]
+
+
+def test_rolling_points_survive_creation_and_incremental_updates():
+    trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    assert pane["content"]["data"][0]["x"] == [1, 2]
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(pane, append_args(x=3, y=3), 500, 50, 4, 4)
+    assert pane["content"]["data"][0]["x"] == [2, 3]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5, "3"])
+def test_invalid_rolling_limit_rejected_before_mutation(limit):
+    opts = {"max_points": limit}
+    pane = window(window_args())
+    before = copy.deepcopy(pane)
+    with pytest.raises(HTTPError) as creation:
+        window(window_args(opts=opts))
+    with pytest.raises(HTTPError) as update:
+        UpdateHandler.update_packet(pane, {"opts": opts}, 500, 50, 4, 4)
+    assert creation.value.status_code == update.value.status_code == 400
+    assert pane == before
+
+
+def test_lowering_limit_trims_each_scatter_trace_and_point_attributes():
+    large = dict(type="scatter3d", marker={"size": [1, 2, 3], "color": ["a", "b", "c"]})
+    for axis in ("x", "y", "z", "text"):
+        large[axis] = [1, 2, 3]
+    small = dict(type="scattergl", x=[9], y=[8])
+    other = dict(type="bar", x=[1, 2], y=[0, 1])
+    pane = window(window_args(data=[large, small, other], opts={"max_points": None}))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 1}}, 500, 50, 4, 4
+    )
+    assert jsonpatch.apply_patch(before, ops) == pane
+    assert all(large[key] == [3] for key in ("x", "y", "z", "text"))
+    assert large["marker"] == {"size": [3], "color": ["c"]}
+    assert pane["content"]["data"][1:] == before["content"]["data"][1:]
+
+
+def test_oversized_rolling_batch_then_empty_batch():
+    pane = window(window_args(data=[plot_data(x=[0], y=[0])], opts={"max_points": 2}))
+    for batch in ([1, 2, 3, 4, 5], []):
+        before = copy.deepcopy(pane)
+        args = dict(append_args(), data=[dict(type="scatter", x=batch[:], y=batch[:])])
+        pane, ops = UpdateHandler.update_packet(pane, args, 500, 50, 4, 4)
+        assert pane["content"]["data"][0]["x"] == [4, 5]
+        assert jsonpatch.apply_patch(before, ops) == pane
+        assert bool(ops) == bool(batch)
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("labels", [["a", "b", "c"], "shared"])
+def test_rolling_implicit_axis_keeps_coordinates_and_hover_labels(axis, labels):
+    values = "y" if axis == "x" else "x"
+    trace = {
+        "type": "scatter",
+        values: [1, 2, 3],
+        axis + "0": 10,
+        "d" + axis: 2,
+        "hovertext": copy.copy(labels),
+    }
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace[values] == [2, 3]
+    assert trace[axis + "0"] == 12
+    assert trace["hovertext"] == (["b", "c"] if isinstance(labels, list) else "shared")
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_keeps_plotted_pairs_and_customdata():
+    trace = plot_data(x=[0, 1, 2, 3], y=[10, 11, 12])
+    trace["customdata"] = ["a", "b", "c"]
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    assert (trace["x"], trace["y"], trace["customdata"]) == (
+        [1, 2],
+        [11, 12],
+        ["b", "c"],
+    )
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane,
+        dict(append_args(), data=[dict(type="scatter", x=[3, 4], y=[13])]),
+        500,
+        50,
+        4,
+        4,
+    )
+    assert (trace["x"], trace["y"], trace["customdata"]) == ([2, 3], [12, 13], ["c"])
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_implicit_zero_step_uses_plotly_unit_step():
+    trace = dict(type="scatter", y=[1, 2, 3], x0=10, dx=0)
+    window(window_args(data=[trace], opts={"max_points": 2}))
+    assert trace == dict(type="scatter", y=[2, 3], x0=11, dx=0)
+
+
+def test_rolling_limit_trims_multicategory_samples_within_rows():
+    trace = plot_data(
+        x=[["A", "A", "B", "B"], ["a", "b", "c", "d"]], y=[10, 11, 12, 13]
+    )
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["x"] == [["B", "B"], ["c", "d"]]
+    assert trace["y"] == [12, 13]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_trims_every_per_point_attribute():
+    trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
+    trace.update(
+        textposition=["top center", "bottom center", "middle right"],
+        hovertemplate=["h0", "h1", "h2"],
+        textfont={"size": [8, 9, 10], "family": "serif"},
+        marker={
+            "symbol": ["circle", "square", "x"],
+            "opacity": 0.5,
+            "line": {"width": [1, 2, 3]},
+        },
+    )
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["textposition"] == ["bottom center", "middle right"]
+    assert trace["hovertemplate"] == ["h1", "h2"]
+    assert trace["textfont"] == {"size": [9, 10], "family": "serif"}
+    assert trace["marker"] == {
+        "symbol": ["square", "x"],
+        "opacity": 0.5,
+        "line": {"width": [2, 3]},
+    }
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_rebases_selected_point_indices():
+    trace = plot_data(x=[0, 1, 2, 3], y=[0, 1, 2, 3])
+    trace["selectedpoints"] = [0, 1, 3]
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["x"] == [2, 3]
+    assert trace["selectedpoints"] == [1]
+    assert jsonpatch.apply_patch(before, ops) == pane

@@ -7,7 +7,13 @@
  *
  */
 
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 const { usePrevious } = require('../util');
 import ApiContext from '../api/ApiContext';
 import { showToast } from '../toasts/toastEvents';
@@ -26,6 +32,117 @@ import { typesetMathJax } from './utils/mathjaxHelpers';
 import { downloadImageAsPdf } from './utils/pdfExport';
 const { sgg } = require('ml-savitzky-golay-generalized');
 
+const smoothingCopy = (trace) => {
+  const copy = Object.assign({}, trace);
+  if (copy.marker) {
+    copy.marker = Object.assign({}, copy.marker);
+    if (copy.marker.line) {
+      copy.marker.line = Object.assign({}, copy.marker.line);
+    }
+  }
+  return copy;
+};
+
+const AXIS_ATTR = { x: 'xaxis', y: 'yaxis' };
+
+// Match Plotly ISO date strings (requiring at least YYYY-MM) so bare numbers
+// stay numeric and categorical labels such as "train" stay categorical.
+const ISO_DATE_RE = new RegExp(
+  '^\\s*-?\\d{4}-(?:0?[1-9]|1[0-2])' +
+    '(?:-(?:0?[1-9]|[12]\\d|3[01])' +
+    '(?:[Tt ]\\d{1,2}(?::\\d{1,2}(?::\\d{1,2}(?:\\.\\d+)?)?)?' +
+    '(?:[Zz]|[+-]\\d{2}:?\\d{2})?)?)?\\s*$'
+);
+
+const isDateLikeValue = (val) =>
+  val instanceof Date || (typeof val === 'string' && ISO_DATE_RE.test(val));
+
+const isNumericValue = (val) =>
+  (typeof val === 'number' && !Number.isNaN(val)) ||
+  (typeof val === 'string' &&
+    val.trim() !== '' &&
+    Number.isFinite(Number(val)));
+
+const inferDataAxisType = (plotContent, axisCoord) => {
+  const axisAttr = AXIS_ATTR[axisCoord];
+  const traces = Array.isArray(plotContent?.data) ? plotContent.data : [];
+  const values = [];
+  for (const trace of traces) {
+    if (!trace) continue;
+    const traceAxis = trace[axisAttr];
+    if (traceAxis && traceAxis !== axisCoord) continue;
+    const seq = trace[axisCoord];
+    if (
+      ArrayBuffer.isView(seq) &&
+      !(seq instanceof DataView) &&
+      seq.length > 0
+    ) {
+      return 'linear';
+    }
+    if (Array.isArray(seq) && seq.length > 0) {
+      for (const item of seq) {
+        if (item !== null && item !== undefined) {
+          values.push(item);
+        }
+      }
+      if (values.length > 0) break;
+    }
+  }
+  if (values.length === 0) return 'linear';
+  if (values.some((v) => Array.isArray(v))) return 'multicategory';
+
+  let dateCount = 0;
+  let numericCount = 0;
+  for (const val of values) {
+    if (isDateLikeValue(val)) {
+      dateCount += 1;
+    } else if (isNumericValue(val)) {
+      numericCount += 1;
+    }
+  }
+  if (dateCount > values.length / 2) return 'date';
+  if (numericCount > values.length / 2) return 'linear';
+  return 'category';
+};
+
+const resolveAxisType = (axis, plotContent, axisCoord, renderedType) => {
+  if (axis?.type && axis.type !== '-') return axis.type;
+  if (renderedType && renderedType !== '-') return renderedType;
+  return inferDataAxisType(plotContent, axisCoord);
+};
+
+const mergeAxisZoom = (
+  oldAxis,
+  newAxis,
+  oldContent,
+  newContent,
+  axisCoord,
+  renderedOldType
+) => {
+  const newRangeSet = newAxis !== undefined && newAxis.autorange === false;
+  if (oldAxis === undefined || oldAxis.autorange !== false || newRangeSet) {
+    return newAxis;
+  }
+  const oldType = resolveAxisType(
+    oldAxis,
+    oldContent,
+    axisCoord,
+    renderedOldType
+  );
+  const newType = resolveAxisType(newAxis, newContent, axisCoord);
+  if (oldType !== newType) {
+    return newAxis;
+  }
+  return newAxis !== undefined
+    ? {
+        ...oldAxis,
+        ...newAxis,
+        autorange: oldAxis.autorange,
+        range: oldAxis.range,
+      }
+    : oldAxis;
+};
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -36,12 +153,14 @@ var PlotPane = (props) => {
   const captionRef = useRef();
   const maxsmoothvalue = 100;
   const [smoothWidgetActive, setSmoothWidgetActive] = useState(false);
+  const [propertyEdits, setPropertyEdits] = useState(0);
   const [smoothvalue, setSmoothValue] = useState(1);
   const [actualSelected, setActualSelected] = useState(
     isHistory ? selected || 0 : 0
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
+  const redrawn = useRef(Promise.resolve(true));
 
   const content = isHistory
     ? props.content[Math.min(actualSelected, props.content.length - 1)]
@@ -176,6 +295,11 @@ var PlotPane = (props) => {
       });
   };
 
+  const handlePropertyUpdate = useCallback(
+    () => setPropertyEdits((edits) => edits + 1),
+    []
+  );
+
   const updateHistorySlider = (ev) => {
     setActualSelected(parseInt(ev.target.value));
   };
@@ -189,9 +313,15 @@ var PlotPane = (props) => {
     if (!plotElement) return;
 
     const resizeObserver = new ResizeObserver(() => {
-      if (plotElement._fullLayout && isDisplayed(plotElement)) {
-        Plotly.Plots.resize(plotElement);
-      }
+      redrawn.current.then((redrawSucceeded) => {
+        if (
+          redrawSucceeded &&
+          plotElement._fullLayout &&
+          isDisplayed(plotElement)
+        ) {
+          Plotly.Plots.resize(plotElement);
+        }
+      });
     });
 
     resizeObserver.observe(plotElement);
@@ -211,25 +341,45 @@ var PlotPane = (props) => {
         trace.visible = trace_visibility_by_name[trace.name];
       }
 
-      // Copy user modified zooms
-      let old_x = previousContent.layout.xaxis;
-      let new_x = content.layout.xaxis;
-      let new_range_set = new_x !== undefined && new_x.autorange === false;
-      if (old_x !== undefined && old_x.autorange === false && !new_range_set) {
-        // Take the old x axis layout if changed
-        content.layout.xaxis = old_x;
+      // Copy user modified zooms only when the axis type has not changed
+      const prevLayout = previousContent.layout || {};
+      const nextLayout = content.layout || (content.layout = {});
+      const fullLayout = plotlyRef.current?._fullLayout;
+      const mergedX = mergeAxisZoom(
+        prevLayout.xaxis,
+        nextLayout.xaxis,
+        previousContent,
+        content,
+        'x',
+        fullLayout?.xaxis?.type
+      );
+      if (mergedX !== nextLayout.xaxis) {
+        nextLayout.xaxis = mergedX;
       }
-      let old_y = previousContent.layout.yaxis;
-      let new_y = content.layout.yaxis;
-      new_range_set = new_y !== undefined && new_y.autorange === false;
-      if (old_y !== undefined && old_y.autorange === false && !new_range_set) {
-        // Take the old y axis layout if changed
-        content.layout.yaxis = old_y;
+      const mergedY = mergeAxisZoom(
+        prevLayout.yaxis,
+        nextLayout.yaxis,
+        previousContent,
+        content,
+        'y',
+        fullLayout?.yaxis?.type
+      );
+      if (mergedY !== nextLayout.yaxis) {
+        nextLayout.yaxis = mergedY;
       }
     }
 
     newPlot();
-  });
+  }, [
+    content,
+    props.version,
+    actualSelected,
+    smoothWidgetActive,
+    smoothvalue,
+    propertyEdits,
+    annotations.modebarButton,
+    sessionInfo?.readonly,
+  ]);
 
   useEffect(() => {
     const plotElement = plotlyRef.current;
@@ -290,7 +440,7 @@ var PlotPane = (props) => {
       smooth_data = data
         .filter((d) => d['type'] == 'scatter' && d['mode'] == 'lines')
         .map((d) => {
-          var smooth_d = JSON.parse(JSON.stringify(d));
+          var smooth_d = smoothingCopy(d);
           var windowSize = 2 * smoothvalue + 1;
 
           // remove legend of smoothed plot
@@ -361,22 +511,28 @@ var PlotPane = (props) => {
     }
 
     // draw / redraw plot with layout-options
-    Plotly.react(plotlyRef.current, data.concat(smooth_data), content.layout, {
-      displaylogo: false,
-      doubleClick: 'reset',
-      doubleClickDelay: 500,
-      modeBarButtonsToAdd: ['drawopenpath', 'eraseshape'].concat(
-        annotations.modebarButton ? [annotations.modebarButton] : []
-      ),
-      modeBarButtonsToRemove: ['toImage', 'sendDataToCloud'],
-      // dragging a note box leaves its arrow on the data point
-      edits: { annotationTail: !sessionInfo?.readonly },
-    }).then(() => {
-      const plotElement = plotlyRef.current;
-      if (plotElement && plotElement._fullLayout && isDisplayed(plotElement)) {
-        Plotly.Plots.resize(plotElement);
+    redrawn.current = Plotly.react(
+      plotlyRef.current,
+      data.concat(smooth_data),
+      content.layout,
+      {
+        displaylogo: false,
+        doubleClick: 'reset',
+        doubleClickDelay: 500,
+        modeBarButtonsToAdd: ['drawopenpath', 'eraseshape'].concat(
+          annotations.modebarButton ? [annotations.modebarButton] : []
+        ),
+        modeBarButtonsToRemove: ['toImage', 'sendDataToCloud'],
+        // dragging a note box leaves its arrow on the data point
+        edits: { annotationTail: !sessionInfo?.readonly },
       }
-    });
+    ).then(
+      () => true,
+      (err) => {
+        console.error('Plotly failed to redraw pane ' + props.id, err);
+        return false;
+      }
+    );
   };
 
   // check if data can be smoothed
@@ -457,6 +613,7 @@ var PlotPane = (props) => {
       handleExport={handleExport}
       handleMetadataExport={handleMetadataExport}
       handleLatexExport={handleLatexExport}
+      onPropertyUpdate={handlePropertyUpdate}
       barwidgets={[smooth_widget_button]}
       widgets={[
         history_widget,
