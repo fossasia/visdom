@@ -500,7 +500,10 @@ def test_forgetting_a_slug_fences_older_storage_replies_from_other_slugs(gateway
         return answer(200, {"workspace_id": "ws-a", "role": "member"})
 
     gateway.side_effect = post
-    worker = threading.Thread(target=manager.resolve, args=("key-b", "beta"))
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(manager.resolve("key-b", "beta"))
+    )
     worker.start()
     assert beta_started.wait(timeout=5)
 
@@ -509,6 +512,8 @@ def test_forgetting_a_slug_fences_older_storage_replies_from_other_slugs(gateway
     alpha_done.set()
     worker.join(timeout=5)
 
+    assert not worker.is_alive()
+    assert results == [("ws-a", "member")]
     assert manager.storage_refusal("ws-a") is None
 
 
@@ -517,13 +522,20 @@ def test_full_seq_eviction_still_blocks_older_replies(gateway, monkeypatch):
     manager = WorkspaceManager(gateway_url="http://gateway:8085")
     old_started = threading.Event()
     newer_done = threading.Event()
+    old_calls = 0
 
     def post(*args, **kwargs):
+        nonlocal old_calls
         key = kwargs["headers"]["X-API-KEY"]
         if key == "key-old":
-            old_started.set()
-            assert newer_done.wait(timeout=5)
-            return answer(200, {"workspace_id": "ws-a", "role": "member"})
+            old_calls += 1
+            if old_calls == 1:
+                old_started.set()
+                assert newer_done.wait(timeout=5)
+                return answer(200, {"workspace_id": "ws-a", "role": "member"})
+            return answer(
+                200, {"workspace_id": "ws-a", "role": "member", "storage_full": "full"}
+            )
         if key == "key-new":
             return answer(
                 200, {"workspace_id": "ws-a", "role": "member", "storage_full": "full"}
@@ -537,7 +549,10 @@ def test_full_seq_eviction_still_blocks_older_replies(gateway, monkeypatch):
     gateway.side_effect = post
     manager.resolve("key-init", "alpha")
 
-    worker = threading.Thread(target=manager.resolve, args=("key-old", "alpha"))
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(manager.resolve("key-old", "alpha"))
+    )
     worker.start()
     assert old_started.wait(timeout=5)
 
@@ -547,7 +562,63 @@ def test_full_seq_eviction_still_blocks_older_replies(gateway, monkeypatch):
     newer_done.set()
     worker.join(timeout=5)
 
+    assert not worker.is_alive()
+    assert results == [("ws-a", "member")]
+    assert old_calls == 2
     assert manager.storage_refusal("ws-a") == "full"
+
+
+def test_full_floor_eviction_retries_instead_of_dropping_fresh_refusal(
+    gateway, monkeypatch
+):
+    monkeypatch.setattr("visdom.server.workspace_manager.MAX_CACHE_ENTRIES", 2)
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gamma_started = threading.Event()
+    floor_advanced = threading.Event()
+    gamma_calls = 0
+
+    def post(*args, **kwargs):
+        nonlocal gamma_calls
+        slug = kwargs["json"]["workspace_slug"]
+        if slug == "gamma":
+            gamma_calls += 1
+            if gamma_calls == 1:
+                gamma_started.set()
+                assert floor_advanced.wait(timeout=5)
+            return answer(
+                200, {"workspace_id": "ws-c", "role": "member", "storage_full": "full"}
+            )
+        if slug in ("alpha", "beta"):
+            return answer(
+                200,
+                {
+                    "workspace_id": "ws-%s" % slug,
+                    "role": "member",
+                    "storage_full": "full",
+                },
+            )
+        return answer(200, {"workspace_id": "ws-%s" % slug, "role": "member"})
+
+    gateway.side_effect = post
+    manager.resolve("key-a", "alpha")
+    manager.resolve("key-b", "beta")
+
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(manager.resolve("key-c", "gamma"))
+    )
+    worker.start()
+    assert gamma_started.wait(timeout=5)
+
+    manager.resolve("key-d", "delta")
+    manager.resolve("key-e", "epsilon")
+    floor_advanced.set()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert results == [("ws-c", "member")]
+    assert gamma_calls == 2
+    assert manager.storage_refusal("ws-c") == "full"
 
 
 def test_forgetting_a_workspace_clears_errors_for_pruned_slugs(gateway, monkeypatch):

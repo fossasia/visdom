@@ -196,12 +196,13 @@ class WorkspaceManager:
             with self._lock:
                 if self._was_invalidated(workspace_slug, canonical, started):
                     continue
+                if not self._commit_storage(canonical, storage_full, started):
+                    continue
                 self._errors.pop(cache_key, None)
                 self._cache = _make_room(self._cache, MAX_CACHE_ENTRIES, now)
                 self._cache[cache_key] = (workspace_id, role, now + self.cache_ttl)
                 self._slug_workspaces[workspace_slug] = canonical
                 self._prune_slug_workspaces()
-                self._commit_storage(canonical, storage_full, started)
                 return workspace_id, role
 
         raise WorkspaceAuthError(503, UNAVAILABLE)
@@ -276,14 +277,17 @@ class WorkspaceManager:
         self._full_seq[key] = seq
 
     def _commit_storage(self, key, refusal, seq):
-        watermark = max(self._full_floor, self._full_seq.get(key, 0))
-        if seq < watermark:
-            return
+        key_seq = self._full_seq.get(key, 0)
+        if seq < key_seq:
+            return True
+        if seq < self._full_floor:
+            return False
         self._record_full_seq(key, seq)
         if _filled(refusal):
             self._full[key] = refusal
         else:
             self._full.pop(key, None)
+        return True
 
     def _fetch(self, endpoint, headers, workspace_slug):
         url = f"{self.gateway_url}/api/v1/visdom/{endpoint}"
