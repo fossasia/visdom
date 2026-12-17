@@ -61,6 +61,12 @@ class WorkspaceManager:
         self._cache = {}
         self._errors = {}
         self._full = {}
+        self._full_seq = {}
+        self._slug_workspaces = {}
+        self._slug_forgotten = {}
+        self._workspace_forgotten = {}
+        self._seq = 0
+        self._forget_floor = 0
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(
             max_workers=RESOLVE_THREADS, thread_name_prefix="workspace-resolve"
@@ -86,6 +92,9 @@ class WorkspaceManager:
 
     def forget(self, workspace_slug):
         with self._lock:
+            self._seq += 1
+            seq = self._seq
+            self._record_forget(self._slug_forgotten, workspace_slug, seq)
             removed_ids = set()
             kept = {}
             for key, value in self._cache.items():
@@ -94,6 +103,9 @@ class WorkspaceManager:
                 else:
                     kept[key] = value
             self._cache = kept
+            known_id = self._slug_workspaces.pop(workspace_slug, None)
+            if known_id is not None:
+                removed_ids.add(known_id)
             self._errors = {
                 key: value
                 for key, value in self._errors.items()
@@ -102,10 +114,14 @@ class WorkspaceManager:
             still_cached = {canonical_id(value[0]) for value in self._cache.values()}
             for workspace_id in removed_ids - still_cached:
                 self._full.pop(workspace_id, None)
+                self._full_seq.pop(workspace_id, None)
 
     def forget_workspace(self, workspace_id):
         target = canonical_id(workspace_id)
         with self._lock:
+            self._seq += 1
+            seq = self._seq
+            self._record_forget(self._workspace_forgotten, target, seq)
             removed_slugs = set()
             kept = {}
             for key, value in self._cache.items():
@@ -114,8 +130,15 @@ class WorkspaceManager:
                 else:
                     kept[key] = value
             self._cache = kept
+            for slug in [
+                slug for slug, wid in self._slug_workspaces.items() if wid == target
+            ]:
+                removed_slugs.add(slug)
+                self._slug_workspaces.pop(slug, None)
             still_cached_slugs = {key[2] for key in self._cache}
             evicted_slugs = removed_slugs - still_cached_slugs
+            for slug in evicted_slugs:
+                self._record_forget(self._slug_forgotten, slug, seq)
             if evicted_slugs:
                 self._errors = {
                     key: value
@@ -123,6 +146,7 @@ class WorkspaceManager:
                     if key[2] not in evicted_slugs
                 }
             self._full.pop(target, None)
+            self._full_seq.pop(target, None)
 
     async def resolve_off_loop(self, method, credential, workspace_slug):
         """Resolve as ``method`` would, without blocking the loop on a cache miss."""
@@ -144,25 +168,42 @@ class WorkspaceManager:
         return None
 
     def _resolve_cached(self, cache_key, endpoint, headers, workspace_slug):
-        now = time.time()
-        found = self._cached(cache_key, now)
-        if found is not None:
-            return found
+        for _attempt in range(2):
+            now = time.time()
+            found = self._cached(cache_key, now)
+            if found is not None:
+                return found
 
-        try:
-            workspace_id, role = self._fetch(endpoint, headers, workspace_slug)
-        except WorkspaceAuthError as exc:
-            self._remember_failure(cache_key, exc, now)
-            raise
+            with self._lock:
+                self._seq += 1
+                started = self._seq
 
+            try:
+                workspace_id, role, storage_full = self._fetch(
+                    endpoint, headers, workspace_slug
+                )
+            except WorkspaceAuthError as exc:
+                self._remember_failure(cache_key, workspace_slug, exc, now, started)
+                raise
+
+            canonical = canonical_id(workspace_id)
+            with self._lock:
+                if self._was_invalidated(workspace_slug, canonical, started):
+                    continue
+                self._errors.pop(cache_key, None)
+                self._cache = _make_room(self._cache, MAX_CACHE_ENTRIES, now)
+                self._cache[cache_key] = (workspace_id, role, now + self.cache_ttl)
+                self._slug_workspaces[workspace_slug] = canonical
+                self._prune_slug_workspaces()
+                self._commit_storage(canonical, storage_full, started)
+                return workspace_id, role
+
+        raise WorkspaceAuthError(503, UNAVAILABLE)
+
+    def _remember_failure(self, cache_key, workspace_slug, exc, now, started):
         with self._lock:
-            self._errors.pop(cache_key, None)
-            self._cache = _make_room(self._cache, MAX_CACHE_ENTRIES, now)
-            self._cache[cache_key] = (workspace_id, role, now + self.cache_ttl)
-        return workspace_id, role
-
-    def _remember_failure(self, cache_key, exc, now):
-        with self._lock:
+            if self._was_invalidated(workspace_slug, None, started):
+                return
             self._errors = _make_room(self._errors, MAX_ERROR_ENTRIES, now)
             self._errors[cache_key] = (
                 exc.status_code,
@@ -170,18 +211,60 @@ class WorkspaceManager:
                 now + self.error_cache_ttl,
             )
 
+    def _record_forget(self, mapping, key, seq):
+        mapping.pop(key, None)
+        if len(mapping) >= MAX_CACHE_ENTRIES:
+            oldest_key, oldest_seq = next(iter(mapping.items()))
+            mapping.pop(oldest_key)
+            if oldest_seq > self._forget_floor:
+                self._forget_floor = oldest_seq
+        mapping[key] = seq
+
+    def _was_invalidated(self, workspace_slug, workspace_id, started):
+        if started <= self._forget_floor:
+            return True
+        if self._slug_forgotten.get(workspace_slug, 0) > started:
+            return True
+        if (
+            workspace_id is not None
+            and self._workspace_forgotten.get(workspace_id, 0) > started
+        ):
+            return True
+        return False
+
+    def _prune_slug_workspaces(self):
+        if len(self._slug_workspaces) < MAX_CACHE_ENTRIES:
+            return
+        active_slugs = {key[2] for key in self._cache} | {
+            key[2] for key in self._errors
+        }
+        self._slug_workspaces = {
+            slug: wid
+            for slug, wid in self._slug_workspaces.items()
+            if slug in active_slugs or wid in self._full
+        }
+
     def storage_refusal(self, workspace_id):
         key = canonical_id(workspace_id)
         with self._lock:
             return self._full.get(key)
 
-    def _note_storage(self, workspace_id, refusal):
-        key = canonical_id(workspace_id)
-        with self._lock:
-            if _filled(refusal):
-                self._full[key] = refusal
-            else:
-                self._full.pop(key, None)
+    def _commit_storage(self, key, refusal, seq):
+        if seq < self._full_seq.get(key, 0):
+            return
+        if key not in self._full_seq and len(self._full_seq) >= MAX_CACHE_ENTRIES:
+            for stale_key in list(self._full_seq):
+                if stale_key not in self._full:
+                    self._full_seq.pop(stale_key, None)
+                    if len(self._full_seq) < MAX_CACHE_ENTRIES:
+                        break
+            while len(self._full_seq) >= MAX_CACHE_ENTRIES:
+                self._full_seq.pop(next(iter(self._full_seq)))
+        self._full_seq[key] = seq
+        if _filled(refusal):
+            self._full[key] = refusal
+        else:
+            self._full.pop(key, None)
 
     def _fetch(self, endpoint, headers, workspace_slug):
         url = f"{self.gateway_url}/api/v1/visdom/{endpoint}"
@@ -206,8 +289,7 @@ class WorkspaceManager:
                 and _filled(data.get("workspace_id"))
                 and _filled(data.get("role"))
             ):
-                self._note_storage(data["workspace_id"], data.get("storage_full"))
-                return data["workspace_id"], data["role"]
+                return data["workspace_id"], data["role"], data.get("storage_full")
             raise WorkspaceAuthError(502, "workspace resolve gave an unreadable answer")
 
         detail = "workspace resolution denied"

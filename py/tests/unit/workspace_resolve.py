@@ -228,7 +228,7 @@ def test_a_remembered_refusal_is_raised_without_a_thread(gateway):
 
 
 def test_storage_refusal_matches_any_spelling_of_the_workspace_id(gateway):
-    workspace_id = "12345678-1234-5678-1234-567812345678"
+    workspace_id = "12345678-1234-5678-9abc-def012345678"
     manager = WorkspaceManager(gateway_url="http://gateway:8085", cache_ttl=0)
     gateway.return_value = answer(
         200,
@@ -295,8 +295,8 @@ def test_forgetting_a_slug_keeps_storage_state_when_another_slug_still_uses_it(g
 
 
 def test_forgetting_a_workspace_clears_storage_state_and_errors(gateway):
-    workspace_id = "12345678-1234-5678-1234-567812345678"
-    other_id = "87654321-4321-8765-4321-876543218765"
+    workspace_id = "12345678-1234-5678-9abc-def012345678"
+    other_id = "abcdef12-3456-7890-abcd-ef1234567890"
     manager = WorkspaceManager(gateway_url="http://gateway:8085")
     gateway.side_effect = [
         answer(
@@ -333,3 +333,151 @@ def test_forgetting_a_workspace_clears_storage_state_and_errors(gateway):
         manager.resolve("key-denied", "beta")
     assert beta_refused.value.status_code == 403
     assert gateway.call_count == 5
+
+
+def test_forgetting_still_clears_state_after_cache_eviction(gateway, monkeypatch):
+    monkeypatch.setattr("visdom.server.workspace_manager.MAX_CACHE_ENTRIES", 2)
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gateway.side_effect = [
+        answer(200, {"workspace_id": "ws-a", "role": "member", "storage_full": "full"}),
+        answer(403, {"detail": "Not a member"}),
+        answer(200, {"workspace_id": "ws-b", "role": "member"}),
+        answer(200, {"workspace_id": "ws-c", "role": "member"}),
+        answer(404, {"detail": "Workspace not found"}),
+    ]
+
+    manager.resolve("key-a", "alpha")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "alpha")
+    manager.resolve("key-b", "beta")
+    manager.resolve("key-c", "gamma")
+    assert ("key", "key-a", "alpha") not in manager._cache
+
+    manager.forget_workspace("ws-a")
+
+    assert manager.storage_refusal("ws-a") is None
+    with pytest.raises(WorkspaceAuthError) as refused:
+        manager.resolve("key-denied", "alpha")
+    assert refused.value.status_code == 404
+
+    gateway.side_effect = [
+        answer(200, {"workspace_id": "ws-d", "role": "member", "storage_full": "full"}),
+        answer(200, {"workspace_id": "ws-e", "role": "member"}),
+        answer(200, {"workspace_id": "ws-f", "role": "member"}),
+    ]
+    manager.resolve("key-d", "delta")
+    manager.resolve("key-e", "epsilon")
+    manager.resolve("key-f", "zeta")
+    assert ("key", "key-d", "delta") not in manager._cache
+
+    manager.forget("delta")
+    assert manager.storage_refusal("ws-d") is None
+
+
+def test_in_flight_resolve_does_not_restore_forgotten_state(gateway):
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    calls = 0
+
+    def post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            manager.forget("alpha")
+            return answer(
+                200,
+                {"workspace_id": "ws-a", "role": "member", "storage_full": "full"},
+            )
+        return answer(403, {"detail": "Workspace suspended"})
+
+    gateway.side_effect = post
+
+    with pytest.raises(WorkspaceAuthError) as refused:
+        manager.resolve("key-a", "alpha")
+
+    assert refused.value.status_code == 403
+    assert manager.storage_refusal("ws-a") is None
+    assert ("key", "key-a", "alpha") not in manager._cache
+    assert calls == 2
+
+
+def test_in_flight_resolve_does_not_restore_forgotten_workspace_or_error(gateway):
+    workspace_id = "12345678-1234-5678-9abc-def012345678"
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    calls = 0
+
+    def post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            manager.forget_workspace(workspace_id)
+            return answer(
+                200,
+                {
+                    "workspace_id": workspace_id.upper(),
+                    "role": "member",
+                    "storage_full": "full",
+                },
+            )
+        if calls == 2:
+            return answer(
+                200,
+                {
+                    "workspace_id": workspace_id,
+                    "role": "member",
+                    "storage_full": "still full",
+                },
+            )
+        if calls == 3:
+            manager.forget("beta")
+            return answer(403, {"detail": "Stale refusal"})
+        return answer(200, {"workspace_id": "ws-b", "role": "member"})
+
+    gateway.side_effect = post
+
+    assert manager.resolve("key-a", "alpha") == (workspace_id, "member")
+    assert manager.storage_refusal(workspace_id) == "still full"
+
+    with pytest.raises(WorkspaceAuthError) as refused:
+        manager.resolve("key-b", "beta")
+    assert refused.value.status_code == 403
+    assert ("key", "key-b", "beta") not in manager._errors
+    assert manager.resolve("key-b", "beta") == ("ws-b", "member")
+
+
+def test_out_of_order_replies_do_not_restore_stale_storage_refusal(gateway):
+    workspace_id = "12345678-1234-5678-9abc-def012345678"
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    first_started = threading.Event()
+    second_done = threading.Event()
+
+    def post(*args, **kwargs):
+        key = kwargs["headers"]["X-API-KEY"]
+        if key == "key-old":
+            first_started.set()
+            assert second_done.wait(timeout=5)
+            return answer(
+                200,
+                {
+                    "workspace_id": workspace_id.upper(),
+                    "role": "member",
+                    "storage_full": "stale full",
+                },
+            )
+        return answer(200, {"workspace_id": workspace_id, "role": "member"})
+
+    gateway.side_effect = post
+    results = []
+
+    def run_old():
+        results.append(manager.resolve("key-old", "alpha"))
+
+    worker = threading.Thread(target=run_old)
+    worker.start()
+    assert first_started.wait(timeout=5)
+
+    assert manager.resolve("key-new", "alpha") == (workspace_id, "member")
+    second_done.set()
+    worker.join(timeout=5)
+
+    assert results == [(workspace_id.upper(), "member")]
+    assert manager.storage_refusal(workspace_id) is None
