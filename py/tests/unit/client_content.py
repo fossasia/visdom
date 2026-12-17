@@ -492,6 +492,22 @@ def test_tables_preserve_numpy_datetime_and_timedelta_as_strings(capture_send, m
         assert f"<td>{expected_ts}</td>" in block(row_sent)["content"]
 
 
+def test_table_preserves_dict_lookup_with_numpy_date_headers(capture_send):
+    import datetime
+
+    day = datetime.date(2026, 1, 1)
+    sent = capture_send(
+        lambda v: v.table(
+            [{day: "kept"}],
+            headers=np.array(["2026-01-01"], dtype="datetime64[D]"),
+        )
+    )
+    assert block(sent)["content"] == {
+        "headers": ["2026-01-01"],
+        "rows": [["kept"]],
+    }
+
+
 # ------------------------------------------------------------ html_table ----
 
 

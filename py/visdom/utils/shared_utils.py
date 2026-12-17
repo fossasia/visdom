@@ -146,19 +146,16 @@ def _is_numpy_temporal_dtype(dtype):
 
 
 def _ndarray_to_list(arr):
+    values = arr.tolist()
     if not _is_numpy_temporal_dtype(arr.dtype):
-        return arr.tolist()
-    if np.ma.isMaskedArray(arr):
-        mask = np.ma.getmaskarray(arr)
-        if arr.ndim == 1:
-            return [None if m else str(v) for v, m in zip(arr.data, mask)]
-        return [
-            [None if m else str(v) for v, m in zip(row, mrow)]
-            for row, mrow in zip(arr.data, mask)
-        ]
+        return values
+    raw = arr.data if np.ma.isMaskedArray(arr) else arr
     if arr.ndim == 1:
-        return [str(v) for v in arr]
-    return [[str(v) for v in row] for row in arr]
+        return [str(r) if type(v) is int else v for v, r in zip(values, raw)]
+    return [
+        [str(r) if type(v) is int else v for v, r in zip(vrow, rrow)]
+        for vrow, rrow in zip(values, raw)
+    ]
 
 
 def _table_cell_to_native(cell):
