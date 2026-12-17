@@ -261,3 +261,209 @@ test('a live rolling trace keeps its newest samples', async ({
   await page.reload();
   await expect.poll(xs).toEqual([3, 4, 5]);
 });
+
+test('zoomed date or category plot resets x-axis type and range on numeric update', async ({
+  page,
+  request,
+}) => {
+  const eid = 'xaxis-reset-' + Date.now();
+  const win = 'dual-axis-transition';
+  const post = async (data, layout) => {
+    const response = await request.post('/events', {
+      data: { eid, win, layout, data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const graph = page.locator(plotSelector);
+  const readXAxis = () =>
+    graph.evaluate((el) => ({
+      type: el._fullLayout?.xaxis?.type,
+      autorange: el._fullLayout?.xaxis?.autorange,
+      range: el._fullLayout?.xaxis?.range,
+    }));
+
+  await post(
+    [
+      {
+        type: 'scatter',
+        name: 'y1',
+        x: ['2023-01-01', '2023-01-02', '2023-01-03'],
+        y: [1, 2, 3],
+      },
+    ],
+    { xaxis: { type: 'date' } }
+  );
+  await page.goto('/env/' + eid);
+  await expect.poll(async () => (await readXAxis()).type).toBe('date');
+
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
+    })
+  );
+  await expect
+    .poll(async () => (await readXAxis()).autorange)
+    .toBe(false);
+
+  await post(
+    [{ type: 'scatter', name: 'y1', x: [10, 20, 30], y: [4, 5, 6] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.type === 'linear' &&
+        axis.autorange === true &&
+        Array.isArray(axis.range) &&
+        axis.range[0] <= 10 &&
+        axis.range[1] >= 30
+      );
+    })
+    .toBe(true);
+
+  await post(
+    [{ type: 'scatter', name: 'y1', x: ['A', 'B', 'C'], y: [1, 2, 3] }],
+    { xaxis: { type: 'category' } }
+  );
+  await expect.poll(async () => (await readXAxis()).type).toBe('category');
+
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': [0.2, 1.5],
+    })
+  );
+  await expect
+    .poll(async () => (await readXAxis()).autorange)
+    .toBe(false);
+
+  await post(
+    [{ type: 'scatter', name: 'y1', x: [100, 200, 300], y: [4, 5, 6] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.type === 'linear' &&
+        axis.autorange === true &&
+        Array.isArray(axis.range) &&
+        axis.range[0] <= 100 &&
+        axis.range[1] >= 300
+      );
+    })
+    .toBe(true);
+});
+
+test('zoomed date chart resets x-axis type and range when replaced by a categorical bar chart', async ({
+  page,
+  request,
+}) => {
+  const eid = 'xaxis-bar-reset-' + Date.now();
+  const win = 'date-to-bar-transition';
+  const post = async (data, layout) => {
+    const response = await request.post('/events', {
+      data: { eid, win, layout, data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const graph = page.locator(plotSelector);
+  const readXAxis = () =>
+    graph.evaluate((el) => ({
+      traceType: el._fullData?.[0]?.type,
+      type: el._fullLayout?.xaxis?.type,
+      autorange: el._fullLayout?.xaxis?.autorange,
+      range: el._fullLayout?.xaxis?.range,
+    }));
+
+  await post(
+    [
+      {
+        type: 'scatter',
+        name: 'y1',
+        x: ['2023-01-01', '2023-01-02', '2023-01-03'],
+        y: [1, 2, 3],
+      },
+    ],
+    { xaxis: { type: 'date' } }
+  );
+  await page.goto('/env/' + eid);
+  await expect.poll(async () => (await readXAxis()).type).toBe('date');
+
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
+    })
+  );
+  await expect
+    .poll(async () => (await readXAxis()).autorange)
+    .toBe(false);
+
+  // Bar charts sent by vis.bar(..., opts={'rownames': [...]}) omit layout.xaxis
+  await post(
+    [{ type: 'bar', x: ['train', 'val', 'test'], y: [10, 20, 15] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.traceType === 'bar' &&
+        axis.type === 'category' &&
+        axis.autorange === true &&
+        Array.isArray(axis.range) &&
+        typeof axis.range[0] === 'number' &&
+        axis.range[0] <= 0 &&
+        axis.range[1] >= 2
+      );
+    })
+    .toBe(true);
+
+  // Updating with the same categorical axis type should preserve user zoom
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': [0.2, 1.5],
+    })
+  );
+  await expect
+    .poll(async () => (await readXAxis()).autorange)
+    .toBe(false);
+
+  await post(
+    [{ type: 'bar', x: ['train', 'val', 'test'], y: [12, 18, 22] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return axis.type === 'category' && axis.autorange === false;
+    })
+    .toBe(true);
+
+  // Replacing the zoomed categorical bar chart with date data resets zoom again
+  await post(
+    [
+      {
+        type: 'scatter',
+        name: 'y1',
+        x: ['2023-01-01', '2023-01-02', '2023-01-03'],
+        y: [1, 2, 3],
+      },
+    ],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.traceType === 'scatter' &&
+        axis.type === 'date' &&
+        axis.autorange === true
+      );
+    })
+    .toBe(true);
+});
