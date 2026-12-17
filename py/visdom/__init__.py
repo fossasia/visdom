@@ -3319,7 +3319,10 @@ class Visdom(object):
                 "img must be 2D (H,W) or 3D (C,H,W); got {}D".format(img.ndim)
             )
 
-        heatmap = np.asarray(heatmap, dtype=np.float32)
+        # Keep wider floats until rescaling so nearby activations stay distinct.
+        heatmap = np.asarray(heatmap)
+        if heatmap.dtype.kind != "f" or heatmap.dtype.itemsize < 4:
+            heatmap = heatmap.astype(np.float32)
         if heatmap.shape != (H, W):
             raise ValueError(
                 "heatmap shape {} does not match image ({},{})".format(
@@ -3327,13 +3330,22 @@ class Visdom(object):
                 )
             )
         finite = np.isfinite(heatmap)
-        h_min = float(np.min(heatmap, where=finite, initial=np.inf))
-        h_max = float(np.max(heatmap, where=finite, initial=-np.inf))
+        h_min = np.min(heatmap, where=finite, initial=np.inf)
+        h_max = np.max(heatmap, where=finite, initial=-np.inf)
         if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0):
             if h_max > h_min:
-                heatmap = (heatmap - h_min) / (h_max - h_min)
+                with np.errstate(over="ignore"):
+                    span = h_max - h_min
+                if not np.isfinite(span):
+                    # Opposite finite extremes can overflow when subtracted.
+                    scale = max(abs(h_min), abs(h_max))
+                    heatmap = heatmap / scale
+                    h_min = h_min / scale
+                    span = h_max / scale - h_min
+                heatmap = (heatmap - h_min) / span
             else:
                 heatmap = np.where(finite, 0.0, heatmap)
+        heatmap = heatmap.astype(np.float32, copy=False)
         heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
 
         colormap = opts.get("colormap", "jet")
