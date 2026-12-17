@@ -62,7 +62,9 @@ class WorkspaceManager:
         self._errors = {}
         self._full = {}
         self._full_seq = {}
+        self._full_floor = 0
         self._slug_workspaces = {}
+        self._slug_workspaces_pruned = False
         self._slug_forgotten = {}
         self._workspace_forgotten = {}
         self._seq = 0
@@ -114,7 +116,7 @@ class WorkspaceManager:
             still_cached = {canonical_id(value[0]) for value in self._cache.values()}
             for workspace_id in removed_ids - still_cached:
                 self._full.pop(workspace_id, None)
-                self._full_seq.pop(workspace_id, None)
+                self._record_full_seq(workspace_id, seq)
 
     def forget_workspace(self, workspace_id):
         target = canonical_id(workspace_id)
@@ -139,14 +141,18 @@ class WorkspaceManager:
             evicted_slugs = removed_slugs - still_cached_slugs
             for slug in evicted_slugs:
                 self._record_forget(self._slug_forgotten, slug, seq)
-            if evicted_slugs:
+            if evicted_slugs or self._slug_workspaces_pruned:
                 self._errors = {
                     key: value
                     for key, value in self._errors.items()
                     if key[2] not in evicted_slugs
+                    and not (
+                        self._slug_workspaces_pruned
+                        and key[2] not in self._slug_workspaces
+                    )
                 }
             self._full.pop(target, None)
-            self._full_seq.pop(target, None)
+            self._record_full_seq(target, seq)
 
     async def resolve_off_loop(self, method, credential, workspace_slug):
         """Resolve as ``method`` would, without blocking the loop on a cache miss."""
@@ -238,29 +244,42 @@ class WorkspaceManager:
         active_slugs = {key[2] for key in self._cache} | {
             key[2] for key in self._errors
         }
-        self._slug_workspaces = {
+        kept = {
             slug: wid
             for slug, wid in self._slug_workspaces.items()
             if slug in active_slugs or wid in self._full
         }
+        if len(kept) < len(self._slug_workspaces):
+            self._slug_workspaces_pruned = True
+        self._slug_workspaces = kept
 
     def storage_refusal(self, workspace_id):
         key = canonical_id(workspace_id)
         with self._lock:
             return self._full.get(key)
 
-    def _commit_storage(self, key, refusal, seq):
-        if seq < self._full_seq.get(key, 0):
-            return
-        if key not in self._full_seq and len(self._full_seq) >= MAX_CACHE_ENTRIES:
+    def _record_full_seq(self, key, seq):
+        self._full_seq.pop(key, None)
+        if len(self._full_seq) >= MAX_CACHE_ENTRIES:
             for stale_key in list(self._full_seq):
                 if stale_key not in self._full:
-                    self._full_seq.pop(stale_key, None)
+                    evicted_seq = self._full_seq.pop(stale_key)
+                    if evicted_seq > self._full_floor:
+                        self._full_floor = evicted_seq
                     if len(self._full_seq) < MAX_CACHE_ENTRIES:
                         break
             while len(self._full_seq) >= MAX_CACHE_ENTRIES:
-                self._full_seq.pop(next(iter(self._full_seq)))
+                evicted_key, evicted_seq = next(iter(self._full_seq.items()))
+                self._full_seq.pop(evicted_key)
+                if evicted_seq > self._full_floor:
+                    self._full_floor = evicted_seq
         self._full_seq[key] = seq
+
+    def _commit_storage(self, key, refusal, seq):
+        watermark = max(self._full_floor, self._full_seq.get(key, 0))
+        if seq < watermark:
+            return
+        self._record_full_seq(key, seq)
         if _filled(refusal):
             self._full[key] = refusal
         else:

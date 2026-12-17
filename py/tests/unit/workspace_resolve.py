@@ -481,3 +481,101 @@ def test_out_of_order_replies_do_not_restore_stale_storage_refusal(gateway):
 
     assert results == [(workspace_id.upper(), "member")]
     assert manager.storage_refusal(workspace_id) is None
+
+
+def test_forgetting_a_slug_fences_older_storage_replies_from_other_slugs(gateway):
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    beta_started = threading.Event()
+    alpha_done = threading.Event()
+
+    def post(*args, **kwargs):
+        slug = kwargs["json"]["workspace_slug"]
+        if slug == "beta":
+            beta_started.set()
+            assert alpha_done.wait(timeout=5)
+            return answer(
+                200,
+                {"workspace_id": "ws-a", "role": "member", "storage_full": "stale"},
+            )
+        return answer(200, {"workspace_id": "ws-a", "role": "member"})
+
+    gateway.side_effect = post
+    worker = threading.Thread(target=manager.resolve, args=("key-b", "beta"))
+    worker.start()
+    assert beta_started.wait(timeout=5)
+
+    manager.resolve("key-a", "alpha")
+    manager.forget("alpha")
+    alpha_done.set()
+    worker.join(timeout=5)
+
+    assert manager.storage_refusal("ws-a") is None
+
+
+def test_full_seq_eviction_still_blocks_older_replies(gateway, monkeypatch):
+    monkeypatch.setattr("visdom.server.workspace_manager.MAX_CACHE_ENTRIES", 2)
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    old_started = threading.Event()
+    newer_done = threading.Event()
+
+    def post(*args, **kwargs):
+        key = kwargs["headers"]["X-API-KEY"]
+        if key == "key-old":
+            old_started.set()
+            assert newer_done.wait(timeout=5)
+            return answer(200, {"workspace_id": "ws-a", "role": "member"})
+        if key == "key-new":
+            return answer(
+                200, {"workspace_id": "ws-a", "role": "member", "storage_full": "full"}
+            )
+        slug = kwargs["json"]["workspace_slug"]
+        return answer(
+            200,
+            {"workspace_id": "ws-%s" % slug, "role": "member", "storage_full": "full"},
+        )
+
+    gateway.side_effect = post
+    manager.resolve("key-init", "alpha")
+
+    worker = threading.Thread(target=manager.resolve, args=("key-old", "alpha"))
+    worker.start()
+    assert old_started.wait(timeout=5)
+
+    manager.resolve("key-new", "alpha")
+    manager.resolve("key-b", "beta")
+    manager.resolve("key-c", "gamma")
+    newer_done.set()
+    worker.join(timeout=5)
+
+    assert manager.storage_refusal("ws-a") == "full"
+
+
+def test_forgetting_a_workspace_clears_errors_for_pruned_slugs(gateway, monkeypatch):
+    monkeypatch.setattr("visdom.server.workspace_manager.MAX_CACHE_ENTRIES", 2)
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gateway.side_effect = [
+        answer(200, {"workspace_id": "ws-a", "role": "member"}),
+        answer(200, {"workspace_id": "ws-b", "role": "member"}),
+        answer(200, {"workspace_id": "ws-c", "role": "member"}),
+        answer(403, {"detail": "Not a member"}),
+        answer(403, {"detail": "Not a member"}),
+        answer(404, {"detail": "Workspace not found"}),
+    ]
+
+    manager.resolve("key-a", "alpha")
+    manager.resolve("key-b", "beta")
+    manager.resolve("key-c", "gamma")
+
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "alpha")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "gamma")
+
+    manager.forget_workspace("ws-a")
+
+    with pytest.raises(WorkspaceAuthError) as alpha_refused:
+        manager.resolve("key-denied", "alpha")
+    assert alpha_refused.value.status_code == 404
+    with pytest.raises(WorkspaceAuthError) as gamma_refused:
+        manager.resolve("key-denied", "gamma")
+    assert gamma_refused.value.status_code == 403
