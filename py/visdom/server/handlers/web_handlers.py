@@ -567,7 +567,8 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.append(with_default_colorscale(new_data[0]))
+            # ``opts.nancolor`` sends a background trace ahead of the values.
+            pdata.extend(with_default_colorscale(trace) for trace in new_data)
             return p
 
         # update heatmap

@@ -470,18 +470,27 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
 
     def test_heatmap_append_after_a_remove_gets_the_default_colormap(self):
         vis = self.client(use_preflight_checks=False)
-        data = np.ones((2, 2))
+        data = np.array([[1.0, np.nan], [3.0, 4.0]])
         for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
             for given, expected in ((None, "Viridis"), ("Hot", "Hot")):
-                with self.subTest(update=update, given=given):
-                    win = "{}_{}".format(update, given)
-                    vis.heatmap(data, win=win)
-                    vis.heatmap(None, win=win, update="remove")
-                    self.assertEqual(self.get_win_data(win)["content"]["data"], [])
-                    opts = {} if given is None else dict(colormap=given)
-                    vis.heatmap(data, win=win, update=update, opts=opts)
-                    trace = self.get_win_data(win)["content"]["data"][0]
-                    self.assertEqual(trace["colorscale"], expected)
+                for nancolor in (None, "red"):
+                    with self.subTest(update=update, given=given, nancolor=nancolor):
+                        win = "{}_{}_{}".format(update, given, nancolor)
+                        vis.heatmap(data, win=win)
+                        vis.heatmap(None, win=win, update="remove")
+                        self.assertEqual(self.get_win_data(win)["content"]["data"], [])
+                        opts = {} if given is None else dict(colormap=given)
+                        if nancolor is not None:
+                            opts["nancolor"] = nancolor
+                        vis.heatmap(data, win=win, update=update, opts=opts)
+                        traces = self.get_win_data(win)["content"]["data"]
+                        self.assertEqual(len(traces), 1 if nancolor is None else 2)
+                        self.assertEqual(traces[-1]["z"], [[1.0, None], [3.0, 4.0]])
+                        self.assertEqual(traces[-1]["colorscale"], expected)
+                        if nancolor is not None:
+                            self.assertEqual(
+                                traces[0]["colorscale"], [[0, "red"], [1, "red"]]
+                            )
 
 
 class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
