@@ -812,10 +812,10 @@ def pytorch_wrap(f):
     return wrapped_f
 
 
-def _binary_clf_curve(y_true, y_score, pos_label=1):
-    """Compute true/false positives per distinct score threshold."""
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+def _prepare_binary_clf_inputs(y_true, y_score):
+    """Validate and align binary-classification labels and scores."""
+    y_true = np.ma.asarray(y_true)
+    y_score = np.ma.asarray(y_score)
 
     if y_true.ndim != 1:
         raise ValueError("y_true should have 1 dim")
@@ -823,10 +823,27 @@ def _binary_clf_curve(y_true, y_score, pos_label=1):
         raise ValueError("y_score should have 1 dim")
     if y_true.shape[0] != y_score.shape[0]:
         raise ValueError("y_true and y_score should match")
+    mask = np.ma.getmaskarray(y_true) | np.ma.getmaskarray(y_score)
+    y_true = np.asarray(y_true)[~mask]
+    y_score = np.asarray(y_score)[~mask]
+
     if y_true.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
     if not np.all(np.isfinite(y_score)):
         raise ValueError("y_score should only contain finite values")
+    if any(_is_missing(value) for value in y_true):
+        raise ValueError("y_true should only contain finite values")
+    if any(
+        isinstance(value, numbers.Real) and not math.isfinite(value) for value in y_true
+    ):
+        raise ValueError("y_true should only contain finite values")
+
+    return y_true, y_score
+
+
+def _binary_clf_curve(y_true, y_score, pos_label=1):
+    """Compute true/false positives per distinct score threshold."""
+    y_true, y_score = _prepare_binary_clf_inputs(y_true, y_score)
 
     y_true = y_true == pos_label
     desc_score_indices = np.argsort(y_score, kind="mergesort")[::-1]
@@ -4466,7 +4483,7 @@ class Visdom(object):
         auc = _average_precision(precision, recall)
 
         if has_raw:
-            y_true_arr = np.ravel(np.asarray(y_true))
+            y_true_arr, _ = _prepare_binary_clf_inputs(y_true, y_score)
             positive_rate = float(np.mean(y_true_arr == pos_label))
         else:
             # Precision/recall alone don't preserve class counts, so

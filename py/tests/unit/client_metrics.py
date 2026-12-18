@@ -123,6 +123,64 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
     np.testing.assert_array_equal(fps, [0.0, 1.0, 1.0])
 
 
+@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
+@pytest.mark.parametrize(
+    "y_true",
+    [
+        np.array([0.0, 1.0, np.nan]),
+        np.array([0.0, 1.0, np.inf]),
+        np.array([0.0, 1.0, -np.inf]),
+        np.array([0, 1, None], dtype=object),
+    ],
+    ids=["nan", "positive-inf", "negative-inf", "none"],
+)
+def test_binary_clf_curves_reject_missing_or_nonfinite_labels(curve, y_true):
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        curve(y_true, np.array([0.1, 0.9, 0.8]))
+
+
+@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
+def test_binary_clf_curves_drop_masked_samples_in_pairs(curve):
+    y_true = np.ma.masked_array([0, 1, np.nan], mask=[False, False, True])
+    y_score = np.ma.masked_array([0.1, 0.9, np.inf], mask=[False, False, True])
+    expected = curve(np.array([0, 1]), np.array([0.1, 0.9]))
+
+    actual = curve(y_true, y_score)
+    np.testing.assert_array_equal(actual[0], expected[0])
+    np.testing.assert_array_equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
+def test_binary_clf_curves_union_independent_masks(curve):
+    y_true = np.ma.masked_array([0, 1, 1, np.nan], mask=[False, False, False, True])
+    y_score = np.ma.masked_array(
+        [0.1, 0.9, np.inf, 0.8], mask=[False, False, True, False]
+    )
+    expected = curve(np.array([0, 1]), np.array([0.1, 0.9]))
+
+    actual = curve(y_true, y_score)
+    np.testing.assert_array_equal(actual[0], expected[0])
+    np.testing.assert_array_equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
+def test_binary_clf_curves_drop_masked_scores_in_pairs(curve):
+    y_true = np.array([0, 1, 1])
+    y_score = np.ma.masked_array([0.1, 0.9, 0.2], mask=[False, True, False])
+    expected = curve(np.array([0, 1]), np.array([0.1, 0.2]))
+
+    actual = curve(y_true, y_score)
+    np.testing.assert_array_equal(actual[0], expected[0])
+    np.testing.assert_array_equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
+def test_binary_clf_curves_reject_all_masked_samples(curve):
+    y_true = np.ma.masked_array([0, 1], mask=[True, True])
+    with pytest.raises(ValueError, match="y_true and y_score should be non-empty"):
+        curve(y_true, np.array([0.1, 0.9]))
+
+
 def test_roc_curve_starts_at_origin_and_ends_at_one():
     """np.r_ prepends the origin, and both rates reach 1 at the last point."""
     fpr, tpr = _compute_roc_curve(
@@ -637,6 +695,15 @@ def test_pr_curve_baseline_is_the_positive_rate(capture_send):
     baseline = sent["payload"]["data"][1]
     assert baseline["y"] == [0.25, 0.25]
     assert baseline["line"]["dash"] == "dash"
+
+
+def test_pr_curve_baseline_ignores_masked_samples(capture_send):
+    y_true = np.ma.masked_array([0, 1, 1], mask=[False, False, True])
+    y_score = np.ma.masked_array([0.1, 0.9, 0.2], mask=[False, False, False])
+
+    sent = capture_send(lambda v: v.pr_curve(y_true=y_true, y_score=y_score))
+
+    assert sent["payload"]["data"][1]["y"] == [0.5, 0.5]
 
 
 def test_pr_curve_default_title_carries_the_average_precision(capture_send):
