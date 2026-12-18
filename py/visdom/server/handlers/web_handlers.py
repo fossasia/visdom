@@ -1413,7 +1413,7 @@ class IndexHandler(BaseHandler):
             raise tornado.web.HTTPError(404, reason="Path not found")
 
         if not self.login_enabled or not self.user_credential:
-            raise tornado.web.HTTPError(400, reason="login is disabled on this server")
+            raise tornado.web.HTTPError(400, reason="login is not enabled")
 
         json_obj = _decode_json_body(self.request.body)
         if "username" not in json_obj or "password" not in json_obj:

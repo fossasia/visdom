@@ -1308,7 +1308,6 @@ paths:
         "404":
           description: Path not found for unsupported subpaths.
 
-
   /socket:
     get:
       operationId: subscribeSocket

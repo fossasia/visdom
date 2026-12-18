@@ -317,6 +317,7 @@ class TestLoginDisabled(VisdomHTTPTestCase):
             headers={"Content-Type": "application/json"},
         )
         self.assertEqual(resp.code, 400)
+        self.assertEqual(resp.reason, "login is not enabled")
 
     def test_get_login_when_disabled_returns_404(self):
         resp = self.fetch("/login")
