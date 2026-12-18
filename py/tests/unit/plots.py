@@ -1478,3 +1478,60 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
     assert first["x"] == [0.0, 1.0, 2.0]
     assert first["y"] == [0.0, 1.0, 2.0]
     assert second["y"] == [0.0, 2.0, 4.0]
+
+
+def test_line_tuple_inputs(capture_send):
+    """line accepts tuple sequence inputs for Y and X without raising AttributeError."""
+    sent = capture_send(lambda v: v.line(Y=(10, 20, 30), X=(1, 2, 3)))
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "scatter"
+    assert trace["y"] == [10, 20, 30]
+    assert trace["x"] == [1, 2, 3]
+
+
+def test_scatter_tuple_inputs(capture_send):
+    """scatter accepts tuple of tuples for X without raising AttributeError."""
+    sent = capture_send(lambda v: v.scatter(X=((1.0, 2.0), (3.0, 4.0))))
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "scatter"
+    assert trace["x"] == [1.0, 3.0]
+    assert trace["y"] == [2.0, 4.0]
+
+
+def test_heatmap_tuple_inputs(capture_send):
+    """heatmap accepts tuple of tuples for X without raising AttributeError."""
+    sent = capture_send(lambda v: v.heatmap(X=((1, 2), (3, 4))))
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "heatmap"
+    assert trace["z"] == [[1, 2], [3, 4]]
+
+
+def test_confusion_matrix_mixed_tuple_labels_preserves_types(capture_send):
+    """confusion_matrix with labels=(1, 'other') preserves int/str types."""
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            y_true=np.array([1, "other"], dtype=object),
+            y_pred=np.array([1, "other"], dtype=object),
+            labels=(1, "other"),
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "heatmap"
+    assert trace["x"] == ["1", "other"]
+    assert trace["y"] == ["1", "other"]
+    assert trace["z"] == [[1, 0], [0, 1]]
+
+
+def test_confusion_matrix_inferred_mixed_object_labels(capture_send):
+    """confusion_matrix infers mixed int/str labels without sorting TypeError."""
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            y_true=["other", 1],
+            y_pred=["other", 1],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "heatmap"
+    assert trace["x"] == ["other", "1"]
+    assert trace["y"] == ["other", "1"]
+    assert trace["z"] == [[1, 0], [0, 1]]
