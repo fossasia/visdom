@@ -1172,3 +1172,22 @@ def test_rolling_limit_rebases_selected_point_indices():
     assert trace["x"] == [2, 3]
     assert trace["selectedpoints"] == [1]
     assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_appends_to_a_relabelled_named_trace_take_the_fast_path():
+    """After a one-entry legend relabels a trace, resending it renames nothing.
+
+    The trace answers to its old name through ``TRACE_NAME_KEY``, so the
+    append is a plain extend of that trace rather than a new trace.
+    """
+    pane = legended_pane(["train"])
+    first = trace_append_args(name="train", opts={"legend": ["Training loss"]})
+    assert UpdateHandler.appendable(pane, first) is False
+    assert_patches_agree(pane, first)
+
+    pane, _ = UpdateHandler.update_packet(pane, first, *CAPS)
+    assert [d["name"] for d in pane["content"]["data"]] == ["Training loss"]
+
+    again = trace_append_args(name="train", opts={"legend": ["Training loss"]})
+    assert UpdateHandler.appendable(pane, again) is True
+    assert_patches_agree(pane, again)

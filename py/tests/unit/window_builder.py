@@ -16,7 +16,9 @@ covered only indirectly through HTTP tests.
 
 import pytest
 
+from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.server_utils import update_window, window
+from visdom.utils.shared_utils import TRACE_NAME_KEY
 
 from testutils.payloads import content_args, plot_data, window_args
 
@@ -337,3 +339,40 @@ def test_legend_renames_traces_positionally(two_trace_pane, legend, expected):
 def test_named_update_targets_one_trace(two_trace_pane, name, legend, expected):
     update_window(two_trace_pane, {"name": name, "opts": {"legend": legend}})
     assert trace_names(two_trace_pane) == expected
+
+
+def trace_keys(pane):
+    return [d.get(TRACE_NAME_KEY) for d in pane["content"]["data"]]
+
+
+def test_a_named_one_entry_legend_keeps_the_name_as_identity(two_trace_pane):
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["Loss"]}})
+    assert trace_names(two_trace_pane) == ["Loss", "val"]
+    assert trace_keys(two_trace_pane) == ["train", None]
+    assert UpdateHandler.resolve_trace_idxs(
+        two_trace_pane["content"]["data"], "train"
+    ) == [0]
+    assert (
+        UpdateHandler.resolve_trace_idxs(two_trace_pane["content"]["data"], "Loss")
+        == []
+    )
+
+    # Addressed by the same name again, the relabelled trace is found and kept.
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["Loss 2"]}})
+    assert trace_names(two_trace_pane) == ["Loss 2", "val"]
+    assert trace_keys(two_trace_pane) == ["train", None]
+
+
+def test_relabelling_a_trace_back_to_its_name_drops_the_key(two_trace_pane):
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["Loss"]}})
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["train"]}})
+    assert trace_names(two_trace_pane) == ["train", "val"]
+    assert trace_keys(two_trace_pane) == [None, None]
+
+
+@pytest.mark.parametrize("legend", [["val", "train"], ["a", "b"], []])
+def test_a_named_update_ignores_a_positional_legend(two_trace_pane, legend):
+    """``legend[0]`` of a longer legend is the first series' label, not this one's."""
+    update_window(two_trace_pane, {"name": "val", "opts": {"legend": legend}})
+    assert trace_names(two_trace_pane) == ["train", "val"]
+    assert trace_keys(two_trace_pane) == [None, None]
