@@ -64,6 +64,7 @@ class WorkspaceManager:
         self._full_seq = {}
         self._full_floor = 0
         self._slug_workspaces = {}
+        self._slug_prune_at = 0
         self._pruned_workspaces = {}
         self._pruned_workspaces_overflow = False
         self._slug_forgotten = {}
@@ -249,18 +250,19 @@ class WorkspaceManager:
         self._pruned_workspaces[workspace_id] = True
 
     def _prune_slug_workspaces(self):
-        if len(self._slug_workspaces) <= MAX_CACHE_ENTRIES:
+        slack = MAX_CACHE_ENTRIES // 4
+        limit = max(MAX_CACHE_ENTRIES + slack, self._slug_prune_at)
+        if len(self._slug_workspaces) <= limit:
             return
         active_slugs = {key[2] for key in self._cache} | {
             key[2] for key in self._errors
         }
         for slug in list(self._slug_workspaces):
-            if len(self._slug_workspaces) <= MAX_CACHE_ENTRIES:
-                break
             wid = self._slug_workspaces[slug]
             if slug not in active_slugs and wid not in self._full:
                 self._slug_workspaces.pop(slug)
                 self._record_pruned_workspace(wid)
+        self._slug_prune_at = len(self._slug_workspaces) + slack
 
     def storage_refusal(self, workspace_id):
         key = canonical_id(workspace_id)
@@ -270,13 +272,11 @@ class WorkspaceManager:
     def _record_full_seq(self, key, seq):
         self._full_seq.pop(key, None)
         if len(self._full_seq) >= MAX_CACHE_ENTRIES:
-            for stale_key in list(self._full_seq):
-                if stale_key not in self._full:
-                    evicted_seq = self._full_seq.pop(stale_key)
-                    if evicted_seq > self._full_floor:
-                        self._full_floor = evicted_seq
-                    if len(self._full_seq) < MAX_CACHE_ENTRIES:
-                        break
+            stale_key = next((k for k in self._full_seq if k not in self._full), None)
+            if stale_key is not None:
+                evicted_seq = self._full_seq.pop(stale_key)
+                if evicted_seq > self._full_floor:
+                    self._full_floor = evicted_seq
             while len(self._full_seq) >= MAX_CACHE_ENTRIES:
                 evicted_key, evicted_seq = next(iter(self._full_seq.items()))
                 self._full_seq.pop(evicted_key)
@@ -286,9 +286,7 @@ class WorkspaceManager:
 
     def _commit_storage(self, key, refusal, seq):
         key_seq = self._full_seq.get(key, 0)
-        if seq < key_seq:
-            return True
-        if seq < self._full_floor:
+        if seq < key_seq or seq < self._full_floor:
             return False
         self._record_full_seq(key, seq)
         if _filled(refusal):

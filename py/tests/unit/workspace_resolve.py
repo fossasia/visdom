@@ -449,20 +449,25 @@ def test_out_of_order_replies_do_not_restore_stale_storage_refusal(gateway):
     manager = WorkspaceManager(gateway_url="http://gateway:8085")
     first_started = threading.Event()
     second_done = threading.Event()
+    old_calls = 0
 
     def post(*args, **kwargs):
+        nonlocal old_calls
         key = kwargs["headers"]["X-API-KEY"]
         if key == "key-old":
-            first_started.set()
-            assert second_done.wait(timeout=5)
-            return answer(
-                200,
-                {
-                    "workspace_id": workspace_id.upper(),
-                    "role": "member",
-                    "storage_full": "stale full",
-                },
-            )
+            old_calls += 1
+            if old_calls == 1:
+                first_started.set()
+                assert second_done.wait(timeout=5)
+                return answer(
+                    200,
+                    {
+                        "workspace_id": workspace_id.upper(),
+                        "role": "member",
+                        "storage_full": "stale full",
+                    },
+                )
+            return answer(200, {"workspace_id": workspace_id.upper(), "role": "member"})
         return answer(200, {"workspace_id": workspace_id, "role": "member"})
 
     gateway.side_effect = post
@@ -487,16 +492,21 @@ def test_forgetting_a_slug_fences_older_storage_replies_from_other_slugs(gateway
     manager = WorkspaceManager(gateway_url="http://gateway:8085")
     beta_started = threading.Event()
     alpha_done = threading.Event()
+    beta_calls = 0
 
     def post(*args, **kwargs):
+        nonlocal beta_calls
         slug = kwargs["json"]["workspace_slug"]
         if slug == "beta":
-            beta_started.set()
-            assert alpha_done.wait(timeout=5)
-            return answer(
-                200,
-                {"workspace_id": "ws-a", "role": "member", "storage_full": "stale"},
-            )
+            beta_calls += 1
+            if beta_calls == 1:
+                beta_started.set()
+                assert alpha_done.wait(timeout=5)
+                return answer(
+                    200,
+                    {"workspace_id": "ws-a", "role": "member", "storage_full": "stale"},
+                )
+            return answer(200, {"workspace_id": "ws-a", "role": "member"})
         return answer(200, {"workspace_id": "ws-a", "role": "member"})
 
     gateway.side_effect = post
@@ -703,3 +713,69 @@ def test_repeated_invalidation_during_resolve_returns_valid_result_without_503(g
 
     assert manager.resolve_session("tok-a", "alpha") == ("ws-a", "viewer")
     assert calls == 3
+
+
+def test_forgetting_a_slug_during_other_slug_resolve_keeps_active_storage_refusal(
+    gateway,
+):
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    beta_started = threading.Event()
+    alpha_forgotten = threading.Event()
+    beta_calls = 0
+
+    def post(*args, **kwargs):
+        nonlocal beta_calls
+        slug = kwargs["json"]["workspace_slug"]
+        if slug == "beta":
+            beta_calls += 1
+            if beta_calls == 1:
+                beta_started.set()
+                assert alpha_forgotten.wait(timeout=5)
+            return answer(
+                200,
+                {"workspace_id": "ws-a", "role": "member", "storage_full": "full"},
+            )
+        return answer(
+            200,
+            {"workspace_id": "ws-a", "role": "member", "storage_full": "full"},
+        )
+
+    gateway.side_effect = post
+    manager.resolve("key-a", "alpha")
+
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(manager.resolve("key-b", "beta"))
+    )
+    worker.start()
+    assert beta_started.wait(timeout=5)
+
+    manager.forget("alpha")
+    alpha_forgotten.set()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert results == [("ws-a", "member")]
+    assert beta_calls == 2
+    assert manager.storage_refusal("ws-a") == "full"
+
+
+def test_slug_pruning_batches_evictions_above_cache_limit(gateway, monkeypatch):
+    monkeypatch.setattr("visdom.server.workspace_manager.MAX_CACHE_ENTRIES", 8)
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gateway.side_effect = lambda *args, **kwargs: answer(
+        200,
+        {
+            "workspace_id": "ws-%s" % kwargs["json"]["workspace_slug"],
+            "role": "member",
+        },
+    )
+
+    for i in range(10):
+        manager.resolve(f"key-{i}", f"slug-{i}")
+    # Within the 25% slack (8 + 2 = 10), no pruning pass has run yet.
+    assert len(manager._slug_workspaces) == 10
+
+    manager.resolve("key-10", "slug-10")
+    # Crossing the slack prunes all inactive slugs in one pass back to active count.
+    assert len(manager._slug_workspaces) == 8
