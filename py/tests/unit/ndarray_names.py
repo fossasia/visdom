@@ -117,3 +117,22 @@ def test_scatter_textlabels_keep_their_values(capture_send, labels, expected):
     text = payload["data"][0]["text"]
     assert text == payload["opts"]["textlabels"] == expected
     assert [type(label) for label in text] == [type(label) for label in expected]
+
+
+def test_masked_labels_are_sent_as_null(capture_send):
+    labels = np.ma.array(["a", "b"], mask=[False, True])
+    heatmap = capture_send(
+        lambda v: v.heatmap(np.eye(2), opts={"rownames": labels, "columnnames": labels})
+    )["payload"]
+    bar = capture_send(
+        lambda v: v.bar(np.eye(2), opts={"rownames": labels, "legend": labels})
+    )["payload"]
+    scatter = capture_send(lambda v: v.scatter(np.eye(2), opts={"textlabels": labels}))[
+        "payload"
+    ]
+
+    assert heatmap["data"][0]["x"] == heatmap["data"][0]["y"] == ["a", None]
+    assert bar["data"][0]["x"] == ["a", None]
+    assert [trace["name"] for trace in bar["data"]] == ["a", None]
+    assert scatter["data"][0]["text"] == ["a", None]
+    json.dumps([heatmap, bar, scatter])

@@ -975,8 +975,11 @@ def _json_legend_label(label):
     ``item()`` hands back a NumPy scalar for extended precision types, so
     those go through ``float``/``complex`` instead. One too large for a
     double is kept as its text rather than collapsing to infinity. Dates and
-    times become ISO 8601 text, which Plotly reads as dates.
+    times become ISO 8601 text, which Plotly reads as dates. A masked entry
+    is missing, so it is sent as ``null``, as ``tolist()`` would give it.
     """
+    if label is np.ma.masked:
+        return None
     if isinstance(label, (np.datetime64, np.timedelta64, datetime.timedelta)):
         return str(label)
     if isinstance(label, (datetime.date, datetime.time)):
