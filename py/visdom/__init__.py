@@ -813,8 +813,12 @@ def pytorch_wrap(f):
 
 
 def _ravel_preserving_mask(arr):
-    """Flatten ``arr`` to 1-D while preserving any MaskedArray mask."""
-    return np.ma.ravel(arr) if np.ma.isMaskedArray(arr) else np.ravel(arr)
+    """Flatten ``arr`` to 1-D while preserving MaskedArray masks and object sequences."""
+    if np.ma.isMaskedArray(arr):
+        return np.ma.ravel(arr)
+    if isinstance(arr, (list, tuple)):
+        return np.array(arr, dtype=object).ravel()
+    return np.ravel(arr)
 
 
 def _filter_binary_clf_inputs(y_true, y_score):
@@ -867,6 +871,8 @@ def _filter_binary_clf_inputs(y_true, y_score):
                 if not (math.isfinite(val.real) and math.isfinite(val.imag)):
                     raise ValueError("y_true should only contain finite values")
             elif isinstance(val, float) and not math.isfinite(val):
+                raise ValueError("y_true should only contain finite values")
+            elif isinstance(val, Decimal) and not val.is_finite():
                 raise ValueError("y_true should only contain finite values")
 
     return y_true_arr, y_score_arr
@@ -4361,7 +4367,6 @@ class Visdom(object):
             X=linedata, Y=labels, opts=opts, win=win, env=env, update=update, name=name
         )
 
-    @pytorch_wrap
     def roc_curve(
         self,
         y_true=None,
@@ -4401,6 +4406,9 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            if not isinstance(y_true, (list, tuple)):
+                y_true = _to_numpy(y_true)
+            y_score = _to_numpy(y_score)
             fpr, tpr = _compute_roc_curve(
                 y_true=_ravel_preserving_mask(y_true),
                 y_score=_ravel_preserving_mask(y_score),
@@ -4409,7 +4417,7 @@ class Visdom(object):
         else:
             if fpr is None or tpr is None:
                 raise ValueError("both fpr and tpr are required")
-            fpr, tpr = _coerce_curve_xy(fpr, tpr, "fpr", "tpr")
+            fpr, tpr = _coerce_curve_xy(_to_numpy(fpr), _to_numpy(tpr), "fpr", "tpr")
 
         _validate_curve_range(fpr, "fpr")
         _validate_curve_range(tpr, "tpr")
@@ -4450,7 +4458,6 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
     def pr_curve(
         self,
         y_true=None,
@@ -4495,6 +4502,9 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            if not isinstance(y_true, (list, tuple)):
+                y_true = _to_numpy(y_true)
+            y_score = _to_numpy(y_score)
             y_true_1d = _ravel_preserving_mask(y_true)
             y_score_1d = _ravel_preserving_mask(y_score)
             precision, recall = _compute_pr_curve(
@@ -4506,7 +4516,11 @@ class Visdom(object):
             if precision is None or recall is None:
                 raise ValueError("both precision and recall are required")
             recall, precision = _coerce_curve_xy(
-                recall, precision, "recall", "precision", y_tiebreak_descending=True
+                _to_numpy(recall),
+                _to_numpy(precision),
+                "recall",
+                "precision",
+                y_tiebreak_descending=True,
             )
 
         _validate_curve_range(recall, "recall")
