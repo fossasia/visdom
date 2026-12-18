@@ -514,13 +514,35 @@ def test_public_curves_preserve_extended_complex_score_precision(capture_send):
     high = np.clongdouble(1 + np.longdouble("2e-20") * 1j)
     sent = capture_send(
         lambda v: v.roc_curve(
-            y_true=[0, 1],
+            y_true=[0, 0, 1],
             y_score=[low, np.ma.masked, high],
         )
     )
     trace = sent["payload"]["data"][0]
     assert trace["x"] == [0.0, 0.0, 1.0]
     assert trace["y"] == [0.0, 1.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 0.0, 0.5, 1.0], [0.0, 0.5, 1.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 0.5, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 2 / 3, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_flatten_ndarray_rows(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[np.array([0, 1]), [0, 1]],
+            y_score=[0.1, 0.9, 0.2, 0.8],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    np.testing.assert_allclose(trace["y"], expected_y)
 
 
 @pytest.mark.parametrize(

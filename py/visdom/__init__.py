@@ -832,6 +832,13 @@ def _flatten_curve_values(value):
             np.ma.masked if np.ma.is_masked(item) else item
             for item in value.ravel()
         ]
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind != "O":
+            return list(value.ravel())
+        flattened = []
+        for item in value.ravel():
+            flattened.extend(_flatten_curve_values(item))
+        return flattened
     if isinstance(value, (list, tuple)):
         flattened = []
         for item in value:
@@ -842,7 +849,9 @@ def _flatten_curve_values(value):
 
 def _ravel_curve_input(value, preserve_labels=False):
     if isinstance(value, (list, tuple)) and (
-        preserve_labels or _contains_masked_value(value)
+        preserve_labels
+        or _contains_masked_value(value)
+        or any(isinstance(item, (list, tuple, np.ndarray)) for item in value)
     ):
         value = np.array(_flatten_curve_values(value), dtype=object)
     return np.ravel(value)
