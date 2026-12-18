@@ -819,7 +819,9 @@ def pytorch_wrap(f=None, *, preserve_lists=False):
 
 
 def _ravel_curve_input(value, preserve_labels=False):
-    if preserve_labels and isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple)) and (
+        preserve_labels or any(np.ma.is_masked(item) for item in value)
+    ):
         value = np.array(value, dtype=object)
     return np.ravel(value)
 
@@ -839,6 +841,13 @@ def _is_infinite_label(value):
         return False
 
 
+def _masked_element_mask(values):
+    mask = np.ma.getmaskarray(values).copy()
+    if values.dtype.kind == "O":
+        mask |= np.array([np.ma.is_masked(value) for value in values])
+    return mask
+
+
 def _prepare_binary_clf_inputs(y_true, y_score):
     """Validate and align binary-classification labels and scores."""
     y_true = np.ma.asarray(y_true)
@@ -850,12 +859,14 @@ def _prepare_binary_clf_inputs(y_true, y_score):
         raise ValueError("y_score should have 1 dim")
     if y_true.shape[0] != y_score.shape[0]:
         raise ValueError("y_true and y_score should match")
-    mask = np.ma.getmaskarray(y_true) | np.ma.getmaskarray(y_score)
+    mask = _masked_element_mask(y_true) | _masked_element_mask(y_score)
     y_true = np.asarray(y_true)[~mask]
     y_score = np.asarray(y_score)[~mask]
 
     if y_true.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
+    if y_score.dtype.kind == "O":
+        y_score = np.asarray(y_score.tolist())
     if not np.all(np.isfinite(y_score)):
         raise ValueError("y_score should only contain finite values")
     if any(_is_missing(value) for value in y_true):

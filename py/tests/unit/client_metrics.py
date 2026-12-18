@@ -235,39 +235,181 @@ def test_binary_clf_curves_reject_missing_or_nonfinite_labels(curve, y_true):
         curve(y_true, np.array([0.1, 0.9, 0.8]))
 
 
-@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
-def test_binary_clf_curves_drop_masked_samples_in_pairs(curve):
+@pytest.mark.parametrize(
+    "curve, expected",
+    [
+        (_compute_roc_curve, (np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 1.0]))),
+        (_compute_pr_curve, (np.array([1.0, 1.0, 0.5]), np.array([0.0, 1.0, 1.0]))),
+    ],
+    ids=["roc", "pr"],
+)
+def test_binary_clf_curves_drop_masked_samples_in_pairs(curve, expected):
     y_true = np.ma.masked_array([0, 1, np.nan], mask=[False, False, True])
     y_score = np.ma.masked_array([0.1, 0.9, np.inf], mask=[False, False, True])
-    expected = curve(np.array([0, 1]), np.array([0.1, 0.9]))
-
     actual = curve(y_true, y_score)
     np.testing.assert_array_equal(actual[0], expected[0])
     np.testing.assert_array_equal(actual[1], expected[1])
 
 
-@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
-def test_binary_clf_curves_union_independent_masks(curve):
+@pytest.mark.parametrize(
+    "curve, expected",
+    [
+        (_compute_roc_curve, (np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 1.0]))),
+        (_compute_pr_curve, (np.array([1.0, 1.0, 0.5]), np.array([0.0, 1.0, 1.0]))),
+    ],
+    ids=["roc", "pr"],
+)
+def test_binary_clf_curves_union_independent_masks(curve, expected):
     y_true = np.ma.masked_array([0, 1, 1, np.nan], mask=[False, False, False, True])
     y_score = np.ma.masked_array(
         [0.1, 0.9, np.inf, 0.8], mask=[False, False, True, False]
     )
-    expected = curve(np.array([0, 1]), np.array([0.1, 0.9]))
-
     actual = curve(y_true, y_score)
     np.testing.assert_array_equal(actual[0], expected[0])
     np.testing.assert_array_equal(actual[1], expected[1])
 
 
-@pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
-def test_binary_clf_curves_drop_masked_scores_in_pairs(curve):
+@pytest.mark.parametrize(
+    "curve, expected",
+    [
+        (_compute_roc_curve, (np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 1.0]))),
+        (_compute_pr_curve, (np.array([1.0, 1.0, 0.5]), np.array([0.0, 1.0, 1.0]))),
+    ],
+    ids=["roc", "pr"],
+)
+def test_binary_clf_curves_drop_masked_scores_in_pairs(curve, expected):
     y_true = np.array([0, 1, 1])
     y_score = np.ma.masked_array([0.1, 0.9, 0.2], mask=[False, True, False])
-    expected = curve(np.array([0, 1]), np.array([0.1, 0.2]))
-
     actual = curve(y_true, y_score)
     np.testing.assert_array_equal(actual[0], expected[0])
     np.testing.assert_array_equal(actual[1], expected[1])
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_drop_masked_scalar_from_label_list(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, np.ma.masked, 1], y_score=[0.1, 0.9, 0.8]
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_drop_masked_scalar_from_score_list(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(y_true=[0, 1, 1], y_score=[0.1, np.ma.masked, 0.8])
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_drop_masked_scalars_from_object_arrays(
+    capture_send, method, expected_x, expected_y
+):
+    y_true = np.array([0, np.ma.masked, 1], dtype=object)
+    y_score = np.array([0.1, 0.9, 0.8], dtype=object)
+
+    sent = capture_send(lambda v: getattr(v, method)(y_true=y_true, y_score=y_score))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_drop_masked_scalar_from_object_score_array(
+    capture_send, method, expected_x, expected_y
+):
+    y_true = np.array([0, 1, 1], dtype=object)
+    y_score = np.array([0.1, np.ma.masked, 0.8], dtype=object)
+
+    sent = capture_send(lambda v: getattr(v, method)(y_true=y_true, y_score=y_score))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_drop_masked_scalar_from_tuple_input(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=(0, np.ma.masked, 1), y_score=(0.1, 0.9, 0.8)
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_union_array_and_scalar_masks(
+    capture_send, method, expected_x, expected_y
+):
+    y_true = np.ma.array(
+        np.array([0, 1, np.ma.masked, 1, 1], dtype=object),
+        mask=[False, True, False, False, False],
+    )
+    y_score = np.ma.array(
+        np.array([0.1, 0.9, 0.8, np.ma.masked, 0.5], dtype=object),
+        mask=[False, False, False, True, False],
+    )
+
+    sent = capture_send(lambda v: getattr(v, method)(y_true=y_true, y_score=y_score))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
 
 
 @pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
