@@ -837,10 +837,18 @@ def _has_mixed_numeric_scalars(value):
 
 def _flatten_curve_values(value):
     if isinstance(value, np.ma.MaskedArray):
-        return [
-            np.ma.masked if np.ma.is_masked(item) else item
-            for item in value.ravel()
-        ]
+        if value.dtype.kind != "O":
+            return [
+                np.ma.masked if np.ma.is_masked(item) else item
+                for item in value.ravel()
+            ]
+        flattened = []
+        for item in value.ravel():
+            if np.ma.is_masked(item):
+                flattened.append(np.ma.masked)
+            else:
+                flattened.extend(_flatten_curve_values(item))
+        return flattened
     if isinstance(value, np.ndarray):
         if value.dtype.kind != "O":
             return list(value.ravel())
@@ -865,7 +873,6 @@ def _ravel_curve_input(value, preserve_labels=False):
     )
     should_flatten |= (
         isinstance(value, np.ndarray)
-        and not isinstance(value, np.ma.MaskedArray)
         and value.dtype.kind == "O"
     )
     if should_flatten:
@@ -1043,7 +1050,7 @@ def _binary_clf_curve(y_true, y_score, pos_label=1, prepared=False):
     if not prepared:
         y_true, y_score = _prepare_binary_clf_inputs(y_true, y_score)
 
-    y_true = y_true == pos_label
+    y_true = np.array([_same_label(value, pos_label) for value in y_true])
     desc_score_indices = np.argsort(y_score, kind="mergesort")[::-1]
     y_score = y_score[desc_score_indices]
     y_true = y_true[desc_score_indices]
@@ -4692,7 +4699,9 @@ class Visdom(object):
         auc = _average_precision(precision, recall)
 
         if has_raw:
-            positive_rate = float(np.mean(y_true == pos_label))
+            positive_rate = float(
+                np.mean([_same_label(value, pos_label) for value in y_true])
+            )
         else:
             # Precision/recall alone don't preserve class counts, so
             # prevalence can't be recovered from them.

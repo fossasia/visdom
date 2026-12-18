@@ -567,6 +567,33 @@ def test_public_curves_accept_valid_object_ndarrays(
     assert trace["y"] == expected_y
 
 
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]),
+        ("pr_curve", [0.0, 0.0, 1.0], [1.0, 0.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_compare_numpy_label_scalars_exactly(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[np.float32(0.1), 0.1],
+            y_score=[0.9, 0.1],
+            pos_label=0.1,
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+    if method == "roc_curve":
+        assert sent["payload"]["opts"]["title"] == "ROC Curve (AUC=0.0000)"
+    else:
+        assert sent["payload"]["data"][1]["y"] == [0.5, 0.5]
+
+
 @pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
 def test_public_curves_reject_nested_object_array_labels(capture_send, method):
     with pytest.raises(ValueError, match="y_true and y_score should match"):
@@ -599,6 +626,56 @@ def test_public_curves_flatten_nested_object_array_scores(
     trace = sent["payload"]["data"][0]
     assert trace["x"] == expected_x
     np.testing.assert_allclose(trace["y"], expected_y)
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_nested_list_in_masked_object_labels(capture_send, method):
+    values = np.array([[0, 1], 1, 0, 1], dtype=object)
+    labels = np.ma.MaskedArray(values, mask=[False, True, False, False])
+    with pytest.raises(ValueError, match="y_true and y_score should match"):
+        capture_send(
+            lambda v: getattr(v, method)(
+                y_true=labels,
+                y_score=[0.1, 0.2, 0.3, 0.4],
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_keep_scalar_masked_object_labels_aligned(
+    capture_send, method, expected_x, expected_y
+):
+    labels = np.ma.MaskedArray(
+        np.array([0, 1, 1], dtype=object), mask=[False, True, False]
+    )
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=labels,
+            y_score=[0.1, 0.9, 0.8],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_fully_masked_object_labels(capture_send, method):
+    labels = np.ma.MaskedArray(np.array([0, 1], dtype=object), mask=[True, True])
+    with pytest.raises(ValueError, match="y_true and y_score should be non-empty"):
+        capture_send(
+            lambda v: getattr(v, method)(
+                y_true=labels,
+                y_score=[0.1, 0.9],
+            )
+        )
 
 
 def test_pr_curve_uses_one_prepared_snapshot_for_curve_and_baseline(capture_send):
