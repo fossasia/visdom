@@ -844,8 +844,27 @@ def _is_infinite_label(value):
 def _masked_element_mask(values):
     mask = np.ma.getmaskarray(values).copy()
     if values.dtype.kind == "O":
-        mask |= np.array([np.ma.is_masked(value) for value in values])
+        mask |= np.array(
+            [np.ma.is_masked(value) for value in values], dtype=bool
+        )
     return mask
+
+
+def _is_finite_score(value):
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if not isinstance(value, numbers.Number):
+        return False
+    if isinstance(value, (complex, np.complexfloating)):
+        return bool(np.isfinite(value.real) and np.isfinite(value.imag))
+    if isinstance(value, numbers.Integral):
+        return True
+    try:
+        return bool(np.isfinite(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _prepare_binary_clf_inputs(y_true, y_score):
@@ -866,8 +885,13 @@ def _prepare_binary_clf_inputs(y_true, y_score):
     if y_true.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
     if y_score.dtype.kind == "O":
-        y_score = np.asarray(y_score.tolist())
-    if not np.all(np.isfinite(y_score)):
+        scores_are_finite = all(_is_finite_score(value) for value in y_score)
+    else:
+        try:
+            scores_are_finite = bool(np.all(np.isfinite(y_score)))
+        except (TypeError, ValueError):
+            scores_are_finite = False
+    if not scores_are_finite:
         raise ValueError("y_score should only contain finite values")
     if any(_is_missing(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")

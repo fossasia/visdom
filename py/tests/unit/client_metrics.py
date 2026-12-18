@@ -142,6 +142,31 @@ def test_public_curves_reject_missing_string_labels(offline_client, method, y_tr
 
 
 @pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_empty_inputs(offline_client, method):
+    with pytest.raises(ValueError, match="y_true and y_score should be non-empty"):
+        getattr(offline_client, method)(y_true=[], y_score=[])
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+@pytest.mark.parametrize(
+    "y_true, y_score",
+    [
+        (np.array([], dtype=object), np.array([], dtype=object)),
+        (
+            np.ma.array(np.array([0, 1], dtype=object), mask=[True, True]),
+            np.ma.array(np.array([0.1, 0.9], dtype=object), mask=[True, True]),
+        ),
+    ],
+    ids=["empty-object-arrays", "all-masked-object-arrays"],
+)
+def test_public_curves_reject_empty_object_inputs(
+    offline_client, method, y_true, y_score
+):
+    with pytest.raises(ValueError, match="y_true and y_score should be non-empty"):
+        getattr(offline_client, method)(y_true=y_true, y_score=y_score)
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
 def test_public_curves_accept_literal_nan_and_inf_labels(capture_send, method):
     sent = capture_send(
         lambda v: getattr(v, method)(
@@ -151,6 +176,41 @@ def test_public_curves_accept_literal_nan_and_inf_labels(capture_send, method):
         )
     )
     assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_finite_decimal_scores(capture_send, method):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1], y_score=[Decimal("0.1"), Decimal("0.9")]
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["type"] == "scatter"
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+@pytest.mark.parametrize(
+    "score",
+    [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")],
+    ids=["nan", "positive-inf", "negative-inf"],
+)
+def test_public_curves_reject_nonfinite_decimal_scores(offline_client, method, score):
+    with pytest.raises(ValueError, match="y_score should only contain finite values"):
+        getattr(offline_client, method)(y_true=[0, 1], y_score=[score, Decimal("0.9")])
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_non_numeric_object_scores(offline_client, method):
+    y_score = np.array([object(), 0.9], dtype=object)
+    with pytest.raises(ValueError, match="y_score should only contain finite values"):
+        getattr(offline_client, method)(y_true=[0, 1], y_score=y_score)
 
 
 @pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
