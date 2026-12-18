@@ -927,12 +927,33 @@ def _complex_score_dtype(values):
     if not np.issubdtype(dtype, np.complexfloating):
         return None
 
-    real_dtype = np.empty((), dtype=dtype).real.dtype
-    integer_precision = np.finfo(real_dtype).nmant + 1
     if any(
         isinstance(value, (int, np.integer))
         and not isinstance(value, (bool, np.bool_))
-        and abs(int(value)).bit_length() > integer_precision
+        and np.asarray(value, dtype=dtype).item() != value
+        for value in values
+    ):
+        return None
+    return dtype
+
+
+def _real_score_dtype(values):
+    if any(
+        isinstance(value, Decimal)
+        or not isinstance(
+            value,
+            (bool, int, float, np.bool_, np.integer, np.floating),
+        )
+        for value in values
+    ):
+        return None
+    dtype = np.result_type(*[np.asarray(value).dtype for value in values])
+    if dtype.kind not in "biuf":
+        return None
+    if dtype.kind == "f" and any(
+        isinstance(value, (int, np.integer))
+        and not isinstance(value, (bool, np.bool_))
+        and np.asarray(value, dtype=dtype).item() != value
         for value in values
     ):
         return None
@@ -974,6 +995,10 @@ def _prepare_binary_clf_inputs(y_true, y_score):
             raise ValueError("y_score should contain compatible numeric values")
         if complex_dtype is not None:
             y_score = np.asarray(y_score.tolist(), dtype=complex_dtype)
+        else:
+            real_dtype = _real_score_dtype(y_score)
+            if real_dtype is not None:
+                y_score = np.asarray(y_score.tolist(), dtype=real_dtype)
     if any(_is_missing(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
     if any(_is_infinite_label(value) for value in y_true):

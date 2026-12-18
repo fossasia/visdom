@@ -553,6 +553,67 @@ def test_public_curves_flatten_ndarray_rows(
     ],
     ids=["roc", "pr"],
 )
+def test_public_curves_promote_nested_real_scores(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[1, 0],
+            y_score=[[np.float32(0.1)], [0.1]],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+    if method == "roc_curve":
+        assert sent["payload"]["opts"]["title"] == "ROC Curve (AUC=1.0000)"
+
+
+@pytest.mark.parametrize("integer", [2**53, -(2**53), 2**53 - 1, -(2**53 - 1)])
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_accept_exact_complex_integer_scores(
+    capture_send, integer, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1] if integer > 0 else [1, 0],
+            y_score=[[0.1 + 0j], [integer]],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize("integer", [2**53 + 1, -(2**53 + 1)])
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_inexact_complex_integer_scores(
+    capture_send, integer, method
+):
+    with pytest.raises(ValueError, match="compatible numeric values"):
+        capture_send(
+            lambda v: getattr(v, method)(
+                y_true=[0, 1],
+                y_score=[[0.1 + 0j], [integer]],
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
 def test_public_curves_drop_masked_scalars_from_object_arrays(
     capture_send, method, expected_x, expected_y
 ):
