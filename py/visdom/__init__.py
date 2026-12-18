@@ -2206,16 +2206,38 @@ class Visdom(object):
             quiet=True,
         )
 
-    def _parse_json_reply(self, response):
-        """Parse a JSON reply; return None on invalid replies unless raise_exceptions is True."""
-        if self.raise_exceptions:
-            return json.loads(response)
-        if not isinstance(response, (str, bytes, bytearray)):
+    def _parse_json_reply(self, response, expected_type, item_type=None):
+        """Parse and validate JSON; return None on bad replies unless raise_exceptions."""
+        if not self.raise_exceptions and not isinstance(
+            response, (str, bytes, bytearray)
+        ):
             return None
         try:
-            return json.loads(response)
+            parsed = json.loads(response)
         except (ValueError, RecursionError):
+            if self.raise_exceptions:
+                raise
             return None
+
+        if not isinstance(parsed, expected_type):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} response, got {}".format(
+                        expected_type.__name__, type(parsed).__name__
+                    )
+                )
+            return None
+        if item_type is not None and not all(
+            isinstance(item, item_type) for item in parsed
+        ):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} of {} items".format(
+                        expected_type.__name__, item_type.__name__
+                    )
+                )
+            return None
+        return parsed
 
     def get_env_list(self):
         """
@@ -2229,12 +2251,7 @@ class Visdom(object):
         # env's windows when it is given an `eid`, and with the env list
         # only when it is not.
         response = self._send({}, endpoint="env_state", quiet=True, default_eid=False)
-        parsed = self._parse_json_reply(response)
-        if not isinstance(parsed, list) or not all(
-            isinstance(item, str) for item in parsed
-        ):
-            return None
-        return parsed
+        return self._parse_json_reply(response, list, item_type=str)
 
     def get_env_state(self, env):
         """
@@ -2248,8 +2265,8 @@ class Visdom(object):
         if self.offline:
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
-        parsed = self._parse_json_reply(response)
-        if not isinstance(parsed, dict) or "error" in parsed:
+        parsed = self._parse_json_reply(response, dict)
+        if parsed is None or "error" in parsed:
             return None
         return parsed
 

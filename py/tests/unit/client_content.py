@@ -841,6 +841,7 @@ def test_get_env_state_returns_none_when_offline(offline_client):
     [
         ("<html>Login</html>", json.JSONDecodeError),
         (False, TypeError),
+        (json.dumps("main"), ValueError),
     ],
 )
 def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
@@ -852,6 +853,37 @@ def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
             offline_client.get_env_list()
         with pytest.raises(exc):
             offline_client.get_env_state("e1")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps({"error": "x"}),
+        json.dumps(["main", 123]),
+        json.dumps([None]),
+    ],
+)
+def test_get_env_list_raises_on_wrong_shape_when_raise_exceptions_is_true(
+    offline_client, reply
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply), pytest.raises(ValueError):
+        offline_client.get_env_list()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps(["main"]),
+        json.dumps(None),
+    ],
+)
+def test_get_env_state_raises_on_wrong_shape_when_raise_exceptions_is_true(
+    offline_client, reply
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply), pytest.raises(ValueError):
+        offline_client.get_env_state("e1")
 
 
 @pytest.mark.parametrize(
