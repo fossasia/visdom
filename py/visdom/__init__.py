@@ -3401,9 +3401,9 @@ class Visdom(object):
         `image()`). `boxes` is an `Nx4` array of pixel coordinates,
         `[x1, y1, x2, y2]` by default. `labels` and `scores` are optional
         length-`N` sequences; when given they are written above each box.
-        Boxes reaching past the image edge are clipped and boxes fully
-        outside it are skipped. The boxes are drawn in Python and sent as a
-        single image, so no frontend changes are required.
+        A box reaching past the image edge shows only the sides inside the
+        image, and boxes fully outside it are skipped. The boxes are drawn in
+        Python and sent as a single image, so no frontend changes are required.
 
         The following `opts` are supported:
 
@@ -3547,14 +3547,19 @@ class Visdom(object):
         _, top, _, bottom = draw.textbbox((0, 0), "Ag", font=font)
         pad = max(1, (bottom - top) // 5)
         th = bottom - top + 2 * pad
+        # a side past the edge is moved just off the canvas, so it isn't drawn
+        lo, hi = -line_width - 1, line_width
         for i in np.flatnonzero(keep):
             x1, y1, x2, y2 = boxes[i]
             if x2 < 0 or y2 < 0 or x1 > W - 1 or y1 > H - 1:
                 continue
-            x1, x2 = (int(round(v)) for v in np.clip([x1, x2], 0, W - 1))
-            y1, y2 = (int(round(v)) for v in np.clip([y1, y2], 0, H - 1))
+            x1, x2 = (int(round(v)) for v in np.clip([x1, x2], lo, W - 1 + hi))
+            y1, y2 = (int(round(v)) for v in np.clip([y1, y2], lo, H - 1 + hi))
             color = tuple(int(c) for c in colors[i])
-            draw.rectangle([x1, y1, x2, y2], outline=color, width=line_width)
+            # PIL draws the outline inwards; on a small box it would spill out
+            width = min(line_width, (x2 - x1) // 2 + 1, (y2 - y1) // 2 + 1)
+            draw.rectangle([x1, y1, x2, y2], outline=color, width=width)
+            x1, y1 = max(x1, 0), max(y1, 0)
 
             parts = []
             if labels is not None and labels[i]:

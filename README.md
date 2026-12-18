@@ -948,7 +948,7 @@ viz.image_boxes(
 )
 ```
 
-Boxes reaching past the image edge are clipped and boxes fully outside it are skipped. Torch tensors are accepted for `img`, `boxes` and `scores`.
+A box reaching past the image edge shows only the sides inside the image, and boxes fully outside it are skipped. Torch tensors are accepted for `img`, `boxes` and `scores`.
 
 The following `opts` are supported:
 

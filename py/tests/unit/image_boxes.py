@@ -84,18 +84,48 @@ def test_xywh_matches_xyxy(capture_send):
     assert xywh.tolist() == xyxy.tolist()
 
 
-def test_a_box_past_the_edge_is_clipped(capture_send):
+def test_sides_past_the_edge_are_not_drawn(capture_send):
+    """Only the right side is inside, so no fake side appears on the border."""
     pixels = draw(
         capture_send,
         black(),
         [[-5, -5, 10, 30]],
         opts=dict(colors=[255, 0, 0], line_width=1),
     )
-    assert pixels[0, 5].tolist() == RED
-    assert pixels[19, 5].tolist() == RED
-    assert pixels[10, 0].tolist() == RED
-    assert pixels[10, 10].tolist() == RED
-    assert pixels[10, 5].tolist() == BLACK
+    assert (pixels[:, 10] == RED).all()
+    assert not np.delete(pixels, 10, axis=1).any()
+
+
+def test_a_side_just_past_the_edge_shows_its_inner_part(capture_send):
+    """A thick side half outside the image is drawn as far as it reaches in."""
+    pixels = draw(
+        capture_send,
+        black(),
+        [[2, 2, 21, 18]],
+        opts=dict(colors=[255, 0, 0], line_width=4),
+    )
+    assert (pixels[10, 18:20] == RED).all()
+    assert not pixels[10, 6:18].any()
+
+
+def test_a_thick_line_does_not_spill_past_a_small_box(capture_send):
+    """PIL draws outlines inwards, so a thin box must not grow outwards."""
+    pixels = draw(
+        capture_send,
+        black(),
+        [[10, 5, 11, 15]],
+        opts=dict(colors=[255, 0, 0], line_width=6),
+    )
+    assert (pixels[5:16, 10:12] == RED).all()
+    pixels = pixels.copy()
+    pixels[5:16, 10:12] = 0
+    assert not pixels.any()
+
+
+def test_tag_stays_in_the_image_for_a_box_past_the_top_left(capture_send):
+    plain = draw(capture_send, black(40, 40), [[-30, -30, 30, 30]])
+    tagged = draw(capture_send, black(40, 40), [[-30, -30, 30, 30]], labels=["cat"])
+    assert (tagged != plain).any(axis=2)[0:8, 0:12].any()
 
 
 def test_a_box_fully_outside_is_skipped(capture_send):
@@ -272,7 +302,8 @@ def test_huge_xywh_size_is_clipped_not_an_error(capture_send):
         [[2, 2, 1e308, 1e308]],
         opts=dict(box_format="xywh", colors=[255, 0, 0], line_width=1),
     )
-    assert pixels[19, 10].tolist() == RED
+    assert (pixels[2:, 2] == RED).all() and (pixels[2, 2:] == RED).all()
+    assert not pixels[3:, 3:].any()
 
 
 def tag_height(pixels, x=5):
