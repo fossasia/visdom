@@ -112,7 +112,7 @@ def _order_key(value):
     keeps the key itself safe to compare, whatever reaches it.
     """
     if _is_number(value):
-        return (0, float(value), "")
+        return (0, value, "")
     return (1, 0.0, str(value))
 
 
