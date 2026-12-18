@@ -936,3 +936,17 @@ def test_an_observation_that_was_only_read_is_not_treated_as_an_edit():
     assert exp.metrics._edits() == {}
     assert exp.latest_metric_values() == {"acc": 1.0}
     assert exp.to_dict()["metrics"] is blob["metrics"]
+
+
+@pytest.mark.parametrize("descending, expected", [(False, "low"), (True, "high")])
+@pytest.mark.parametrize("keep", [None, 1])
+@pytest.mark.parametrize("high_first", [False, True])
+def test_ranking_preserves_large_integer_precision(descending, expected, keep, high_first):
+    from visdom.experiments.store import _rank
+
+    values = [(9007199254740992, "low"), (9007199254740993, "high")]
+    if high_first:
+        values.reverse()
+    entries = [(index, value, name) for index, (value, name) in enumerate(values)]
+
+    assert _rank(entries, descending, keep)[0][2] == expected
