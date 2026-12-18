@@ -5045,10 +5045,14 @@ class Visdom(object):
                            `'probability density'`
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+        X = np.atleast_1d(np.squeeze(np.ma.asarray(X)))
+        Y = np.atleast_1d(np.squeeze(np.ma.asarray(Y)))
         assert X.ndim == 1 and Y.ndim == 1, "X and Y should be one-dimensional"
         assert len(X) == len(Y), "X and Y should have the same length"
+
+        mask = np.ma.getmaskarray(X) | np.ma.getmaskarray(Y)
+        X = np.asarray(X)[~mask]
+        Y = np.asarray(Y)[~mask]
 
         opts = {} if opts is None else opts
         opts["colormap"] = opts.get("colormap", "Viridis")
