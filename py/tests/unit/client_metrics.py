@@ -678,6 +678,102 @@ def test_public_curves_reject_fully_masked_object_labels(capture_send, method):
         )
 
 
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 0.5, 1.0], [0.0, 1.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.5, 1 / 3]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_flatten_partially_masked_nested_scores(
+    capture_send, method, expected_x, expected_y
+):
+    score = np.ma.array(
+        [np.ma.array([0.1, 0.8], mask=[False, True]), 0.5, 0.9],
+        dtype=object,
+        mask=[False, False, False],
+    )
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 0, 1],
+            y_score=score,
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    np.testing.assert_allclose(trace["y"], expected_y)
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 0.5, 1.0], [0.0, 1.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.5, 1 / 3]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_flatten_partially_masked_nested_labels(
+    capture_send, method, expected_x, expected_y
+):
+    labels = np.ma.array(
+        [np.ma.array([0, 1], mask=[False, True]), 0, 1],
+        dtype=object,
+        mask=[False, False, False],
+    )
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=labels,
+            y_score=[0.1, 0.9, 0.5, 0.8],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    np.testing.assert_allclose(trace["y"], expected_y)
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_preserve_outer_mask_for_nested_slot(capture_send, method):
+    labels = np.ma.array(
+        [np.array([0, 1]), 0, 1], dtype=object, mask=[True, False, False]
+    )
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=labels,
+            y_score=[0.1, 0.2, 0.9],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_combine_outer_and_nested_masks(capture_send, method):
+    score = np.ma.array(
+        [np.ma.array([0.1, 0.8], mask=[False, True]), 0.5, 0.9],
+        dtype=object,
+        mask=[False, True, False],
+    )
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 0, 1],
+            y_score=score,
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+
+
 def test_pr_curve_uses_one_prepared_snapshot_for_curve_and_baseline(capture_send):
     import visdom
 

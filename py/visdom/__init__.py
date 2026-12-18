@@ -843,8 +843,10 @@ def _flatten_curve_values(value):
                 for item in value.ravel()
             ]
         flattened = []
-        for item in value.ravel():
-            if np.ma.is_masked(item):
+        data = np.ma.getdata(value).ravel()
+        outer_mask = np.ma.getmaskarray(value).ravel()
+        for item, is_masked in zip(data, outer_mask):
+            if is_masked:
                 flattened.append(np.ma.masked)
             else:
                 flattened.extend(_flatten_curve_values(item))
