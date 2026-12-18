@@ -3411,6 +3411,7 @@ class Visdom(object):
         - `opts.score_threshold`: hide boxes scoring below it (`number`; needs `scores`)
         - `opts.colors`: box colors, `3` or `Nx3` ints in [0, 255] (`np.array`; default = one color per label)
         - `opts.line_width`: box outline width in pixels (`integer`; default = `2`)
+        - `opts.font_size`: label text size in pixels (`integer`; default = scaled to the image, at least `10`)
         - `opts.caption`:  caption below the image (`string`; optional)
         - `opts.jpgquality`: JPEG quality (`number` in (0, 100]; default = PNG)
         - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
@@ -3528,9 +3529,24 @@ class Visdom(object):
         ):
             raise ValueError("line_width must be a positive integer")
         line_width = int(min(line_width, max(H, W)))
+        font_size = opts.get("font_size", max(10, round(min(H, W) / 32)))
+        if (
+            not isinstance(font_size, numbers.Integral)
+            or isinstance(font_size, bool)
+            or font_size < 1
+        ):
+            raise ValueError("font_size must be a positive integer")
+        font_size = int(min(font_size, max(H, W)))
 
         draw = ImageDraw.Draw(im)
-        font = ImageFont.load_default()
+        try:
+            font = ImageFont.load_default(size=font_size)
+        except (TypeError, ImportError):  # Pillow < 10.1 or no FreeType
+            font = ImageFont.load_default()
+        # one tag height for every label, from the font's cap and descender
+        _, top, _, bottom = draw.textbbox((0, 0), "Ag", font=font)
+        pad = max(1, (bottom - top) // 5)
+        th = bottom - top + 2 * pad
         for i in np.flatnonzero(keep):
             x1, y1, x2, y2 = boxes[i]
             if x2 < 0 or y2 < 0 or x1 > W - 1 or y1 > H - 1:
@@ -3548,14 +3564,16 @@ class Visdom(object):
             if not parts:
                 continue
             text = " ".join(parts)
-            left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-            tw, th = right - left + 2, bottom - top + 2
+            left, _, right, _ = draw.textbbox((0, 0), text, font=font)
+            tw = right - left + 2 * pad
             ty = y1 - th if y1 >= th else y1
             tx = max(min(x1, W - tw), 0)
             draw.rectangle([tx, ty, tx + tw - 1, ty + th - 1], fill=color)
             luma = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
             text_color = (0, 0, 0) if luma > 150 else (255, 255, 255)
-            draw.text((tx + 1 - left, ty + 1 - top), text, fill=text_color, font=font)
+            draw.text(
+                (tx + pad - left, ty + pad - top), text, fill=text_color, font=font
+            )
 
         buf = BytesIO()
         image_type = "png"

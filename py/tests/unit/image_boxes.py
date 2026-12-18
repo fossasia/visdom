@@ -275,6 +275,53 @@ def test_huge_xywh_size_is_clipped_not_an_error(capture_send):
     assert pixels[19, 10].tolist() == RED
 
 
+def tag_height(pixels, x=5):
+    """Rows above the box (top at y=200) that the tag colored at column x."""
+    return int(pixels[:200, x].any(axis=1).sum())
+
+
+def test_label_text_grows_with_the_image(capture_send):
+    def height(size):
+        img = np.zeros((3, size, size), dtype=np.uint8)
+        pixels = draw(capture_send, img, [[5, 200, size - 5, size - 5]], labels=["Ag"])
+        return tag_height(pixels)
+
+    assert height(320) < height(960)
+
+
+def test_font_size_sets_the_label_size(capture_send):
+    img = np.zeros((3, 400, 400), dtype=np.uint8)
+
+    def height(font_size):
+        pixels = draw(
+            capture_send,
+            img,
+            [[5, 200, 395, 395]],
+            labels=["Ag"],
+            opts=dict(font_size=font_size),
+        )
+        return tag_height(pixels)
+
+    assert height(10) < height(20) < height(40)
+
+
+def test_falls_back_to_the_fixed_font_on_old_pillow(capture_send, monkeypatch):
+    """Pillow < 10.1 has no size argument; labels still render."""
+    from PIL import ImageFont
+
+    real = ImageFont.load_default
+
+    def old_load_default(**kwargs):
+        if kwargs:
+            raise TypeError("load_default() got an unexpected keyword argument")
+        return real()
+
+    monkeypatch.setattr(ImageFont, "load_default", old_load_default)
+    plain = draw(capture_send, black(40, 40), [[5, 20, 35, 35]])
+    tagged = draw(capture_send, black(40, 40), [[5, 20, 35, 35]], labels=["cat"])
+    assert tagged[:20].any() and not plain[:20].any()
+
+
 @pytest.mark.parametrize(
     "img, boxes, kwargs, message",
     [
@@ -304,6 +351,9 @@ def test_huge_xywh_size_is_clipped_not_an_error(capture_send):
         (black(), [[1, 1, 2, 3]], {"opts": {"line_width": 0}}, "line_width"),
         (black(), [[1, 1, 2, 3]], {"opts": {"line_width": 1.5}}, "line_width"),
         (black(), [[1, 1, 2, 3]], {"opts": {"line_width": True}}, "line_width"),
+        (black(), [[1, 1, 2, 3]], {"opts": {"font_size": 0}}, "font_size"),
+        (black(), [[1, 1, 2, 3]], {"opts": {"font_size": 12.5}}, "font_size"),
+        (black(), [[1, 1, 2, 3]], {"opts": {"font_size": True}}, "font_size"),
         (np.zeros((2, 5, 5), np.uint8), [], {}, "C in (1, 3, 4)"),
         (np.zeros((3, 3, 5, 5), np.uint8), [], {}, "C in (1, 3, 4)"),
         (np.zeros((3, 0, 5), np.uint8), [], {}, "must not be empty"),

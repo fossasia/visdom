@@ -956,6 +956,7 @@ The following `opts` are supported:
 - `score_threshold`: hide boxes whose score is below it (`number`; needs `scores`)
 - `colors`: box colors as ints in `[0, 255]`, one `3` color for all boxes or `Nx3` per box (`np.array`; default = one color per label)
 - `line_width`: box outline width in pixels (`integer`; default = `2`)
+- `font_size`: label text size in pixels (`integer`; default = scaled to the image, at least `10`)
 - `caption`: caption for the image pane
 - `jpgquality`: JPG quality (`number` 0-100). If set, the result is encoded as JPEG. Otherwise PNG.
 - `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Ignored when `jpgquality` selects JPEG.
