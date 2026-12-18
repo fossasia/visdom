@@ -1486,7 +1486,9 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
         ("scatter", {}, None),
         ("scatter", {"markersize": 10}, ["markersize"]),
         ("scatter", {"mode": "text", "markersize": 3}, ["mode", "markersize"]),
+        ("scatter", {"mode": "text", "markers": False}, ["mode"]),
         ("line", {"markers": True}, None),
+        ("line", {"mode": "markers"}, None),
         ("line", {"markersize": 3}, ["markersize"]),
     ],
 )

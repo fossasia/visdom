@@ -180,11 +180,26 @@ class UpdateHandler(BaseHandler):
             and trace.get("text") is None
             and "text" in new.split("+")
         ):
-            if not isinstance(current, str) or current in ("", "none"):
+            shown = current
+            if current is None:
+                shown = UpdateHandler.default_mode(trace)
+            if not isinstance(shown, str) or shown in ("", "none"):
                 return new
-            if "text" not in current.split("+"):
-                return current + "+text"
+            if "text" not in shown.split("+"):
+                return shown + "+text"
         return current
+
+    @staticmethod
+    def default_mode(trace):
+        """The mode Plotly draws a trace in when it has none of its own."""
+        if trace.get("type") == "scatter3d":
+            return "lines+markers"
+        if trace.get("type", "scatter") not in ("scatter", "scattergl"):
+            return None
+        # Plotly's scatter defaults: markers too while the trace is short.
+        if trace.get("stackgroup") or UpdateHandler.point_count(trace) >= 20:
+            return "lines"
+        return "lines+markers"
 
     @staticmethod
     def point_props_are_appendable(target, new_trace, args):

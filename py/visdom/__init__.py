@@ -1190,6 +1190,10 @@ def _json_legend_label(label):
     return label
 
 
+class _LineMode(str):
+    """The display mode ``line`` fills in for ``scatter``, not one a caller chose."""
+
+
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
     trapezoid = getattr(np, "trapezoid", None)
@@ -3978,8 +3982,8 @@ class Visdom(object):
             opt
             for opt in ("mode", "markersize")
             if opts.get(opt) is not None
-            # ``line`` always fills in a mode, derived from ``opts.markers``.
-            and not (opt == "mode" and "markers" in opts)
+            # ``line`` always fills in a mode, which the caller did not choose.
+            and not isinstance(opts[opt], _LineMode)
         ]
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
@@ -4298,7 +4302,7 @@ class Visdom(object):
                 stacklevel=2,
             )
             opts["fillarea"] = False
-        opts["mode"] = "lines+markers" if opts.get("markers") else "lines"
+        opts["mode"] = _LineMode("lines+markers" if opts.get("markers") else "lines")
 
         _title2str(opts)
         _assert_opts(opts)

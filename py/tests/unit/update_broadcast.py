@@ -1339,7 +1339,8 @@ def test_rolling_limit_keeps_appended_labels_and_sizes_aligned():
     [
         ("markers", "markers+text", [], "markers+text"),
         ("lines", "markers+text", [], "lines+text"),
-        (None, "markers+text", [], "markers+text"),
+        # Plotly draws a short trace with no mode as lines and markers
+        (None, "markers+text", [], "lines+markers+text"),
         ("markers", "text", ["mode"], "text"),
         ("markers+text", "markers", [], "markers+text"),
         ("markers", "lines", [], "markers"),
@@ -1353,6 +1354,28 @@ def test_first_labels_update_the_display_mode(
     args = labelled_args(text=["c", "d"], append=append, explicit_opts=explicit)
     args["data"][0]["mode"] = sent
     assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == expected
+
+
+@pytest.mark.parametrize(
+    "trace_type, n_points, expected",
+    [
+        ("scatter", 2, "lines+markers+text"),
+        ("scatter", 25, "lines+text"),
+        ("scatter3d", 25, "lines+markers+text"),
+    ],
+)
+def test_first_labels_keep_the_mode_plotly_drew_without_one(
+    trace_type, n_points, expected
+):
+    pane = plot_pane(trace_type=trace_type, n_points=n_points)
+    pane["content"]["data"][0].pop("mode", None)
+    args = labelled_args(text=["c", "d"], append=False)
+    args["data"][0]["mode"] = "markers+text"
+    if trace_type == "scatter3d":
+        args["data"][0]["type"] = "scatter3d"
+        args["data"][0]["z"] = [1.0, 2.0]
     pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
     assert pane["content"]["data"][0]["mode"] == expected
 
