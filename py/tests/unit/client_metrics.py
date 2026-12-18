@@ -393,6 +393,55 @@ def test_public_curves_drop_masked_scalar_from_score_list(
     ],
     ids=["roc", "pr"],
 )
+def test_public_curves_sort_finite_complex_scores(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 1],
+            y_score=[0.1 + 0j, np.ma.masked, 0.9 + 0j],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize(
+    "nested_score",
+    [
+        [[0.1, np.ma.masked], [0.5, 0.9]],
+        ((0.1, np.ma.masked), (0.5, 0.9)),
+    ],
+    ids=["nested-list", "nested-tuple"],
+)
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 0.5, 1.0], [0.0, 1.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.5, 1 / 3]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_filter_nested_masked_scores(
+    capture_send, nested_score, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(y_true=[0, 1, 0, 1], y_score=nested_score)
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    np.testing.assert_allclose(trace["y"], expected_y)
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
 def test_public_curves_drop_masked_scalars_from_object_arrays(
     capture_send, method, expected_x, expected_y
 ):

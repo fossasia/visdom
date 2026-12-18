@@ -818,9 +818,17 @@ def pytorch_wrap(f=None, *, preserve_lists=False):
     return decorate(f) if f is not None else decorate
 
 
+def _contains_masked_value(value):
+    if np.ma.is_masked(value):
+        return True
+    return isinstance(value, (list, tuple)) and any(
+        _contains_masked_value(item) for item in value
+    )
+
+
 def _ravel_curve_input(value, preserve_labels=False):
     if isinstance(value, (list, tuple)) and (
-        preserve_labels or any(np.ma.is_masked(item) for item in value)
+        preserve_labels or _contains_masked_value(value)
     ):
         value = np.array(value, dtype=object)
     return np.ravel(value)
@@ -893,6 +901,10 @@ def _prepare_binary_clf_inputs(y_true, y_score):
             scores_are_finite = False
     if not scores_are_finite:
         raise ValueError("y_score should only contain finite values")
+    if y_score.dtype.kind == "O" and all(
+        isinstance(value, (complex, np.complexfloating)) for value in y_score
+    ):
+        y_score = np.asarray(y_score.tolist(), dtype=complex)
     if any(_is_missing(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
     if any(_is_infinite_label(value) for value in y_true):
