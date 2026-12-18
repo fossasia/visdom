@@ -1205,14 +1205,63 @@ def _average_precision(precision, recall):
     return float(np.sum(np.diff(recall) * precision[1:]))
 
 
+_CATEGORY_AGGREGATES = (
+    "total",
+    "sum",
+    "mean",
+    "min",
+    "max",
+    "geometric mean",
+    "median",
+)
+
+
+def _category_score(key, line):
+    """The value Plotly sorts a category by for ``categoryorder`` ``key``.
+
+    Plotly skips a cell that is not a finite number, which is what a NaN or
+    an infinity arrives as, and averages over the cells it kept. The values
+    are combined one at a time in Plotly's order, so that ties fall alike.
+    ``None`` stands for a score Plotly cannot compare, such as for a line with
+    no number in it.
+    """
+    values = [
+        float(v)
+        for v in line
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    ]
+    if not values:
+        return None
+    if key in ("min", "max"):
+        return reduce(min if key == "min" else max, values)
+    count = len(values)
+    if key == "geometric mean":
+        product = reduce(lambda a, b: a * b, values)
+        # Math.pow gives NaN for a root of a negative number
+        if product < 0 and count > 1:
+            return None
+        return product ** (1 / count)
+    if key == "median":
+        # d3.median: the 0.5 quantile of the sorted values
+        values.sort()
+        at = (count - 1) * 0.5
+        low = math.floor(at)
+        fraction = at - low
+        if not fraction:
+            return values[low]
+        return values[low] + fraction * (values[low + 1] - values[low])
+    total = reduce(lambda a, b: a + b, values)
+    return total / count if key == "mean" else total
+
+
 def _category_positions(axis, labels, lines):
     """Where an annotation for each of ``labels`` goes on a heatmap axis.
 
     ``lines`` holds the cell values at each label. A category axis takes
     positions, counted in the order Plotly displays the categories; any other
-    axis takes the labels themselves. So do the orders not worked out here
-    (``median``, ``geometric mean``), where Plotly looks the label up, which
-    it can do for any label that does not read as a number.
+    axis takes the labels themselves. So does an order by value that has no
+    value to go by, where Plotly looks the label up, which it can do for any
+    label that does not read as a number.
     """
     if axis.get("type") != "category":
         return labels
@@ -1232,10 +1281,11 @@ def _category_positions(axis, labels, lines):
         shown = list(dict.fromkeys(names + labels))
     elif key == "category":
         shown = sorted(labels, reverse=descending)
-    elif key in ("total", "sum", "mean", "min", "max"):
-        # One addition at a time, as Plotly does, so that ties fall alike.
-        fold = {"min": min, "max": max}.get(key, lambda a, b: a + b)
-        score = {n: reduce(fold, line) for n, line in zip(labels, lines)}
+    elif key in _CATEGORY_AGGREGATES:
+        score = {n: _category_score(key, line) for n, line in zip(labels, lines)}
+        if None in score.values():
+            return labels
+        # sorted() keeps ties in trace order either way, as Plotly's sort does.
         shown = sorted(labels, key=score.get, reverse=descending)
     elif key:
         return labels

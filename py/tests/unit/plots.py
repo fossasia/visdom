@@ -1541,8 +1541,10 @@ def test_confusion_matrix_leaves_the_type_of_a_ranged_x_axis_to_plotly(capture_s
         ({"categoryorder": "total ascending"}, [1, 0, 2]),
         ({"categoryorder": "max descending"}, [1, 2, 0]),
         ({"categoryorder": "trace"}, [0, 1, 2]),
-        # left for Plotly to look up
-        ({"categoryorder": "median ascending"}, ["A", "B", "C"]),
+        ({"categoryorder": "median ascending"}, [2, 1, 0]),
+        # B and C tie at 0 and keep their trace order
+        ({"categoryorder": "geometric mean ascending"}, [2, 0, 1]),
+        ({"categoryorder": "geometric mean descending"}, [0, 1, 2]),
     ],
 )
 def test_confusion_matrix_annotations_follow_the_category_order(
@@ -1557,6 +1559,36 @@ def test_confusion_matrix_annotations_follow_the_category_order(
         notes = sent["payload"]["layout"]["annotations"]
         along = notes[:3] if name == "xaxis" else notes[::3]
         assert [note[name[0]] for note in along] == expected
+
+
+@pytest.mark.parametrize(
+    "order, expected",
+    [
+        # Plotly skips the missing cell: A totals 6 and B 5, but B's mean is 5
+        ("total ascending", [1, 0]),
+        ("mean ascending", [0, 1]),
+        ("min descending", [1, 0]),
+        ("median descending", [1, 0]),
+    ],
+)
+def test_confusion_matrix_order_skips_missing_cells(capture_send, order, expected):
+    cm = np.array([[3, 5], [3, np.nan]])
+    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryorder": order}}}}
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=cm, labels=["A", "B"], opts=opts)
+    )
+    notes = sent["payload"]["layout"]["annotations"]
+    assert [note["x"] for note in notes[:2]] == expected
+
+
+def test_confusion_matrix_leaves_an_unscored_category_to_plotly(capture_send):
+    cm = np.array([[3, np.nan], [3, np.nan]])
+    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryorder": "sum ascending"}}}}
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=cm, labels=["A", "B"], opts=opts)
+    )
+    notes = sent["payload"]["layout"]["annotations"]
+    assert [note["x"] for note in notes[:2]] == ["A", "B"]
 
 
 def test_confusion_matrix_annotations_follow_numeric_categories(capture_send):
