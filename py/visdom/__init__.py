@@ -755,9 +755,9 @@ def _resolve_torch_types():
     return tuple(kind for kind in kinds if isinstance(kind, type))
 
 
-def _to_numpy(a):
+def _to_numpy(a, preserve_lists=False):
     if isinstance(a, list):
-        return np.array(a)
+        return a if preserve_lists else np.array(a)
     # one isinstance against the whole tuple rather than a Python loop: this
     # runs per argument of every plot call, and with no torch imported and
     # nothing registered in torch_types it is a single dict lookup.
@@ -802,20 +802,100 @@ def _plain_scalar(value, what):
     return number
 
 
-def pytorch_wrap(f):
-    @wraps(f)
-    def wrapped_f(*args, **kwargs):
-        args = (_to_numpy(arg) for arg in args)
-        kwargs = {k: _to_numpy(v) for (k, v) in kwargs.items()}
-        return f(*args, **kwargs)
+def pytorch_wrap(f=None, *, preserve_lists=False):
+    def decorate(f):
+        @wraps(f)
+        def wrapped_f(*args, **kwargs):
+            args = (_to_numpy(arg, preserve_lists=preserve_lists) for arg in args)
+            kwargs = {
+                k: _to_numpy(v, preserve_lists=preserve_lists)
+                for (k, v) in kwargs.items()
+            }
+            return f(*args, **kwargs)
 
-    return wrapped_f
+        return wrapped_f
+
+    return decorate(f) if f is not None else decorate
 
 
-def _binary_clf_curve(y_true, y_score, pos_label=1):
-    """Compute true/false positives per distinct score threshold."""
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+def _contains_masked_value(value):
+    if np.ma.is_masked(value):
+        return True
+    return isinstance(value, (list, tuple)) and any(
+        _contains_masked_value(item) for item in value
+    )
+
+
+def _flatten_curve_values(value):
+    if isinstance(value, np.ma.MaskedArray):
+        if value.dtype.kind != "O":
+            return [
+                np.ma.masked if np.ma.is_masked(item) else item
+                for item in value.ravel()
+            ]
+        flattened = []
+        data = np.ma.getdata(value).ravel()
+        outer_mask = np.ma.getmaskarray(value).ravel()
+        for item, is_masked in zip(data, outer_mask):
+            if is_masked:
+                flattened.append(np.ma.masked)
+            else:
+                flattened.extend(_flatten_curve_values(item))
+        return flattened
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind != "O":
+            return list(value.ravel())
+        flattened = []
+        for item in value.ravel():
+            flattened.extend(_flatten_curve_values(item))
+        return flattened
+    if isinstance(value, (list, tuple)):
+        flattened = []
+        for item in value:
+            flattened.extend(_flatten_curve_values(item))
+        return flattened
+    return [value]
+
+
+def _ravel_curve_input(value, preserve_labels=False):
+    should_flatten = isinstance(value, (list, tuple)) and (
+        preserve_labels
+        or _contains_masked_value(value)
+        or any(isinstance(item, (list, tuple, np.ndarray)) for item in value)
+    )
+    should_flatten |= (
+        isinstance(value, np.ndarray)
+        and value.dtype.kind == "O"
+    )
+    if should_flatten:
+        value = np.array(_flatten_curve_values(value), dtype=object)
+    return np.ravel(value)
+
+
+def _masked_element_mask(values):
+    mask = np.ma.getmaskarray(values).copy()
+    if values.dtype.kind == "O":
+        mask |= np.array(
+            [np.ma.is_masked(value) for value in values], dtype=bool
+        )
+    return mask
+
+
+def _is_finite_score(value):
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if not isinstance(value, numbers.Number):
+        return False
+    try:
+        return bool(np.isfinite(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _prepare_binary_clf_inputs(y_true, y_score):
+    """Validate and align binary-classification labels and scores."""
+    y_true = np.ma.asarray(y_true)
+    y_score = np.ma.asarray(y_score)
 
     if y_true.ndim != 1:
         raise ValueError("y_true should have 1 dim")
@@ -823,12 +903,38 @@ def _binary_clf_curve(y_true, y_score, pos_label=1):
         raise ValueError("y_score should have 1 dim")
     if y_true.shape[0] != y_score.shape[0]:
         raise ValueError("y_true and y_score should match")
+    mask = _masked_element_mask(y_true) | _masked_element_mask(y_score)
+    y_true = np.asarray(y_true)[~mask]
+    y_score = np.asarray(y_score)[~mask]
+
     if y_true.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
-    if not np.all(np.isfinite(y_score)):
+    if y_score.dtype.kind == "O":
+        scores_are_finite = all(_is_finite_score(value) for value in y_score)
+    else:
+        try:
+            scores_are_finite = bool(np.all(np.isfinite(y_score)))
+        except (TypeError, ValueError):
+            scores_are_finite = False
+    if not scores_are_finite:
         raise ValueError("y_score should only contain finite values")
+    if any(_is_missing(value) for value in y_true):
+        raise ValueError("y_true should only contain finite values")
+    if any(
+        isinstance(value, numbers.Real) and not math.isfinite(value)
+        for value in y_true
+    ):
+        raise ValueError("y_true should only contain finite values")
 
-    y_true = y_true == pos_label
+    return y_true, y_score
+
+
+def _binary_clf_curve(y_true, y_score, pos_label=1, prepared=False):
+    """Compute true/false positives per distinct score threshold."""
+    if not prepared:
+        y_true, y_score = _prepare_binary_clf_inputs(y_true, y_score)
+
+    y_true = np.array([_same_label(value, pos_label) for value in y_true])
     desc_score_indices = np.argsort(y_score, kind="mergesort")[::-1]
     y_score = y_score[desc_score_indices]
     y_true = y_true[desc_score_indices]
@@ -856,9 +962,14 @@ def _compute_roc_curve(y_true, y_score, pos_label=1):
     return fpr, tpr
 
 
-def _compute_pr_curve(y_true, y_score, pos_label=1):
+def _compute_pr_curve(y_true, y_score, pos_label=1, prepared=False):
     """Compute precision-recall curve from raw labels and scores."""
-    fps, tps = _binary_clf_curve(y_true=y_true, y_score=y_score, pos_label=pos_label)
+    fps, tps = _binary_clf_curve(
+        y_true=y_true,
+        y_score=y_score,
+        pos_label=pos_label,
+        prepared=prepared,
+    )
     pos_total = float(tps[-1])
     if pos_total <= 0:
         raise ValueError("y_true has no positive samples")
@@ -4314,7 +4425,7 @@ class Visdom(object):
             X=linedata, Y=labels, opts=opts, win=win, env=env, update=update, name=name
         )
 
-    @pytorch_wrap
+    @pytorch_wrap(preserve_lists=True)
     def roc_curve(
         self,
         y_true=None,
@@ -4354,9 +4465,11 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            y_true = _ravel_curve_input(y_true, preserve_labels=True)
+            y_score = _ravel_curve_input(y_score)
             fpr, tpr = _compute_roc_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=y_true,
+                y_score=y_score,
                 pos_label=pos_label,
             )
         else:
@@ -4403,7 +4516,7 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
+    @pytorch_wrap(preserve_lists=True)
     def pr_curve(
         self,
         y_true=None,
@@ -4448,10 +4561,14 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            y_true = _ravel_curve_input(y_true, preserve_labels=True)
+            y_score = _ravel_curve_input(y_score)
+            y_true, y_score = _prepare_binary_clf_inputs(y_true, y_score)
             precision, recall = _compute_pr_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=y_true,
+                y_score=y_score,
                 pos_label=pos_label,
+                prepared=True,
             )
         else:
             if precision is None or recall is None:
@@ -4466,8 +4583,9 @@ class Visdom(object):
         auc = _average_precision(precision, recall)
 
         if has_raw:
-            y_true_arr = np.ravel(np.asarray(y_true))
-            positive_rate = float(np.mean(y_true_arr == pos_label))
+            positive_rate = float(
+                np.mean([_same_label(value, pos_label) for value in y_true])
+            )
         else:
             # Precision/recall alone don't preserve class counts, so
             # prevalence can't be recovered from them.
