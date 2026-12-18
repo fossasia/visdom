@@ -30,6 +30,7 @@ from components.image import (
     image_slider_sync,
     image_compare_basic,
     image_heatmap_basic,
+    image_boxes_basic,
 )
 from components.plot_scatter import (
     plot_scatter_basic,
@@ -162,6 +163,7 @@ def run_demo(viz, env, args):
     image_grid(viz, env, args)
     image_slider_sync(viz, env, args)
     image_heatmap_basic(viz, env, args)
+    image_boxes_basic(viz, env, args)
 
     # ========== #
     # line plots #

@@ -54,6 +54,7 @@ NON_GRAPH_METHODS = frozenset(
         "audio",
         "html_table",
         "image",
+        "image_boxes",
         "image_heatmap",
         "image_select",
         "images",

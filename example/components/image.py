@@ -51,6 +51,20 @@ def image_heatmap_basic(viz, env, args):
     )
 
 
+def image_boxes_basic(viz, env, args):
+    ys, xs = np.mgrid[0:240, 0:320]
+    img = np.stack([xs / 320, ys / 240, np.full_like(xs, 0.6, dtype=float)])
+    boxes = np.array([[20, 30, 140, 200], [160, 60, 300, 180], [200, 10, 260, 50]])
+    return viz.image_boxes(
+        img,
+        boxes,
+        labels=["cat", "dog", "cat"],
+        scores=[0.92, 0.81, 0.12],
+        opts={"title": "Bounding boxes", "score_threshold": 0.3},
+        env=env,
+    )
+
+
 def image_callback(viz, env, args):
     img_callback_win = image_basic(viz, env, args)
     img_coord_text = viz.text("Coords: ", env=env)

@@ -947,6 +947,7 @@ _PROXIED = frozenset(
         "hparams",
         "html_table",
         "image",
+        "image_boxes",
         "image_heatmap",
         "image_select",
         "images",
