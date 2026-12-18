@@ -868,10 +868,7 @@ def _ravel_curve_input(value, preserve_labels=False):
         or any(isinstance(item, (list, tuple, np.ndarray)) for item in value)
         or bool(torch_types and any(isinstance(item, torch_types) for item in value))
     )
-    should_flatten |= (
-        isinstance(value, np.ndarray)
-        and value.dtype.kind == "O"
-    )
+    should_flatten |= isinstance(value, np.ndarray) and value.dtype.kind == "O"
     if should_flatten:
         value = np.array(_flatten_curve_values(value), dtype=object)
     return np.ravel(value)
@@ -880,9 +877,7 @@ def _ravel_curve_input(value, preserve_labels=False):
 def _masked_element_mask(values):
     mask = np.ma.getmaskarray(values).copy()
     if values.dtype.kind == "O":
-        mask |= np.array(
-            [np.ma.is_masked(value) for value in values], dtype=bool
-        )
+        mask |= np.array([np.ma.is_masked(value) for value in values], dtype=bool)
     return mask
 
 
