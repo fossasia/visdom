@@ -1744,7 +1744,46 @@ is the case.
 
 ### Experiments
 
-Attach experiment metadata — hyper-parameters, metric observations and tags — to an environment, then search and compare runs across your server. Metadata is stored under the environment's `experiment` key and persisted through the server's data store, so a server started without a persistence path (`env_path=None`) has nothing to store, search or compare. Each function returns the server's reply decoded as a dict.
+Attach experiment metadata — hyper-parameters, metric observations and tags — to an environment, then search and compare runs across your server. Metadata is stored under the environment's `experiment` key and persisted through the server's data store, so a server started without a persistence path (`env_path=None`) has nothing to store, search or compare. The Visdom client methods documented here return the server's reply decoded as a dict; `ExperimentStore.import_experiment()` is a storage API and returns an `Experiment` object.
+
+#### Importing a historical experiment
+
+Python applications can import a saved run directly through
+`ExperimentStore.import_experiment()`. Pass a parsed dictionary in the same
+format returned by `Experiment.to_dict()` (or a JSON object with that shape):
+`env_id`, `status` and `created_at` are required; `name`, `description`,
+`finished_at`, `params`, `metrics` and `tags` are optional. Parameters and
+metrics use lists of objects with `key` and `value` fields; each metric also
+requires a `timestamp` and may include a `step`. Parameter `dtype` values are
+optional and inferred only when omitted; explicit values can be `bool`, `int`,
+`float` or `str`. Tags use a list of `key`/`value` objects.
+
+```python
+import json
+
+from visdom.data_model import JSONStore
+from visdom.experiments import ExperimentStore
+
+experiments = ExperimentStore(JSONStore("./visdom-data"))
+with open("run.json", encoding="utf-8") as source:
+    experiments.import_experiment(json.load(source))
+```
+
+From the repository root, run the example with:
+
+```bash
+PYTHONPATH=py python example/import_experiment.py run.json --env-path ./visdom-data
+```
+
+An import is refused with `ExperimentExistsError` if that environment already
+contains an `experiment` key. Pass `overwrite=True` to replace its experiment
+metadata; the environment's visualization windows are preserved. The method
+returns the imported `Experiment`. Concurrent imports of an environment are
+serialized within one process when stores use the same resolved data directory;
+synchronization does not extend across processes. Each import accepts at most
+100,000 metric observations to bound the memory used to build and serialize a
+historical run. Environment ids must be usable as portable filenames, including
+on Windows.
 
 #### vis.experiment
 

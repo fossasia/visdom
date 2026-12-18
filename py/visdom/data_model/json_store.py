@@ -16,7 +16,12 @@ import os
 import re
 import threading
 
-from visdom.data_model.base import DataStore, read_json_file, UNREADABLE_JSON
+from visdom.data_model.base import (
+    DataStore,
+    EnvReadResult,
+    read_json_file,
+    UNREADABLE_JSON,
+)
 from visdom.server.defaults import LAYOUT_FILE, UNDO_DIRNAME
 from visdom.utils.server_utils import escape_eid, LazyEnvData
 from visdom.utils.shared_utils import copy_json_data, ensure_dir_exists, NanSafeEncoder
@@ -347,18 +352,31 @@ class JSONStore(DataStore):
         env instead of every window, and holding the windows of every env ever
         read is exactly the memory :meth:`load_experiment` exists to avoid.
         """
+        return self.load_env_checked(eid).env
+
+    def load_env_checked(self, eid):
+        """Return environment, existence, and readability for safe writes.
+
+        An empty object is a valid empty environment. A nonempty document must
+        carry both canonical environment fields; malformed or incomplete files
+        are unreadable. A missing file is a readable absence.
+        """
         if self.env_path is None:
-            return {}
+            return EnvReadResult({}, False, True)
         path = self._resolve_existing(eid)
         if path is None:
-            return {}
+            return EnvReadResult({}, False, True)
         data = read_json_file(path, default=None)
-        if not (isinstance(data, dict) and "jsons" in data and "reload" in data):
-            return {}
+        if not isinstance(data, dict):
+            return EnvReadResult({}, True, False)
+        if not data:
+            return EnvReadResult({}, True, True)
+        if "jsons" not in data or "reload" not in data:
+            return EnvReadResult({}, True, False)
         env = {"jsons": data.get("jsons", {}), "reload": data.get("reload", {})}
         if "experiment" in data:
             env["experiment"] = data["experiment"]
-        return env
+        return EnvReadResult(env, True, True)
 
     def _forget_meta(self, path):
         """Drop ``path``'s cached metadata, if any."""
