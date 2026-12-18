@@ -553,6 +553,88 @@ def test_public_curves_flatten_ndarray_rows(
     ],
     ids=["roc", "pr"],
 )
+def test_public_curves_accept_valid_object_ndarrays(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=np.array([0, 1], dtype=object),
+            y_score=np.array([0.1, 0.9], dtype=object),
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_nested_object_array_labels(capture_send, method):
+    with pytest.raises(ValueError, match="y_true and y_score should match"):
+        capture_send(
+            lambda v: getattr(v, method)(
+                y_true=np.array([[0, 1], 1, 0, 1], dtype=object),
+                y_score=[0.1, 0.2, 0.3, 0.4],
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 0.0, 0.5, 1.0], [0.0, 0.5, 1.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 0.5, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 2 / 3, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_flatten_nested_object_array_scores(
+    capture_send, method, expected_x, expected_y
+):
+    score = np.array([np.array([0.1, 0.9]), np.array([0.5, 0.8])], dtype=object)
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 0, 1],
+            y_score=score,
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    np.testing.assert_allclose(trace["y"], expected_y)
+
+
+def test_pr_curve_uses_one_prepared_snapshot_for_curve_and_baseline(capture_send):
+    import visdom
+
+    original_prepare = visdom._prepare_binary_clf_inputs
+    calls = []
+
+    def prepare_and_mutate(y_true, y_score):
+        prepared = original_prepare(y_true, y_score)
+        calls.append(prepared)
+        y_true[:] = 1
+        y_score[:] = 0
+        return prepared
+
+    with patch.object(
+        visdom, "_prepare_binary_clf_inputs", side_effect=prepare_and_mutate
+    ):
+        sent = capture_send(
+            lambda v: v.pr_curve(y_true=[0, 1, 0, 1], y_score=[0.1, 0.9, 0.2, 0.8])
+        )
+
+    assert len(calls) == 1
+    assert sent["payload"]["data"][0]["x"] == [0.0, 0.5, 1.0, 1.0, 1.0]
+    assert sent["payload"]["data"][0]["y"] == [1.0, 1.0, 1.0, 2 / 3, 0.5]
+    assert sent["payload"]["data"][1]["y"] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
 def test_public_curves_promote_nested_real_scores(
     capture_send, method, expected_x, expected_y
 ):
@@ -567,6 +649,32 @@ def test_public_curves_promote_nested_real_scores(
     assert trace["y"] == expected_y
     if method == "roc_curve":
         assert sent["payload"]["opts"]["title"] == "ROC Curve (AUC=1.0000)"
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["flat", "nested"])
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 0.5, 1.0], [0.0, 1.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.5, 1 / 3]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_preserve_mixed_real_integer_ordering(
+    capture_send, nested, method, expected_x, expected_y
+):
+    scores = [2**53, 2**53 + 1, 0.1]
+    if nested:
+        scores = [[score] for score in scores]
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 0],
+            y_score=scores,
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
 
 
 @pytest.mark.parametrize("integer", [2**53, -(2**53), 2**53 - 1, -(2**53 - 1)])
@@ -602,6 +710,17 @@ def test_public_curves_reject_inexact_complex_integer_scores(
             lambda v: getattr(v, method)(
                 y_true=[0, 1],
                 y_score=[[0.1 + 0j], [integer]],
+            )
+        )
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_complex_integer_conversion_overflow(capture_send, method):
+    with pytest.raises(ValueError, match="compatible numeric values"):
+        capture_send(
+            lambda v: getattr(v, method)(
+                y_true=[0, 1],
+                y_score=[np.clongdouble("0.1"), 10**400],
             )
         )
 
