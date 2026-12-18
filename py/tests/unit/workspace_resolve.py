@@ -650,3 +650,56 @@ def test_forgetting_a_workspace_clears_errors_for_pruned_slugs(gateway, monkeypa
     with pytest.raises(WorkspaceAuthError) as gamma_refused:
         manager.resolve("key-denied", "gamma")
     assert gamma_refused.value.status_code == 403
+
+
+def test_forgetting_unpruned_workspace_keeps_unrelated_unmapped_errors(
+    gateway, monkeypatch
+):
+    monkeypatch.setattr("visdom.server.workspace_manager.MAX_CACHE_ENTRIES", 2)
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    gateway.side_effect = [
+        answer(200, {"workspace_id": "ws-a", "role": "member"}),
+        answer(200, {"workspace_id": "ws-b", "role": "member"}),
+        answer(200, {"workspace_id": "ws-c", "role": "member"}),
+        answer(403, {"detail": "Not a member"}),
+        answer(404, {"detail": "Workspace not found"}),
+    ]
+
+    manager.resolve("key-a", "alpha")
+    manager.resolve("key-b", "beta")
+    manager.resolve("key-c", "gamma")
+
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "alpha")
+    with pytest.raises(WorkspaceAuthError):
+        manager.resolve("key-denied", "missing")
+
+    manager.forget_workspace("ws-b")
+
+    with pytest.raises(WorkspaceAuthError) as alpha_refused:
+        manager.resolve("key-denied", "alpha")
+    assert alpha_refused.value.status_code == 403
+    with pytest.raises(WorkspaceAuthError) as missing_refused:
+        manager.resolve("key-denied", "missing")
+    assert missing_refused.value.status_code == 404
+    assert gateway.call_count == 5
+
+
+def test_repeated_invalidation_during_resolve_returns_valid_result_without_503(gateway):
+    manager = WorkspaceManager(gateway_url="http://gateway:8085")
+    calls = 0
+
+    def post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            manager.forget("alpha")
+        return answer(200, {"workspace_id": "ws-a", "role": "viewer"})
+
+    gateway.side_effect = post
+
+    assert manager.resolve_session("tok-a", "alpha") == ("ws-a", "viewer")
+    assert calls == 2
+
+    assert manager.resolve_session("tok-a", "alpha") == ("ws-a", "viewer")
+    assert calls == 3

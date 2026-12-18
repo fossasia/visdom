@@ -64,7 +64,8 @@ class WorkspaceManager:
         self._full_seq = {}
         self._full_floor = 0
         self._slug_workspaces = {}
-        self._slug_workspaces_pruned = False
+        self._pruned_workspaces = {}
+        self._pruned_workspaces_overflow = False
         self._slug_forgotten = {}
         self._workspace_forgotten = {}
         self._seq = 0
@@ -141,15 +142,14 @@ class WorkspaceManager:
             evicted_slugs = removed_slugs - still_cached_slugs
             for slug in evicted_slugs:
                 self._record_forget(self._slug_forgotten, slug, seq)
-            if evicted_slugs or self._slug_workspaces_pruned:
+            pruned = bool(self._pruned_workspaces.pop(target, False))
+            clear_unmapped = pruned or self._pruned_workspaces_overflow
+            if evicted_slugs or clear_unmapped:
                 self._errors = {
                     key: value
                     for key, value in self._errors.items()
                     if key[2] not in evicted_slugs
-                    and not (
-                        self._slug_workspaces_pruned
-                        and key[2] not in self._slug_workspaces
-                    )
+                    and not (clear_unmapped and key[2] not in self._slug_workspaces)
                 }
             self._full.pop(target, None)
             self._record_full_seq(target, seq)
@@ -174,7 +174,7 @@ class WorkspaceManager:
         return None
 
     def _resolve_cached(self, cache_key, endpoint, headers, workspace_slug):
-        for _attempt in range(2):
+        for attempt in range(2):
             now = time.time()
             found = self._cached(cache_key, now)
             if found is not None:
@@ -194,18 +194,19 @@ class WorkspaceManager:
 
             canonical = canonical_id(workspace_id)
             with self._lock:
-                if self._was_invalidated(workspace_slug, canonical, started):
-                    continue
-                if not self._commit_storage(canonical, storage_full, started):
-                    continue
+                if self._was_invalidated(
+                    workspace_slug, canonical, started
+                ) or not self._commit_storage(canonical, storage_full, started):
+                    if attempt == 0:
+                        continue
+                    return workspace_id, role
                 self._errors.pop(cache_key, None)
                 self._cache = _make_room(self._cache, MAX_CACHE_ENTRIES, now)
                 self._cache[cache_key] = (workspace_id, role, now + self.cache_ttl)
+                self._slug_workspaces.pop(workspace_slug, None)
                 self._slug_workspaces[workspace_slug] = canonical
                 self._prune_slug_workspaces()
                 return workspace_id, role
-
-        raise WorkspaceAuthError(503, UNAVAILABLE)
 
     def _remember_failure(self, cache_key, workspace_slug, exc, now, started):
         with self._lock:
@@ -239,20 +240,27 @@ class WorkspaceManager:
             return True
         return False
 
+    def _record_pruned_workspace(self, workspace_id):
+        self._pruned_workspaces.pop(workspace_id, None)
+        if len(self._pruned_workspaces) >= MAX_CACHE_ENTRIES:
+            oldest = next(iter(self._pruned_workspaces))
+            self._pruned_workspaces.pop(oldest)
+            self._pruned_workspaces_overflow = True
+        self._pruned_workspaces[workspace_id] = True
+
     def _prune_slug_workspaces(self):
-        if len(self._slug_workspaces) < MAX_CACHE_ENTRIES:
+        if len(self._slug_workspaces) <= MAX_CACHE_ENTRIES:
             return
         active_slugs = {key[2] for key in self._cache} | {
             key[2] for key in self._errors
         }
-        kept = {
-            slug: wid
-            for slug, wid in self._slug_workspaces.items()
-            if slug in active_slugs or wid in self._full
-        }
-        if len(kept) < len(self._slug_workspaces):
-            self._slug_workspaces_pruned = True
-        self._slug_workspaces = kept
+        for slug in list(self._slug_workspaces):
+            if len(self._slug_workspaces) <= MAX_CACHE_ENTRIES:
+                break
+            wid = self._slug_workspaces[slug]
+            if slug not in active_slugs and wid not in self._full:
+                self._slug_workspaces.pop(slug)
+                self._record_pruned_workspace(wid)
 
     def storage_refusal(self, workspace_id):
         key = canonical_id(workspace_id)
