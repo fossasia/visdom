@@ -68,7 +68,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 from tornado.simple_httpclient import HTTPTimeoutError
 from tornado.websocket import websocket_connect
 
-from visdom import Visdom, _is_loopback
+from visdom import Visdom, _is_loopback, _is_metrics_append_post
 
 logger = logging.getLogger(__name__)
 
@@ -324,7 +324,11 @@ class _AsyncTransport(object):
             # worked, so a server that is simply down still fails on the first
             # connect instead of costing two connect timeouts. A connection
             # that used to work and just got recycled is worth one retry.
-            if isinstance(e, ssl.SSLError) or not self._connected:
+            if (
+                isinstance(e, ssl.SSLError)
+                or not self._connected
+                or _is_metrics_append_post(url, data)
+            ):
                 raise _as_requests_error(e) from e
             logger.warning("Connection failed, retrying...")
             try:

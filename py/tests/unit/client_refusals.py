@@ -16,11 +16,14 @@ the body, because a refused write has to look the way it does for ``requests``.
 """
 
 import asyncio
+import json
 import logging
 import os
 import threading
 
 import pytest
+import requests
+from tornado.simple_httpclient import HTTPTimeoutError
 
 import visdom
 from visdom import Visdom, _refusal_reason
@@ -187,3 +190,110 @@ def test_the_asyncio_client_listens_to_its_transport(caplog):
         asyncio.run(transport.post("https://visdom.dev/vis/events", "{}"))
 
     assert _warnings(caplog) == [MESSAGE]
+
+
+def _send_client(post_fn, raise_exceptions=False):
+    client = Visdom.__new__(Visdom)
+    session = type(
+        "_FailingSession",
+        (),
+        {"post": staticmethod(post_fn), "close": lambda self: None},
+    )()
+    client._session = session
+    client._session_lock = threading.Lock()
+    client._pid = os.getpid()
+    client._last_post_time = 0
+    client.server = "http://localhost"
+    client.port = 8097
+    client.base_url = ""
+    client.env = "exp"
+    client.env_list = set()
+    client.log_to_filename = None
+    client._on_send = None
+    client.offline = False
+    client.raise_exceptions = raise_exceptions
+    return client
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [requests.ConnectionError("lost"), requests.Timeout("timed out")],
+)
+def test_metrics_append_does_not_retry_on_connection_error(exc):
+    calls = []
+
+    def post(url, data=None, timeout=None):
+        calls.append((url, data))
+        raise exc
+
+    client = _send_client(post, raise_exceptions=False)
+    assert client.log_metrics({"loss": 0.5}, step=1) is False
+    assert len(calls) == 1
+    assert client._session is None
+
+
+def test_metrics_append_does_not_retry_when_raising():
+    calls = []
+
+    def post(url, data=None, timeout=None):
+        calls.append(url)
+        raise requests.Timeout("timed out")
+
+    client = _send_client(post, raise_exceptions=True)
+    with pytest.raises(ConnectionError):
+        client.log_metrics({"loss": 0.5}, step=1)
+    assert len(calls) == 1
+    assert client._session is None
+
+
+def test_experiment_metadata_still_retries_on_connection_error():
+    calls = []
+
+    def post(url, data=None, timeout=None):
+        calls.append(url)
+        if len(calls) == 1:
+            raise requests.ConnectionError("stale keep-alive")
+        return _Response(200, '{"env_id": "exp"}')
+
+    client = _send_client(post, raise_exceptions=True)
+    new_session = type(
+        "_FreshSession",
+        (),
+        {"post": staticmethod(post), "close": lambda self: None},
+    )()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            Visdom,
+            "session",
+            property(lambda self: self._session or new_session),
+        )
+        reply = client.experiment(params={"lr": 0.1})
+    assert reply == {"env_id": "exp"}
+    assert len(calls) == 2
+
+
+def test_async_transport_does_not_retry_metrics_append():
+    calls = []
+    transport = _AsyncTransport("https://visdom.dev", 443)
+    transport._connected = True
+
+    async def fetch(request):
+        calls.append(request.body)
+        if len(calls) == 1 and b'"action": "log"' in request.body:
+            raise HTTPTimeoutError("stale")
+        if b'"action": "metrics"' in request.body:
+            raise HTTPTimeoutError("ambiguous timeout")
+        return _AsyncResponse(200, b'{"env_id": "exp"}')
+
+    transport._fetch = fetch
+
+    metrics_body = json.dumps({"action": "metrics", "metrics": {"loss": 0.5}})
+    with pytest.raises(requests.exceptions.Timeout):
+        asyncio.run(transport.post("https://visdom.dev/experiments/log", metrics_body))
+    assert len(calls) == 1
+
+    calls.clear()
+    log_body = json.dumps({"action": "log", "params": {"lr": 0.1}})
+    reply = asyncio.run(transport.post("https://visdom.dev/experiments/log", log_body))
+    assert reply == '{"env_id": "exp"}'
+    assert len(calls) == 2
