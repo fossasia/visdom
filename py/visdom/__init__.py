@@ -279,6 +279,36 @@ def loadfile(filename):
         return fileobj.read()
 
 
+# A comment, or an <svg> start tag. The tag name may be followed by any
+# whitespace (Inkscape puts each attribute on its own line), by "/" or by ">";
+# quoted attribute values may contain ">".
+_SVG_COMMENT_OR_START_TAG = re.compile(
+    r"<!--.*?-->|<svg(?=[\s/>])(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", re.DOTALL
+)
+_SVG_END_TAG = re.compile(r"</svg\s*>")
+
+
+def _extract_svg(svgstr):
+    """Return the root ``<svg>`` element of ``svgstr``, or None if it has none.
+
+    Comments are skipped, so a commented-out ``<svg>`` before the real one is
+    not mistaken for the root. A self-closing root is returned as it is;
+    otherwise the element runs to the last ``</svg>``.
+    """
+    for match in _SVG_COMMENT_OR_START_TAG.finditer(svgstr):
+        if match.group(0).startswith("<!--"):
+            continue
+        if match.group(0).endswith("/>"):
+            return match.group(0)
+        end = None
+        for end in _SVG_END_TAG.finditer(svgstr, match.end()):
+            pass
+        if end is None:
+            return None
+        return svgstr[match.start() : end.end()]
+    return None
+
+
 # Anything not 'append' replaces the data, so a typo such as 'apend' would
 # silently wipe the plot. 'insert' and 'new' are kept because the examples
 # use them to add a trace.
@@ -2760,9 +2790,9 @@ class Visdom(object):
             svgstr = loadfile(svgfile).decode("utf-8")
 
         assert svgstr is not None, "should specify SVG string or filename"
-        svg = re.search("<svg .+</svg>", svgstr, re.DOTALL)
+        svg = _extract_svg(svgstr)
         assert svg is not None, "could not parse SVG string"
-        return self.text(text=svg.group(0), win=win, env=env, opts=opts)
+        return self.text(text=svg, win=win, env=env, opts=opts)
 
     def matplot(self, plot, opts=None, env=None, win=None):
         """
