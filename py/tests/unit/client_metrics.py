@@ -28,6 +28,7 @@ Two conventions worth knowing before editing this file:
 import datetime
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 from unittest.mock import patch
 
 import numpy as np
@@ -217,6 +218,16 @@ def test_public_curves_accept_arbitrary_precision_integer_labels(capture_send, m
     sent = capture_send(
         lambda v: getattr(v, method)(
             y_true=[0, label], y_score=[0.1, 0.9], pos_label=label
+        )
+    )
+    assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_fraction_labels(capture_send, method):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[Fraction(0), Fraction(1)], y_score=[0.1, 0.9]
         )
     )
     assert sent["payload"]["data"][0]["type"] == "scatter"

@@ -929,7 +929,7 @@ def _prepare_binary_clf_inputs(y_true, y_score):
 
 
 def _is_finite_label(value):
-    if isinstance(value, numbers.Integral):
+    if isinstance(value, numbers.Rational):
         return True
     if isinstance(value, Decimal):
         return value.is_finite()
