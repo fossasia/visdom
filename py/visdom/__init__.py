@@ -32,7 +32,7 @@ import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import numbers
 import operator
 from urllib.parse import quote, urlparse, urlunparse
@@ -826,15 +826,6 @@ def _contains_masked_value(value):
     )
 
 
-def _has_mixed_numeric_scalars(value):
-    if not value or any(isinstance(item, (list, tuple, np.ndarray)) for item in value):
-        return False
-    numeric_types = (Decimal, bool, int, float, complex, np.number)
-    return len({type(item) for item in value}) > 1 and all(
-        isinstance(item, numeric_types) for item in value
-    )
-
-
 def _flatten_curve_values(value):
     if isinstance(value, np.ma.MaskedArray):
         if value.dtype.kind != "O":
@@ -871,7 +862,6 @@ def _ravel_curve_input(value, preserve_labels=False):
         preserve_labels
         or _contains_masked_value(value)
         or any(isinstance(item, (list, tuple, np.ndarray)) for item in value)
-        or _has_mixed_numeric_scalars(value)
     )
     should_flatten |= (
         isinstance(value, np.ndarray)
@@ -880,21 +870,6 @@ def _ravel_curve_input(value, preserve_labels=False):
     if should_flatten:
         value = np.array(_flatten_curve_values(value), dtype=object)
     return np.ravel(value)
-
-
-def _is_infinite_label(value):
-    if isinstance(value, Decimal):
-        return not value.is_finite()
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Number):
-        return False
-    if isinstance(value, (complex, np.complexfloating)):
-        return not np.isfinite(value.real) or not np.isfinite(value.imag)
-    if isinstance(value, numbers.Integral):
-        return False
-    try:
-        return not bool(np.isfinite(value))
-    except (TypeError, ValueError, OverflowError):
-        return False
 
 
 def _masked_element_mask(values):
@@ -907,96 +882,13 @@ def _masked_element_mask(values):
 
 
 def _is_finite_score(value):
-    if isinstance(value, Decimal):
-        return value.is_finite()
     if isinstance(value, (bool, np.bool_)):
         return True
     if not isinstance(value, numbers.Number):
         return False
-    if isinstance(value, (complex, np.complexfloating)):
-        return bool(np.isfinite(value.real) and np.isfinite(value.imag))
-    if isinstance(value, numbers.Integral):
-        return True
     try:
         return bool(np.isfinite(value))
     except (TypeError, ValueError, OverflowError):
-        return False
-
-
-def _complex_score_dtype(values):
-    if not any(isinstance(value, (complex, np.complexfloating)) for value in values):
-        return None
-    if any(
-        isinstance(value, Decimal)
-        or not isinstance(
-            value,
-            (
-                bool,
-                int,
-                float,
-                complex,
-                np.bool_,
-                np.integer,
-                np.floating,
-                np.complexfloating,
-            ),
-        )
-        for value in values
-    ):
-        return None
-
-    if any(isinstance(value, (np.longdouble, np.clongdouble)) for value in values):
-        dtype = np.dtype(np.clongdouble)
-    else:
-        dtype = np.result_type(*[np.asarray(value).dtype for value in values])
-    if not np.issubdtype(dtype, np.complexfloating):
-        return None
-
-    if any(
-        isinstance(value, (int, np.integer))
-        and not isinstance(value, (bool, np.bool_))
-        and not _integer_is_exactly_representable(value, dtype)
-        for value in values
-    ):
-        return None
-    return dtype
-
-
-def _real_score_dtype(values):
-    if any(
-        isinstance(value, Decimal)
-        or not isinstance(
-            value,
-            (bool, int, float, np.bool_, np.integer, np.floating),
-        )
-        for value in values
-    ):
-        return None
-    dtype = np.result_type(*[np.asarray(value).dtype for value in values])
-    if dtype.kind not in "biuf":
-        return None
-    if dtype.kind == "f" and any(
-        isinstance(value, (int, np.integer))
-        and not isinstance(value, (bool, np.bool_))
-        and not _integer_is_exactly_representable(value, dtype)
-        for value in values
-    ):
-        return None
-    return dtype
-
-
-def _integer_is_exactly_representable(value, dtype):
-    try:
-        converted = np.asarray(value, dtype=dtype).item()
-        if np.iscomplexobj(converted):
-            if converted.imag != 0:
-                return False
-            converted = converted.real
-        if not np.isfinite(converted):
-            return False
-        converted_integer = int(converted)
-        return converted == converted_integer and converted_integer == int(value)
-    except (OverflowError, TypeError, ValueError):
         return False
 
 
@@ -1026,22 +918,12 @@ def _prepare_binary_clf_inputs(y_true, y_score):
             scores_are_finite = False
     if not scores_are_finite:
         raise ValueError("y_score should only contain finite values")
-    if y_score.dtype.kind == "O":
-        complex_dtype = _complex_score_dtype(y_score)
-        has_complex_score = any(
-            isinstance(value, (complex, np.complexfloating)) for value in y_score
-        )
-        if has_complex_score and complex_dtype is None:
-            raise ValueError("y_score should contain compatible numeric values")
-        if complex_dtype is not None:
-            y_score = np.asarray(y_score.tolist(), dtype=complex_dtype)
-        else:
-            real_dtype = _real_score_dtype(y_score)
-            if real_dtype is not None:
-                y_score = np.asarray(y_score.tolist(), dtype=real_dtype)
     if any(_is_missing(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
-    if any(_is_infinite_label(value) for value in y_true):
+    if any(
+        isinstance(value, numbers.Real) and not math.isfinite(value)
+        for value in y_true
+    ):
         raise ValueError("y_true should only contain finite values")
 
     return y_true, y_score
@@ -1116,7 +998,7 @@ def _is_missing(value):
         return True
     try:
         return bool(value != value)  # NaN and NaT
-    except (TypeError, ValueError, InvalidOperation):
+    except (TypeError, ValueError):
         return True  # pandas NA can't be compared
 
 
