@@ -33,6 +33,7 @@ from visdom.server.handlers import web_handlers
 from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.server_utils import window, NanSafeEncoder
 from visdom.utils import shared_utils
+from visdom.utils.shared_utils import NAN_BACKGROUND_META
 
 from testutils.fakes import FakeHandler
 from testutils.payloads import plot_data, window_args
@@ -895,6 +896,38 @@ def test_the_first_append_after_a_plot_is_created_falls_back_and_is_correct():
 def test_updates_that_are_not_plain_appends_keep_the_diffed_path(pane, args):
     assert UpdateHandler.appendable(pane, args) is False
     assert_patches_agree(pane, args)
+
+
+def test_a_named_heatmap_append_leaves_the_other_traces_in_place():
+    background = {
+        "type": "heatmap",
+        "name": "hm",
+        "z": [[0, 0]],
+        "x": None,
+        "y": None,
+        "showscale": False,
+        "colorscale": [[0, "red"], [1, "red"]],
+        "meta": NAN_BACKGROUND_META,
+    }
+    values = {"type": "heatmap", "name": "hm", "z": [[1.0, 2.0]], "x": None, "y": None}
+    before = {"type": "scatter", "name": "before", "x": [0.0], "y": [1.0]}
+    after = {"type": "scatter", "name": "after", "x": [0.0], "y": [2.0]}
+    pane = window(window_args(data=[before, background, values, after], win="win_0"))
+    args = {
+        "win": "win_0",
+        "eid": "main",
+        "data": [{"type": "heatmap", "z": [[3.0, 4.0]], "x": None, "y": None}],
+        "name": "hm",
+        "updateDir": "appendRow",
+        "append": True,
+    }
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    data = pane["content"]["data"]
+    assert [trace["name"] for trace in data] == ["before", "hm", "hm", "after"]
+    assert data[0] == before and data[3] == after
+    assert data[1]["z"] == [[0, 0], [0, 0]]
+    assert data[2]["z"] == [[1.0, 2.0], [3.0, 4.0]]
 
 
 @pytest.mark.parametrize(

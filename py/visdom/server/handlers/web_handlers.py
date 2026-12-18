@@ -662,9 +662,18 @@ class UpdateHandler(BaseHandler):
             if background is not None or new_background is not None:
                 if new_background is None and append:
                     new_background = background
-                p["content"]["data"] = [plot]
+                redrawn = [plot]
                 if new_background is not None:
-                    p["content"]["data"].insert(0, cover_heatmap(new_background, plot))
+                    redrawn.insert(0, cover_heatmap(new_background, plot))
+                # Only the traces the update named change, where they were.
+                selected, first = set(idxs), min(idxs)
+                data = []
+                for i, trace in enumerate(pdata):
+                    if i == first:
+                        data.extend(redrawn)
+                    elif i not in selected:
+                        data.append(trace)
+                p["content"]["data"] = data
 
             return p
 

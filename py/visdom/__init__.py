@@ -8,6 +8,7 @@
 
 from visdom.utils.shared_utils import (
     DEFAULT_HEATMAP_COLORMAP,
+    NAN_BACKGROUND_META,
     get_new_window_id,
     get_rand_id,
     _coerce_image_slider_index,
@@ -4319,6 +4320,8 @@ class Visdom(object):
                 "type": "heatmap",
                 "showscale": False,
                 "colorscale": [[0, nancolor], [1, nancolor]],
+                # Tells the server which trace is the background.
+                "meta": NAN_BACKGROUND_META,
             }
             data.insert(0, nantrace)
 

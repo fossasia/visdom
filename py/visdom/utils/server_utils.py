@@ -41,6 +41,7 @@ from visdom.server.defaults import (
 )
 from visdom.utils.shared_utils import (
     DEFAULT_HEATMAP_COLORMAP,
+    NAN_BACKGROUND_META,
     warn_once,
     copy_json_data,
     get_rand_id,
@@ -1000,17 +1001,43 @@ def split_nan_background(traces):
 
     ``opts.nancolor`` draws a single-color heatmap under the values, whose nans
     are transparent. The background is ``None`` when there is not one.
+
+    The client marks the background with its ``meta``. One sent before it did
+    is told apart by what it holds as well as by how it looks: only zeros, in
+    the shape of the values. A figure from ``plotlyplot()`` can draw a real
+    heatmap in a single color, but then it is not all zeros, and its values
+    must not be painted over.
     """
-    if len(traces) == 2 and all(t.get("type") == "heatmap" for t in traces):
-        scale = traces[0].get("colorscale")
-        if (
-            traces[0].get("showscale") is False
-            and isinstance(scale, list)
-            and len(scale) == 2
-            and scale[0][1] == scale[1][1]
-        ):
-            return traces[0], traces[1:]
+    if len(traces) != 2 or not all(t.get("type") == "heatmap" for t in traces):
+        return None, traces
+    background, plot = traces
+    if background.get("meta") == NAN_BACKGROUND_META:
+        return background, traces[1:]
+    if plot.get("meta") == NAN_BACKGROUND_META:
+        return None, traces
+    scale = background.get("colorscale")
+    looks_like_one = (
+        background.get("showscale") is False
+        and isinstance(scale, list)
+        and len(scale) == 2
+        and scale[0][1] == scale[1][1]
+    )
+    if looks_like_one and _is_zero_cover(background.get("z"), plot.get("z")):
+        return background, traces[1:]
     return None, traces
+
+
+def _is_zero_cover(z, under):
+    """Whether ``z`` is a grid of zeros the shape of the grid ``under``."""
+    if not isinstance(z, list) or not isinstance(under, list) or len(z) != len(under):
+        return False
+    return all(
+        isinstance(row, list)
+        and isinstance(other, list)
+        and len(row) == len(other)
+        and all(v == 0 and not isinstance(v, bool) for v in row)
+        for row, other in zip(z, under)
+    )
 
 
 def cover_heatmap(background, plot):
