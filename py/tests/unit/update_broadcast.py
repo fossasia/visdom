@@ -634,6 +634,14 @@ def test_named_append_patches_only_the_trace_it_names():
     assert all(path.startswith("/content/data/1/") for path in paths), paths
 
 
+def test_a_name_matches_only_the_traces_carrying_it():
+    """A trace stored without a ``name`` (plotlyplot, heatmap) never matches one."""
+    pdata = [{"type": "scatter", "name": "a"}, {"type": "scatter"}]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "a") == [0]
+    assert UpdateHandler.resolve_trace_idxs(pdata, "missing") == []
+
+
 def test_append_with_fewer_entries_than_traces_patches_the_ones_it_reaches():
     """``update`` walks ``zip(idxs, data)``, so a short update is a short patch."""
     pane = plot_pane(traces=3)

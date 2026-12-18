@@ -149,7 +149,7 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
     def window_args_are_noops(p, args):
