@@ -163,7 +163,7 @@ vis.video(tensor=frames)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.fps` | `25` | FPS for the video (`integer` > 0) |
+| `opts.fps` | `25` (also when `None`) | Encoding FPS for a `tensor` (`number` > 0). Supported fractional rates such as OpenCV's `29.97` are preserved. Ignored for file-only uploads; files play at their own rate. |
 
 :::note
 Using `tensor` input requires that ffmpeg is installed and working. Your ability to play video may depend on the browser you use: your browser has to support the Theano codec in an OGG container (Chrome supports this).
