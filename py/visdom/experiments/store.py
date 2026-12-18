@@ -18,6 +18,9 @@ today — the feature is fully opt-in.
 
 import heapq
 import math
+import os
+import threading
+from contextlib import contextmanager
 
 from visdom.data_model.base import DataStore
 from visdom.experiments.compare import build_comparison
@@ -39,6 +42,63 @@ DEFAULT_SORT_FIELD = "created_at"
 _MISSING = object()
 
 _MIN_TRIM_AT = 64
+
+_IMPORT_LOCKS_GUARD = threading.Lock()
+_IMPORT_LOCKS = {}
+
+
+class _ImportLockEntry:
+    """A lock and reference count for imports holding or waiting on it."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.users = 0
+
+
+def _storage_identity(datastore):
+    """Return a process-local identity shared by wrappers for one JSONStore path.
+
+    Other DataStore implementations are keyed by object identity. This uses
+    neither hashing nor weak references, neither of which is part of the
+    DataStore interface.
+    """
+    env_path = getattr(datastore, "env_path", None)
+    if env_path is not None:
+        try:
+            path = os.path.realpath(os.path.abspath(os.fspath(env_path)))
+        except TypeError:
+            pass
+        else:
+            return ("path", os.path.normcase(path))
+    return ("instance", id(datastore))
+
+
+@contextmanager
+def _import_lock(datastore, env_id):
+    """Synchronize one environment within this process, including waiters.
+
+    File-backed stores sharing a resolved ``env_path`` share the lock. The
+    reference count includes both holders and waiters, so an entry cannot be
+    removed while another import could still acquire it.
+    """
+    key = (_storage_identity(datastore), env_id)
+    with _IMPORT_LOCKS_GUARD:
+        entry = _IMPORT_LOCKS.get(key)
+        if entry is None:
+            entry = _ImportLockEntry()
+            _IMPORT_LOCKS[key] = entry
+        entry.users += 1
+    try:
+        entry.lock.acquire()
+        try:
+            yield
+        finally:
+            entry.lock.release()
+    finally:
+        with _IMPORT_LOCKS_GUARD:
+            entry.users -= 1
+            if entry.users == 0 and _IMPORT_LOCKS.get(key) is entry:
+                del _IMPORT_LOCKS[key]
 
 
 def retarget_experiment(env, env_id):
@@ -202,17 +262,19 @@ class ExperimentStore:
         ``strict`` tells the two apart and raises ``ValueError`` for the second,
         as reading such an env through ``LazyEnvData`` already does.
         """
-        env = (
-            self.env_provider(env_id)
-            if _provided_env is _MISSING and self.env_provider is not None
-            else None if _provided_env is _MISSING else _provided_env
-        )
+        env = _provided_env
+        if env is _MISSING:
+            env = self.env_provider(env_id) if self.env_provider is not None else None
         if env is None:
-            env = self.datastore.load_env(env_id)
-            if strict and not env and self.datastore.env_exists(env_id):
-                raise ValueError(
-                    "env {0!r} is stored but could not be read".format(env_id)
-                )
+            if strict:
+                result = self.datastore.load_env_checked(env_id)
+                env = result.env
+                if result.exists and not result.readable:
+                    raise ValueError(
+                        "env {0!r} is stored but could not be read".format(env_id)
+                    )
+            else:
+                env = self.datastore.load_env(env_id)
             if not isinstance(env, dict):
                 env = {}
         if "jsons" not in env:
@@ -449,35 +511,40 @@ class ExperimentStore:
             raise TypeError("overwrite must be a boolean")
         experiment = parse_experiment(data)
         env_id = experiment.env_id
-        live_env = self.env_provider(env_id) if self.env_provider is not None else None
-        lazy_state = None
-        if isinstance(live_env, LazyEnvData):
-            lazy_state = (live_env._raw_dict, live_env.last_access)
-            original_env = (
-                dict(live_env._raw_dict) if live_env._raw_dict is not None else None
+        with _import_lock(self.datastore, env_id):
+            live_env = (
+                self.env_provider(env_id) if self.env_provider is not None else None
             )
-        elif live_env is not None:
-            original_env = dict(live_env)
-        else:
-            original_env = None
-        env = self._read_env(env_id, strict=True, _provided_env=live_env)
-        if env.get(METADATA_KEY) is not None and not overwrite:
-            raise ExperimentExistsError(
-                "env {0!r} already has an experiment; "
-                "pass overwrite=True to replace it".format(env_id)
-            )
-        try:
-            return self._write(env_id, env, experiment)
-        except Exception:
+            lazy_state = None
             if isinstance(live_env, LazyEnvData):
-                live_env._raw_dict = (
-                    None if original_env is None else original_env
+                lazy_state = (live_env._raw_dict, live_env.last_access)
+                original_env = (
+                    dict(live_env._raw_dict) if live_env._raw_dict is not None else None
                 )
-                live_env.last_access = lazy_state[1]
             elif live_env is not None:
-                live_env.clear()
-                live_env.update(original_env)
-            raise
+                original_env = dict(live_env)
+            else:
+                original_env = None
+            try:
+                env = self._read_env(env_id, strict=True, _provided_env=live_env)
+                if METADATA_KEY in env and not overwrite:
+                    raise ExperimentExistsError(
+                        "env {0!r} already has an experiment; "
+                        "pass overwrite=True to replace it".format(env_id)
+                    )
+                return self._write(env_id, env, experiment)
+            except Exception:
+                if isinstance(live_env, LazyEnvData):
+                    raw_env = lazy_state[0]
+                    if raw_env is not None:
+                        raw_env.clear()
+                        raw_env.update(original_env)
+                    live_env._raw_dict = raw_env
+                    live_env.last_access = lazy_state[1]
+                elif live_env is not None:
+                    live_env.clear()
+                    live_env.update(original_env)
+                raise
 
     def get_experiment(self, env_id):
         """Return ``env_id``'s :class:`Experiment`, or ``None`` if it has none.

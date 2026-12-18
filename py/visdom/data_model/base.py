@@ -9,11 +9,25 @@
 import json
 
 from abc import ABC, abstractmethod
+from typing import NamedTuple
 
 #: Returned by :func:`read_json_file` when a file cannot be read or parsed, so
 #: that a document which legitimately parses to ``None`` is not mistaken for a
 #: failure. Compared by identity, never by equality.
 UNREADABLE_JSON = object()
+
+
+class EnvReadResult(NamedTuple):
+    """Result of a checked environment read.
+
+    ``exists`` distinguishes an absent environment from one stored as an empty
+    mapping; ``readable`` distinguishes a valid stored value from a failed or
+    incomplete read.
+    """
+
+    env: object
+    exists: bool
+    readable: bool
 
 
 def read_json_file(path, default=UNREADABLE_JSON):
@@ -43,6 +57,29 @@ class DataStore(ABC):
     in memory, of the form ``{"jsons": {...}, "reload": {...}}``, keyed by its
     id (``eid``).
     """
+
+    def load_env_checked(self, eid):
+        """Return an :class:`EnvReadResult` for safe read-modify-write callers.
+
+        This additive default preserves existing DataStore implementations,
+        but it cannot guarantee corruption detection for every backend. The
+        legacy ``load_env`` contract cannot distinguish a valid value from a
+        fallback returned after a read failure. This default treats an
+        existing value as readable when it is a dict with canonical ``jsons``
+        and ``reload`` fields. In particular, it cannot detect a legacy
+        backend that catches a read error and returns a canonical-shaped
+        fallback such as ``{"jsons": {}, "reload": {}}``. Any backend that
+        may return such a fallback MUST override this method and report read
+        failures accurately. Backends that can distinguish a valid empty
+        environment should also override it. Missing environments are
+        readable absences.
+        """
+        env = self.load_env(eid)
+        exists = self.env_exists(eid)
+        readable = not exists or (
+            isinstance(env, dict) and "jsons" in env and "reload" in env
+        )
+        return EnvReadResult(env, exists, readable)
 
     @abstractmethod
     def save_env(self, eid, env_data):

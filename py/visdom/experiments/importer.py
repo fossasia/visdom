@@ -38,6 +38,7 @@ Further rules apply to the document itself:
 
 import json
 import math
+import re
 
 from visdom.experiments.models import (
     Experiment,
@@ -52,6 +53,19 @@ from visdom.utils.server_utils import escape_eid
 from visdom.utils.shared_utils import NanSafeEncoder
 
 VALID_DTYPES = ("bool", "int", "float", "str")
+MAX_IMPORT_METRICS = 100_000
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    *("COM" + str(number) for number in range(1, 10)),
+    *("LPT" + str(number) for number in range(1, 10)),
+    *("COM" + number for number in ("¹", "²", "³")),
+    *("LPT" + number for number in ("¹", "²", "³")),
+}
 
 _EXPERIMENT_FIELDS = (
     "env_id",
@@ -125,6 +139,13 @@ def _parse_env_id(value):
     env_id = escape_eid(_require_text(value, "'env_id'"))
     if "\0" in env_id:
         raise ExperimentImportError("'env_id' must not contain null bytes")
+    if re.search(r'[<>:"|?*]', env_id) or any(ord(char) < 32 for char in env_id):
+        raise ExperimentImportError("'env_id' contains a character Windows forbids")
+    if (
+        env_id.endswith(".")
+        or env_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        raise ExperimentImportError("'env_id' is not a valid Windows filename")
     try:
         env_id.encode("utf-8")
     except UnicodeEncodeError as error:
@@ -142,9 +163,7 @@ def _require_timestamp(value, where):
             valid = False
     if not valid:
         raise ExperimentImportError(
-            "{0} must be a non-negative number of seconds, got {1!r}".format(
-                where, value
-            )
+            "{0} must be a non-negative number of seconds".format(where)
         )
     return value
 
@@ -159,13 +178,15 @@ def _parse_params(entries):
         if key in seen:
             raise ExperimentImportError("param {0!r} appears twice".format(key))
         seen.add(key)
-        dtype = entry.get("dtype", "")
-        if dtype != "" and dtype not in VALID_DTYPES:
+        dtype_was_supplied = "dtype" in entry
+        dtype = entry.get("dtype")
+        if dtype_was_supplied and dtype not in VALID_DTYPES:
             raise ExperimentImportError(
                 "{0}.dtype must be one of {1}, got {2!r}".format(
                     where, ", ".join(VALID_DTYPES), dtype
                 )
             )
+        _validate_param_json_keys(entry["value"], where + ".value")
         try:
             # A value may be nested, so it is copied as well as checked: the
             # stored experiment must not share structure with the caller's.
@@ -175,7 +196,8 @@ def _parse_params(entries):
                 "{0}.value cannot be stored as JSON: {1}".format(where, error)
             ) from error
         # Inferred from the original: the copy holds null where it held a NaN.
-        dtype = dtype or infer_dtype(entry["value"])
+        if not dtype_was_supplied:
+            dtype = infer_dtype(entry["value"])
         params.append(Param(key=key, value=value, dtype=dtype))
     return params
 
@@ -187,6 +209,10 @@ def _parse_metrics(entries):
     looks after and before it has been written to disk, respectively.
     """
     fields = ("key", "value", "step", "timestamp")
+    if len(entries) > MAX_IMPORT_METRICS:
+        raise ExperimentImportError(
+            "metrics may contain at most {0} observations".format(MAX_IMPORT_METRICS)
+        )
     metrics = []
     for index, entry in enumerate(entries):
         where = "metrics[{0}]".format(index)
@@ -197,6 +223,7 @@ def _parse_metrics(entries):
             raise ExperimentImportError(
                 "{0}.value must be a number or null, got {1!r}".format(where, value)
             )
+        _require_storable(value, where + ".value")
         step = entry.get("step")
         if isinstance(step, float) and step.is_integer():
             step = int(step)
@@ -204,9 +231,41 @@ def _parse_metrics(entries):
             raise ExperimentImportError(
                 "{0}.step must be an integer or null, got {1!r}".format(where, step)
             )
+        _require_storable(step, where + ".step")
         timestamp = _require_timestamp(entry["timestamp"], where + ".timestamp")
         metrics.append(Metric(key=key, value=value, step=step, timestamp=timestamp))
     return metrics
+
+
+def _validate_param_json_keys(value, where):
+    """Reject cycles and dict keys JSON could coerce or collapse."""
+    pending = [(value, False)]
+    active = set()
+    while pending:
+        current, leaving = pending.pop()
+        if not isinstance(current, (dict, list, tuple)):
+            continue
+        identity = id(current)
+        if leaving:
+            active.remove(identity)
+            continue
+        if identity in active:
+            raise ExperimentImportError(
+                "{0} cannot contain cyclic values".format(where)
+            )
+        active.add(identity)
+        pending.append((current, True))
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if type(key) is not str:
+                    raise ExperimentImportError(
+                        "{0} object keys must be strings (plain strings only); got {1!r}".format(
+                            where, key
+                        )
+                    )
+                pending.append((item, False))
+        else:
+            pending.extend((item, False) for item in current)
 
 
 def _parse_tags(entries):
@@ -235,8 +294,6 @@ def parse_experiment(data):
     _require_object(
         data, "experiment", ("env_id", "status", "created_at"), _EXPERIMENT_FIELDS
     )
-    for field, value in data.items():
-        _require_storable(value, repr(field))
     env_id = _parse_env_id(data["env_id"])
     name = _require_text(data.get("name", ""), "'name'", blank=True)
     description = _require_text(

@@ -16,10 +16,14 @@ import copy
 import json
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
+import time
 
 import pytest
 
 from visdom.data_model import JSONStore
+from visdom.data_model.base import DataStore
 from visdom.experiments import (
     ExperimentExistsError,
     ExperimentFinishedError,
@@ -30,6 +34,11 @@ from visdom.experiments import (
     STATUS_FINISHED,
     STATUS_RUNNING,
     tags_to_mapping,
+)
+from visdom.experiments.store import (
+    _IMPORT_LOCKS,
+    _IMPORT_LOCKS_GUARD,
+    _storage_identity,
 )
 from visdom.utils.server_utils import LazyEnvData
 
@@ -148,6 +157,57 @@ def test_explicit_dtype_is_preserved_even_when_value_suggests_another_type(
     assert experiments.import_experiment(document).get_param("epochs").dtype == "str"
 
 
+def test_explicit_empty_dtype_is_rejected(document):
+    document["params"][0]["dtype"] = ""
+    with pytest.raises(ExperimentImportError, match="dtype"):
+        parse_experiment(document)
+
+
+@pytest.mark.parametrize("value", [{1: "numeric", "1": "text"}, {None: "null key"}])
+def test_nested_parameter_keys_must_be_strings(document, value):
+    document["params"] = [{"key": "config", "value": value}]
+    with pytest.raises(ExperimentImportError, match="keys must be strings"):
+        parse_experiment(document)
+
+
+@pytest.mark.parametrize("cycle_kind", ["direct", "indirect"])
+def test_cyclic_nested_parameter_values_are_rejected(document, cycle_kind):
+    nested = {}
+    if cycle_kind == "direct":
+        nested["self"] = nested
+    else:
+        child = [nested]
+        nested["child"] = child
+    document["params"] = [{"key": "config", "value": nested}]
+
+    with pytest.raises(ExperimentImportError, match="cyclic"):
+        parse_experiment(document)
+
+
+def test_string_subclass_keys_cannot_collide_during_json_serialization(document):
+    class DistinctString(str):
+        __hash__ = object.__hash__
+        __eq__ = object.__eq__
+
+    nested = {
+        DistinctString("same"): "first",
+        DistinctString("same"): "second",
+    }
+    document["params"] = [{"key": "config", "value": nested}]
+
+    with pytest.raises(ExperimentImportError, match="plain strings"):
+        parse_experiment(document)
+
+
+def test_metric_history_has_a_documented_import_limit(document, monkeypatch):
+    from visdom.experiments import importer
+
+    monkeypatch.setattr(importer, "MAX_IMPORT_METRICS", 2)
+    document["metrics"] *= 2
+    with pytest.raises(ExperimentImportError, match="at most 2 observations"):
+        parse_experiment(document)
+
+
 @pytest.mark.parametrize("value", [math.nan, math.inf])
 def test_nonfinite_param_keeps_the_float_dtype(experiments, document, value, env_path):
     """The dtype describes what was logged, not the null it is stored as."""
@@ -215,6 +275,211 @@ def test_duplicate_is_refused_and_leaves_the_original(experiments, document):
     assert experiments.get_experiment("run").to_dict() == document
 
 
+def test_null_metadata_key_still_counts_as_existing(experiments, store, document):
+    store.save_env("run", {"jsons": {}, "reload": {}, "experiment": None})
+    before = store.load_env("run")
+
+    with pytest.raises(ExperimentExistsError):
+        experiments.import_experiment(document)
+
+    assert store.load_env("run") == before
+
+
+@pytest.mark.parametrize("partial", [{}, {"jsons": WINDOWS}, {"reload": {}}])
+def test_duplicate_rejection_does_not_complete_live_env(store, document, partial):
+    env = {**copy.deepcopy(partial), "experiment": None}
+    live = {"run": env}
+
+    with pytest.raises(ExperimentExistsError):
+        ExperimentStore(store, env_provider=live.get).import_experiment(document)
+
+    assert live["run"] is env
+    assert env == {**partial, "experiment": None}
+
+
+def test_duplicate_rejection_keeps_cold_lazy_env_cold(store, document):
+    stored = {"jsons": WINDOWS, "reload": {}, "experiment": None}
+    store.save_env("run", stored)
+    lazy = LazyEnvData(store, "run")
+
+    with pytest.raises(ExperimentExistsError):
+        ExperimentStore(store, env_provider=lambda env_id: lazy).import_experiment(
+            document
+        )
+
+    assert not lazy.is_loaded
+    assert store.load_env("run") == stored
+
+
+def test_concurrent_imports_for_one_environment_are_serialized(store, document):
+    experiments = ExperimentStore(store)
+    start = Barrier(2)
+
+    def import_document(name):
+        candidate = copy.deepcopy(document)
+        candidate["name"] = name
+        start.wait()
+        try:
+            experiments.import_experiment(candidate)
+            return "imported"
+        except ExperimentExistsError:
+            return "duplicate"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(import_document, ("first", "second")))
+
+    assert sorted(results) == ["duplicate", "imported"]
+    assert store.load_env("run")["experiment"]["name"] in {"first", "second"}
+
+
+def test_distinct_json_stores_share_import_lock_and_cleanup_waiters(
+    env_path, monkeypatch
+):
+    first_store = JSONStore(env_path)
+    second_store = JSONStore(env_path)
+    windows = {"win": {"id": "win"}}
+    first_store.save_env("run", {"jsons": windows, "reload": {}})
+    first_experiments = ExperimentStore(first_store)
+    second_experiments = ExperimentStore(second_store)
+    first_check = Event()
+    release_first = Event()
+    second_attempting = Event()
+    second_check = Event()
+    release_second = Event()
+    original_load = JSONStore.load_env_checked
+
+    def pause_checks(self, env_id):
+        if self is first_store:
+            first_check.set()
+            assert release_first.wait(timeout=5)
+        elif self is second_store:
+            second_check.set()
+            assert release_second.wait(timeout=5)
+        return original_load(self, env_id)
+
+    monkeypatch.setattr(JSONStore, "load_env_checked", pause_checks)
+    document = {"env_id": "run", "status": STATUS_FINISHED, "created_at": 1}
+    key = (_storage_identity(first_store), "run")
+
+    def import_first():
+        return first_experiments.import_experiment({**document, "name": "first"})
+
+    def import_second():
+        second_attempting.set()
+        return second_experiments.import_experiment({**document, "name": "second"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(import_first)
+        try:
+            assert first_check.wait(timeout=5)
+            second = pool.submit(import_second)
+            assert second_attempting.wait(timeout=5)
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with _IMPORT_LOCKS_GUARD:
+                    entry = _IMPORT_LOCKS.get(key)
+                    users = entry.users if entry is not None else 0
+                if users == 2:
+                    break
+                Event().wait(0.001)
+            assert users == 2  # first holds the lock; second is registered as a waiter
+            assert not second_check.is_set()
+
+            release_first.set()
+            assert second_check.wait(timeout=5)
+            assert first.result(timeout=5).name == "first"
+            with _IMPORT_LOCKS_GUARD:
+                assert _IMPORT_LOCKS[key].users == 1
+            release_second.set()
+            with pytest.raises(ExperimentExistsError):
+                second.result(timeout=5)
+        finally:
+            release_first.set()
+            release_second.set()
+
+    with _IMPORT_LOCKS_GUARD:
+        assert key not in _IMPORT_LOCKS
+    expected = {
+        **document,
+        "name": "first",
+        "description": "",
+        "finished_at": None,
+        "params": [],
+        "metrics": [],
+        "tags": [],
+    }
+    assert first_store.load_env("run") == {
+        "jsons": windows,
+        "reload": {},
+        "experiment": expected,
+    }
+    assert not os.path.exists(os.path.join(env_path, "run.json.tmp"))
+
+
+def test_unhashable_datastore_can_import(env_path, document):
+    class UnhashableJSONStore(JSONStore):
+        __hash__ = None
+
+    store = UnhashableJSONStore(env_path)
+    imported = ExperimentStore(store).import_experiment(document)
+    assert imported.to_dict() == document
+
+
+def test_valid_empty_stored_environment_can_be_imported(store, document):
+    store.save_env("run", {})
+    ExperimentStore(store).import_experiment(document)
+    assert store.load_env("run")["experiment"] == document
+
+
+def test_legacy_datastore_read_failure_is_not_treated_as_empty(env_path, document):
+    class LegacyFailingStore(JSONStore):
+        # Simulate an older backend whose load_env contract maps read errors to {}.
+        load_env_checked = DataStore.load_env_checked
+
+        def load_env(self, env_id):
+            return {}
+
+    store = LegacyFailingStore(env_path)
+    path = os.path.join(env_path, "run.json")
+    with open(path, "w") as target:
+        target.write("corrupt stored bytes")
+
+    with pytest.raises(ValueError, match="could not be read"):
+        ExperimentStore(store).import_experiment(document, overwrite=True)
+
+    with open(path) as source:
+        assert source.read() == "corrupt stored bytes"
+
+
+def test_legacy_canonical_fallback_requires_checked_read_override(env_path, document):
+    class LegacyFallbackStore(JSONStore):
+        def load_env(self, env_id):
+            return {"jsons": {}, "reload": {}}
+
+    store = LegacyFallbackStore(env_path)
+    path = os.path.join(env_path, "run.json")
+    with open(path, "w") as target:
+        target.write("corrupt stored bytes")
+
+    # The legacy default cannot distinguish this fallback from a valid env.
+    result = DataStore.load_env_checked(store, "run")
+    assert result.exists and result.readable
+
+    class CheckedFallbackStore(LegacyFallbackStore):
+        def load_env_checked(self, env_id):
+            return type(DataStore.load_env_checked(self, env_id))(
+                {"jsons": {}, "reload": {}}, True, False
+            )
+
+    checked = CheckedFallbackStore(env_path)
+    with pytest.raises(ValueError, match="could not be read"):
+        ExperimentStore(checked).import_experiment(document, overwrite=True)
+
+    with open(path) as source:
+        assert source.read() == "corrupt stored bytes"
+
+
 @pytest.mark.parametrize("env_id", ["team/run", " team_run ", "team\\run"])
 def test_duplicate_is_found_under_the_sanitised_id(store, document, env_id):
     """Ids the server treats as one env are one env to an import.
@@ -229,6 +494,14 @@ def test_duplicate_is_found_under_the_sanitised_id(store, document, env_id):
 
     with pytest.raises(ExperimentExistsError):
         experiments.import_experiment({**document, "env_id": env_id})
+
+
+@pytest.mark.parametrize(
+    "env_id", ["bad:name", "CON", "nul.txt", "trailing.", "control\x01"]
+)
+def test_windows_invalid_filename_env_ids_are_rejected(document, env_id):
+    with pytest.raises(ExperimentImportError, match="env_id"):
+        parse_experiment({**document, "env_id": env_id})
 
 
 def test_duplicate_is_found_in_a_live_env_not_yet_on_disk(store, document):
@@ -439,8 +712,11 @@ def test_failed_save_is_undone_in_memory(store, document, monkeypatch, lazy, rep
     assert store.load_env("run")["experiment"] == document
 
 
-@pytest.mark.parametrize("initial", [{}, {"jsons": WINDOWS}, {"reload": {}}],
-                         ids=["empty", "jsons_only", "reload_only"])
+@pytest.mark.parametrize(
+    "initial",
+    [{}, {"jsons": WINDOWS}, {"reload": {}}],
+    ids=["empty", "jsons_only", "reload_only"],
+)
 def test_failed_save_restores_entire_partial_live_env(
     store, document, monkeypatch, initial
 ):
