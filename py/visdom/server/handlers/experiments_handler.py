@@ -37,8 +37,8 @@ A drain is a coroutine on the server's loop that awaits each rebuild in turn.
 """
 
 import logging
+from collections.abc import Mapping
 
-import tornado.escape
 import tornado.web
 
 from visdom.experiments import (
@@ -51,6 +51,7 @@ from visdom.experiments import (
     resolve_targets,
 )
 from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.server.handlers.web_handlers import _decode_json_body
 from visdom.utils.server_utils import (
     LazyEnvData,
     check_auth,
@@ -157,6 +158,68 @@ def _select_hparams(store, spec, resident):
         ExperimentStore(store, env_provider=resident.get), spec
     )
     return flatten_experiments([experiment.to_dict() for experiment in experiments])
+
+
+def _validated_eid(args):
+    """Return the eid a request names, or ``main`` when it names none.
+
+    ``extract_eid`` hands whatever it finds to ``escape_eid``, which is written
+    for strings; an ``eid`` of any other type used to escape as the
+    ``AttributeError`` it raised and a 500 rather than a request the client
+    could read. ``None`` stays the default env, which is what the Python client
+    sends whenever the caller did not name one.
+    """
+    eid = args.get("eid")
+    if eid is not None and not isinstance(eid, str):
+        raise tornado.web.HTTPError(400, reason="'eid' must be a string")
+    return extract_eid(args)
+
+
+def _validated_opts(args):
+    """Return the opts a request carries, or ``None`` when it carries none.
+
+    Opts are merged into the pane with ``dict`` and ``update``, which are
+    written for mappings; anything else a JSON body can carry under ``opts`` --
+    a number, a list, a string -- used to escape as the ``TypeError`` it raised
+    and a 500, on the update route only after the pane had already been
+    rebuilt. ``None`` is what a request without pane options sends.
+    """
+    opts = args.get("opts")
+    if opts is not None and not isinstance(opts, Mapping):
+        raise tornado.web.HTTPError(400, reason="'opts' must be an object")
+    return opts
+
+
+def _validated_data(args):
+    """Refuse a ``data`` a hparams request has no use for.
+
+    Neither hparams route reads ``data`` -- the pane's content is built from
+    the selection, so the field is dead weight in a body -- but a body still
+    carrying one deserves the same answer every other unread shape gets rather
+    than passing quietly. Omitted is the one shape that stays fine: it is what
+    the client sends. An object is accepted and ignored exactly as before, and
+    anything else a body supplies under the name -- ``null`` included, which is
+    supplied, not omitted -- is a 400 naming the field, so the field cannot
+    look meaningful where the route ignores it.
+    """
+    if "data" not in args:
+        return None
+    data = args["data"]
+    if not isinstance(data, Mapping):
+        raise tornado.web.HTTPError(400, reason="'data' must be an object")
+    return data
+
+
+def _is_number(value):
+    """Whether ``value`` is a JSON number, which names a window beside strings.
+
+    ``window()`` files a pane under ``str(win)``, and the client's docstring
+    says ``win`` behaves as it does for the plotting methods, where a number
+    has always been accepted and stringified -- ``42`` registers the pane
+    ``"42"``. ``bool`` is an ``int`` to Python but is never a window id: a
+    body that sends one under ``win`` misnamed a field, not a pane.
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 class ExperimentHparamsHandler(BaseHandler):
@@ -340,7 +403,22 @@ class ExperimentHparamsHandler(BaseHandler):
         spec = ExperimentHparamsHandler._resolve_spec(
             args.get("query"), args.get("env_ids"), args.get("mode")
         )
-        eid = extract_eid(args)
+        eid = _validated_eid(args)
+        win = args.get("win")
+        # The pane is filed under ``str(win)`` whatever the id arrives as, and
+        # the client takes ``win`` here as it does for the plotting methods,
+        # where a number has always been accepted and stringified -- so one
+        # keeps working here too: ``42`` registers the pane the reply names,
+        # ``"42"``. What can never address a pane -- a list, a dict, a bool,
+        # an empty string -- is refused: it would register a pane no later
+        # request could ever name again, the update route taking ids by the
+        # string they are filed under.
+        if win is not None and not ((isinstance(win, str) and win) or _is_number(win)):
+            raise tornado.web.HTTPError(
+                400, reason="'win' must be a non-empty string or a number"
+            )
+        opts = _validated_opts(args)
+        _validated_data(args)
         # read before the first await, to be compared against once the last
         # one is done: the env the pane lands in has to still be the env this
         # request started with. A delete that lands while the selection is on
@@ -390,12 +468,12 @@ class ExperimentHparamsHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="env the pane targets changed while it was built"
                 )
-            opts = dict(args.get("opts") or {})
+            opts = dict(opts or {})
             opts.setdefault("title", "Hyperparameters")
             p = window(
                 {
                     "data": [{"content": content, "type": "hparams"}],
-                    "win": args.get("win"),
+                    "win": win,
                     "opts": opts,
                 }
             )
@@ -406,9 +484,7 @@ class ExperimentHparamsHandler(BaseHandler):
     @check_auth
     @check_readonly_message(READONLY_MESSAGE)
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         await self.wrap_func(self, args)
 
 
@@ -480,7 +556,12 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
         if not isinstance(win, str) or not win:
             raise tornado.web.HTTPError(400, reason="'win' is required")
 
-        eid = extract_eid(args)
+        eid = _validated_eid(args)
+        opts_override = _validated_opts(args)
+        # ``data`` is as dead here as on the create route -- the rebuilt content
+        # is built from the selection -- so a body that sends one that is not an
+        # object gets the same 400 naming the field, before anything is read.
+        _validated_data(args)
         # the pane's env may be known only by its file; reading its windows
         # would load that file on the loop.
         await ensure_env_loaded(handler, eid)
@@ -534,7 +615,7 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
             "height": existing.get("height"),
             "comment": existing.get("comment", ""),
         }
-        opts.update(args.get("opts") or {})
+        opts.update(opts_override or {})
         p = window(
             {
                 "data": [{"content": content, "type": "hparams"}],
@@ -552,9 +633,7 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
     @check_auth
     @check_readonly_message(READONLY_MESSAGE)
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         await self.wrap_func(self, args)
 
 
