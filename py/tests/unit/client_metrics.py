@@ -437,6 +437,95 @@ def test_public_curves_filter_nested_masked_scores(
 @pytest.mark.parametrize(
     "method, expected_x, expected_y",
     [
+        ("roc_curve", [0.0, 0.0, 0.5, 1.0], [0.0, 1.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.5, 1 / 3]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_filter_row_masked_scores(
+    capture_send, method, expected_x, expected_y
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 0, 1],
+            y_score=[
+                np.ma.array([0.1, 0.8], mask=[False, True]),
+                np.ma.array([0.5, 0.9]),
+            ],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    np.testing.assert_allclose(trace["y"], expected_y)
+
+
+@pytest.mark.parametrize("real_score", [0.9, 1], ids=["float", "integer"])
+@pytest.mark.parametrize("nested", [False, True], ids=["flat", "nested"])
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+        ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_sort_mixed_complex_scores(
+    capture_send, real_score, nested, method, expected_x, expected_y
+):
+    score = (
+        [[0.1 + 0j, np.ma.masked], [real_score]]
+        if nested
+        else [0.1 + 0j, np.ma.masked, real_score]
+    )
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 1],
+            y_score=score,
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize(
+    "unsupported_score",
+    [Decimal("0.9"), 10**400],
+    ids=["decimal", "large-integer"],
+)
+def test_public_curves_reject_unsupported_mixed_complex_scores(
+    capture_send, unsupported_score
+):
+    with pytest.raises(ValueError, match="compatible numeric values"):
+        capture_send(
+            lambda v: v.roc_curve(
+                y_true=[0, 1],
+                y_score=[0.1 + 0j, unsupported_score],
+            )
+        )
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).nmant <= np.finfo(np.float64).nmant,
+    reason="platform longdouble has no extended precision",
+)
+def test_public_curves_preserve_extended_complex_score_precision(capture_send):
+    low = np.clongdouble(1 + np.longdouble("1e-20") * 1j)
+    high = np.clongdouble(1 + np.longdouble("2e-20") * 1j)
+    sent = capture_send(
+        lambda v: v.roc_curve(
+            y_true=[0, 1],
+            y_score=[low, np.ma.masked, high],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == [0.0, 0.0, 1.0]
+    assert trace["y"] == [0.0, 1.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
         ("roc_curve", [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
         ("pr_curve", [0.0, 1.0, 1.0], [1.0, 1.0, 0.5]),
     ],

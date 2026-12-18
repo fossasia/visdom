@@ -826,11 +826,25 @@ def _contains_masked_value(value):
     )
 
 
+def _flatten_curve_values(value):
+    if isinstance(value, np.ma.MaskedArray):
+        return [
+            np.ma.masked if np.ma.is_masked(item) else item
+            for item in value.ravel()
+        ]
+    if isinstance(value, (list, tuple)):
+        flattened = []
+        for item in value:
+            flattened.extend(_flatten_curve_values(item))
+        return flattened
+    return [value]
+
+
 def _ravel_curve_input(value, preserve_labels=False):
     if isinstance(value, (list, tuple)) and (
         preserve_labels or _contains_masked_value(value)
     ):
-        value = np.array(value, dtype=object)
+        value = np.array(_flatten_curve_values(value), dtype=object)
     return np.ravel(value)
 
 
@@ -875,6 +889,47 @@ def _is_finite_score(value):
         return False
 
 
+def _complex_score_dtype(values):
+    if not any(isinstance(value, (complex, np.complexfloating)) for value in values):
+        return None
+    if any(
+        isinstance(value, Decimal)
+        or not isinstance(
+            value,
+            (
+                bool,
+                int,
+                float,
+                complex,
+                np.bool_,
+                np.integer,
+                np.floating,
+                np.complexfloating,
+            ),
+        )
+        for value in values
+    ):
+        return None
+
+    if any(isinstance(value, (np.longdouble, np.clongdouble)) for value in values):
+        dtype = np.dtype(np.clongdouble)
+    else:
+        dtype = np.result_type(*[np.asarray(value).dtype for value in values])
+    if not np.issubdtype(dtype, np.complexfloating):
+        return None
+
+    real_dtype = np.empty((), dtype=dtype).real.dtype
+    integer_precision = np.finfo(real_dtype).nmant + 1
+    if any(
+        isinstance(value, (int, np.integer))
+        and not isinstance(value, (bool, np.bool_))
+        and abs(int(value)).bit_length() > integer_precision
+        for value in values
+    ):
+        return None
+    return dtype
+
+
 def _prepare_binary_clf_inputs(y_true, y_score):
     """Validate and align binary-classification labels and scores."""
     y_true = np.ma.asarray(y_true)
@@ -901,10 +956,15 @@ def _prepare_binary_clf_inputs(y_true, y_score):
             scores_are_finite = False
     if not scores_are_finite:
         raise ValueError("y_score should only contain finite values")
-    if y_score.dtype.kind == "O" and all(
-        isinstance(value, (complex, np.complexfloating)) for value in y_score
-    ):
-        y_score = np.asarray(y_score.tolist(), dtype=complex)
+    if y_score.dtype.kind == "O":
+        complex_dtype = _complex_score_dtype(y_score)
+        has_complex_score = any(
+            isinstance(value, (complex, np.complexfloating)) for value in y_score
+        )
+        if has_complex_score and complex_dtype is None:
+            raise ValueError("y_score should contain compatible numeric values")
+        if complex_dtype is not None:
+            y_score = np.asarray(y_score.tolist(), dtype=complex_dtype)
     if any(_is_missing(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
     if any(_is_infinite_label(value) for value in y_true):
