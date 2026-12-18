@@ -246,7 +246,7 @@ def test_start_env_eviction_only_runs_when_enabled(env_path):
 def test_env_idle_seconds_cannot_shift_existing_positional_arguments():
     for func in (run_server.start_server, run_server._serve):
         params = list(inspect.signature(func).parameters)
-        assert params[-1] == "env_idle_seconds"
+        assert params[-2:] == ["env_idle_seconds", "debug"]
 
 
 class _Handler:
