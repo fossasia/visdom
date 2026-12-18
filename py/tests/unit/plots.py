@@ -1236,6 +1236,34 @@ def test_histogram2d_multi_value_xy_renders(capture_send):
     assert sent["payload"]["data"][0]["type"] == "histogram2d"
 
 
+@pytest.mark.parametrize(
+    "x, y",
+    [
+        (np.matrix([[1, 2, 3]]), np.matrix([[10, 20, 30]])),
+        (np.matrix([[1], [2], [3]]), np.matrix([[10], [20], [30]])),
+        (np.matrix([[1, 2, 3]]), np.matrix([[10], [20], [30]])),
+    ],
+    ids=["row-matrices", "column-matrices", "mixed-matrices"],
+)
+def test_histogram2d_matrix_coordinates_are_flattened(capture_send, x, y):
+    sent = capture_send(lambda v: v.histogram2d(x, y))
+
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == [1, 2, 3]
+    assert trace["y"] == [10, 20, 30]
+
+
+def test_histogram2d_masked_matrix_coordinates_are_flattened(capture_send):
+    x = np.ma.array(np.matrix([[1, 999, 3]]), mask=[[False, True, False]])
+    y = np.ma.array(np.matrix([[10], [20], [30]]), mask=[[False], [True], [False]])
+
+    sent = capture_send(lambda v: v.histogram2d(x, y))
+
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == [1, 3]
+    assert trace["y"] == [10, 30]
+
+
 def test_histogram2d_excludes_partially_masked_x(capture_send):
     x = np.ma.array([1, 999, 3], mask=[False, True, False])
     y = np.array([10, 20, 30])
