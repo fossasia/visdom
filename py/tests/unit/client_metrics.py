@@ -129,9 +129,15 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
         np.array([0.0, 1.0, np.nan]),
         np.array([0.0, 1.0, np.inf]),
         np.array([0.0, 1.0, -np.inf]),
+        np.array([0.0, 1.0, complex(1.0, float("inf"))]),
+        np.array([0.0, 1.0, complex(1.0, float("nan"))]),
+        np.array([np.timedelta64(1, "s"), np.timedelta64(2, "s"), np.timedelta64("NaT", "s")]),
         np.array([0, 1, None], dtype=object),
+        np.array([0, 1, np.longdouble("inf")], dtype=object),
         np.array(["spam", "ham", None], dtype=object),
         np.array(["spam", "ham", np.nan], dtype=object),
+        ["spam", "ham", np.nan],
+        ("spam", "ham", None),
     ],
 )
 def test_binary_clf_curve_rejects_missing_or_non_finite_y_true(y_true):
@@ -143,6 +149,42 @@ def test_binary_clf_curve_rejects_missing_or_non_finite_y_true(y_true):
         _compute_roc_curve(y_true, scores)
     with pytest.raises(ValueError, match="y_true should only contain finite values"):
         _compute_pr_curve(y_true, scores)
+
+
+def test_binary_clf_curve_accepts_finite_longdouble_in_object_array():
+    """Finite numpy floating scalars in object arrays stay valid without double narrowing."""
+    y_true = np.array([np.longdouble(0), np.longdouble(1)], dtype=object)
+    fps, tps = _binary_clf_curve(y_true, np.array([0.1, 0.9]))
+    np.testing.assert_array_equal(tps, [1.0, 1.0])
+    np.testing.assert_array_equal(fps, [0.0, 1.0])
+
+
+def test_pr_curve_and_roc_curve_preserve_masks_and_exclude_masked_baseline(tmp_path):
+    """Visdom.pr_curve baseline and Visdom.roc_curve exclude masked observations."""
+    from visdom import Visdom
+
+    sent = []
+    v = Visdom(offline=True, log_to_filename=str(tmp_path / "vis.log"))
+    v._on_send = lambda msg, _ep: sent.append(msg)
+
+    # Masked score at index 2 must exclude that sample from BOTH the curve and the baseline (1/2, not 2/3).
+    v.pr_curve(
+        y_true=np.array([0, 1, 1]),
+        y_score=np.ma.masked_array([0.1, 0.9, 0.2], mask=[False, False, True]),
+    )
+    pr_traces = sent[-1]["data"]
+    assert pr_traces[0]["x"] == [0.0, 1.0, 1.0]
+    assert pr_traces[0]["y"] == [1.0, 1.0, 0.5]
+    assert pr_traces[1]["y"] == [0.5, 0.5]
+
+    # Masked label at index 2 must be preserved through _ravel_preserving_mask in roc_curve.
+    v.roc_curve(
+        y_true=np.ma.masked_array([0, 1, 1], mask=[False, False, True]),
+        y_score=np.array([0.1, 0.9, 0.2]),
+    )
+    roc_trace = sent[-1]["data"][0]
+    assert roc_trace["x"] == [0.0, 0.0, 1.0]
+    assert roc_trace["y"] == [0.0, 1.0, 1.0]
 
 
 def test_binary_clf_curve_omits_masked_entries():

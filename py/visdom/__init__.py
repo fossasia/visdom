@@ -812,11 +812,19 @@ def pytorch_wrap(f):
     return wrapped_f
 
 
-def _binary_clf_curve(y_true, y_score, pos_label=1):
-    """Compute true/false positives per distinct score threshold."""
+def _ravel_preserving_mask(arr):
+    """Flatten ``arr`` to 1-D while preserving any MaskedArray mask."""
+    return np.ma.ravel(arr) if np.ma.isMaskedArray(arr) else np.ravel(arr)
+
+
+def _filter_binary_clf_inputs(y_true, y_score):
+    """Validate and mask-filter binary classification labels and scores."""
     y_true_masked = np.ma.isMaskedArray(y_true)
     y_score_masked = np.ma.isMaskedArray(y_score)
-    y_true_arr = np.asarray(y_true)
+    if isinstance(y_true, (list, tuple)) and not y_true_masked:
+        y_true_arr = np.array(y_true, dtype=object)
+    else:
+        y_true_arr = np.asarray(y_true)
     y_score_arr = np.asarray(y_score)
 
     if y_true_arr.ndim != 1:
@@ -842,18 +850,31 @@ def _binary_clf_curve(y_true, y_score, pos_label=1):
     if not np.all(np.isfinite(y_score_arr)):
         raise ValueError("y_score should only contain finite values")
 
-    if y_true_arr.dtype.kind == "f":
+    if y_true_arr.dtype.kind in ("f", "c"):
         if not np.all(np.isfinite(y_true_arr)):
             raise ValueError("y_true should only contain finite values")
-    elif y_true_arr.dtype.kind == "M":
+    elif y_true_arr.dtype.kind in ("M", "m"):
         if np.isnat(y_true_arr).any():
             raise ValueError("y_true should only contain finite values")
     elif y_true_arr.dtype == object:
         for val in y_true_arr.tolist():
-            if _is_missing(val) or (
-                isinstance(val, (float, np.floating)) and not math.isfinite(val)
-            ):
+            if _is_missing(val):
                 raise ValueError("y_true should only contain finite values")
+            if isinstance(val, (np.floating, np.complexfloating)):
+                if not bool(np.isfinite(val)):
+                    raise ValueError("y_true should only contain finite values")
+            elif isinstance(val, complex):
+                if not (math.isfinite(val.real) and math.isfinite(val.imag)):
+                    raise ValueError("y_true should only contain finite values")
+            elif isinstance(val, float) and not math.isfinite(val):
+                raise ValueError("y_true should only contain finite values")
+
+    return y_true_arr, y_score_arr
+
+
+def _binary_clf_curve(y_true, y_score, pos_label=1):
+    """Compute true/false positives per distinct score threshold."""
+    y_true_arr, y_score_arr = _filter_binary_clf_inputs(y_true, y_score)
 
     y_true_pos = y_true_arr == pos_label
     desc_score_indices = np.argsort(y_score_arr, kind="mergesort")[::-1]
@@ -4381,8 +4402,8 @@ class Visdom(object):
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
             fpr, tpr = _compute_roc_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=_ravel_preserving_mask(y_true),
+                y_score=_ravel_preserving_mask(y_score),
                 pos_label=pos_label,
             )
         else:
@@ -4474,9 +4495,11 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            y_true_1d = _ravel_preserving_mask(y_true)
+            y_score_1d = _ravel_preserving_mask(y_score)
             precision, recall = _compute_pr_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=y_true_1d,
+                y_score=y_score_1d,
                 pos_label=pos_label,
             )
         else:
@@ -4492,8 +4515,8 @@ class Visdom(object):
         auc = _average_precision(precision, recall)
 
         if has_raw:
-            y_true_arr = np.ravel(np.asarray(y_true))
-            positive_rate = float(np.mean(y_true_arr == pos_label))
+            y_true_filtered, _ = _filter_binary_clf_inputs(y_true_1d, y_score_1d)
+            positive_rate = float(np.mean(y_true_filtered == pos_label))
         else:
             # Precision/recall alone don't preserve class counts, so
             # prevalence can't be recovered from them.
