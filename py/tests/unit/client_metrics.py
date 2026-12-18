@@ -195,6 +195,91 @@ def test_binary_clf_curves_reject_missing_or_nonfinite_labels(curve, y_true):
 
 
 @pytest.mark.parametrize(
+    "label",
+    [
+        float("inf"),
+        float("-inf"),
+        complex(float("inf"), 0),
+        Decimal("Infinity"),
+        Decimal("NaN"),
+    ],
+    ids=["inf", "negative-inf", "complex-inf", "decimal-inf", "decimal-nan"],
+)
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_nonfinite_numeric_labels(offline_client, method, label):
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        getattr(offline_client, method)(y_true=[0, label], y_score=[0.1, 0.9])
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_arbitrary_precision_integer_labels(capture_send, method):
+    label = 10**400
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, label], y_score=[0.1, 0.9], pos_label=label
+        )
+    )
+    assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize(
+    "method, expected_x, expected_y",
+    [
+        ("roc_curve", [0.0, 0.0, 0.5, 1.0], [0.0, 1.0, 1.0, 1.0]),
+        (
+            "pr_curve",
+            [0.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 0.5, 1 / 3],
+        ),
+    ],
+    ids=["roc", "pr"],
+)
+def test_public_curves_accept_scalar_tensor_scores(
+    capture_send, method, expected_x, expected_y
+):
+    torch = pytest.importorskip("torch")
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1, 0],
+            y_score=[torch.tensor(0.1), torch.tensor(0.9), torch.tensor(0.5)],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_nested_tensor_scores(capture_send, method):
+    torch = pytest.importorskip("torch")
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1],
+            y_score=[(torch.tensor(0.1),), [torch.tensor(0.9)]],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+
+
+def test_public_curves_filter_tensor_scores_with_mask(capture_send):
+    torch = pytest.importorskip("torch")
+    sent = capture_send(
+        lambda v: v.pr_curve(
+            y_true=[0, 1, 1],
+            y_score=[torch.tensor(0.1), np.ma.masked, torch.tensor(0.9)],
+        )
+    )
+    assert sent["payload"]["data"][0]["x"] == [0.0, 1.0, 1.0]
+    assert sent["payload"]["data"][0]["y"] == [1.0, 1.0, 0.5]
+
+
+@pytest.mark.parametrize(
     "curve, expected",
     [
         (_compute_roc_curve, (np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 1.0]))),

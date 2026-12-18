@@ -32,7 +32,7 @@ import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import numbers
 import operator
 from urllib.parse import quote, urlparse, urlunparse
@@ -842,6 +842,9 @@ def _flatten_curve_values(value):
             else:
                 flattened.extend(_flatten_curve_values(item))
         return flattened
+    converted = _to_numpy(value, preserve_lists=True)
+    if converted is not value:
+        return _flatten_curve_values(converted)
     if isinstance(value, np.ndarray):
         if value.dtype.kind != "O":
             return list(value.ravel())
@@ -858,10 +861,12 @@ def _flatten_curve_values(value):
 
 
 def _ravel_curve_input(value, preserve_labels=False):
+    torch_types = _resolve_torch_types()
     should_flatten = isinstance(value, (list, tuple)) and (
         preserve_labels
         or _contains_masked_value(value)
         or any(isinstance(item, (list, tuple, np.ndarray)) for item in value)
+        or bool(torch_types and any(isinstance(item, torch_types) for item in value))
     )
     should_flatten |= (
         isinstance(value, np.ndarray)
@@ -886,6 +891,8 @@ def _is_finite_score(value):
         return True
     if not isinstance(value, numbers.Number):
         return False
+    if isinstance(value, numbers.Integral):
+        return True
     try:
         return bool(np.isfinite(value))
     except (TypeError, ValueError, OverflowError):
@@ -920,13 +927,28 @@ def _prepare_binary_clf_inputs(y_true, y_score):
         raise ValueError("y_score should only contain finite values")
     if any(_is_missing(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
-    if any(
-        isinstance(value, numbers.Real) and not math.isfinite(value)
-        for value in y_true
-    ):
+    if any(not _is_finite_label(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
 
     return y_true, y_score
+
+
+def _is_finite_label(value):
+    if isinstance(value, numbers.Integral):
+        return True
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if isinstance(value, (complex, np.complexfloating)):
+        try:
+            return bool(np.isfinite(value.real) and np.isfinite(value.imag))
+        except (TypeError, ValueError, OverflowError):
+            return False
+    if not isinstance(value, numbers.Number):
+        return True
+    try:
+        return bool(np.isfinite(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _binary_clf_curve(y_true, y_score, pos_label=1, prepared=False):
@@ -998,7 +1020,7 @@ def _is_missing(value):
         return True
     try:
         return bool(value != value)  # NaN and NaT
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, InvalidOperation):
         return True  # pandas NA can't be compared
 
 
