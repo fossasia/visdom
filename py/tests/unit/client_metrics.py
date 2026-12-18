@@ -123,6 +123,102 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
     np.testing.assert_array_equal(fps, [0.0, 1.0, 1.0])
 
 
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+@pytest.mark.parametrize(
+    "y_true",
+    [
+        ["no", "yes", np.nan],
+        ("no", "yes", np.nan),
+        ["no", "yes", None],
+        ("no", "yes", None),
+    ],
+    ids=["list-nan", "tuple-nan", "list-none", "tuple-none"],
+)
+def test_public_curves_reject_missing_string_labels(offline_client, method, y_true):
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        getattr(offline_client, method)(
+            y_true=y_true, y_score=[0.1, 0.9, 0.8], pos_label="yes"
+        )
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_literal_nan_and_inf_labels(capture_send, method):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=["no", "yes", "nan", "inf"],
+            y_score=[0.1, 0.9, 0.2, 0.3],
+            pos_label="yes",
+        )
+    )
+    assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+@pytest.mark.parametrize(
+    "label",
+    [Decimal("Infinity"), Decimal("-Infinity"), complex(float("inf"), 0.0)],
+    ids=["decimal-positive-inf", "decimal-negative-inf", "complex-inf"],
+)
+def test_public_curves_reject_nonfinite_nonreal_labels(offline_client, method, label):
+    y_true = np.array([0, label], dtype=object)
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        getattr(offline_client, method)(y_true=y_true, y_score=[0.1, 0.9])
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_large_finite_integer_labels(capture_send, method):
+    label = 10**400
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, label], y_score=[0.1, 0.9], pos_label=label
+        )
+    )
+    assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_finite_longdouble_max(capture_send, method):
+    label = np.finfo(np.longdouble).max
+    y_true = np.array([0, label], dtype=object)
+    sent = capture_send(
+        lambda v: getattr(v, method)(y_true=y_true, y_score=[0.1, 0.9], pos_label=label)
+    )
+    assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_extended_longdouble_labels_when_supported(
+    capture_send, method
+):
+    if np.finfo(np.longdouble).max <= np.finfo(np.float64).max:
+        pytest.skip("platform longdouble has no range beyond float64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        label = np.longdouble("1e4000")
+    if not np.isfinite(label):
+        pytest.skip("platform longdouble cannot represent 1e4000")
+    y_true = np.array([0, label], dtype=object)
+    sent = capture_send(
+        lambda v: getattr(v, method)(y_true=y_true, y_score=[0.1, 0.9], pos_label=label)
+    )
+    assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_longdouble_infinity(offline_client, method):
+    label = np.longdouble("inf")
+    y_true = np.array([0, label], dtype=object)
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        getattr(offline_client, method)(y_true=y_true, y_score=[0.1, 0.9])
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_decimal_signaling_nan(offline_client, method):
+    y_true = np.array([0, Decimal("sNaN")], dtype=object)
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        getattr(offline_client, method)(y_true=y_true, y_score=[0.1, 0.9])
+
+
 @pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
 @pytest.mark.parametrize(
     "y_true",
@@ -685,6 +781,18 @@ def test_pr_curve_plots_recall_against_precision(capture_send):
     assert trace["x"][0] == 0.0
     assert trace["y"][0] == 1.0
     assert (np.diff(trace["x"]) >= 0).all()
+
+
+def test_pr_curve_accepts_column_vector_inputs(capture_send):
+    sent = capture_send(
+        lambda v: v.pr_curve(
+            y_true=np.array([[0], [1]]), y_score=np.array([[0.1], [0.9]])
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == [0.0, 1.0, 1.0]
+    assert trace["y"] == [1.0, 1.0, 0.5]
+    assert sent["payload"]["data"][1]["y"] == [0.5, 0.5]
 
 
 def test_pr_curve_baseline_is_the_positive_rate(capture_send):

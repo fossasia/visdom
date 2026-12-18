@@ -32,7 +32,7 @@ import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import numbers
 import operator
 from urllib.parse import quote, urlparse, urlunparse
@@ -755,9 +755,9 @@ def _resolve_torch_types():
     return tuple(kind for kind in kinds if isinstance(kind, type))
 
 
-def _to_numpy(a):
+def _to_numpy(a, preserve_lists=False):
     if isinstance(a, list):
-        return np.array(a)
+        return a if preserve_lists else np.array(a)
     # one isinstance against the whole tuple rather than a Python loop: this
     # runs per argument of every plot call, and with no torch imported and
     # nothing registered in torch_types it is a single dict lookup.
@@ -802,14 +802,41 @@ def _plain_scalar(value, what):
     return number
 
 
-def pytorch_wrap(f):
-    @wraps(f)
-    def wrapped_f(*args, **kwargs):
-        args = (_to_numpy(arg) for arg in args)
-        kwargs = {k: _to_numpy(v) for (k, v) in kwargs.items()}
-        return f(*args, **kwargs)
+def pytorch_wrap(f=None, *, preserve_lists=False):
+    def decorate(f):
+        @wraps(f)
+        def wrapped_f(*args, **kwargs):
+            args = (_to_numpy(arg, preserve_lists=preserve_lists) for arg in args)
+            kwargs = {
+                k: _to_numpy(v, preserve_lists=preserve_lists)
+                for (k, v) in kwargs.items()
+            }
+            return f(*args, **kwargs)
 
-    return wrapped_f
+        return wrapped_f
+
+    return decorate(f) if f is not None else decorate
+
+
+def _ravel_curve_input(value, preserve_labels=False):
+    if preserve_labels and isinstance(value, (list, tuple)):
+        value = np.array(value, dtype=object)
+    return np.ravel(value)
+
+
+def _is_infinite_label(value):
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Number):
+        return False
+    if isinstance(value, (complex, np.complexfloating)):
+        return not np.isfinite(value.real) or not np.isfinite(value.imag)
+    if isinstance(value, numbers.Integral):
+        return False
+    try:
+        return not bool(np.isfinite(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _prepare_binary_clf_inputs(y_true, y_score):
@@ -833,9 +860,7 @@ def _prepare_binary_clf_inputs(y_true, y_score):
         raise ValueError("y_score should only contain finite values")
     if any(_is_missing(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
-    if any(
-        isinstance(value, numbers.Real) and not math.isfinite(value) for value in y_true
-    ):
+    if any(_is_infinite_label(value) for value in y_true):
         raise ValueError("y_true should only contain finite values")
 
     return y_true, y_score
@@ -904,7 +929,7 @@ def _is_missing(value):
         return True
     try:
         return bool(value != value)  # NaN and NaT
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, InvalidOperation):
         return True  # pandas NA can't be compared
 
 
@@ -4331,7 +4356,7 @@ class Visdom(object):
             X=linedata, Y=labels, opts=opts, win=win, env=env, update=update, name=name
         )
 
-    @pytorch_wrap
+    @pytorch_wrap(preserve_lists=True)
     def roc_curve(
         self,
         y_true=None,
@@ -4371,9 +4396,11 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            y_true = _ravel_curve_input(y_true, preserve_labels=True)
+            y_score = _ravel_curve_input(y_score)
             fpr, tpr = _compute_roc_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=y_true,
+                y_score=y_score,
                 pos_label=pos_label,
             )
         else:
@@ -4420,7 +4447,7 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
+    @pytorch_wrap(preserve_lists=True)
     def pr_curve(
         self,
         y_true=None,
@@ -4465,9 +4492,11 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            y_true = _ravel_curve_input(y_true, preserve_labels=True)
+            y_score = _ravel_curve_input(y_score)
             precision, recall = _compute_pr_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=y_true,
+                y_score=y_score,
                 pos_label=pos_label,
             )
         else:
