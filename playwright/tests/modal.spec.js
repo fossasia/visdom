@@ -531,6 +531,12 @@ test.describe('Saved view when the environment changes', () => {
     await page.getByLabel('Environment name').fill(forked);
     await page.locator(envmodal + 'button', { hasText: 'fork' }).click();
     await page.locator(envmodal).press('Escape');
+    await expect(
+      page.locator(`.rc-tree-select [title="${forked}"]`)
+    ).toBeVisible();
+    await expect(
+      page.locator(`.rc-tree-select [title="${alpha}"]`)
+    ).toHaveCount(0);
     await expect(page.locator(currentView)).toHaveText('current');
     await expectRepackKeepsPanes(page, alpha);
   });
