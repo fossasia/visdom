@@ -106,7 +106,8 @@ def _coerce_image_slider_index(index):
     if isinstance(index, numbers.Real):
         if not math.isfinite(index):
             raise ValueError("image slider index must be finite")
-        if float(index).is_integer():
+        # Check in the original precision before converting to a frame number.
+        if index % 1 == 0:
             return int(index)
         raise ValueError(
             "image slider index must be an integer, got {!r}".format(index)
