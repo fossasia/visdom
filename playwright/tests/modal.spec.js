@@ -468,3 +468,76 @@ test.describe.serial('Test View Modal', () => {
     await page.locator(viewmodal).press('Escape');
   });
 });
+
+test.describe('Saved view when the environment changes', () => {
+  const currentView = viewselect + 'button#viewDropdown';
+  let alpha;
+  let beta;
+  let forked;
+
+  // open an env that has the view "myview" selected, next to an env without it
+  test.beforeEach(async ({ page, request }) => {
+    const prefix = 'view_switch_' + Math.floor(Math.random() * 1e6);
+    alpha = prefix + '_alpha';
+    beta = prefix + '_beta';
+    forked = prefix + '_forked';
+
+    for (const eid of [alpha, beta]) {
+      for (const title of ['one', 'two']) {
+        const response = await request.post('/events', {
+          data: {
+            eid,
+            win: title,
+            opts: { title },
+            data: [{ type: 'text', content: `${title} ${eid}` }],
+          },
+        });
+        expect(response.ok()).toBe(true);
+      }
+    }
+
+    await page.goto(`/env/${alpha}`);
+    await expect(page.locator('.layout .react-grid-item')).toHaveCount(2);
+    await page.locator(viewbutton).click();
+    await page.locator(viewmodal + 'input').fill('myview');
+    await page.locator(viewmodal + 'button', { hasText: 'fork' }).click();
+    await page.locator(viewmodal).press('Escape');
+    await expect(page.locator(currentView)).toHaveText('myview');
+  });
+
+  test.afterEach(async ({ request }) => {
+    for (const eid of [alpha, beta, forked]) {
+      await request.post('/delete_env', { data: { eid } });
+    }
+  });
+
+  async function expectRepackKeepsPanes(page, eid) {
+    await page.getByTitle('Repack', { exact: true }).click();
+    await expect(page.locator('.visdom-title')).toBeVisible();
+    await expect(page.locator('.layout .react-grid-item')).toHaveCount(2);
+    await expect(page.getByText(`one ${eid}`, { exact: true })).toBeVisible();
+    await expect(page.getByText(`two ${eid}`, { exact: true })).toBeVisible();
+  }
+
+  test('Switching env resets the selected view', async ({ page }) => {
+    await page.getByTitle('Next Environment').click();
+    await expect(page.getByText(`two ${beta}`, { exact: true })).toBeVisible();
+    await expect(page.locator(currentView)).toHaveText('current');
+    await expectRepackKeepsPanes(page, beta);
+  });
+
+  test('Forking env resets the selected view', async ({ page }) => {
+    await page.locator(envbutton).click();
+    await page.getByLabel('Environment name').fill(forked);
+    await page.locator(envmodal + 'button', { hasText: 'fork' }).click();
+    await page.locator(envmodal).press('Escape');
+    await expect(
+      page.locator(`.rc-tree-select [title="${forked}"]`)
+    ).toBeVisible();
+    await expect(
+      page.locator(`.rc-tree-select [title="${alpha}"]`)
+    ).toHaveCount(0);
+    await expect(page.locator(currentView)).toHaveText('current');
+    await expectRepackKeepsPanes(page, alpha);
+  });
+});
