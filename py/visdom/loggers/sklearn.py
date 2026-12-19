@@ -5,11 +5,11 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextvars
 import datetime
 import functools
 import html
 import inspect
-import threading
 import time
 import warnings
 import weakref
@@ -29,6 +29,47 @@ _SECTION = (
     "style='font-size:10px;font-weight:bold;text-transform:uppercase;"
     "color:#888;margin:8px 0 4px'"
 )
+
+_FIT_DEPTH = contextvars.ContextVar("_visdom_sklearn_fit_depth", default=0)
+
+
+def _enable_thread_context_propagation():
+    """Propagate fit nesting depth only through joblib threading tasks."""
+    try:
+        from joblib._parallel_backends import ThreadingBackend
+    except ImportError:
+        return
+
+    original_submit = getattr(ThreadingBackend, "submit", None)
+    if original_submit is None or getattr(
+        original_submit, "_visdom_fit_depth_patched", False
+    ):
+        return
+
+    @functools.wraps(original_submit)
+    def patched_submit(self, func, callback=None):
+        fit_depth = _FIT_DEPTH.get()
+        if fit_depth == 0:
+            return original_submit(self, func, callback=callback)
+
+        def wrap_with_fit_depth(function):
+            def wrapped(*function_args, **function_kwargs):
+                token = _FIT_DEPTH.set(fit_depth)
+                try:
+                    return function(*function_args, **function_kwargs)
+                finally:
+                    _FIT_DEPTH.reset(token)
+
+            return wrapped
+
+        return original_submit(
+            self,
+            wrap_with_fit_depth(func),
+            callback=wrap_with_fit_depth(callback) if callback is not None else None,
+        )
+
+    patched_submit._visdom_fit_depth_patched = True
+    ThreadingBackend.submit = patched_submit
 
 
 class VisdomSklearnLogger:
@@ -78,22 +119,19 @@ class VisdomSklearnLogger:
             viz = _visdom.Visdom()
         self.viz = viz
         self.env = env
-        self._local = threading.local()
+        _enable_thread_context_propagation()
         self._wins = weakref.WeakKeyDictionary()
         self._seq = 0
 
     @property
     def _depth(self):
-        return getattr(self._local, "depth", 0)
-
-    @_depth.setter
-    def _depth(self, value):
-        self._local.depth = value
+        return _FIT_DEPTH.get()
 
     @classmethod
     def autolog(cls, viz=None, env=None):
         """Patch all sklearn estimators to log fit() calls to Visdom."""
         try:
+            import sklearn.model_selection as _ms
             from sklearn.model_selection import (
                 GridSearchCV,
                 RandomizedSearchCV,
@@ -104,6 +142,11 @@ class VisdomSklearnLogger:
                 "scikit-learn is required for VisdomSklearnLogger. "
                 "Install with: pip install scikit-learn"
             )
+        try:
+            import sklearn.model_selection._validation as _ms_val
+        except ImportError:
+            _ms_val = None
+
         instance = cls(viz, env)
         _viz_env = getattr(instance.viz, "env", None)
         instance.env = (
@@ -116,6 +159,23 @@ class VisdomSklearnLogger:
             instance._patch(cv_cls, is_cv=True)
         for _name, est_cls in all_estimators():
             instance._patch(est_cls, is_cv=False)
+        for fn_name in (
+            "cross_val_score",
+            "cross_validate",
+            "cross_val_predict",
+            "learning_curve",
+            "validation_curve",
+            "permutation_test_score",
+        ):
+            instance._patch_func(_ms, fn_name)
+        if _ms_val is not None:
+            for fn_name in (
+                "_fit_and_score",
+                "_fit_and_predict",
+                "_score",
+                "_permutation_test_score",
+            ):
+                instance._patch_func(_ms_val, fn_name)
 
     @staticmethod
     def _fit_signature(original):
@@ -171,12 +231,12 @@ class VisdomSklearnLogger:
             logger = visdom_cls.active
             if logger is None:
                 return original(self_est, *args, **kwargs)
-            logger._depth += 1
             t0 = time.time()
+            depth_token = _FIT_DEPTH.set(logger._depth + 1)
             try:
                 result = original(self_est, *args, **kwargs)
             finally:
-                logger._depth -= 1
+                _FIT_DEPTH.reset(depth_token)
             duration = time.time() - t0
             if logger._depth == 0:
                 try:
@@ -197,6 +257,28 @@ class VisdomSklearnLogger:
 
         patched_fit._visdom_patched = True
         cls.fit = patched_fit
+
+    def _patch_func(self, module, func_name):
+        """Wrap CV helper functions so inner fold fits increment nesting depth."""
+        original = getattr(module, func_name, None)
+        if original is None or getattr(original, "_visdom_patched", False):
+            return
+
+        visdom_cls = self.__class__
+
+        @functools.wraps(original)
+        def patched_func(*args, **kwargs):
+            logger = visdom_cls.active
+            if logger is None:
+                return original(*args, **kwargs)
+            depth_token = _FIT_DEPTH.set(logger._depth + 1)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                _FIT_DEPTH.reset(depth_token)
+
+        patched_func._visdom_patched = True
+        setattr(module, func_name, patched_func)
 
     def _win(self, est, name):
         """Window id for one of est's panes, stable across refits.
