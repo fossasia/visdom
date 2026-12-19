@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from visdom.data_model.json_store import HASHED_ENV_RE, JSONStore
 from visdom.server.server_state import ServerState
-from visdom.utils.server_utils import AccessTrackingDict, LazyEnvData
+from visdom.utils.server_utils import AccessTrackingDict, LazyEnvData, escape_eid
 from visdom.utils.shared_utils import ensure_dir_exists
 
 # How long a disk scan is reused before the directories are walked again.
@@ -397,7 +397,8 @@ class WorkspaceEnvManager:
             if stat.st_mtime >= cutoff:
                 continue
             eid = _stored_eid(entry)
-            if eid is not None and eid not in keep:
+            # Deleting an unescaped id would remove the escaped id's file.
+            if eid is not None and eid not in keep and eid == escape_eid(eid):
                 expired.append(
                     {"eid": eid, "bytes": stat.st_size, "last_written": stat.st_mtime}
                 )

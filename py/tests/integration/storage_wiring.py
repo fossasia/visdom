@@ -140,6 +140,19 @@ def test_eager_loads_plain_dicts(store, app_factory):
     assert app.state["expt"] == env_payload()
 
 
+def test_unescaped_filename_does_not_overwrite_an_env(store, env_path, app_factory):
+    """``exp .json`` is not loaded as a second env that also saves to ``exp.json``."""
+    store.save_env("exp", env_payload("w1"))
+    with open(os.path.join(env_path, "exp .json"), "w") as fn:
+        json.dump(env_payload("w1"), fn)
+    app = app_factory(eager_data_loading=True)
+
+    app.state["exp"]["jsons"]["w2"] = {"id": "w2"}
+    app.shutdown_storage()
+
+    assert set(store.load_env("exp")["jsons"]) == {"w1", "w2"}
+
+
 def test_eager_preserves_extra_env_keys(store, app_factory):
     """Eager loading keeps env keys the server itself does not read.
 

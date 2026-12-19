@@ -210,6 +210,40 @@ class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
         self.assertEqual(json.loads(resp.body)["eid"], "original_env")
         self.assertEqual(len(self.panes("original_env")), 1)
 
+    def test_an_unescaped_eid_replays_into_its_escaped_env(self):
+        for eid, escaped in (
+            ("exp/run1", "exp_run1"),
+            ("exp\\run2", "exp_run2"),
+            ("exp\nrun3", "exp-run3"),
+            (" exp_run4 ", "exp_run4"),
+        ):
+            self.create_text_window(eid=escaped, win="notes")
+            calls = [
+                {
+                    "endpoint": "events",
+                    "msg": content_args("text", "epoch 0", win="w1", eid=eid),
+                },
+                {
+                    "endpoint": "update",
+                    "msg": {
+                        "win": "w1",
+                        "eid": eid,
+                        "data": [{"type": "text", "content": "epoch 1"}],
+                    },
+                },
+            ]
+            rel_path = self.write_run("run_" + escaped, calls)
+            for body in ({"path": rel_path}, {"path": rel_path, "eid": eid}):
+                with self.subTest(body=body):
+                    resp = self.post_json("/restore_run", body)
+
+                    self.assertEqual(resp.code, 200, resp.body)
+                    self.assertEqual(json.loads(resp.body)["eid"], escaped)
+                    self.assertNotIn(eid, self._app.state)
+                    saved = self._app.storage.load_env(escaped)["jsons"]
+                    self.assertEqual(set(saved), {"notes", "w1"})
+                    self.assertEqual(saved["w1"]["content"], "epoch 0<br>epoch 1")
+
     def test_broadcasts_the_new_environment_to_env_state(self):
         calls = [
             {
