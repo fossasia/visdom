@@ -1152,6 +1152,10 @@ class ForkEnvHandler(BaseHandler):
 
 
 class EnvHandler(BaseHandler):
+    def initialize(self, server_state):
+        super().initialize(server_state)
+        self.base_url = self.server_state.base_url
+
     @check_auth
     def get(self, eid):
         original_eid = eid
@@ -1162,7 +1166,10 @@ class EnvHandler(BaseHandler):
             )
 
         if original_eid != eid:
-            self.redirect(f"/env/{eid}")
+            target = f"{self.base_url}/env/{eid}"
+            if self.request.query:
+                target = f"{target}?{self.request.query}"
+            self.redirect(target)
             return
 
         self.render(
