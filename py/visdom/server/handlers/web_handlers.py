@@ -35,6 +35,7 @@ from visdom.utils.shared_utils import (
     NanSafeEncoder,
 )
 from visdom.utils.server_utils import (
+    advance_env_generation,
     check_auth,
     check_readonly,
     create_args_for_append,
@@ -1053,6 +1054,7 @@ class DeleteEnvHandler(BaseHandler):
         eid = escape_eid(eid)
         if eid == "main":
             return None
+        advance_env_generation(handler, eid)
         handler.state.pop(eid, None)
         removal = delete_env_off_loop(handler, eid)
         broadcast_envs(handler)
