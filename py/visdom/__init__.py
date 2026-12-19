@@ -826,6 +826,24 @@ def _contains_masked_value(value):
     )
 
 
+def _curve_value_leaf_count(value):
+    if isinstance(value, np.ma.MaskedArray):
+        if value.dtype.kind != "O":
+            return value.size
+        data = np.ma.getdata(value).ravel()
+        return sum(_curve_value_leaf_count(item) for item in data)
+    converted = _to_numpy(value, preserve_lists=True)
+    if converted is not value:
+        return _curve_value_leaf_count(converted)
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind != "O":
+            return value.size
+        return sum(_curve_value_leaf_count(item) for item in value.ravel())
+    if isinstance(value, (list, tuple)):
+        return sum(_curve_value_leaf_count(item) for item in value)
+    return 1
+
+
 def _flatten_curve_values(value):
     if isinstance(value, np.ma.MaskedArray):
         if value.dtype.kind != "O":
@@ -838,7 +856,7 @@ def _flatten_curve_values(value):
         outer_mask = np.ma.getmaskarray(value).ravel()
         for item, is_masked in zip(data, outer_mask):
             if is_masked:
-                flattened.append(np.ma.masked)
+                flattened.extend([np.ma.masked] * _curve_value_leaf_count(item))
             else:
                 flattened.extend(_flatten_curve_values(item))
         return flattened
@@ -864,14 +882,21 @@ def _ravel_curve_input(value, preserve_labels=False):
     if isinstance(value, (list, tuple)):
         try:
             converted = np.ma.asarray(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, np.ma.MaskError):
             converted = None
         if (
             converted is not None
             and converted.ndim == 1
             and converted.dtype.kind in "biufc"
         ):
-            return np.ravel(converted)
+            if np.ma.getmaskarray(converted).any():
+                return np.ravel(converted)
+            if preserve_labels and converted.dtype.kind in "fc":
+                original = np.asarray(value, dtype=object)
+                if not np.array_equal(original, np.asarray(converted, dtype=object)):
+                    converted = None
+            if converted is not None:
+                return np.ravel(converted)
 
     torch_types = _resolve_torch_types()
     should_flatten = isinstance(value, (list, tuple)) and (
