@@ -44,6 +44,8 @@ from visdom import (
     _compute_pr_curve,
     _compute_roc_curve,
     _curve_legend,
+    _flatten_curve_values,
+    _ravel_curve_input,
     _trapz_area,
     _validate_curve_range,
 )
@@ -231,6 +233,42 @@ def test_public_curves_accept_fraction_labels(capture_send, method):
         )
     )
     assert sent["payload"]["data"][0]["type"] == "scatter"
+
+
+@pytest.mark.parametrize("value", [np.array([0, 1, 0]), [0, 1, 0]])
+def test_curve_input_fast_path_skips_recursive_flattening(value):
+    with patch("visdom._flatten_curve_values", side_effect=AssertionError):
+        result = _ravel_curve_input(value, preserve_labels=True)
+
+    np.testing.assert_array_equal(result, [0, 1, 0])
+
+
+def test_curve_input_masked_list_keeps_mask_aware_path():
+    result = _ravel_curve_input([0, np.ma.masked, 1], preserve_labels=True)
+
+    assert np.ma.isMaskedArray(result)
+    np.testing.assert_array_equal(np.ma.getmaskarray(result), [False, True, False])
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_keep_numeric_inputs_vectorized(capture_send, method):
+    y_true = np.tile([0, 1], 512)
+    y_score = np.linspace(0.0, 1.0, y_true.size)
+
+    with patch("visdom._flatten_curve_values", side_effect=AssertionError):
+        array_sent = capture_send(
+            lambda v: getattr(v, method)(y_true=y_true, y_score=y_score)
+        )
+        list_sent = capture_send(
+            lambda v: getattr(v, method)(
+                y_true=y_true.tolist(), y_score=y_score.tolist()
+            )
+        )
+
+    array_trace = array_sent["payload"]["data"][0]
+    list_trace = list_sent["payload"]["data"][0]
+    assert list_trace["x"] == array_trace["x"]
+    assert list_trace["y"] == array_trace["y"]
 
 
 @pytest.mark.parametrize(

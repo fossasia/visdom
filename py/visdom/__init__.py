@@ -861,6 +861,18 @@ def _flatten_curve_values(value):
 
 
 def _ravel_curve_input(value, preserve_labels=False):
+    if isinstance(value, (list, tuple)):
+        try:
+            converted = np.ma.asarray(value)
+        except (TypeError, ValueError):
+            converted = None
+        if (
+            converted is not None
+            and converted.ndim == 1
+            and converted.dtype.kind in "biufc"
+        ):
+            return np.ravel(converted)
+
     torch_types = _resolve_torch_types()
     should_flatten = isinstance(value, (list, tuple)) and (
         preserve_labels
