@@ -295,6 +295,34 @@ def test_public_curves_preserve_nested_masked_slot_alignment(capture_send, metho
 
 
 @pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_handle_deeply_nested_masked_slot(capture_send, method):
+    nested = [0, 1]
+    for _ in range(2000):
+        nested = [nested]
+    labels_data = np.empty(3, dtype=object)
+    labels_data[0] = nested
+    labels_data[1:] = [0, 1]
+    labels = np.ma.array(labels_data, mask=[True, False, False])
+
+    flattened = _flatten_curve_values(labels)
+    assert len(flattened) == 4
+    assert all(np.ma.is_masked(value) for value in flattened[:2])
+
+    sent = capture_send(
+        lambda v: getattr(v, method)(y_true=labels, y_score=[0.1, 0.2, 0.3, 0.9])
+    )
+    traces = sent["payload"]["data"]
+    curve = traces[0]
+    if method == "roc_curve":
+        assert curve["x"] == [0.0, 0.0, 1.0]
+        assert curve["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert curve["x"] == [0.0, 1.0, 1.0]
+        assert curve["y"] == [1.0, 1.0, 0.5]
+        assert traces[1]["y"] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
 @pytest.mark.parametrize("masked_input", ["label", "score"])
 def test_public_curves_filter_embedded_masked_scalar_arrays(
     capture_send, method, masked_input

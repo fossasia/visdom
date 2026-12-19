@@ -827,21 +827,31 @@ def _contains_masked_value(value):
 
 
 def _curve_value_leaf_count(value):
-    if isinstance(value, np.ma.MaskedArray):
-        if value.dtype.kind != "O":
-            return value.size
-        data = np.ma.getdata(value).ravel()
-        return sum(_curve_value_leaf_count(item) for item in data)
-    converted = _to_numpy(value, preserve_lists=True)
-    if converted is not value:
-        return _curve_value_leaf_count(converted)
-    if isinstance(value, np.ndarray):
-        if value.dtype.kind != "O":
-            return value.size
-        return sum(_curve_value_leaf_count(item) for item in value.ravel())
-    if isinstance(value, (list, tuple)):
-        return sum(_curve_value_leaf_count(item) for item in value)
-    return 1
+    pending = [value]
+    leaf_count = 0
+    while pending:
+        value = pending.pop()
+        if isinstance(value, np.ma.MaskedArray):
+            if value.dtype.kind != "O":
+                leaf_count += value.size
+            else:
+                pending.extend(np.ma.getdata(value).ravel())
+            continue
+        converted = _to_numpy(value, preserve_lists=True)
+        if converted is not value:
+            pending.append(converted)
+            continue
+        if isinstance(value, np.ndarray):
+            if value.dtype.kind != "O":
+                leaf_count += value.size
+            else:
+                pending.extend(value.ravel())
+            continue
+        if isinstance(value, (list, tuple)):
+            pending.extend(value)
+            continue
+        leaf_count += 1
+    return leaf_count
 
 
 def _flatten_curve_values(value):
