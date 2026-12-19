@@ -3427,6 +3427,9 @@ class Visdom(object):
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
         """
 
+        nrow, padding, win, env, opts = (
+            _to_numpy(arg) for arg in (nrow, padding, win, env, opts)
+        )
         # If list of images, convert to a 4D tensor
         if isinstance(tensor, list):
             items = [np.asarray(_to_numpy(t)) for t in tensor]
