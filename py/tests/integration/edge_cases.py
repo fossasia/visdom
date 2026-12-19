@@ -42,6 +42,21 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
         self._assert_escaped_to("a/b", "a_b")
         self.assertEqual(self.fetch("/env/a%2Fb").code, 200)
 
+    def test_env_page_redirect_encodes_id_and_preserves_query(self):
+        self.create_text_window(eid="a/b?c", content="escaped")
+        response = self.fetch(
+            "/env/a%2Fb%3Fc?view=1",
+            follow_redirects=False,
+        )
+        self.assertEqual(response.code, 302)
+        self.assertEqual(response.headers["Location"], "/env/a_b%3Fc?view=1")
+
+    def test_env_page_does_not_redirect_dot_segment_ids(self):
+        self.create_text_window(eid=" .. ", content="dot segment")
+        response = self.fetch("/env/%20..", follow_redirects=False)
+        self.assertEqual(response.code, 200)
+        self.assertNotIn("Location", response.headers)
+
     def test_backslash_becomes_underscore(self):
         self._assert_escaped_to("a\\b", "a_b")
 
