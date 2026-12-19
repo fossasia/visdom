@@ -299,6 +299,66 @@ class TestLayoutAndOptsUpdates(PlotUpdateTestCase):
         self.assertEqual(self.traces(win)[0]["name"], "renamed_trace")
 
 
+class TestInvalidLegendOnRepeatedAppends(PlotUpdateTestCase):
+    """A legend that is not a list never breaks a later append.
+
+    The client resends the same ``opts`` on every append. A bad legend used to
+    be stored on the pane by the first one; the next compared equal to it and
+    ``legend_renames_nothing`` then raised on ``len()`` or indexing, so every
+    append after the first answered 500.
+    """
+
+    INVALID_LEGENDS = (3, True, {"a": 1}, "ab")
+
+    def append(self, win, x, legend, name=None):
+        extra = {"name": name} if name is not None else {}
+        return self.update(
+            win,
+            [{"type": "scatter", "x": [x], "y": [x], "name": "t1"}],
+            append=True,
+            opts={"legend": legend},
+            **extra,
+        )
+
+    def test_repeated_appends_succeed(self):
+        for legend in self.INVALID_LEGENDS:
+            for name in (None, "t1"):
+                with self.subTest(legend=legend, name=name):
+                    win = self.create_scatter()
+                    for x in (3, 4, 5):
+                        resp = self.append(win, x, legend, name=name)
+                        self.assertEqual(resp.code, 200, resp.body)
+                    trace = self.traces(win)[0]
+                    self.assertEqual(trace["x"], [1, 2, 3, 4, 5])
+                    self.assertEqual(trace["name"], "t1")
+
+    def test_an_invalid_legend_is_not_stored_on_the_pane(self):
+        for legend in self.INVALID_LEGENDS:
+            with self.subTest(legend=legend):
+                win = self.create_scatter()
+                self.append(win, 3, legend)
+                self.assertNotIn("legend", self.get_win_data(win))
+
+    def test_a_pane_already_holding_an_invalid_legend_still_appends(self):
+        """An env saved before the fix may hold a bad legend already."""
+        for legend in self.INVALID_LEGENDS:
+            with self.subTest(legend=legend):
+                win = self.create_scatter()
+                self._app.state["main"]["jsons"][win]["legend"] = legend
+                for x in (3, 4):
+                    resp = self.append(win, x, legend)
+                    self.assertEqual(resp.code, 200, resp.body)
+                self.assertEqual(self.traces(win)[0]["x"], [1, 2, 3, 4])
+
+    def test_a_valid_legend_still_renames_on_repeated_appends(self):
+        win = self.create_scatter()
+        for x in (3, 4):
+            resp = self.append(win, x, ["renamed"])
+            self.assertEqual(resp.code, 200, resp.body)
+        self.assertEqual(self.traces(win)[0]["name"], "renamed")
+        self.assertEqual(self.get_win_data(win)["legend"], ["renamed"])
+
+
 class TestCategoricalXUpdate(PlotUpdateTestCase):
     """A categorical x axis must survive the all-missing-points check.
 
