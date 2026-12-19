@@ -178,7 +178,14 @@ def test_public_curves_accept_literal_nan_and_inf_labels(capture_send, method):
             pos_label="yes",
         )
     )
-    assert sent["payload"]["data"][0]["type"] == "scatter"
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1 / 3, 2 / 3, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5, 1 / 3, 0.25]
+        assert sent["payload"]["data"][1]["y"] == [0.25, 0.25]
 
 
 @pytest.mark.parametrize("curve", [_compute_roc_curve, _compute_pr_curve])
@@ -222,7 +229,14 @@ def test_public_curves_accept_arbitrary_precision_integer_labels(capture_send, m
             y_true=[0, label], y_score=[0.1, 0.9], pos_label=label
         )
     )
-    assert sent["payload"]["data"][0]["type"] == "scatter"
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+        assert sent["payload"]["data"][1]["y"] == [0.5, 0.5]
 
 
 @pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
@@ -232,7 +246,14 @@ def test_public_curves_accept_fraction_labels(capture_send, method):
             y_true=[Fraction(0), Fraction(1)], y_score=[0.1, 0.9]
         )
     )
-    assert sent["payload"]["data"][0]["type"] == "scatter"
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+        assert sent["payload"]["data"][1]["y"] == [0.5, 0.5]
 
 
 @pytest.mark.parametrize("value", [np.array([0, 1, 0]), [0, 1, 0]])
@@ -323,6 +344,58 @@ def test_public_curves_handle_deeply_nested_masked_slot(capture_send, method):
 
 
 @pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_handle_deeply_nested_unmasked_input(capture_send, method):
+    labels = [0, 1]
+    scores = [0.1, 0.9]
+    for _ in range(2000):
+        labels = [labels]
+        scores = [scores]
+
+    sent = capture_send(lambda v: getattr(v, method)(y_true=labels, y_score=scores))
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_handle_deeply_nested_object_array(capture_send, method):
+    nested_labels = [0, 1]
+    nested_scores = [0.1, 0.9]
+    for _ in range(2000):
+        nested_labels = [nested_labels]
+        nested_scores = [nested_scores]
+    labels = np.empty(1, dtype=object)
+    scores = np.empty(1, dtype=object)
+    labels[0] = nested_labels
+    scores[0] = nested_scores
+
+    sent = capture_send(lambda v: getattr(v, method)(y_true=labels, y_score=scores))
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_reject_cyclic_masked_slot(offline_client, method):
+    cycle = []
+    cycle.append(cycle)
+    values = np.empty(1, dtype=object)
+    values[0] = cycle
+    labels = np.ma.array(values, mask=[True])
+
+    with pytest.raises(ValueError, match="cyclic curve input"):
+        getattr(offline_client, method)(y_true=labels, y_score=[0.1])
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
 @pytest.mark.parametrize("masked_input", ["label", "score"])
 def test_public_curves_filter_embedded_masked_scalar_arrays(
     capture_send, method, masked_input
@@ -385,6 +458,27 @@ def test_public_curves_accept_scalar_tensor_scores(
     trace = sent["payload"]["data"][0]
     assert trace["x"] == expected_x
     assert trace["y"] == expected_y
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_accept_gradient_tensor_scores(capture_send, method):
+    torch = pytest.importorskip("torch")
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            y_true=[0, 1],
+            y_score=[
+                torch.tensor(0.1, requires_grad=True),
+                torch.tensor(0.9, requires_grad=True),
+            ],
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    if method == "roc_curve":
+        assert trace["x"] == [0.0, 0.0, 1.0]
+        assert trace["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert trace["x"] == [0.0, 1.0, 1.0]
+        assert trace["y"] == [1.0, 1.0, 0.5]
 
 
 @pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
@@ -1388,6 +1482,26 @@ def test_roc_curve_from_precomputed_points(capture_send):
     sent = capture_send(lambda v: v.roc_curve(fpr=[0.0, 0.5, 1.0], tpr=[0.0, 0.9, 1.0]))
     assert sent["payload"]["data"][0]["x"] == [0.0, 0.5, 1.0]
     assert sent["payload"]["data"][0]["y"] == [0.0, 0.9, 1.0]
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_public_curves_filter_masked_precomputed_points(capture_send, method):
+    masked_x = np.ma.array([0.0, 0.5, 0.75, 1.0], mask=[False, True, False, False])
+    masked_y = np.ma.array([0.0, 0.9, 0.8, 1.0], mask=[False, False, True, False])
+    if method == "roc_curve":
+        kwargs = {"fpr": masked_x, "tpr": masked_y}
+        expected_x = [0.0, 1.0]
+        expected_y = [0.0, 1.0]
+    else:
+        kwargs = {"recall": masked_x, "precision": masked_y}
+        expected_x = [0.0, 1.0]
+        expected_y = [0.0, 1.0]
+
+    sent = capture_send(lambda v: getattr(v, method)(**kwargs))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == expected_x
+    assert trace["y"] == expected_y
+    assert len(sent["payload"]["data"]) == (2 if method == "roc_curve" else 1)
 
 
 @pytest.mark.parametrize(

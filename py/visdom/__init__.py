@@ -819,73 +819,146 @@ def pytorch_wrap(f=None, *, preserve_lists=False):
 
 
 def _contains_masked_value(value):
-    if np.ma.is_masked(value):
-        return True
-    return isinstance(value, (list, tuple)) and any(
-        _contains_masked_value(item) for item in value
-    )
+    pending = [(value, False)]
+    active = set()
+    while pending:
+        value, exiting = pending.pop()
+        if exiting:
+            active.remove(value)
+            continue
+        if np.ma.is_masked(value):
+            return True
+        if isinstance(value, np.ma.MaskedArray):
+            if value.dtype.kind != "O":
+                continue
+            children = np.ma.getdata(value).ravel()
+        elif isinstance(value, np.ndarray):
+            if value.dtype.kind != "O":
+                continue
+            children = value.ravel()
+        elif isinstance(value, (list, tuple)):
+            children = value
+        else:
+            continue
+        identity = id(value)
+        if identity in active:
+            raise ValueError("cyclic curve input is not supported")
+        active.add(identity)
+        pending.append((identity, True))
+        pending.extend((child, False) for child in reversed(children))
+    return False
 
 
 def _curve_value_leaf_count(value):
-    pending = [value]
+    pending = [(value, False)]
     leaf_count = 0
+    active = set()
     while pending:
-        value = pending.pop()
+        value, exiting = pending.pop()
+        if exiting:
+            active.remove(value)
+            continue
         if isinstance(value, np.ma.MaskedArray):
             if value.dtype.kind != "O":
                 leaf_count += value.size
             else:
-                pending.extend(np.ma.getdata(value).ravel())
+                identity = id(value)
+                if identity in active:
+                    raise ValueError("cyclic curve input is not supported")
+                active.add(identity)
+                pending.append((identity, True))
+                pending.extend(
+                    (item, False) for item in reversed(np.ma.getdata(value).ravel())
+                )
             continue
         converted = _to_numpy(value, preserve_lists=True)
         if converted is not value:
-            pending.append(converted)
+            pending.append((converted, False))
             continue
         if isinstance(value, np.ndarray):
             if value.dtype.kind != "O":
                 leaf_count += value.size
             else:
-                pending.extend(value.ravel())
+                identity = id(value)
+                if identity in active:
+                    raise ValueError("cyclic curve input is not supported")
+                active.add(identity)
+                pending.append((identity, True))
+                pending.extend((item, False) for item in reversed(value.ravel()))
             continue
         if isinstance(value, (list, tuple)):
-            pending.extend(value)
+            identity = id(value)
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append((identity, True))
+            pending.extend((item, False) for item in reversed(value))
             continue
         leaf_count += 1
     return leaf_count
 
 
 def _flatten_curve_values(value):
-    if isinstance(value, np.ma.MaskedArray):
-        if value.dtype.kind != "O":
-            return [
-                np.ma.masked if np.ma.is_masked(item) else item
-                for item in value.ravel()
-            ]
-        flattened = []
-        data = np.ma.getdata(value).ravel()
-        outer_mask = np.ma.getmaskarray(value).ravel()
-        for item, is_masked in zip(data, outer_mask):
-            if is_masked:
-                flattened.extend([np.ma.masked] * _curve_value_leaf_count(item))
-            else:
-                flattened.extend(_flatten_curve_values(item))
-        return flattened
-    converted = _to_numpy(value, preserve_lists=True)
-    if converted is not value:
-        return _flatten_curve_values(converted)
-    if isinstance(value, np.ndarray):
-        if value.dtype.kind != "O":
-            return list(value.ravel())
-        flattened = []
-        for item in value.ravel():
-            flattened.extend(_flatten_curve_values(item))
-        return flattened
-    if isinstance(value, (list, tuple)):
-        flattened = []
-        for item in value:
-            flattened.extend(_flatten_curve_values(item))
-        return flattened
-    return [value]
+    flattened = []
+    pending = [("value", value)]
+    active = set()
+    while pending:
+        action, value = pending.pop()
+        if action == "exit":
+            active.remove(value)
+            continue
+        if action == "masked":
+            flattened.extend([np.ma.masked] * value)
+            continue
+        if action == "append":
+            flattened.append(value)
+            continue
+        if isinstance(value, np.ma.MaskedArray):
+            if value.dtype.kind != "O":
+                for item in reversed(value.ravel()):
+                    pending.append(
+                        ("masked", 1) if np.ma.is_masked(item) else ("append", item)
+                    )
+                continue
+            identity = id(value)
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append(("exit", identity))
+            data = np.ma.getdata(value).ravel()
+            masks = np.ma.getmaskarray(value).ravel()
+            for item, is_masked in reversed(list(zip(data, masks))):
+                if is_masked:
+                    pending.append(("masked", _curve_value_leaf_count(item)))
+                else:
+                    pending.append(("value", item))
+            continue
+        converted = _to_numpy(value, preserve_lists=True)
+        if converted is not value:
+            pending.append(("value", converted))
+            continue
+        if isinstance(value, np.ndarray):
+            identity = id(value)
+            if value.dtype.kind != "O":
+                for item in reversed(value.ravel()):
+                    pending.append(("append", item))
+                continue
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append(("exit", identity))
+            pending.extend(("value", item) for item in reversed(value.ravel()))
+            continue
+        if isinstance(value, (list, tuple)):
+            identity = id(value)
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append(("exit", identity))
+            pending.extend(("value", item) for item in reversed(value))
+            continue
+        flattened.append(value)
+    return flattened
 
 
 def _ravel_curve_input(value, preserve_labels=False):
@@ -894,17 +967,29 @@ def _ravel_curve_input(value, preserve_labels=False):
             converted = np.ma.asarray(value)
         except (TypeError, ValueError, np.ma.MaskError):
             converted = None
+        except RecursionError:
+            converted = None
+        except RuntimeError as error:
+            message = str(error).lower()
+            if "requires grad" not in message and "can't call numpy" not in message:
+                raise
+            converted = None
         if (
             converted is not None
             and converted.ndim == 1
             and converted.dtype.kind in "biufc"
         ):
-            if np.ma.getmaskarray(converted).any():
-                return np.ravel(converted)
+            converted_mask = np.ma.getmaskarray(converted)
             if preserve_labels and converted.dtype.kind in "fc":
-                original = np.asarray(value, dtype=object)
-                if not np.array_equal(original, np.asarray(converted, dtype=object)):
+                try:
+                    original = np.asarray(value, dtype=object)
+                except (TypeError, ValueError, np.ma.MaskError):
                     converted = None
+                else:
+                    converted_data = np.asarray(np.ma.getdata(converted), dtype=object)
+                    valid = ~converted_mask
+                    if not np.array_equal(original[valid], converted_data[valid]):
+                        converted = None
             if converted is not None:
                 return np.ravel(converted)
 
@@ -1273,14 +1358,18 @@ def _coerce_curve_xy(x, y, x_name, y_name, y_tiebreak_descending=False):
     such tiebreak (tpr ascends within a tied-fpr group, matching a plain
     ascending sort), so the default preserves that.
     """
-    x = np.asarray(x)
-    y = np.asarray(y)
+    x = np.ma.asarray(x)
+    y = np.ma.asarray(y)
     if x.ndim != 1:
         raise ValueError("{} should have 1 dim".format(x_name))
     if y.ndim != 1:
         raise ValueError("{} should have 1 dim".format(y_name))
     if x.shape[0] != y.shape[0]:
         raise ValueError("{} and {} should match".format(x_name, y_name))
+
+    mask = np.ma.getmaskarray(x) | np.ma.getmaskarray(y)
+    x = np.asarray(np.ma.getdata(x))[~mask]
+    y = np.asarray(np.ma.getdata(y))[~mask]
     if x.shape[0] <= 1:
         raise ValueError(
             "{} and {} should have at least 2 points".format(x_name, y_name)
