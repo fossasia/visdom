@@ -30,6 +30,24 @@ var ImagePane = function (props) {
   const { envID, id, contentID, title, type, selected, width, height } = props;
   var { isFocused, content } = props;
 
+  // A stored image_history pane may omit `selected`, point past the end of
+  // a truncated history, or hold no frames at all. Clamp the index into
+  // range (defaulting to the first frame) so rendering never indexes
+  // outside the history, mirroring PlotPane.
+  const historyContent =
+    type === 'image_history' && Array.isArray(content) ? content : null;
+  const clampSelected = (index) => {
+    if (!historyContent || historyContent.length === 0) return 0;
+    // Only numbers and numeric strings are valid selections. Converting
+    // anything else with Number() can throw (Symbol, throwing valueOf)
+    // or silently coerce (true -> 1, [1] -> 1), so fall back to the
+    // first frame instead.
+    if (typeof index !== 'number' && typeof index !== 'string') return 0;
+    const parsed = Number(index);
+    if (!Number.isFinite(parsed)) return 0;
+    return Math.min(Math.max(Math.trunc(parsed), 0), historyContent.length - 1);
+  };
+
   // state variables
   // --------------
   const paneRef = useRef();
@@ -38,7 +56,9 @@ var ImagePane = function (props) {
   const mouseLocationRef = useRef({ x: null, y: null });
   const [view, setView] = useState({ scale: 1, tx: 0, ty: 0 });
   const [imgDim, setImgDim] = useState({ width: null, height: 0 });
-  const [actualSelected, setActualSelected] = useState(props.selected);
+  const [actualSelected, setActualSelected] = useState(() =>
+    clampSelected(selected)
+  );
   const [mouseLocation, setMouseLocation] = useState({
     x: 0,
     y: 0,
@@ -241,7 +261,11 @@ var ImagePane = function (props) {
 
   // reset image selection upon property change
   useEffect(() => {
-    setActualSelected(selected);
+    if (selected !== undefined) {
+      setActualSelected(clampSelected(selected));
+    }
+    // clampSelected reads the current history; re-running on content
+    // changes would override a slider selection made in the meantime.
   }, [selected]);
 
   useEffect(() => {
@@ -374,7 +398,8 @@ var ImagePane = function (props) {
 
   // add image slider as widget
   if (type === 'image_history') {
-    if (props.show_slider) {
+    const selectedIndex = clampSelected(actualSelected);
+    if (props.show_slider && historyContent && historyContent.length > 0) {
       widgets.push(
         <div className="widget" key="image_slider">
           <div style={{ display: 'flex' }}>
@@ -382,18 +407,24 @@ var ImagePane = function (props) {
             <input
               type="range"
               min="0"
-              max={content.length - 1}
-              value={actualSelected}
+              max={historyContent.length - 1}
+              value={selectedIndex}
               onChange={updateSlider}
               onPointerUp={finalizeSlider}
               onKeyUp={finalizeSlider}
             />
-            <span>&nbsp;&nbsp;{actualSelected}&nbsp;&nbsp;</span>
+            <span>&nbsp;&nbsp;{selectedIndex}&nbsp;&nbsp;</span>
           </div>
         </div>
       );
     }
-    content = content[actualSelected];
+    content = historyContent ? historyContent[selectedIndex] : content;
+  }
+
+  // An empty history (or a malformed stored pane) leaves no frame to
+  // show; render an empty pane instead of crashing on content.caption.
+  if (!content || typeof content !== 'object') {
+    content = {};
   }
 
   useEffect(() => {
@@ -471,6 +502,7 @@ ImagePane = React.memo(ImagePane, (props, nextProps) => {
   )
     return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props.selected !== nextProps.selected) return false;
   return true;
 });
 
