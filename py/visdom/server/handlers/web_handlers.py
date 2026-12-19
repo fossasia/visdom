@@ -662,16 +662,24 @@ class UpdateHandler(BaseHandler):
             if background is not None or new_background is not None:
                 if new_background is None and append:
                     new_background = background
-                redrawn = [plot]
+                cover = None
                 if new_background is not None:
-                    redrawn.insert(0, cover_heatmap(new_background, plot))
-                # Only the traces the update named change, where they were.
-                selected, first = set(idxs), min(idxs)
+                    cover = cover_heatmap(new_background, plot)
+                # Only the traces the update named change, each in its own
+                # slot, so a trace between the two keeps its place. A new
+                # background goes right under the values.
+                plot_slot = idxs[-1]
+                background_slot = idxs[0] if background is not None else None
                 data = []
                 for i, trace in enumerate(pdata):
-                    if i == first:
-                        data.extend(redrawn)
-                    elif i not in selected:
+                    if i == background_slot:
+                        if cover is not None:
+                            data.append(cover)
+                    elif i == plot_slot:
+                        if cover is not None and background_slot is None:
+                            data.append(cover)
+                        data.append(plot)
+                    else:
                         data.append(trace)
                 p["content"]["data"] = data
 
@@ -685,6 +693,15 @@ class UpdateHandler(BaseHandler):
             trace = dict(new_data[0])
             trace["name"] = name
             pdata.append(trace)
+            return p
+
+        # Heatmaps are merged above, one at a time. An update that reaches more
+        # than one, and not as a background and its values, cannot say which
+        # it means, and the trace loop below would fail on their null ``x``.
+        if any(pdata[i]["type"] == "heatmap" for i in idxs):
+            logging.error(
+                "ERROR: The update matches more than one heatmap trace. Please pass the name of the trace to update."
+            )
             return p
 
         # Update traces. An unnamed update may carry fewer entries than the plot

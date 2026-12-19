@@ -181,21 +181,34 @@ def _heatmap(z, **extra):
 RED = [[0, "red"], [1, "red"]]
 
 
+def _legacy_background(z, **extra):
+    """The background the client sent before it marked it."""
+    return dict(_heatmap(z, x=None, y=None, showscale=False, colorscale=RED), **extra)
+
+
 @pytest.mark.parametrize(
     "background, found",
     [
         # marked by the client
         (_heatmap([[0, 0]], meta=shared_utils.NAN_BACKGROUND_META), True),
         # sent before the mark: zeros in a single color, without a scale
-        (_heatmap([[0.0, 0.0]], showscale=False, colorscale=RED), True),
+        (_legacy_background([[0.0, 0.0]]), True),
+        # ... and for a boolean X, where np.zeros_like gives False
+        (_legacy_background([[False, False]]), True),
         # a real heatmap drawn in a single color keeps its values
-        (_heatmap([[1, 2]], showscale=False, colorscale=RED), False),
-        (_heatmap([[0, 0, 0]], showscale=False, colorscale=RED), False),
-        (_heatmap([[0, 0]], showscale=True, colorscale=RED), False),
+        (_legacy_background([[1, 2]]), False),
+        (_legacy_background([[0, 0, 0]]), False),
+        (_legacy_background([[0, 0]], showscale=True), False),
+        # a real all-zero heatmap, such as one from plotlyplot(), has keys or
+        # labels the old background never had
+        (_legacy_background([[0, 0]], name="zeros"), False),
+        (_legacy_background([[0, 0]], zmin=0, zmax=1), False),
+        (_legacy_background([[0, 0]], x=["a", "b"]), False),
+        (_legacy_background([[0, 0]], colorscale=[[0, "red"], [0.5, "red"]]), False),
     ],
 )
 def test_the_nan_background_is_told_apart_from_a_real_heatmap(background, found):
-    plot = _heatmap([[5, 6]])
+    plot = _heatmap([[5, 6]], x=None, y=None)
     assert split_nan_background([background, plot]) == (
         (background, [plot]) if found else (None, [background, plot])
     )

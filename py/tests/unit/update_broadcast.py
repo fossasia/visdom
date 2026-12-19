@@ -930,6 +930,62 @@ def test_a_named_heatmap_append_leaves_the_other_traces_in_place():
     assert data[2]["z"] == [[1.0, 2.0], [3.0, 4.0]]
 
 
+def test_a_named_heatmap_append_keeps_a_trace_between_its_two_in_place():
+    background = {
+        "type": "heatmap",
+        "name": "hm",
+        "z": [[0, 0]],
+        "x": None,
+        "y": None,
+        "showscale": False,
+        "colorscale": [[0, "red"], [1, "red"]],
+        "meta": NAN_BACKGROUND_META,
+    }
+    values = {"type": "heatmap", "name": "hm", "z": [[1.0, 2.0]], "x": None, "y": None}
+    other = {"type": "scatter", "name": "other", "x": [0.0], "y": [1.0]}
+    pane = window(window_args(data=[background, other, values], win="win_0"))
+    args = {
+        "win": "win_0",
+        "eid": "main",
+        "data": [{"type": "heatmap", "z": [[3.0, 4.0]], "x": None, "y": None}],
+        "name": "hm",
+        "updateDir": "appendRow",
+        "append": True,
+    }
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    data = pane["content"]["data"]
+    assert [trace["name"] for trace in data] == ["hm", "other", "hm"]
+    assert data[1] == other
+    assert data[0]["z"] == [[0, 0], [0, 0]]
+    assert data[2]["z"] == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_an_unnamed_heatmap_replace_keeps_a_real_all_zero_heatmap():
+    """A stored pane can hold two heatmaps that only resemble a background."""
+    zeros = {
+        "type": "heatmap",
+        "name": "zeros",
+        "z": [[0, 0]],
+        "x": None,
+        "y": None,
+        "showscale": False,
+        "colorscale": [[0, "red"], [1, "red"]],
+    }
+    values = {"type": "heatmap", "name": "values", "z": [[1.0, 2.0]]}
+    pane = window(window_args(data=[zeros, values], win="win_0"))
+    args = {
+        "win": "win_0",
+        "eid": "main",
+        "data": [{"type": "heatmap", "z": [[3.0, 4.0]], "x": None, "y": None}],
+        "updateDir": "replace",
+        "append": False,
+    }
+    before = copy.deepcopy(pane["content"]["data"])
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"] == before
+
+
 @pytest.mark.parametrize(
     "content",
     [
