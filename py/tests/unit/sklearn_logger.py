@@ -22,12 +22,20 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+from joblib import parallel_backend
 from sklearn.ensemble import (
     GradientBoostingRegressor,
     HistGradientBoostingClassifier,
 )
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import (
+    GridSearchCV,
+    cross_val_score,
+    cross_val_predict,
+    learning_curve,
+    validation_curve,
+    permutation_test_score,
+)
 from sklearn.neural_network import MLPClassifier
 
 from visdom.loggers.sklearn import VisdomSklearnLogger
@@ -514,6 +522,37 @@ class TestPatchDepth(unittest.TestCase):
         mock_log.assert_called_once()
         self.assertIs(mock_log.call_args[0][0], outer)
 
+    def test_cross_validation_does_not_log_each_fold(self):
+        """The shared sklearn worker suppresses estimator-level fold logs."""
+        self.logger._patch_cv_helpers()
+        self.logger._patch(LogisticRegression, is_cv=False)
+        X = np.arange(24, dtype=float).reshape(12, 2)
+        y = np.array([0, 1] * 6)
+
+        with patch.object(self.logger, "_log_plain") as mock_log:
+            with parallel_backend("threading"):
+                cross_val_score(LogisticRegression(), X, y, cv=3, n_jobs=2)
+
+        mock_log.assert_not_called()
+
+    def test_threaded_grid_search_logs_only_the_search(self):
+        """Fold fits in joblib threads do not become separate model panes."""
+        self.logger._patch_cv_helpers()
+        self.logger._patch(LogisticRegression, is_cv=False)
+        self.logger._patch(GridSearchCV, is_cv=True)
+        X = np.arange(24, dtype=float).reshape(12, 2)
+        y = np.array([0, 1] * 6)
+        search = GridSearchCV(LogisticRegression(), {"C": [0.1, 1.0]}, cv=3, n_jobs=2)
+
+        with patch.object(self.logger, "_log_plain") as mock_plain:
+            with patch.object(self.logger, "_log_cv") as mock_cv:
+                with parallel_backend("threading"):
+                    search.fit(X, y)
+
+        mock_plain.assert_not_called()
+        mock_cv.assert_called_once()
+        self.assertIs(mock_cv.call_args.args[0], search)
+
     def test_logging_exception_is_swallowed_and_warned(self):
         """A failure while building panes must not break the user's fit()."""
 
@@ -756,6 +795,173 @@ class TestPipelineHistory(unittest.TestCase):
         logger = _logger()
         logger._log_cv(search, 0.1)
         logger.viz.line.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "helper,kwargs",
+    [
+        (cross_val_predict, {}),
+        (permutation_test_score, {"n_permutations": 2, "random_state": 0}),
+        (learning_curve, {"train_sizes": [0.5, 1.0]}),
+        (validation_curve, {"param_name": "max_iter", "param_range": [100, 200]}),
+    ],
+)
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_cv_helpers_suppress_folds(helper, kwargs, n_jobs, monkeypatch):
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Est(LogisticRegression):
+        pass
+
+    logger._patch(Est, is_cv=False)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            helper(Est(), X, y, cv=3, n_jobs=n_jobs, **kwargs)
+        log.assert_not_called()
+        Est().fit(X, y)
+        log.assert_called_once()
+
+
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_incremental_learning_curve_suppresses_folds(n_jobs, monkeypatch):
+    from sklearn.neural_network import _multilayer_perceptron
+    from sklearn.preprocessing import LabelBinarizer
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Labels(LabelBinarizer):
+        pass
+
+    logger._patch(Labels, is_cv=False)
+    monkeypatch.setattr(_multilayer_perceptron, "LabelBinarizer", Labels)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            sizes, train_scores, test_scores = learning_curve(
+                MLPClassifier(hidden_layer_sizes=(2,), random_state=0),
+                X,
+                y,
+                cv=3,
+                train_sizes=[0.5, 1.0],
+                exploit_incremental_learning=True,
+                n_jobs=n_jobs,
+            )
+        np.testing.assert_array_equal(sizes, [8, 16])
+        assert train_scores.shape == test_scores.shape == (2, 3)
+        log.assert_not_called()
+        Labels().fit(y)
+        log.assert_called_once()
+
+
+def test_cv_suppression_survives_logger_replacement_and_exception(monkeypatch):
+    from sklearn.model_selection import _validation
+
+    logger = _logger()
+    replacement = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+
+    class Est:
+        def fit(self):
+            return self
+
+    logger._patch(Est, is_cv=False)
+
+    def worker():
+        VisdomSklearnLogger.active = replacement
+        Est().fit()
+        raise RuntimeError("worker failed")
+
+    monkeypatch.setattr(_validation, "_fit_and_predict", worker)
+    logger._patch_cv_helpers()
+    wrapped = _validation._fit_and_predict
+    logger._patch_cv_helpers()
+    assert _validation._fit_and_predict is wrapped
+    with patch.object(replacement, "_log_plain") as log:
+        with pytest.raises(RuntimeError, match="worker failed"):
+            wrapped()
+        log.assert_not_called()
+        Est().fit()
+        log.assert_called_once()
+    assert getattr(VisdomSklearnLogger._cv_local, "depth", 0) == 0
+
+
+@pytest.mark.parametrize("n_estimators", [2, 12])
+def test_nested_parallel_cv_fits_are_suppressed(n_estimators, monkeypatch):
+    from sklearn.ensemble import VotingClassifier
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Est(LogisticRegression):
+        pass
+
+    logger._patch(Est, is_cv=False)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    voting = VotingClassifier([(str(i), Est()) for i in range(n_estimators)], n_jobs=2)
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            scores = cross_val_score(voting, X, y, cv=3, n_jobs=1)
+        assert scores.shape == (3,)
+        log.assert_not_called()
+        Est().fit(X, y)
+        log.assert_called_once()
+
+
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_reused_parallel_task_logs_after_cv(n_jobs, monkeypatch):
+    from sklearn.utils.parallel import Parallel, delayed
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+
+    class Est(LogisticRegression):
+        pass
+
+    logger._patch(Est, is_cv=False)
+    X = np.arange(48, dtype=float).reshape(24, 2)
+    y = np.array([0, 1] * 12)
+    task = delayed(Est().fit)(X, y)
+
+    def scorer(estimator, X_test, y_test):
+        Parallel(n_jobs=n_jobs)([task])
+        return estimator.score(X_test, y_test)
+
+    with patch.object(logger, "_log_plain") as log:
+        with parallel_backend("threading"):
+            cross_val_score(Est(), X, y, cv=3, scoring=scorer, n_jobs=1)
+            log.assert_not_called()
+            Parallel(n_jobs=n_jobs)([task])
+        log.assert_called_once()
+
+
+def test_parallel_task_suppression_is_scoped_and_restored(monkeypatch):
+    from sklearn.utils.parallel import Parallel, delayed
+
+    logger = _logger()
+    monkeypatch.setattr(VisdomSklearnLogger, "active", logger)
+    logger._patch_cv_helpers()
+    local = VisdomSklearnLogger._cv_local
+
+    def depth():
+        return getattr(local, "depth", 0)
+
+    monkeypatch.setattr(local, "depth", 1, raising=False)
+    suppressed = delayed(depth)()
+    local.depth = 0
+    ordinary = delayed(depth)()
+    with parallel_backend("threading"):
+        assert Parallel(n_jobs=2)([suppressed, ordinary]) == [1, 0]
+    assert depth() == 0
 
 
 if __name__ == "__main__":
