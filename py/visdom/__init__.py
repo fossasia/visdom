@@ -1135,18 +1135,36 @@ def _url_eid(eid):
     )
 
 
+# A CSS length with its unit, such as "100%", "40vh" or "600px", or a calc(),
+# min(), max() or clamp() of such lengths.
+_CSS_LENGTH = re.compile(
+    r"(?:\d+(?:\.\d*)?|\.\d+)"
+    r"(?:px|%|r?em|ex|ch|[sld]?v(?:h|w|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc)"
+    r"|(?:calc|min|max|clamp)\([\w%.+\-*/, ()]*\)",
+    re.IGNORECASE,
+)
+
+
 def _embed_size(value):
     """An iframe dimension as a CSS length.
 
     A number is pixels, matching the ``height=600`` default, and has to be
     finite and positive; a string is the CSS the caller wants, such as
-    ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these end up in a ``style`` attribute, and a
-    second declaration smuggled in after a semicolon would be styling the
-    notebook rather than sizing the frame.
+    ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these
+    end up in a ``style`` attribute, and a second declaration smuggled in after
+    a semicolon would be styling the notebook rather than sizing the frame. A
+    word that is no length, or a bool, which is a number only to Python, would
+    leave the browser to drop it and draw the frame at its default size.
     """
-    if isinstance(value, bool) or not isinstance(value, numbers.Number):
+    if isinstance(value, bool):
+        raise ValueError(
+            "iframe dimensions must be a number or a CSS length, got {0!r}".format(
+                value
+            )
+        )
+    if not isinstance(value, numbers.Number):
         text = str(value).strip()
-        if not text or ";" in text:
+        if not _CSS_LENGTH.fullmatch(text):
             raise ValueError(
                 "iframe dimensions must be a CSS length, got {0!r}".format(value)
             )

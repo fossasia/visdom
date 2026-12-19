@@ -1689,7 +1689,7 @@ vis.show(env="baseline", height=400)
 
 Arguments:
 - `env`: environment to open. Defaults to the client's own env, as elsewhere in the API. The embedded dashboard keeps its environment selector, so this is the starting point rather than a restriction.
-- `height`: iframe height. A number is pixels (default `600`) and has to be finite and positive — `nan` and `inf` are refused rather than formatted into a `nanpx` length; a string is a CSS length, e.g. `"40vh"`. Both are applied as CSS — the HTML `height` attribute is a legacy length that would read `40vh` as 40 pixels — so a dimension has to be a length and nothing else.
+- `height`: iframe height. A number is pixels (default `600`) and has to be finite and positive — `nan` and `inf` are refused rather than formatted into a `nanpx` length; a string is a CSS length with its unit, e.g. `"40vh"`, or a `calc()`, `min()`, `max()` or `clamp()` of lengths; anything else, a bool included, is refused. Both are applied as CSS — the HTML `height` attribute is a legacy length that would read `40vh` as 40 pixels — so a dimension has to be a length and nothing else.
 - `width`: iframe width. Defaults to `"100%"`, the full width of the cell.
 
 Returns an object that renders as the iframe in a notebook and prints as the
@@ -1732,7 +1732,7 @@ Flags:
 - `--server`: server url, with or without the port — `localhost`, `localhost:8097`, `https://gpu-box.example.com:8097`. Default `http://localhost`. A scheme other than `http`/`https`, and anything after the host, are refused: a dashboard mounted under a proxy path is a different address, and embedding the server root instead would frame whatever else answers there. Give that path with `--base-url`.
 - `--base-url`: path the server is mounted under behind a proxy, for example `/dashboard`. Default `/`. Used for the registration and for the frame, as `Visdom(base_url=...)` uses it.
 - `--env`: environment to open in the frame. Default `main`. The magic registers it on the server, so the frame is the dashboard rather than the `404` an unknown environment answers with. A server started with `-readonly` refuses that registration, as it refuses every write, so name an environment that already exists there or create it before the server goes read-only.
-- `--height`, `--width`: iframe size, as in `vis.show` — a number is pixels (whole or not: `600`, `600.5`), anything else is CSS.
+- `--height`, `--width`: iframe size, as in `vis.show` — a number is pixels (whole or not: `600`, `600.5`), anything else has to be a CSS length.
 
 Re-running the cell embeds the same dashboard and reuses the same client rather
 than building a second one: every `Visdom` starts a session reaper that loops
