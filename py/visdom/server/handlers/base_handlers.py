@@ -33,6 +33,11 @@ WRITE_ENDPOINTS = {
     "fork_env",
     "upload_env",
     "restore_run",
+    # Setting or clearing a rule writes the environment file the same way the
+    # rest of these do, so a viewer is denied it and a workspace that is out
+    # of storage refuses it. Reading rules is a GET and is unaffected, which
+    # is the reason the endpoint has one.
+    "alerts",
 }
 
 FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log"}
@@ -290,7 +295,7 @@ class BaseHandler(
             self.finish({"error": "Your role is read-only in this workspace."})
             return
         refusal = self.workspace_manager.storage_refusal(workspace_id)
-        if refusal and self._writes(FILL_ENDPOINTS):
+        if refusal and self._writes(FILL_ENDPOINTS) and self.body_fills():
             self.set_status(402)
             self.finish({"error": refusal})
             return
@@ -303,7 +308,38 @@ class BaseHandler(
             self.request.method == "POST"
             and not self.path_args
             and endpoint in endpoints
+            and self.body_writes()
         )
+
+    def body_fills(self):
+        """Whether this write can add data, for a handler whose path cannot say.
+
+        A write that only removes is what lets a full workspace be cleaned up,
+        which is why ``close`` and ``delete_env`` are left out of
+        :data:`FILL_ENDPOINTS`. An endpoint that carries the operation in its
+        body overrides this to exempt its removals the same way. Like
+        :meth:`body_writes`, it decides on the request body alone, must not
+        raise, and answers yes for a body it cannot read.
+        """
+        return True
+
+    def body_writes(self):
+        """Whether this POST's body asks for a change, for a handler whose path cannot say.
+
+        Every other endpoint in :data:`WRITE_ENDPOINTS` is a write by virtue of
+        being posted to at all, so the default answer is yes and the question
+        never comes up. An endpoint that carries the operation in its body --
+        ``/experiments/alerts`` reads with ``action: get`` and writes with the
+        other two -- would otherwise have its reads refused for a viewer and for
+        a workspace that is out of storage, which is the same read that answers
+        from GET on the same handler.
+
+        A handler overriding this answers for the body it is about to be given,
+        before it has been given it, so it must decide on the request body alone
+        and must not raise: a body it cannot read is not a read it can vouch
+        for, and the safe answer there is the default one.
+        """
+        return True
 
     def get_current_user(self):
         """
