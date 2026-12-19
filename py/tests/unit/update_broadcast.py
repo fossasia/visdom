@@ -1191,3 +1191,48 @@ def test_appends_to_a_relabelled_named_trace_take_the_fast_path():
     again = trace_append_args(name="train", opts={"legend": ["Training loss"]})
     assert UpdateHandler.appendable(pane, again) is True
     assert_patches_agree(pane, again)
+
+
+def test_a_relabelled_trace_resolves_next_to_an_unnamed_one():
+    """The kept name is matched without reading a label the other trace lacks."""
+    pdata = [{"type": "scatter"}, {"name": "Loss", "_visdom_trace_name": "train"}]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "train") == [1]
+    assert UpdateHandler.resolve_trace_idxs(pdata, "Loss") == []
+    assert UpdateHandler.resolve_trace_idxs(pdata, None) == [0, 1]
+
+
+def test_explicit_identity_takes_precedence_over_another_traces_visible_name():
+    pdata = [
+        {"type": "scatter", "name": "Loss", "_visdom_trace_name": "train"},
+        {"type": "scatter", "name": "train"},
+    ]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "train") == [0]
+
+    pane = legended_pane(["Loss", "train"])
+    pane["content"]["data"][0]["_visdom_trace_name"] = "train"
+    untouched = list(pane["content"]["data"][1]["x"])
+    args = {
+        "data": [{"type": "scatter", "x": [9], "y": [9]}],
+        "name": "train",
+        "append": True,
+    }
+    UpdateHandler.update(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["x"][-1] == 9
+    assert pane["content"]["data"][1]["x"] == untouched
+
+
+@pytest.mark.parametrize(
+    "legend,fast", [(["Training loss"], True), (["renamed"], False)]
+)
+def test_an_unnamed_append_after_a_relabel_patches_what_it_changes(legend, fast):
+    """Only a positional legend that renames the trace, and so drops its kept
+    name, leaves the fast path; the patch carries that removal."""
+    pane = legended_pane(["train"])
+    relabel = trace_append_args(name="train", opts={"legend": ["Training loss"]})
+    pane, _ = UpdateHandler.update_packet(pane, relabel, *CAPS)
+
+    args = trace_append_args(opts={"legend": legend})
+    assert UpdateHandler.appendable(pane, args) is fast
+    assert_patches_agree(pane, args)

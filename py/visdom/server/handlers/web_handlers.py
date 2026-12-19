@@ -32,7 +32,7 @@ from visdom.utils.shared_utils import (
     get_rand_id,
     _coerce_image_slider_index,
     _is_missing_value,
-    trace_identity,
+    trace_identity_indices,
     NanSafeEncoder,
     TRACE_NAME_KEY,
 )
@@ -154,16 +154,7 @@ class UpdateHandler(BaseHandler):
             return list(range(len(pdata)))
         # A trace relabelled by a one-entry legend answers to the name it was
         # addressed by (``label_named_traces``); otherwise ``name`` is that name.
-        return [
-            i
-            for i in range(len(pdata))
-            if (
-                pdata[i][TRACE_NAME_KEY]
-                if TRACE_NAME_KEY in pdata[i]
-                else pdata[i]["name"]
-            )
-            == name
-        ]
+        return trace_identity_indices(pdata, name)
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -222,9 +213,8 @@ class UpdateHandler(BaseHandler):
         if name is not None:
             if len(legend) != 1:
                 return True
-            return all(
-                d.get("name") == legend[0] for d in pdata if trace_identity(d) == name
-            )
+            idxs = trace_identity_indices(pdata, name)
+            return all(pdata[i].get("name") == legend[0] for i in idxs)
         return all(
             d.get("name") == legend[i] for i, d in enumerate(pdata) if i < len(legend)
         )

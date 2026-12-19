@@ -370,6 +370,37 @@ def test_relabelling_a_trace_back_to_its_name_drops_the_key(two_trace_pane):
     assert trace_keys(two_trace_pane) == [None, None]
 
 
+def test_restoring_a_label_updates_only_the_originally_named_trace(two_trace_pane):
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["Loss"]}})
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["train"]}})
+    assert trace_names(two_trace_pane) == ["train", "val"]
+    assert trace_keys(two_trace_pane) == [None, None]
+
+
+def test_hidden_identity_is_not_confused_with_another_visible_name(two_trace_pane):
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["val"]}})
+    assert trace_names(two_trace_pane) == ["val", "val"]
+    assert trace_keys(two_trace_pane) == ["train", None]
+
+
+@pytest.mark.parametrize(
+    "legend,names,keys",
+    [
+        (["new", "val"], ["new", "val"], [None, None]),
+        (["val", "Loss"], ["val", "Loss"], [None, None]),
+        (["train", "val"], ["train", "val"], [None, None]),
+        # Entries that change no label, or do not reach the trace, rename nothing.
+        (["Loss", "other"], ["Loss", "other"], ["train", None]),
+        ([], ["Loss", "val"], ["train", None]),
+    ],
+)
+def test_a_positional_rename_drops_the_key(two_trace_pane, legend, names, keys):
+    update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["Loss"]}})
+    update_window(two_trace_pane, {"opts": {"legend": legend}})
+    assert trace_names(two_trace_pane) == names
+    assert trace_keys(two_trace_pane) == keys
+
+
 @pytest.mark.parametrize("legend", [["val", "train"], ["a", "b"], []])
 def test_a_named_update_ignores_a_positional_legend(two_trace_pane, legend):
     """``legend[0]`` of a longer legend is the first series' label, not this one's."""

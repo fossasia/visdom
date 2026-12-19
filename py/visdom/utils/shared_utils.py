@@ -38,6 +38,27 @@ def trace_identity(trace):
     return trace.get(TRACE_NAME_KEY, trace.get("name"))
 
 
+def trace_identity_indices(traces, name):
+    """Indices for ``name``, keeping explicit identities separate from labels.
+
+    A visible label on one trace can equal another trace's original name. An
+    explicit Visdom identity takes precedence in that case; visible names are
+    fallbacks only for traces without an explicit identity.
+    """
+    explicit = [
+        index
+        for index, trace in enumerate(traces)
+        if TRACE_NAME_KEY in trace and trace[TRACE_NAME_KEY] == name
+    ]
+    if explicit:
+        return explicit
+    return [
+        index
+        for index, trace in enumerate(traces)
+        if TRACE_NAME_KEY not in trace and trace.get("name") == name
+    ]
+
+
 def _reinit_warn_once_lock_after_fork():
     """Hand a forked child a fresh lock (registered via ``register_at_fork``).
 

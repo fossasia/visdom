@@ -4053,6 +4053,9 @@ class Visdom(object):
         # carries ``name`` under TRACE_NAME_KEY so later updates still find it.
         # A longer legend is positional, so none of its entries labels it.
         legend_opt = opts.get("legend")
+        single_named_legend = (
+            name is not None and legend_opt is not None and len(legend_opt) == 1
+        )
         relabel_named = (
             named_update
             and legend_opt is not None
@@ -4122,7 +4125,7 @@ class Visdom(object):
                 # Set after traceopts so they cannot change which trace a named
                 # update reaches; the key is Visdom's, not a Plotly attribute.
                 _data.pop(TRACE_NAME_KEY, None)
-                if relabel_named:
+                if single_named_legend and trace_name != name:
                     _data[TRACE_NAME_KEY] = name
 
                 data.append(_scrub_dict(_data))
@@ -4171,7 +4174,11 @@ class Visdom(object):
         # so any other legend is left out: an older server would rename the
         # trace to legend[0] and the next append would no longer find it.
         sent_opts = opts
-        if update and name is not None and not relabel_named:
+        if (
+            update
+            and name is not None
+            and not (legend_opt is not None and len(legend_opt) == 1)
+        ):
             sent_opts = {key: val for key, val in opts.items() if key != "legend"}
 
         # Only send updates to the layout on the first plot, future updates

@@ -43,7 +43,7 @@ from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
     get_new_window_id,
-    trace_identity,
+    trace_identity_indices,
     NanSafeEncoder,
     TRACE_NAME_KEY,
 )
@@ -908,8 +908,9 @@ def label_named_traces(traces, name, legend):
     if len(legend) != 1:
         return
     label = legend[0]
-    for trace in traces:
-        if trace_identity(trace) != name or trace.get("name") == label:
+    for index in trace_identity_indices(traces, name):
+        trace = traces[index]
+        if trace.get("name") == label:
             continue
         if label == name:
             trace.pop(TRACE_NAME_KEY, None)
@@ -963,8 +964,12 @@ def update_window(p, args):
                     len(pdata),
                 )
             for i, d in enumerate(pdata):
-                if i < len(legend):
+                # A new label here is a rename: the trace answers to it, not to
+                # the name an earlier named update kept. An entry that is
+                # already the label renames nothing, so that name stays.
+                if i < len(legend) and d.get("name") != legend[i]:
                     d["name"] = legend[i]
+                    d.pop(TRACE_NAME_KEY, None)
     return p
 
 
