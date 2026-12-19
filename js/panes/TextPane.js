@@ -20,36 +20,39 @@ var TextPane = function (props) {
   const { envID, id, content, isFocused } = props;
   const contentRef = useRef();
 
-  // private events
-  // --------------
-  const onEvent = (e) => {
+  useEffect(() => {
     if (!isFocused) return;
 
-    switch (e.type) {
-      case 'keydown':
-      case 'keypress': {
-        const tag = e.target.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    const onEvent = (e) => {
+      switch (e.type) {
+        case 'keydown':
+        case 'keypress': {
+          const tag = e.target.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+            break;
+          }
+          if (!(e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+          }
           break;
         }
-        if (!(e.ctrlKey || e.metaKey)) {
-          e.preventDefault();
-        }
-        break;
+        case 'keyup':
+          sendPaneMessage(
+            {
+              event_type: 'KeyPress',
+              key: e.key,
+              key_code: e.keyCode,
+            },
+            id,
+            envID
+          );
+          break;
       }
-      case 'keyup':
-        sendPaneMessage(
-          {
-            event_type: 'KeyPress',
-            key: e.key,
-            key_code: e.keyCode,
-          },
-          id,
-          envID
-        );
-        break;
-    }
-  };
+    };
+
+    EventSystem.subscribe('global.event', onEvent);
+    return () => EventSystem.unsubscribe('global.event', onEvent);
+  }, [isFocused, id, envID, sendPaneMessage]);
 
   // define action for Pane's download button
   const handleDownload = () => {
@@ -60,17 +63,6 @@ var TextPane = function (props) {
     link.href = url;
     link.click();
   };
-
-  // effects
-  // -------
-
-  // registers instance with EventSystem
-  useEffect(() => {
-    EventSystem.subscribe('global.event', onEvent);
-    return function cleanup() {
-      EventSystem.unsubscribe('global.event', onEvent);
-    };
-  });
 
   useEffect(() => {
     let cancelled = false;
@@ -105,6 +97,8 @@ var TextPane = function (props) {
 };
 
 TextPane = React.memo(TextPane, (props, nextProps) => {
+  if (props.id !== nextProps.id || props.envID !== nextProps.envID)
+    return false;
   if (props.contentID !== nextProps.contentID) return false;
   else if (props.content !== nextProps.content) return false;
   else if (props.title !== nextProps.title) return false;
