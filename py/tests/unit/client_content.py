@@ -330,6 +330,203 @@ def test_table_rejects_rows_that_are_not_one_dimensional(capture_send):
         capture_send(lambda v: v.table([np.array([[1, 2]])], headers=["a", "b"]))
 
 
+def test_table_unwraps_zero_dim_numpy_cells(capture_send):
+    sent = capture_send(
+        lambda v: v.table(
+            [
+                [
+                    np.array(0.5),
+                    np.array(7),
+                    np.array(True),
+                    np.ma.masked,
+                    np.longdouble(1.25),
+                ]
+            ],
+            headers=[np.array("loss"), "step", "ok", "missing", "wide"],
+        )
+    )
+    content = block(sent)["content"]
+    assert content["headers"] == ["loss", "step", "ok", "missing", "wide"]
+    assert content["rows"] == [[0.5, 7, True, None, 1.25]]
+    assert [type(cell) for cell in content["rows"][0]] == [
+        float,
+        int,
+        bool,
+        type(None),
+        float,
+    ]
+    json.dumps(sent["payload"])
+
+
+def test_table_accepts_2d_torch_tensor_and_tensor_headers(capture_send):
+    torch = pytest.importorskip("torch")
+    weights = torch.tensor([[1.0, 2.5], [3.0, 4.5]], requires_grad=True)
+    sent = capture_send(lambda v: v.table(weights, headers=torch.tensor([0, 1])))
+    content = block(sent)["content"]
+    assert content == {"headers": [0, 1], "rows": [[1.0, 2.5], [3.0, 4.5]]}
+    json.dumps(sent["payload"])
+
+
+def test_table_accepts_1d_torch_tensor_rows(capture_send):
+    torch = pytest.importorskip("torch")
+    matrix = torch.tensor([[1.5, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
+    as_tensor = capture_send(lambda v: v.table(matrix, headers=["a", "b"]))
+    as_rows = capture_send(lambda v: v.table(list(matrix), headers=["a", "b"]))
+    assert block(as_rows)["content"] == block(as_tensor)["content"]
+    assert block(as_rows)["content"]["rows"] == [[1.5, 2.0], [3.0, 4.0]]
+
+
+def test_table_unwraps_scalar_torch_cells_in_lists_and_dicts(capture_send):
+    torch = pytest.importorskip("torch")
+    loss = (torch.ones(2, requires_grad=True) * 0.25).sum()
+    row_sent = capture_send(
+        lambda v: v.table(
+            [["resnet", loss, torch.tensor(7), torch.tensor(True)]],
+            headers=["model", "loss", "epoch", "best"],
+        )
+    )
+    rows = block(row_sent)["content"]["rows"]
+    assert rows == [["resnet", 0.5, 7, True]]
+    assert [type(cell) for cell in rows[0]] == [str, float, int, bool]
+    json.dumps(row_sent["payload"])
+
+    dict_sent = capture_send(
+        lambda v: v.table(
+            [{"loss": loss, "lr": torch.tensor(0.25, dtype=torch.bfloat16)}]
+        )
+    )
+    assert block(dict_sent)["content"] == {
+        "headers": ["loss", "lr"],
+        "rows": [[0.5, 0.25]],
+    }
+    json.dumps(dict_sent["payload"])
+
+
+@requires_assertions
+def test_table_rejects_bad_torch_tensor_dimensions(capture_send):
+    torch = pytest.importorskip("torch")
+    with pytest.raises(AssertionError, match="2-dimensional"):
+        capture_send(lambda v: v.table(torch.tensor([1, 2]), headers=["a", "b"]))
+    with pytest.raises(AssertionError, match="1-dimensional"):
+        capture_send(lambda v: v.table([[1, 2]], headers=torch.tensor([[0, 1]])))
+    with pytest.raises(AssertionError, match="1-D tensor"):
+        capture_send(lambda v: v.table([torch.tensor([[1, 2]])], headers=["a", "b"]))
+
+
+def test_table_accepts_sparse_torch_tensors(capture_send):
+    torch = pytest.importorskip("torch")
+    sparse_data = torch.tensor([[1.0, 0.0], [0.0, 2.0]]).to_sparse()
+    sparse_headers = torch.tensor([0, 1]).to_sparse()
+    sent = capture_send(lambda v: v.table(sparse_data, headers=sparse_headers))
+    assert block(sent)["content"] == {
+        "headers": [0, 1],
+        "rows": [[1.0, 0.0], [0.0, 2.0]],
+    }
+
+    sparse_rows = [
+        torch.tensor([1.0, 0.0]).to_sparse(),
+        torch.tensor([0.0, 2.0]).to_sparse(),
+    ]
+    row_sent = capture_send(lambda v: v.table(sparse_rows, headers=["a", "b"]))
+    assert block(row_sent)["content"]["rows"] == [[1.0, 0.0], [0.0, 2.0]]
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max <= np.finfo(np.float64).max,
+    reason="longdouble is no wider than float64 on this platform",
+)
+def test_table_preserves_out_of_float_range_longdouble_as_string(capture_send):
+    huge = np.longdouble("1e400")
+    tiny = np.longdouble("1e-400")
+    sent = capture_send(lambda v: v.table([[huge, tiny]], headers=["huge", "tiny"]))
+    rows = block(sent)["content"]["rows"]
+    assert rows == [[str(huge), str(tiny)]]
+    assert all(type(cell) is str for cell in rows[0])
+    json.dumps(sent["payload"])
+
+
+@pytest.mark.parametrize("method", ["table", "html_table"])
+def test_tables_preserve_numpy_datetime_and_timedelta_as_strings(capture_send, method):
+    ts_ns = np.datetime64("2026-01-01T00:00:00.000000001", "ns")
+    td_ns = np.timedelta64(123456789, "ns")
+
+    scalar_sent = capture_send(
+        lambda v: getattr(v, method)(
+            [[ts_ns, np.array(ts_ns), td_ns, np.array(td_ns)]],
+            headers=["ts", "ts0d", "td", "td0d"],
+        )
+    )
+    array_sent = capture_send(
+        lambda v: getattr(v, method)(
+            np.array([[ts_ns]], dtype="datetime64[ns]"),
+            headers=np.array([td_ns], dtype="timedelta64[ns]"),
+        )
+    )
+    row_sent = capture_send(
+        lambda v: getattr(v, method)(
+            [np.array([ts_ns], dtype="datetime64[ns]")],
+            headers=["ts"],
+        )
+    )
+
+    expected_ts = str(ts_ns)
+    expected_td = str(td_ns)
+    if method == "table":
+        rows = block(scalar_sent)["content"]["rows"]
+        assert rows == [[expected_ts, expected_ts, expected_td, expected_td]]
+        assert all(type(cell) is str for cell in rows[0])
+        assert block(array_sent)["content"] == {
+            "headers": [expected_td],
+            "rows": [[expected_ts]],
+        }
+        assert block(row_sent)["content"]["rows"] == [[expected_ts]]
+        json.dumps(scalar_sent["payload"])
+        json.dumps(array_sent["payload"])
+    else:
+        scalar_html = block(scalar_sent)["content"]
+        assert f"<td>{expected_ts}</td>" in scalar_html
+        assert f"<td>{expected_td}</td>" in scalar_html
+        array_html = block(array_sent)["content"]
+        assert f"<th>{expected_td}</th>" in array_html
+        assert f"<td>{expected_ts}</td>" in array_html
+        assert f"<td>{expected_ts}</td>" in block(row_sent)["content"]
+
+
+def test_table_preserves_dict_lookup_with_numpy_date_headers(capture_send):
+    import datetime
+
+    day = datetime.date(2026, 1, 1)
+    sent = capture_send(
+        lambda v: v.table(
+            [{day: "kept"}],
+            headers=np.array(["2026-01-01"], dtype="datetime64[D]"),
+        )
+    )
+    assert block(sent)["content"] == {
+        "headers": ["2026-01-01"],
+        "rows": [["kept"]],
+    }
+
+
+@pytest.mark.parametrize("method", ["table", "html_table"])
+def test_tables_preserve_nat_and_iso_temporal_strings(capture_send, method):
+    nat_array = np.array([["NaT", "2026-01-01T12:30:00"]], dtype="datetime64[s]")
+    nat_ns = np.array([["NaT"]], dtype="datetime64[ns]")
+    sent_s = capture_send(
+        lambda v: getattr(v, method)(nat_array, headers=["missing", "stamp"])
+    )
+    sent_ns = capture_send(lambda v: getattr(v, method)(nat_ns, headers=["ns"]))
+
+    if method == "table":
+        assert block(sent_s)["content"]["rows"] == [["NaT", "2026-01-01T12:30:00"]]
+        assert block(sent_ns)["content"]["rows"] == [["NaT"]]
+    else:
+        html_s = block(sent_s)["content"]
+        assert "<td>NaT</td>" in html_s
+        assert "<td>2026-01-01T12:30:00</td>" in html_s
+        assert "<td>NaT</td>" in block(sent_ns)["content"]
+
+
 # ------------------------------------------------------------ html_table ----
 
 
@@ -369,6 +566,74 @@ def test_html_table_accepts_1d_numpy_rows(capture_send):
 def test_html_table_accepts_tuple_rows(capture_send):
     sent = capture_send(lambda v: v.html_table([("x", "y")], ["a", "b"]))
     assert "<td>x</td><td>y</td>" in block(sent)["content"]
+
+
+def test_html_table_accepts_torch_tensors_and_scalar_cells(capture_send):
+    torch = pytest.importorskip("torch")
+    matrix_sent = capture_send(
+        lambda v: v.html_table(torch.tensor([[1, 2], [3, 4]]), ["a", "b"])
+    )
+    html = block(matrix_sent)["content"]
+    assert "<tr><td>1</td><td>2</td></tr>" in html
+    assert "<tr><td>3</td><td>4</td></tr>" in html
+
+    scalar_sent = capture_send(
+        lambda v: v.html_table(
+            [["epoch 1", torch.tensor(0.5, requires_grad=True)]],
+            ["step", "loss"],
+        )
+    )
+    scalar_html = block(scalar_sent)["content"]
+    assert "<tr><td>epoch 1</td><td>0.5</td></tr>" in scalar_html
+    assert "tensor(" not in scalar_html
+
+
+@pytest.mark.parametrize("method", ["table", "html_table"])
+def test_tables_accept_quantized_torch_tensors(capture_send, method):
+    torch = pytest.importorskip("torch")
+    quantized = torch.quantize_per_tensor(
+        torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+        scale=0.5,
+        zero_point=0,
+        dtype=torch.quint8,
+    )
+    q_headers = torch.quantize_per_tensor(
+        torch.tensor([0.5, 1.5]),
+        scale=0.5,
+        zero_point=0,
+        dtype=torch.quint8,
+    )
+    q_scalar = torch.quantize_per_tensor(
+        torch.tensor(2.5),
+        scale=0.5,
+        zero_point=0,
+        dtype=torch.quint8,
+    )
+
+    matrix_sent = capture_send(
+        lambda v: getattr(v, method)(quantized, headers=q_headers)
+    )
+    rows_sent = capture_send(
+        lambda v: getattr(v, method)(list(quantized), headers=["a", "b"])
+    )
+    scalar_sent = capture_send(
+        lambda v: getattr(v, method)([["q", q_scalar]], headers=["k", "v"])
+    )
+
+    if method == "table":
+        assert block(matrix_sent)["content"] == {
+            "headers": [0.5, 1.5],
+            "rows": [[1.0, 2.0], [3.0, 4.0]],
+        }
+        assert block(rows_sent)["content"]["rows"] == [[1.0, 2.0], [3.0, 4.0]]
+        assert block(scalar_sent)["content"]["rows"] == [["q", 2.5]]
+    else:
+        matrix_html = block(matrix_sent)["content"]
+        assert "<th>0.5</th><th>1.5</th>" in matrix_html
+        assert "<tr><td>1.0</td><td>2.0</td></tr>" in matrix_html
+        assert "<tr><td>3.0</td><td>4.0</td></tr>" in matrix_html
+        assert "<tr><td>1.0</td><td>2.0</td></tr>" in block(rows_sent)["content"]
+        assert "<tr><td>q</td><td>2.5</td></tr>" in block(scalar_sent)["content"]
 
 
 @requires_assertions

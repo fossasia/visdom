@@ -6285,13 +6285,14 @@ class Visdom(object):
         This function renders structured data as a styled HTML table.
 
         - `data`: a 2D `list`/`tuple` of row data (each row a `list`,
-           `tuple` or 1-D numpy array), a 2D numpy array, or
-           a list of `dict`s (in which case `headers` is derived from
-           the first dict's keys unless explicitly given). In case of
-           an empty list, a table with only headers will be rendered.
-        - `headers`: a `list`/`tuple`/1D numpy array of column header
-           names (`string` or any type convertible to `string`).
-           Required unless `data` is a list of dicts.
+           `tuple`, 1-D numpy array, or 1-D torch tensor), a 2D numpy
+           array or torch tensor, or a list of `dict`s (in which case
+           `headers` is derived from the first dict's keys unless
+           explicitly given). In case of an empty list, a table with
+           only headers will be rendered.
+        - `headers`: a `list`/`tuple`/1D numpy array/1D torch tensor of
+           column header names (`string` or any type convertible to
+           `string`). Required unless `data` is a list of dicts.
 
         The following `opts` are supported:
 
@@ -6352,13 +6353,14 @@ class Visdom(object):
         """
         Renders a native, structured, editable table pane.
 
-        - `data`: a 2D list of rows (list of lists, tuples or 1-D numpy
-           arrays), a 2D numpy array, OR a list of
-           dicts (in which case `headers` is derived from the first
-           dict's keys unless explicitly given).
-        - `headers`: list of column names. Required if `data` rows are
-           plain lists/tuples; optional (and used to reorder/filter
-           columns) if `data` is a list of dicts.
+        - `data`: a 2D list of rows (list of lists, tuples, 1-D numpy
+           arrays, or 1-D torch tensors), a 2D numpy array or torch
+           tensor, OR a list of dicts (in which case `headers` is
+           derived from the first dict's keys unless explicitly given).
+        - `headers`: list, tuple, 1-D numpy array, or 1-D torch tensor
+           of column names. Required if `data` rows are plain
+           lists/tuples; optional (and used to reorder/filter columns)
+           if `data` is a list of dicts.
 
         The following `opts` are supported:
 
