@@ -136,3 +136,18 @@ def test_masked_labels_are_sent_as_null(capture_send):
     assert [trace["name"] for trace in bar["data"]] == ["a", None]
     assert scatter["data"][0]["text"] == ["a", None]
     json.dumps([heatmap, bar, scatter])
+
+
+def test_structured_masked_legends_send_masked_fields_as_null(capture_send):
+    legend = np.ma.array(
+        [(1, "a"), (2, "b")],
+        dtype=[("id", "i8"), ("label", "U8")],
+        mask=[(False, True), (False, False)],
+    )
+    for plot in ("bar", "boxplot", "violin"):
+        payload = capture_send(
+            lambda v: getattr(v, plot)(np.eye(2), opts={"legend": legend})
+        )["payload"]
+        json.dumps(payload)
+        names = [list(trace["name"]) for trace in payload["data"]]
+        assert names == [[1, None], [2, "b"]], plot
