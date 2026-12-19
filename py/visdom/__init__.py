@@ -6216,6 +6216,7 @@ class Visdom(object):
         This function draws violin plots of the specified data. It takes
         input `N` or `NxM` tensor `X` that specifies the `N` data values
         of which to construct the `M` violin plots.
+        Masked entries in a NumPy masked array are excluded from each violin.
 
         The following plot-specific `opts` are currently supported:
 
@@ -6238,7 +6239,8 @@ class Visdom(object):
                                   or `negative`
         """
 
-        X = np.asarray(X)
+        # Strip matrix semantics so each column yields a flat sample list.
+        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
@@ -6286,7 +6288,7 @@ class Visdom(object):
 
         data = []
         for k in range(X.shape[1]):
-            col_data = X.take(k, 1).tolist()
+            col_data = X[:, k].compressed().tolist()
             label = (
                 opts["legend"][k]
                 if opts.get("legend") is not None
