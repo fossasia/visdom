@@ -25,6 +25,15 @@ HASHED_ENV_RE = re.compile(r"^hash_[a-f0-9]{64}\.json$", re.IGNORECASE)
 HASHED_STORAGE_RE = re.compile(r"^hash_[a-f0-9]{64}\.json\.hash$", re.IGNORECASE)
 
 
+def _same_file(first, second):
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return os.path.normcase(os.path.abspath(first)) == os.path.normcase(
+            os.path.abspath(second)
+        )
+
+
 def _filename_too_long(error, path):
     if error.errno == errno.ENAMETOOLONG or getattr(error, "winerror", None) == 206:
         return True
@@ -263,9 +272,7 @@ class JSONStore(DataStore):
                 pass
             return UNREADABLE_META
         name = record.name
-        if name is not None and os.path.normcase(
-            self._hash_path(name)[:-5]
-        ) == os.path.normcase(os.path.abspath(path)):
+        if name is not None and _same_file(self._hash_path(name)[:-5], path):
             return name
         return None
 

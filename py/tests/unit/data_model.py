@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import ntpath
+import posixpath
 import sys
 import types
 
@@ -1450,10 +1451,25 @@ def test_legacy_undo_name_owned_by_literal_hash_env_is_not_borrowed(store):
     assert os.path.exists(hashed[: -len(".hash")])
 
 
-@pytest.mark.parametrize("uppercase", [False, True])
-def test_legacy_fallback_survives_saving_a_literal_hash_id(store, uppercase):
-    if uppercase and os.name != "nt":
-        pytest.skip("requires Windows case-insensitive paths")
+def _case_insensitive(path):
+    probe = os.path.join(path, "CaseProbe")
+    open(probe, "w").close()
+    try:
+        return os.path.exists(os.path.join(path, "caseprobe"))
+    finally:
+        os.remove(probe)
+
+
+@pytest.mark.parametrize(
+    "uppercase, folds_case", [(False, True), (True, True), (True, False)]
+)
+def test_legacy_fallback_survives_saving_a_literal_hash_id(
+    store, env_path, monkeypatch, uppercase, folds_case
+):
+    if uppercase and not _case_insensitive(env_path):
+        pytest.skip("requires a case-insensitive filesystem")
+    if not folds_case:
+        monkeypatch.setattr(os.path, "normcase", posixpath.normcase)
     long_id = "e" * 300
     literal_id = "hash_" + hashlib.sha256(long_id.encode()).hexdigest()
     if uppercase:
