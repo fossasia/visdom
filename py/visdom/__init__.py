@@ -5589,9 +5589,11 @@ class Visdom(object):
             # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
             labels = [
-                label.decode("utf-8", errors="replace")
-                if isinstance(label, bytes)
-                else label
+                (
+                    label.decode("utf-8", errors="replace")
+                    if isinstance(label, bytes)
+                    else label
+                )
                 for label in labels
             ]
             assert len(labels) == len(
