@@ -36,6 +36,7 @@ import base64
 import contextlib
 import io
 import json
+import numbers
 import os
 import re
 import sys
@@ -987,6 +988,17 @@ def test_image_select_accepts_a_numpy_integer(capture_send):
     sent = capture_send(lambda v: v.image_select("w1", np.int64(2)))
     selected = sent["payload"]["data"][0]["selected"]
     assert selected == 2 and type(selected) is int
+
+
+def test_image_select_sends_other_integral_types_as_int(capture_send):
+    class Index:
+        def __int__(self):
+            return 3
+
+    numbers.Integral.register(Index)
+    sent = capture_send(lambda v: v.image_select("w1", Index()))
+    selected = sent["payload"]["data"][0]["selected"]
+    assert selected == 3 and type(selected) is int
 
 
 @requires_assertions

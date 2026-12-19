@@ -3232,10 +3232,11 @@ class Visdom(object):
         `image` function.
         """
         assert win is not None, "Must specify a window"
-        assert isinstance(selected, numbers.Integral) and not isinstance(
+        is_int = isinstance(selected, numbers.Integral) and not isinstance(
             selected, bool
-        ), "selected must be an integer"
-        if isinstance(selected, np.integer):
+        )
+        assert is_int, "selected must be an integer"
+        if is_int:
             selected = int(selected)
 
         data = [{"type": "image_update_selected", "selected": selected}]
