@@ -22,10 +22,9 @@ import logging
 import math
 import os
 import uuid
-from urllib.parse import quote
 from collections import OrderedDict
-
 from collections.abc import Mapping, Sequence
+from urllib.parse import quote
 
 import tornado.escape
 from visdom.utils.shared_utils import (
