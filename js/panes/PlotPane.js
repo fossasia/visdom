@@ -27,6 +27,7 @@ import {
   downloadJpegWithDpi,
   downloadPngWithDpi,
 } from './utils/Embeddpimetadata';
+import { clampFrame } from './utils/historyFrame';
 import { copyLatexToClipboard } from './utils/LatexExport';
 import { typesetMathJax } from './utils/mathjaxHelpers';
 import { downloadImageAsPdf } from './utils/pdfExport';
@@ -155,16 +156,17 @@ var PlotPane = (props) => {
   const [smoothWidgetActive, setSmoothWidgetActive] = useState(false);
   const [propertyEdits, setPropertyEdits] = useState(0);
   const [smoothvalue, setSmoothValue] = useState(1);
-  const [actualSelected, setActualSelected] = useState(
-    isHistory ? selected || 0 : 0
-  );
+  const [actualSelected, setActualSelected] = useState(selected);
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
   const redrawn = useRef(Promise.resolve(true));
 
-  const content = isHistory
-    ? props.content[Math.min(actualSelected, props.content.length - 1)]
-    : props.content;
+  // `actualSelected` comes from stored state that may not name a frame, so
+  // everything below reads the clamped `frame` instead.
+  const frame = isHistory
+    ? clampFrame(actualSelected, props.content.length)
+    : 0;
+  const content = isHistory ? props.content[frame] : props.content;
 
   const previousContent = usePrevious(content);
 
@@ -179,7 +181,7 @@ var PlotPane = (props) => {
     content,
     envID: props.envID,
     paneID: props.id,
-    frame: isHistory ? actualSelected : undefined,
+    frame: isHistory ? frame : undefined,
     sendPlotLayoutUpdate,
     readonly: !!sessionInfo?.readonly,
   });
@@ -373,7 +375,7 @@ var PlotPane = (props) => {
   }, [
     content,
     props.version,
-    actualSelected,
+    frame,
     smoothWidgetActive,
     smoothvalue,
     propertyEdits,
@@ -415,7 +417,7 @@ var PlotPane = (props) => {
           props.envID,
           props.id,
           patch,
-          isHistory ? actualSelected : undefined
+          isHistory ? frame : undefined
         );
       }, 300);
     };
@@ -425,7 +427,7 @@ var PlotPane = (props) => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
       clearTimeout(layoutUpdateTimeout.current);
     };
-  }, [props.envID, props.id, actualSelected, content]);
+  }, [props.envID, props.id, frame, content]);
 
   // rendering
   // ---------
@@ -488,7 +490,7 @@ var PlotPane = (props) => {
 
     // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
-    content.layout.datarevision = props.version + '_' + actualSelected;
+    content.layout.datarevision = props.version + '_' + frame;
 
     // Adjust top margin and title position
     layout.margin = layout.margin || {};
@@ -585,12 +587,12 @@ var PlotPane = (props) => {
             type="range"
             min="0"
             max={props.content.length - 1}
-            value={actualSelected}
+            value={frame}
             onChange={updateHistorySlider}
           />
           <span>
             &nbsp;&nbsp;
-            {actualSelected}/{props.content.length - 1}
+            {frame}/{props.content.length - 1}
             &nbsp;&nbsp;
           </span>
         </div>
