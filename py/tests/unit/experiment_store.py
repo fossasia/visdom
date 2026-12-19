@@ -936,3 +936,73 @@ def test_an_observation_that_was_only_read_is_not_treated_as_an_edit():
     assert exp.metrics._edits() == {}
     assert exp.latest_metric_values() == {"acc": 1.0}
     assert exp.to_dict()["metrics"] is blob["metrics"]
+
+
+def test_lazy_metric_list_equality_reflects_unpublished_edits():
+    """Equality between two LazyMetricLists reflects in-place edits before publish."""
+    created_at = 1000.0
+    blob_a = Experiment(env_id="run", created_at=created_at).to_dict()
+    blob_b = Experiment(env_id="run", created_at=created_at).to_dict()
+    blob_c = Experiment(env_id="run", created_at=created_at).to_dict()
+    blob_a["metrics"] = _series(3)
+    blob_b["metrics"] = _series(3)
+    blob_c["metrics"] = _series(3)
+    blob_c["metrics"][0]["value"] = 99.0
+
+    exp_a = Experiment.from_dict(blob_a)
+    exp_b = Experiment.from_dict(blob_b)
+    exp_c = Experiment.from_dict(blob_c)
+
+    assert exp_a.metrics == exp_b.metrics
+    assert exp_a == exp_b
+
+    exp_a.metrics[0].value = 99.0
+    assert exp_a.metrics != exp_b.metrics
+    assert exp_b.metrics != exp_a.metrics
+    assert exp_a != exp_b
+    assert exp_a.metrics == exp_c.metrics
+    assert exp_c.metrics == exp_a.metrics
+    assert exp_a == exp_c
+
+    exp_b.metrics[0].value = 99.0
+    assert exp_a.metrics == exp_b.metrics
+    assert exp_a == exp_b
+
+
+def test_lazy_metric_list_equality_and_repr_preserve_shared_storage():
+    """Comparing or formatting an edited series does not mutate stored dicts."""
+    blob_a = Experiment(env_id="run").to_dict()
+    blob_b = Experiment(env_id="run").to_dict()
+    blob_a["metrics"] = _series(2)
+    blob_b["metrics"] = _series(2)
+    exp_a = Experiment.from_dict(blob_a)
+    exp_b = Experiment.from_dict(blob_b)
+
+    exp_a.metrics[0].value = 42.0
+
+    assert exp_a.metrics != exp_b.metrics
+    assert "42.0" in repr(exp_a.metrics)
+    assert blob_a["metrics"][0]["value"] == 0.0
+    assert exp_a.to_dict()["metrics"][0]["value"] == 42.0
+
+
+def test_lazy_metric_list_equality_tracks_edits_to_appended_metrics():
+    """Mutating a Metric returned by add_metric is reflected in equality."""
+    blob_a = Experiment(env_id="run").to_dict()
+    blob_b = Experiment(env_id="run").to_dict()
+    blob_a["metrics"] = _series(1)
+    blob_b["metrics"] = _series(1)
+    exp_a = Experiment.from_dict(blob_a)
+    exp_b = Experiment.from_dict(blob_b)
+
+    added_a = exp_a.add_metric("loss", 0.5, step=1)
+    added_b = exp_b.add_metric("loss", 0.5, step=1)
+    added_b.timestamp = added_a.timestamp
+    assert exp_a.metrics == exp_b.metrics
+
+    added_a.value = 0.25
+    assert exp_a.metrics != exp_b.metrics
+    assert exp_b.metrics != exp_a.metrics
+
+    added_a.value = 0.5
+    assert exp_a.metrics == exp_b.metrics

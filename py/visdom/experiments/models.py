@@ -177,7 +177,21 @@ class LazyMetricList(Sequence):
 
     def __eq__(self, other) -> bool:
         if isinstance(other, LazyMetricList):
-            return self._data == other._data
+            if len(self._data) != len(other._data):
+                return False
+            my_edits = self._edits()
+            other_edits = other._edits()
+            if not my_edits and not other_edits:
+                return self._data == other._data
+            return all(
+                (my_edits[index].to_dict() if index in my_edits else self._data[index])
+                == (
+                    other_edits[index].to_dict()
+                    if index in other_edits
+                    else other._data[index]
+                )
+                for index in range(len(self._data))
+            )
         if isinstance(other, (list, tuple)):
             return len(self) == len(other) and all(
                 mine == theirs for mine, theirs in zip(self, other)
@@ -185,7 +199,7 @@ class LazyMetricList(Sequence):
         return NotImplemented
 
     def __repr__(self) -> str:
-        return "LazyMetricList({0!r})".format(self._data)
+        return "LazyMetricList({0!r})".format(self._effective_data())
 
     def publish(self) -> list:
         """Return the stored list, marking it as handed out to a caller.
@@ -250,6 +264,16 @@ class LazyMetricList(Sequence):
             if _metric_fields(metric) != self._pristine.get(index)
         }
 
+    def _effective_data(self) -> list:
+        """Return the stored dicts with any unpublished in-place edits folded in."""
+        edits = self._edits()
+        if not edits:
+            return self._data
+        data = list(self._data)
+        for index, metric in edits.items():
+            data[index] = metric.to_dict()
+        return data
+
     def latest_values(self) -> dict:
         """Return ``{key: latest value}`` without building a single ``Metric``.
 
@@ -266,12 +290,7 @@ class LazyMetricList(Sequence):
         than branched on per entry, so a series carrying none -- every series
         a summarising reader sees -- is walked exactly as it was before.
         """
-        data = self._data
-        edits = self._edits()
-        if edits:
-            data = list(data)
-            for index, metric in edits.items():
-                data[index] = metric.to_dict()
+        data = self._effective_data()
         latest: dict = {}
         for entry in reversed(data):
             key = entry.get("key")
