@@ -3735,6 +3735,7 @@ class Visdom(object):
                 raise ValueError(
                     "video tensor's channel dim should be 1 (grayscale) or 3 (bgr)"
                 )
+            assert tensor.size > 0, "video tensor must not be empty"
             bytestr, mimetype = self._encode(tensor, opts["fps"])
 
         flags = " ".join([k for k in ("autoplay", "loop") if opts[k]])

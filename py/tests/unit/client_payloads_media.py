@@ -1410,6 +1410,13 @@ def test_video_rejects_an_unknown_file_type(offline_client, tmp_path):
             dict(tensor=np.zeros((2, 2, 2, 3)), dim="XYZ"),
             "dimension argument should be LxHxWxC or LxCxHxW",
         ),
+        (dict(tensor=np.zeros((0, 16, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 0, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 16, 0, 3))), "video tensor must not be empty"),
+        (
+            dict(tensor=np.zeros((4, 3, 0, 16)), dim="LxCxHxW"),
+            "video tensor must not be empty",
+        ),
     ],
 )
 def test_video_rejects_malformed_input(offline_client, kwargs, message):
