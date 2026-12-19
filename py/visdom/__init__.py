@@ -11,6 +11,7 @@ from visdom.utils.shared_utils import (
     get_rand_id,
     _coerce_image_slider_index,
     _normalize_table_data,
+    TRACE_NAME_KEY,
 )
 from visdom import server
 import os
@@ -4095,11 +4096,26 @@ class Visdom(object):
             runs = [grouped[bounds[i] : bounds[i + 1]] for i in range(len(labels))]
             run_lengths = [len(run) for run in runs]
 
+        # A named update addresses its trace by ``name``. A one-entry legend
+        # that is not that name is its visible label instead, and the trace
+        # carries ``name`` under TRACE_NAME_KEY so later updates still find it.
+        # A longer legend is positional, so none of its entries labels it.
+        legend_opt = opts.get("legend")
+        single_named_legend = (
+            name is not None and legend_opt is not None and len(legend_opt) == 1
+        )
+        relabel_named = (
+            named_update
+            and legend_opt is not None
+            and len(legend_opt) == 1
+            and name not in legend_opt
+        )
+
         for position, k in enumerate(labels):
             ind = runs[position]
             if run_lengths[position]:
-                if named_update and name in (opts.get("legend") or ()):
-                    trace_name = name
+                if named_update:
+                    trace_name = legend_opt[0] if relabel_named else name
                 elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
                 elif len(labels) == 1 and name is not None:
@@ -4154,6 +4170,12 @@ class Visdom(object):
                     # nothing.
                     _data.update(_normalize_title_strings(trace_opts[trace_name]))
 
+                # Set after traceopts so they cannot change which trace a named
+                # update reaches; the key is Visdom's, not a Plotly attribute.
+                _data.pop(TRACE_NAME_KEY, None)
+                if single_named_legend and trace_name != name:
+                    _data[TRACE_NAME_KEY] = name
+
                 data.append(_scrub_dict(_data))
 
         if opts:
@@ -4196,8 +4218,15 @@ class Visdom(object):
                     endpoint = "update"
             return self._send(data_to_send, endpoint=endpoint)
 
+        # The server applies a named update's legend only as relabel_named does,
+        # so any other legend is left out: an older server would rename the
+        # trace to legend[0] and the next append would no longer find it.
         sent_opts = opts
-        if update and name is not None and name in (opts.get("legend") or ()):
+        if (
+            update
+            and name is not None
+            and not (legend_opt is not None and len(legend_opt) == 1)
+        ):
             sent_opts = {key: val for key, val in opts.items() if key != "legend"}
 
         # Only send updates to the layout on the first plot, future updates

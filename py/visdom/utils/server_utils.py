@@ -43,7 +43,9 @@ from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
     get_new_window_id,
+    trace_identity_indices,
     NanSafeEncoder,
+    TRACE_NAME_KEY,
 )
 
 # ---- Vaguely server-security related functions ---- #
@@ -893,6 +895,30 @@ def trim_plot_points(pane, ops=None):
                     )
 
 
+def label_named_traces(traces, name, legend):
+    """Show a one-entry ``legend`` as the label of the traces ``name`` addresses.
+
+    The trace keeps ``name`` under ``TRACE_NAME_KEY``, so the next named update
+    still finds it after its visible ``name`` has changed. Renaming it outright
+    made every later append miss it and add a new one-point trace instead.
+
+    A longer legend is positional: ``legend[0]`` is the first series' label,
+    not this trace's, so it labels nothing here.
+    """
+    if len(legend) != 1:
+        return
+    label = legend[0]
+    for index in trace_identity_indices(traces, name):
+        trace = traces[index]
+        if trace.get("name") == label:
+            continue
+        if label == name:
+            trace.pop(TRACE_NAME_KEY, None)
+        else:
+            trace[TRACE_NAME_KEY] = name
+        trace["name"] = label
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -928,10 +954,7 @@ def update_window(p, args):
         pdata = p["content"]["data"]
         name = args.get("name")
         if name is not None:
-            if len(legend) > 0:
-                for d in pdata:
-                    if d.get("name") == name:
-                        d["name"] = legend[0]
+            label_named_traces(pdata, name, legend)
         else:
             if len(legend) < len(pdata):
                 logging.warning(
@@ -941,8 +964,12 @@ def update_window(p, args):
                     len(pdata),
                 )
             for i, d in enumerate(pdata):
-                if i < len(legend):
+                # A new label here is a rename: the trace answers to it, not to
+                # the name an earlier named update kept. An entry that is
+                # already the label renames nothing, so that name stays.
+                if i < len(legend) and d.get("name") != legend[i]:
                     d["name"] = legend[i]
+                    d.pop(TRACE_NAME_KEY, None)
     return p
 
 
