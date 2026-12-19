@@ -13,6 +13,13 @@ import { typesetMathJax } from './utils/mathjaxHelpers';
 
 const LATEX_PATTERN = /\$[^$]+\$|\\\([^)]+\\\)/;
 
+// What a number field accepts while it is being typed: a sign, a decimal
+// point and an exponent may each still be waiting for their digits.
+const NUMBER_PARTIAL = /^[-+]?[0-9]*\.?[0-9]*([eE][-+]?[0-9]*)?$/;
+// What a number field submits: a complete signed decimal, in a form that
+// Python's float() also parses.
+const NUMBER_FULL = /^[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?$/;
+
 function EditablePropertyText(props) {
   const { value, validateHandler, submitHandler, blurStopPropagation } = props;
 
@@ -143,8 +150,12 @@ function PropertyItem(props) {
       return (
         <EditablePropertyText
           value={value}
-          submitHandler={(value) => updateValue(propId, value)}
-          validateHandler={(value) => value.match(/^[0-9]*([.][0-9]*)?$/i)}
+          submitHandler={(value) => {
+            // an incomplete number is not sent; the field reverts instead
+            if (!NUMBER_FULL.test(value)) return false;
+            updateValue(propId, value);
+          }}
+          validateHandler={(value) => NUMBER_PARTIAL.test(value)}
           blurStopPropagation={blurStopPropagation}
         />
       );
