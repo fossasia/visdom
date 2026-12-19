@@ -14,6 +14,7 @@ At the moment, this just inherited all of the floating functions
 in the previous server.py class.
 """
 
+import copy
 import contextlib
 import functools
 import hashlib
@@ -39,6 +40,8 @@ from visdom.server.defaults import (
     DEFAULT_PORT,
 )
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
+    NAN_BACKGROUND_META,
     warn_once,
     copy_json_data,
     get_rand_id,
@@ -963,11 +966,105 @@ def create_args_for_append(args):
     it. Clients that don't send the key are unaffected -- the layout stays
     whatever ``layout`` held, defaulting to ``{}`` rather than raising when the
     request omits it entirely.
+
+    A heatmap append likewise sends a null ``colorscale`` when the caller named
+    no colormap, so that an existing plot keeps its own. A new window has none
+    to keep, so it gets the default one.
     """
     layout = args.get("layout")
     if not layout:
         layout = args.get("layout_create")
-    return dict(args, layout=layout if isinstance(layout, dict) else {})
+    created = dict(args, layout=layout if isinstance(layout, dict) else {})
+    if isinstance(args.get("data"), list):
+        created["data"] = [with_default_colorscale(t) for t in args["data"]]
+    return created
+
+
+def with_default_colorscale(trace):
+    """Fill in the null ``colorscale`` of a heatmap trace.
+
+    A trace without the key is left alone: that is a client that never set one,
+    not one that deferred to the existing plot.
+    """
+    if (
+        isinstance(trace, dict)
+        and trace.get("type") == "heatmap"
+        and "colorscale" in trace
+        and trace["colorscale"] is None
+    ):
+        return dict(trace, colorscale=DEFAULT_HEATMAP_COLORMAP)
+    return trace
+
+
+def split_nan_background(traces):
+    """Split heatmap ``traces`` into their nan background and the rest.
+
+    ``opts.nancolor`` draws a single-color heatmap under the values, whose nans
+    are transparent. The background is ``None`` when there is not one.
+
+    The client marks the background with its ``meta``. One sent before it did
+    is recognized only when it is exactly what that client sent: a hidden
+    two-stop single-color scale over a grid of zeros (``False`` for a boolean
+    ``X``) the shape of the values, with the same labels and no other keys. A
+    figure from ``plotlyplot()`` can draw a real heatmap that way only by
+    copying that payload key for key, so its values are not painted over.
+    """
+    if len(traces) != 2 or not all(t.get("type") == "heatmap" for t in traces):
+        return None, traces
+    background, plot = traces
+    if background.get("meta") == NAN_BACKGROUND_META:
+        return background, traces[1:]
+    if plot.get("meta") == NAN_BACKGROUND_META:
+        return None, traces
+    if _is_legacy_nan_background(background, plot):
+        return background, traces[1:]
+    return None, traces
+
+
+# The keys of the background trace the client sent before it marked it.
+_LEGACY_NAN_BACKGROUND_KEYS = {"z", "x", "y", "type", "showscale", "colorscale"}
+
+
+def _is_legacy_nan_background(background, plot):
+    scale = background.get("colorscale")
+    return (
+        set(background) == _LEGACY_NAN_BACKGROUND_KEYS
+        and background["showscale"] is False
+        and isinstance(scale, list)
+        and len(scale) == 2
+        and all(isinstance(stop, list) and len(stop) == 2 for stop in scale)
+        and [scale[0][0], scale[1][0]] == [0, 1]
+        and scale[0][1] == scale[1][1]
+        and background["x"] == plot.get("x")
+        and background["y"] == plot.get("y")
+        and _is_zero_cover(background["z"], plot.get("z"))
+    )
+
+
+def _is_zero_cover(z, under):
+    """Whether ``z`` is a grid of zeros the shape of the grid ``under``.
+
+    ``np.zeros_like`` of a boolean grid is all ``False``, which counts.
+    """
+    if not isinstance(z, list) or not isinstance(under, list) or len(z) != len(under):
+        return False
+    return all(
+        isinstance(row, list)
+        and isinstance(other, list)
+        and len(row) == len(other)
+        and all(v == 0 for v in row)
+        for row, other in zip(z, under)
+    )
+
+
+def cover_heatmap(background, plot):
+    """Return the nan ``background`` resized and labeled to match ``plot``."""
+    return dict(
+        background,
+        z=[[0] * len(row) for row in plot["z"]],
+        x=copy.copy(plot.get("x")),
+        y=copy.copy(plot.get("y")),
+    )
 
 
 def window(args):

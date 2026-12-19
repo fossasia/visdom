@@ -27,6 +27,7 @@ from visdom.utils.server_utils import (
     send_to_sources,
     snapshot_env,
     snapshot_state,
+    split_nan_background,
     stringify,
     recursive_order,
 )
@@ -154,6 +155,63 @@ def test_layout_create_only_fills_in_the_empty_layout_an_append_sends():
     assert create_args_for_append(both)["layout"] == {"title": "explicit"}
 
     assert create_args_for_append({"data": []})["layout"] == {}
+
+
+def test_a_created_heatmap_gets_the_default_for_a_null_colorscale_only():
+    traces = [
+        {"type": "heatmap", "colorscale": None},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    args = {"data": traces}
+    assert create_args_for_append(args)["data"] == [
+        {"type": "heatmap", "colorscale": "Viridis"},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    assert traces[0]["colorscale"] is None, "the request itself is left alone"
+
+
+def _heatmap(z, **extra):
+    return dict(type="heatmap", z=z, **extra)
+
+
+RED = [[0, "red"], [1, "red"]]
+
+
+def _legacy_background(z, **extra):
+    """The background the client sent before it marked it."""
+    return dict(_heatmap(z, x=None, y=None, showscale=False, colorscale=RED), **extra)
+
+
+@pytest.mark.parametrize(
+    "background, found",
+    [
+        # marked by the client
+        (_heatmap([[0, 0]], meta=shared_utils.NAN_BACKGROUND_META), True),
+        # sent before the mark: zeros in a single color, without a scale
+        (_legacy_background([[0.0, 0.0]]), True),
+        # ... and for a boolean X, where np.zeros_like gives False
+        (_legacy_background([[False, False]]), True),
+        # a real heatmap drawn in a single color keeps its values
+        (_legacy_background([[1, 2]]), False),
+        (_legacy_background([[0, 0, 0]]), False),
+        (_legacy_background([[0, 0]], showscale=True), False),
+        # a real all-zero heatmap, such as one from plotlyplot(), has keys or
+        # labels the old background never had
+        (_legacy_background([[0, 0]], name="zeros"), False),
+        (_legacy_background([[0, 0]], zmin=0, zmax=1), False),
+        (_legacy_background([[0, 0]], x=["a", "b"]), False),
+        (_legacy_background([[0, 0]], colorscale=[[0, "red"], [0.5, "red"]]), False),
+    ],
+)
+def test_the_nan_background_is_told_apart_from_a_real_heatmap(background, found):
+    plot = _heatmap([[5, 6]], x=None, y=None)
+    assert split_nan_background([background, plot]) == (
+        (background, [plot]) if found else (None, [background, plot])
+    )
 
 
 # --------------------------------------------------------------- stringify ----
