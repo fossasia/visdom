@@ -726,6 +726,71 @@ class UpdateHandler(BaseHandler):
         return p
 
     @staticmethod
+    def check_trace_data(p, args):
+        """Answer 400 for ``data`` that ``update()`` would crash on.
+
+        ``update()`` changes the stored pane in place, one trace at a time, so a
+        bad entry found partway through would leave the traces before it
+        already changed. Everything is checked here first, following the same
+        path ``update()`` takes: an entry that adds a new trace only has to be
+        an object, while one that updates an existing trace needs its axes as
+        lists, and on an append its marker properties as well (they are
+        extended, so a string would be split into characters). Heatmap updates
+        take their own path and are left to it.
+        """
+        data = args.get("data")
+        if not data or p["type"] == "embeddings":
+            return
+        if not isinstance(data, list) or not all(
+            isinstance(entry, dict) for entry in data
+        ):
+            raise tornado.web.HTTPError(400, reason="data must be a list of objects")
+        if p["type"] in ("text", "image_history", "plot_history", "table"):
+            return
+        if args.get("delete"):
+            return
+        content = p.get("content")
+        pdata = content.get("data") if isinstance(content, dict) else None
+        if not isinstance(pdata, list) or not all(
+            isinstance(trace, dict) for trace in pdata
+        ):
+            return
+        name = args.get("name")
+        if name is not None and len(data) != 1:
+            return  # ``update()`` answers this one with its own 400
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        if not idxs:
+            return  # a new trace is stored as it is
+        if len(idxs) == 1 and pdata[idxs[0]].get("type") == "heatmap":
+            return
+        for idx, new_trace in zip(idxs, data):
+            xs = new_trace.get("x")
+            if not isinstance(xs, list):
+                raise tornado.web.HTTPError(400, reason="trace x must be a list")
+            if all(_is_missing_value(i) for i in xs):
+                continue  # ``update()`` skips a trace with no points
+            axes = ["y", "z"] if pdata[idx].get("type") == "scatter3d" else ["y"]
+            for axis in axes:
+                if not isinstance(new_trace.get(axis), list):
+                    raise tornado.web.HTTPError(
+                        400, reason="trace {} must be a list".format(axis)
+                    )
+            if "marker" not in new_trace:
+                continue
+            marker = new_trace["marker"]
+            if not isinstance(marker, dict):
+                raise tornado.web.HTTPError(
+                    400, reason="trace marker must be an object"
+                )
+            if not args.get("append"):
+                continue  # a replace stores it as it is: "red" is a valid color
+            for prop in UpdateHandler.APPENDABLE_MARKER_PROPS:
+                if prop in marker and not isinstance(marker[prop], list):
+                    raise tornado.web.HTTPError(
+                        400, reason="trace marker {} must be a list".format(prop)
+                    )
+
+    @staticmethod
     def window_update_message(args, eid, p, diff_packet):
         """Encode the patch broadcast for ``p``, ready to put on the wire.
 
@@ -879,6 +944,7 @@ class UpdateHandler(BaseHandler):
             handler.write_text(p["id"])
             return
 
+        UpdateHandler.check_trace_data(p, args)
         try:
             p, diff_packet = UpdateHandler.update_packet(
                 p,
