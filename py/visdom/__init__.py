@@ -1216,22 +1216,60 @@ _CATEGORY_AGGREGATES = (
 )
 
 
+def _js_number_string(value):
+    """``value`` as JavaScript's ``String()`` writes a number.
+
+    Both languages write the fewest digits that read back as the same double,
+    so only where the point and the exponent go differs.
+    """
+    value = float(value)
+    if value == 0:
+        return "0"
+    _, digits, exponent = Decimal(repr(abs(value))).normalize().as_tuple()
+    text = "".join(map(str, digits))
+    size, point = len(digits), exponent + len(digits)
+    if size <= point <= 21:
+        text += "0" * (point - size)
+    elif 0 < point <= 21:
+        text = text[:point] + "." + text[point:]
+    elif -6 < point <= 0:
+        text = "0." + "0" * -point + text
+    else:
+        mantissa = text[0] + ("." + text[1:] if size > 1 else "")
+        text = "%se%+d" % (mantissa, point - 1)
+    return ("-" if value < 0 else "") + text
+
+
 def _category_score(key, line):
     """The value Plotly sorts a category by for ``categoryorder`` ``key``.
 
-    Plotly skips a cell that is not a finite number, which is what a NaN or
-    an infinity arrives as, and averages over the cells it kept. The values
-    are combined one at a time in Plotly's order, so that ties fall alike.
-    ``None`` stands for a score Plotly cannot compare, such as for a line with
-    no number in it.
+    This is the number Plotly computes, and NaN where it gets NaN: a cell that
+    is not a finite number, which is what a NaN or an infinity arrives as, is
+    missing. Every aggregate but the median skips it, and averages over the
+    cells it kept; one with no cell to go by is NaN. The values are combined
+    one at a time in Plotly's order, so that ties fall alike.
     """
-    values = [
+    cells = [
         float(v)
-        for v in line
         if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        else None
+        for v in line
     ]
+    values = [v for v in cells if v is not None]
+    if key == "median":
+        # Lib.median sorts as JavaScript does by default: numbers as text, the
+        # missing cells last. It keeps those, and one it reaches makes NaN.
+        ordered = sorted(values, key=_js_number_string)
+        ordered += [math.nan] * (len(cells) - len(values))
+        at = 0.5 * len(ordered) - 0.5
+        if at < 0:
+            return math.nan
+        fraction = at % 1
+        return (
+            fraction * ordered[math.ceil(at)] + (1 - fraction) * ordered[math.floor(at)]
+        )
     if not values:
-        return None
+        return math.nan
     if key in ("min", "max"):
         return reduce(min if key == "min" else max, values)
     count = len(values)
@@ -1239,17 +1277,8 @@ def _category_score(key, line):
         product = reduce(lambda a, b: a * b, values)
         # Math.pow gives NaN for a root of a negative number
         if product < 0 and count > 1:
-            return None
+            return math.nan
         return product ** (1 / count)
-    if key == "median":
-        # d3.median: the 0.5 quantile of the sorted values
-        values.sort()
-        at = (count - 1) * 0.5
-        low = math.floor(at)
-        fraction = at - low
-        if not fraction:
-            return values[low]
-        return values[low] + fraction * (values[low + 1] - values[low])
     total = reduce(lambda a, b: a + b, values)
     return total / count if key == "mean" else total
 
@@ -1259,9 +1288,12 @@ def _category_positions(axis, labels, lines):
 
     ``lines`` holds the cell values at each label. A category axis takes
     positions, counted in the order Plotly displays the categories; any other
-    axis takes the labels themselves. So does an order by value that has no
-    value to go by, where Plotly looks the label up, which it can do for any
-    label that does not read as a number.
+    axis takes the labels themselves.
+
+    Plotly compares two scores by subtracting them, so a category without
+    one ties with every other, and the order that leaves is up to each
+    browser's sort. Then the order worked out here, with such categories
+    last, is set on ``axis`` as an array, so the cells follow it too.
     """
     if axis.get("type") != "category":
         return labels
@@ -1282,14 +1314,17 @@ def _category_positions(axis, labels, lines):
     elif key == "category":
         shown = sorted(labels, reverse=descending)
     elif key in _CATEGORY_AGGREGATES:
-        score = {n: _category_score(key, line) for n, line in zip(labels, lines)}
-        if None in score.values():
-            return labels
+        score = dict(zip(labels, (_category_score(key, line) for line in lines)))
+        unscored = [name for name in labels if math.isnan(score[name])]
+        scored = [name for name in labels if not math.isnan(score[name])]
         # sorted() keeps ties in trace order either way, as Plotly's sort does.
-        shown = sorted(labels, key=score.get, reverse=descending)
-    elif key:
-        return labels
+        shown = sorted(scored, key=score.get, reverse=descending)
+        if unscored:
+            shown += unscored
+            axis["categoryorder"] = "array"
+            axis["categoryarray"] = shown
     else:
+        # Plotly reads any other order as the default, the trace order.
         shown = labels
     position = {name: at for at, name in enumerate(shown)}
     return [position[name] for name in labels]

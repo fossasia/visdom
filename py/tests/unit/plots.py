@@ -1568,7 +1568,10 @@ def test_confusion_matrix_annotations_follow_the_category_order(
         ("total ascending", [1, 0]),
         ("mean ascending", [0, 1]),
         ("min descending", [1, 0]),
-        ("median descending", [1, 0]),
+        # ... except for the median, which it makes NaN, a tie that leaves the
+        # trace order
+        ("median descending", [0, 1]),
+        ("median ascending", [0, 1]),
     ],
 )
 def test_confusion_matrix_order_skips_missing_cells(capture_send, order, expected):
@@ -1581,14 +1584,69 @@ def test_confusion_matrix_order_skips_missing_cells(capture_send, order, expecte
     assert [note["x"] for note in notes[:2]] == expected
 
 
-def test_confusion_matrix_leaves_an_unscored_category_to_plotly(capture_send):
+@pytest.mark.parametrize("labels", [["A", "B"], [3, 7]], ids=["names", "numbers"])
+@pytest.mark.parametrize("order", ["sum ascending", "sum descending"])
+def test_confusion_matrix_places_an_unscored_category_by_position(
+    capture_send, labels, order
+):
+    """A category without a score ties with every other in Plotly's sort,
+    which leaves the order to the browser, so the order is pinned on the axis.
+
+    Plotly reads a numeric label as a position, so falling back to the labels
+    would put the counts for 3 and 7 off the plot.
+    """
     cm = np.array([[3, np.nan], [3, np.nan]])
-    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryorder": "sum ascending"}}}}
+    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryorder": order}}}}
+    sent = capture_send(lambda v: v.confusion_matrix(cm=cm, labels=labels, opts=opts))
+    layout = sent["payload"]["layout"]
+    assert [note["x"] for note in layout["annotations"][:2]] == [0, 1]
+    assert layout["xaxis"]["categoryorder"] == "array"
+    assert layout["xaxis"]["categoryarray"] == [str(label) for label in labels]
+    assert opts["layoutopts"]["plotly"]["xaxis"] == {"categoryorder": order}
+
+
+def test_confusion_matrix_puts_unscored_categories_last_on_both_axes(capture_send):
+    cm = np.array([[np.nan, 1.0, 4.0], [np.nan, 2.0, 0.0], [np.nan, 5.0, 3.0]])
+    axis = {"categoryorder": "max descending"}
+    opts = {"layoutopts": {"plotly": {"xaxis": dict(axis), "yaxis": dict(axis)}}}
     sent = capture_send(
-        lambda v: v.confusion_matrix(cm=cm, labels=["A", "B"], opts=opts)
+        lambda v: v.confusion_matrix(cm=cm, labels=["A", "B", "C"], opts=opts)
+    )
+    layout = sent["payload"]["layout"]
+    # B peaks at 5 and C at 4; A has no cell to go by
+    assert layout["xaxis"]["categoryarray"] == ["B", "C", "A"]
+    assert [note["x"] for note in layout["annotations"][:3]] == [2, 0, 1]
+    # every row has a number, so Plotly's own order holds there
+    assert "categoryarray" not in layout["yaxis"]
+    assert [note["y"] for note in layout["annotations"][::3]] == [1, 2, 0]
+
+
+def test_confusion_matrix_median_order_sorts_counts_as_plotly_does(capture_send):
+    """Plotly's median sorts the counts as text, so of 2, 10 and 4 it takes 2."""
+    cm = np.array([[2, 3, 0], [10, 3, 0], [4, 3, 0]])
+    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryorder": "median ascending"}}}}
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=cm, labels=["A", "B", "C"], opts=opts)
     )
     notes = sent["payload"]["layout"]["annotations"]
-    assert [note["x"] for note in notes[:2]] == ["A", "B"]
+    assert [note["x"] for note in notes[:3]] == [1, 2, 0]
+
+
+@pytest.mark.parametrize(
+    "value, text",
+    [
+        (2, "2"),
+        (10.0, "10"),
+        (-2.5, "-2.5"),
+        (1e-6, "0.000001"),
+        (1e-7, "1e-7"),
+        (1e20, "100000000000000000000"),
+        (1e21, "1e+21"),
+        (1.5e-10, "1.5e-10"),
+    ],
+)
+def test_numbers_are_written_as_javascript_writes_them(value, text):
+    assert visdom._js_number_string(value) == text
 
 
 def test_confusion_matrix_annotations_follow_numeric_categories(capture_send):

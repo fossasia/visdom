@@ -559,6 +559,12 @@ for win, axis in {
         cm=[[11, 12], [21, 2]], labels=[3, 7], win=win,
         opts={'layoutopts': {'plotly': {'xaxis': axis, 'yaxis': dict(axis)}}},
     )
+# Plotly's median sorts the counts as text: of 2, 10 and 4 it takes 2
+median = {'categoryorder': 'median ascending'}
+vis.confusion_matrix(
+    cm=[[2, 3, 0], [10, 3, 0], [4, 3, 0]], labels=[3, 7, 9], win='median',
+    opts={'layoutopts': {'plotly': {'xaxis': median, 'yaxis': dict(median)}}},
+)
 `;
   const run = spawnSync(getPythonExecutable(), ['-c', script], {
     encoding: 'utf-8',
@@ -567,8 +573,8 @@ for win, axis in {
 
   await page.goto('/env/' + eid);
   const graphs = page.locator(plotSelector);
-  await expect(graphs).toHaveCount(3);
-  await expect(graphs.locator('.annotation-text')).toHaveCount(12);
+  await expect(graphs).toHaveCount(4);
+  await expect(graphs.locator('.annotation-text')).toHaveCount(21);
   const mismatches = await graphs.evaluateAll((els) =>
     els.flatMap((el) => {
       const { xaxis, yaxis, annotations } = el._fullLayout;
@@ -584,5 +590,6 @@ for win, axis in {
   const firstColumns = await graphs.evaluateAll((els) =>
     els.map((el) => el._fullLayout.xaxis._categories[0])
   );
-  expect(firstColumns).toEqual(['7', '7', '7']);
+  // The windows need not be laid out in the order they were made
+  expect(firstColumns.sort()).toEqual(['7', '7', '7', '9']);
 });
