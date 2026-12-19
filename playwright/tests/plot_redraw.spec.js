@@ -7,8 +7,13 @@
  *
  */
 
+const { spawnSync } = require('child_process');
 const { test, expect } = require('@playwright/test');
-const { runDemo, waitForPlotRender } = require('../support/helpers');
+const {
+  getPythonExecutable,
+  runDemo,
+  waitForPlotRender,
+} = require('../support/helpers');
 
 const plotSelector = '.layout .window .plotly-graph-div';
 
@@ -466,4 +471,125 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
       );
     })
     .toBe(true);
+});
+
+test('a redraw keeps a zoom unless it changes the axis type', async ({
+  page,
+  request,
+}) => {
+  const eid = 'retyped-' + Date.now();
+  const labels = ['3', '7', '9'];
+  const draw = async (axis, corner = 3) => {
+    const response = await request.post('/events', {
+      data: {
+        eid,
+        win: 'matrix',
+        opts: {},
+        layout: {
+          xaxis: { ...axis },
+          yaxis: { ...axis, autorange: 'reversed' },
+        },
+        data: [
+          {
+            type: 'heatmap',
+            x: labels,
+            y: labels,
+            z: [
+              [1, 0, 0],
+              [0, 2, 0],
+              [0, 0, corner],
+            ],
+          },
+        ],
+      },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const graph = page.locator(plotSelector);
+  const zoom = (range) =>
+    graph.evaluate(
+      (el, range) =>
+        Plotly.relayout(el, { 'xaxis.range': range, 'yaxis.range': range }),
+      range
+    );
+  const axes = () =>
+    graph.evaluate((el) =>
+      [el._fullLayout.xaxis, el._fullLayout.yaxis].map((axis) => ({
+        type: axis.type,
+        range: axis.range.map((end) => Math.round(end * 10) / 10),
+      }))
+    );
+
+  // Plotly reads the labels as numbers when no type is given
+  await draw({});
+  await page.goto('/env/' + eid);
+  await expect.poll(async () => (await axes())[0].type).toBe('linear');
+  await zoom([4, 8]);
+
+  await draw({ type: 'category' });
+  await expect.poll(axes).toEqual([
+    { type: 'category', range: [-0.5, 2.5] },
+    { type: 'category', range: [2.5, -0.5] },
+  ]);
+
+  await zoom([0, 1]);
+  await draw({ type: 'category' }, 4);
+  await expect
+    .poll(() => graph.evaluate((el) => el.calcdata[0][0].z[2][2]))
+    .toBe(4);
+  expect(await axes()).toEqual([
+    { type: 'category', range: [0, 1] },
+    { type: 'category', range: [0, 1] },
+  ]);
+});
+
+test('annotations stay on their cells when the categories are reordered', async ({
+  page,
+}) => {
+  const eid = 'reordered-' + Date.now();
+  const script = `
+import visdom
+vis = visdom.Visdom(port=8098, env='${eid}', use_incoming_socket=False)
+for win, axis in {
+    'array': {'categoryarray': ['7', '3']},
+    'descending': {'categoryorder': 'category descending'},
+    'total': {'categoryorder': 'total ascending'},
+}.items():
+    vis.confusion_matrix(
+        cm=[[11, 12], [21, 2]], labels=[3, 7], win=win,
+        opts={'layoutopts': {'plotly': {'xaxis': axis, 'yaxis': dict(axis)}}},
+    )
+# Plotly's median sorts the counts as text: of 2, 10 and 4 it takes 2
+median = {'categoryorder': 'median ascending'}
+vis.confusion_matrix(
+    cm=[[2, 3, 0], [10, 3, 0], [4, 3, 0]], labels=[3, 7, 9], win='median',
+    opts={'layoutopts': {'plotly': {'xaxis': median, 'yaxis': dict(median)}}},
+)
+`;
+  const run = spawnSync(getPythonExecutable(), ['-c', script], {
+    encoding: 'utf-8',
+  });
+  expect(run.status, run.stderr).toBe(0);
+
+  await page.goto('/env/' + eid);
+  const graphs = page.locator(plotSelector);
+  await expect(graphs).toHaveCount(4);
+  await expect(graphs.locator('.annotation-text')).toHaveCount(21);
+  const mismatches = await graphs.evaluateAll((els) =>
+    els.flatMap((el) => {
+      const { xaxis, yaxis, annotations } = el._fullLayout;
+      const { x, y, z } = el.data[0];
+      return annotations.filter((note) => {
+        const column = x.indexOf(xaxis._categories[note.x]);
+        const row = y.indexOf(yaxis._categories[note.y]);
+        return String(z[row]?.[column]) !== note.text;
+      });
+    })
+  );
+  expect(mismatches).toEqual([]);
+  const firstColumns = await graphs.evaluateAll((els) =>
+    els.map((el) => el._fullLayout.xaxis._categories[0])
+  );
+  // The windows need not be laid out in the order they were made
+  expect(firstColumns.sort()).toEqual(['7', '7', '7', '9']);
 });

@@ -43,7 +43,7 @@ import errno
 from collections import OrderedDict
 from collections.abc import Mapping
 from io import BytesIO, StringIO
-from functools import wraps
+from functools import reduce, wraps
 import html
 
 try:
@@ -1203,6 +1203,131 @@ def _average_precision(precision, recall):
     precision = np.asarray(precision)
     recall = np.asarray(recall)
     return float(np.sum(np.diff(recall) * precision[1:]))
+
+
+_CATEGORY_AGGREGATES = (
+    "total",
+    "sum",
+    "mean",
+    "min",
+    "max",
+    "geometric mean",
+    "median",
+)
+
+
+def _js_number_string(value):
+    """``value`` as JavaScript's ``String()`` writes a number.
+
+    Both languages write the fewest digits that read back as the same double,
+    so only where the point and the exponent go differs.
+    """
+    value = float(value)
+    if value == 0:
+        return "0"
+    _, digits, exponent = Decimal(repr(abs(value))).normalize().as_tuple()
+    text = "".join(map(str, digits))
+    size, point = len(digits), exponent + len(digits)
+    if size <= point <= 21:
+        text += "0" * (point - size)
+    elif 0 < point <= 21:
+        text = text[:point] + "." + text[point:]
+    elif -6 < point <= 0:
+        text = "0." + "0" * -point + text
+    else:
+        mantissa = text[0] + ("." + text[1:] if size > 1 else "")
+        text = "%se%+d" % (mantissa, point - 1)
+    return ("-" if value < 0 else "") + text
+
+
+def _category_score(key, line):
+    """The value Plotly sorts a category by for ``categoryorder`` ``key``.
+
+    This is the number Plotly computes, and NaN where it gets NaN: a cell that
+    is not a finite number, which is what a NaN or an infinity arrives as, is
+    missing. Every aggregate but the median skips it, and averages over the
+    cells it kept; one with no cell to go by is NaN. The values are combined
+    one at a time in Plotly's order, so that ties fall alike.
+    """
+    cells = [
+        float(v)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        else None
+        for v in line
+    ]
+    values = [v for v in cells if v is not None]
+    if key == "median":
+        # Lib.median sorts as JavaScript does by default: numbers as text, the
+        # missing cells last. It keeps those, and one it reaches makes NaN.
+        ordered = sorted(values, key=_js_number_string)
+        ordered += [math.nan] * (len(cells) - len(values))
+        at = 0.5 * len(ordered) - 0.5
+        if at < 0:
+            return math.nan
+        fraction = at % 1
+        return (
+            fraction * ordered[math.ceil(at)] + (1 - fraction) * ordered[math.floor(at)]
+        )
+    if not values:
+        return math.nan
+    if key in ("min", "max"):
+        return reduce(min if key == "min" else max, values)
+    count = len(values)
+    if key == "geometric mean":
+        product = reduce(lambda a, b: a * b, values)
+        # Math.pow gives NaN for a root of a negative number
+        if product < 0 and count > 1:
+            return math.nan
+        return product ** (1 / count)
+    total = reduce(lambda a, b: a + b, values)
+    return total / count if key == "mean" else total
+
+
+def _category_positions(axis, labels, lines):
+    """Where an annotation for each of ``labels`` goes on a heatmap axis.
+
+    ``lines`` holds the cell values at each label. A category axis takes
+    positions, counted in the order Plotly displays the categories; any other
+    axis takes the labels themselves.
+
+    Plotly compares two scores by subtracting them, so a category without
+    one ties with every other, and the order that leaves is up to each
+    browser's sort. Then the order worked out here, with such categories
+    last, is set on ``axis`` as an array, so the cells follow it too.
+    """
+    if axis.get("type") != "category":
+        return labels
+    given = axis.get("categoryarray")
+    given = list(given) if isinstance(given, (list, tuple)) else []
+    order = axis.get("categoryorder") or ("array" if given else "trace")
+    key, _, direction = order.rpartition(" ")
+    descending = direction == "descending"
+
+    if order == "array":
+        # Entries without a cell still take up a position, and labels left out
+        # of the array follow it. JSON has one spelling for 3 and 3.0.
+        names = [
+            str(int(c)) if isinstance(c, float) and c.is_integer() else str(c)
+            for c in given
+        ]
+        shown = list(dict.fromkeys(names + labels))
+    elif key == "category":
+        shown = sorted(labels, reverse=descending)
+    elif key in _CATEGORY_AGGREGATES:
+        score = dict(zip(labels, (_category_score(key, line) for line in lines)))
+        unscored = [name for name in labels if math.isnan(score[name])]
+        scored = [name for name in labels if not math.isnan(score[name])]
+        # sorted() keeps ties in trace order either way, as Plotly's sort does.
+        shown = sorted(scored, key=score.get, reverse=descending)
+        if unscored:
+            shown += unscored
+            axis["categoryorder"] = "array"
+            axis["categoryarray"] = shown
+    else:
+        # Plotly reads any other order as the default, the trace order.
+        shown = labels
+    position = {name: at for at, name in enumerate(shown)}
+    return [position[name] for name in labels]
 
 
 def _compute_confusion_matrix(y_true, y_pred, labels):
@@ -4842,6 +4967,31 @@ class Visdom(object):
             }
         ]
 
+        layout = _opts2layout(opts)
+        layout["xaxis"] = layout.get("xaxis", {})
+        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
+        layout["xaxis"]["side"] = "bottom"
+        # Plotly reads numeric strings such as "3" as numbers, so class ids
+        # would land on a linear axis with uneven cells. A range given for the
+        # x axis is in label values, though, and a category axis would read it
+        # as positions, so there the type is left to Plotly. The y axis needs
+        # no such care: being reversed, it is always drawn in full.
+        # ``layoutopts`` replaces a whole axis, so the type option is read again.
+        if opts.get("xtype") is not None:
+            layout["xaxis"].setdefault("type", opts["xtype"])
+        elif layout["xaxis"].get("range") is None:
+            layout["xaxis"].setdefault("type", "category")
+        layout["yaxis"] = layout.get("yaxis", {})
+        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
+        layout["yaxis"]["autorange"] = "reversed"
+        layout["yaxis"].setdefault("type", opts.get("ytype") or "category")
+
+        # An annotation is placed by position on a category axis, where "3"
+        # would be read as the fourth cell rather than as the class named 3.
+        cells = cm.tolist()
+        columns = _category_positions(layout["xaxis"], str_labels, zip(*cells))
+        rows = _category_positions(layout["yaxis"], str_labels, cells)
+
         annotations = []
         max_val = float(cm.max()) if cm.size > 0 else 1.0
         threshold = max_val / 2.0
@@ -4870,22 +5020,14 @@ class Visdom(object):
 
                 annotations.append(
                     {
-                        "x": str_labels[j],
-                        "y": str_labels[i],
+                        "x": columns[j],
+                        "y": rows[i],
                         "text": text,
                         "showarrow": False,
                         "font": {"color": font_color},
                     }
                 )
-
-        layout = _opts2layout(opts)
         layout["annotations"] = annotations
-        layout["xaxis"] = layout.get("xaxis", {})
-        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
-        layout["xaxis"]["side"] = "bottom"
-        layout["yaxis"] = layout.get("yaxis", {})
-        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
-        layout["yaxis"]["autorange"] = "reversed"
 
         data_to_send = {
             "data": data,
