@@ -3572,6 +3572,7 @@ class Visdom(object):
             assert tensor.ndim == 1 or (
                 tensor.ndim == 2 and tensor.shape[1] == 2
             ), "tensor should be 1D vector or 2D matrix with 2 columns (or 2 rows)"
+            assert tensor.size > 0, "audio tensor must not be empty"
             # Checked after the shape, so the channel count is the real one.
             channels = tensor.shape[1] if tensor.ndim == 2 else 1
             opts["sample_frequency"] = _audio_sample_rate(
