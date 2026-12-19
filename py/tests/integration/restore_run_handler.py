@@ -572,6 +572,38 @@ class TestRestoreRunRejectsBadInput(RestoreRunCase):
         self.assertEqual(resp.code, 422)
         self.assertNotIn("untouched", self._app.state)
 
+    def test_a_later_non_object_opts_create_is_rejected_before_dispatch(self):
+        """Checked up front, so the first call doesn't leave a partial restore."""
+        rel_path = self.write_run(
+            "run_bad_opts_create",
+            [
+                {
+                    "endpoint": "events",
+                    "msg": {
+                        "win": "w1",
+                        "data": [{"x": [1], "y": [1], "type": "scatter"}],
+                        "layout": {},
+                        "opts": {},
+                    },
+                },
+                {
+                    "endpoint": "update",
+                    "msg": {
+                        "win": "w1",
+                        "data": [{"x": [2], "y": [2]}],
+                        "append": True,
+                        "opts": {},
+                        "opts_create": "nope",
+                    },
+                },
+            ],
+        )
+
+        resp = self.post_json("/restore_run", {"path": rel_path, "eid": "untouched"})
+
+        self.assertEqual(resp.code, 422)
+        self.assertNotIn("untouched", self._app.state)
+
     def test_a_structurally_valid_update_call_still_replays(self):
         """The stricter update validation must not
         reject the ordinary, already-working case."""

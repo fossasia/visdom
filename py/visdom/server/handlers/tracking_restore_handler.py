@@ -237,12 +237,12 @@ def _validate_calls_for_server_replay(calls):
                     "recorded call {0} (update) has append set but no "
                     "data".format(index)
                 )
-            layout_create = msg.get("layout_create", {})
-            if not isinstance(layout_create, dict):
-                raise RunRestoreError(
-                    "recorded call {0} (update) has a non-object "
-                    "layout_create".format(index)
-                )
+            for key in ("layout_create", "opts_create"):
+                if not isinstance(msg.get(key, {}), dict):
+                    raise RunRestoreError(
+                        "recorded call {0} (update) has a non-object "
+                        "{1}".format(index, key)
+                    )
 
 
 class RestoreRunHandler(BaseHandler):
