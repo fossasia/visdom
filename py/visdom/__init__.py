@@ -3235,8 +3235,10 @@ class Visdom(object):
         assert isinstance(selected, numbers.Integral) and not isinstance(
             selected, bool
         ), "selected must be an integer"
+        if isinstance(selected, np.integer):
+            selected = int(selected)
 
-        data = [{"type": "image_update_selected", "selected": int(selected)}]
+        data = [{"type": "image_update_selected", "selected": selected}]
         return self._send(
             {
                 "data": data,

@@ -32,6 +32,7 @@ from typing import (
     Mapping,
     Optional,
     Set,
+    SupportsIndex,
     Text,
     Tuple,
     Type,
@@ -366,7 +367,7 @@ class AsyncVisdom:
         self, img: Tensor, win: _OptStr = ..., env: _OptStr = ..., opts: _OptOps = ...
     ) -> _SendReturn: ...
     async def image_select(
-        self, win: Text, selected: int, env: _OptStr = ...
+        self, win: Text, selected: SupportsIndex, env: _OptStr = ...
     ) -> _SendReturn: ...
     async def image_heatmap(
         self,
