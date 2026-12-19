@@ -128,6 +128,84 @@ class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
         assert self.panes("main")[win]["content"]["data"][0]["y"] == [1.0, 2.0, 3.0]
 
     @gen_test
+    async def test_learning_curve_updates_metrics_with_the_same_legend_label(self):
+        client = await self.connect()
+        win = await client.learning_curve(
+            {"train": [1.0], "val": [2.0]}, opts={"legend": ["Loss", "Loss"]}
+        )
+
+        # A different client has no cached mapping from metrics to labels.
+        resumed = await self.connect()
+        await resumed.learning_curve({"val": [3.0]}, step=[1], win=win, update="append")
+        await resumed.learning_curve({"val": [4.0]}, step=[2], win=win, update="append")
+        await client.learning_curve({"train": [5.0]}, win=win, update="replace")
+
+        traces = self.traces(win)
+        assert [trace["name"] for trace in traces] == ["Loss", "Loss"]
+        assert [trace["y"] for trace in traces] == [[5.0], [2.0, 3.0, 4.0]]
+
+        await resumed.learning_curve({"val": [0.0]}, win=win, update="remove")
+        assert [(trace["name"], trace["y"]) for trace in self.traces(win)] == [
+            ("Loss", [5.0])
+        ]
+
+    @gen_test
+    async def test_learning_curve_append_can_create_metrics_with_shared_labels(self):
+        client = await self.connect(use_preflight_checks=False)
+        win = await client.learning_curve(
+            {"train": [1.0], "val": [2.0]},
+            step=[0],
+            win="new_curve",
+            opts={"legend": ["Loss", "Loss"]},
+            update="append",
+        )
+        await client.learning_curve({"val": [3.0]}, step=[1], win=win, update="append")
+
+        traces = self.traces(win)
+        assert [trace["name"] for trace in traces] == ["Loss", "Loss"]
+        assert [trace["y"] for trace in traces] == [[1.0], [2.0, 3.0]]
+
+    @gen_test
+    async def test_learning_curve_matches_a_legacy_trace_before_adding_a_shared_label(
+        self,
+    ):
+        client = await self.connect()
+        win = await client.line(Y=[1.0], opts={"legend": ["Loss"]})
+        await client.learning_curve(
+            {"train": [2.0]},
+            step=[1],
+            win=win,
+            opts={"legend": ["Loss"]},
+            update="append",
+        )
+        await client.learning_curve(
+            {"val": [3.0]},
+            step=[2],
+            win=win,
+            opts={"legend": ["Loss"]},
+            update="append",
+        )
+
+        traces = self.traces(win)
+        assert [trace["name"] for trace in traces] == ["Loss", "Loss"]
+        assert [trace["y"] for trace in traces] == [[1.0, 2.0], [3.0]]
+
+    @gen_test
+    async def test_learning_curve_rejects_ambiguous_legacy_traces(self):
+        client = await self.connect()
+        win = await client.line(Y=[[1.0, 2.0]], opts={"legend": ["Loss", "Loss"]})
+
+        result = await client.learning_curve(
+            {"val": [3.0]}, win=win, opts={"legend": ["Loss"]}, update="remove"
+        )
+
+        assert result is False
+        assert [trace["y"] for trace in self.traces(win)] == [[1.0], [2.0]]
+
+    def traces(self, win):
+        return self.panes("main")[win]["content"]["data"]
+
+    @gen_test
     async def test_concurrent_plots_all_land(self):
         """Five plots in flight at once on one loop -- the point of the bridge.
 
