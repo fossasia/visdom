@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 
 from visdom.data_model.base import DataStore, read_json_file, UNREADABLE_JSON
 from visdom.server.defaults import LAYOUT_FILE, UNDO_DIRNAME
@@ -126,7 +127,8 @@ def meta_weight(record):
 class JSONStore(DataStore):
     """DataStore backed by one ``<eid>.json`` file per environment.
 
-    Environments too long to use as a filename are stored under a
+    Environments too long to use as a filename, or whose filenames collide
+    by case on the current filesystem, are stored under a
     ``hash_<sha256>.json`` fallback with their real id kept inside the file.
     When ``env_path`` is ``None`` persistence is disabled and the store behaves
     as a no-op (matching Visdom's in-memory-only mode).
@@ -139,6 +141,7 @@ class JSONStore(DataStore):
         it is a constructor argument rather than only a module constant so a
         test can set a budget small enough to evict in a handful of reads.
         """
+        self._directory_names = {}
         self.env_path = env_path
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
@@ -198,7 +201,8 @@ class JSONStore(DataStore):
     def _primary_path(self, eid):
         """Return the canonical ``<env_path>/<eid>.json`` path for ``eid``.
 
-        Returns ``None`` if the resolved path would escape ``env_path`` (guards
+        Returns ``None`` if the filename belongs to another case variant or
+        the resolved path would escape ``env_path`` (guards
         against path traversal via a crafted env id). Every read, write and
         delete resolves through here, so the containment check is the single
         point where an id stops being user input and becomes a path.
@@ -217,7 +221,57 @@ class JSONStore(DataStore):
         path = os.path.abspath(os.path.join(base, "{0}.json".format(safe_eid)))
         if not path.startswith(os.path.join(base, "")):
             return None
+        if self._case_conflict(path):
+            return None
         return path
+
+    def _case_conflict(self, path):
+        """Check the stored spelling when the filesystem folds filename case."""
+        if not os.path.exists(path):
+            return False
+
+        # All candidates end in .json. If changing just that suffix no longer
+        # finds the file, the directory distinguishes case. This works even
+        # with search permission but no permission to enumerate the directory.
+        try:
+            if not os.path.samefile(path, path[:-5] + ".JSON"):
+                return False
+        except FileNotFoundError:
+            return False
+
+        directory, name = os.path.split(path)
+        if os.name == "nt" and not os.path.islink(path):
+            # Windows returns the stored filename through the file handle,
+            # including when the parent directory cannot be enumerated.
+            try:
+                actual = os.path.basename(os.path.realpath(path, strict=True))
+            except OSError:
+                pass  # Some network shares support listing but not final-path queries.
+            else:
+                return unicodedata.normalize("NFC", actual) != unicodedata.normalize(
+                    "NFC", name
+                )
+
+        stat = os.stat(directory)
+        version = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+        cached = self._directory_names.get(directory)
+        if cached is None or cached[0] != version:
+            # Compare canonical Unicode spellings, retaining letter case.
+            # Let permission errors propagate: guessing here could overwrite
+            # another env, or create a second file for an existing env.
+            names = collections.defaultdict(set)
+            for entry in os.listdir(directory):
+                names[unicodedata.normalize("NFC", entry)].add(entry)
+            self._directory_names[directory] = (version, names)
+        else:
+            names = cached[1]
+        spellings = names.get(unicodedata.normalize("NFC", name), ())
+        if name in spellings:
+            return False
+        return not any(
+            os.path.samefile(path, os.path.join(directory, entry))
+            for entry in spellings
+        )
 
     def _hash_path(self, eid):
         """Return the ``hash_<sha256>.json`` fallback path for ``eid``.
@@ -316,10 +370,21 @@ class JSONStore(DataStore):
         else:
             payload = env_data
 
+        # Keep using a fallback after the conflicting plain file is deleted.
         primary = self._primary_path(eid)
+        hashed = self._hash_path(eid)
+        if (
+            primary is not None
+            and not os.path.exists(primary)
+            and os.path.exists(hashed)
+            and self._read_meta(hashed).name == self._safe_eid(eid)
+        ):
+            primary = hashed
+        if primary is None or primary == hashed:
+            primary = hashed
+            payload = copy_json_data(payload)
+            payload["name"] = self._safe_eid(eid)
         try:
-            if primary is None:
-                raise OSError(errno.ENAMETOOLONG, "env id maps outside env_path")
             self._atomic_write(primary, json.dumps(payload, cls=NanSafeEncoder))
         except OSError as e:
             if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) != 206:
@@ -652,13 +717,16 @@ class JSONStore(DataStore):
         """Return ``(undo_dir, plain_path, hashed_path)`` for ``eid``'s undo file.
 
         ``hashed_path`` mirrors ``serialize_env``'s fallback for env ids whose
-        plain filename would exceed the filesystem limit.
+        plain filename would exceed the filesystem limit. A case collision
+        selects the hash path for both reads and writes, including deletion.
         """
         safe_eid = self._safe_eid(eid)
         undo_dir = os.path.join(self.env_path, UNDO_DIRNAME)
         plain = os.path.join(undo_dir, "{0}.json".format(safe_eid))
         hashed_id = hashlib.sha256(safe_eid.encode("utf-8")).hexdigest()
         hashed = os.path.join(undo_dir, "hash_{0}.json".format(hashed_id))
+        if os.path.exists(hashed) or self._case_conflict(plain):
+            plain = hashed
         return undo_dir, plain, hashed
 
     def load_undo(self, eid):
