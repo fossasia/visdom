@@ -38,6 +38,7 @@ import operator
 from urllib.parse import quote, urlparse, urlunparse
 import logging
 import warnings
+import datetime
 import time
 import errno
 from collections import OrderedDict
@@ -1165,6 +1166,51 @@ def _column_legend_opts(opts):
         legend = [_json_legend_label(label) for label in legend.tolist()]
         opts = dict(opts, legend=legend)
     return opts
+
+
+def _tick_opts(opts):
+    """Return ``opts`` with ndarray tick values and labels converted to lists.
+
+    ``xtickvals``, ``ytickvals``, ``ztickvals``, ``xticklabels``,
+    ``yticklabels`` and ``zticklabels`` are sent to the server as they are and
+    copied into the layout by ``_axisformat``/``_axisformat3d``. An ndarray
+    there is not JSON serializable, so each one is flattened to a list in a
+    copy of ``opts``, its elements made JSON-safe by ``_json_legend_label``;
+    the caller's dict is left as it was. ``datetime64`` arrays become ISO 8601
+    strings, with NaT as ``None``: ``tolist()`` would give integers for
+    nanoseconds and ``datetime``/``date`` objects, which JSON rejects, otherwise.
+    ``date``/``datetime`` objects and ``datetime64`` scalars in an object
+    array become ISO strings too, with NaT as ``None``.
+    """
+    if opts is None:
+        return {}
+    converted = {}
+    for key in (axis + kind for axis in "xyz" for kind in ("tickvals", "ticklabels")):
+        if not isndarray(opts.get(key)):
+            continue
+        values = np.ravel(opts[key])
+        if np.issubdtype(values.dtype, np.datetime64):
+            nat = np.isnat(np.asarray(values)).tolist()
+            strings = np.datetime_as_string(values).tolist()
+            converted[key] = [None if n else s for s, n in zip(strings, nat)]
+        else:
+            converted[key] = [_json_tick_value(v) for v in values.tolist()]
+    return dict(opts, **converted) if converted else opts
+
+
+def _json_tick_value(value):
+    """Return one element of an object-dtype tick array as a JSON-safe value.
+
+    ``np.datetime64`` scalars become ISO 8601 strings like the
+    ``datetime64`` array path, with NaT as ``None``; ``date``/``datetime``
+    objects become ISO strings; anything else goes through
+    ``_json_legend_label``.
+    """
+    if isinstance(value, np.datetime64):
+        return None if np.isnat(value) else str(np.datetime_as_string(value))
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    return _json_legend_label(value)
 
 
 def _json_legend_label(label):
@@ -3720,6 +3766,7 @@ class Visdom(object):
         This function allows pushing new options to an existing plot window
         without updating the content
         """
+        opts = _tick_opts(opts)
         data_to_send = {
             "win": win,
             "eid": env,
@@ -3975,6 +4022,7 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
         else:
@@ -4341,6 +4389,7 @@ class Visdom(object):
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4434,6 +4483,7 @@ class Visdom(object):
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4560,6 +4610,7 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        opts = _tick_opts(opts)
 
         prob_true, prob_pred, counts, ece = _compute_calibration_curve(
             y_true=y_true,
@@ -4659,6 +4710,7 @@ class Visdom(object):
 
         assert X.ndim == 2, "data should be two-dimensional"
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -4755,6 +4807,7 @@ class Visdom(object):
         (redraw the whole matrix in `win`) or `'remove'` (delete `win`).
         """
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4917,6 +4970,7 @@ class Visdom(object):
             - `opts.legend`  : `list` containing legend labels
         """
         opts = _column_legend_opts(opts)
+        opts = _tick_opts(opts)
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
@@ -5051,6 +5105,7 @@ class Visdom(object):
         assert len(X) == len(Y), "X and Y should have the same length"
 
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -5111,6 +5166,7 @@ class Visdom(object):
             X = X[:, None]
 
         opts = _column_legend_opts(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5174,6 +5230,7 @@ class Visdom(object):
         )
 
         opts = {} if opts is None else opts.copy()
+        opts = _tick_opts(opts)
         explicit_bounds = "xmin" in opts or "xmax" in opts
         if stype == "surface" or explicit_bounds:
             opts["xmin"] = float(opts["xmin"] if "xmin" in opts else np.nanmin(X))
@@ -5442,6 +5499,7 @@ class Visdom(object):
                                     children (`string`; default = `'remainder'`)
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
         _assert_sunburst_opts(opts)
@@ -5531,6 +5589,7 @@ class Visdom(object):
         assert np.all(np.greater_equal(X, 0)), "X cannot contain negative values"
 
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5584,6 +5643,7 @@ class Visdom(object):
         - `opts.aspectratio`: `{'x', 'y', 'z'}` scale dict for `'manual'` mode
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5646,6 +5706,7 @@ class Visdom(object):
           `layoutopts = {'plotly': {'font': {'size': 10}}}`.
         """
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
         # opts are sent along with the plot, so they have to be JSON serializable too.
@@ -5764,6 +5825,7 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        opts = _tick_opts(opts)
         if opts.get("xtype") is not None:
             xtype = opts.get("xtype")
             assert isstr(xtype), "xtype should be a string"
@@ -6041,6 +6103,7 @@ class Visdom(object):
         - `opts.title`:            plot title
         """
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -6198,6 +6261,7 @@ class Visdom(object):
             X = X[:, None]
 
         opts = _column_legend_opts(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
