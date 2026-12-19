@@ -33,7 +33,7 @@ import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import numbers
 import operator
 from urllib.parse import quote, urlparse, urlunparse
@@ -756,9 +756,9 @@ def _resolve_torch_types():
     return tuple(kind for kind in kinds if isinstance(kind, type))
 
 
-def _to_numpy(a):
+def _to_numpy(a, preserve_lists=False):
     if isinstance(a, list):
-        return np.array(a)
+        return a if preserve_lists else np.array(a)
     # one isinstance against the whole tuple rather than a Python loop: this
     # runs per argument of every plot call, and with no torch imported and
     # nothing registered in torch_types it is a single dict lookup.
@@ -803,20 +803,234 @@ def _plain_scalar(value, what):
     return number
 
 
-def pytorch_wrap(f):
-    @wraps(f)
-    def wrapped_f(*args, **kwargs):
-        args = (_to_numpy(arg) for arg in args)
-        kwargs = {k: _to_numpy(v) for (k, v) in kwargs.items()}
-        return f(*args, **kwargs)
+def pytorch_wrap(f=None, *, preserve_lists=False):
+    def decorate(f):
+        @wraps(f)
+        def wrapped_f(*args, **kwargs):
+            args = (_to_numpy(arg, preserve_lists=preserve_lists) for arg in args)
+            kwargs = {
+                k: _to_numpy(v, preserve_lists=preserve_lists)
+                for (k, v) in kwargs.items()
+            }
+            return f(*args, **kwargs)
 
-    return wrapped_f
+        return wrapped_f
+
+    return decorate(f) if f is not None else decorate
 
 
-def _binary_clf_curve(y_true, y_score, pos_label=1):
-    """Compute true/false positives per distinct score threshold."""
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+def _contains_masked_value(value):
+    pending = [(value, False)]
+    active = set()
+    while pending:
+        value, exiting = pending.pop()
+        if exiting:
+            active.remove(value)
+            continue
+        if np.ma.is_masked(value):
+            return True
+        if isinstance(value, np.ma.MaskedArray):
+            if value.dtype.kind != "O":
+                continue
+            children = np.ma.getdata(value).ravel()
+        elif isinstance(value, np.ndarray):
+            if value.dtype.kind != "O":
+                continue
+            children = value.ravel()
+        elif isinstance(value, (list, tuple)):
+            children = value
+        else:
+            continue
+        identity = id(value)
+        if identity in active:
+            raise ValueError("cyclic curve input is not supported")
+        active.add(identity)
+        pending.append((identity, True))
+        pending.extend((child, False) for child in reversed(children))
+    return False
+
+
+def _curve_value_leaf_count(value):
+    pending = [(value, False)]
+    leaf_count = 0
+    active = set()
+    while pending:
+        value, exiting = pending.pop()
+        if exiting:
+            active.remove(value)
+            continue
+        if isinstance(value, np.ma.MaskedArray):
+            if value.dtype.kind != "O":
+                leaf_count += value.size
+            else:
+                identity = id(value)
+                if identity in active:
+                    raise ValueError("cyclic curve input is not supported")
+                active.add(identity)
+                pending.append((identity, True))
+                pending.extend(
+                    (item, False) for item in reversed(np.ma.getdata(value).ravel())
+                )
+            continue
+        converted = _to_numpy(value, preserve_lists=True)
+        if converted is not value:
+            pending.append((converted, False))
+            continue
+        if isinstance(value, np.ndarray):
+            if value.dtype.kind != "O":
+                leaf_count += value.size
+            else:
+                identity = id(value)
+                if identity in active:
+                    raise ValueError("cyclic curve input is not supported")
+                active.add(identity)
+                pending.append((identity, True))
+                pending.extend((item, False) for item in reversed(value.ravel()))
+            continue
+        if isinstance(value, (list, tuple)):
+            identity = id(value)
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append((identity, True))
+            pending.extend((item, False) for item in reversed(value))
+            continue
+        leaf_count += 1
+    return leaf_count
+
+
+def _flatten_curve_values(value):
+    flattened = []
+    pending = [("value", value)]
+    active = set()
+    while pending:
+        action, value = pending.pop()
+        if action == "exit":
+            active.remove(value)
+            continue
+        if action == "masked":
+            flattened.extend([np.ma.masked] * value)
+            continue
+        if action == "append":
+            flattened.append(value)
+            continue
+        if isinstance(value, np.ma.MaskedArray):
+            if value.dtype.kind != "O":
+                for item in reversed(value.ravel()):
+                    pending.append(
+                        ("masked", 1) if np.ma.is_masked(item) else ("append", item)
+                    )
+                continue
+            identity = id(value)
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append(("exit", identity))
+            data = np.ma.getdata(value).ravel()
+            masks = np.ma.getmaskarray(value).ravel()
+            for item, is_masked in reversed(list(zip(data, masks))):
+                if is_masked:
+                    pending.append(("masked", _curve_value_leaf_count(item)))
+                else:
+                    pending.append(("value", item))
+            continue
+        converted = _to_numpy(value, preserve_lists=True)
+        if converted is not value:
+            pending.append(("value", converted))
+            continue
+        if isinstance(value, np.ndarray):
+            identity = id(value)
+            if value.dtype.kind != "O":
+                for item in reversed(value.ravel()):
+                    pending.append(("append", item))
+                continue
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append(("exit", identity))
+            pending.extend(("value", item) for item in reversed(value.ravel()))
+            continue
+        if isinstance(value, (list, tuple)):
+            identity = id(value)
+            if identity in active:
+                raise ValueError("cyclic curve input is not supported")
+            active.add(identity)
+            pending.append(("exit", identity))
+            pending.extend(("value", item) for item in reversed(value))
+            continue
+        flattened.append(value)
+    return flattened
+
+
+def _ravel_curve_input(value, preserve_labels=False):
+    if isinstance(value, (list, tuple)):
+        try:
+            converted = np.ma.asarray(value)
+        except (TypeError, ValueError, np.ma.MaskError):
+            converted = None
+        except RecursionError:
+            converted = None
+        except RuntimeError as error:
+            message = str(error).lower()
+            if "requires grad" not in message and "can't call numpy" not in message:
+                raise
+            converted = None
+        if (
+            converted is not None
+            and converted.ndim == 1
+            and converted.dtype.kind in "biufc"
+        ):
+            converted_mask = np.ma.getmaskarray(converted)
+            if preserve_labels and converted.dtype.kind in "fc":
+                try:
+                    original = np.asarray(value, dtype=object)
+                except (TypeError, ValueError, np.ma.MaskError):
+                    converted = None
+                else:
+                    converted_data = np.asarray(np.ma.getdata(converted), dtype=object)
+                    valid = ~converted_mask
+                    if not np.array_equal(original[valid], converted_data[valid]):
+                        converted = None
+            if converted is not None:
+                return np.ravel(converted)
+
+    torch_types = _resolve_torch_types()
+    should_flatten = isinstance(value, (list, tuple)) and (
+        preserve_labels
+        or _contains_masked_value(value)
+        or any(isinstance(item, (list, tuple, np.ndarray)) for item in value)
+        or bool(torch_types and any(isinstance(item, torch_types) for item in value))
+    )
+    should_flatten |= isinstance(value, np.ndarray) and value.dtype.kind == "O"
+    if should_flatten:
+        value = np.array(_flatten_curve_values(value), dtype=object)
+    return np.ravel(value)
+
+
+def _masked_element_mask(values):
+    mask = np.ma.getmaskarray(values).copy()
+    if values.dtype.kind == "O":
+        mask |= np.array([np.ma.is_masked(value) for value in values], dtype=bool)
+    return mask
+
+
+def _is_finite_score(value):
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if not isinstance(value, numbers.Number):
+        return False
+    if isinstance(value, numbers.Integral):
+        return True
+    try:
+        return bool(np.isfinite(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _prepare_binary_clf_inputs(y_true, y_score):
+    """Validate and align binary-classification labels and scores."""
+    y_true = np.ma.asarray(y_true)
+    y_score = np.ma.asarray(y_score)
 
     if y_true.ndim != 1:
         raise ValueError("y_true should have 1 dim")
@@ -824,12 +1038,53 @@ def _binary_clf_curve(y_true, y_score, pos_label=1):
         raise ValueError("y_score should have 1 dim")
     if y_true.shape[0] != y_score.shape[0]:
         raise ValueError("y_true and y_score should match")
+    mask = _masked_element_mask(y_true) | _masked_element_mask(y_score)
+    y_true = np.asarray(y_true)[~mask]
+    y_score = np.asarray(y_score)[~mask]
+
     if y_true.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
-    if not np.all(np.isfinite(y_score)):
+    if y_score.dtype.kind == "O":
+        scores_are_finite = all(_is_finite_score(value) for value in y_score)
+    else:
+        try:
+            scores_are_finite = bool(np.all(np.isfinite(y_score)))
+        except (TypeError, ValueError):
+            scores_are_finite = False
+    if not scores_are_finite:
         raise ValueError("y_score should only contain finite values")
+    if any(_is_missing(value) for value in y_true):
+        raise ValueError("y_true should only contain finite values")
+    if any(not _is_finite_label(value) for value in y_true):
+        raise ValueError("y_true should only contain finite values")
 
-    y_true = y_true == pos_label
+    return y_true, y_score
+
+
+def _is_finite_label(value):
+    if isinstance(value, numbers.Rational):
+        return True
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if isinstance(value, (complex, np.complexfloating)):
+        try:
+            return bool(np.isfinite(value.real) and np.isfinite(value.imag))
+        except (TypeError, ValueError, OverflowError):
+            return False
+    if not isinstance(value, numbers.Number):
+        return True
+    try:
+        return bool(np.isfinite(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _binary_clf_curve(y_true, y_score, pos_label=1, prepared=False):
+    """Compute true/false positives per distinct score threshold."""
+    if not prepared:
+        y_true, y_score = _prepare_binary_clf_inputs(y_true, y_score)
+
+    y_true = np.array([_same_label(value, pos_label) for value in y_true])
     desc_score_indices = np.argsort(y_score, kind="mergesort")[::-1]
     y_score = y_score[desc_score_indices]
     y_true = y_true[desc_score_indices]
@@ -857,9 +1112,14 @@ def _compute_roc_curve(y_true, y_score, pos_label=1):
     return fpr, tpr
 
 
-def _compute_pr_curve(y_true, y_score, pos_label=1):
+def _compute_pr_curve(y_true, y_score, pos_label=1, prepared=False):
     """Compute precision-recall curve from raw labels and scores."""
-    fps, tps = _binary_clf_curve(y_true=y_true, y_score=y_score, pos_label=pos_label)
+    fps, tps = _binary_clf_curve(
+        y_true=y_true,
+        y_score=y_score,
+        pos_label=pos_label,
+        prepared=prepared,
+    )
     pos_total = float(tps[-1])
     if pos_total <= 0:
         raise ValueError("y_true has no positive samples")
@@ -888,7 +1148,7 @@ def _is_missing(value):
         return True
     try:
         return bool(value != value)  # NaN and NaT
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, InvalidOperation):
         return True  # pandas NA can't be compared
 
 
@@ -1099,14 +1359,18 @@ def _coerce_curve_xy(x, y, x_name, y_name, y_tiebreak_descending=False):
     such tiebreak (tpr ascends within a tied-fpr group, matching a plain
     ascending sort), so the default preserves that.
     """
-    x = np.asarray(x)
-    y = np.asarray(y)
+    x = np.ma.asarray(x)
+    y = np.ma.asarray(y)
     if x.ndim != 1:
         raise ValueError("{} should have 1 dim".format(x_name))
     if y.ndim != 1:
         raise ValueError("{} should have 1 dim".format(y_name))
     if x.shape[0] != y.shape[0]:
         raise ValueError("{} and {} should match".format(x_name, y_name))
+
+    mask = np.ma.getmaskarray(x) | np.ma.getmaskarray(y)
+    x = np.asarray(np.ma.getdata(x))[~mask]
+    y = np.asarray(np.ma.getdata(y))[~mask]
     if x.shape[0] <= 1:
         raise ValueError(
             "{} and {} should have at least 2 points".format(x_name, y_name)
@@ -4362,7 +4626,7 @@ class Visdom(object):
             X=linedata, Y=labels, opts=opts, win=win, env=env, update=update, name=name
         )
 
-    @pytorch_wrap
+    @pytorch_wrap(preserve_lists=True)
     def roc_curve(
         self,
         y_true=None,
@@ -4402,9 +4666,11 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            y_true = _ravel_curve_input(y_true, preserve_labels=True)
+            y_score = _ravel_curve_input(y_score)
             fpr, tpr = _compute_roc_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=y_true,
+                y_score=y_score,
                 pos_label=pos_label,
             )
         else:
@@ -4451,7 +4717,7 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
+    @pytorch_wrap(preserve_lists=True)
     def pr_curve(
         self,
         y_true=None,
@@ -4496,10 +4762,14 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_score is None:
                 raise ValueError("both y_true and y_score are required")
+            y_true = _ravel_curve_input(y_true, preserve_labels=True)
+            y_score = _ravel_curve_input(y_score)
+            y_true, y_score = _prepare_binary_clf_inputs(y_true, y_score)
             precision, recall = _compute_pr_curve(
-                y_true=np.ravel(y_true),
-                y_score=np.ravel(y_score),
+                y_true=y_true,
+                y_score=y_score,
                 pos_label=pos_label,
+                prepared=True,
             )
         else:
             if precision is None or recall is None:
@@ -4514,8 +4784,9 @@ class Visdom(object):
         auc = _average_precision(precision, recall)
 
         if has_raw:
-            y_true_arr = np.ravel(np.asarray(y_true))
-            positive_rate = float(np.mean(y_true_arr == pos_label))
+            positive_rate = float(
+                np.mean([_same_label(value, pos_label) for value in y_true])
+            )
         else:
             # Precision/recall alone don't preserve class counts, so
             # prevalence can't be recovered from them.
