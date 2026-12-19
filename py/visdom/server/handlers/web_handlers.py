@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import uuid
+from urllib.parse import quote
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
@@ -1165,8 +1166,8 @@ class EnvHandler(BaseHandler):
                 404, reason=f"Environment '{eid}' not found"
             )
 
-        if original_eid != eid:
-            target = f"{self.base_url}/env/{eid}"
+        if original_eid != eid and eid not in {".", ".."}:
+            target = f"{self.base_url}/env/{quote(eid, safe='')}"
             if self.request.query:
                 target = f"{target}?{self.request.query}"
             self.redirect(target)
