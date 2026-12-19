@@ -3,24 +3,40 @@ name: Thank contributor on merge
 # Posts a thank-you comment with an OpenTechSummit ticket invite
 # whenever a pull request is merged.
 #
-# Uses pull_request_target so it can comment on PRs from forks.
-# This is safe here because the workflow never checks out or runs PR code.
+# Uses workflow_run triggered by "Thank contributor on merge trigger" so it can
+# comment on PRs from forks without pull_request_target.
 
 on:
-  pull_request_target:
-    types: [closed]
+  workflow_run:
+    workflows: ["Thank contributor on merge trigger"]
+    types: [completed]
 
 permissions:
+  contents: read
   pull-requests: write
+  actions: read
 
 jobs:
   thank-you:
-    # Only merged PRs, and skip bots like dependabot
-    if: >
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.user.type != 'Bot'
+    if: |
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download PR number artifact
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: pr-number
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: .pr
+
       - name: Post thank-you comment
         uses: actions/github-script@v9
         env:
@@ -36,7 +52,24 @@ jobs:
               return;
             }
 
-            const author = context.payload.pull_request.user.login;
+            const { resolveWorkflowRunPr } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
+            );
+            const resolved = await resolveWorkflowRunPr({ github, context, core });
+            if (resolved.status === 'skipped') return;
+            if (resolved.status !== 'resolved') {
+              core.setFailed('Could not resolve pull request for workflow_run.');
+              return;
+            }
+
+            const pr = resolved.pr;
+            if (!pr.merged || pr.user?.type === 'Bot') {
+              core.info(`#${pr.number}: skipping (merged=${pr.merged}, bot=${pr.user?.type === 'Bot'}).`);
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const author = pr.user.login;
             const body = [
               `Thank you for your contribution, @${author}! The FOSSASIA team will be at **OpenTechSummit India** in Mumbai on **5 November 2026**, and if you're around, we'd love to connect with you in person.`,
               ``,
@@ -44,8 +77,8 @@ jobs:
             ].join('\n');
 
             await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
+              owner,
+              repo,
+              issue_number: pr.number,
               body
             });

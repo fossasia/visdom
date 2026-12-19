@@ -2,7 +2,7 @@
 #
 # How maintainers use it:
 #   1. Add the label "needs-screencast" to a pull request.
-#      The author is asked for a short video straight away.
+#      The author is asked for a short video straight away (via Screencast required trigger).
 #   2. Nothing else. Every hour each open pull request with that label is checked:
 #      - The author added a video, in the description or in a comment made after
 #        the request: the labels are removed and the pull request is back with
@@ -21,14 +21,13 @@
 # not count, and neither do comments and commits without a video.
 #
 # Setup: create the labels "needs-screencast" and "on hold" in the repository.
-# The first name is also written out in the `if` of the request job, because
-# `env` cannot be read there.
 
 name: Screencast required
 
 on:
-  pull_request_target:
-    types: [labeled]
+  workflow_run:
+    workflows: ["Screencast required trigger"]
+    types: [completed]
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
@@ -39,7 +38,10 @@ on:
         default: true
 
 permissions:
+  contents: read
   pull-requests: write
+  issues: write
+  actions: read
 
 env:
   LABEL: needs-screencast
@@ -49,15 +51,70 @@ env:
 
 jobs:
   request:
-    if: github.event_name == 'pull_request_target' && github.event.label.name == 'needs-screencast'
+    if: |
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion != 'skipped' &&
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download PR number artifact
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: pr-number
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: .pr
+
       - name: Ask the author for a screencast
         uses: actions/github-script@v9
         with:
           script: |
-            const pr = context.payload.pull_request;
+            const { resolveWorkflowRunPr } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
+            );
+            const resolved = await resolveWorkflowRunPr({ github, context, core });
+            if (resolved.status === 'skipped') return;
+            if (resolved.status !== 'resolved') {
+              core.setFailed('Could not resolve pull request for workflow_run.');
+              return;
+            }
+
+            const pr = resolved.pr;
+            if (pr.state !== 'open' || !(pr.labels ?? []).some(l => l.name === process.env.LABEL)) {
+              core.info(`#${pr.number}: skipping (state=${pr.state}, missing ${process.env.LABEL} label).`);
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+              owner, repo, issue_number: pr.number, per_page: 100,
+            });
+            const labelled = events.filter(e => e.event === 'labeled' && e.label?.name === process.env.LABEL);
+            const requestedAt = labelled.length
+              ? new Date(labelled[labelled.length - 1].created_at).getTime()
+              : 0;
+            const unlabelled = events.filter(e => e.event === 'unlabeled' && e.label?.name === process.env.LABEL);
+            const lastUnlabelledAt = unlabelled.length
+              ? new Date(unlabelled[unlabelled.length - 1].created_at).getTime()
+              : 0;
+            const minRequestAt = Math.max(lastUnlabelledAt, requestedAt - 60000);
+            const alreadyRequested = events.some(e =>
+              e.event === 'commented' &&
+              (e.user?.login ?? e.actor?.login) === 'github-actions[bot]' &&
+              new Date(e.created_at).getTime() >= minRequestAt &&
+              (e.body ?? '').includes('please add a **short screencast video**'));
+            if (alreadyRequested) {
+              core.info(`#${pr.number}: screencast request already posted for this label cycle.`);
+              return;
+            }
+
             const days = Math.round(Number(process.env.HOLD_AFTER_HOURS) / 24);
             await github.rest.issues.createComment({
               ...context.repo,
@@ -72,7 +129,7 @@ jobs:
             });
 
   enforce:
-    if: github.event_name != 'pull_request_target'
+    if: github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -141,6 +198,7 @@ jobs:
                 const inline = await github.paginate(github.rest.pulls.listReviewComments, {
                   owner, repo, pull_number: n, per_page: 100,
                 });
+
                 const videoInComments = events.some(e => {
                   switch (e.event) {
                     case 'commented':
@@ -187,6 +245,32 @@ jobs:
                       ].join('\n'),
                     });
                   });
+                  continue;
+                }
+
+                const unlabelled = events.filter(e => e.event === 'unlabeled' && e.label?.name === LABEL);
+                const lastUnlabelledAt = unlabelled.length
+                  ? new Date(unlabelled[unlabelled.length - 1].created_at).getTime()
+                  : 0;
+                const minRequestAt = Math.max(lastUnlabelledAt, requestedAt - 60000);
+                const hasInitialRequest = events.some(e =>
+                  e.event === 'commented' && (e.user?.login ?? e.actor?.login) === BOT
+                  && new Date(e.created_at).getTime() >= minRequestAt
+                  && (e.body ?? '').includes('please add a **short screencast video**'));
+                if (!hasInitialRequest) {
+                  const remainingDays = Math.max(1, Math.ceil((HOLD_HOURS - hoursWaiting) / 24));
+                  const dayUnit = remainingDays === 1 ? 'day' : 'days';
+                  await act(`#${n}: posting missing initial screencast request (${remainingDays} ${dayUnit} left)`, () =>
+                    github.rest.issues.createComment({
+                      owner, repo, issue_number: n,
+                      body: [
+                        `Hi @${author}, thanks for your contribution!`,
+                        ``,
+                        `Before we can review this pull request, please add a **short screencast video** showing the change working (before and after where relevant). You can put it in the description or in a comment.`,
+                        ``,
+                        `If no video is added within **${remainingDays} ${dayUnit}**, the pull request is put on hold until one is added. Nothing is closed.`,
+                      ].join('\n'),
+                    }));
                   continue;
                 }
 
