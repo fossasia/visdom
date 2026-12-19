@@ -1380,6 +1380,33 @@ def test_first_labels_keep_the_mode_plotly_drew_without_one(
     assert pane["content"]["data"][0]["mode"] == expected
 
 
+@pytest.mark.parametrize("append", [True, False])
+@pytest.mark.parametrize(
+    "templates, expected",
+    [
+        # the template's mode is what Plotly drew, not its built-in default;
+        # with one template trace, every scatter takes it
+        ([{"mode": "markers"}], "markers+text"),
+        # the n-th scatter takes the n-th template trace
+        ([{"mode": "markers"}, {"mode": "lines"}], "lines+text"),
+        # a template trace without a mode leaves the built-in default
+        ([{"opacity": 0.5}], "lines+markers+text"),
+    ],
+)
+def test_first_labels_keep_the_mode_a_layout_template_gives(
+    append, templates, expected
+):
+    pane = plot_pane(traces=2, names=["0", "1"], n_points=2)
+    for trace in pane["content"]["data"]:
+        trace.pop("mode", None)
+    pane["content"]["layout"]["template"] = {"data": {"scatter": templates}}
+    args = labelled_args(text=["c", "d"], append=append, name="1")
+    args["data"][0]["mode"] = "markers+text"
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][1]["mode"] == expected
+
+
 def test_labels_hidden_by_the_mode_stay_hidden_on_a_later_append():
     pane = labelled_pane(text=["a", "b"])
     pane["content"]["data"][0]["mode"] = "markers"

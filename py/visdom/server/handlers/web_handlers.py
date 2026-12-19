@@ -167,8 +167,12 @@ class UpdateHandler(BaseHandler):
         return isinstance(explicit, list) and opt in explicit
 
     @staticmethod
-    def updated_mode(trace, new_trace, args):
-        """The display mode ``trace`` should have once ``new_trace`` is applied."""
+    def updated_mode(trace, new_trace, args, template=None):
+        """The display mode ``trace`` should have once ``new_trace`` is applied.
+
+        ``template`` is the trace of the layout's template that styles it, as
+        ``template_trace`` finds it.
+        """
         current, new = trace.get("mode"), new_trace.get("mode")
         if not isinstance(new, str) or new == current:
             return current
@@ -182,7 +186,7 @@ class UpdateHandler(BaseHandler):
         ):
             shown = current
             if current is None:
-                shown = UpdateHandler.default_mode(trace)
+                shown = UpdateHandler.default_mode(trace, template)
             if not isinstance(shown, str) or shown in ("", "none"):
                 return new
             if "text" not in shown.split("+"):
@@ -190,21 +194,51 @@ class UpdateHandler(BaseHandler):
         return current
 
     @staticmethod
-    def default_mode(trace):
+    def default_mode(trace, template=None):
         """The mode Plotly draws a trace in when it has none of its own."""
+        template = template if isinstance(template, dict) else {}
+        if isinstance(template.get("mode"), str):
+            return template["mode"]
         if trace.get("type") == "scatter3d":
             return "lines+markers"
         if trace.get("type", "scatter") not in ("scatter", "scattergl"):
             return None
         # Plotly's scatter defaults: markers too while the trace is short.
-        if trace.get("stackgroup") or UpdateHandler.point_count(trace) >= 20:
+        stacked = trace.get("stackgroup") or template.get("stackgroup")
+        if stacked or UpdateHandler.point_count(trace) >= 20:
             return "lines"
         return "lines+markers"
 
     @staticmethod
-    def point_props_are_appendable(target, new_trace, args):
+    def template_trace(layout, pdata, idx):
+        """The trace of ``layout.template`` that Plotly styles ``pdata[idx]``
+        with, or None.
+
+        As in Plotly, the n-th trace of a type takes the n-th template trace of
+        that type, starting over when the template has fewer.
+        """
+        template = layout.get("template") if isinstance(layout, dict) else None
+        data = template.get("data") if isinstance(template, dict) else None
+        if not isinstance(data, dict):
+            return None
+
+        def kind(trace):
+            return (trace.get("type") if isinstance(trace, dict) else None) or (
+                "scatter"
+            )
+
+        templates = data.get(kind(pdata[idx]))
+        if not isinstance(templates, list) or not templates:
+            return None
+        nth = sum(1 for trace in pdata[:idx] if kind(trace) == kind(pdata[idx]))
+        chosen = templates[nth % len(templates)]
+        return chosen if isinstance(chosen, dict) else None
+
+    @staticmethod
+    def point_props_are_appendable(target, new_trace, args, template=None):
         """Whether the labels and sizes are lists already in step, or not lists."""
-        if UpdateHandler.updated_mode(target, new_trace, args) != target.get("mode"):
+        mode = UpdateHandler.updated_mode(target, new_trace, args, template)
+        if mode != target.get("mode"):
             return False
         plotted = UpdateHandler.point_count(target)
         resized = UpdateHandler.is_explicit(args, "markersize")
@@ -231,10 +265,10 @@ class UpdateHandler(BaseHandler):
         )
 
     @staticmethod
-    def update_point_props(trace, idx, new_trace, args, record_ops=None):
+    def update_point_props(trace, idx, new_trace, args, record_ops=None, template=None):
         """Carry labels and sizes over, called before the coordinates change."""
         append = args.get("append")
-        mode = UpdateHandler.updated_mode(trace, new_trace, args)
+        mode = UpdateHandler.updated_mode(trace, new_trace, args, template)
         if mode != trace.get("mode"):
             trace["mode"] = mode
         resized = UpdateHandler.is_explicit(args, "markersize")
@@ -411,7 +445,10 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
-            if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
+            template = UpdateHandler.template_trace(content.get("layout"), pdata, i)
+            if not UpdateHandler.point_props_are_appendable(
+                target, new_trace, args, template
+            ):
                 return False
         return True
 
@@ -827,8 +864,11 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            template = UpdateHandler.template_trace(
+                p["content"].get("layout"), pdata, idx
+            )
             UpdateHandler.update_point_props(
-                pdata[idx], idx, new_trace, args, record_ops
+                pdata[idx], idx, new_trace, args, record_ops, template
             )
             # handle data for plotting
             axes = ["x", "y"]
