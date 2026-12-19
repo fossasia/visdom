@@ -5046,8 +5046,11 @@ class Visdom(object):
                            `'probability density'`
         """
 
-        X = np.atleast_1d(np.ma.asarray(X).squeeze())
-        Y = np.atleast_1d(np.ma.asarray(Y).squeeze())
+        # Convert matrix-backed data to ndarrays so squeeze can remove an axis.
+        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
+        Y = np.ma.array(np.asarray(Y), mask=np.ma.getmask(Y), copy=False)
+        X = np.atleast_1d(X.squeeze())
+        Y = np.atleast_1d(Y.squeeze())
         assert X.ndim == 1 and Y.ndim == 1, "X and Y should be one-dimensional"
         assert len(X) == len(Y), "X and Y should have the same length"
 
