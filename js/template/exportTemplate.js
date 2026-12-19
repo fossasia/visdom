@@ -100,8 +100,12 @@ function renderContent(id, pane, pc) {
   if (t === 'image_history') {
     let src = c && c.src;
     if (!src && Array.isArray(c) && c.length) {
-      const idx = typeof pane.selected === 'number'
-        ? pane.selected : c.length - 1;
+      // Match ImagePane: a missing or malformed selection shows the
+      // first frame, not the last.
+      const parsed = (typeof pane.selected === 'number' ||
+        typeof pane.selected === 'string')
+        ? Number(pane.selected) : NaN;
+      const idx = Number.isFinite(parsed) ? Math.trunc(parsed) : 0;
       const item = c[Math.min(c.length - 1, Math.max(0, idx))];
       src = item && (item.src || (typeof item === 'string' ? item : null));
     }

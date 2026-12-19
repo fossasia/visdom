@@ -502,6 +502,7 @@ ImagePane = React.memo(ImagePane, (props, nextProps) => {
   )
     return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props.selected !== nextProps.selected) return false;
   return true;
 });
 
