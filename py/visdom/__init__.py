@@ -204,6 +204,11 @@ def _refusal_reason(body):
 SESSION_IDLE_TIMEOUT = 600
 SESSION_IDLE_CHECK_INTERVAL = 60
 
+# requests' (connect, read) for a POST. The read half is unbounded because a
+# send can carry a video the server is still writing out; a caller that
+# cannot wait that long sets its own.
+POST_TIMEOUT = (20, None)
+
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
 
 
@@ -1320,8 +1325,9 @@ def _without_userinfo(url):
     """``url`` with any ``user:password@`` dropped from its host.
 
     ``show()`` puts the server URL in markup a notebook saves and people
-    share, and ``__repr__`` prints it. A password typed into ``server=`` has
-    no business in either.
+    share, ``__repr__`` prints it, and the connection diagnostics name it in
+    a warning the same notebook saves. A password typed into ``server=`` has
+    no business in any of them.
     """
     parsed = urlparse(url)
     if "@" not in parsed.netloc:
@@ -1353,18 +1359,36 @@ def _url_eid(eid):
     )
 
 
+# A CSS length with its unit, such as "100%", "40vh" or "600px", or a calc(),
+# min(), max() or clamp() of such lengths.
+_CSS_LENGTH = re.compile(
+    r"(?:\d+(?:\.\d*)?|\.\d+)"
+    r"(?:px|%|r?em|ex|ch|[sld]?v(?:h|w|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc)"
+    r"|(?:calc|min|max|clamp)\([\w%.+\-*/, ()]*\)",
+    re.IGNORECASE,
+)
+
+
 def _embed_size(value):
     """An iframe dimension as a CSS length.
 
     A number is pixels, matching the ``height=600`` default, and has to be
     finite and positive; a string is the CSS the caller wants, such as
-    ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these end up in a ``style`` attribute, and a
-    second declaration smuggled in after a semicolon would be styling the
-    notebook rather than sizing the frame.
+    ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these
+    end up in a ``style`` attribute, and a second declaration smuggled in after
+    a semicolon would be styling the notebook rather than sizing the frame. A
+    word that is no length, or a bool, which is a number only to Python, would
+    leave the browser to drop it and draw the frame at its default size.
     """
-    if isinstance(value, bool) or not isinstance(value, numbers.Number):
+    if isinstance(value, bool):
+        raise ValueError(
+            "iframe dimensions must be a number or a CSS length, got {0!r}".format(
+                value
+            )
+        )
+    if not isinstance(value, numbers.Number):
         text = str(value).strip()
-        if not text or ";" in text:
+        if not _CSS_LENGTH.fullmatch(text):
             raise ValueError(
                 "iframe dimensions must be a CSS length, got {0!r}".format(value)
             )
@@ -1414,6 +1438,10 @@ class _NotebookEmbed:
 
 
 class Visdom(object):
+    # A class attribute rather than a constructor argument: the constructor
+    # POSTs before it returns, so there is no instance to set it on yet.
+    post_timeout = POST_TIMEOUT
+
     def __init__(
         self,
         server="http://localhost",
@@ -1468,6 +1496,13 @@ class Visdom(object):
         ), "base_url should not end with / as it is appended automatically"
 
         self.ipv6 = ipv6
+        # Whether this client's environment exists on the server. A caller
+        # that deep-links to it rather than plotting into it -- the notebook
+        # embed does -- has a 404 to show otherwise.
+        self._env_registered = False
+        # The status of the last POST, or None when it never reached a
+        # response. Read by _register_env, right after its own send.
+        self._last_post_status = None
         self.env = (
             env.replace("/", "_")
             .replace("\\", "_")
@@ -1537,20 +1572,16 @@ class Visdom(object):
         # storage for data associated with specific windows
 
         # Setup for online interactions
-        result = self._send({"eid": env}, endpoint="env/" + env)
-        if result is False:
+        if not self._register_env(env):
+            # Without the userinfo: a notebook saves this message into the
+            # .ipynb, which is no place for a password typed into server=.
+            unreachable = "Could not connect to server at {}:{}.".format(
+                _without_userinfo(self.server), self.port
+            )
             if self.raise_exceptions:
-                raise ConnectionError(
-                    "Could not connect to server at {}:{}.".format(
-                        self.server, self.port
-                    )
-                )
+                raise ConnectionError(unreachable)
             else:
-                logger.warning(
-                    "Could not connect to server at {}:{}.".format(
-                        self.server, self.port
-                    )
-                )
+                logger.warning(unreachable)
         # when talking to a server, get a backchannel
         if use_incoming_socket:
             self.setup_socket()
@@ -1615,9 +1646,10 @@ class Visdom(object):
             return sess
 
     def _start_session_reaper(self):
+        stop = self._session_reaper_stop = threading.Event()
+
         def run_reaper():
-            while True:
-                time.sleep(self.session_idle_check_interval)
+            while not stop.wait(self.session_idle_check_interval):
                 idle_for = time.time() - self._last_post_time
                 if idle_for <= self.session_idle_timeout:
                     continue
@@ -1642,6 +1674,28 @@ class Visdom(object):
             target=run_reaper, name="Visdom-Session-Reaper", daemon=True
         )
         self.session_reaper_thread.start()
+
+    def _stop_session_reaper(self, timeout=1.0):
+        """Stop the session reaper thread and close the HTTP session.
+
+        For a caller that holds clients only for a while -- the notebook magic,
+        which releases them on ``%unload_ext`` -- so a discarded client does
+        not leave its thread running for the life of the process. The client
+        still works afterwards: the next send opens a new session.
+        """
+        stop = getattr(self, "_session_reaper_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "session_reaper_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+        with self._session_lock:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                except Exception:
+                    pass
+                self._session = None
 
     def register_event_handler(self, handler, target, env=None):
         assert callable(handler), "Event handler must be a function"
@@ -1899,6 +1953,24 @@ class Visdom(object):
             seen.popitem(last=False)
         logger.warning(message)
 
+    def _register_env(self, env):
+        """Create ``env`` on the server. ``True`` when the server took it.
+
+        A method rather than a line in ``__init__`` so that a caller holding a
+        client built while the server was down -- whose frame would show the
+        ``404`` -- can ask again instead of carrying the failure for the life
+        of the process.
+
+        An answer is not an agreement: a server that is up but cannot take the
+        env yet answers with an error status and a body, and ``_send`` hands
+        a body back like any other, so the status has to agree too.
+        """
+        self._last_post_status = None
+        result = self._send({"eid": env}, endpoint="env/" + env)
+        status = self._last_post_status
+        self._env_registered = result is not False and (status is None or status < 400)
+        return self._env_registered
+
     def _handle_post(self, url, data=None):
         """
         This function has the responsibility of sending the request to the
@@ -1910,7 +1982,8 @@ class Visdom(object):
         self._last_post_time = time.time()
         had_session = self._session is not None
         try:
-            r = self.session.post(url, data=data, timeout=(20, None))
+            r = self.session.post(url, data=data, timeout=self.post_timeout)
+            self._last_post_status = r.status_code
             self._note_refusal(r.status_code, r.text)
             return r.text
         except requests.exceptions.SSLError:
@@ -1926,7 +1999,8 @@ class Visdom(object):
                 except Exception:
                     pass
                 self._session = None
-            r = self.session.post(url, data=data, timeout=(20, None))
+            r = self.session.post(url, data=data, timeout=self.post_timeout)
+            self._last_post_status = r.status_code
             self._note_refusal(r.status_code, r.text)
             return r.text
 
@@ -1987,7 +2061,7 @@ class Visdom(object):
                 "If using a self-signed certificate, pass ssl_verify=False. "
                 "If using mkcert, run: "
                 "export REQUESTS_CA_BUNDLE=$(mkcert -CAROOT)/rootCA.pem".format(
-                    self.server, self.port
+                    _without_userinfo(self.server), self.port
                 )
             )
             if self.raise_exceptions:
