@@ -295,14 +295,16 @@ test.describe('Image Pane', () => {
     expect(newSrc).not.toBe(initialSrc);
   });
 
-  test('image_history with missing, out-of-range or empty selection', async ({
+  test('image_history with missing, malformed, out-of-range or empty selection', async ({
     page,
     request,
   }) => {
     // Regression test for #1770: a stored image_history pane may omit
-    // `selected`, point past the end of a truncated history, or hold no
-    // frames. ImagePane must clamp/default the index instead of crashing
-    // the whole grid on content.caption.
+    // `selected`, hold a malformed (non-numeric) value, point past the
+    // end of a truncated history, or hold no frames. ImagePane must
+    // clamp/default the index instead of crashing the whole grid on
+    // content.caption. A throwing valueOf cannot be serialized through
+    // /win_data, so object/array/boolean selections stand in for it.
     const env = `image_history_bad_selected_${Math.floor(Math.random() * 1e6)}`;
     const frame = (caption) => ({
       src:
@@ -337,6 +339,26 @@ test.describe('Image Pane', () => {
         [frame('Clamped frame 0'), frame('Clamped frame 1')],
         { selected: 99 }
       ),
+      // Malformed `selected` values: default to the first frame instead
+      // of throwing or coercing (true -> 1, [1] -> 1).
+      pane(
+        'object-selected',
+        'Object selected',
+        [frame('Object frame 0'), frame('Object frame 1')],
+        { selected: {} }
+      ),
+      pane(
+        'array-selected',
+        'Array selected',
+        [frame('Array frame 0'), frame('Array frame 1')],
+        { selected: [1] }
+      ),
+      pane(
+        'boolean-selected',
+        'Boolean selected',
+        [frame('Boolean frame 0'), frame('Boolean frame 1')],
+        { selected: true }
+      ),
       // No frames: renders an empty pane, no slider, no crash.
       pane('empty-history', 'Empty history', [], { selected: 0 }),
     ];
@@ -358,19 +380,22 @@ test.describe('Image Pane', () => {
 
       await page.goto(`/env/${env}`);
 
-      // All three panes render; the two with frames show an image each.
-      await expect(page.locator(WIN_SEL)).toHaveCount(3);
+      // All six panes render; malformed selections show the first frame.
+      await expect(page.locator(WIN_SEL)).toHaveCount(6);
       await expect(page.getByText('Missing frame 0')).toBeVisible();
       await expect(page.getByText('Clamped frame 1')).toBeVisible();
-      await expect(page.locator(`${WIN_SEL} img.content-image`)).toHaveCount(3);
+      await expect(page.getByText('Object frame 0')).toBeVisible();
+      await expect(page.getByText('Array frame 0')).toBeVisible();
+      await expect(page.getByText('Boolean frame 0')).toBeVisible();
+      await expect(page.locator(`${WIN_SEL} img.content-image`)).toHaveCount(6);
 
-      // Sliders only for the two non-empty histories, clamped in range.
+      // Sliders only for the five non-empty histories, clamped in range.
       const sliders = page.locator(`${WIN_SEL} .widget input[type="range"]`);
-      await expect(sliders).toHaveCount(2);
+      await expect(sliders).toHaveCount(5);
       const sliderValues = await sliders.evaluateAll((inputs) =>
         inputs.map((input) => input.value).sort()
       );
-      expect(sliderValues).toEqual(['0', '1']);
+      expect(sliderValues).toEqual(['0', '0', '0', '0', '1']);
 
       expect(pageErrors).toEqual([]);
     } finally {

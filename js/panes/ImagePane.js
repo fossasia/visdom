@@ -38,6 +38,11 @@ var ImagePane = function (props) {
     type === 'image_history' && Array.isArray(content) ? content : null;
   const clampSelected = (index) => {
     if (!historyContent || historyContent.length === 0) return 0;
+    // Only numbers and numeric strings are valid selections. Converting
+    // anything else with Number() can throw (Symbol, throwing valueOf)
+    // or silently coerce (true -> 1, [1] -> 1), so fall back to the
+    // first frame instead.
+    if (typeof index !== 'number' && typeof index !== 'string') return 0;
     const parsed = Number(index);
     if (!Number.isFinite(parsed)) return 0;
     return Math.min(Math.max(Math.trunc(parsed), 0), historyContent.length - 1);
