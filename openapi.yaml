@@ -415,8 +415,17 @@ paths:
         after the fact.
         Every action writes, so the endpoint is rejected with `403` when the
         server is running in readonly mode.
+
+
+        An empty body, or a body of only JSON whitespace (space, tab, line
+        feed, carriage return), is read as `{}`. That request returns `200`
+        and logs the default experiment on `main`. A missing or null `eid`
+        still means `main`.
       requestBody:
-        required: true
+        required: false
+        description: >
+          Optional. An empty body is accepted and logged as the default
+          experiment on `main`.
         content:
           application/json:
             schema:
@@ -468,9 +477,13 @@ paths:
                 $ref: "#/components/schemas/Experiment"
         "400":
           description: >
-            Invalid request — unknown `action`, non-object `params`/`tags`/`metrics`,
-            empty `metrics`, or a non-terminal `finish` status. Also returned when
-            authentication is required but not provided.
+            Invalid request — malformed JSON, a JSON value that is not an
+            object, Unicode whitespace that JSON does not permit (such as a
+            non-breaking space), JSON nested too deeply to decode, a
+            non-string `eid`, an unknown `action`, non-object
+            `params`/`tags`/`metrics`, empty `metrics`, or a non-terminal
+            `finish` status. A refused request does not store an experiment.
+            Also returned when authentication is required but not provided.
         "403":
           description: >
             Experiment logging is disabled because the server is in readonly
