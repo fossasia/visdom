@@ -64,6 +64,10 @@ class Poller {
       })
       .then((data) => {
         this.finishSetup(data.sid);
+      })
+      .catch(() => {
+        this.closed = true;
+        this.onDisconnect();
       });
   }
 
@@ -74,6 +78,7 @@ class Poller {
   };
 
   close = () => {
+    this.closed = true;
     this.onDisconnect();
     window.clearInterval(this.poller_id);
   };
