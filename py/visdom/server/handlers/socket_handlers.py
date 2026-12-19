@@ -18,6 +18,7 @@ import logging
 import time
 import types
 from collections import deque
+from collections.abc import Mapping
 from enum import Enum
 
 import tornado.ioloop
@@ -246,7 +247,24 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 self.state[msg["eid"]] = retarget_experiment(
                     snapshot_env(source), msg["eid"]
                 )
-                self.state[msg["eid"]]["reload"] = msg["data"]
+                layout = msg["data"]
+                if not isinstance(layout, Mapping):
+                    # The layout is sent back to every client that opens the
+                    # env, and the client walks it key by key, so keep the
+                    # panes and save the env without a layout instead.
+                    logging.warning(
+                        "save: layout for env %r is not an object; saving it empty",
+                        msg["eid"],
+                    )
+                    notify(
+                        self,
+                        f"Environment '{msg['eid']}' was saved without its layout:"
+                        " the layout sent could not be read.",
+                        type="warning",
+                        target_subs=[self],
+                    )
+                    layout = {}
+                self.state[msg["eid"]]["reload"] = layout
                 self.eid = msg["eid"]
                 await save_env_off_loop(self, self.eid)
 
@@ -333,6 +351,10 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             environment = await ensure_env_loaded(self, eid)
             if environment is None:
                 return
+            if not isinstance(environment.get("reload"), Mapping):
+                # nothing readable to update; start the layout afresh rather
+                # than fail every later move of a pane in this env.
+                environment["reload"] = {}
             environment["reload"][win] = msg.get("data")
             self.mark_dirty(eid)
 
