@@ -279,34 +279,86 @@ def loadfile(filename):
         return fileobj.read()
 
 
-# A comment, or an <svg> start tag. The tag name may be followed by any
-# whitespace (Inkscape puts each attribute on its own line), by "/" or by ">";
-# quoted attribute values may contain ">".
-_SVG_COMMENT_OR_START_TAG = re.compile(
-    r"<!--.*?-->|<svg(?=[\s/>])(?:[^>\"']|\"[^\"]*\"|'[^']*')*>", re.DOTALL
-)
-_SVG_END_TAG = re.compile(r"</svg\s*>")
+# The markup _extract_svg() looks at: a comment, a CDATA section, a processing
+# instruction, a declaration such as <!DOCTYPE>, an <svg> start tag or an
+# </svg> end tag. The tag name may be followed by any whitespace (Inkscape puts
+# each attribute on its own line), by "/" or by ">".
+_SVG_MARKUP = re.compile(r"<(?:!--|!\[CDATA\[|\?|!|svg(?=[\s/>])|/svg\s*>)")
+# The rest of an <svg> start tag; quoted attribute values may contain ">".
+_SVG_START_TAG_REST = re.compile(r"[^>\"']*(?:(?:\"[^\"]*\"|'[^']*')[^>\"']*)*>")
+_SVG_SECTION_ENDS = {"<!--": "-->", "<![CDATA[": "]]>", "<?": "?>"}
+
+
+def _skip_declaration(svgstr, pos):
+    """Return the index just past the declaration (such as ``<!DOCTYPE``)
+    whose body starts at ``pos``, or -1 if it is not terminated.
+
+    The quoted strings, comments and ``[...]`` internal subset of a DOCTYPE
+    may contain ">", so they are stepped over.
+    """
+    depth = 0
+    while pos < len(svgstr):
+        char = svgstr[pos]
+        if char in "\"'":
+            close = svgstr.find(char, pos + 1)
+            if close < 0:
+                return -1
+            pos = close + 1
+        elif svgstr.startswith("<!--", pos):
+            close = svgstr.find("-->", pos + 4)
+            if close < 0:
+                return -1
+            pos = close + 3
+        elif char == ">" and depth <= 0:
+            return pos + 1
+        else:
+            depth += {"[": 1, "]": -1}.get(char, 0)
+            pos += 1
+    return -1
 
 
 def _extract_svg(svgstr):
     """Return the root ``<svg>`` element of ``svgstr``, or None if it has none.
 
-    Comments are skipped, so a commented-out ``<svg>`` before the real one is
-    not mistaken for the root. A self-closing root is returned as it is;
-    otherwise the element runs to the last ``</svg>``.
+    Comments, CDATA sections, processing instructions and declarations are
+    skipped, so ``<svg>`` text inside them is neither taken for the root nor
+    for its end. A self-closing root is returned as it is; otherwise the
+    element runs to the last ``</svg>``. The input is read in a single pass,
+    so malformed markup cannot make it slow.
     """
-    for match in _SVG_COMMENT_OR_START_TAG.finditer(svgstr):
-        if match.group(0).startswith("<!--"):
-            continue
-        if match.group(0).endswith("/>"):
-            return match.group(0)
-        end = None
-        for end in _SVG_END_TAG.finditer(svgstr, match.end()):
-            pass
-        if end is None:
-            return None
-        return svgstr[match.start() : end.end()]
-    return None
+    start = end = None
+    pos = 0
+    while True:
+        match = _SVG_MARKUP.search(svgstr, pos)
+        if match is None:
+            break
+        token = match.group(0)
+        pos = match.end()
+        if token == "<svg":
+            if start is not None:
+                continue
+            tag = _SVG_START_TAG_REST.match(svgstr, pos)
+            if tag is None:
+                return None
+            if svgstr[tag.end() - 2] == "/":
+                return svgstr[match.start() : tag.end()]
+            start, pos = match.start(), tag.end()
+        elif token.startswith("</"):
+            if start is not None:
+                end = pos
+        else:
+            if token in _SVG_SECTION_ENDS:
+                close = svgstr.find(_SVG_SECTION_ENDS[token], pos)
+                if close >= 0:
+                    close += len(_SVG_SECTION_ENDS[token])
+            else:
+                close = _skip_declaration(svgstr, pos)
+            if close < 0:
+                break
+            pos = close
+    if start is None or end is None:
+        return None
+    return svgstr[start:end]
 
 
 # Anything not 'append' replaces the data, so a typo such as 'apend' would

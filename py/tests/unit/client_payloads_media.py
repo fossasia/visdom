@@ -1470,6 +1470,44 @@ def test_svg_skips_a_commented_out_root(capture_send):
     assert content(sent) == markup
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        '<!DOCTYPE svg [<!ENTITY example "<svg/>">]>',
+        "<?example <svg/> ?>",
+        "<![CDATA[ <svg/> ]]>",
+    ],
+    ids=["doctype-entity", "processing-instruction", "cdata"],
+)
+def test_svg_skips_svg_text_in_markup_before_the_root(capture_send, prefix):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=prefix + markup))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_a_trailing_comment(capture_send):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup + "<!-- </svg > -->"))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_cdata(capture_send):
+    markup = "<svg width='1'><style><![CDATA[ </svg> ]]></style><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup))
+    assert content(sent) == markup
+
+
+@pytest.mark.parametrize(
+    "svgstr",
+    ["<svg " * 100000, "<!--" * 100000, "<!" * 100000, "<svg a='" * 100000],
+    ids=["start-tags", "comments", "declarations", "quotes"],
+)
+def test_svg_rejects_large_malformed_input_in_one_pass(offline_client, svgstr):
+    """Each of these took quadratic time when the scanner retried every '<'."""
+    with pytest.raises(AssertionError, match="could not parse SVG string"):
+        offline_client.svg(svgstr=svgstr)
+
+
 def test_svg_does_not_match_a_longer_tag_name(capture_send):
     sent = capture_send(
         lambda v: v.svg(svgstr="<svgfoo a='1'></svgfoo><svg a='2'><g/></svg>")
@@ -1542,6 +1580,7 @@ def test_svg_passes_opts_through(capture_send):
         (dict(svgstr="no markup here"), "could not parse SVG string"),
         (dict(svgstr="<svg width='1'><rect/>"), "could not parse SVG string"),
         (dict(svgstr="<!-- <svg><g/></svg> -->"), "could not parse SVG string"),
+        (dict(svgstr="<!-- <svg a='1'><g/></svg>"), "could not parse SVG string"),
     ],
 )
 def test_svg_rejects_malformed_input(offline_client, kwargs, message):
