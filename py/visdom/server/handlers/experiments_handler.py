@@ -336,7 +336,24 @@ class ExperimentHparamsHandler(BaseHandler):
         )
 
     @staticmethod
+    def _require_opts(args):
+        """Return a copy of ``args["opts"]``, or ``{}`` if it is absent or null.
+
+        Raise 400 for anything that is not an object: the pane is built with
+        ``dict(opts)`` / ``opts.update(opts)``, so a string, number, bool or
+        list raised there and answered with a 500 -- after the selection had
+        already been read for nothing.
+        """
+        opts = args.get("opts")
+        if opts is None:
+            return {}
+        if not isinstance(opts, dict):
+            raise tornado.web.HTTPError(400, reason="opts must be an object")
+        return dict(opts)
+
+    @staticmethod
     async def wrap_func(handler, args):
+        opts = ExperimentHparamsHandler._require_opts(args)
         spec = ExperimentHparamsHandler._resolve_spec(
             args.get("query"), args.get("env_ids"), args.get("mode")
         )
@@ -390,7 +407,6 @@ class ExperimentHparamsHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="env the pane targets changed while it was built"
                 )
-            opts = dict(args.get("opts") or {})
             opts.setdefault("title", "Hyperparameters")
             p = window(
                 {
@@ -479,6 +495,7 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
         win = args.get("win")
         if not isinstance(win, str) or not win:
             raise tornado.web.HTTPError(400, reason="'win' is required")
+        new_opts = ExperimentHparamsHandler._require_opts(args)
 
         eid = extract_eid(args)
         # the pane's env may be known only by its file; reading its windows
@@ -534,7 +551,7 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
             "height": existing.get("height"),
             "comment": existing.get("comment", ""),
         }
-        opts.update(args.get("opts") or {})
+        opts.update(new_opts)
         p = window(
             {
                 "data": [{"content": content, "type": "hparams"}],
