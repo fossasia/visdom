@@ -5093,10 +5093,20 @@ class Visdom(object):
                            `'probability density'`
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+        def _normalize_coordinate(value):
+            value = np.ma.asarray(value)
+            data = np.asarray(np.ma.getdata(value))
+            mask = np.asarray(np.ma.getmaskarray(value))
+            return np.atleast_1d(np.squeeze(data)), np.atleast_1d(np.squeeze(mask))
+
+        X, x_mask = _normalize_coordinate(X)
+        Y, y_mask = _normalize_coordinate(Y)
         assert X.ndim == 1 and Y.ndim == 1, "X and Y should be one-dimensional"
         assert len(X) == len(Y), "X and Y should have the same length"
+
+        mask = x_mask | y_mask
+        X = X[~mask]
+        Y = Y[~mask]
 
         opts = {} if opts is None else opts
         opts["colormap"] = opts.get("colormap", "Viridis")
