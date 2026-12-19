@@ -151,9 +151,11 @@ function PropertyItem(props) {
         <EditablePropertyText
           value={value}
           submitHandler={(value) => {
-            // an incomplete number is not sent; the field reverts instead
-            if (!NUMBER_FULL.test(value)) return false;
-            updateValue(propId, value);
+            // an incomplete or overflowing number is not sent; the field
+            // reverts instead, as it does when updateValue rejects a value
+            if (!NUMBER_FULL.test(value) || !Number.isFinite(Number(value)))
+              return false;
+            return updateValue(propId, value);
           }}
           validateHandler={(value) => NUMBER_PARTIAL.test(value)}
           blurStopPropagation={blurStopPropagation}

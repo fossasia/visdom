@@ -59,7 +59,7 @@ test.describe('Properties Pane', () => {
 
     await expect(
       page.locator('.layout .react-grid-item .content-text').first()
-    ).toContainText('Updated: Number input => -4.5');
+    ).toContainText(/Updated: Number input => -4\.5(?!\d)/);
 
     await expect(page.locator('input[value="-4.50"]')).toBeVisible();
 
@@ -74,12 +74,18 @@ test.describe('Properties Pane', () => {
 
     await expect(numberInput).toHaveValue('-4.50');
 
+    // a number too large to be finite is not sent either
+    await numberInput.fill('1e999');
+    await page.keyboard.press('Enter');
+
+    await expect(numberInput).toHaveValue('-4.50');
+
     await page.getByText('Start').click();
 
     const log = page.locator('.layout .react-grid-item .content-text').first();
     await expect(log).toContainText('Updated: Button => clicked');
 
-    // by the time a later event is logged, the reverted '-' was not sent
+    // by the time a later event is logged, the reverted values were not sent
     const numberUpdates = (await log.textContent()).match(
       /Updated: Number input => /g
     );
