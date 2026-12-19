@@ -1172,3 +1172,290 @@ def test_rolling_limit_rebases_selected_point_indices():
     assert trace["x"] == [2, 3]
     assert trace["selectedpoints"] == [1]
     assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def labelled_pane(text=None, size=None, n_points=2):
+    """A scatter pane with the given labels and marker sizes."""
+    pane = plot_pane(n_points=n_points)
+    trace = pane["content"]["data"][0]
+    if text is not None:
+        trace["text"] = text
+    if size is not None:
+        trace["marker"] = {"size": size}
+    return pane
+
+
+def labelled_args(text=None, size=None, **extra):
+    """An update of two points with the given labels and marker sizes."""
+    args = trace_append_args(n_points=2, **extra)
+    if text is not None:
+        args["data"][0]["text"] = text
+    if size is not None:
+        args["data"][0]["marker"] = {"size": size}
+    return args
+
+
+@pytest.mark.parametrize(
+    "old, new, expected, fast",
+    [
+        (["a", "b"], ["c", "d"], ["a", "b", "c", "d"], True),
+        (["a", "b"], "c", ["a", "b", "c", "c"], True),
+        (["a", "b"], None, ["a", "b", "", ""], True),
+        (["a", "b"], ["c"], ["a", "b", "c", ""], True),
+        ("a", "c", "a", True),
+        (None, ["c", "d"], ["", "", "c", "d"], False),
+        ("a", ["c", "d"], ["a", "a", "c", "d"], False),
+        (["a"], ["c", "d"], ["a", "", "c", "d"], False),
+        (["a", "b", "extra"], ["c", "d"], ["a", "b", "c", "d"], False),
+    ],
+)
+def test_append_keeps_text_labels_in_step_with_points(old, new, expected, fast):
+    pane, args = labelled_pane(text=old), labelled_args(text=new)
+    assert UpdateHandler.appendable(pane, args) is fast
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["text"] == expected
+
+
+@pytest.mark.parametrize(
+    "old, new, expected, fast",
+    [
+        ([5, 10], [20, 30], [5, 10, 20, 30], True),
+        ([5, 10], 20, [5, 10, 20, 20], True),
+        ([5, 10], None, [5, 10, 6, 6], True),
+        ([5, 10], [20], [5, 10, 20, 6], True),
+        (10, 20, 10, True),
+        (10, [20, 30], [10, 10, 20, 30], False),
+        (None, [20, 30], [6, 6, 20, 30], False),
+    ],
+)
+def test_append_keeps_marker_sizes_in_step_with_points(old, new, expected, fast):
+    pane, args = labelled_pane(size=old), labelled_args(size=new)
+    assert UpdateHandler.appendable(pane, args) is fast
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["size"] == expected
+
+
+def test_labels_realign_after_an_append_without_any():
+    pane = labelled_pane(text=["a", "b"])
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(), *CAPS)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(text=["e", "f"]), *CAPS)
+    assert pane["content"]["data"][0]["text"] == ["a", "b", "", "", "e", "f"]
+
+
+def test_replace_swaps_labels_and_sizes():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    args = labelled_args(text=["c", "d"], size=[20, 30], append=False)
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["c", "d"]
+    assert trace["marker"]["size"] == [20, 30]
+
+
+def test_replace_pads_short_labels_and_sizes():
+    pane = labelled_pane()
+    args = labelled_args(text=["c"], size=[20], append=False)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["c", ""]
+    assert trace["marker"]["size"] == [20, 6]
+
+
+def test_replace_of_the_same_points_keeps_labels_and_sizes_not_resent():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    args = labelled_args(size=10, append=False)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["a", "b"]
+    assert trace["marker"]["size"] == [5, 10]
+
+
+@pytest.mark.parametrize("size, marker", [(10, {"size": 10}), (None, {})])
+def test_replace_with_another_point_count_drops_old_labels_and_sizes(size, marker):
+    pane = labelled_pane(text=["a", "b", "c"], size=[5, 10, 15], n_points=3)
+    before = copy.deepcopy(pane)
+    args = labelled_args(size=size, append=False)
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert "text" not in trace
+    assert trace["marker"] == marker
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_replace_counts_multicategory_points_within_a_row():
+    pane = labelled_pane(text=["a", "b"])
+    args = labelled_args(text=["c", "d", "e"], append=False)
+    args["data"][0].update(x=[["A", "A", "B"], ["p", "q", "r"]], y=[1, 2, 3])
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["text"] == ["c", "d", "e"]
+
+
+@pytest.mark.parametrize(
+    "append, bad",
+    [
+        (True, "missing-y"),
+        (True, "null-y"),
+        (True, "null-color"),
+        (False, "missing-y"),
+    ],
+)
+def test_a_failed_update_leaves_the_pane_untouched(append, bad):
+    pane = plot_pane(traces=2, marker=True, n_points=2)
+    for trace in pane["content"]["data"]:
+        trace["text"] = ["a", "b"]
+    args = trace_append_args(traces=2, marker=True, n_points=2, append=append)
+    for trace in args["data"]:
+        trace["text"] = ["c", "d"]
+    last = args["data"][1]
+    if bad == "missing-y":
+        del last["y"]
+    elif bad == "null-y":
+        last["y"] = None
+    else:
+        last["marker"] = {"color": None}
+    before = copy.deepcopy(pane)
+    with pytest.raises((KeyError, TypeError)):
+        UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane == before
+
+
+def test_rolling_limit_keeps_appended_labels_and_sizes_aligned():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    pane["max_points"] = 3
+    before = copy.deepcopy(pane)
+    args = labelled_args(text=["c", "d"], size=[20, 30])
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["b", "c", "d"]
+    assert trace["marker"]["size"] == [10, 20, 30]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("append", [True, False])
+@pytest.mark.parametrize(
+    "current, sent, explicit, expected",
+    [
+        ("markers", "markers+text", [], "markers+text"),
+        ("lines", "markers+text", [], "lines+text"),
+        # Plotly draws a short trace with no mode as lines and markers
+        (None, "markers+text", [], "lines+markers+text"),
+        ("markers", "text", ["mode"], "text"),
+        ("markers+text", "markers", [], "markers+text"),
+        ("markers", "lines", [], "markers"),
+    ],
+)
+def test_first_labels_update_the_display_mode(
+    append, current, sent, explicit, expected
+):
+    pane = plot_pane(n_points=2)
+    pane["content"]["data"][0]["mode"] = current
+    args = labelled_args(text=["c", "d"], append=append, explicit_opts=explicit)
+    args["data"][0]["mode"] = sent
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == expected
+
+
+@pytest.mark.parametrize(
+    "trace_type, n_points, expected",
+    [
+        ("scatter", 2, "lines+markers+text"),
+        ("scatter", 25, "lines+text"),
+        ("scatter3d", 25, "lines+markers+text"),
+    ],
+)
+def test_first_labels_keep_the_mode_plotly_drew_without_one(
+    trace_type, n_points, expected
+):
+    pane = plot_pane(trace_type=trace_type, n_points=n_points)
+    pane["content"]["data"][0].pop("mode", None)
+    args = labelled_args(text=["c", "d"], append=False)
+    args["data"][0]["mode"] = "markers+text"
+    if trace_type == "scatter3d":
+        args["data"][0]["type"] = "scatter3d"
+        args["data"][0]["z"] = [1.0, 2.0]
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == expected
+
+
+@pytest.mark.parametrize("append", [True, False])
+@pytest.mark.parametrize(
+    "templates, expected",
+    [
+        # the template's mode is what Plotly drew, not its built-in default;
+        # with one template trace, every scatter takes it
+        ([{"mode": "markers"}], "markers+text"),
+        # the n-th scatter takes the n-th template trace
+        ([{"mode": "markers"}, {"mode": "lines"}], "lines+text"),
+        # a template trace without a mode leaves the built-in default
+        ([{"opacity": 0.5}], "lines+markers+text"),
+    ],
+)
+def test_first_labels_keep_the_mode_a_layout_template_gives(
+    append, templates, expected
+):
+    pane = plot_pane(traces=2, names=["0", "1"], n_points=2)
+    for trace in pane["content"]["data"]:
+        trace.pop("mode", None)
+    pane["content"]["layout"]["template"] = {"data": {"scatter": templates}}
+    args = labelled_args(text=["c", "d"], append=append, name="1")
+    args["data"][0]["mode"] = "markers+text"
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][1]["mode"] == expected
+
+
+def test_labels_hidden_by_the_mode_stay_hidden_on_a_later_append():
+    pane = labelled_pane(text=["a", "b"])
+    pane["content"]["data"][0]["mode"] = "markers"
+    args = labelled_args(text=["c", "d"])
+    args["data"][0]["mode"] = "markers+text"
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == "markers"
+
+
+@pytest.mark.parametrize(
+    "append, old, new, expected",
+    [
+        (False, [5, 10], 30, 30),
+        (False, [5, 10], 10, 10),
+        (False, 10, 30, 30),
+        (True, [5, 10], 30, [5, 10, 30, 30]),
+        (True, 10, 30, [10, 10, 30, 30]),
+        (True, 10, 10, 10),
+    ],
+)
+def test_an_explicit_marker_size_is_applied(append, old, new, expected):
+    pane = labelled_pane(size=old)
+    args = labelled_args(size=new, append=append, explicit_opts=["markersize"])
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["size"] == expected
+
+
+def test_replace_counts_points_on_an_implicit_x_axis():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    trace = pane["content"]["data"][0]
+    del trace["x"]
+    trace.update(x0=10, dx=2)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(append=False), *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["a", "b"]
+    assert trace["marker"]["size"] == [5, 10]
+
+
+@pytest.mark.parametrize(
+    "text, size, kept_text, kept_size",
+    [
+        (["a"], [5], ["a", ""], [5, 6]),
+        (["a", "b", "extra"], [5, 10, 15], ["a", "b"], [5, 10]),
+    ],
+)
+def test_replace_realigns_kept_labels_and_sizes(text, size, kept_text, kept_size):
+    pane = labelled_pane(text=text, size=size)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(append=False), *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == kept_text
+    assert trace["marker"]["size"] == kept_size
