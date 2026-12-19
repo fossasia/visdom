@@ -1353,6 +1353,22 @@ def test_tick_opts_turns_date_objects_into_iso_strings():
     json.dumps(out, cls=NanSafeEncoder)
 
 
+def test_tick_opts_turns_datetime64_objects_into_iso_strings():
+    """``np.datetime64`` scalars in an object array, NaT included."""
+    ticks = np.array([np.datetime64("2024-01-02"), np.datetime64("NaT")], dtype=object)
+    out = _tick_opts({"xtickvals": ticks})
+    assert out["xtickvals"] == ["2024-01-02", None]
+    json.dumps(out, cls=NanSafeEncoder)
+
+
+def test_tick_opts_turns_masked_datetime64_into_none():
+    ticks = np.ma.masked_array(
+        np.array(["2024-01-02", "2024-01-03"], dtype="datetime64[D]"),
+        mask=[False, True],
+    )
+    assert _tick_opts({"xtickvals": ticks})["xtickvals"] == ["2024-01-02", None]
+
+
 def test_tick_opts_turns_nat_into_none():
     ticks = np.array(["2024-01-02", "NaT"], dtype="datetime64[D]")
     assert _tick_opts({"xtickvals": ticks})["xtickvals"] == ["2024-01-02", None]
