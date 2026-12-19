@@ -569,6 +569,17 @@ def test_images_tiles_a_list_of_grayscale_images(capture_send, count):
     assert np.array_equal(grid, expected)
 
 
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_images_tiles_a_list_of_grayscale_pillow_images(capture_send, count):
+    values = [0, 100, 200][:count]
+    pillow = [Image.new("L", (4, 4), value) for value in values]
+    arrays = [np.full((4, 4), value, dtype=np.uint8) for value in values]
+    grid = decode(capture_send(lambda v: v.images(pillow, nrow=count)))[1]
+    expected = decode(capture_send(lambda v: v.images(arrays, nrow=count)))[1]
+    assert grid.shape == (4 + 4, (4 + 4) * count, 3)
+    assert np.array_equal(grid, expected)
+
+
 class _FakeTensor:
     def __init__(self, array):
         self._array = array
