@@ -38,7 +38,6 @@ A drain is a coroutine on the server's loop that awaits each rebuild in turn.
 
 import logging
 
-import tornado.escape
 import tornado.web
 
 from visdom.experiments import (
@@ -51,6 +50,7 @@ from visdom.experiments import (
     resolve_targets,
 )
 from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.server.handlers.web_handlers import _decode_json_body
 from visdom.utils.server_utils import (
     LazyEnvData,
     check_auth,
@@ -406,10 +406,7 @@ class ExperimentHparamsHandler(BaseHandler):
     @check_auth
     @check_readonly_message(READONLY_MESSAGE)
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentHparamsUpdateHandler(BaseHandler):
@@ -552,10 +549,7 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
     @check_auth
     @check_readonly_message(READONLY_MESSAGE)
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class LivePaneWriter:
