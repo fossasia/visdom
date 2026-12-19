@@ -1,17 +1,51 @@
 #!/bin/sh
 
-mkdir -p py/static/js
-wget "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/es5/tex-mml-svg.js" -O py/static/js/mathjax-tex-mml-svg.js
-wget https://cdn.rawgit.com/plotly/plotly.js/master/dist/plotly.min.js -O py/static/js/plotly-plotly.min.js
-wget https://unpkg.com/sjcl@1.0.7/sjcl.js -O py/static/js/sjcl.js
+set -e
 
+download_asset() (
+    url="$1"
+    destination="$2"
 
-mkdir -p py/static/css
-wget https://unpkg.com/react-resizable@3.1.3/css/styles.css -O py/static/css/react-resizable-styles.css
-wget https://unpkg.com/react-grid-layout@2.2.3/css/styles.css -O py/static/css/react-grid-layout-styles.css
+    mkdir -p "$(dirname "$destination")"
 
+    tmp_file=$(mktemp "${destination}.tmp.XXXXXX")
+    trap 'rm -f "$tmp_file"' 0
+    trap 'exit 1' HUP INT TERM
 
-mkdir -p py/static/fonts
-wget https://unpkg.com/layout-bin-packer@1.4.0/dist/layout-bin-packer.js -O py/static/fonts/layout_bin_packer
+    if ! wget -O "$tmp_file" "$url" || [ ! -s "$tmp_file" ]; then
+        echo "Failed to download $url" >&2
+        exit 1
+    fi
+
+    chmod 644 "$tmp_file"
+    mv -f "$tmp_file" "$destination"
+)
+
+download_asset "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/es5/tex-mml-svg.js" \
+    py/visdom/static/js/mathjax/3.2.2/es5/tex-mml-svg.js
+
+download_asset "https://unpkg.com/plotly.js@3.7.0/dist/plotly.min.js" \
+    py/visdom/static/js/plotly-plotly.min.js
+
+download_asset "https://unpkg.com/sjcl@1.0.7/sjcl.js" \
+    py/visdom/static/js/sjcl.js
+
+download_asset "https://d3js.org/d3.v3.min.js" \
+    py/visdom/static/js/d3.v3.min.js
+
+download_asset "https://d3js.org/d3-selection-multi.v1.js" \
+    py/visdom/static/js/d3-selection-multi.v1.js
+
+download_asset "https://unpkg.com/save-svg-as-png@1.4.17/lib/saveSvgAsPng.js" \
+    py/visdom/static/js/saveSvgAsPng.js
+
+download_asset "https://unpkg.com/layout-bin-packer@1.4.0/dist/layout-bin-packer.js" \
+    py/visdom/static/js/layout_bin_packer.js
+
+download_asset "https://unpkg.com/react-resizable@3.1.3/css/styles.css" \
+    py/visdom/static/css/react-resizable-styles.css
+
+download_asset "https://unpkg.com/react-grid-layout@2.2.3/css/styles.css" \
+    py/visdom/static/css/react-grid-layout-styles.css
 
 cat py/visdom/VERSION > py/visdom/static/version.built
