@@ -3416,7 +3416,6 @@ class Visdom(object):
             endpoint="update",
         )
 
-    @pytorch_wrap
     def images(self, tensor, nrow=8, padding=2, win=None, env=None, opts=None):
         """
         Given a 4D tensor of shape (B x C x H x W),
@@ -3428,9 +3427,15 @@ class Visdom(object):
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
         """
 
+        nrow, padding, win, env, opts = (
+            _to_numpy(arg) for arg in (nrow, padding, win, env, opts)
+        )
         # If list of images, convert to a 4D tensor
         if isinstance(tensor, list):
-            tensor = np.stack(tensor, 0)
+            items = [np.asarray(_to_numpy(t)) for t in tensor]
+            tensor = np.stack([t[None] if np.ndim(t) == 2 else t for t in items], 0)
+        else:
+            tensor = _to_numpy(tensor)
 
         if tensor.ndim == 2:  # single image H x W
             tensor = np.expand_dims(tensor, 0)
