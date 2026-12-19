@@ -175,7 +175,7 @@ def _resolve_win_key(env_jsons, win):
     return win
 
 
-def _decode_json_body(body):
+def _decode_json_body(body, blank_body_reason=None):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
@@ -184,24 +184,40 @@ def _decode_json_body(body):
     error: without this check, malformed JSON or a bare list would surface as an
     unhandled exception and a 500 rather than a 400 naming what was wrong with
     the request.
+
+    ``blank_body_reason`` refuses empty or whitespace-only decoded text instead
+    of treating it as ``{}``. ``/close`` requires this because ``{}`` means
+    "close every pane in main".
     """
     try:
         text = tornado.escape.to_basestring(body).strip()
-        if not text:
-            return {}
+    except (TypeError, ValueError) as error:
+        raise tornado.web.HTTPError(
+            400, reason="request body must be valid JSON"
+        ) from error
+    if not text:
+        if blank_body_reason is not None:
+            raise tornado.web.HTTPError(400, reason=blank_body_reason)
+        return {}
+    try:
         args = json.loads(text, parse_constant=_reject_json_constant)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
     if not isinstance(args, Mapping):
         raise tornado.web.HTTPError(400, reason="request body must be an object")
     if isinstance(args.get("win"), float):
-        raw_win = json.loads(
-            text,
-            parse_constant=_reject_json_constant,
-            parse_float=Decimal,
-        ).get("win")
+        try:
+            raw_win = json.loads(
+                text,
+                parse_constant=_reject_json_constant,
+                parse_float=Decimal,
+            ).get("win")
+        except (ValueError, RecursionError) as error:
+            raise tornado.web.HTTPError(
+                400, reason="request body must be valid JSON"
+            ) from error
         if isinstance(raw_win, Decimal) and (
             not raw_win.is_finite()
             or abs(raw_win) > _MAX_SAFE_FLOAT_INT
@@ -929,6 +945,8 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def wrap_func(handler, args):
+        if not isinstance(args, Mapping):
+            raise tornado.web.HTTPError(400, reason="request body must be an object")
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
         if "data" not in args and args.get("append"):
@@ -1095,6 +1113,8 @@ class CloseHandler(BaseHandler):
         meantime. Announcing its close would take that new pane off every
         client while the server still holds it.
         """
+        if not isinstance(args, Mapping):
+            raise tornado.web.HTTPError(400, reason="request body must be an object")
         eid = extract_eid(args)
         win = args.get("win")
         if win is not None:
@@ -1174,7 +1194,11 @@ class CloseHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = _decode_json_body(self.request.body)
+        # Refuse empty or whitespace-only bodies on /close: decoded as {},
+        # eid defaults to "main" and win defaults to None ("close all panes").
+        args = _decode_json_body(
+            self.request.body, blank_body_reason="request body must be valid JSON"
+        )
         await ensure_env_loaded(self, extract_eid(args))
         await self.wrap_func(self, args)
 
@@ -1443,6 +1467,8 @@ class SaveHandler(BaseHandler):
 class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
+        if not isinstance(args, Mapping):
+            raise tornado.web.HTTPError(400, reason="request body must be an object")
         eid = extract_eid(args)
         win = args.get("win")
 
@@ -1460,20 +1486,26 @@ class DataHandler(BaseHandler):
 
             try:
                 data = json.loads(args["data"])
-            except (TypeError, ValueError) as error:
+            except (TypeError, ValueError, RecursionError) as error:
                 raise tornado.web.HTTPError(
                     400, reason="data must be valid JSON"
                 ) from error
 
             if win is None:
-                if not isinstance(data, Mapping):
+                if not isinstance(data, Mapping) or not all(
+                    isinstance(pane, Mapping) for pane in data.values()
+                ):
                     raise tornado.web.HTTPError(
-                        400, reason="environment data must be an object"
+                        400, reason="environment data must be a mapping of pane objects"
                     )
                 if eid not in handler.state:
                     handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.state[eid]["jsons"] = data
             else:
+                if not isinstance(data, Mapping):
+                    raise tornado.web.HTTPError(
+                        400, reason="window data must be an object"
+                    )
                 if eid not in handler.state:
                     handler.state[eid] = {"jsons": {}, "reload": {}}
                 win_key = _resolve_win_key(handler.state[eid]["jsons"], win)

@@ -1606,10 +1606,10 @@ Arguments:
 - `win`: Window ID (non-empty string or safe finite number) to return data for. Set to `None` to retrieve all the windows in an environment.
 
 #### vis.set_window_data
-This function replaces the window data for a specified window, or replaces all window data in the environment when `win` is `None`. Invalid request payloads (malformed JSON, missing `win`, invalid JSON in `data`, or non-object `data` when `win` is `None`) and invalid `win`/`eid` types return HTTP 400.
+This function replaces the window data for a specified window, or replaces all window data in the environment when `win` is `None`. Invalid request payloads (malformed JSON, deeply nested JSON, missing `win`, invalid JSON in `data`, non-object pane `data`, or non-mapping-of-objects `data` when `win` is `None`) and invalid `win`/`eid` types return HTTP 400.
 
 Arguments:
-- `data`: JSON-encoded payload as returned by `get_window_data` (must decode to a JSON object when `win` is `None`).
+- `data`: JSON-encoded payload as returned by `get_window_data` (must decode to a JSON object for a window, or a JSON object mapping window IDs to pane objects when `win` is `None`).
 - `win`: Window ID (non-empty string, safe finite number, or `None` to replace the entire environment).
 - `env`: Environment ID (string or finite number).
 

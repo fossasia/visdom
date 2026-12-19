@@ -800,6 +800,117 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(resp_safe.code, 200)
         self.assertEqual(resp_safe.body.decode(), "true")
 
+    def test_close_rejects_blank_and_invalid_utf8_bodies_without_closing_panes(self):
+        """Blank, unicode-space, zero-width, and invalid UTF-8 /close bodies return 400."""
+        self.create_text_window(eid="main", content="one", win="w1")
+        self.create_text_window(eid="main", content="two", win="w2")
+
+        for body in (b"", "   ", "\n\t", b"\xc2\xa0", "\u200b", b"\xff\xfe"):
+            resp = self.fetch(
+                "/close",
+                method="POST",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("request body must be valid JSON", resp.reason)
+
+        self.assertEqual(set(self.panes("main")), {"w1", "w2"})
+
+    def test_deeply_nested_json_returns_400_on_all_validated_endpoints(self):
+        """Deeply nested request bodies and /win_data payloads never crash with 500."""
+        unterminated = "[" * 100000
+        balanced = "[" * 100000 + "]" * 100000
+        for path in (
+            "/win_exists",
+            "/update",
+            "/close",
+            "/win_data",
+            "/delete_env",
+            "/env_state",
+        ):
+            resp_unterm = self.fetch(
+                path,
+                method="POST",
+                body=unterminated,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp_unterm.code, 400)
+            self.assertIn("request body must be valid JSON", resp_unterm.reason)
+
+            resp_bal = self.fetch(
+                path,
+                method="POST",
+                body=balanced,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp_bal.code, 400)
+
+        resp_nested_data = self.post_json(
+            "/win_data",
+            {"eid": "ghost_nested_env", "win": "w1", "data": unterminated},
+        )
+        self.assertEqual(resp_nested_data.code, 400)
+        self.assertNotIn("ghost_nested_env", self.get_envs())
+
+    def test_win_data_rejects_non_object_pane_or_env_values_without_creating_env(self):
+        """/win_data writes require pane JSON objects and leave no orphan env on failure."""
+        for bad_pane in ("null", "[1]", "5", '"text"', 5, {"already": "decoded"}):
+            resp = self.post_json(
+                "/win_data",
+                {"eid": "ghost_pane_env", "win": "w1", "data": bad_pane},
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertNotIn("ghost_pane_env", self.get_envs())
+
+        for bad_env in ("null", "[1]", "5", '{"w1": 5}', '{"w1": null}'):
+            resp = self.post_json(
+                "/win_data",
+                {"eid": "ghost_env_shape", "win": None, "data": bad_env},
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertNotIn("ghost_env_shape", self.get_envs())
+
+        # Whole-env write of valid pane dicts still succeeds cleanly
+        panes = {
+            "w1": {"id": "w1", "type": "text", "content": "one"},
+            "w2": {"id": "w2", "type": "text", "content": "two"},
+        }
+        resp_ok = self.post_json(
+            "/win_data", {"eid": "main", "win": None, "data": json.dumps(panes)}
+        )
+        self.assertEqual(resp_ok.code, 200)
+        self.assertEqual(set(self.panes("main")), {"w1", "w2"})
+
+    def test_wrap_func_rejects_non_mapping_args_directly(self):
+        """Direct wrap_func calls reject non-object args with HTTP 400 across all 6 handlers."""
+        import asyncio
+
+        import tornado.web
+        from visdom.server.handlers.web_handlers import (
+            CloseHandler,
+            DataHandler,
+            DeleteEnvHandler,
+            EnvStateHandler,
+            ExistsHandler,
+            UpdateHandler,
+        )
+
+        for cls in (
+            ExistsHandler,
+            UpdateHandler,
+            DeleteEnvHandler,
+            EnvStateHandler,
+            DataHandler,
+        ):
+            with self.assertRaises(tornado.web.HTTPError) as ctx:
+                cls.wrap_func(None, [1, 2])
+            self.assertEqual(ctx.exception.status_code, 400)
+
+        with self.assertRaises(tornado.web.HTTPError) as ctx:
+            asyncio.run(CloseHandler.wrap_func(None, [1, 2]))
+        self.assertEqual(ctx.exception.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
