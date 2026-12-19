@@ -35,6 +35,14 @@ jobs:
           python -m pip install -r test-requirements.txt
       - name: Run unit tests
         run: pytest -m unit
+      # Keep this version in sync with the websocket-client minimum in setup.py.
+      - name: Test incoming sockets at the supported dependency minimum
+        run: |
+          python -m pip install "websocket-client==1.6.2"
+          pytest py/tests/unit/session_reaper.py \
+            py/tests/unit/socket_setup.py \
+            py/tests/unit/client_api_key.py \
+            py/tests/integration/client_socket_lifetime.py
 
   pytest:
     name: "pytest (Python ${{ matrix.python-version }}, shard ${{ matrix.group }}/3)"

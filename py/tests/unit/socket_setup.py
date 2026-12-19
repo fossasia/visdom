@@ -7,6 +7,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,6 +19,31 @@ from visdom import Visdom
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize(
+    "endpoint", ["/vis_socket_wrap", "/prefix/vis_socket_wrap", "/events"]
+)
+def test_only_polling_posts_have_a_response_timeout(monkeypatch, retry, endpoint):
+    client = Visdom.__new__(Visdom)
+    session = mock.Mock()
+    response = mock.Mock(status_code=200, text="ok")
+    session.post.side_effect = (
+        [visdom.requests.Timeout(), response] if retry else [response]
+    )
+    client._session = session
+    client._session_lock = threading.Lock()
+    client._note_refusal = mock.Mock()
+    monkeypatch.setattr(Visdom, "session", property(lambda self: session))
+    assert client._handle_post("http://localhost:8097" + endpoint) == "ok"
+    assert session.post.call_count == (2 if retry else 1)
+    expected = (
+        visdom._POLL_RESPONSE_TIMEOUT if endpoint.endswith("/vis_socket_wrap") else None
+    )
+    assert all(
+        call.kwargs["timeout"] == (20, expected) for call in session.post.call_args_list
+    )
+
+
 def _client():
     client = Visdom.__new__(Visdom)
     client.event_handlers = {}
@@ -26,6 +52,57 @@ def _client():
     client.api_key = None
     client.workspace = None
     return client
+
+
+@pytest.mark.parametrize("polling", [False, True])
+@pytest.mark.parametrize("connected", [False, True])
+def test_worker_failure_preserves_another_workers_status(
+    monkeypatch, polling, connected
+):
+    client = _client()
+    client.server = "http://localhost"
+    client.server_base_name = "localhost"
+    client.port = 8097
+    client.base_url = ""
+    client.http_proxy_host = client.http_proxy_port = None
+    client.ssl_verify = True
+    client.use_socket = True
+    first = visdom._IncomingSocketState(client)
+    second = visdom._IncomingSocketState(client)
+    if connected:
+        second.connection_alive()
+
+    class FailedApp:
+        def __init__(self, address, **callbacks):
+            self.on_close = callbacks["on_close"]
+            self.sock = None
+
+        def run_forever(self, **kwargs):
+            self.on_close(self)
+            first.stopped.set()
+
+        def close(self):
+            pass
+
+    def failed_post(*args, **kwargs):
+        first.stopped.set()
+        raise visdom.requests.Timeout("failed polling worker")
+
+    monkeypatch.setattr(visdom.websocket, "WebSocketApp", FailedApp)
+    monkeypatch.setattr(
+        Visdom, "session", property(lambda self: SimpleNamespace(cookies={}))
+    )
+    client._handle_post = failed_post
+    try:
+        if polling:
+            client._run_polling(state=first)
+        else:
+            client._run_websocket(state=first)
+        assert client.use_socket
+        assert client.socket_alive is connected
+    finally:
+        first.close()
+        second.close()
 
 
 def test_shared_incoming_handler_accepts_alive_handshake():
@@ -101,7 +178,7 @@ def test_polling_runner_uses_shared_message_handler():
             {"message_type": "query", "sid": "source-1"},
         ),
     ]
-    client._handle_incoming_message.assert_called_once_with(raw_message)
+    client._handle_incoming_message.assert_called_once_with(raw_message, state=mock.ANY)
     sleep.assert_called_once_with(0.1)
     assert not client.socket_alive
 
@@ -192,7 +269,9 @@ def test_websocket_runner_uses_shared_message_handler():
     on_message = websocket_app.call_args.kwargs["on_message"]
     on_message(ws, "raw-message")
 
-    client._handle_incoming_message.assert_called_once_with("raw-message")
+    client._handle_incoming_message.assert_called_once_with(
+        "raw-message", state=mock.ANY
+    )
     ws.run_forever.assert_called_once_with(
         http_proxy_host=None,
         http_proxy_port=None,
@@ -253,19 +332,27 @@ def test_setup_polling_uses_merged_socket_setup():
         (True, "_run_polling"),
     ],
 )
-def test_setup_socket_selects_daemon_runner(polling, runner_name):
+def test_setup_socket_selects_daemon_runner(polling, runner_name, monkeypatch):
     client = _client()
     thread = mock.Mock()
+    calls = []
+    monkeypatch.setattr(
+        Visdom, "_run_websocket", lambda self, **kwargs: calls.append("_run_websocket")
+    )
+    monkeypatch.setattr(
+        Visdom, "_run_polling", lambda self, **kwargs: calls.append("_run_polling")
+    )
 
     with mock.patch.object(
         visdom.threading, "Thread", return_value=thread
     ) as thread_class:
         client.setup_socket(polling=polling)
 
-    thread_class.assert_called_once_with(
-        target=getattr(client, runner_name),
-        name="Visdom-Socket-Thread",
-        daemon=True,
-    )
+    thread_class.assert_called_once()
+    options = thread_class.call_args.kwargs
+    assert options["name"] == "Visdom-Socket-Thread"
+    assert options["daemon"] is True
+    options["target"](*options.get("args", ()))
+    assert calls == [runner_name]
     thread.start.assert_called_once_with()
     assert client.socket_thread is thread
