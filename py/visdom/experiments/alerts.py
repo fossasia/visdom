@@ -673,8 +673,8 @@ def public_rule(data: Any) -> Any:
 class AlertEvent:
     """A rule that has just fired, and the observation that fired it.
 
-    ``best`` is the stall watch's best value as it stood at that moment, read
-    off the rule here rather than when the text is built: the rule goes on
+    ``best`` is the stall watch's best value as it stood at that moment, and
+    ``since_best`` how long it had gone unimproved, read off the rule here rather than when the text is built: the rule goes on
     folding, and a later observation -- in the batch this event came out of,
     even -- can improve it, leaving the notification quoting a best that was
     never the one the rule stalled against.
@@ -689,12 +689,15 @@ class AlertEvent:
     value: Any
     step: Optional[int] = None
     best: Optional[float] = None
+    since_best: Optional[int] = None
     fire_count: Optional[int] = None
     fired_at: Optional[float] = None
 
     def __post_init__(self):
         if self.best is None:
             object.__setattr__(self, "best", self.alert.best)
+        if self.since_best is None:
+            object.__setattr__(self, "since_best", self.alert.since_best)
         if self.fire_count is None:
             object.__setattr__(self, "fire_count", self.alert.fire_count)
         if self.fired_at is None:
@@ -880,9 +883,10 @@ def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
 
     if alert.condition == CONDITION_STALLED:
         best = "" if event.best is None else " (best {0})".format(_render(event.best))
-        unit = "observation" if alert.patience == 1 else "observations"
-        return "{0}{1} has not improved in {2} {3}{4}{5}".format(
-            where, alert.key, alert.patience, unit, best, at
+        now = "" if event.value is None else " is {0} and".format(_render(event.value))
+        unit = "observation" if event.since_best == 1 else "observations"
+        return "{0}{1}{2} has not improved in {3} {4}{5}{6}".format(
+            where, alert.key, now, event.since_best, unit, best, at
         )
 
     held = (
