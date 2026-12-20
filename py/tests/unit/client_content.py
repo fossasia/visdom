@@ -658,6 +658,31 @@ def test_register_embeddings_region_selected_reruns_tsne_on_the_subset(offline_c
     assert [p["idx"] for p in points] == [0, 2]
 
 
+@pytest.mark.parametrize("selection", [None, [], [1]])
+def test_register_embeddings_region_selected_skips_tsne_for_small_selection(
+    offline_client, selection
+):
+    offline_client.use_socket = True
+    offline_client._register_embeddings(
+        FEATURES, LABELS, [], None, None, "w1", None, {}
+    )
+    handler = offline_client.event_handlers[(None, "w1")][0]
+
+    with patch("visdom.do_tsne") as tsne, patch.object(
+        offline_client, "_send"
+    ) as send:
+        handler(
+            {
+                "target": "w1",
+                "event_type": "RegionSelected",
+                "selectedIdxs": selection,
+            }
+        )
+
+    tsne.assert_not_called()
+    send.assert_not_called()
+
+
 def test_register_embeddings_ignores_an_unsupported_event(offline_client):
     offline_client.use_socket = True
     offline_client._register_embeddings(

@@ -3016,7 +3016,9 @@ class Visdom(object):
             elif event["event_type"] == "RegionSelected":
                 # lasso events give us a subset of the data to re-run tsne on
                 # so we generate
-                selection = event["selectedIdxs"]
+                selection = event.get("selectedIdxs") or []
+                if len(selection) < 2:
+                    return
                 sub_features = np.take(features, selection, axis=0)
                 Y = do_tsne(sub_features)
                 points = [
