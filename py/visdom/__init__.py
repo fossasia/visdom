@@ -3232,12 +3232,10 @@ class Visdom(object):
         `image` function.
         """
         assert win is not None, "Must specify a window"
-        is_int = isinstance(selected, numbers.Integral) and not isinstance(
-            selected, bool
-        )
+        is_int = hasattr(selected, "__index__") and not isinstance(selected, bool)
         assert is_int, "selected must be an integer"
         if is_int:
-            selected = int(selected)
+            selected = operator.index(selected)
 
         data = [{"type": "image_update_selected", "selected": selected}]
         return self._send(
