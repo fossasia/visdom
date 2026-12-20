@@ -200,9 +200,8 @@ class Application(tornado.web.Application):
         self.subs = {}
         self.sources = {}
         self.port = port
-        # Represent the root URL as an empty prefix, matching the CLI behavior.
-        # This keeps route patterns and generated redirects from starting with //.
-        self.base_url = "" if base_url == "/" else base_url
+        # Keep route patterns and generated redirects on the same canonical prefix.
+        self.base_url = base_url.rstrip("/")
         self.readonly = readonly
         self.user_credential = user_credential
         self.login_enabled = False
