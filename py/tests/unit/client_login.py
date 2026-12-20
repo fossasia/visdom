@@ -142,3 +142,28 @@ def test_a_successful_login_keeps_its_session(monkeypatch, closed_sessions):
     session = client.session
     assert closed_sessions == []
     assert client._session is session
+
+
+def test_the_login_deadline_covers_the_connect_and_read_timeouts():
+    assert visdom.LOGIN_DEADLINE >= sum(visdom.LOGIN_TIMEOUT)
+
+
+def test_a_login_that_outlasts_the_deadline_closes_its_session(
+    monkeypatch, closed_sessions
+):
+    release = threading.Event()
+
+    def post(self, url, **kwargs):
+        release.wait(10)
+
+    monkeypatch.setattr(visdom, "LOGIN_DEADLINE", 0.2)
+    monkeypatch.setattr(visdom._KeySession, "post", post)
+    client = _client(1)
+
+    try:
+        with pytest.raises(requests.exceptions.Timeout):
+            client.session
+    finally:
+        release.set()
+    assert len(closed_sessions) == 1
+    assert client._session is None

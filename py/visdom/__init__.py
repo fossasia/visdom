@@ -207,6 +207,9 @@ SESSION_IDLE_CHECK_INTERVAL = 60
 # (connect, read) for the login, so a server that never answers can't hang Visdom().
 # Per-read inactivity timeout, not a total deadline; DNS lookup isn't covered.
 LOGIN_TIMEOUT = (20, 20)
+# Seconds the whole login may take, for what the timeouts above can't end: a slow
+# DNS lookup, or a server that keeps sending bytes and never finishes.
+LOGIN_DEADLINE = 60
 
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
 
@@ -229,6 +232,28 @@ class _KeySession(requests.Session):
             for name in KEY_HEADERS:
                 prepared_request.headers.pop(name, None)
         super().rebuild_auth(prepared_request, response)
+
+
+def _post_within_deadline(sess, url, **kwargs):
+    """POST on a worker thread and stop waiting for it after LOGIN_DEADLINE."""
+    outcome = {}
+
+    def post():
+        try:
+            outcome["response"] = sess.post(url, **kwargs)
+        except BaseException as e:  # raised again in the calling thread
+            outcome["error"] = e
+
+    worker = threading.Thread(target=post, daemon=True)
+    worker.start()
+    worker.join(LOGIN_DEADLINE)
+    if worker.is_alive():
+        raise requests.exceptions.Timeout(
+            "The login did not finish within %s seconds" % LOGIN_DEADLINE
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["response"]
 
 
 def isstr(s):
@@ -1614,7 +1639,8 @@ class Visdom(object):
                 # Close the new session if the login fails or times out, so a
                 # failed attempt does not leave its connection pool open.
                 try:
-                    resp = sess.post(
+                    resp = _post_within_deadline(
+                        sess,
                         "%s:%s%s" % (self.server, self.port, self.base_url),
                         json=dict(username=self.username, password=self.password),
                         timeout=LOGIN_TIMEOUT,

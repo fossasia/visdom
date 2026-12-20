@@ -103,3 +103,55 @@ def test_a_login_the_server_never_answers_times_out(silent_server, monkeypatch):
     assert isinstance(error, requests.exceptions.Timeout)
     assert time.monotonic() - started < HANG_LIMIT
     assert client._session is None
+
+
+@pytest.fixture
+def trickling_server():
+    """A server that answers one byte at a time and never finishes."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(5)
+    stop = threading.Event()
+
+    def trickle(conn):
+        try:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+            while not stop.wait(0.2):
+                conn.sendall(b"x")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def accept():
+        server.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn = server.accept()[0]
+            except OSError:
+                continue
+            threading.Thread(target=trickle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    yield server.getsockname()[1]
+    stop.set()
+    thread.join()
+    server.close()
+
+
+def test_a_login_the_server_never_finishes_answering_times_out(
+    trickling_server, monkeypatch
+):
+    # Each byte arrives well inside the read timeout, so only the deadline ends it.
+    monkeypatch.setattr(visdom, "LOGIN_TIMEOUT", (1, 1))
+    monkeypatch.setattr(visdom, "LOGIN_DEADLINE", 2, raising=False)
+    client = _client(trickling_server)
+
+    started = time.monotonic()
+    error = _login_in_thread(client)
+
+    assert isinstance(error, requests.exceptions.Timeout)
+    assert time.monotonic() - started < HANG_LIMIT
+    assert client._session is None
