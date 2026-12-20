@@ -456,6 +456,28 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
                 trace = self.get_win_data(update)["content"]["data"][0]
                 self.assertEqual(trace["colorscale"], "Hot")
 
+    def test_heatmap_append_with_ndarray_labels_keeps_the_colormap(self):
+        vis = self.client(use_preflight_checks=False)
+        columns = np.array(["a", "b"])
+        vis.heatmap(
+            np.ones((2, 2)),
+            win="hm",
+            opts=dict(
+                colormap="Electric", columnnames=columns, rownames=np.array([1, 2])
+            ),
+        )
+        vis.heatmap(
+            np.ones((1, 2)),
+            win="hm",
+            update="appendRow",
+            opts=dict(columnnames=columns, rownames=np.array([3])),
+        )
+        trace = self.get_win_data("hm")["content"]["data"][0]
+        self.assertEqual(trace["colorscale"], "Electric")
+        self.assertEqual(trace["x"], ["a", "b"])
+        self.assertEqual(trace["y"], [1, 2, 3])
+        self.assertEqual(np.shape(trace["z"]), (3, 2))
+
     def test_heatmap_append_with_reused_opts_keeps_the_current_colormap(self):
         vis = self.client(use_preflight_checks=False)
         opts = dict(title="Heat")
