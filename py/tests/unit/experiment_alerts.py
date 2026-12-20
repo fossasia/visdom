@@ -778,7 +778,17 @@ class TestDescribe:
         feed(alert, [0.91] + [0.9] * 10, step=30)
         message = describe(AlertEvent(alert, 0.9, 30), env_id="run-7")
         assert message == (
-            "run-7: acc has not improved in 10 observations (best 0.91) at step 30"
+            "run-7: acc is 0.9 and has not improved in 10 observations "
+            "(best 0.91) at step 30"
+        )
+
+    def test_a_stall_message_names_the_value_that_fired_it(self):
+        rule = build_alert("loss", "stalled", patience=1)
+        evaluate(Record(rule), [("loss", 0.5)], step=1)
+        fired = evaluate(Record(rule), [("loss", 0.75)], step=2)
+        assert describe(fired[0]) == (
+            "loss is 0.75 and has not improved in 1 observations "
+            "(best 0.5) at step 2"
         )
 
     def test_a_stall_message_names_the_best_at_the_time_it_fired(self):
@@ -789,7 +799,8 @@ class TestDescribe:
         evaluate(experiment, [("acc", 0.90)], step=1)
         fired = evaluate(experiment, [("acc", 0.80), ("acc", 0.95)], step=2)
         assert describe(fired[0], env_id="run-7") == (
-            "run-7: acc has not improved in 1 observations (best 0.9) at step 2"
+            "run-7: acc is 0.8 and has not improved in 1 observations "
+            "(best 0.9) at step 2"
         )
 
     def test_a_stall_message_counts_the_observations_it_waited(self):
@@ -805,7 +816,7 @@ class TestDescribe:
             fired += evaluate(experiment, [("acc", 0.9)], step=index + 2)
         assert len(fired) == 1
         assert describe(fired[0]) == (
-            "acc has not improved in 4 observations (best 0.91) at step 5"
+            "acc is 0.9 and has not improved in 4 observations (best 0.91) at step 5"
         )
 
     def test_a_message_keeps_the_precision_that_made_the_rule_fire(self):

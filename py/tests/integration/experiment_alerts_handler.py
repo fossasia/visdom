@@ -658,6 +658,25 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertIn("has not improved in 2 observations", self.notifications(sub)[0])
         self.assertIn("best 0.9", self.notifications(sub)[0])
 
+    def test_a_stall_toast_after_a_save_retry_names_both_losses(self):
+        sub = self.subscribe()
+        self.set_alert(condition="stalled", patience=1)
+        self.log_metric(0.5, step=1)
+
+        error = OSError("no space left on device")
+        with mock.patch.object(self._app.storage, "save_env", side_effect=error):
+            self.assertEqual(self.log_metric(0.75, step=2).code, 500)
+        self.assertEqual(self.notifications(sub), [])
+
+        self.assertEqual(self.log_metric(0.75, step=2).code, 200)
+        self.assertEqual(
+            self.notifications(sub),
+            [
+                "main: loss is 0.75 and has not improved in 1 observations "
+                "(best 0.5) at step 2"
+            ],
+        )
+
     def test_a_caller_s_own_message_is_what_arrives(self):
         sub = self.subscribe()
         self.set_alert(condition="nan", message="the loss diverged")

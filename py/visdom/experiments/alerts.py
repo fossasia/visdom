@@ -922,8 +922,9 @@ def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
         # spent -- it fires on the observation completing the streak,
         # ``for_steps - 1`` observations later -- so naming the patience
         # would report a shorter run than the one that went unimproved.
-        return "{0}{1} has not improved in {2} observations{3}{4}".format(
-            where, alert.key, event.since_best, best, at
+        now = "" if event.value is None else " is {0} and".format(_written(event.value))
+        return "{0}{1}{2} has not improved in {3} observations{4}{5}".format(
+            where, alert.key, now, event.since_best, best, at
         )
 
     held = (
