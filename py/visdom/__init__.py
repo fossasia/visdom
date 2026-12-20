@@ -1320,6 +1320,7 @@ class Visdom(object):
         self.username = username
         if self.username:
             assert password, "no password given for authentication"
+            # Login wire format shared with run_server.py, not password storage.
             self.password = hashlib.sha256(password.encode("utf-8")).hexdigest()
 
         self.api_key = api_key
