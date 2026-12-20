@@ -20,13 +20,16 @@ on the ``offline_client`` fixture, which is where a test that drives no
 Application belongs.
 """
 
+import asyncio
 import json
+import threading
 from unittest import mock
 
 import pytest
 
 from visdom.data_model import JSONStore
-from visdom.experiments import ExperimentStore
+from visdom.experiments import ExperimentStore, build_alert
+from visdom.server.handlers import web_handlers
 
 from testutils.http import VisdomHTTPTestCase
 
@@ -221,6 +224,88 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         exp = self.read_experiment("main")
         self.assertIsNotNone(exp, "experiment was clobbered by the env save")
         self.assertEqual(exp.get_param("lr").value, 0.01)
+
+
+class TestAFailedSaveRollsTheMetricBack(VisdomHTTPTestCase):
+    """The observation and the streak it built go together, so a retry counts once."""
+
+    def setUp(self):
+        super().setUp()
+        self.log_metric(1.0, 0)
+        self.store = ExperimentStore(
+            self._app.storage, env_provider=self._app.state.get
+        )
+
+    def log_metric(self, value, step):
+        return self.post_json(
+            "/experiments/log",
+            {"action": "metrics", "metrics": {"loss": value}, "step": step},
+        )
+
+    def failing_save(self):
+        error = OSError("no space left on device")
+        return mock.patch.object(self._app.storage, "save_env", side_effect=error)
+
+    def test_a_retry_records_the_metric_once_and_fires_once(self):
+        self.store.set_alert("main", build_alert("loss", "> 2"))
+
+        with self.failing_save():
+            self.assertEqual(self.log_metric(2.5, 1).code, 500)
+        live = self.store.get_experiment("main")
+        self.assertEqual([m.value for m in live.metrics], [1.0])
+        self.assertEqual((live.alerts[0].streak, live.alerts[0].fire_count), (0, 0))
+
+        self.assertEqual(self.log_metric(2.5, 1).code, 200)
+        saved = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in saved.metrics], [1.0, 2.5])
+        self.assertEqual((saved.alerts[0].streak, saved.alerts[0].fire_count), (1, 1))
+
+    def test_a_metric_logged_during_a_failing_save_survives_it(self):
+        real_save = self._app.storage.save_env
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        def save_env(eid, env):
+            calls.append(eid)
+            if len(calls) == 1:
+                started.set()
+                release.wait(5)
+                raise OSError("no space left on device")
+            return real_save(eid, env)
+
+        async def race():
+            def post(value, step):
+                return self.http_client.fetch(
+                    self.get_url("/experiments/log"),
+                    method="POST",
+                    body=json.dumps(
+                        {"action": "metrics", "metrics": {"loss": value}, "step": step}
+                    ),
+                    raise_error=False,
+                )
+
+            first = post(2.5, 1)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            waiting = asyncio.Event()
+            real_lock = web_handlers.metadata_write_lock
+
+            def announced_lock(handler, eid):
+                waiting.set()
+                return real_lock(handler, eid)
+
+            with mock.patch.object(web_handlers, "metadata_write_lock", announced_lock):
+                second = post(3.5, 2)
+                await asyncio.wait_for(waiting.wait(), 5)
+            release.set()
+            return [(await first).code, (await second).code]
+
+        with mock.patch.object(self._app.storage, "save_env", save_env):
+            codes = self.io_loop.run_sync(race, timeout=20)
+
+        self.assertEqual(codes, [500, 200])
+        saved = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in saved.metrics], [1.0, 3.5])
 
 
 class TestExperimentLogReadonly(VisdomHTTPTestCase):
