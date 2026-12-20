@@ -146,19 +146,16 @@ def _is_numpy_temporal_dtype(dtype):
 
 
 def _ndarray_to_list(arr):
+    native = arr.tolist()
     if not _is_numpy_temporal_dtype(arr.dtype):
-        return arr.tolist()
-    if np.ma.isMaskedArray(arr):
-        mask = np.ma.getmaskarray(arr)
-        if arr.ndim == 1:
-            return [None if m else str(v) for v, m in zip(arr.data, mask)]
-        return [
-            [None if m else str(v) for v, m in zip(row, mrow)]
-            for row, mrow in zip(arr.data, mask)
-        ]
+        return native
+    raw = arr.data if np.ma.isMaskedArray(arr) else arr
     if arr.ndim == 1:
-        return [str(v) for v in arr]
-    return [[str(v) for v in row] for row in arr]
+        return [str(r) if type(v) is int else v for r, v in zip(raw, native)]
+    return [
+        [str(r) if type(v) is int else v for r, v in zip(rrow, vrow)]
+        for rrow, vrow in zip(raw, native)
+    ]
 
 
 def _temporal_header_keys(arr):
@@ -199,10 +196,17 @@ def _table_cell_to_native(cell):
             if np.ma.is_masked(cell):
                 return None
             if _is_numpy_temporal_dtype(cell.dtype):
-                return str(cell)
-            cell = cell.item()
+                native = cell.item()
+                if type(native) is int:
+                    return str(cell)
+                cell = native
+            else:
+                cell = cell.item()
     elif isinstance(cell, (np.datetime64, np.timedelta64)):
-        return str(cell)
+        native = cell.item()
+        if type(native) is int:
+            return str(cell)
+        cell = native
     elif isinstance(cell, np.generic):
         cell = cell.item()
     if isinstance(cell, np.floating):
