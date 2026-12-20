@@ -1154,7 +1154,7 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     def initialize(self, server_state):
         super().initialize(server_state)
-        self.base_url = self.server_state.base_url.rstrip("/")
+        self.base_url = self.server_state.base_url
 
     @check_auth
     def get(self, eid):
