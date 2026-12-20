@@ -854,26 +854,9 @@ def _filter_binary_clf_inputs(y_true, y_score):
     if not np.all(np.isfinite(y_score_arr)):
         raise ValueError("y_score should only contain finite values")
 
-    if y_true_arr.dtype.kind in ("f", "c"):
-        if not np.all(np.isfinite(y_true_arr)):
-            raise ValueError("y_true should only contain finite values")
-    elif y_true_arr.dtype.kind in ("M", "m"):
-        if np.isnat(y_true_arr).any():
-            raise ValueError("y_true should only contain finite values")
-    elif y_true_arr.dtype == object:
-        for val in y_true_arr.tolist():
-            if _is_missing(val):
-                raise ValueError("y_true should only contain finite values")
-            if isinstance(val, (np.floating, np.complexfloating)):
-                if not bool(np.isfinite(val)):
-                    raise ValueError("y_true should only contain finite values")
-            elif isinstance(val, complex):
-                if not (math.isfinite(val.real) and math.isfinite(val.imag)):
-                    raise ValueError("y_true should only contain finite values")
-            elif isinstance(val, float) and not math.isfinite(val):
-                raise ValueError("y_true should only contain finite values")
-            elif isinstance(val, Decimal) and not val.is_finite():
-                raise ValueError("y_true should only contain finite values")
+    y_true_arr = _label_vector(y_true_arr)
+    if y_true_arr.dtype.kind == "f" and not np.all(np.isfinite(y_true_arr)):
+        raise ValueError("y_true should only contain finite values")
 
     return y_true_arr, y_score_arr
 

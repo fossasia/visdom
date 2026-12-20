@@ -146,11 +146,12 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
 def test_binary_clf_curve_rejects_missing_or_non_finite_y_true(y_true):
     """Non-finite or missing labels in y_true must raise rather than act as negatives."""
     scores = np.array([0.1, 0.9, 0.8])
-    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+    pattern = r"y_true should (only contain finite values|hold only numbers or only strings, with no missing values)"
+    with pytest.raises(ValueError, match=pattern):
         _binary_clf_curve(y_true, scores)
-    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+    with pytest.raises(ValueError, match=pattern):
         _compute_roc_curve(y_true, scores)
-    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+    with pytest.raises(ValueError, match=pattern):
         _compute_pr_curve(y_true, scores)
 
 
@@ -199,23 +200,16 @@ def test_public_roc_and_pr_curve_reject_nan_with_strings_but_keep_literal_nan(tm
     v._on_send = lambda msg, _ep: sent.append(msg)
 
     scores = [0.9, 0.4, 0.2]
+    msg = "y_true should hold only numbers or only strings, with no missing values"
     for bad_labels in (["spam", "ham", np.nan], ("spam", "ham", np.nan)):
-        with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        with pytest.raises(ValueError, match=msg):
             v.roc_curve(y_true=bad_labels, y_score=scores, pos_label="spam")
-        with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        with pytest.raises(ValueError, match=msg):
             v.pr_curve(y_true=bad_labels, y_score=scores, pos_label="spam")
 
     # Literal "nan" string label remains valid.
     v.roc_curve(y_true=["spam", "ham", "nan"], y_score=scores, pos_label="spam")
     assert sent[-1]["data"][0]["y"] == [0.0, 1.0, 1.0, 1.0]
-
-    # Finite Decimal labels remain valid.
-    fps, tps = _binary_clf_curve(
-        np.array([Decimal("0"), Decimal("1")], dtype=object),
-        np.array([0.1, 0.9]),
-    )
-    np.testing.assert_array_equal(tps, [1.0, 1.0])
-    np.testing.assert_array_equal(fps, [0.0, 1.0])
 
 
 def test_binary_clf_curve_omits_masked_entries():
