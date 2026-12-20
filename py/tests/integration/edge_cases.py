@@ -15,6 +15,7 @@ missing envs and windows, twenty creations in a row, empty and enormous and
 markup-bearing content, and the pages that render straight from state.
 """
 
+import json
 import logging
 import os
 import unittest
@@ -86,6 +87,34 @@ class TestRootBaseURL(VisdomHTTPTestCase):
         self.assertEqual(response.code, 302)
         self.assertEqual(response.headers["Location"], "/env/a_b")
         self.assertEqual(self.fetch(response.headers["Location"]).code, 200)
+
+
+class TestTrailingSlashBaseURL(VisdomHTTPTestCase):
+    app_kwargs = {"base_url": "/prefix/"}
+
+    def test_env_redirect_keeps_the_normalized_base_url_prefix(self):
+        create_response = self.post_json(
+            "/prefix/events",
+            {
+                "data": [{"type": "text", "content": "prefixed"}],
+                "eid": "a/b",
+                "layout": {},
+            },
+        )
+        self.assertEqual(create_response.code, 200)
+
+        response = self.fetch(
+            "/prefix/env/a%2Fb?view=1",
+            follow_redirects=False,
+        )
+        self.assertEqual(response.code, 302)
+        self.assertEqual(
+            response.headers["Location"], "/prefix/env/a_b?view=1"
+        )
+        self.assertEqual(
+            self.fetch(response.headers["Location"]).code,
+            200,
+        )
 
 
 class TestErrorRoutes(VisdomHTTPTestCase):
