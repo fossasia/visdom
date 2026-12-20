@@ -14,11 +14,19 @@ import Pane from './Pane';
 import { copyLatexToClipboard } from './utils/LatexExport';
 import { typesetMathJax } from './utils/mathjaxHelpers';
 
-const IMAGE_EXTENSIONS = { jpeg: 'jpg', jpg: 'jpg', png: 'png' };
+const IMAGE_EXTENSIONS = {
+  jpeg: 'jpg',
+  'svg+xml': 'svg',
+  'x-icon': 'ico',
+  'vnd.microsoft.icon': 'ico',
+  'x-ms-bmp': 'bmp',
+};
 
 const imageExtension = (src) => {
-  const match = /^data:image\/([a-z]+)[;,]/i.exec(src || '');
-  return (match && IMAGE_EXTENSIONS[match[1].toLowerCase()]) || 'png';
+  const match = /^data:image\/([a-z0-9.+-]+)[;,]/i.exec(src || '');
+  if (!match) return 'png';
+  const subtype = match[1].toLowerCase();
+  return IMAGE_EXTENSIONS[subtype] || subtype;
 };
 
 var ImageComparePane = function (props) {
