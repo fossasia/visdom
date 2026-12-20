@@ -1154,7 +1154,7 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     def initialize(self, server_state):
         super().initialize(server_state)
-        self.base_url = self.server_state.base_url
+        self.base_url = self.server_state.base_url.rstrip("/")
 
     @check_auth
     def get(self, eid):
@@ -1166,7 +1166,12 @@ class EnvHandler(BaseHandler):
             )
 
         if original_eid != eid and eid not in {".", ".."}:
-            target = f"{self.base_url}/env/{quote(eid, safe='')}"
+            workspace_prefix = (
+                f"/vis/w/{quote(self.workspace_slug, safe='')}"
+                if self.workspace_slug
+                else ""
+            )
+            target = f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
             if self.request.query:
                 target = f"{target}?{self.request.query}"
             self.redirect(target)
