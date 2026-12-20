@@ -854,9 +854,32 @@ def _filter_binary_clf_inputs(y_true, y_score):
     if not np.all(np.isfinite(y_score_arr)):
         raise ValueError("y_score should only contain finite values")
 
-    y_true_arr = _label_vector(y_true_arr)
-    if y_true_arr.dtype.kind == "f" and not np.all(np.isfinite(y_true_arr)):
-        raise ValueError("y_true should only contain finite values")
+    if y_true_arr.dtype.kind == "c":
+        if not np.all(np.isfinite(y_true_arr)):
+            raise ValueError("y_true should only contain finite values")
+    elif y_true_arr.dtype == object and any(
+        isinstance(v, (Decimal, complex, np.complexfloating))
+        for v in y_true_arr.tolist()
+    ):
+        for val in y_true_arr.tolist():
+            if _is_missing(val):
+                raise ValueError(_LABEL_KINDS)
+            if isinstance(val, Decimal) and not val.is_finite():
+                raise ValueError("y_true should only contain finite values")
+            if isinstance(val, complex) and not (
+                math.isfinite(val.real) and math.isfinite(val.imag)
+            ):
+                raise ValueError("y_true should only contain finite values")
+            if isinstance(val, (np.floating, np.complexfloating)) and not bool(
+                np.isfinite(val)
+            ):
+                raise ValueError("y_true should only contain finite values")
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError("y_true should only contain finite values")
+    else:
+        _label_vector(y_true_arr)
+        if y_true_arr.dtype.kind == "f" and not np.all(np.isfinite(y_true_arr)):
+            raise ValueError("y_true should only contain finite values")
 
     return y_true_arr, y_score_arr
 
@@ -958,7 +981,11 @@ def _label_vector(y_true):
     values = [_plain_label(value) for value in values]
     if not all(isinstance(v, (str, bytes, numbers.Real)) for v in values):
         raise ValueError(_LABEL_KINDS)
-    if any(isinstance(v, float) and not math.isfinite(v) for v in values):
+    if any(
+        (isinstance(v, float) and not math.isfinite(v))
+        or (isinstance(v, np.floating) and not bool(np.isfinite(v)))
+        for v in values
+    ):
         raise ValueError("y_true should only contain finite values")
     typed = np.array(values)
     if typed.dtype.kind in "biufUS" and typed.tolist() != values:

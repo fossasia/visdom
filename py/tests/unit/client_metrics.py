@@ -28,6 +28,7 @@ Two conventions worth knowing before editing this file:
 import datetime
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 from unittest.mock import patch
 
 import numpy as np
@@ -134,6 +135,7 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
         np.array([np.timedelta64(1, "s"), np.timedelta64(2, "s"), np.timedelta64("NaT", "s")]),
         np.array([0, 1, None], dtype=object),
         np.array([0, 1, np.longdouble("inf")], dtype=object),
+        np.array([Fraction(0), 1, np.longdouble("inf")], dtype=object),
         np.array([Decimal("0"), Decimal("1"), Decimal("Infinity")], dtype=object),
         np.array([Decimal("0"), Decimal("1"), Decimal("-Infinity")], dtype=object),
         np.array([Decimal("0"), Decimal("1"), Decimal("NaN")], dtype=object),
@@ -210,6 +212,29 @@ def test_public_roc_and_pr_curve_reject_nan_with_strings_but_keep_literal_nan(tm
     # Literal "nan" string label remains valid.
     v.roc_curve(y_true=["spam", "ham", "nan"], y_score=scores, pos_label="spam")
     assert sent[-1]["data"][0]["y"] == [0.0, 1.0, 1.0, 1.0]
+
+    # Finite Decimal, complex, and large-int object labels remain valid with exact comparisons.
+    v.roc_curve(
+        y_true=np.array([Decimal("0"), Decimal("1")], dtype=object),
+        y_score=[0.1, 0.9],
+    )
+    assert sent[-1]["data"][0]["y"] == [0.0, 1.0, 1.0]
+
+    fps, tps = _binary_clf_curve(
+        np.array([1 + 0j, 0 + 0j]),
+        np.array([0.9, 0.1]),
+        pos_label=1 + 0j,
+    )
+    np.testing.assert_array_equal(tps, [1.0, 1.0])
+    np.testing.assert_array_equal(fps, [0.0, 1.0])
+
+    fpr, tpr = _compute_roc_curve(
+        np.array([2**53, 2**53 + 1], dtype=object),
+        np.array([0.9, 0.1]),
+        pos_label=float(2**53),
+    )
+    np.testing.assert_array_equal(fpr, [0.0, 0.0, 1.0])
+    np.testing.assert_array_equal(tpr, [0.0, 1.0, 1.0])
 
 
 def test_binary_clf_curve_omits_masked_entries():
