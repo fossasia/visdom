@@ -75,6 +75,19 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
         self.assertTrue(hashed, files)
 
 
+class TestRootBaseURL(VisdomHTTPTestCase):
+    app_kwargs = {"base_url": "/"}
+
+    def test_env_redirect_uses_a_single_leading_slash(self):
+        self.create_text_window(eid="a/b", content="root base URL")
+
+        response = self.fetch("/env/a%2Fb", follow_redirects=False)
+
+        self.assertEqual(response.code, 302)
+        self.assertEqual(response.headers["Location"], "/env/a_b")
+        self.assertEqual(self.fetch(response.headers["Location"]).code, 200)
+
+
 class TestErrorRoutes(VisdomHTTPTestCase):
     def test_non_numeric_status_is_rejected(self):
         self.assertEqual(self.fetch("/error/test_error_msg").code, 400)
