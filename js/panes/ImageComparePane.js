@@ -14,6 +14,13 @@ import Pane from './Pane';
 import { copyLatexToClipboard } from './utils/LatexExport';
 import { typesetMathJax } from './utils/mathjaxHelpers';
 
+const IMAGE_EXTENSIONS = { jpeg: 'jpg', jpg: 'jpg', png: 'png' };
+
+const imageExtension = (src) => {
+  const match = /^data:image\/([a-z]+)[;,]/i.exec(src || '');
+  return (match && IMAGE_EXTENSIONS[match[1].toLowerCase()]) || 'png';
+};
+
 var ImageComparePane = function (props) {
   const { content, title, id, contentID } = props;
   const containerRef = useRef();
@@ -37,7 +44,8 @@ var ImageComparePane = function (props) {
         let link = document.createElement('a');
 
         let filenameSuffix = content.length > 1 ? `_${index + 1}` : '';
-        link.download = `${title || 'visdom_compare'}${filenameSuffix}.jpg`;
+        let extension = imageExtension(img.src);
+        link.download = `${title || 'visdom_compare'}${filenameSuffix}.${extension}`;
 
         link.href = img.src;
         document.body.appendChild(link);

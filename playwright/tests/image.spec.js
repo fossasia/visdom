@@ -7,6 +7,7 @@
  *
  */
 
+const fs = require('fs');
 const { test, expect } = require('@playwright/test');
 const { runDemo, openEnv, closeEnvs } = require('../support/helpers');
 
@@ -396,10 +397,47 @@ test.describe('Image Pane', () => {
     await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
 
     const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
-    expect(filenames).toContain('Random!_1.jpg');
-    expect(filenames).toContain('Random!_2.jpg');
+    expect(filenames).toEqual(['Random!_1.png', 'Random!_2.png']);
     for (const dl of downloads) {
-      expect(await dl.path()).toBeTruthy();
+      const bytes = fs.readFileSync(await dl.path());
+      expect(bytes.subarray(0, 4).toString('hex')).toBe('89504e47');
+    }
+  });
+
+  test('Image Compare Mode: jpeg images download as jpg', async ({ page }) => {
+    const envA = `compare_jpeg_env_A_${Math.floor(Math.random() * 1e6)}`;
+    const envB = `compare_jpeg_env_B_${Math.floor(Math.random() * 1e6)}`;
+
+    await closeEnvs(page);
+
+    await runDemo(page, 'image_save_jpeg', { env: envA, open: false });
+    await runDemo(page, 'image_save_jpeg', { env: envB, open: false });
+
+    await openEnv(page, envA);
+    await openEnv(page, envB);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'Random image as jpg!' })
+      .first();
+
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    const downloads = [];
+    page.on('download', (dl) => downloads.push(dl));
+
+    await comparePane.locator("button[title='save']").click();
+
+    await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
+
+    const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
+    expect(filenames).toEqual([
+      'Random image as jpg!_1.jpg',
+      'Random image as jpg!_2.jpg',
+    ]);
+    for (const dl of downloads) {
+      const bytes = fs.readFileSync(await dl.path());
+      expect(bytes.subarray(0, 3).toString('hex')).toBe('ffd8ff');
     }
   });
 
@@ -488,6 +526,6 @@ test.describe('Image Pane', () => {
     await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
 
     const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
-    expect(filenames).toEqual(['CompareTest_1.jpg', 'CompareTest_2.jpg']);
+    expect(filenames).toEqual(['CompareTest_1.png', 'CompareTest_2.png']);
   });
 });
