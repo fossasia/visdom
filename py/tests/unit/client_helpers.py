@@ -372,6 +372,20 @@ def test_axisformat3d_drops_nticks_with_a_rejected_log_range(low):
     assert axis["nticks"] is None
 
 
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"ztickmin": 0, "ztickmax": 10, "ztickstep": 0},
+        {"ztickmin": "2024-01-01", "ztickmax": "2024-02-01", "ztickstep": "D1"},
+        {"ztype": "log", "ztickmin": 1, "ztickmax": 1000, "ztickstep": 0},
+    ],
+)
+def test_axisformat3d_drops_nticks_for_a_zero_step_or_date_bounds(opts):
+    axis = _axisformat3d("z", opts)
+    assert axis["nticks"] is None
+    assert axis["dtick"] == opts["ztickstep"]
+
+
 def test_axisformat3d_needs_bounds_before_it_uses_a_step():
     """Without a range there is nothing to divide, so nticks stays None."""
     assert _axisformat3d("z", {"zlabel": "d", "ztickstep": 2})["nticks"] is None

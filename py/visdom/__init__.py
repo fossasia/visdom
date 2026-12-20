@@ -421,7 +421,15 @@ def _axisformat3d(xyz, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xyz + i) is not None for i in fields):
         tick_range = _axis_range(xyz, opts)
-        has_step = tick_range is not None and opts.get(xyz + "tickstep") is not None
+        # No nticks for a zero step (Plotly's auto ticks) or for date bounds.
+        has_step = (
+            tick_range is not None
+            and bool(opts.get(xyz + "tickstep"))
+            and all(
+                isinstance(opts.get(xyz + i), numbers.Real)
+                for i in ("tickmin", "tickmax", "tickstep")
+            )
+        )
         label = opts.get(xyz + "label")
         return {
             "type": opts.get(xyz + "type"),
