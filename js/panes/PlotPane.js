@@ -206,8 +206,31 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
   const dpiToScale = (dpi) => (dpi ? dpi / 96 : 1);
   const PDF_CAPTURE_DPI = 300;
 
+  const downloadSvgDataUrl = (dataUrl, filename) => {
+    const commaIdx = dataUrl.indexOf(',');
+    const payload = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+    const svgText = dataUrl.includes(';base64,')
+      ? atob(payload)
+      : decodeURIComponent(payload);
+    const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+  };
+
   const handleExport = useCallback(
-    (format, dpi) => {
+    (format, dpi, options = {}) => {
+      const { silent = false, signal } = options;
+      const isAborted = () => Boolean(signal && signal.aborted);
+
+      if (isAborted()) {
+        return Promise.resolve({ ok: false, aborted: true });
+      }
       if (!plotlyRef.current) {
         return Promise.resolve({
           ok: false,
@@ -221,15 +244,21 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
           scale: dpiToScale(PDF_CAPTURE_DPI),
         })
           .then((dataUrl) => {
+            if (isAborted()) {
+              return { ok: false, aborted: true };
+            }
             downloadImageAsPdf(
               dataUrl,
               `${contentID || 'plot'}.pdf`,
-              PDF_CAPTURE_DPI
+              PDF_CAPTURE_DPI,
+              { silent, rethrow: silent }
             );
             return { ok: true };
           })
           .catch((err) => {
-            showToast('Failed to Export PDF', 'error', { duration: 4000 });
+            if (!silent) {
+              showToast('Failed to Export PDF', 'error', { duration: 4000 });
+            }
             // eslint-disable-next-line no-console
             console.error('PlotPane PDF export failed:', err);
             return { ok: false, error: err };
@@ -237,13 +266,14 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
       }
 
       if (format === 'svg') {
-        return Promise.resolve(
-          Plotly.downloadImage(plotlyRef.current, {
-            format: 'svg',
-            filename: contentID || 'plot',
+        return Plotly.toImage(plotlyRef.current, { format: 'svg' })
+          .then((dataUrl) => {
+            if (isAborted()) {
+              return { ok: false, aborted: true };
+            }
+            downloadSvgDataUrl(dataUrl, `${contentID || 'plot'}.svg`);
+            return { ok: true };
           })
-        )
-          .then(() => ({ ok: true }))
           .catch((err) => {
             // eslint-disable-next-line no-console
             console.error('PlotPane SVG export failed:', err);
@@ -257,6 +287,9 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
         scale: dpiToScale(dpiToEmbed),
       })
         .then((dataUrl) => {
+          if (isAborted()) {
+            return { ok: false, aborted: true };
+          }
           const filename = `${contentID || 'plot'}.${format}`;
           if (format === 'jpg') {
             downloadJpegWithDpi(dataUrl, filename, dpiToEmbed);
@@ -277,7 +310,7 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
   useImperativeHandle(
     ref,
     () => ({
-      exportPlot: handleExport,
+      exportPlot: (format, options) => handleExport(format, undefined, options),
     }),
     [handleExport]
   );

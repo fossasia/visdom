@@ -213,4 +213,85 @@ test.describe('Test Export All Plots', () => {
     expect(downloadedStems.sort()).toEqual([...visibleGraphIds].sort());
     expect(downloadedStems).not.toContain(hiddenGraphIds[0]);
   });
+
+  test('PDF bulk export failure shows only summary toast without duplicate error toasts', async ({
+    page,
+  }) => {
+    const env = `export_pdf_fail_${Math.floor(Math.random() * 1e6)}`;
+    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot_a"'] });
+    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot_b"'] });
+    await expect(page.locator('.layout .window-plot')).toHaveCount(2);
+
+    await page.evaluate(() => {
+      window.Plotly.toImage = () =>
+        Promise.reject(new Error('Simulated Plotly failure'));
+    });
+
+    await page.locator(EXPORT_ALL_PLOTS_BUTTON).click();
+    await page.getByRole('link', { name: 'Export all as PDF' }).click();
+
+    const toasts = page.locator('.visdom-toast');
+    await expect(toasts).toHaveCount(1);
+    await expect(toasts.first()).toContainText('Failed to export plots.');
+  });
+
+  test('timed-out export does not trigger a late download after resolving', async ({
+    page,
+  }) => {
+    const env = `export_timeout_${Math.floor(Math.random() * 1e6)}`;
+    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot_a"'] });
+    await runDemo(page, 'plot_line_basic', { env, args: ['"line_plot_b"'] });
+    await expect(page.locator('.layout .window-plot')).toHaveCount(2);
+
+    await page.evaluate(() => {
+      window.__exportedDownloads = [];
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag, ...rest) => {
+        const el = origCreate(tag, ...rest);
+        if (tag.toLowerCase() === 'a') {
+          const origClick = el.click.bind(el);
+          el.click = () => {
+            if (el.download) {
+              window.__exportedDownloads.push(el.download);
+            }
+            return origClick();
+          };
+        }
+        return el;
+      };
+
+      const origSetTimeout = window.setTimeout.bind(window);
+      window.setTimeout = (fn, delay, ...args) => {
+        const effectiveDelay = delay === 15000 ? 50 : delay;
+        return origSetTimeout(fn, effectiveDelay, ...args);
+      };
+
+      const origToImage = window.Plotly.toImage.bind(window.Plotly);
+      let callCount = 0;
+      window.Plotly.toImage = (...args) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            origSetTimeout(() => {
+              resolve(origToImage(...args));
+            }, 300);
+          });
+        }
+        return origToImage(...args);
+      };
+    });
+
+    await page.locator(EXPORT_ALL_PLOTS_BUTTON).click();
+    await page.getByRole('link', { name: 'Export all as PNG' }).click();
+
+    const toast = page.locator('.visdom-toast');
+    await expect(toast).toBeVisible();
+    await expect(toast).toContainText(
+      'Triggered PNG export for 1 of 2 plots (1 failed).'
+    );
+
+    await page.waitForTimeout(400);
+    const downloads = await page.evaluate(() => window.__exportedDownloads);
+    expect(downloads).toHaveLength(1);
+  });
 });

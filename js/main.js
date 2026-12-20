@@ -112,6 +112,10 @@ const PaneWrapper = React.memo(
     registerPlotRef,
   }) {
     const { width, height, ref } = useResizeDetector();
+    const plotRef = useCallback(
+      (el) => registerPlotRef(pane.id, el),
+      [pane.id, registerPlotRef]
+    );
 
     const finalWidth =
       width !== undefined && width > 0 ? width - 2 : defaultWidth;
@@ -123,9 +127,7 @@ const PaneWrapper = React.memo(
       <div ref={ref} style={{ width: '100%', height: '100%' }}>
         <Comp
           key={pane.id}
-          ref={
-            Comp === PlotPane ? (el) => registerPlotRef(pane.id, el) : undefined
-          }
+          ref={Comp === PlotPane ? plotRef : undefined}
           {...pane}
           envID={envID}
           onClose={onClose}
@@ -1219,16 +1221,22 @@ const App = () => {
 
     setIsExportingPlots(true);
     const EXPORT_TIMEOUT_MS = 15000;
-    const runWithTimeout = (promise) => {
+    const runWithTimeout = (exporter) => {
+      const controller = new AbortController();
       let timerId;
       const timeoutPromise = new Promise((resolve) => {
-        timerId = setTimeout(
-          () => resolve({ ok: false, timedOut: true }),
-          EXPORT_TIMEOUT_MS
-        );
+        timerId = setTimeout(() => {
+          controller.abort();
+          resolve({ ok: false, timedOut: true });
+        }, EXPORT_TIMEOUT_MS);
       });
       return Promise.race([
-        Promise.resolve(promise).catch((err) => ({ ok: false, error: err })),
+        Promise.resolve(
+          exporter.exportPlot(format, {
+            silent: true,
+            signal: controller.signal,
+          })
+        ).catch((err) => ({ ok: false, error: err })),
         timeoutPromise,
       ]).finally(() => clearTimeout(timerId));
     };
@@ -1237,7 +1245,7 @@ const App = () => {
       let succeeded = 0;
       let failed = 0;
       for (let i = 0; i < exporters.length; i++) {
-        const result = await runWithTimeout(exporters[i].exportPlot(format));
+        const result = await runWithTimeout(exporters[i]);
         if (result && result.ok) {
           succeeded += 1;
         } else {
