@@ -166,9 +166,7 @@ class TestPagesCarryTheWorkspace(WorkspaceRoutingCase):
         )
 
         self.assertEqual(response.code, 302)
-        self.assertEqual(
-            response.headers["Location"], "/vis/w/alpha/env/a_b?view=1"
-        )
+        self.assertEqual(response.headers["Location"], "/vis/w/alpha/env/a_b?view=1")
         self.assertEqual(self.fetch("/env/a_b?view=1", headers=headers).code, 200)
 
     def test_pages_without_a_workspace_leave_the_badge_out(self):
