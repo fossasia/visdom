@@ -3068,27 +3068,28 @@ class Visdom(object):
                     return
 
                 selected_positions = {}
-                supplied_points = event.get("selectedPoints")
-                if isinstance(supplied_points, (list, tuple)):
-                    for point in supplied_points:
-                        if not isinstance(point, dict):
-                            continue
+                if len(selection) == 1:
+                    supplied_points = event.get("selectedPoints")
+                    if isinstance(supplied_points, (list, tuple)):
+                        for point in supplied_points:
+                            if not isinstance(point, dict):
+                                continue
 
-                        idx = point.get("idx")
-                        if (
-                            isinstance(idx, (bool, np.bool_))
-                            or not isinstance(idx, (int, np.integer))
-                            or idx not in selection
-                        ):
-                            continue
+                            idx = point.get("idx")
+                            if (
+                                isinstance(idx, (bool, np.bool_))
+                                or not isinstance(idx, (int, np.integer))
+                                or idx != selection[0]
+                            ):
+                                continue
 
-                        try:
-                            position = np.asarray(point.get("position"), dtype=float)
-                        except (TypeError, ValueError):
-                            continue
+                            try:
+                                position = np.asarray(point.get("position"), dtype=float)
+                            except (TypeError, ValueError):
+                                continue
 
-                        if position.shape == (2,) and np.all(np.isfinite(position)):
-                            selected_positions[idx] = position.tolist()
+                            if position.shape == (2,) and np.all(np.isfinite(position)):
+                                selected_positions[idx] = position.tolist()
 
                 if len(selection) >= 2:
                     try:

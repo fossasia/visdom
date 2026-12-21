@@ -299,7 +299,7 @@ class EmbeddingsPane extends React.Component {
 }
 
 class Scene extends React.Component {
-  state = { detailsLoading: false };
+  state = { detailsLoading: false, selectionError: null };
 
   constructor(props) {
     super(props);
@@ -316,7 +316,8 @@ class Scene extends React.Component {
       Math.round(nextProps.width) !== Math.round(this.props.width) ||
       nextProps.interactive !== this.props.interactive ||
       nextState.detailsLoading !== this.state.detailsLoading ||
-      nextState.selectMode !== this.state.selectMode
+      nextState.selectMode !== this.state.selectMode ||
+      nextState.selectionError !== this.state.selectionError
     );
   }
 
@@ -540,6 +541,7 @@ class Scene extends React.Component {
   }
 
   componentWillUnmount() {
+    clearTimeout(this._errTimer);
     this.disposeScene();
   }
 
@@ -632,6 +634,19 @@ class Scene extends React.Component {
   hideTooltip() {
     this.setState({ hovered: null });
   }
+
+  handleTooFew = (count) => {
+    this.setState({
+      selectionError: `Only ${count} point${
+        count === 1 ? '' : 's'
+      } selected; at least ${MIN_SELECTION} are needed to drill down.`,
+    });
+    clearTimeout(this._errTimer);
+    this._errTimer = setTimeout(
+      () => this.setState({ selectionError: null }),
+      3000
+    );
+  };
 
 
   sortIntersectsByDistanceToRay(intersects) {
@@ -793,6 +808,19 @@ class Scene extends React.Component {
               embeddings on
             </span>
           ) : null}
+          {this.state.selectionError ? (
+            <span
+              style={{
+                backgroundColor: 'rgba(255, 255, 255, 0.9)',
+                color: '#c00',
+                padding: 2,
+                marginLeft: 6,
+                userSelect: 'none',
+              }}
+            >
+              {this.state.selectionError}
+            </span>
+          ) : null}
         </span>
         {this.state.hovered && (
           <div
@@ -827,6 +855,7 @@ class Scene extends React.Component {
             points={this.props.content.data}
             camera={this.camera}
             onRegionSelection={this.props.onRegionSelection}
+            onTooFew={this.handleTooFew}
           />
         )}
         <div
@@ -873,8 +902,13 @@ class LassoSelection extends React.Component {
         const selected = points.filter((point) =>
           polygonContains(polygon, point.test)
         );
-        if (selected.length === 0 ||
-            (selected.length > 1 && selected.length < MIN_SELECTION)) {
+        if (selected.length === 0) {
+          lassoInstance.reset();
+          return;
+        }
+
+        if (selected.length > 1 && selected.length < MIN_SELECTION) {
+          this.props.onTooFew(selected.length);
           lassoInstance.reset();
           return;
         }
