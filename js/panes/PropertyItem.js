@@ -15,10 +15,11 @@ const LATEX_PATTERN = /\$[^$]+\$|\\\([^)]+\\\)/;
 
 // What a number field accepts while it is being typed: a sign, a decimal
 // point and an exponent may each still be waiting for their digits.
-const NUMBER_PARTIAL = /^[-+]?[0-9]*\.?[0-9]*([eE][-+]?[0-9]*)?$/;
+const NUMBER_PARTIAL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]*)?([eE][-+]?[0-9]*)?$/;
 // What a number field submits: a complete signed decimal, in a form that
 // Python's float() also parses.
-const NUMBER_FULL = /^[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?$/;
+// Fraction digits only follow a point, so a long digit run cannot backtrack.
+const NUMBER_FULL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?$/;
 
 function EditablePropertyText(props) {
   const { value, validateHandler, submitHandler, blurStopPropagation } = props;
