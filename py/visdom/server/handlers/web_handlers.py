@@ -262,6 +262,19 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
                 return False
+            for key in ("error_x", "error_y", "error_z"):
+                incoming = new_trace.get(key)
+                if not isinstance(incoming, dict):
+                    continue
+                existing = target.get(key)
+                for prop in ("array", "arrayminus"):
+                    if isinstance(incoming.get(prop), list) and (
+                        not isinstance(existing, dict)
+                        or not isinstance(existing.get(prop), list)
+                    ):
+                        # Creating error containers/arrays needs parent add ops
+                        # from the general path, as with new marker properties.
+                        return False
         return True
 
     @staticmethod
@@ -669,6 +682,7 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -694,6 +708,39 @@ class UpdateHandler(BaseHandler):
                 # extends a list in place, and still rebinds anything else
                 # exactly as the concatenation did.
                 series += new_trace[axis]
+
+            if append:
+                for key in ("error_x", "error_y", "error_z"):
+                    incoming = new_trace.get(key)
+                    if not isinstance(incoming, dict):
+                        continue
+                    for prop in ("array", "arrayminus"):
+                        values = incoming.get(prop)
+                        if not isinstance(values, list):
+                            continue
+                        errors = pdata[idx].get(key)
+                        if not isinstance(errors, dict):
+                            errors = pdata[idx][key] = {
+                                k: v
+                                for k, v in incoming.items()
+                                if k not in ("array", "arrayminus")
+                            }
+                        if not isinstance(errors.get(prop), list):
+                            errors[prop] = []
+                        series = errors[prop]
+                        # Missing earlier errors must not shift this batch's
+                        # values onto points from before the append. Ignore
+                        # excess values so they cannot shift a later batch.
+                        additions = [None] * max(
+                            0, previous_points - len(series)
+                        ) + values[: len(new_trace["x"])]
+                        if record_ops is not None:
+                            path = f"/content/data/{idx}/{key}/{prop}"
+                            record_ops.extend(
+                                {"op": "add", "path": f"{path}/{at}", "value": value}
+                                for at, value in enumerate(additions, len(series))
+                            )
+                        series.extend(additions)
 
             # handle marker properties
             if "marker" not in new_trace:

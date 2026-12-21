@@ -34,6 +34,19 @@ def read_json_file(path, default=UNREADABLE_JSON):
         return default
 
 
+class EnvSaveError(OSError):
+    def __init__(self, written, failed):
+        self.written = list(written)
+        self.failed = dict(failed)
+        super().__init__(
+            "Could not save environments: %s"
+            % "; ".join(
+                "%r (%s: %s)" % (eid, type(error).__name__, error)
+                for eid, error in self.failed.items()
+            )
+        )
+
+
 class DataStore(ABC):
     """Interface for persisting Visdom environments.
 
