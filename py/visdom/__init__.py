@@ -5621,7 +5621,8 @@ class Visdom(object):
         """
         This function draws a mesh plot from a set of vertices defined in an
         `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or
-        `Mx3` matrix `Y`.
+        `Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two
+        vertices; without `Y`, the vertices outline one filled polygon.
 
         The following `opts` are supported:
 
@@ -5646,19 +5647,40 @@ class Visdom(object):
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
 
-        data = [
-            {
+        if is3d:
+            trace = {
                 "x": X[:, 0].tolist(),
                 "y": X[:, 1].tolist(),
-                "z": X[:, 2].tolist() if is3d else None,
+                "z": X[:, 2].tolist(),
                 "i": Y[:, 0].tolist() if ispoly else None,
                 "j": Y[:, 1].tolist() if ispoly else None,
-                "k": Y[:, 2].tolist() if is3d and ispoly else None,
+                "k": Y[:, 2].tolist() if ispoly else None,
                 "color": opts.get("color"),
-                "opacity": opts.get("opacity"),
-                "type": "mesh3d" if is3d else "mesh",
+                "type": "mesh3d",
             }
-        ]
+        elif ispoly:
+            # Plotly has no 2D mesh trace, so each row of Y is drawn as an edge.
+            edges = Y.astype(int)
+            assert np.all((edges >= 0) & (edges < len(X))), "Y indexes a missing vertex"
+            x, y = [], []
+            for a, b in edges.tolist():
+                x += [X[a, 0].item(), X[b, 0].item(), None]
+                y += [X[a, 1].item(), X[b, 1].item(), None]
+            trace = {"x": x, "y": y, "type": "scatter", "mode": "lines"}
+        else:
+            trace = {
+                "x": X[:, 0].tolist() + X[:1, 0].tolist(),
+                "y": X[:, 1].tolist() + X[:1, 1].tolist(),
+                "type": "scatter",
+                "mode": "lines",
+                "fill": "toself",
+            }
+        if not is3d and opts.get("color") is not None:
+            trace["line"] = {"color": opts["color"]}
+            if not ispoly:
+                trace["fillcolor"] = opts["color"]
+        trace["opacity"] = opts.get("opacity")
+        data = [trace]
         return self._send(
             {
                 "data": data,
