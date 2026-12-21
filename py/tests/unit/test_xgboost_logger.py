@@ -113,7 +113,28 @@ class TestAfterIteration(unittest.TestCase):
         with patch.object(self.viz, "line", side_effect=RuntimeError("boom")):
             with self.assertWarns(UserWarning):
                 self.logger.after_iteration(None, 0, {"train": {"rmse": [0.5]}})
+    def test_failed_window_creation_is_not_cached(self):
+        with patch.object(self.viz, "line", return_value=False):
+            self.logger.after_iteration(
+                None, 0, {"train": {"rmse": [0.5]}}
+            )
 
+        self.assertNotIn("rmse", self.logger._wins)
+
+    def test_window_creation_recovers_after_failure(self):
+        with patch.object(
+            self.viz, "line", side_effect=[False, "recovered_win"]
+        ) as line_mock:
+            self.logger.after_iteration(
+                None, 0, {"train": {"rmse": [0.5]}}
+            )
+            self.logger.after_iteration(
+                None, 1, {"train": {"rmse": [0.4]}}
+            )
+
+        self.assertEqual(self.logger._wins["rmse"], "recovered_win")
+        self.assertEqual(line_mock.call_count, 2)
+        self.assertNotIn("win", line_mock.call_args.kwargs)
 
 class TestAfterTraining(unittest.TestCase):
     def setUp(self):
@@ -144,6 +165,26 @@ class TestAfterTraining(unittest.TestCase):
         model = Mock(best_iteration=None, best_score=None)
         result = self.logger.after_training(model)
         self.assertIs(result, model)
+
+    def test_failed_summary_window_creation_is_not_cached(self):
+        model = Mock(best_iteration=7, best_score=0.123)
+
+        with patch.object(self.viz, "text", return_value=False):
+            self.logger.after_training(model)
+
+        self.assertNotIn("__summary__", self.logger._wins)
+
+    def test_summary_window_creation_recovers_after_failure(self):
+        model = Mock(best_iteration=7, best_score=0.123)
+
+        with patch.object(
+            self.viz, "text", side_effect=[False, "recovered_win"]
+        ) as text_mock:
+            self.logger.after_training(model)
+            self.logger.after_training(model)
+
+        self.assertEqual(self.logger._wins["__summary__"], "recovered_win")
+        self.assertEqual(text_mock.call_count, 2)
 
 
 class TestAutolog(unittest.TestCase):
