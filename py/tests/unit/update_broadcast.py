@@ -1407,6 +1407,26 @@ def test_first_labels_keep_the_mode_a_layout_template_gives(
     assert pane["content"]["data"][1]["mode"] == expected
 
 
+@pytest.mark.parametrize(
+    "own, expected",
+    [
+        # an explicit empty stackgroup is not stacked, so markers stay
+        ("", "lines+markers+text"),
+        (None, "lines+text"),
+    ],
+)
+def test_first_labels_take_a_template_stackgroup_only_when_missing(own, expected):
+    pane = plot_pane(n_points=2)
+    trace = pane["content"]["data"][0]
+    trace.pop("mode", None)
+    trace["stackgroup"] = own
+    pane["content"]["layout"]["template"] = {"data": {"scatter": [{"stackgroup": "g"}]}}
+    args = labelled_args(text=["c", "d"], append=False)
+    args["data"][0]["mode"] = "markers+text"
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == expected
+
+
 def test_labels_hidden_by_the_mode_stay_hidden_on_a_later_append():
     pane = labelled_pane(text=["a", "b"])
     pane["content"]["data"][0]["mode"] = "markers"

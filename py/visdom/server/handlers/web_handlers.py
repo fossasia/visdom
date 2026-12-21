@@ -204,7 +204,10 @@ class UpdateHandler(BaseHandler):
         if trace.get("type", "scatter") not in ("scatter", "scattergl"):
             return None
         # Plotly's scatter defaults: markers too while the trace is short.
-        stacked = trace.get("stackgroup") or template.get("stackgroup")
+        # As in Plotly, the template fills in only a missing value, not "".
+        stacked = trace.get("stackgroup")
+        if stacked is None:
+            stacked = template.get("stackgroup")
         if stacked or UpdateHandler.point_count(trace) >= 20:
             return "lines"
         return "lines+markers"
