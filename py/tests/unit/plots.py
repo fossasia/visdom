@@ -14,6 +14,7 @@ payload, and on ``offline_client`` where only the input validation is under
 test. Neither opens a socket or reaches a server.
 """
 
+import decimal
 import math
 import unittest
 from unittest.mock import patch
@@ -1630,6 +1631,55 @@ def test_confusion_matrix_median_order_sorts_counts_as_plotly_does(capture_send)
     )
     notes = sent["payload"]["layout"]["annotations"]
     assert [note["x"] for note in notes[:3]] == [1, 2, 0]
+
+
+def test_confusion_matrix_median_counts_the_empty_categories_across(capture_send):
+    """Plotly pads each row with the x categories that have no cell, Z here."""
+    cm = np.array([[4, 4], [1, 6]])
+    axes = {
+        "xaxis": {"categoryarray": ["Z", "A", "B"]},
+        "yaxis": {"categoryorder": "median ascending"},
+    }
+    opts = {"layoutopts": {"plotly": axes}}
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=cm, labels=["A", "B"], opts=opts)
+    )
+    notes = sent["payload"]["layout"]["annotations"]
+    assert [note["y"] for note in notes[::2]] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "order, expected", [("ascending", [1, 0]), ("descending", [0, 1])]
+)
+def test_confusion_matrix_sorts_categories_as_javascript_does(
+    capture_send, order, expected
+):
+    """JavaScript puts the emoji, a UTF-16 surrogate pair, before the full-width A."""
+    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryorder": "category " + order}}}}
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            cm=np.eye(2), labels=["\uff21", "\U0001f600"], opts=opts
+        )
+    )
+    notes = sent["payload"]["layout"]["annotations"]
+    assert [note["x"] for note in notes[:2]] == expected
+
+
+def test_confusion_matrix_names_numeric_array_entries_as_javascript_does(
+    capture_send,
+):
+    opts = {"layoutopts": {"plotly": {"xaxis": {"categoryarray": [2e-7, 1e-7]}}}}
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=np.eye(2), labels=["1e-7", "2e-7"], opts=opts)
+    )
+    notes = sent["payload"]["layout"]["annotations"]
+    assert [note["x"] for note in notes[:2]] == [1, 0]
+
+
+def test_numbers_are_written_the_same_under_a_low_decimal_precision():
+    with decimal.localcontext(prec=1):
+        assert visdom._js_number_string(14) == "14"
+        assert visdom._js_number_string(1.25e-7) == "1.25e-7"
 
 
 @pytest.mark.parametrize(
