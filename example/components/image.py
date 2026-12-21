@@ -29,6 +29,15 @@ def image_compare_basic(viz, env, args):
     )
 
 
+# compare a png in one env with a jpeg in another
+def image_compare_mixed_formats(viz, env, args):
+    img = np.random.rand(3, 64, 64)
+    viz.image(img, env=env, opts={"title": "CompareMixed"})
+    viz.image(
+        img, env=env + "_compare", opts={"title": "CompareMixed", "jpgquality": 50}
+    )
+
+
 # image demo
 def image_basic(viz, env, args):
     img_callback_win = viz.image(

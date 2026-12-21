@@ -14,19 +14,20 @@ import Pane from './Pane';
 import { copyLatexToClipboard } from './utils/LatexExport';
 import { typesetMathJax } from './utils/mathjaxHelpers';
 
-const IMAGE_EXTENSIONS = {
-  jpeg: 'jpg',
-  'svg+xml': 'svg',
-  'x-icon': 'ico',
-  'vnd.microsoft.icon': 'ico',
-  'x-ms-bmp': 'bmp',
-};
+// A Map, so a subtype like "constructor" is not read off Object.prototype.
+const IMAGE_EXTENSIONS = new Map([
+  ['jpeg', 'jpg'],
+  ['svg+xml', 'svg'],
+  ['x-icon', 'ico'],
+  ['vnd.microsoft.icon', 'ico'],
+  ['x-ms-bmp', 'bmp'],
+]);
 
 const imageExtension = (src) => {
   const match = /^data:image\/([a-z0-9.+-]+)[;,]/i.exec(src || '');
   if (!match) return 'png';
   const subtype = match[1].toLowerCase();
-  return IMAGE_EXTENSIONS[subtype] || subtype;
+  return IMAGE_EXTENSIONS.get(subtype) || subtype;
 };
 
 var ImageComparePane = function (props) {
