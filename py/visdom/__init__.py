@@ -1304,6 +1304,212 @@ def _compute_confusion_matrix(y_true, y_pred, labels):
     return cm
 
 
+_CLASS_KINDS = "{} should hold only numbers or only strings, with no missing values"
+_REPORT_HEADERS = ["class", "precision", "recall", "f1-score", "support"]
+_MAX_REPORT_DIGITS = 17  # a double has ~17 significant digits
+
+
+def _class_kind(value):
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, bytes):
+        return "bytes"
+    if isinstance(value, numbers.Real) and not _is_missing(value):
+        if isinstance(value, numbers.Integral) or math.isfinite(value):
+            return "number"
+    return None
+
+
+def _not_whole(value):
+    return not isinstance(value, numbers.Integral) and value != math.floor(value)
+
+
+def _class_vector(values, name):
+    """Return labels as a 1-D array and their kind. Numbers must be whole."""
+    if isinstance(values, (list, tuple)):
+        values = np.array(values, dtype=object)
+    values = _to_numpy(values)
+    if np.ma.is_masked(values):
+        raise ValueError(_CLASS_KINDS.format(name))
+    values = _squeeze_vector(values)
+    if values.ndim != 1:
+        raise ValueError("{} should have 1 dim".format(name))
+    kind = values.dtype.kind
+    if kind in "US":
+        return values, "str" if kind == "U" else "bytes"
+    if kind in "biu":
+        return values, "number"
+    if kind == "f":
+        if not np.all(np.isfinite(values)):
+            raise ValueError(_CLASS_KINDS.format(name))
+        fraction = values[values != np.floor(values)]
+    elif kind == "O":
+        items = [_plain_label(v) for v in values.tolist()]
+        kinds = {_class_kind(v) for v in items}
+        if None in kinds or len(kinds) > 1:
+            raise ValueError(_CLASS_KINDS.format(name))
+        values = np.empty(len(items), dtype=object)
+        values[:] = items
+        if kinds != {"number"}:
+            return values, kinds.pop() if kinds else "number"
+        fraction = [v for v in items if _not_whole(v)]
+    else:
+        raise ValueError(_CLASS_KINDS.format(name))  # complex, datetime, ...
+    if len(fraction):
+        raise ValueError(
+            "{} should hold class labels, not scores: {!s} is not a whole "
+            "number".format(name, fraction[0])
+        )
+    return values, "number"
+
+
+def _distinct_classes(values):
+    if values.dtype == object:
+        return set(values.tolist())
+    return set(np.unique(values).tolist())
+
+
+def _class_indices(values, index):
+    """Index of each value in ``index``, -1 if absent."""
+    # Python values, so 2**53 + 1 never matches 2**53.0 as numpy would.
+    if values.dtype == object:
+        return np.fromiter(
+            (index.get(v, -1) for v in values.tolist()),
+            dtype=np.intp,
+            count=values.shape[0],
+        )
+    uniq, inverse = np.unique(values, return_inverse=True)
+    lookup = np.fromiter(
+        (index.get(v, -1) for v in uniq.tolist()),
+        dtype=np.intp,
+        count=uniq.shape[0],
+    )
+    return lookup[inverse.ravel()]
+
+
+def _number_width(values):
+    """0 for bools, 1 for ints, 2 for floats."""
+    if values.dtype != object:
+        return {"b": 0, "f": 2}.get(values.dtype.kind, 1)
+    width = 0
+    for value in values.tolist():
+        if isinstance(value, bool):
+            continue
+        if not isinstance(value, numbers.Integral):
+            return 2
+        width = 1
+    return width
+
+
+def _class_name(label, width=None):
+    if isinstance(label, bytes):
+        return label.decode("utf-8", errors="replace")
+    if width == 2 and float(label) == label:
+        return str(float(label) + 0.0)  # -0.0 as 0.0
+    if width is not None and width >= 1:
+        return str(int(label))
+    return str(label)
+
+
+def _few(names, limit=5):
+    shown = ", ".join(names[:limit])
+    if len(names) > limit:
+        shown += " and {} more".format(len(names) - limit)
+    return shown
+
+
+def _prf(tp, pred_sum, true_sum):
+    """Precision, recall and F1; 0.0 where undefined, as in sklearn."""
+    tp, pred_sum, true_sum = (
+        np.asarray(a, dtype=float) for a in (tp, pred_sum, true_sum)
+    )
+    zeros = np.zeros_like(tp)
+    precision = np.divide(tp, pred_sum, out=zeros.copy(), where=pred_sum > 0)
+    recall = np.divide(tp, true_sum, out=zeros.copy(), where=true_sum > 0)
+    both = pred_sum + true_sum
+    f1 = np.divide(2 * tp, both, out=zeros.copy(), where=both > 0)
+    return precision, recall, f1
+
+
+def _compute_classification_report(y_true, y_pred, labels=None, target_names=None):
+    """Rows and averages of ``sklearn.metrics.classification_report``."""
+    y_true, true_kind = _class_vector(y_true, "y_true")
+    y_pred, pred_kind = _class_vector(y_pred, "y_pred")
+    if y_true.shape[0] != y_pred.shape[0]:
+        raise ValueError("y_true and y_pred should have the same length")
+    if y_true.shape[0] == 0:
+        raise ValueError("y_true and y_pred should be non-empty")
+    if true_kind != pred_kind:
+        raise ValueError("y_true and y_pred should hold labels of the same kind")
+
+    seen = _distinct_classes(y_true) | _distinct_classes(y_pred)
+    width = None
+    if labels is None:
+        labels = sorted(seen)
+        covers_all = True
+        if true_kind == "number":
+            width = max(_number_width(y_true), _number_width(y_pred))
+    else:
+        labels, labels_kind = _class_vector(labels, "labels")
+        labels = [_plain_label(v) for v in labels.tolist()]
+        if not labels:
+            raise ValueError("labels should be non-empty")
+        if labels_kind != true_kind:
+            raise ValueError("labels should be the same kind as y_true and y_pred")
+        if len(set(labels)) != len(labels):
+            raise ValueError("labels should be unique")
+        covers_all = seen <= set(labels)
+
+    if target_names is None:
+        names = [_class_name(label, width) for label in labels]
+    else:
+        target_names = np.asarray(_to_numpy(target_names), dtype=object)
+        if target_names.ndim != 1:
+            raise ValueError("target_names should be a list of names")
+        names = [_class_name(_plain_label(n)) for n in target_names.tolist()]
+        if len(names) != len(labels):
+            raise ValueError(
+                "target_names should have one name per label ({} labels, {} "
+                "names)".format(len(labels), len(names))
+            )
+
+    index = {label: i for i, label in enumerate(labels)}
+    true_idx = _class_indices(y_true, index)
+    pred_idx = _class_indices(y_pred, index)
+    n = len(labels)
+    true_sum = np.bincount(true_idx[true_idx >= 0], minlength=n)
+    pred_sum = np.bincount(pred_idx[pred_idx >= 0], minlength=n)
+    tp = np.bincount(true_idx[(true_idx == pred_idx) & (true_idx >= 0)], minlength=n)
+
+    for what, missing, empty in (
+        ("precision", "no predicted samples", pred_sum == 0),
+        ("recall", "no true samples", true_sum == 0),
+    ):
+        if empty.any():
+            warnings.warn(
+                "{} is 0.0 for labels with {}: {}".format(
+                    what, missing, _few([names[i] for i in np.flatnonzero(empty)])
+                ),
+                UserWarning,
+                stacklevel=3,
+            )
+
+    stats = np.vstack(_prf(tp, pred_sum, true_sum))
+    total = int(true_sum.sum())
+    micro = np.vstack(_prf([tp.sum()], [pred_sum.sum()], [total]))[:, 0]
+    weighted = np.average(stats, axis=1, weights=true_sum) if total else np.zeros(3)
+    rows = [
+        (name, *values, support)
+        for name, values, support in zip(names, stats.T.tolist(), true_sum.tolist())
+    ]
+    averages = [
+        ("accuracy" if covers_all else "micro avg", *micro.tolist(), total),
+        ("macro avg", *stats.mean(axis=1).tolist(), total),
+        ("weighted avg", *weighted.tolist(), total),
+    ]
+    return rows, averages
+
+
 def _normalize_title_strings(layout):
     """Recursively wrap any plain-string 'title' value as {'text': ...}.
 
@@ -4949,6 +5155,58 @@ class Visdom(object):
             data_to_send["updateDir"] = update
             endpoint = "update"
         return self._send(data_to_send, endpoint=endpoint)
+
+    def classification_report(
+        self,
+        y_true,
+        y_pred,
+        labels=None,
+        target_names=None,
+        digits=2,
+        win=None,
+        env=None,
+        opts=None,
+    ):
+        """
+        Show per-class precision, recall, F1 and support in a table pane,
+        with the same numbers as `sklearn.metrics.classification_report`.
+
+        `y_true` and `y_pred` are 1-D class labels (numbers or strings).
+        `labels` picks and orders the classes, `target_names` renames them
+        and `digits` (0 to 17) sets the decimals shown.
+
+        The following `opts` are supported:
+
+        - `opts.title`    : window title (`string`; default = `Classification Report`)
+        - `opts.editable` : let viewers edit the cells (`bool`; default = `False`)
+        - `opts.width`, `opts.height` : pane size in pixels (default: fits
+          the table, up to 600 pixels high)
+        """
+        if isinstance(digits, bool) or not isinstance(digits, (int, np.integer)):
+            raise ValueError("digits should be an integer")
+        if not 0 <= digits <= _MAX_REPORT_DIGITS:
+            raise ValueError("digits should be from 0 to {}".format(_MAX_REPORT_DIGITS))
+        rows, averages = _compute_classification_report(
+            y_true, y_pred, labels=labels, target_names=target_names
+        )
+
+        def row(name, precision, recall, f1, support):
+            scores = (precision, recall, f1)
+            return [name, *("{:.{}f}".format(v, int(digits)) for v in scores), support]
+
+        table = [row(*r) for r in rows + averages]
+        if averages[0][0] == "accuracy":
+            table[len(rows)][1:3] = ["", ""]  # as sklearn prints it
+
+        opts = {} if opts is None else dict(opts)
+        opts.setdefault("title", "Classification Report")
+        opts.setdefault("editable", False)
+        # Fits 5 columns of 120px and rows of 28px.
+        opts.setdefault("width", 620)
+        opts.setdefault("height", min(60 + 28 * len(table), 600))
+        return self.table(
+            table, headers=list(_REPORT_HEADERS), win=win, env=env, opts=opts
+        )
 
     @pytorch_wrap
     def bar(self, X, Y=None, win=None, env=None, opts=None):

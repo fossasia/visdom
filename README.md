@@ -382,6 +382,7 @@ The following API is currently supported:
 - [`vis.stem`](#visstem)     : stem plots
 - [`vis.heatmap`](#visheatmap)  : heatmap plots
 - [`vis.confusion_matrix`](#visconfusion_matrix)  : confusion matrix plots
+- [`vis.classification_report`](#visclassification_report)  : per-class precision, recall and F1 tables
 - [`vis.bar`](#visbar)  : bar graphs
 - [`vis.histogram`](#vishistogram) : histograms
 - [`vis.histogram2d`](#vishistogram2d) : 2D histograms (density maps)
@@ -1352,6 +1353,34 @@ The following `opts` are supported:
 - `opts.showCounts`  : show raw counts in cells (`bool`; default = `True`)
 - `opts.showPercent` : show percentages in cells (`bool`; default = `True` when normalized, `False` otherwise)
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout.
+
+#### vis.classification_report
+This function shows per-class precision, recall, F1 and support in a table
+pane, from class labels `y_true` and `y_pred`. The numbers match
+`sklearn.metrics.classification_report`: one row per class, then `accuracy`,
+`macro avg` and `weighted avg`. When `labels` leaves out a class that appears
+in the data, `accuracy` becomes `micro avg`, as in sklearn. A value with a
+zero denominator is 0.0, and a warning names its classes.
+
+`y_true` and `y_pred` are 1-D, or `(n, 1)` columns, of class labels: numbers
+or strings, with no missing values. Numbers must be whole, so passing scores
+by mistake raises an error. `labels` picks and orders the classes (default:
+every class seen, sorted), and `target_names` gives a display name per label.
+`digits` (0 to 17, default 2) is the number of decimals shown. Calling it
+again with the same `win` replaces the table.
+
+```python
+vis.classification_report(y_true, y_pred, win="report")
+vis.classification_report(
+    [0, 2, 1, 2], [0, 1, 1, 2], target_names=["cat", "dog", "bird"], digits=3
+)
+```
+
+The following `opts` are supported:
+
+- `opts.title`    : window title (`string`; default = `Classification Report`)
+- `opts.editable` : let viewers edit the cells (`bool`; default = `False`)
+- `opts.width`, `opts.height` : pane size in pixels (default: fits the table, up to 600 pixels high)
 
 #### vis.bar
 This function draws a regular, stacked, or grouped bar plot. It takes as

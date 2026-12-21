@@ -98,6 +98,7 @@ from components.plot_confusion_matrix import (
     plot_confusion_matrix_basic,
     plot_confusion_matrix_precomputed,
     plot_confusion_matrix_normalized,
+    plot_classification_report,
 )
 from components.misc import (
     misc_plot_matplot,
@@ -230,6 +231,7 @@ def run_demo(viz, env, args):
     plot_confusion_matrix_basic(viz, env, args)
     plot_confusion_matrix_precomputed(viz, env, args)
     plot_confusion_matrix_normalized(viz, env, args)
+    plot_classification_report(viz, env, args)
 
     # ============= #
     # special plots #

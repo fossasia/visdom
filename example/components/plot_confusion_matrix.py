@@ -60,3 +60,15 @@ def plot_confusion_matrix_normalized(viz, env, args):
         opts=dict(title="Confusion Matrix (Normalized by Row)"),
         env=env,
     )
+
+
+def plot_classification_report(viz, env, args):
+    np.random.seed(42)
+    classes = ["cat", "dog", "bird"]
+    n = 300
+    y_true = np.random.choice(classes, size=n)
+    y_pred = y_true.copy()
+    noise_idx = np.random.choice(n, size=n // 4, replace=False)
+    y_pred[noise_idx] = np.random.choice(classes, size=len(noise_idx))
+
+    viz.classification_report(y_true, y_pred, env=env)
