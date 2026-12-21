@@ -1243,6 +1243,11 @@ class EnvHandler(BaseHandler):
                 if self.readonly:
                     reject_readonly(self)
                     return
+                refusal = self.storage_refusal()
+                if refusal:
+                    self.set_status(402)
+                    self.finish({"error": refusal})
+                    return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
 

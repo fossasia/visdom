@@ -53,6 +53,7 @@ WS_REASON_BYTES = 123
 
 STORAGE_LIMITED_CMDS = (
     "save",
+    "save_all",
     "save_layouts",
     "undo",
     "layout_item_update",
