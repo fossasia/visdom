@@ -376,6 +376,8 @@ def _hold_unsaved(handler, eids):
     to -- is not marked, because no retry could ever clear it and the autosave
     would deep-copy the env on every tick for nothing.
     """
+    from visdom.data_model.base import EnvSaveError
+
     held = getattr(handler, "held_envs", None)
     dirty = getattr(handler, "dirty_envs", None)
     if held is None or dirty is None:
@@ -385,13 +387,15 @@ def _hold_unsaved(handler, eids):
         held[eid] += 1
 
     def release(future):
-        failed = future.cancelled() or future.exception() is not None
+        error = None if future.cancelled() else future.exception()
+        failed = future.cancelled() or error is not None
+        written = set(error.written) if isinstance(error, EnvSaveError) else set()
         for eid in eids:
             if held.get(eid, 0) > 1:
                 held[eid] -= 1
             else:
                 held.pop(eid, None)
-            if failed:
+            if failed and eid not in written:
                 dirty[eid] += 1
 
     return release
