@@ -3046,6 +3046,10 @@ class Visdom(object):
                 # lasso events give us a subset of the data to re-run tsne on
                 # so we generate
                 selection = event["selectedIdxs"]
+
+                if len(selection) < 2:
+                    return
+
                 sub_features = np.take(features, selection, axis=0)
                 Y = do_tsne(sub_features)
                 points = [
