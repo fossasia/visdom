@@ -1199,3 +1199,39 @@ def test_embeddings_reuses_groups_when_registering_events(offline_client, labels
     ), patch.object(offline_client, "_send", return_value="w"):
         offline_client.embeddings(FEATURES, labels, env="e")
     normalize.assert_called_once_with(labels)
+
+
+def test_embedding_lasso_preserves_original_position_for_single_point(offline_client):
+    offline_client.use_socket = True
+    calls = []
+
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client,
+        "_send",
+        side_effect=lambda message, **kwargs: calls.append(message) or "w",
+    ):
+        offline_client.embeddings(FEATURES, LABELS, env="e")
+
+    original = calls[1]["data"][0]["content"]["data"]
+    handler = offline_client.event_handlers[("e", "w")][0]
+
+    with patch("visdom.do_tsne") as tsne, patch.object(
+        offline_client, "_send"
+    ) as send:
+        handler({
+            "target": "w",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [1],
+        })
+
+    tsne.assert_not_called()
+    selected = send.call_args.args[0]["data"]["points"]
+
+    assert len(selected) == 1
+    assert selected[0]["idx"] == 1
+    assert selected[0]["group"] == original[1]["group"]
+    assert selected[0]["label"] == LABELS[1]
+
+    np.testing.assert_array_equal(
+        selected[0]["position"], original[1]["position"]
+    )

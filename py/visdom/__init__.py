@@ -2988,6 +2988,8 @@ class Visdom(object):
             labels_normalized, _, _ = _normalize_labels(labels)
             _, label_groups = np.unique(labels_normalized, return_inverse=True)
 
+        original_points = points
+
         def embedding_event_handler(event):
             window = event["target"]
             if event["event_type"] == "EntitySelected":
@@ -3017,8 +3019,15 @@ class Visdom(object):
                 # lasso events give us a subset of the data to re-run tsne on
                 # so we generate
                 selection = event["selectedIdxs"]
-                sub_features = np.take(features, selection, axis=0)
-                Y = do_tsne(sub_features)
+                if len(selection) >= 2:
+                    sub_features = np.take(features, selection, axis=0)
+                    Y = do_tsne(sub_features)
+                    positions = zip(selection, Y)
+                else:
+                    positions = (
+                        (i, original_points[i]["position"]) for i in selection
+                    )
+
                 points = [
                     {
                         "group": int(label_groups[i]),
@@ -3027,7 +3036,7 @@ class Visdom(object):
                         "label": labels[i],
                         "idx": i,
                     }
-                    for i, xy in zip(selection, Y)
+                    for i, xy in positions
                 ]
                 send_data = {
                     "update_type": "RegionSelected",
