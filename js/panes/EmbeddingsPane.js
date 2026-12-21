@@ -27,7 +27,6 @@ import { copyLatexToClipboard } from './utils/LatexExport';
 import { downloadImageAsPdf } from './utils/pdfExport';
 
 const SCALE_RADIUS = 2000;
-const MIN_SELECTION = 22;
 
 const EXPORT_FORMATS = ['png', 'jpg', 'pdf'];
 
@@ -634,18 +633,6 @@ class Scene extends React.Component {
     this.setState({ hovered: null });
   }
 
-  handleTooFew = (count) => {
-    this.setState({
-      selectionError: `Only ${count} point${
-        count === 1 ? '' : 's'
-      } selected; at least ${MIN_SELECTION} are needed to drill down.`,
-    });
-    clearTimeout(this._errTimer);
-    this._errTimer = setTimeout(
-      () => this.setState({ selectionError: null }),
-      3000
-    );
-  };
 
   sortIntersectsByDistanceToRay(intersects) {
     return [...intersects].sort((a, b) => a.distanceToRay - b.distanceToRay);
@@ -853,7 +840,6 @@ class Scene extends React.Component {
             points={this.props.content.data}
             camera={this.camera}
             onRegionSelection={this.props.onRegionSelection}
-            onTooFew={this.handleTooFew}
           />
         )}
         <div
@@ -900,8 +886,7 @@ class LassoSelection extends React.Component {
         const selected = points.filter((point) =>
           polygonContains(polygon, point.test)
         );
-        if (selected.length < MIN_SELECTION) {
-          this.props.onTooFew(selected.length);
+        if (selected.length === 0) {
           lassoInstance.reset();
           return;
         }
