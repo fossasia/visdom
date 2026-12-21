@@ -2991,7 +2991,7 @@ class Visdom(object):
         original_points = points
 
         latest_positions = {}
-        if original_points:
+        if original_points is not None:
             latest_positions = {
                 i: point["position"]
                 for i, point in enumerate(original_points)
@@ -2999,14 +2999,28 @@ class Visdom(object):
             }
 
         def embedding_event_handler(event):
-            window = event["target"]
-            if event["event_type"] == "EntitySelected":
+            if not isinstance(event, dict):
+                return
+
+            window = event.get("target")
+            event_type = event.get("event_type")
+            if not window:
+                return
+
+            if event_type == "EntitySelected":
                 # Hover events lead us to get the expected element and serve
-                # them via an append event
-                entity_id = event["entityId"]
-                id = event["idx"]
+                # them via an append event.
+                if "entityId" not in event or "idx" not in event:
+                    return
+
+                try:
+                    entity_id = event["entityId"]
+                    id = int(event["idx"])
+                except (TypeError, ValueError):
+                    return
+
                 if data_getter is not None and data_type == "html":
-                    selected = {"html": data_getter(int(id))}
+                    selected = {"html": data_getter(id)}
                 else:
                     selected = {"html": "<div>No preview available</div>"}
 
@@ -3023,28 +3037,95 @@ class Visdom(object):
                 )
                 return
 
-            elif event["event_type"] == "RegionSelected":
-                # lasso events give us a subset of the data to re-run tsne on
-                # so we generate
-                selection = event["selectedIdxs"]
-                if len(selection) >= 2:
-                    sub_features = np.take(features, selection, axis=0)
-                    Y = do_tsne(sub_features)
+            elif event_type == "RegionSelected":
+                selection = event.get("selectedIdxs")
+                if not isinstance(selection, (list, tuple, np.ndarray)):
+                    return
 
-                    for i, position in zip(selection, Y):
-                        latest_positions[i] = position
-
-                    positions = zip(selection, Y)
-                else:
-                    positions = (
-                        (
-                            i,
-                            latest_positions[i]
-                            if i in latest_positions
-                            else original_points[i]["position"],
-                        )
-                        for i in selection
+                try:
+                    selection = list(selection)
+                    data_length = min(
+                        len(features),
+                        len(labels),
+                        len(label_groups),
                     )
+                except (TypeError, ValueError):
+                    return
+
+                if not selection:
+                    return
+
+                if any(
+                    isinstance(i, (bool, np.bool_))
+                    or not isinstance(i, (int, np.integer))
+                    or i < 0
+                    or i >= data_length
+                    for i in selection
+                ):
+                    return
+
+                if len(set(selection)) != len(selection):
+                    return
+
+                selected_positions = {}
+                supplied_points = event.get("selectedPoints")
+                if isinstance(supplied_points, (list, tuple)):
+                    for point in supplied_points:
+                        if not isinstance(point, dict):
+                            continue
+
+                        idx = point.get("idx")
+                        if (
+                            isinstance(idx, (bool, np.bool_))
+                            or not isinstance(idx, (int, np.integer))
+                            or idx not in selection
+                        ):
+                            continue
+
+                        try:
+                            position = np.asarray(point.get("position"), dtype=float)
+                        except (TypeError, ValueError):
+                            continue
+
+                        if position.shape == (2,) and np.all(np.isfinite(position)):
+                            selected_positions[idx] = position.tolist()
+
+                if len(selection) >= 2:
+                    try:
+                        sub_features = np.take(features, selection, axis=0)
+                        Y = np.asarray(do_tsne(sub_features), dtype=float)
+                    except (TypeError, ValueError, IndexError):
+                        return
+
+                    if (
+                        Y.shape != (len(selection), 2)
+                        or not np.all(np.isfinite(Y))
+                    ):
+                        return
+
+                    positions = list(zip(selection, Y))
+                else:
+                    i = selection[0]
+
+                    if i in selected_positions:
+                        position = selected_positions[i]
+                    elif i in latest_positions:
+                        position = latest_positions[i]
+                    else:
+                        try:
+                            original_point = original_points[i]
+                            position = original_point["position"]
+                            position = np.asarray(position, dtype=float)
+                        except (TypeError, ValueError, IndexError, KeyError):
+                            return
+
+                        if (
+                            position.shape != (2,)
+                            or not np.all(np.isfinite(position))
+                        ):
+                            return
+
+                    positions = [(i, position)]
 
                 points = [
                     {
@@ -3062,7 +3143,8 @@ class Visdom(object):
                 }
             else:
                 return  # Unsupported event
-            self._send(
+
+            send_result = self._send(
                 {
                     "data": send_data,
                     "win": window,
@@ -3072,6 +3154,13 @@ class Visdom(object):
                 endpoint="update",
             )
 
+            if (
+                event_type == "RegionSelected"
+                and len(selection) >= 2
+                and send_result == window
+            ):
+                for i, position in positions:
+                    latest_positions[i] = position
         self.register_event_handler(embedding_event_handler, win, env=env)
 
     def embeddings(

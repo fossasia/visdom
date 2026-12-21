@@ -1219,7 +1219,7 @@ def test_embedding_lasso_preserves_latest_position_after_nested_selection(
 
     with patch(
         "visdom.do_tsne", return_value=latest_positions
-    ) as tsne, patch.object(offline_client, "_send") as send:
+    ) as tsne, patch.object(offline_client, "_send", return_value="w") as send:
         handler({
             "target": "w",
             "event_type": "RegionSelected",
@@ -1248,6 +1248,103 @@ def test_embedding_lasso_preserves_latest_position_after_nested_selection(
     np.testing.assert_array_equal(
         second_selection[0]["position"],
         latest_positions[1],
+    )
+
+
+def test_embedding_lasso_uses_displayed_position_after_failed_update(
+    offline_client,
+):
+    offline_client.use_socket = True
+    calls = []
+
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client,
+        "_send",
+        side_effect=lambda message, **kwargs: calls.append(message) or "w",
+    ):
+        offline_client.embeddings(FEATURES, LABELS, env="e")
+
+    handler = offline_client.event_handlers[("e", "w")][0]
+    displayed_position = np.asarray(TSNE_XY[1], dtype=float)
+    failed_positions = np.array(
+        [[100.0, 200.0], [300.0, 400.0]]
+    )
+
+    with patch(
+        "visdom.do_tsne", return_value=failed_positions
+    ) as tsne, patch.object(
+        offline_client, "_send", side_effect=[False, "w"]
+    ) as send:
+        handler({
+            "target": "w",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [0, 1],
+        })
+
+        handler({
+            "target": "w",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [1],
+            "selectedPoints": [
+                {
+                    "idx": 1,
+                    "position": displayed_position.tolist(),
+                }
+            ],
+        })
+
+    assert tsne.call_count == 1
+    selected = send.call_args_list[1].args[0]["data"]["points"]
+
+    assert len(selected) == 1
+    assert selected[0]["idx"] == 1
+    np.testing.assert_array_equal(
+        selected[0]["position"],
+        displayed_position,
+    )
+
+
+@pytest.mark.parametrize("failed_result", [False, "permission denied"])
+def test_embedding_lasso_does_not_cache_positions_after_failed_update(
+    offline_client, failed_result
+):
+    offline_client.use_socket = True
+
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client, "_send", return_value="w"
+    ):
+        offline_client.embeddings(FEATURES, LABELS, env="e")
+
+    handler = offline_client.event_handlers[("e", "w")][0]
+    failed_positions = np.array(
+        [[100.0, 200.0], [300.0, 400.0]]
+    )
+
+    with patch(
+        "visdom.do_tsne", return_value=failed_positions
+    ) as tsne, patch.object(
+        offline_client,
+        "_send",
+        side_effect=[failed_result, "w"],
+    ) as send:
+        handler({
+            "target": "w",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [0, 1],
+        })
+
+        handler({
+            "target": "w",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [1],
+        })
+
+    assert tsne.call_count == 1
+    selected = send.call_args_list[1].args[0]["data"]["points"]
+
+    np.testing.assert_array_equal(
+        selected[0]["position"],
+        TSNE_XY[1],
     )
 
 
@@ -1285,3 +1382,70 @@ def test_embedding_lasso_preserves_original_position_for_single_point(offline_cl
     np.testing.assert_array_equal(
         selected[0]["position"], original[1]["position"]
     )
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        None,
+        "invalid",
+        [],
+        [True],
+        [-1],
+        [len(FEATURES)],
+        [0, 0],
+    ],
+)
+def test_embedding_lasso_ignores_invalid_selections(offline_client, selection):
+    offline_client.use_socket = True
+    offline_client._register_embeddings(
+        FEATURES, LABELS, [], None, None, "w1", "e1", {}
+    )
+    handler = offline_client.event_handlers[("e1", "w1")][0]
+
+    with patch.object(offline_client, "_send") as send:
+        handler({
+            "target": "w1",
+            "event_type": "RegionSelected",
+            "selectedIdxs": selection,
+        })
+
+    send.assert_not_called()
+
+
+def test_embedding_lasso_ignores_missing_selection_indices(offline_client):
+    offline_client.use_socket = True
+    offline_client._register_embeddings(
+        FEATURES, LABELS, [], None, None, "w1", "e1", {}
+    )
+    handler = offline_client.event_handlers[("e1", "w1")][0]
+
+    with patch.object(offline_client, "_send") as send:
+        handler({
+            "target": "w1",
+            "event_type": "RegionSelected",
+        })
+
+    send.assert_not_called()
+
+
+def test_embedding_lasso_handles_single_selection_with_empty_points(
+    offline_client,
+):
+    offline_client.use_socket = True
+    offline_client._register_embeddings(
+        FEATURES, LABELS, [], None, None, "w1", "e1", {}
+    )
+    handler = offline_client.event_handlers[("e1", "w1")][0]
+
+    with patch("visdom.do_tsne") as tsne, patch.object(
+        offline_client, "_send"
+    ) as send:
+        handler({
+            "target": "w1",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [0],
+        })
+
+    tsne.assert_not_called()
+    send.assert_not_called()
