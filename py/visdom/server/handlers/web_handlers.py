@@ -1378,6 +1378,12 @@ class DataHandler(BaseHandler):
                 reject_readonly(handler)
                 return
 
+            refusal = handler.storage_refusal()
+            if refusal:
+                handler.set_status(402)
+                handler.finish({"error": refusal})
+                return
+
             data = json.loads(args["data"])
 
             if eid not in handler.state:
@@ -2203,6 +2209,12 @@ class TagsHandler(BaseHandler):
                     "in readonly mode",
                 }
             )
+            return
+
+        refusal = handler.storage_refusal()
+        if refusal:
+            handler.set_status(402)
+            handler.finish({"error": refusal})
             return
 
         if "tags" not in args:

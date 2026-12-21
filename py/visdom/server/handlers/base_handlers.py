@@ -35,7 +35,7 @@ WRITE_ENDPOINTS = {
     "restore_run",
 }
 
-FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log"}
+FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log", "hparams"}
 
 
 def build_cloud_context(slug, role):
