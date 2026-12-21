@@ -1476,8 +1476,9 @@ def test_svg_skips_a_commented_out_root(capture_send):
         '<!DOCTYPE svg [<!ENTITY example "<svg/>">]>',
         "<?example <svg/> ?>",
         "<![CDATA[ <svg/> ]]>",
+        "<!DOCTYPE svg [<?pi [ ?>]>",
     ],
-    ids=["doctype-entity", "processing-instruction", "cdata"],
+    ids=["doctype-entity", "processing-instruction", "cdata", "doctype-pi"],
 )
 def test_svg_skips_svg_text_in_markup_before_the_root(capture_send, prefix):
     markup = "<svg width='1'><rect/></svg>"
@@ -1502,6 +1503,7 @@ def test_svg_ignores_an_end_tag_inside_cdata(capture_send):
     ["<svg " * 100000, "<!--" * 100000, "<!" * 100000, "<svg a='" * 100000],
     ids=["start-tags", "comments", "declarations", "quotes"],
 )
+@requires_assertions
 def test_svg_rejects_large_malformed_input_in_one_pass(offline_client, svgstr):
     """Each of these took quadratic time when the scanner retried every '<'."""
     with pytest.raises(AssertionError, match="could not parse SVG string"):

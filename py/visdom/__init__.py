@@ -293,8 +293,8 @@ def _skip_declaration(svgstr, pos):
     """Return the index just past the declaration (such as ``<!DOCTYPE``)
     whose body starts at ``pos``, or -1 if it is not terminated.
 
-    The quoted strings, comments and ``[...]`` internal subset of a DOCTYPE
-    may contain ">", so they are stepped over.
+    The quoted strings, comments, processing instructions and ``[...]``
+    internal subset of a DOCTYPE may contain ">", so they are stepped over.
     """
     depth = 0
     while pos < len(svgstr):
@@ -304,11 +304,12 @@ def _skip_declaration(svgstr, pos):
             if close < 0:
                 return -1
             pos = close + 1
-        elif svgstr.startswith("<!--", pos):
-            close = svgstr.find("-->", pos + 4)
+        elif svgstr.startswith(("<!--", "<?"), pos):
+            end = "-->" if svgstr.startswith("<!--", pos) else "?>"
+            close = svgstr.find(end, pos + 2)
             if close < 0:
                 return -1
-            pos = close + 3
+            pos = close + len(end)
         elif char == ">" and depth <= 0:
             return pos + 1
         else:
