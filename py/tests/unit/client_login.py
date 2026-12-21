@@ -6,7 +6,9 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import io
 import threading
+import time
 
 import pytest
 import requests
@@ -54,10 +56,16 @@ def closed_sessions(monkeypatch):
     return closed
 
 
+def _response(status_code):
+    response = requests.Response()
+    response.status_code = status_code
+    response.raw = io.BytesIO(b"")
+    return response
+
+
 def test_the_login_request_uses_the_login_timeout(monkeypatch):
     seen = {}
-    accepted = requests.Response()
-    accepted.status_code = 200
+    accepted = _response(200)
 
     def post(self, url, **kwargs):
         seen.update(kwargs)
@@ -101,8 +109,7 @@ def test_visdom_raises_connection_error_when_the_login_times_out(monkeypatch):
 
 
 def test_a_refused_login_closes_its_session(monkeypatch, closed_sessions):
-    refused = requests.Response()
-    refused.status_code = 401
+    refused = _response(401)
     monkeypatch.setattr(visdom._KeySession, "post", lambda *a, **k: refused)
     client = _client(1)
 
@@ -115,9 +122,7 @@ def test_a_refused_login_closes_its_session(monkeypatch, closed_sessions):
 def test_a_failed_relogin_after_a_fork_drops_the_old_session(
     monkeypatch, closed_sessions
 ):
-    refused = requests.Response()
-    refused.status_code = 401
-    monkeypatch.setattr(visdom._KeySession, "post", lambda *a, **k: refused)
+    monkeypatch.setattr(visdom._KeySession, "post", lambda *a, **k: _response(401))
     client = _client(1)
     old = visdom._KeySession()
     client._session = old
@@ -134,8 +139,7 @@ def test_a_failed_relogin_after_a_fork_drops_the_old_session(
 
 
 def test_a_successful_login_keeps_its_session(monkeypatch, closed_sessions):
-    accepted = requests.Response()
-    accepted.status_code = 200
+    accepted = _response(200)
     monkeypatch.setattr(visdom._KeySession, "post", lambda *a, **k: accepted)
     client = _client(1)
 
@@ -148,22 +152,30 @@ def test_the_login_deadline_covers_the_connect_and_read_timeouts():
     assert visdom.LOGIN_DEADLINE >= sum(visdom.LOGIN_TIMEOUT)
 
 
-def test_a_login_that_outlasts_the_deadline_closes_its_session(
+class _Trickle:
+    """A response body that sends a byte at a time and never ends."""
+
+    closed = False
+
+    def read(self, amt=None):
+        time.sleep(0.05)
+        return b"x"
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_login_whose_answer_never_ends_stops_at_the_deadline(
     monkeypatch, closed_sessions
 ):
-    release = threading.Event()
-
-    def post(self, url, **kwargs):
-        release.wait(10)
-
+    answer = _response(200)
+    answer.raw = _Trickle()
     monkeypatch.setattr(visdom, "LOGIN_DEADLINE", 0.2)
-    monkeypatch.setattr(visdom._KeySession, "post", post)
+    monkeypatch.setattr(visdom._KeySession, "post", lambda *a, **k: answer)
     client = _client(1)
 
-    try:
-        with pytest.raises(requests.exceptions.Timeout):
-            client.session
-    finally:
-        release.set()
+    with pytest.raises(requests.exceptions.Timeout):
+        client.session
+    assert answer.raw.closed
     assert len(closed_sessions) == 1
     assert client._session is None

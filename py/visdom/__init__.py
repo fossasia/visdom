@@ -205,10 +205,10 @@ SESSION_IDLE_TIMEOUT = 600
 SESSION_IDLE_CHECK_INTERVAL = 60
 
 # (connect, read) for the login, so a server that never answers can't hang Visdom().
-# Per-read inactivity timeout, not a total deadline; DNS lookup isn't covered.
+# Per-read inactivity timeout; DNS lookup isn't covered.
 LOGIN_TIMEOUT = (20, 20)
-# Seconds the whole login may take, for what the timeouts above can't end: a slow
-# DNS lookup, or a server that keeps sending bytes and never finishes.
+# Seconds reading the login answer may take, for a server that keeps sending
+# bytes and never finishes. The read timeout above restarts on every byte.
 LOGIN_DEADLINE = 60
 
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
@@ -235,25 +235,20 @@ class _KeySession(requests.Session):
 
 
 def _post_within_deadline(sess, url, **kwargs):
-    """POST on a worker thread and stop waiting for it after LOGIN_DEADLINE."""
-    outcome = {}
-
-    def post():
-        try:
-            outcome["response"] = sess.post(url, **kwargs)
-        except BaseException as e:  # raised again in the calling thread
-            outcome["error"] = e
-
-    worker = threading.Thread(target=post, daemon=True)
-    worker.start()
-    worker.join(LOGIN_DEADLINE)
-    if worker.is_alive():
-        raise requests.exceptions.Timeout(
-            "The login did not finish within %s seconds" % LOGIN_DEADLINE
-        )
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["response"]
+    """POST and read the whole answer, giving up once LOGIN_DEADLINE has passed."""
+    deadline = time.monotonic() + LOGIN_DEADLINE
+    response = sess.post(url, stream=True, **kwargs)
+    try:
+        # A byte at a time: a larger read would wait for a slow server to fill it.
+        for _ in response.iter_content(1):
+            if time.monotonic() > deadline:
+                raise requests.exceptions.Timeout(
+                    "The login did not finish within %s seconds" % LOGIN_DEADLINE
+                )
+    except BaseException:
+        response.close()
+        raise
+    return response
 
 
 def isstr(s):
