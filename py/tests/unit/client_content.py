@@ -1201,6 +1201,56 @@ def test_embeddings_reuses_groups_when_registering_events(offline_client, labels
     normalize.assert_called_once_with(labels)
 
 
+def test_embedding_lasso_preserves_latest_position_after_nested_selection(
+    offline_client,
+):
+    offline_client.use_socket = True
+    calls = []
+
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client,
+        "_send",
+        side_effect=lambda message, **kwargs: calls.append(message) or "w",
+    ):
+        offline_client.embeddings(FEATURES, LABELS, env="e")
+
+    handler = offline_client.event_handlers[("e", "w")][0]
+    latest_positions = np.array([[100.0, 200.0], [300.0, 400.0]])
+
+    with patch(
+        "visdom.do_tsne", return_value=latest_positions
+    ) as tsne, patch.object(offline_client, "_send") as send:
+        handler({
+            "target": "w",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [0, 1],
+        })
+
+        first_selection = send.call_args.args[0]["data"]["points"]
+        np.testing.assert_array_equal(
+            [point["position"] for point in first_selection],
+            latest_positions,
+        )
+
+        send.reset_mock()
+
+        handler({
+            "target": "w",
+            "event_type": "RegionSelected",
+            "selectedIdxs": [1],
+        })
+
+    assert tsne.call_count == 1
+    second_selection = send.call_args.args[0]["data"]["points"]
+
+    assert len(second_selection) == 1
+    assert second_selection[0]["idx"] == 1
+    np.testing.assert_array_equal(
+        second_selection[0]["position"],
+        latest_positions[1],
+    )
+
+
 def test_embedding_lasso_preserves_original_position_for_single_point(offline_client):
     offline_client.use_socket = True
     calls = []

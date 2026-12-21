@@ -2990,6 +2990,14 @@ class Visdom(object):
 
         original_points = points
 
+        latest_positions = {}
+        if original_points:
+            latest_positions = {
+                i: point["position"]
+                for i, point in enumerate(original_points)
+                if isinstance(point, dict) and "position" in point
+            }
+
         def embedding_event_handler(event):
             window = event["target"]
             if event["event_type"] == "EntitySelected":
@@ -3022,10 +3030,20 @@ class Visdom(object):
                 if len(selection) >= 2:
                     sub_features = np.take(features, selection, axis=0)
                     Y = do_tsne(sub_features)
+
+                    for i, position in zip(selection, Y):
+                        latest_positions[i] = position
+
                     positions = zip(selection, Y)
                 else:
                     positions = (
-                        (i, original_points[i]["position"]) for i in selection
+                        (
+                            i,
+                            latest_positions[i]
+                            if i in latest_positions
+                            else original_points[i]["position"],
+                        )
+                        for i in selection
                     )
 
                 points = [
