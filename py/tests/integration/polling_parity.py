@@ -204,6 +204,113 @@ class TestPollingProtocolErrors(PollingTestCase):
         self._assert_failure(self.poll("/socket_wrap", sid, "query"), "closed")
 
 
+class TestPollingRequestValidation(PollingTestCase):
+    """Malformed or badly typed polling payloads answer 400, not 500."""
+
+    ROUTES = ("/socket_wrap", "/vis_socket_wrap")
+
+    def _post_raw(self, route, body):
+        return self.fetch(
+            route,
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def test_malformed_json_body_returns_400(self):
+        for route in self.ROUTES:
+            for raw in (b"", b"   ", b"{bad json", b"\xff\xfe"):
+                with self.subTest(route=route, raw=raw):
+                    resp = self._post_raw(route, raw)
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn("request body must be valid JSON", resp.reason)
+        self.assertEqual(self._app.sources, {})
+
+    def test_non_object_json_body_returns_400(self):
+        for route in self.ROUTES:
+            for raw in (b"[1, 2]", b'"hello"', b"123", b"null", b"true"):
+                with self.subTest(route=route, raw=raw):
+                    resp = self._post_raw(route, raw)
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn("request body must be an object", resp.reason)
+        self.assertEqual(self._app.sources, {})
+
+    def test_non_string_sid_returns_400(self):
+        for route in self.ROUTES:
+            for bad_sid in (["bad"], {"nested": 1}, 123, True):
+                with self.subTest(route=route, sid=bad_sid):
+                    resp = self.post_json(
+                        route, {"sid": bad_sid, "message_type": "query"}
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn("invalid field: 'sid'", resp.reason)
+        self.assertEqual(self._app.sources, {})
+
+    def test_non_string_send_message_returns_400(self):
+        sids = {
+            "/socket_wrap": self.sub_sid(),
+            "/vis_socket_wrap": self.source_sid(),
+        }
+        for route, sid in sids.items():
+            for bad_msg in (123, ["x"], {"cmd": "echo"}, True):
+                with self.subTest(route=route, message=bad_msg):
+                    resp = self.post_json(
+                        route,
+                        {"sid": sid, "message_type": "send", "message": bad_msg},
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn(
+                        "'message' must be a JSON-encoded string", resp.reason
+                    )
+
+    def test_malformed_or_non_object_send_message_returns_400(self):
+        sids = {
+            "/socket_wrap": self.sub_sid(),
+            "/vis_socket_wrap": self.source_sid(),
+        }
+        bad_payloads = (
+            ("", "'message' must be valid JSON"),
+            ("   ", "'message' must be valid JSON"),
+            ("{bad json", "'message' must be valid JSON"),
+            ("[1, 2]", "'message' must be an object"),
+            ('"hello"', "'message' must be an object"),
+            ("123", "'message' must be an object"),
+            ("null", "'message' must be an object"),
+            ("true", "'message' must be an object"),
+        )
+        for route, sid in sids.items():
+            for bad_msg, expected_reason in bad_payloads:
+                with self.subTest(route=route, message=bad_msg):
+                    resp = self.post_json(
+                        route,
+                        {"sid": sid, "message_type": "send", "message": bad_msg},
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn(expected_reason, resp.reason)
+
+        # Rejected sends must leave the polling connection usable afterwards.
+        ok = self.send(
+            sids["/vis_socket_wrap"],
+            {"cmd": "echo", "data": "still-alive"},
+            "/vis_socket_wrap",
+        )
+        self.assertTrue(json.loads(ok.body)["success"])
+
+    def test_non_string_message_type_returns_invalid_not_500(self):
+        sids = {
+            "/socket_wrap": self.sub_sid(),
+            "/vis_socket_wrap": self.source_sid(),
+        }
+        for route, sid in sids.items():
+            for bad_type in (123, ["query"], {"type": "query"}):
+                with self.subTest(route=route, message_type=bad_type):
+                    resp = self.post_json(route, {"sid": sid, "message_type": bad_type})
+                    self.assertEqual(resp.code, 200)
+                    body = json.loads(resp.body)
+                    self.assertFalse(body["success"])
+                    self.assertEqual(body["reason"], "invalid")
+
+
 # -- Commands over the polling transport -------------------------------------
 
 

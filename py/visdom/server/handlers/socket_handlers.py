@@ -18,10 +18,12 @@ import logging
 import time
 import types
 from collections import deque
+from collections.abc import Mapping
 from enum import Enum
 
 import tornado.ioloop
 import tornado.escape
+import tornado.web
 from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandler
 from visdom.server.workspace_manager import WorkspaceAuthError
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
@@ -901,6 +903,24 @@ def _spawned(wrapper):
     return {"success": True, "sid": wrapper.sid}
 
 
+def _decode_json_object(raw, *, label="request body"):
+    """Decode a JSON-encoded object or raise HTTP 400."""
+    if raw is None:
+        raise tornado.web.HTTPError(400, reason=f"{label} must be valid JSON")
+    try:
+        text = tornado.escape.to_basestring(raw).strip()
+        if not text:
+            raise ValueError("empty JSON payload")
+        decoded = tornado.escape.json_decode(text)
+    except (ValueError, TypeError, RecursionError) as error:
+        raise tornado.web.HTTPError(
+            400, reason=f"{label} must be valid JSON"
+        ) from error
+    if not isinstance(decoded, Mapping):
+        raise tornado.web.HTTPError(400, reason=f"{label} must be an object")
+    return decoded
+
+
 def WrapSocketWrapper(BaseWrapper):
     class WrappedSocketWrap(BaseHandler):
         @check_auth
@@ -911,11 +931,11 @@ def WrapSocketWrapper(BaseWrapper):
             here the way the WebSocket edge awaits it: the response still goes
             out only once the command has been carried out.
             """
-            args = tornado.escape.json_decode(
-                tornado.escape.to_basestring(self.request.body)
-            )
+            args = _decode_json_object(self.request.body)
             msg_type = args.get("message_type")
             sid = args.get("sid")
+            if sid is not None and not isinstance(sid, str):
+                raise tornado.web.HTTPError(400, reason="invalid field: 'sid'")
 
             if BaseWrapper == VisSocketWrapper and sid is None:
                 # open() logs the peer it is mocking a socket for, so the
@@ -957,6 +977,11 @@ def WrapSocketWrapper(BaseWrapper):
                         )
                     )
                 else:
+                    if not isinstance(msg, str):
+                        raise tornado.web.HTTPError(
+                            400, reason="'message' must be a JSON-encoded string"
+                        )
+                    _decode_json_object(msg, label="'message'")
                     await socket_wrap.on_message(msg)
                     self.write(json.dumps({"success": True}))
             else:
