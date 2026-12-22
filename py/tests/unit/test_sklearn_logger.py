@@ -249,35 +249,38 @@ def test_repeated_threaded_search_with_pool_reuse(dummy_viz, sample_data):
     X, y = sample_data
 
     with parallel_backend("threading", n_jobs=2):
-        barrier = threading.Barrier(2)
-        Parallel(n_jobs=2, batch_size=1)(
-            delayed(barrier.wait)(timeout=10) for _ in range(2)
-        )
+        with Parallel(n_jobs=2, batch_size=1) as parallel:
+            barrier = threading.Barrier(2)
+            parallel(delayed(barrier.wait)(timeout=10) for _ in range(2))
 
-        gs1 = GridSearchCV(
-            LogisticRegression(max_iter=200),
-            param_grid={"C": [0.1, 1.0]},
-            cv=3,
-            n_jobs=2,
-        )
-        gs1.fit(X, y)
+            gs1 = GridSearchCV(
+                LogisticRegression(max_iter=200),
+                param_grid={"C": [0.1, 1.0]},
+                cv=3,
+                n_jobs=2,
+            )
+            gs1.fit(X, y)
 
-        rs2 = RandomizedSearchCV(
-            LogisticRegression(max_iter=200),
-            param_distributions={"C": [0.1, 1.0, 10.0]},
-            n_iter=2,
-            cv=3,
-            n_jobs=2,
-            random_state=42,
-        )
-        rs2.fit(X, y)
+            rs2 = RandomizedSearchCV(
+                LogisticRegression(max_iter=200),
+                param_distributions={"C": [0.1, 1.0, 10.0]},
+                n_iter=2,
+                cv=3,
+                n_jobs=2,
+                random_state=42,
+            )
+            rs2.fit(X, y)
 
-    assert len(dummy_viz.calls) == 4
+            standalone = LogisticRegression(max_iter=200)
+            parallel(delayed(standalone.fit)(X, y) for _ in range(1))
+
+    assert len(dummy_viz.calls) == 5
     assert dummy_viz.windows == [
         "GridSearchCV_1_cv_scores",
         "GridSearchCV_1_summary",
         "RandomizedSearchCV_2_cv_scores",
         "RandomizedSearchCV_2_summary",
+        "LogisticRegression_3_summary",
     ]
 
 
