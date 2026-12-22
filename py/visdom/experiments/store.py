@@ -32,10 +32,6 @@ from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
 
 METADATA_KEY = "experiment"
 
-# Marks "no metadata blob was on the env before this write", so a failed write
-# can take the key back out rather than restoring a value that never existed.
-_ABSENT = object()
-
 DEFAULT_SORT_FIELD = "created_at"
 
 _MISSING = object()
@@ -255,15 +251,11 @@ class ExperimentStore:
     def _write(self, env_id, env, experiment):
         """Attach ``experiment`` to ``env`` and persist it; return the experiment.
 
-        The env is the one the server is holding, so the new blob is put into
-        it before the save. If the save fails, the blob that was there before
-        is put back: otherwise the live env would carry an advanced alert
-        streak that was never persisted, and a retry would read that streak and
-        never see the firing it had already lost. A failure after the save has
-        been accepted is not undone here, since the record it left is the one
-        the server now holds.
+        A failed save puts the previous blob back, so a live env does not keep
+        an advanced streak that a retry would read as already fired.
         """
-        previous = env[METADATA_KEY] if METADATA_KEY in env else _ABSENT
+        had_metadata = METADATA_KEY in env
+        previous = env.get(METADATA_KEY)
         env[METADATA_KEY] = experiment.to_dict()
         try:
             if self.persist is None:
@@ -271,10 +263,10 @@ class ExperimentStore:
             else:
                 self.persist(env_id, env)
         except BaseException:
-            if previous is _ABSENT:
-                del env[METADATA_KEY]
-            else:
+            if had_metadata:
                 env[METADATA_KEY] = previous
+            else:
+                del env[METADATA_KEY]
             raise
         return experiment
 
@@ -322,9 +314,12 @@ class ExperimentStore:
             experiment.set_tag(key, value)
         return self._write(env_id, env, experiment)
 
-    def log_metric(self, env_id, key, value, step=None):
-        """Append a metric to ``env_id``'s experiment, creating it if needed."""
-        return self.log_metrics(env_id, ((key, value),), step=step)
+    def log_metric(self, env_id, key, value, step=None, fired=None):
+        """Append a metric to ``env_id``'s experiment, creating it if needed.
+
+        ``fired`` is handed to :meth:`log_metrics` and means the same there.
+        """
+        return self.log_metrics(env_id, ((key, value),), step=step, fired=fired)
 
     def log_metrics(self, env_id, observations, step=None, fired=None):
         """Append several observations in one read-append-write, creating as needed.
@@ -356,11 +351,15 @@ class ExperimentStore:
         reasons: a rule's running state is part of the record, so it has to be
         updated before the record is serialised or the state is lost on the
         next read; and the fold reads nothing but the rules themselves, so the
-        one write this call already makes carries it for free. A caller that
-        passes no list asks no questions and pays for none -- an experiment
-        with no rules skips the fold outright. Collecting the events is what
-        ``fired`` is for; the fold itself happens whether or not a list is given,
-        because a rule's streak has to advance with the observations it counts.
+        one write this call already makes carries it for free.
+
+        The fold happens whether or not a list was passed. It is the record's
+        rules being brought up to date with the record's own observations
+        rather than a service to this caller: a streak that skipped whatever
+        was logged through a path asking no questions would be counting a
+        series the run never had, and would fire late or not at all.
+        ``fired`` only says where the notifications go, and an experiment with
+        no rules skips the fold outright either way.
         """
         items = list(
             observations.items() if hasattr(observations, "items") else observations
@@ -374,14 +373,8 @@ class ExperimentStore:
             experiment = Experiment(env_id=env_id, name=env_id)
         for key, value in items:
             experiment.add_metric(key, value, step)
-        # The rules are folded whether or not the caller collects the events:
-        # the streak and the fire count are part of the record, and a caller
-        # that passes no list must not leave them behind the observations.
-        # The events are only handed over once the write has succeeded. Until
-        # then they exist only on this call's local experiment, which a failed
-        # write discards, so a retry sees the streak as it was and fires again
-        # rather than finding the event already spent.
         events = alert_rules.evaluate(experiment, items, step)
+        # Handed over only once the write succeeds, so a retry cannot report a firing twice.
         written = self._write(env_id, env, experiment)
         if fired is not None:
             fired.extend(events)

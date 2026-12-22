@@ -524,7 +524,9 @@ class TestAlertNotifications(AlertsTestCase):
 
         self.assertEqual(quiet.code, 200)
         self.assertEqual(loud.code, 200)
-        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2 at step 2"])
+        self.assertEqual(
+            self.notifications(sub), ["main: loss is 2.5, > 2.0 at step 2"]
+        )
         self.assertEqual(sub.last("notification")["data"]["type"], "warning")
 
     def test_the_firing_is_recorded_on_the_rule(self):
@@ -590,7 +592,10 @@ class TestAlertNotifications(AlertsTestCase):
 
     def test_an_integer_too_wide_for_a_float_does_not_break_the_request(self):
         # JSON has no bound on integer length, and both the comparison and
-        # the conversion behind it raise OverflowError on one this wide.
+        # the conversion behind it raise OverflowError on one this wide. The
+        # threshold rule cannot judge it and stays quiet; the 'nan' rule is
+        # the one that catches it, because an integer a float cannot hold is
+        # a metric whose arithmetic ran away just as an infinity is.
         sub = self.subscribe()
         self.set_alert(condition="> 2.0")
         self.set_alert(condition="nan")
@@ -598,7 +603,9 @@ class TestAlertNotifications(AlertsTestCase):
         response = self.log_metric(10**400, step=5)
 
         self.assertEqual(response.code, 200)
-        self.assertEqual(self.notifications(sub), [])
+        self.assertEqual(
+            self.notifications(sub), ["main: loss is not a finite number at step 5"]
+        )
 
     def test_a_stall_watch_fires_on_the_run_that_stopped_improving(self):
         sub = self.subscribe()
@@ -650,7 +657,10 @@ class TestAlertNotifications(AlertsTestCase):
 
         expected = {
             "command": "notification",
-            "data": {"message": "main: loss is 2.5, > 2 at step 1", "type": "warning"},
+            "data": {
+                "message": "main: loss is 2.5, > 2.0 at step 1",
+                "type": "warning",
+            },
         }
         self.assertEqual(websocket.last("notification"), expected)
         self.assertEqual(polling.last("notification"), expected)
@@ -843,7 +853,9 @@ class TestAWriteThatFails(AlertsTestCase):
         retried = self.log_metric(2.5, step=1)
 
         self.assertEqual(retried.code, 200)
-        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2 at step 1"])
+        self.assertEqual(
+            self.notifications(sub), ["main: loss is 2.5, > 2.0 at step 1"]
+        )
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
         # the observation the failed request appended must not survive it, or
         # the retry would store the same observation twice
@@ -1071,7 +1083,7 @@ class TestAWriteThatFails(AlertsTestCase):
         retried = self.log_metric(2.5)
 
         self.assertEqual(retried.code, 200)
-        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2"])
+        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2.0"])
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
 
     @staticmethod
@@ -1134,7 +1146,7 @@ class TestAWriteThatFails(AlertsTestCase):
         # is the second, and it is the one the subscriber hears about.
         self.assertEqual(failed.code, 500)
         self.assertEqual(committed.code, 200)
-        self.assertEqual(self.notifications(sub), ["main: loss is 2.6, > 2"])
+        self.assertEqual(self.notifications(sub), ["main: loss is 2.6, > 2.0"])
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
 
     def test_two_firing_metrics_with_the_second_save_failing_notify_once(self):
@@ -1149,7 +1161,7 @@ class TestAWriteThatFails(AlertsTestCase):
         # only continues the streak, and its failed save changes nothing.
         self.assertEqual(committed.code, 200)
         self.assertEqual(failed.code, 500)
-        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2"])
+        self.assertEqual(self.notifications(sub), ["main: loss is 2.5, > 2.0"])
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
 
     @staticmethod

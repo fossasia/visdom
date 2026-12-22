@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from visdom.experiments.alerts import Alert, MAX_ALERTS_PER_ENV
+from visdom.experiments.alerts import Alert, condition_name, MAX_ALERTS_PER_ENV
 
 STATUS_RUNNING = "running"
 STATUS_FINISHED = "finished"
@@ -470,12 +470,20 @@ class Experiment:
         Without a ``condition`` every rule watching that metric goes, which is
         what a caller who set one rule means and what a caller who set three
         means too. With one, only that rule goes.
+
+        A ``condition`` is read with
+        :func:`~visdom.experiments.alerts.condition_name`, so the rule can be
+        named either way round: ``">"`` names it, and so does the ``"> 2.0"``
+        the caller wrote when they set it -- which is the spelling they have
+        in hand, and which would otherwise match no stored rule at all and
+        clear nothing while reporting success. A condition that is not one is
+        a ``ValueError`` here rather than a silent nothing-removed.
         """
+        wanted = None if condition is None else condition_name(condition)
         kept = [
             alert
             for alert in self.alerts
-            if alert.key != key
-            or (condition is not None and alert.condition != condition)
+            if alert.key != key or (wanted is not None and alert.condition != wanted)
         ]
         removed = len(self.alerts) - len(kept)
         self.alerts = kept
