@@ -54,6 +54,7 @@ class Poller {
   constructor(correctPathname, _handleMessage, onConnect, onDisconnect) {
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
+    this.queryPending = false;
     var url = window.location;
     this.target =
       url.protocol + '//' + url.host + correctPathname() + 'socket_wrap';
@@ -97,6 +98,12 @@ class Poller {
   };
 
   poll = () => {
+    // Keep response batches in order, including polls triggered by send().
+    // A query stays pending until its body has been read and dispatched.
+    if (this.queryPending) {
+      return;
+    }
+    this.queryPending = true;
     // Post message to query possible socket messages
     postData(this.target, { message_type: 'query', sid: this.sid })
       .then((res) => res.json())
@@ -111,7 +118,10 @@ class Poller {
         () => {
           this.close();
         }
-      );
+      )
+      .finally(() => {
+        this.queryPending = false;
+      });
   };
 }
 
