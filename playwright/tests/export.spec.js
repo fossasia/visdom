@@ -210,7 +210,8 @@ test.describe('Test Export All Plots', () => {
     const downloadedStems = downloads.map((d) =>
       d.filename.replace(/\.svg$/, '')
     );
-    expect(downloadedStems.sort()).toEqual([...visibleGraphIds].sort());
+    expect(downloadedStems.sort()).toEqual(['_line_plot_a_', '_line_plot_b_']);
+    expect(downloadedStems).not.toContain('scatter_plot');
     expect(downloadedStems).not.toContain(hiddenGraphIds[0]);
   });
 

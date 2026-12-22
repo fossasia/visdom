@@ -145,8 +145,14 @@ const mergeAxisZoom = (
     : oldAxis;
 };
 
+const sanitizeFilename = (name) =>
+  String(name || '')
+    .trim()
+    .replace(/[/\\:*?"<>|]+/g, '_')
+    .replace(/^\.+$/, '');
+
 var PlotPane = forwardRef(function PlotPane(props, ref) {
-  const { contentID, type, selected } = props;
+  const { contentID, type, selected, title } = props;
   const isHistory = type === 'plot_history';
 
   // state variables
@@ -223,6 +229,12 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
     setTimeout(() => window.URL.revokeObjectURL(url), 1000);
   };
 
+  const rawLayoutTitle = props.content?.layout?.title;
+  const fallbackTitle =
+    typeof rawLayoutTitle === 'string' ? rawLayoutTitle : rawLayoutTitle?.text;
+  const baseFilename =
+    sanitizeFilename(title || fallbackTitle) || contentID || 'plot';
+
   const handleExport = useCallback(
     (format, dpi, options = {}) => {
       const { silent = false, signal } = options;
@@ -249,7 +261,7 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
             }
             downloadImageAsPdf(
               dataUrl,
-              `${contentID || 'plot'}.pdf`,
+              `${baseFilename}.pdf`,
               PDF_CAPTURE_DPI,
               { silent, rethrow: silent }
             );
@@ -271,7 +283,7 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
             if (isAborted()) {
               return { ok: false, aborted: true };
             }
-            downloadSvgDataUrl(dataUrl, `${contentID || 'plot'}.svg`);
+            downloadSvgDataUrl(dataUrl, `${baseFilename}.svg`);
             return { ok: true };
           })
           .catch((err) => {
@@ -290,7 +302,7 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
           if (isAborted()) {
             return { ok: false, aborted: true };
           }
-          const filename = `${contentID || 'plot'}.${format}`;
+          const filename = `${baseFilename}.${format}`;
           if (format === 'jpg') {
             downloadJpegWithDpi(dataUrl, filename, dpiToEmbed);
           } else {
@@ -304,7 +316,7 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
           return { ok: false, error: err };
         });
     },
-    [contentID]
+    [baseFilename]
   );
 
   useImperativeHandle(
@@ -326,7 +338,7 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
     const url = window.URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${contentID || 'plot'}_metadata.json`;
+    link.download = `${baseFilename}_metadata.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
