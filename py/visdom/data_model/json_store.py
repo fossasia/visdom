@@ -27,19 +27,24 @@ from visdom.utils.server_utils import escape_eid, LazyEnvData
 from visdom.utils.shared_utils import copy_json_data, ensure_dir_exists, NanSafeEncoder
 
 HASHED_ENV_RE = re.compile(r"^hash_[a-f0-9]{64}\.json$", re.IGNORECASE)
-def _is_filename_too_long(error,path):
-    """return whether "error" represents an overlong filename"""
-    if error.errno== errno.ENAMETOOLONG:
-        return True
-    if getattr(error,"winerror",None)==206:
-        return True
+HASH_FALLBACK_DIRNAME = ".hash"
 
 
-    return(
-        os.name== "nt"
-        and error.errno == errno.EINVAL
-        and len(os.path.abspath(path))>260
+def _is_filename_too_long(error, attempted_path):
+    """Return whether ``error`` represents an overlong filename."""
+    if error.errno == errno.ENAMETOOLONG:
+        return True
+    if getattr(error, "winerror", None) == 206:
+        return True
+
+    if os.name != "nt" or error.errno != errno.EINVAL:
+        return False
+
+    utf16_length = (
+        len(os.path.abspath(attempted_path).encode("utf-16-le", "surrogatepass")) // 2
     )
+    return utf16_length > 260
+
 
 #: The small facts an env file holds outside its windows: the experiment
 #: metadata blob and, for a ``hash_<sha256>.json`` fallback, the real env id.
@@ -240,13 +245,31 @@ class JSONStore(DataStore):
     def _hash_path(self, eid):
         """Return the ``hash_<sha256>.json`` fallback path for ``eid``.
 
-        No containment check is needed here: the filename is entirely a hex
-        digest, so no part of ``eid`` survives into it.
+        New fallback files live in a reserved directory so a primary env id
+        such as ``hash_<sha256(long_id)>`` cannot collide with them.
         """
         safe_eid = self._safe_eid(eid)
         base = os.path.abspath(self.env_path)
         hashed_id = hashlib.sha256(safe_eid.encode("utf-8")).hexdigest()
+        return os.path.abspath(
+            os.path.join(
+                base,
+                HASH_FALLBACK_DIRNAME,
+                "hash_{0}.json".format(hashed_id),
+            )
+        )
+
+    def _legacy_hash_path(self, eid):
+        """Return the legacy top-level hash-fallback path for ``eid``."""
+        safe_eid = self._safe_eid(eid)
+        base = os.path.abspath(self.env_path)
+        hashed_id = hashlib.sha256(safe_eid.encode("utf-8")).hexdigest()
         return os.path.abspath(os.path.join(base, "hash_{0}.json".format(hashed_id)))
+
+    def _hash_matches(self, eid, path):
+        """Return whether ``path`` is the hash fallback for ``eid``."""
+        record = self._read_meta(path)
+        return record.readable and record.name == self._safe_eid(eid)
 
     def _resolve_existing(self, eid):
         """Return the existing file path for ``eid`` (primary or hash), or ``None``.
@@ -256,14 +279,22 @@ class JSONStore(DataStore):
         containment guarantee has to hold at the point the path leaves it.
         """
         base = os.path.abspath(self.env_path)
-        for candidate in (self._primary_path(eid), self._hash_path(eid)):
+        candidates = (
+            (self._primary_path(eid), False),
+            (self._hash_path(eid), True),
+            (self._legacy_hash_path(eid), True),
+        )
+        for candidate, is_hash in candidates:
             if candidate is None:
                 continue
             path = os.path.abspath(candidate)
             if not path.startswith(os.path.join(base, "")):
                 continue
-            if os.path.exists(path):
-                return path
+            if not os.path.exists(path):
+                continue
+            if is_hash and not self._hash_matches(eid, path):
+                continue
+            return path
         return None
 
     def save_env(self, eid, env_data):
@@ -352,13 +383,14 @@ class JSONStore(DataStore):
                 raise OSError(errno.ENAMETOOLONG, "env id maps outside env_path")
             self._atomic_write(primary, json.dumps(payload, cls=NanSafeEncoder))
         except OSError as error:
-            if not _is_filename_too_long(error, primary):
+            attempted_path = primary + ".tmp" if primary is not None else primary
+            if not _is_filename_too_long(error, attempted_path):
                 raise
             data_to_save = copy_json_data(payload)
             data_to_save["name"] = self._safe_eid(eid)
-            self._atomic_write(
-                self._hash_path(eid), json.dumps(data_to_save, cls=NanSafeEncoder)
-            )
+            hash_path = self._hash_path(eid)
+            ensure_dir_exists(os.path.dirname(hash_path))
+            self._atomic_write(hash_path, json.dumps(data_to_save, cls=NanSafeEncoder))
         return True
 
     def save_all(self, state):
@@ -591,7 +623,9 @@ class JSONStore(DataStore):
 
         Hash-fallback files are recognised by their exact ``hash_<64 hex>.json``
         shape and resolved to the real id kept inside; every other ``.json`` file
-        yields its filename stem. Sub-directories (e.g. ``view/``) are skipped.
+        yields its filename stem. New fallback files are read from the reserved
+        ``.hash`` directory, while legacy top-level fallback files remain
+        readable. Sub-directories (e.g. ``view/``) are skipped.
 
         The ``hash_<64 hex>.json`` shape is only a naming convention, not a
         guarantee: a user-chosen eid that happens to equal that exact pattern
@@ -611,21 +645,33 @@ class JSONStore(DataStore):
             return []
         envs = []
         seen = set()
-        for name in os.listdir(self.env_path):
-            if not name.endswith(".json"):
+        fallback_dir = os.path.join(self.env_path, HASH_FALLBACK_DIRNAME)
+        directories = (
+            (self.env_path, False),
+            (fallback_dir, True),
+        )
+        for directory, is_fallback_dir in directories:
+            if not os.path.isdir(directory):
                 continue
-            path = os.path.join(self.env_path, name)
-            if not os.path.isfile(path):
-                continue
-            seen.add(os.path.abspath(path))
-            stem = name[: -len(".json")]
-            if HASHED_ENV_RE.match(name):
-                record = self._read_meta(path)
-                if not record.readable:
+            for name in os.listdir(directory):
+                if not name.endswith(".json"):
                     continue
-                envs.append(record.name if record.name is not None else stem)
-            else:
-                envs.append(stem)
+                path = os.path.join(directory, name)
+                if not os.path.isfile(path):
+                    continue
+                seen.add(os.path.abspath(path))
+                stem = name[: -len(".json")]
+                if HASHED_ENV_RE.match(name):
+                    record = self._read_meta(path)
+                    if not record.readable:
+                        continue
+                    if is_fallback_dir:
+                        if record.name is not None:
+                            envs.append(record.name)
+                    else:
+                        envs.append(record.name if record.name is not None else stem)
+                elif not is_fallback_dir:
+                    envs.append(stem)
         self._prune_meta(seen)
         return sorted(envs)
 
@@ -679,46 +725,58 @@ class JSONStore(DataStore):
         return ""
 
     def _undo_paths(self, eid):
-        """Return ``(undo_dir, plain_path, hashed_path)`` for ``eid``'s undo file.
+        """Return undo paths for ``eid``: plain, new hash, and legacy hash.
 
-        ``hashed_path`` mirrors ``serialize_env``'s fallback for env ids whose
-        plain filename would exceed the filesystem limit.
+        New hash fallbacks live in a reserved directory. The legacy top-level
+        path remains a read target for existing undo files.
         """
         safe_eid = self._safe_eid(eid)
         undo_dir = os.path.join(self.env_path, UNDO_DIRNAME)
         plain = os.path.join(undo_dir, "{0}.json".format(safe_eid))
         hashed_id = hashlib.sha256(safe_eid.encode("utf-8")).hexdigest()
-        hashed = os.path.join(undo_dir, "hash_{0}.json".format(hashed_id))
-        return undo_dir, plain, hashed
+        hashed = os.path.join(
+            undo_dir,
+            HASH_FALLBACK_DIRNAME,
+            "hash_{0}.json".format(hashed_id),
+        )
+        legacy_hashed = os.path.join(undo_dir, "hash_{0}.json".format(hashed_id))
+        return undo_dir, plain, hashed, legacy_hashed
 
     def load_undo(self, eid):
         """Return ``eid``'s undo stack (a list), or ``[]`` if missing/corrupt."""
         if self.env_path is None:
             return []
-        _, plain, hashed = self._undo_paths(eid)
-        path = plain if os.path.exists(plain) else hashed
-        if not os.path.exists(path):
+        _, plain, hashed, legacy_hashed = self._undo_paths(eid)
+        if os.path.exists(hashed + ".cleared"):
             return []
-        data = read_json_file(path)
-        if data is UNREADABLE_JSON:
-            logging.warning(f"Could not read undo stack for env {eid}; ignoring it")
-            return []
-        return data if isinstance(data, list) else []
+        for path in (plain, hashed, legacy_hashed):
+            if not os.path.exists(path):
+                continue
+            data = read_json_file(path)
+            if data is UNREADABLE_JSON:
+                logging.warning(f"Could not read undo stack for env {eid}; ignoring it")
+                return []
+            return data if isinstance(data, list) else []
+        return []
 
     def save_undo(self, eid, stack):
         """Atomically persist ``eid``'s undo stack; no-op when persistence is off."""
         if self.env_path is None:
             return
-        undo_dir, plain, hashed = self._undo_paths(eid)
+        undo_dir, plain, hashed, _ = self._undo_paths(eid)
         os.makedirs(undo_dir, exist_ok=True)
         payload = json.dumps(stack, cls=NanSafeEncoder)
         try:
             target = plain
             self._atomic_write(plain, payload)
         except OSError as error:
-            if not _is_filename_too_long(error, plain):
+            if not _is_filename_too_long(error, plain + ".tmp"):
                 raise
             target = hashed
+            ensure_dir_exists(os.path.dirname(hashed))
+            cleared = hashed + ".cleared"
+            if os.path.exists(cleared):
+                os.remove(cleared)
             self._atomic_write(hashed, payload)
         return target
 
@@ -726,10 +784,18 @@ class JSONStore(DataStore):
         """Remove ``eid``'s on-disk undo history; no-op when persistence is off."""
         if self.env_path is None:
             return
-        _, plain, hashed = self._undo_paths(eid)
+        _, plain, hashed, _ = self._undo_paths(eid)
         for path in (plain, hashed):
             if os.path.exists(path):
                 try:
                     os.remove(path)
                 except OSError as e:
                     logging.error(f"Failed to delete undo file {path}: {e}")
+        safe_eid = self._safe_eid(eid)
+        overlong_id = len(safe_eid.encode("utf-16-le", "surrogatepass")) // 2 > 255
+        if overlong_id:
+            try:
+                ensure_dir_exists(os.path.dirname(hashed))
+                self._atomic_write(hashed + ".cleared", "")
+            except OSError as error:
+                logging.error(f"Failed to mark undo file {hashed} cleared: {error}")

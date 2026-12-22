@@ -59,10 +59,12 @@ On-disk layout under `env_path`:
 ```
 <env_path>/
   <eid>.json                 # one file per environment
-  hash_<sha256>.json         # fallback for ids too long to be a filename
+  .hash/hash_<sha256>.json   # collision-safe fallback for long ids
+  hash_<sha256>.json         # legacy top-level fallback, read for compatibility
   view/layouts.json          # saved-views layout blob
   .undo/<eid>.json           # per-env closed-pane undo stack (atomic writes)
-  .undo/hash_<sha256>.json   # undo fallback for over-long ids
+  .undo/.hash/hash_<sha256>.json # undo fallback for over-long ids
+  .undo/hash_<sha256>.json   # legacy undo fallback, read for compatibility
 ```
 
 Key behaviours:
@@ -78,8 +80,10 @@ Key behaviours:
   Saves, loads, deletes and existence checks all funnel through the same path
   helpers so they agree on the file a given id maps to.
 - **Long-id fallback.** An id whose plain filename would exceed the filesystem
-  limit is stored as `hash_<sha256>.json` with its real id kept in a `name`
-  field inside the file; `list_envs` resolves those back to the real id.
+  limit is stored under the reserved `.hash` directory as
+  `hash_<sha256>.json` with its real id kept in a `name` field inside the file;
+  `list_envs` resolves those back to the real id. Legacy top-level hash files
+  remain readable.
 - **Byte-stable JSON.** Env files are written with `NanSafeEncoder` so `NaN`/inf
   survive the round trip; `load_env` returns only the canonical `jsons`/`reload`
   fields (plus an `experiment` metadata blob when present), dropping internal

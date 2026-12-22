@@ -55,7 +55,8 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
         long_name = "x" * 300
         self.create_text_window(eid=long_name, content="long name")
         self.save([long_name])
-        files = os.listdir(self.env_path)
+        fallback_dir = os.path.join(self.env_path, ".hash")
+        files = os.listdir(fallback_dir)
         hashed = [f for f in files if f.startswith("hash_") and f.endswith(".json")]
         self.assertTrue(hashed, files)
 

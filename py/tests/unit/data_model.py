@@ -43,6 +43,23 @@ def test_is_a_data_store(store):
     assert isinstance(store, DataStore)
 
 
+def test_windows_einval_uses_utf16_path_length(monkeypatch):
+    """A supplementary character can push a path over MAX_PATH in UTF-16."""
+    monkeypatch.setattr(json_store_module.os, "name", "nt")
+    attempted_path = "C:\\env\\" + "😀" * 130 + ".tmp"
+    error = OSError(errno.EINVAL, "invalid argument")
+
+    assert json_store_module._is_filename_too_long(error, attempted_path)
+
+
+def test_windows_einval_with_short_path_is_not_filename_too_long(monkeypatch):
+    """An unrelated EINVAL on a short path must still be re-raised."""
+    monkeypatch.setattr(json_store_module.os, "name", "nt")
+    error = OSError(errno.EINVAL, "invalid argument")
+
+    assert not json_store_module._is_filename_too_long(error, "C:\\env\\main.json.tmp")
+
+
 def test_save_then_load_round_trip(store):
     """A saved environment is read back unchanged."""
     env = _env()
@@ -228,6 +245,21 @@ def test_long_name_hash_fallback_round_trips(store):
     assert store.load_env(long_eid)["jsons"] == _env()["jsons"]
 
 
+def test_hash_fallback_does_not_overwrite_a_primary_hash_name(store):
+    """A long id and a short id with the same hash filename stay separate."""
+    long_eid = "e" * 5000
+    short_eid = "hash_" + hashlib.sha256(long_eid.encode("utf-8")).hexdigest()
+    short_env = _env("short")
+    long_env = _env("long")
+
+    store.save_env(short_eid, short_env)
+    store.save_env(long_eid, long_env)
+
+    assert store.load_env(short_eid) == short_env
+    assert store.load_env(long_eid) == long_env
+    assert store.list_envs() == sorted([short_eid, long_eid])
+
+
 def test_layouts_round_trip(store):
     """Saved layouts read back byte-for-byte as the same string."""
     blob = '[["view A", {"win_0": [0, 0, 3, 3]}]]'
@@ -280,6 +312,27 @@ def test_undo_long_name_hash_fallback_round_trips(store):
     stack = [["win_0", {"id": "win_0"}]]
     store.save_undo(long_eid, stack)
     assert store.load_undo(long_eid) == stack
+
+
+def test_hash_undo_fallback_does_not_overwrite_a_primary_hash_name(store):
+    """Undo fallbacks and primary hash-shaped ids remain separate."""
+    long_eid = "e" * 5000
+    short_eid = "hash_" + hashlib.sha256(long_eid.encode("utf-8")).hexdigest()
+    short_stack = [["short", {"id": "short"}]]
+    long_stack = [["long", {"id": "long"}]]
+
+    store.save_undo(short_eid, short_stack)
+    store.save_undo(long_eid, long_stack)
+
+    assert store.load_undo(short_eid) == short_stack
+    assert store.load_undo(long_eid) == long_stack
+
+    store.clear_undo(long_eid)
+    assert store.load_undo(long_eid) == []
+    assert store.load_undo(short_eid) == short_stack
+
+    store.save_undo(long_eid, long_stack)
+    assert store.load_undo(long_eid) == long_stack
 
 
 @pytest.mark.parametrize("eid", ["../evil", "subdir/../evil", "/etc/evil"])
@@ -561,8 +614,33 @@ def test_hash_fallback_file_reports_the_real_id(store, env_path):
     long_eid = "e" * 5000
     store.save_env(long_eid, _env())
 
-    assert _hashed_name(long_eid) in os.listdir(env_path)
+    fallback_dir = os.path.join(env_path, json_store_module.HASH_FALLBACK_DIRNAME)
+    assert _hashed_name(long_eid) in os.listdir(fallback_dir)
     assert store.list_envs() == [long_eid]
+
+
+def test_legacy_hash_fallback_is_still_loaded(store, env_path):
+    """Top-level hash files written by older versions remain readable."""
+    long_eid = "e" * 5000
+    payload = _env()
+    payload["name"] = long_eid
+    with open(os.path.join(env_path, _hashed_name(long_eid)), "w") as fn:
+        json.dump(payload, fn)
+
+    assert store.load_env(long_eid) == _env()
+    assert store.list_envs() == [long_eid]
+
+
+def test_legacy_undo_hash_fallback_is_still_loaded(store, env_path):
+    """Legacy top-level undo hash files remain readable."""
+    long_eid = "e" * 5000
+    undo_dir = os.path.join(env_path, ".undo")
+    os.makedirs(undo_dir)
+    stack = [["win_0", {"id": "win_0"}]]
+    with open(os.path.join(undo_dir, _hashed_name(long_eid)), "w") as fn:
+        json.dump(stack, fn)
+
+    assert store.load_undo(long_eid) == stack
 
 
 def test_hash_shaped_file_missing_name_field_falls_back_to_its_stem(store, env_path):
