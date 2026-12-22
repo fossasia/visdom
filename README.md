@@ -1221,7 +1221,7 @@ It accepts either:
 
 The following `opts` are supported:
 - `opts.title`      : plot title (`string`; default includes ROC-AUC)
-- `opts.legend`     : two legend labels for curve and baseline (`list`)
+- `opts.legend`     : two legend labels for curve and baseline (`list`, `tuple`, or `ndarray`)
 - `opts.xlabel`     : x-axis label (`string`; default = `False Positive Rate`)
 - `opts.ylabel`     : y-axis label (`string`; default = `True Positive Rate`)
 - `opts.layoutopts` : additional backend layout options (`dict`)
@@ -1239,7 +1239,7 @@ A baseline showing the true class prevalence is only drawn for the
 
 The following `opts` are supported:
 - `opts.title`      : plot title (`string`; default includes PR-AUC)
-- `opts.legend`     : two legend labels for curve and baseline (`list`); only one label is needed when no baseline is drawn
+- `opts.legend`     : two legend labels for curve and baseline (`list`, `tuple`, or `ndarray`); only one label is needed when no baseline is drawn
 - `opts.xlabel`     : x-axis label (`string`; default = `Recall`)
 - `opts.ylabel`     : y-axis label (`string`; default = `Precision`)
 - `opts.layoutopts` : additional backend layout options (`dict`)
@@ -1268,7 +1268,7 @@ vis.calibration_curve(y_true, y_prob, n_bins=10, strategy="uniform")
 
 The following `opts` are supported:
 - `opts.title`      : plot title (`string`; default includes ECE)
-- `opts.legend`     : two legend labels for curve and diagonal (`list`)
+- `opts.legend`     : two legend labels for curve and diagonal (`list`, `tuple`, or `ndarray`)
 - `opts.xlabel`     : x-axis label (`string`; default = `Mean predicted probability`)
 - `opts.ylabel`     : y-axis label (`string`; default = `Fraction of positives`)
 - `opts.layoutopts` : additional backend layout options (`dict`)
