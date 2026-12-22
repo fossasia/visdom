@@ -31,19 +31,54 @@ _SECTION = (
 )
 
 _FIT_DEPTH = contextvars.ContextVar("_visdom_sklearn_fit_depth", default=0)
+_PATCHES = weakref.WeakKeyDictionary()
+
+
+def _record_patch(owner, name, original, patched):
+    """Track a process-wide patch so ``close()`` can restore it."""
+    _PATCHES.setdefault(owner, []).append((name, original, patched))
 
 
 def _enable_thread_context_propagation():
-    """Propagate fit nesting depth only through joblib threading tasks."""
+    """Propagate fit nesting depth through joblib threading tasks.
+
+    This uses joblib's private ThreadingBackend.submit hook. If the hook is
+    unavailable or incompatible, threaded CV may log fold fits individually.
+    """
     try:
         from joblib._parallel_backends import ThreadingBackend
     except ImportError:
+        warnings.warn(
+            "VisdomSklearnLogger cannot propagate fit context to joblib "
+            "threads; threaded cross-validation may log fold fits.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return
 
     original_submit = getattr(ThreadingBackend, "submit", None)
-    if original_submit is None or getattr(
-        original_submit, "_visdom_fit_depth_patched", False
-    ):
+    if original_submit is None:
+        warnings.warn(
+            "VisdomSklearnLogger cannot propagate fit context to joblib "
+            "threads; threaded cross-validation may log fold fits.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return
+    if getattr(original_submit, "_visdom_fit_depth_patched", False):
+        return
+    try:
+        submit_params = inspect.signature(original_submit).parameters
+    except (TypeError, ValueError):
+        submit_params = {}
+    if not {"func", "callback"}.issubset(submit_params):
+        warnings.warn(
+            "VisdomSklearnLogger does not recognize joblib's private "
+            "ThreadingBackend.submit API; threaded cross-validation may log "
+            "fold fits.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return
 
     @functools.wraps(original_submit)
@@ -70,6 +105,7 @@ def _enable_thread_context_propagation():
 
     patched_submit._visdom_fit_depth_patched = True
     ThreadingBackend.submit = patched_submit
+    _record_patch(ThreadingBackend, "submit", original_submit, patched_submit)
 
 
 class VisdomSklearnLogger:
@@ -96,6 +132,12 @@ class VisdomSklearnLogger:
     passed to fit(), so they are in-sample and not held-out estimates.
     A multioutput fit pools its targets into one residual plot.
 
+    ``autolog()`` installs process-wide sklearn patches and returns the logger.
+    Call ``close()`` when logging is no longer needed to restore them. Threaded
+    cross-validation context propagation uses joblib's private
+    ``ThreadingBackend.submit`` hook; if joblib changes that hook, a warning
+    explains that fold fits may be logged individually.
+
     Every pane is keyed on the estimator instance, so refitting the same
     estimator replaces its panes instead of opening new ones. Distinct
     estimator objects always get their own panes.
@@ -119,7 +161,6 @@ class VisdomSklearnLogger:
             viz = _visdom.Visdom()
         self.viz = viz
         self.env = env
-        _enable_thread_context_propagation()
         self._wins = weakref.WeakKeyDictionary()
         self._seq = 0
 
@@ -148,6 +189,7 @@ class VisdomSklearnLogger:
             _ms_val = None
 
         instance = cls(viz, env)
+        _enable_thread_context_propagation()
         _viz_env = getattr(instance.viz, "env", None)
         instance.env = (
             env
@@ -176,6 +218,20 @@ class VisdomSklearnLogger:
                 "_permutation_test_score",
             ):
                 instance._patch_func(_ms_val, fn_name)
+        return instance
+
+    def close(self):
+        """Stop logging and restore sklearn/joblib methods patched by autolog()."""
+        cls = self.__class__
+        if cls.active not in (None, self):
+            return
+        if cls.active is self:
+            cls.active = None
+        for owner, patches in list(_PATCHES.items()):
+            for name, original, patched in patches:
+                if getattr(owner, name, None) is patched:
+                    setattr(owner, name, original)
+        _PATCHES.clear()
 
     @staticmethod
     def _fit_signature(original):
@@ -257,6 +313,7 @@ class VisdomSklearnLogger:
 
         patched_fit._visdom_patched = True
         cls.fit = patched_fit
+        _record_patch(cls, "fit", original, patched_fit)
 
     def _patch_func(self, module, func_name):
         """Wrap CV helper functions so inner fold fits increment nesting depth."""
@@ -279,6 +336,7 @@ class VisdomSklearnLogger:
 
         patched_func._visdom_patched = True
         setattr(module, func_name, patched_func)
+        _record_patch(module, func_name, original, patched_func)
 
     def _win(self, est, name):
         """Window id for one of est's panes, stable across refits.

@@ -65,9 +65,9 @@ class DummyVisdom:
 @pytest.fixture
 def dummy_viz():
     viz = DummyVisdom()
-    VisdomSklearnLogger.autolog(viz=viz, env="test_sklearn_cv")
+    logger = VisdomSklearnLogger.autolog(viz=viz, env="test_sklearn_cv")
     yield viz
-    VisdomSklearnLogger.active = None
+    logger.close()
 
 
 @pytest.fixture(scope="module")
@@ -88,6 +88,28 @@ def test_standalone_fit_logs_once(dummy_viz, sample_data):
     assert len(dummy_viz.calls) == 1
     assert dummy_viz.calls[0][0] == "text"
     assert dummy_viz.windows == ["LogisticRegression_1_summary"]
+
+
+def test_close_restores_global_patches(sample_data):
+    viz = DummyVisdom()
+    original_fit = LogisticRegression.fit
+    original_cv_score = sklearn.model_selection.cross_val_score
+
+    logger = VisdomSklearnLogger.autolog(viz=viz, env="test_sklearn_cv")
+    assert LogisticRegression.fit is not original_fit
+    assert sklearn.model_selection.cross_val_score is not original_cv_score
+
+    replacement = VisdomSklearnLogger.autolog(viz=viz, env="test_sklearn_cv")
+    logger.close()
+    assert VisdomSklearnLogger.active is replacement
+    assert LogisticRegression.fit is not original_fit
+
+    replacement.close()
+    assert LogisticRegression.fit is original_fit
+    assert sklearn.model_selection.cross_val_score is original_cv_score
+    X, y = sample_data
+    LogisticRegression(max_iter=200).fit(X, y)
+    assert viz.calls == []
 
 
 def test_cross_val_score_suppresses_fold_logging(dummy_viz, sample_data):

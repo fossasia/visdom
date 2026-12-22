@@ -11,10 +11,11 @@
 These exercise the logger's pane-building logic directly (``_log_plain``,
 ``_log_cv``, ``_log_history``, ``_log_regression_diagnostics``, ``_win``)
 against a mocked viz. ``autolog()`` is deliberately never called here: it
-monkeypatches every real sklearn estimator class for the life of the
-process, which would leak across the rest of the suite. The nested-fit
-depth bookkeeping that ``autolog()`` relies on is instead exercised through
-``_patch`` against small local classes defined per test.
+monkeypatches every real sklearn estimator class process-wide. Its patches
+can be restored with ``close()``, but using local classes keeps these tests
+isolated. The nested-fit depth bookkeeping that ``autolog()`` relies on is
+instead exercised through ``_patch`` against small local classes defined
+per test.
 """
 
 import unittest
@@ -469,7 +470,7 @@ class TestPatchDepth(unittest.TestCase):
         VisdomSklearnLogger.active = self.logger
 
     def tearDown(self):
-        VisdomSklearnLogger.active = None
+        self.logger.close()
 
     def test_single_fit_logs_once(self):
         class Est:

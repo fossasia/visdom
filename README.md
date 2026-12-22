@@ -558,7 +558,7 @@ See `example/train_lightning_example.py` for a full working example.
 
 **Requirements:** `pip install visdom scikit-learn`
 
-`visdom.loggers.VisdomSklearnLogger` patches all sklearn `fit()` calls so every estimator trained after `autolog()` logs to Visdom automatically — no per-estimator code needed.
+`visdom.loggers.VisdomSklearnLogger` patches all sklearn `fit()` calls so every estimator trained after `autolog()` logs to Visdom automatically — no per-estimator code needed. `autolog()` returns the logger; call `close()` when logging is finished to restore the process-wide patches.
 
 **Plain estimators** (classifiers, regressors, clusterers) produce a text pane with the estimator name, dataset shape, training score, fit time, and all hyperparameters.
 
@@ -574,6 +574,8 @@ See `example/train_lightning_example.py` for a full working example.
 
 **Note:** one logger is active at a time. Calling `autolog()` again switches the active env **silently** — no warning is raised, and the previous env stops receiving updates.
 
+**Note:** threaded cross-validation context propagation uses joblib's private `ThreadingBackend.submit` hook. If that hook is unavailable or changes incompatibly, the logger warns that threaded CV may log fold fits individually.
+
 ```python
 import visdom
 from visdom.loggers import VisdomSklearnLogger
@@ -582,7 +584,7 @@ from sklearn.linear_model import Ridge
 from sklearn.model_selection import GridSearchCV
 
 viz = visdom.Visdom()
-VisdomSklearnLogger.autolog()
+logger = VisdomSklearnLogger.autolog()
 
 clf = RandomForestClassifier(n_estimators=100)
 clf.fit(X_train, y_train)        # -> text pane
@@ -592,6 +594,8 @@ reg.fit(X_train, y_train)        # -> text pane
 
 gs = GridSearchCV(clf, param_grid, cv=3)
 gs.fit(X_train, y_train)         # -> bar chart + text pane
+
+logger.close()                   # restore sklearn/joblib patches
 ```
 
 If you have a custom Visdom connection (non-default port, remote server, auth), pass it explicitly:
@@ -600,7 +604,11 @@ If you have a custom Visdom connection (non-default port, remote server, auth), 
 import visdom
 
 viz = visdom.Visdom(port=8098, server="http://myserver")
-VisdomSklearnLogger.autolog(viz, env="sklearn_run")
+logger = VisdomSklearnLogger.autolog(viz, env="sklearn_run")
+try:
+    model.fit(X_train, y_train)
+finally:
+    logger.close()
 ```
 
 **Parameters:**
