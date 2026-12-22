@@ -168,6 +168,9 @@ export function formatValue(value) {
     }
     return String(rounded);
   }
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    return JSON.stringify(value);
+  }
   return String(value);
 }
 
@@ -377,6 +380,21 @@ const MAX_CATEGORIES = 12;
 
 export const STATUS_ORDER = ['running', 'finished', 'failed'];
 
+// Identifies a value by its content, so equal lists and dicts share a key.
+function valueKey(value) {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (value === null || typeof value !== 'object') return String(value);
+  if (Array.isArray(value)) return '[' + value.map(valueKey).join(',') + ']';
+  const fields = Object.keys(value)
+    .sort()
+    .map((key) => JSON.stringify(key) + ':' + valueKey(value[key]));
+  return '{' + fields.join(',') + '}';
+}
+
+export function sameValue(a, b) {
+  return a === b || valueKey(a) === valueKey(b);
+}
+
 function distinctValues(records, accessor) {
   const seen = new Map();
   let missing = 0;
@@ -386,7 +404,7 @@ function distinctValues(records, accessor) {
       missing += 1;
       return;
     }
-    const key = typeof value + ':' + String(value);
+    const key = valueKey(value);
     if (!seen.has(key)) seen.set(key, value);
   });
   return { values: Array.from(seen.values()), missing };
@@ -459,7 +477,7 @@ function passesSpec(record, spec, entry, accessor) {
     return value >= entry.lo && value <= entry.hi;
   }
   if (!entry.values || entry.values.length === 0) return true;
-  return entry.values.indexOf(value) !== -1;
+  return entry.values.some((picked) => sameValue(picked, value));
 }
 
 export function applyFilters(records, specs, filters) {
@@ -498,15 +516,6 @@ export function countActiveFilters(filters, specs) {
     if (narrowed || !keepsMissing(entry)) count += 1;
   });
   return count;
-}
-
-export function sameValue(a, b) {
-  if (typeof a === 'boolean' || typeof b === 'boolean') return a === b;
-  if (typeof a === 'number' && typeof b === 'number') {
-    if (Number.isNaN(a) && Number.isNaN(b)) return true;
-    return a === b;
-  }
-  return a === b;
 }
 
 export function buildComparison(records, columns) {
