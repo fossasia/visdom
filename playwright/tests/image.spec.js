@@ -480,6 +480,46 @@ test.describe('Image Pane', () => {
     });
   });
 
+  test('Image Compare Mode: an image linked by URL gets no guessed extension', async ({
+    page,
+    request,
+  }) => {
+    const envs = ['A', 'B'].map((s) => `compare_url_${s}_${Date.now()}`);
+    for (const eid of envs) {
+      const response = await request.post('/events', {
+        data: {
+          eid,
+          win: 'linked',
+          opts: { title: 'Linked' },
+          data: [{ type: 'image', content: { src: '/static/favicon.png' } }],
+        },
+      });
+      expect(response.ok()).toBeTruthy();
+    }
+
+    await closeEnvs(page);
+    await openEnv(page, envs[0]);
+    await openEnv(page, envs[1]);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'Linked' })
+      .first();
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    // Read the attribute itself: the browser may add its own extension.
+    await page.evaluate(() => {
+      window.__downloadNames = [];
+      HTMLAnchorElement.prototype.click = function () {
+        window.__downloadNames.push(this.download);
+      };
+    });
+    await comparePane.locator("button[title='save']").click();
+    await expect
+      .poll(() => page.evaluate(() => window.__downloadNames))
+      .toEqual(['Linked_1', 'Linked_2']);
+  });
+
   test('image_compare_basic: captions are visible and do not overlap images', async ({
     page,
   }) => {
