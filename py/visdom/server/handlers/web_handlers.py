@@ -1171,8 +1171,14 @@ class EnvHandler(BaseHandler):
                 if self.workspace_slug
                 else ""
             )
-            target_path = f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
-            parsed_target = urlsplit(target_path)
+            target_path = (
+                f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
+            )
+            target = target_path
+            if self.request.query:
+                target = f"{target}?{self.request.query}"
+
+            parsed_target = urlsplit(target)
             if (
                 parsed_target.scheme
                 or parsed_target.netloc
@@ -1183,10 +1189,6 @@ class EnvHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="Invalid environment redirect"
                 )
-
-            target = target_path
-            if self.request.query:
-                target = f"{target}?{self.request.query}"
             self.redirect(target)
             return
 
