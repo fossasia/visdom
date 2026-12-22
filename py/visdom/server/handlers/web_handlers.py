@@ -1213,6 +1213,11 @@ class EnvHandler(BaseHandler):
             )
 
         if original_eid != eid and eid not in {".", ".."}:
+            if self.workspace_slug in {".", ".."}:
+                raise tornado.web.HTTPError(
+                    400, reason="Invalid workspace redirect"
+                )
+
             workspace_prefix = (
                 f"/vis/w/{quote(self.workspace_slug, safe='')}"
                 if self.workspace_slug
