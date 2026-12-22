@@ -113,6 +113,29 @@ class PostHandler(BaseHandler):
         if "opts" in req and not isinstance(req["opts"], Mapping):
             raise tornado.web.HTTPError(400, reason="'opts' must be an object")
 
+        visdom_content_types = frozenset(
+            (
+                "image_history",
+                "plot_history",
+                "image",
+                "text",
+                "properties",
+                "hparams",
+                "table",
+                "network",
+                "embeddings",
+            )
+        )
+        is_visdom_content_pane = (
+            data[0]["type"] in visdom_content_types and "content" in data[0]
+        )
+        if not is_visdom_content_pane and (
+            "layout" not in req or not isinstance(req["layout"], Mapping)
+        ):
+            raise tornado.web.HTTPError(
+                400, reason="'layout' must be an object for plot requests"
+            )
+
         eid = extract_eid(req)
         await ensure_env_loaded(self, eid)
 
@@ -1278,22 +1301,27 @@ class CompareHandler(BaseHandler):
                 return
 
 
+_JSON_WHITESPACE = " \t\n\r"
+
+
 def _decode_json_body(body):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
     as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
+    it needs are missing. Only JSON whitespace is trimmed, so a non-breaking
+    space or any other Unicode space stays in the text and is rejected.
+    Anything else that is not a JSON object is the caller's error: without
+    this check, malformed JSON, a bare list, or nesting past the decoder's
+    recursion limit would surface as an unhandled exception and a 500 rather
+    than a 400 naming what was wrong with the request.
     """
     try:
-        text = tornado.escape.to_basestring(body).strip()
+        text = tornado.escape.to_basestring(body).strip(_JSON_WHITESPACE)
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error

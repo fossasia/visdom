@@ -26,6 +26,7 @@ from testutils.http import VisdomHTTPTestCase
 pytestmark = pytest.mark.integration
 
 INVALID_JSON = "{invalid"
+DEEP_JSON = '{"a":' * 1500 + "1" + "}" * 1500
 NOT_OBJECTS = ([1, 2, 3], "text", 7, None)
 
 
@@ -103,6 +104,24 @@ class TestEventsMalformedBody(VisdomHTTPTestCase):
 
         self.assertEqual(resp.code, 200)
 
+    def test_scatter_without_layout_is_a_bad_request(self):
+        for payload in (
+            {"data": [{"type": "scatter", "x": [1, 2], "y": [3, 4]}]},
+            {"data": [{"type": "scatter", "x": [1], "y": [2]}], "layout": "bad"},
+        ):
+            resp = self.post_json("/events", payload)
+
+            self.assertEqual(resp.code, 400, payload)
+            self.assertIn("layout", resp.reason)
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_deeply_nested_json_is_a_bad_request(self):
+        resp = self.raw("/events", DEEP_JSON)
+
+        self.assertEqual(resp.code, 400)
+        self.assertIn("valid JSON", resp.reason)
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
 
 class TestUpdateMalformedBody(VisdomHTTPTestCase):
     def test_invalid_json_is_a_bad_request(self):
@@ -138,6 +157,17 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
 
             self.assertEqual(resp.code, 400, win)
             self.assertIn("win", resp.reason)
+
+    def test_deeply_nested_json_is_a_bad_request(self):
+        resp = self.fetch(
+            "/update",
+            method="POST",
+            body=DEEP_JSON,
+            headers={"Content-Type": "application/json"},
+        )
+
+        self.assertEqual(resp.code, 400)
+        self.assertIn("valid JSON", resp.reason)
 
     def test_a_valid_update_still_works(self):
         win = self.create_window([{"type": "text", "content": "a"}], win="w")
