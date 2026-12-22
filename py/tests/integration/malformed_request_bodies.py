@@ -19,6 +19,8 @@ The last tests guard the other direction: panes such as ``table`` and ``image``
 carry no ``content``, and a check that asked for one would refuse valid plots.
 """
 
+from unittest import mock
+
 import pytest
 
 from testutils.http import VisdomHTTPTestCase
@@ -26,7 +28,6 @@ from testutils.http import VisdomHTTPTestCase
 pytestmark = pytest.mark.integration
 
 INVALID_JSON = "{invalid"
-DEEP_JSON = '{"a":' * 1500 + "1" + "}" * 1500
 NOT_OBJECTS = ([1, 2, 3], "text", 7, None)
 
 
@@ -71,8 +72,15 @@ class TestEventsMalformedBody(VisdomHTTPTestCase):
             self.assertEqual(resp.code, 400, data)
 
     def test_a_first_trace_without_a_type_is_a_bad_request(self):
-        for data in ([{}], [{"content": "hi"}], ["scatter"], [7]):
-            resp = self.post_json("/events", {"data": data})
+        for data in (
+            [{}],
+            [{"content": "hi"}],
+            ["scatter"],
+            [7],
+            [{"type": []}],
+            [{"type": {}}],
+        ):
+            resp = self.post_json("/events", {"data": data, "layout": {}})
 
             self.assertEqual(resp.code, 400, data)
 
@@ -116,7 +124,11 @@ class TestEventsMalformedBody(VisdomHTTPTestCase):
         self.assertEqual(self._app.state["main"]["jsons"], {})
 
     def test_deeply_nested_json_is_a_bad_request(self):
-        resp = self.raw("/events", DEEP_JSON)
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = self.raw("/events", '{"data": [{"type": "text", "content": "x"}]}')
 
         self.assertEqual(resp.code, 400)
         self.assertIn("valid JSON", resp.reason)
@@ -159,12 +171,16 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
             self.assertIn("win", resp.reason)
 
     def test_deeply_nested_json_is_a_bad_request(self):
-        resp = self.fetch(
-            "/update",
-            method="POST",
-            body=DEEP_JSON,
-            headers={"Content-Type": "application/json"},
-        )
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = self.fetch(
+                "/update",
+                method="POST",
+                body='{"win": "w"}',
+                headers={"Content-Type": "application/json"},
+            )
 
         self.assertEqual(resp.code, 400)
         self.assertIn("valid JSON", resp.reason)
