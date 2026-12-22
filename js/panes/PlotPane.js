@@ -229,11 +229,14 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
     setTimeout(() => window.URL.revokeObjectURL(url), 1000);
   };
 
-  const rawLayoutTitle = props.content?.layout?.title;
+  const rawLayoutTitle = content?.layout?.title;
   const fallbackTitle =
     typeof rawLayoutTitle === 'string' ? rawLayoutTitle : rawLayoutTitle?.text;
   const baseFilename =
-    sanitizeFilename(title || fallbackTitle) || contentID || 'plot';
+    sanitizeFilename(title) ||
+    sanitizeFilename(fallbackTitle) ||
+    contentID ||
+    'plot';
 
   const handleExport = useCallback(
     (format, dpi, options = {}) => {
@@ -259,12 +262,15 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
             if (isAborted()) {
               return { ok: false, aborted: true };
             }
-            downloadImageAsPdf(
+            const exported = downloadImageAsPdf(
               dataUrl,
               `${baseFilename}.pdf`,
               PDF_CAPTURE_DPI,
               { silent, rethrow: silent }
             );
+            if (exported === false) {
+              return { ok: false, error: new Error('PDF export failed') };
+            }
             return { ok: true };
           })
           .catch((err) => {
@@ -303,10 +309,15 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
             return { ok: false, aborted: true };
           }
           const filename = `${baseFilename}.${format}`;
-          if (format === 'jpg') {
-            downloadJpegWithDpi(dataUrl, filename, dpiToEmbed);
-          } else {
-            downloadPngWithDpi(dataUrl, filename, dpiToEmbed);
+          const exported =
+            format === 'jpg'
+              ? downloadJpegWithDpi(dataUrl, filename, dpiToEmbed)
+              : downloadPngWithDpi(dataUrl, filename, dpiToEmbed);
+          if (exported === false) {
+            return {
+              ok: false,
+              error: new Error(`${format.toUpperCase()} export failed`),
+            };
           }
           return { ok: true };
         })

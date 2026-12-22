@@ -184,6 +184,7 @@ export function downloadImageAsPdf(
     link.click();
     document.body.removeChild(link);
     setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    return true;
   } catch (err) {
     if (!silent) {
       showToast('Failed to build PDF', 'error', { duration: 4000 });
@@ -193,5 +194,6 @@ export function downloadImageAsPdf(
     if (rethrow) {
       throw err;
     }
+    return false;
   }
 }
