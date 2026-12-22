@@ -8,7 +8,7 @@ import json
 from typing import Annotated, Any, Literal
 
 from visdom.experiments.read_views import POINT_DEFAULT, POINT_MAX, ROW_DEFAULT, ROW_MAX
-from visdom.mcp.reader import Reader
+from visdom.mcp.reader import Reader, ReaderError
 
 
 def create_server(reader):
@@ -31,7 +31,11 @@ def create_server(reader):
     async def read(route, arguments, field=None):
         data = await asyncio.to_thread(reader.read, route, arguments)
         if field is not None:
-            data = data[field]
+            data = data.get(field)
+            if not isinstance(data, dict):
+                raise ReaderError(
+                    f"Visdom response has a missing or invalid {field} object."
+                )
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         return CallToolResult(
             content=[TextContent(type="text", text=text)], structuredContent=data
@@ -77,12 +81,15 @@ def create_server(reader):
         )
 
     async def compare_runs(
-        env_ids: Annotated[list[str], Field(min_length=2, max_length=10)],
+        env_ids: Annotated[list[str], Field(min_length=1, max_length=10)],
         metric: str | None = None,
         statistic: Literal["last", "min", "max"] | None = None,
         order: Literal["ascending", "descending"] | None = None,
     ) -> read_result:
-        """Compare named runs. Supply metric, statistic and order together for a ranking with supporting samples."""
+        """Read one run or compare up to ten distinct runs.
+
+        One ID returns a run object under "run". Multiple IDs return comparison
+        sections. Supply metric, statistic and order together to rank the runs."""
         return await read(
             "experiments/compare",
             dict(env_ids=env_ids, metric=metric, statistic=statistic, order=order),

@@ -1747,7 +1747,8 @@ and regular Python client still support password login.
 - `search_runs` finds tracked runs by query, including tags and latest metrics.
 - `get_run` returns settings, tags, status and the latest samples.
 - `get_metric_history` pages through a metric's recorded values, steps and times.
-- `compare_runs` compares 2–10 named runs. For example, use `metric="loss"`,
+- `compare_runs` accepts 1–10 distinct run IDs. One ID returns details under
+  `run`, while multiple IDs return comparison sections. For example, use `metric="loss"`,
   `statistic="min"` and `order="ascending"` to find the lowest recorded loss.
   Use `statistic="last"` to rank by the final logged sample.
 - `list_environments` and `inspect_environment` also read plot-only dashboards.

@@ -3,11 +3,14 @@
 
 """Read compact results from one authorized workspace."""
 
+from concurrent.futures import Executor
+from dataclasses import dataclass
 from functools import cached_property
 
 import tornado.escape
 import tornado.web
 
+from visdom.data_model import DataStore
 from visdom.experiments import DEFAULT_SORT_FIELD, ExperimentStore
 from visdom.experiments import read_views as views
 from visdom.server.handlers.base_handlers import BaseHandler
@@ -27,7 +30,7 @@ def decode_body(body):
         args = tornado.escape.json_decode(
             tornado.escape.to_basestring(body).strip() or "{}"
         )
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
@@ -234,11 +237,20 @@ def _saved_environment(storage, eid, args):
     return _environment_view(None, _load_saved_environment(storage, eid), args)
 
 
+@dataclass(frozen=True)
+class _ColdReadState:
+    """Expose only the selected store and shared services, never default panes."""
+
+    storage: DataStore
+    storage_executor: Executor
+    login_enabled: bool
+    readonly: bool = True
+
+
 class CompactReadHandler(BaseHandler):
     """Use existing workspace data without creating a workspace's default main."""
 
     always_compact = False
-    cold_storage = None
 
     @cached_property
     def arguments(self):
@@ -270,24 +282,28 @@ class CompactReadHandler(BaseHandler):
         if manager is None:
             raise tornado.web.HTTPError(403, reason="Workspace storage is unavailable")
         self.workspace_id = workspace_id
-        loaded = manager.loaded_space(workspace_id)
-        if loaded is None:
-            self.cold_storage = manager.workspace_storage(workspace_id)
-        else:
+        loaded = manager.loaded_space(workspace_id, slug=slug or self.workspace_slug)
+        if loaded is not None:
             self.server_state = loaded
+            return
+        # The normal state constructor would create main on a read.
+        self.server_state = _ColdReadState(
+            manager.workspace_storage(workspace_id),
+            self.storage_executor,
+            self.login_enabled,
+        )
 
     def compact_result(self, func, *args):
-        storage = self.cold_storage if self.cold_storage is not None else self.storage
-        read = run_on_storage_executor(self, func, storage, self.arguments, *args)
+        read = run_on_storage_executor(self, func, self.storage, self.arguments, *args)
         return self._finish_read(read)
 
     async def _read_environment(self):
         eid = _text(self.arguments, "eid")
         if eid is not None:
             eid = escape_eid(eid)
-        if self.cold_storage is not None:
+        if isinstance(self.server_state, _ColdReadState):
             return await run_on_storage_executor(
-                self, _saved_environment, self.cold_storage, eid, self.arguments
+                self, _saved_environment, self.storage, eid, self.arguments
             )
         if eid is None:
             with watch_env_list_deletes(self) as deleted:

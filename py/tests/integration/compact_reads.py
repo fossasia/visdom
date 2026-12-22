@@ -21,6 +21,16 @@ pytestmark = pytest.mark.integration
 
 
 class TestStandaloneRead(auth.LoginTestCase):
+    def test_read_endpoints_require_login(self):
+        for path in (
+            "/env_state",
+            "/experiments/search",
+            "/experiments/compare",
+            "/experiments/history",
+        ):
+            for body in ("{}", '{"view":"summary"}'):
+                assert self.fetch(path, method="POST", body=body).code == 401, path
+
     def test_keyed_read_requires_workspace_routing(self):
         response = self.fetch(
             "/env_state",
@@ -42,6 +52,29 @@ class TestStandaloneRead(auth.LoginTestCase):
                 await asyncio.to_thread(reader.read, "env_state", {})
         finally:
             reader.close()
+
+
+class TestReadBodies(VisdomHTTPTestCase):
+    def test_empty_and_invalid_bodies(self):
+        for path in ("/env_state", "/experiments/search", "/experiments/compare"):
+            for body in ("", "  ", "{}"):
+                expected = 400 if path == "/experiments/compare" else 200
+                assert self.fetch(path, method="POST", body=body).code == expected
+            for body in ("{", "[]", "null"):
+                assert self.fetch(path, method="POST", body=body).code == 400
+
+        with patch("tornado.escape.json_decode", side_effect=RecursionError):
+            assert self.fetch("/env_state", method="POST", body="{}").code == 400
+
+    def test_search_limits_by_view(self):
+        for limit, applied in ((0, 0), (None, 1000), (1001, 1000), (10.0, 10)):
+            response = self.post_json("/experiments/search", {"limit": limit})
+            assert response.code == 200
+            assert json.loads(response.body)["limit"] == applied
+            compact = self.post_json(
+                "/experiments/search", {"view": "summary", "limit": limit}
+            )
+            assert compact.code == 400
 
 
 class TestWindowIds(VisdomHTTPTestCase):
@@ -114,6 +147,26 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         )
         assert response.code == status, response.body
         return json.loads(response.body) if status == 200 else None
+
+    def test_cold_read_is_detached_and_loaded_read_refreshes_slug(self):
+        manager = self._app.workspace_env_manager
+        bound = []
+        original = compact_reads.CompactReadHandler.bind_workspace
+
+        def capture(handler, *args, **kwargs):
+            original(handler, *args, **kwargs)
+            bound.append(handler.server_state)
+
+        with patch.object(compact_reads.CompactReadHandler, "bind_workspace", capture):
+            self.read("/env_state", {"view": "summary"})
+            cold = bound.pop()
+            assert not hasattr(cold, "state")
+            assert cold.storage.env_path == manager.workspace_storage("ws-a").env_path
+            assert manager.loaded_space("ws-a") is None
+            loaded = manager.space("ws-a", slug="old-name")
+            self.read("/env_state", {"view": "summary"})
+            assert bound.pop() is loaded
+            assert loaded.slug == "alpha"
 
     def test_first_reads_create_nothing_then_writer_can_initialize(self):
         manager = self._app.workspace_env_manager

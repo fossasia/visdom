@@ -325,11 +325,13 @@ paths:
       tags: [Environment]
       summary: List environments or read an environment's windows
       description: >
-        An empty object lists environment IDs. An eid alone returns its pane data.
+        An empty or whitespace-only body is treated as an empty object and lists
+        environment IDs. An eid alone returns its pane data. Malformed JSON and
+        JSON values other than objects return 400.
         Summary mode pages through IDs, windows, traces or numeric points.
         Include eid to list windows, win to list traces, and trace_index to read points.
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -547,7 +549,11 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to search.
-        Summary mode accepts 1–50 rows, defaults to 20, and returns only run metadata and the sort value.
+        An empty or whitespace-only body is treated as an empty object. Malformed
+        JSON and JSON values other than objects return 400.
+        Summary mode accepts 1–50 rows, defaults to 20, and returns only run
+        metadata and the sort value. It requires integer JSON literals for
+        limit and offset. The full view also accepts whole numbers like 10.0.
         Every page reads the current workspace. Changes to the matching runs
         or their sort order between pages can repeat or skip runs.
       requestBody:
@@ -576,8 +582,9 @@ paths:
                 limit:
                   description: >
                     Maximum number of experiments in the reply. In the full
-                    view, zero returns just the count and null requests the
-                    full cap of 1000. Larger inputs are capped at 1000.
+                    view the default is 100. Zero returns just the count.
+                    Null or any value above 1000 applies a limit of 1000.
+                    The response reports the applied limit and the uncapped total.
                 offset:
                   type: integer
                   minimum: 0
@@ -624,10 +631,9 @@ paths:
                           Total matches for the query, ignoring `limit`/`offset`.
                       limit:
                         type: integer
-                        description: >
-                          The limit actually applied to this reply, after the cap.
-                          Never `null`: a request that asked for everything is
-                          answered with the number it was given.
+                        minimum: 0
+                        maximum: 1000
+                        description: The limit applied after capping, even when fewer rows match.
                       offset:
                         type: integer
                         description: The offset applied to this reply.
@@ -641,9 +647,12 @@ paths:
           description: >
             Invalid request — a body that is not a JSON object, malformed
             `query` syntax, a non-string `query`/`sort_by`, a `limit`/`offset`
-            that is not a non-negative integer, or an `offset` + `limit` past
-            the 10000 window. Also returned when authentication is required but
-            not provided.
+            outside the selected view's range, or an `offset` + applied
+            `limit` past the 10000 window.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
 
   /experiments/compare:
     post:
@@ -671,7 +680,11 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to compare.
-        Summary mode accepts 1–10 distinct IDs. One ID returns its details. Supply metric, statistic and order together to rank a comparison.
+        An empty or whitespace-only body is treated as an empty object. This
+        returns 400 because env_ids is required. Malformed JSON and JSON values
+        other than objects also return 400.
+        Summary mode accepts 1–10 distinct IDs. One ID returns its details.
+        Supply metric, statistic and order together to rank a comparison.
       requestBody:
         required: true
         content:
@@ -750,8 +763,12 @@ paths:
           description: >
             Invalid request — the body is not a JSON object, or `env_ids` is
             missing, empty, not a list, names more than 1000 environments, or
-            holds something other than strings.
-            Also returned when authentication is required but not provided.
+            holds something other than strings. Summary mode also rejects
+            duplicate IDs, more than ten IDs and incomplete ranking options.
+        "401":
+          description: Authentication required.
+        "403":
+          description: Workspace access refused.
         "404":
           description: One or more of the given `env_ids` has no experiment.
 

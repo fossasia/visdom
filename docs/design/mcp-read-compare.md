@@ -22,7 +22,7 @@ The reader verifies TLS certificates, refuses redirects and reports access error
 | `search_runs` | Accept `query`, `sort_by`, `descending`, `offset` and `limit`. Return run IDs, names, status, times and the sort value. Tags, dates and latest metric values use Visdom's existing query semantics. |
 | `get_run` | Take one environment ID. Return the tracked run's settings, tags, status and latest metric samples. The run ID is its environment ID. |
 | `get_metric_history` | Take an environment ID, metric name, offset and limit. Return that metric's samples in logging order, each with its value, recorded timestamp and optional step. |
-| `compare_runs` | Take 2–10 distinct `env_ids`. Return shared and differing settings, tags and latest metric values. For ranking, provide `metric`, `statistic` (`last`, `min` or `max`) and `order` (`ascending` or `descending`) together. Return the value, step and timestamp supporting each rank. |
+| `compare_runs` | Take 1–10 distinct `env_ids`. One ID returns details under `run`. Multiple IDs return shared and differing settings, tags and latest metric values. For ranking, provide `metric`, `statistic` (`last`, `min` or `max`) and `order` (`ascending` or `descending`) together. Return the value, step and timestamp supporting each rank. |
 | `list_environments` | Page through the workspace's environment IDs in name order. This includes dashboards containing only plots. |
 | `inspect_environment` | Take an environment ID to list its window IDs, titles and types. Add a window ID for its trace names, indices and point counts. Add a trace index to page through a numeric curve's x/y points. Media and other pane types return identifying metadata. A trace with no known sample count returns null for `point_count`. |
 
@@ -35,6 +35,10 @@ For comparisons, `last` means the last logged sample. `min` and `max` consider f
 | `POST /experiments/search` and `POST /experiments/compare` | Add optional `view="summary"`. Build compact rows on the storage worker before serializing. The existing response stays available when the field is omitted. A one-ID compact comparison supplies `get_run`. |
 | `POST /experiments/history` | An authenticated read taking `eid`, `metric`, `offset` and `limit`. Count offsets within that metric so later appends preserve earlier page positions. |
 | `POST /env_state` | Add `view="summary"` to list environments or inspect an existing environment, window or trace. Return only the selected page. Keep the bridge's request bodies limited to these read operations. |
+
+The three POST routes above that accept `view="summary"` parse an empty or whitespace-only body as `{}`. This lists environments on `/env_state` and searches all runs on `/experiments/search`. Comparison still requires `env_ids`. Malformed JSON and non-object bodies return 400. Missing authentication returns 401.
+
+Full searches default to 100 results. A limit of zero returns only the count. A null limit or a value above 1000 applies the 1000-row cap. Compact searches default to 20 results and reject limits outside 1–50. Both enforce the 10,000-row search window after applying the limit.
 
 On the first tool call, check the existing `GET /health` at the configured base URL for the `X-Visdom-Read-Version: 1` response header. This route checks the server build before opening a workspace. A healthy response without the header asks the user to upgrade. A 404 at this stage asks them to check the base URL. Cache only a successful check. Each successful compact reply repeats the version header. A workspace-scoped reply also carries the resolved `X-Visdom-Workspace` slug. The reader verifies both before using the reply. Preserve 401 and 403 as access errors. A missing workspace or run at this stage is a data-access error.
 

@@ -5,6 +5,7 @@ import json
 import shutil
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -121,7 +122,17 @@ class TestReadTools(VisdomHTTPTestCase):
                     limit=500,
                 )
             )["points"] == [{"x": 1, "y": 3}]
-            assert (
-                await client.call_tool("compare_runs", {"env_ids": ["base"]})
-            ).isError
+            single = await call("compare_runs", env_ids=["base"])
+            assert single["run"] == await call("get_run", env_id="base")
+            for ids in ([], [str(i) for i in range(11)]):
+                assert (
+                    await client.call_tool("compare_runs", {"env_ids": ids})
+                ).isError
+            with patch(
+                "visdom.experiments.read_views.compare",
+                return_value={"env_ids": ["base"]},
+            ):
+                missing = await client.call_tool("get_run", {"env_id": "base"})
+            assert missing.isError
+            assert "missing or invalid run" in missing.content[0].text
             assert requests[0] == "/health" and requests.count("/health") == 1
