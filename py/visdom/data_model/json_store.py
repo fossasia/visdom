@@ -27,6 +27,19 @@ from visdom.utils.server_utils import escape_eid, LazyEnvData
 from visdom.utils.shared_utils import copy_json_data, ensure_dir_exists, NanSafeEncoder
 
 HASHED_ENV_RE = re.compile(r"^hash_[a-f0-9]{64}\.json$", re.IGNORECASE)
+def _is_filename_too_long(error,path):
+    """return whether "error" represents an overlong filename"""
+    if error.errno== errno.ENAMETOOLONG:
+        return True
+    if getattr(error,"winerror",None)==206:
+        return True
+
+
+    return(
+        os.name== "nt"
+        and error.errno == errno.EINVAL
+        and len(os.path.abspath(path))>260
+    )
 
 #: The small facts an env file holds outside its windows: the experiment
 #: metadata blob and, for a ``hash_<sha256>.json`` fallback, the real env id.
@@ -338,8 +351,8 @@ class JSONStore(DataStore):
             if primary is None:
                 raise OSError(errno.ENAMETOOLONG, "env id maps outside env_path")
             self._atomic_write(primary, json.dumps(payload, cls=NanSafeEncoder))
-        except OSError as e:
-            if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) != 206:
+        except OSError as error:
+            if not _is_filename_too_long(error, primary):
                 raise
             data_to_save = copy_json_data(payload)
             data_to_save["name"] = self._safe_eid(eid)
@@ -702,8 +715,8 @@ class JSONStore(DataStore):
         try:
             target = plain
             self._atomic_write(plain, payload)
-        except OSError as e:
-            if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) != 206:
+        except OSError as error:
+            if not _is_filename_too_long(error, plain):
                 raise
             target = hashed
             self._atomic_write(hashed, payload)
