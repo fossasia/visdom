@@ -24,7 +24,7 @@ import os
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import tornado.escape
 from visdom.utils.shared_utils import (
@@ -1171,7 +1171,20 @@ class EnvHandler(BaseHandler):
                 if self.workspace_slug
                 else ""
             )
-            target = f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
+            target_path = f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
+            parsed_target = urlsplit(target_path)
+            if (
+                parsed_target.scheme
+                or parsed_target.netloc
+                or not parsed_target.path.startswith("/")
+                or parsed_target.path.startswith("//")
+                or "\\" in parsed_target.path
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason="Invalid environment redirect"
+                )
+
+            target = target_path
             if self.request.query:
                 target = f"{target}?{self.request.query}"
             self.redirect(target)
