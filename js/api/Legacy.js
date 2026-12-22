@@ -1,5 +1,10 @@
 import { POLLING_INTERVAL } from '../settings.js';
 
+// Allow slow message batches while keeping the server's 15-second lease alive.
+const QUERY_TIMEOUT = 60000;
+const HEARTBEAT_INTERVAL = 5000;
+const HEARTBEAT_TIMEOUT = 10000;
+
 /**
  * Dispatch an array of raw server messages through a handler.
  *
@@ -31,7 +36,7 @@ function dispatchMessages(messages, handler) {
   });
 }
 
-function postData(url = ``, data = {}) {
+function postData(url = ``, data = {}, signal) {
   return fetch(url, {
     method: 'POST',
     mode: 'cors',
@@ -43,6 +48,7 @@ function postData(url = ``, data = {}) {
     redirect: 'follow',
     referrer: 'no-referrer',
     body: JSON.stringify(data),
+    signal,
   });
 }
 
@@ -55,6 +61,10 @@ class Poller {
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
     this.queryPending = false;
+    this.queryAgain = false;
+    this.heartbeatPending = false;
+    this.closed = false;
+    this.requests = new Map();
     var url = window.location;
     this.target =
       url.protocol + '//' + url.host + correctPathname() + 'socket_wrap';
@@ -65,30 +75,82 @@ class Poller {
       })
       .then((data) => {
         this.finishSetup(data.sid);
-      });
+      })
+      .catch(() => this.close());
   }
 
   finishSetup = (sid) => {
+    if (this.closed) return;
     this.sid = sid;
+    this.lastHeartbeat = performance.now();
     this.poller_id = window.setInterval(() => this.poll(), POLLING_INTERVAL);
     this.onConnect(true);
   };
 
   close = () => {
-    this.onDisconnect();
+    if (this.closed) return;
+    this.closed = true;
     window.clearInterval(this.poller_id);
+    this.requests.forEach((timer, controller) => {
+      window.clearTimeout(timer);
+      controller.abort();
+    });
+    this.requests.clear();
+    this.queryPending = false;
+    this.queryAgain = false;
+    this.heartbeatPending = false;
+    this.onDisconnect();
+  };
+
+  request = (messageType, timeout) => {
+    const controller = new AbortController();
+    // The deadline includes both receiving headers and reading the JSON body.
+    const timer = window.setTimeout(() => this.close(), timeout);
+    this.requests.set(controller, timer);
+    return postData(
+      this.target,
+      { message_type: messageType, sid: this.sid },
+      controller.signal
+    )
+      .then((res) => res.json())
+      .finally(() => {
+        window.clearTimeout(timer);
+        this.requests.delete(controller);
+      });
+  };
+
+  keepAlive = () => {
+    if (
+      this.heartbeatPending ||
+      performance.now() - this.lastHeartbeat < HEARTBEAT_INTERVAL
+    ) {
+      return;
+    }
+    this.lastHeartbeat = performance.now();
+    this.heartbeatPending = true;
+    this.request('heartbeat', HEARTBEAT_TIMEOUT)
+      .then((result) => {
+        if (!this.closed && !result.success) this.close();
+      })
+      .catch(() => this.close())
+      .finally(() => {
+        this.heartbeatPending = false;
+      });
   };
 
   send = (msg) => {
+    if (this.closed) return;
     // Post a messge containing the desired command
     postData(this.target, { message_type: 'send', sid: this.sid, message: msg })
       .then((res) => res.json())
       .then(
         (result) => {
+          if (this.closed) return;
           if (!result.success) {
             this.close();
           } else {
-            this.poll(); // Get a response right now if there is one
+            // Query once the current batch has been dispatched.
+            this.poll(true);
           }
         },
         () => {
@@ -97,18 +159,24 @@ class Poller {
       );
   };
 
-  poll = () => {
+  poll = (followUp = false) => {
+    if (this.closed) return;
     // Keep response batches in order, including polls triggered by send().
     // A query stays pending until its body has been read and dispatched.
     if (this.queryPending) {
+      // Only send acknowledgments request an immediate follow-up. Timer ticks
+      // keep the session alive without draining another batch out of order.
+      if (followUp) this.queryAgain = true;
+      this.keepAlive();
       return;
     }
     this.queryPending = true;
+    this.lastHeartbeat = performance.now();
     // Post message to query possible socket messages
-    postData(this.target, { message_type: 'query', sid: this.sid })
-      .then((res) => res.json())
+    this.request('query', QUERY_TIMEOUT)
       .then(
         (result) => {
+          if (this.closed) return;
           if (!result.success) {
             this.close();
           } else {
@@ -121,6 +189,10 @@ class Poller {
       )
       .finally(() => {
         this.queryPending = false;
+        if (!this.closed && this.queryAgain) {
+          this.queryAgain = false;
+          this.poll();
+        }
       });
   };
 }

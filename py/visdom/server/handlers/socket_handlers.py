@@ -864,7 +864,7 @@ class SocketFailureReason(Enum):
     )
     INVALID_MESSAGE_TYPE = (
         "invalid",
-        "Unrecognized message_type; expected 'query' or 'send'",
+        "Unrecognized message_type; expected 'query', 'heartbeat' or 'send'",
     )
 
     def __new__(cls, value, detail=""):
@@ -948,6 +948,11 @@ def WrapSocketWrapper(BaseWrapper):
             if msg_type == "query":
                 messages = socket_wrap.get_messages()
                 self.write(json.dumps({"success": True, "messages": messages}))
+            elif msg_type == "heartbeat":
+                # A browser can still be reading the previous query's body.
+                # Renew its lease without draining the next ordered batch.
+                socket_wrap.last_read_time = time.time()
+                self.write(json.dumps({"success": True}))
             elif msg_type == "send":
                 msg = args.get("message")
                 if msg is None:

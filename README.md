@@ -216,6 +216,15 @@ Requires `-enable_login`.
 10. `-eager_data_loading` : By default visdom loads environments lazily upon user request. Setting this flag lets visdom pre-fetch all environments upon startup.
 11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
+13. `-use_frontend_client_polling` : Have the browser use HTTP polling instead of WebSockets.
+
+Frontend polling reads one message batch at a time to preserve update order.
+While a batch is pending, a heartbeat every 5 seconds keeps the session alive
+without consuming queued messages. A query has a 60-second deadline covering
+both response headers and body; a heartbeat has a 10-second deadline. If either
+deadline expires, the browser aborts pending reads and shows the connection as
+offline. Use the connection control to reconnect. A successful send queues an
+immediate follow-up query if a batch is already being read.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 

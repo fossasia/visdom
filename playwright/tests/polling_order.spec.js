@@ -10,6 +10,7 @@
 /* eslint-env node */
 
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { test, expect } = require('@playwright/test');
 
@@ -33,35 +34,68 @@ test.beforeEach(async ({ page }) => {
     })
   );
   await page.goto('/polling-harness');
-  await page.clock.install();
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
   await page.evaluate(async () => {
     const { default: Poller } = await import('/polling-harness/Legacy.js');
     window.queries = [];
     window.messages = [];
+    window.heartbeats = [];
     window.disconnects = 0;
+    let session = 0;
     window.fetch = async (_url, options) => {
-      if (!options) return { json: async () => ({ sid: 'test-session' }) };
+      if (!options) {
+        return { json: async () => ({ sid: `test-session-${++session}` }) };
+      }
       const request = JSON.parse(options.body);
       if (request.message_type === 'send') {
         return { json: async () => ({ success: true }) };
       }
-      const query = {};
+      const query = { signal: options.signal };
       const body = new Promise((resolve, reject) => {
         query.resolve = resolve;
         query.reject = reject;
       });
+      const headers = new Promise((resolve, reject) => {
+        query.resolveHeaders = () => resolve({ json: () => body });
+        query.rejectHeaders = reject;
+      });
+      // Tests can also simulate a response that arrives despite cancellation.
+      options.signal?.addEventListener('abort', () => {
+        if (!window.ignoreAbort) {
+          query.reject(new DOMException('aborted', 'AbortError'));
+          query.rejectHeaders(new DOMException('aborted', 'AbortError'));
+        }
+      });
+      // Both promises can be rejected on abort, even before json() is called.
+      body.catch(() => {});
+      headers.catch(() => {});
+      if (request.message_type === 'heartbeat') {
+        window.heartbeats.push(query);
+        if (window.stallHeartbeat) return headers;
+        return { json: async () => ({ success: !window.refuseHeartbeat }) };
+      }
       window.queries.push(query);
       if (window.failFetch) throw new TypeError('network error');
+      if (window.stallFetch) return headers;
       return { json: () => body };
     };
-    await new Promise((resolve) => {
-      window.poller = new Poller(
-        () => '/',
-        (event) => window.messages.push(JSON.parse(event.data)),
-        resolve,
-        () => window.disconnects++
-      );
-    });
+    window.connect = () =>
+      new Promise((resolve) => {
+        window.poller = new Poller(
+          () => '/',
+          (event) => window.messages.push(JSON.parse(event.data)),
+          () => {
+            window.online = true;
+            resolve();
+          },
+          () => {
+            window.online = false;
+            window.disconnects++;
+          }
+        );
+      });
+    await window.connect();
   });
 });
 
@@ -71,7 +105,10 @@ test('serializes timer and send-triggered queries through body dispatch', async 
   await page.clock.runFor(500);
   await expect.poll(() => page.evaluate(() => window.queries.length)).toBe(1);
   // Headers have arrived, but the first response body is still pending.
-  await page.evaluate(() => window.poller.send('command'));
+  await page.evaluate(() => {
+    window.poller.send('command');
+    window.poller.send('another command');
+  });
   await page.clock.runFor(1500);
   expect(await page.evaluate(() => window.queries.length)).toBe(1);
 
@@ -84,7 +121,7 @@ test('serializes timer and send-triggered queries through body dispatch', async 
   await expect
     .poll(() => page.evaluate(() => window.messages))
     .toEqual([{ content: 'older' }]);
-  await page.clock.runFor(500);
+  // No timer tick is needed: the send acknowledgment queued a follow-up.
   await expect.poll(() => page.evaluate(() => window.queries.length)).toBe(2);
   await page.evaluate(() => {
     window.queries[1].resolve({
@@ -95,7 +132,163 @@ test('serializes timer and send-triggered queries through body dispatch', async 
   await expect
     .poll(() => page.evaluate(() => window.messages))
     .toEqual([{ content: 'older' }, { content: 'newer' }]);
+  expect(await page.evaluate(() => window.queries.length)).toBe(2);
 });
+
+test('timer ticks renew the lease without draining a slow response', async ({
+  page,
+}) => {
+  await page.clock.runFor(20500);
+  expect(await page.evaluate(() => window.queries.length)).toBe(1);
+  expect(await page.evaluate(() => window.heartbeats.length)).toBeGreaterThan(
+    2
+  );
+  expect(await page.evaluate(() => window.online)).toBe(true);
+  await page.evaluate(() => {
+    window.queries[0].resolve({
+      success: true,
+      messages: [JSON.stringify({ content: 'slow but successful' })],
+    });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.messages))
+    .toEqual([{ content: 'slow but successful' }]);
+  await page.clock.runFor(500);
+  expect(await page.evaluate(() => window.queries.length)).toBe(2);
+  // The completed first query's deadline must not close the next slow query.
+  await page.clock.runFor(45000);
+  expect(await page.evaluate(() => window.online)).toBe(true);
+  expect(await page.evaluate(() => window.disconnects)).toBe(0);
+});
+
+for (const stage of ['headers', 'body']) {
+  test(`times out ${stage}; reconnect ignores late replies`, async ({
+    page,
+  }) => {
+    await page.evaluate((stage) => {
+      window.stallFetch = stage === 'headers';
+      window.ignoreAbort = true;
+    }, stage);
+    await page.clock.runFor(500);
+    // 120 more interval ticks cannot create concurrent draining queries.
+    await page.evaluate(() => window.poller.send('command'));
+    await page.clock.runFor(60000);
+    expect(await page.evaluate(() => window.queries.length)).toBe(1);
+    expect(await page.evaluate(() => window.online)).toBe(false);
+    expect(await page.evaluate(() => window.queries[0].signal?.aborted)).toBe(
+      true
+    );
+    expect(await page.evaluate(() => window.online)).toBe(false);
+    expect(await page.evaluate(() => window.disconnects)).toBe(1);
+    await page.evaluate(async () => {
+      window.stallFetch = false;
+      await window.connect();
+      window.poller.send('new command');
+    });
+    await expect.poll(() => page.evaluate(() => window.queries.length)).toBe(2);
+    await page.evaluate(() => {
+      window.queries[1].resolve({
+        success: true,
+        messages: [JSON.stringify({ content: 'new session' })],
+      });
+    });
+    await expect
+      .poll(() => page.evaluate(() => window.messages))
+      .toEqual([{ content: 'new session' }]);
+    await page.evaluate(async () => {
+      window.queries[0].resolveHeaders();
+      window.queries[0].resolve({
+        success: true,
+        messages: [JSON.stringify({ content: 'late old session' })],
+      });
+      // Allow both parsing and cleanup of the old request to settle.
+      await new Promise((resolve) => queueMicrotask(resolve));
+    });
+    expect(await page.evaluate(() => window.messages)).toEqual([
+      { content: 'new session' },
+    ]);
+    expect(await page.evaluate(() => window.online)).toBe(true);
+    expect(await page.evaluate(() => window.disconnects)).toBe(1);
+  });
+}
+
+for (const stage of ['headers', 'body']) {
+  test(`aborts a native fetch stalled at ${stage}`, async ({ page }) => {
+    let received = false;
+    let connectionClosed = false;
+    const server = http.createServer((request, response) => {
+      if (request.method === 'GET') {
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ sid: 'native-session' }));
+        return;
+      }
+      response.on('close', () => {
+        connectionClosed = true;
+      });
+      if (stage === 'body') {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.write('{"success":true,"messages":[');
+      }
+      received = true;
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      await page.goto(
+        `http://127.0.0.1:${server.address().port}/polling-harness`
+      );
+      await page.evaluate(async () => {
+        const { default: Poller } = await import('/polling-harness/Legacy.js');
+        window.messages = [];
+        window.disconnects = 0;
+        await new Promise((resolve) => {
+          window.poller = new Poller(
+            () => '/',
+            (event) => window.messages.push(JSON.parse(event.data)),
+            () => {
+              window.online = true;
+              resolve();
+            },
+            () => {
+              window.online = false;
+              window.disconnects++;
+            }
+          );
+        });
+        // Isolate the query deadline from periodic liveness requests.
+        window.clearInterval(window.poller.poller_id);
+        window.poller.poll();
+      });
+      await expect.poll(() => received).toBe(true);
+      await page.clock.runFor(60000);
+      await expect.poll(() => page.evaluate(() => window.online)).toBe(false);
+      await expect.poll(() => connectionClosed).toBe(true);
+      expect(await page.evaluate(() => window.disconnects)).toBe(1);
+      expect(await page.evaluate(() => window.messages)).toEqual([]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+}
+
+for (const failure of ['refusal', 'timeout']) {
+  test(`closes when a heartbeat fails with ${failure}`, async ({ page }) => {
+    await page.evaluate((failure) => {
+      window.refuseHeartbeat = failure === 'refusal';
+      window.stallHeartbeat = failure === 'timeout';
+    }, failure);
+    await page.clock.runFor(15500);
+    expect(await page.evaluate(() => window.disconnects)).toBe(1);
+    expect(await page.evaluate(() => window.online)).toBe(false);
+    expect(await page.evaluate(() => window.queries[0].signal.aborted)).toBe(
+      true
+    );
+    const count = await page.evaluate(() => window.heartbeats.length);
+    await page.clock.runFor(60000);
+    expect(await page.evaluate(() => window.heartbeats.length)).toBe(count);
+    expect(await page.evaluate(() => window.disconnects)).toBe(1);
+  });
+}
 
 test('a successful send polls immediately when no query is pending', async ({
   page,
@@ -136,11 +329,15 @@ test('closing during a query stops further timer queries', async ({ page }) => {
   await page.clock.runFor(1500);
   expect(await page.evaluate(() => window.queries.length)).toBe(1);
   await page.evaluate(() => {
-    window.queries[0].resolve({ success: true, messages: [] });
+    window.queries[0].resolve({
+      success: true,
+      messages: [JSON.stringify({ content: 'late after close' })],
+    });
   });
   await expect
     .poll(() => page.evaluate(() => window.poller.queryPending))
     .toBe(false);
   await page.clock.runFor(1500);
   expect(await page.evaluate(() => window.queries.length)).toBe(1);
+  expect(await page.evaluate(() => window.messages)).toEqual([]);
 });
