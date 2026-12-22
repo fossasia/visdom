@@ -818,6 +818,9 @@ def trim_plot_points(pane, ops=None):
             continue
         if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
             continue
+        # A 2D mesh is a shape, not a run of samples.
+        if trace.get("meta") == "mesh":
+            continue
         is_3d = trace["type"] == "scatter3d"
         coordinates = [
             row

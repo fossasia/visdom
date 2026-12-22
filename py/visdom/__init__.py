@@ -5660,12 +5660,15 @@ class Visdom(object):
             }
         elif ispoly:
             # Plotly has no 2D mesh trace, so each row of Y is drawn as an edge.
-            edges = Y.astype(int)
+            with np.errstate(invalid="ignore"):
+                edges = Y.astype(int)
+            assert np.all(edges == Y), "Y must hold whole vertex indices"
             assert np.all((edges >= 0) & (edges < len(X))), "Y indexes a missing vertex"
+            points = X.tolist()
             x, y = [], []
             for a, b in edges.tolist():
-                x += [X[a, 0].item(), X[b, 0].item(), None]
-                y += [X[a, 1].item(), X[b, 1].item(), None]
+                x += [points[a][0], points[b][0], None]
+                y += [points[a][1], points[b][1], None]
             trace = {"x": x, "y": y, "type": "scatter", "mode": "lines"}
         else:
             trace = {
@@ -5675,10 +5678,13 @@ class Visdom(object):
                 "mode": "lines",
                 "fill": "toself",
             }
-        if not is3d and opts.get("color") is not None:
-            trace["line"] = {"color": opts["color"]}
-            if not ispoly:
-                trace["fillcolor"] = opts["color"]
+        if not is3d:
+            # Marks a shape: it is neither smoothed nor trimmed to max_points.
+            trace["meta"] = "mesh"
+            if opts.get("color") is not None:
+                trace["line"] = {"color": opts["color"]}
+                if not ispoly:
+                    trace["fillcolor"] = opts["color"]
         trace["opacity"] = opts.get("opacity")
         data = [trace]
         return self._send(

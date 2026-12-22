@@ -395,6 +395,13 @@ def test_mesh_two_dimensional_rows_of_y_are_drawn_as_edges(capture_send):
     assert trace(sent)["y"] == [0, 0, None, 0, 1, None]
 
 
+def test_mesh_edges_accept_object_dtype_vertices(capture_send):
+    X = np.array([[0, 0], [1, 2.5]], dtype=object)
+    sent = capture_send(lambda v: v.mesh(X=X, Y=np.array([[0, 1]])))
+    assert trace(sent)["x"] == [0, 1, None]
+    assert trace(sent)["y"] == [0, 2.5, None]
+
+
 def test_mesh_reads_color_and_opacity_from_opts(capture_send):
     sent = capture_send(
         lambda v: v.mesh(
@@ -430,6 +437,8 @@ def test_mesh_3d_reads_color_and_opacity_from_opts(capture_send):
         ),
         (dict(X=np.ones((3, 2)), Y=np.array([[0, 3]])), "Y indexes a missing vertex"),
         (dict(X=np.ones((3, 2)), Y=np.array([[-1, 0]])), "Y indexes a missing vertex"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[-0.5, 1.9]])), "whole vertex indices"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[0, np.nan]])), "whole vertex indices"),
     ],
 )
 def test_mesh_rejects_malformed_input(offline_client, kwargs, message):
