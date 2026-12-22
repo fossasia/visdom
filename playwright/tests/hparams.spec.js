@@ -13,6 +13,8 @@ const RUNS = [
   { layers: [64, 64], optim: { name: 'adam', eps: 1 } },
   { layers: [64, 64], optim: { eps: 1, name: 'adam' } },
   { layers: [64, 64], optim: { name: 'sgd' } },
+  { layers: [128], optim: { name: 'sgd' }, blocks: [{ width: 64 }] },
+  { layers: [128], optim: { name: 'sgd' }, blocks: [{ width: 128 }] },
 ];
 
 test.describe('HParams Pane', () => {
@@ -41,7 +43,9 @@ test.describe('HParams Pane', () => {
   });
 
   test('compare treats equal list params as identical', async ({ page }) => {
-    await page.getByLabel('Select all runs').check();
+    for (const env of envs.slice(0, 3)) {
+      await page.getByLabel(`Select ${env}`).check();
+    }
     await page.getByRole('tab', { name: 'Compare' }).click();
 
     await expect(page.locator('.hparams-compare-lead')).toHaveText(
@@ -52,10 +56,20 @@ test.describe('HParams Pane', () => {
   test('filters match list and dict params by content', async ({ page }) => {
     const shown = page.locator('.hparams-filters-count');
 
-    await page.getByLabel('64,64').check();
-    await expect(shown).toHaveText('showing 3 of 3 runs');
+    await page.getByLabel('[64,64]').check();
+    await expect(shown).toHaveText('showing 3 of 5 runs');
 
     await page.getByLabel('"adam"').check();
-    await expect(shown).toHaveText('showing 2 of 3 runs');
+    await expect(shown).toHaveText('showing 2 of 5 runs');
+  });
+
+  test('search and labels use the text of nested params', async ({ page }) => {
+    const shown = page.locator('.hparams-filters-count');
+    const labels = page.locator('.hparams-filter-check');
+    await expect(labels.getByText('[{"width":64}]')).toBeVisible();
+    await expect(labels.getByText('[{"width":128}]')).toBeVisible();
+
+    await page.getByLabel('Search runs').fill('adam');
+    await expect(shown).toHaveText('showing 2 of 5 runs');
   });
 });

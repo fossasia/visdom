@@ -152,6 +152,12 @@ export function groupColumnTree(columns, groups) {
     .filter(Boolean);
 }
 
+function valueText(value) {
+  return value !== null && typeof value === 'object'
+    ? JSON.stringify(value)
+    : String(value);
+}
+
 export function formatValue(value) {
   if (isMissing(value)) return '—';
   if (typeof value === 'number') {
@@ -168,10 +174,7 @@ export function formatValue(value) {
     }
     return String(rounded);
   }
-  if (typeof value === 'object' && !Array.isArray(value)) {
-    return JSON.stringify(value);
-  }
-  return String(value);
+  return valueText(value);
 }
 
 export function filterRecords(records, query, columns) {
@@ -182,7 +185,7 @@ export function filterRecords(records, query, columns) {
     if (label.indexOf(q) !== -1) return true;
     for (let i = 0; i < columns.length; i++) {
       const v = columns[i].accessor(record);
-      if (!isMissing(v) && String(v).toLowerCase().indexOf(q) !== -1) {
+      if (!isMissing(v) && valueText(v).toLowerCase().indexOf(q) !== -1) {
         return true;
       }
     }
@@ -524,15 +527,17 @@ export function buildComparison(records, columns) {
   (columns || []).forEach((col) => {
     const cells = runs.map((record) => col.accessor(record));
     let present = 0;
-    const groups = [];
+    const byKey = new Map();
     cells.forEach((value) => {
       if (isMissing(value)) return;
       present += 1;
-      const group = groups.find((g) => sameValue(g.value, value));
+      const key = valueKey(value);
+      const group = byKey.get(key);
       if (group) group.count += 1;
-      else groups.push({ value, count: 1 });
+      else byKey.set(key, { value, count: 1 });
     });
     if (present === 0) return;
+    const groups = Array.from(byKey.values());
     const shared = present === runs.length && groups.length === 1;
     if (!sections[col.group]) return;
     sections[col.group].push({
@@ -690,10 +695,7 @@ const NUMERIC = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
 
 function csvCell(value) {
   if (isMissing(value)) return '';
-  const raw =
-    value !== null && typeof value === 'object'
-      ? JSON.stringify(value)
-      : String(value);
+  const raw = valueText(value);
   if (FORMULA_START.test(raw) && !NUMERIC.test(raw)) {
     return '"\'' + raw.replace(/"/g, '""') + '"';
   }
