@@ -92,3 +92,88 @@ for (const directed of [true, false]) {
     }
   });
 }
+
+test('graphs on the same page keep their own arrows and labels', async ({
+  page,
+  request,
+}) => {
+  const env = `network_shared_page_${Date.now()}`;
+  const graphs = [
+    {
+      win: 'directed',
+      directed: true,
+      edges: [
+        { source: 0, target: 1, label: 'd-one' },
+        { source: 1, target: 2, label: 'd-two' },
+      ],
+    },
+    {
+      win: 'undirected',
+      directed: false,
+      edges: [
+        { source: 0, target: 1, label: 'u-one' },
+        { source: 0, target: 2, label: 'u-two' },
+      ],
+    },
+  ];
+  for (const { win, directed, edges } of graphs) {
+    const response = await request.post('/events', {
+      data: {
+        eid: env,
+        win,
+        data: [
+          {
+            type: 'network',
+            content: {
+              nodes: [0, 1, 2].map((name) => ({ name, label: String(name) })),
+              edges,
+            },
+          },
+        ],
+        opts: { title: win, directed, showEdgeLabels: true },
+      },
+    });
+    expect(response.ok()).toBe(true);
+  }
+  await page.goto(`/env/${env}`);
+  await expect(page.locator('.Network_Div .edgelabel')).toHaveCount(4);
+
+  // Look every reference up the way the browser does, in the whole document,
+  // then check that it lands inside the graph that made it.
+  const references = await page
+    .locator('.Network_Div svg')
+    .evaluateAll((svgs) =>
+      svgs.map((svg) => {
+        const isOwn = (id) => svg.contains(document.getElementById(id));
+        return {
+          labels: [...svg.querySelectorAll('textPath')].map((label) => ({
+            text: label.textContent,
+            ownEdge: isOwn(label.href.baseVal.slice(1)),
+          })),
+          arrows: [...svg.querySelectorAll('.link')].map((link) => {
+            const marker = link.getAttribute('marker-end');
+            return marker && isOwn(marker.match(/#([^)"']+)/)[1]);
+          }),
+        };
+      })
+    );
+  const byFirstLabel = Object.fromEntries(
+    references.map((graph) => [graph.labels[0].text, graph])
+  );
+  expect(byFirstLabel).toEqual({
+    'd-one': {
+      labels: [
+        { text: 'd-one', ownEdge: true },
+        { text: 'd-two', ownEdge: true },
+      ],
+      arrows: [true, true],
+    },
+    'u-one': {
+      labels: [
+        { text: 'u-one', ownEdge: true },
+        { text: 'u-two', ownEdge: true },
+      ],
+      arrows: [null, null],
+    },
+  });
+});
