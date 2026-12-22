@@ -18,6 +18,7 @@ markup-bearing content, and the pages that render straight from state.
 import logging
 import os
 import unittest
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -50,6 +51,20 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
         )
         self.assertEqual(response.code, 302)
         self.assertEqual(response.headers["Location"], "/env/a_b%3Fc?view=1")
+
+    def test_env_redirect_cannot_become_an_external_url(self):
+        self.create_text_window(eid="https://evil.example", content="escaped")
+        response = self.fetch(
+            "/env/https%3A%2F%2Fevil.example?next=//evil.example",
+            follow_redirects=False,
+        )
+
+        self.assertEqual(response.code, 302)
+        location = urlsplit(response.headers["Location"])
+        self.assertEqual(location.scheme, "")
+        self.assertEqual(location.netloc, "")
+        self.assertEqual(location.path, "/env/https%3A__evil.example")
+        self.assertEqual(location.query, "next=//evil.example")
 
     def test_env_page_does_not_redirect_dot_segment_ids(self):
         self.create_text_window(eid=" .. ", content="dot segment")
