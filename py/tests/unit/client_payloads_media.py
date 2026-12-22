@@ -1477,8 +1477,15 @@ def test_svg_skips_a_commented_out_root(capture_send):
         "<?example <svg/> ?>",
         "<![CDATA[ <svg/> ]]>",
         "<!DOCTYPE svg [<?pi [ ?>]>",
+        "<!DOCTYPE svg [<!--> ]><svg/> -->]>",
     ],
-    ids=["doctype-entity", "processing-instruction", "cdata", "doctype-pi"],
+    ids=[
+        "doctype-entity",
+        "processing-instruction",
+        "cdata",
+        "doctype-pi",
+        "doctype-comment-starting-with-gt",
+    ],
 )
 def test_svg_skips_svg_text_in_markup_before_the_root(capture_send, prefix):
     markup = "<svg width='1'><rect/></svg>"

@@ -305,8 +305,10 @@ def _skip_declaration(svgstr, pos):
                 return -1
             pos = close + 1
         elif svgstr.startswith(("<!--", "<?"), pos):
-            end = "-->" if svgstr.startswith("<!--", pos) else "?>"
-            close = svgstr.find(end, pos + 2)
+            # Search past the whole opener, as "<!-->" does not close itself.
+            opener = "<!--" if svgstr.startswith("<!--", pos) else "<?"
+            end = _SVG_SECTION_ENDS[opener]
+            close = svgstr.find(end, pos + len(opener))
             if close < 0:
                 return -1
             pos = close + len(end)
