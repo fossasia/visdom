@@ -106,9 +106,7 @@ class PostHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="'data' must be a non-empty list of traces"
             )
-        if not isinstance(data[0], Mapping) or not isinstance(
-            data[0].get("type"), str
-        ):
+        if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
             raise tornado.web.HTTPError(
                 400,
                 reason="the first entry of 'data' must be an object with a string 'type'",
