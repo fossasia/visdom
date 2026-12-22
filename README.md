@@ -1911,7 +1911,7 @@ A `"webhook"` rule POSTs one JSON body per firing:
   "threshold": 2.0,
   "value": 2.5,
   "step": 4,
-  "message": "run-7: val_loss is 2.5, > 2 at step 4",
+  "message": "run-7: val_loss is 2.5, > 2.0 at step 4",
   "fire_count": 1,
   "fired_at": 1700000000.0
 }

@@ -168,7 +168,7 @@ class TestWebhookDelivery(WebhookTestCase):
         self.drain()
 
         self.assertEqual(
-            self.sink[0]["body"]["message"], "main: loss is 2.5, > 2 at step 4"
+            self.sink[0]["body"]["message"], "main: loss is 2.5, > 2.0 at step 4"
         )
 
     def test_a_diverged_metric_arrives_as_null_not_as_nan(self):
