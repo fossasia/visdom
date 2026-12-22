@@ -527,6 +527,236 @@ class TestPatchDepth(unittest.TestCase):
                 result = Est().fit(np.zeros((2, 1)), np.zeros(2))
         self.assertIsInstance(result, Est)
 
+    def _assert_linear_diagnostics_logged(self, fit_call):
+        """Run a regression fit call and verify target-dependent metrics."""
+
+        class Reg(LinearRegression):
+            pass
+
+        self.logger._patch(Reg, is_cv=False)
+        X = np.array([[0.0], [1.0], [2.0], [3.0]])
+        y = np.array([1.0, 3.0, 3.0, 5.0])
+        fit_call(Reg(), X, y)
+
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn("4 x 1", body)
+        self.assertIn("train_score", body)
+        self.assertIn("0.9000", body)
+        self.assertIn("train_rmse", body)
+        self.assertIn("0.4472", body)
+        self.assertIn("train_mae", body)
+        self.assertIn("0.4000", body)
+
+        self.logger.viz.scatter.assert_called_once()
+        scatter_pts = self.logger.viz.scatter.call_args.kwargs["X"]
+        expected_pts = np.array([[1.2, -0.2], [2.4, 0.6], [3.6, -0.6], [4.8, 0.2]])
+        np.testing.assert_allclose(scatter_pts, expected_pts)
+
+    def test_keyword_xy_forwarded_to_plain_logging(self):
+        """Calling fit(X=..., y=...) logs dataset shape, score, and residuals."""
+        self._assert_linear_diagnostics_logged(lambda reg, X, y: reg.fit(X=X, y=y))
+
+    def test_positional_x_keyword_y_forwarded_to_plain_logging(self):
+        """Calling fit(X, y=...) still preserves y for score and residuals."""
+        self._assert_linear_diagnostics_logged(lambda reg, X, y: reg.fit(X, y=y))
+
+    def test_keyword_y_only_estimator_logs_dataset_shape(self):
+        """Estimators whose sole fit argument is y still log dataset shape."""
+        from sklearn.preprocessing import LabelEncoder
+
+        class Encoder(LabelEncoder):
+            pass
+
+        self.logger._patch(Encoder, is_cv=False)
+        Encoder().fit(y=np.array(["a", "b", "c", "a"]))
+
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn("4 x 1", body)
+
+    def test_keyword_x_without_y_logs_dataset_shape(self):
+        """Unsupervised estimators called as fit(X=...) keep dataset shape."""
+        from sklearn.base import BaseEstimator
+
+        class Unsupervised(BaseEstimator):
+            def fit(self, X):
+                return self
+
+        self.logger._patch(Unsupervised, is_cv=False)
+        Unsupervised().fit(X=np.zeros((5, 3)))
+
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn("5 x 3", body)
+
+    def test_inactive_logger_does_not_crash_patched_fit(self):
+        """Clearing VisdomSklearnLogger.active lets patched fit() run normally."""
+
+        class Est:
+            def fit(self, X, y=None):
+                return "fitted"
+
+        class SearchEst:
+            def fit(self, X, y=None):
+                return "cv-fitted"
+
+        self.logger._patch(Est, is_cv=False)
+        self.logger._patch(SearchEst, is_cv=True)
+        VisdomSklearnLogger.active = None
+
+        self.assertEqual(Est().fit(np.zeros((2, 1)), np.zeros(2)), "fitted")
+        self.assertEqual(SearchEst().fit(np.zeros((2, 1)), np.zeros(2)), "cv-fitted")
+        self.logger.viz.text.assert_not_called()
+        self.logger.viz.bar.assert_not_called()
+
+    def test_zero_dimensional_x_does_not_raise_in_log_plain(self):
+        """A 0-D array passed as X skips the dataset row instead of crashing."""
+        est = LogisticRegression().fit(
+            np.array([[0.0], [1.0], [2.0], [3.0]]), np.array([0, 0, 1, 1])
+        )
+        self.logger._log_plain(est, np.array(1.0), None, 0.1)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertNotIn("dataset", body)
+
+
+class TestPipelineHistory(unittest.TestCase):
+    """Only the outer fit is logged, and a Pipeline has no history of its
+    own, so the curve comes from its final step."""
+
+    def setUp(self):
+        rng = np.random.RandomState(0)
+        self.X = rng.rand(60, 3)
+        self.y = (self.X[:, 0] > 0.5).astype(int)
+
+    @staticmethod
+    def pipeline(*steps):
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        return make_pipeline(StandardScaler(), *steps)
+
+    def titles(self, logger):
+        return [c.kwargs["opts"]["title"] for c in logger.viz.line.call_args_list]
+
+    _SAME_Y = object()
+
+    def log(self, est, y=_SAME_Y):
+        logger = _logger()
+        logger._log_plain(est, self.X, self.y if y is self._SAME_Y else y, 0.1)
+        return logger
+
+    def test_the_final_steps_loss_curve_is_plotted(self):
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        est = self.pipeline(mlp).fit(self.X, self.y)
+        self.assertEqual(self.titles(self.log(est)), ["MLPClassifier loss_curve_"])
+
+    def test_the_final_steps_train_score_is_plotted(self):
+        gb = GradientBoostingRegressor(n_estimators=3, random_state=0)
+        est = self.pipeline(gb).fit(self.X, self.X[:, 0])
+        logger = self.log(est, y=self.X[:, 0])
+        self.assertIn("GradientBoostingRegressor train_score_", self.titles(logger))
+
+    def test_a_hist_gradient_boosting_step_keeps_its_zero_based_curves(self):
+        """The model's own axis and validation curve, in the Pipeline's panes."""
+        hgb = HistGradientBoostingClassifier(
+            early_stopping=True, max_iter=10, random_state=0
+        )
+        est = self.pipeline(hgb).fit(self.X, self.y)
+        logger = self.log(est)
+        plots = {
+            c.kwargs["opts"]["title"]: c.kwargs for c in logger.viz.line.call_args_list
+        }
+        for attr in ("train_score_", "validation_score_"):
+            plot = plots["HistGradientBoostingClassifier " + attr]
+            self.assertEqual(plot["X"], list(range(len(getattr(est[-1], attr)))))
+            self.assertEqual(plot["win"], logger._win(est, attr))
+
+    def test_a_nested_pipeline_is_unwrapped_to_the_model(self):
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        est = self.pipeline(self.pipeline(mlp)).fit(self.X, self.y)
+        self.assertEqual(self.titles(self.log(est)), ["MLPClassifier loss_curve_"])
+
+    def test_a_passthrough_final_step_plots_nothing(self):
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        est = Pipeline([("scale", StandardScaler()), ("last", "passthrough")])
+        est.fit(self.X)
+        self.log(est, y=None).viz.line.assert_not_called()
+
+    def test_refitting_the_pipeline_reuses_the_curves_window(self):
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        est = self.pipeline(mlp)
+        logger = _logger()
+        wins = []
+        for _ in range(2):
+            est.fit(self.X, self.y)
+            logger._log_plain(est, self.X, self.y, 0.1)
+            wins.append(logger.viz.line.call_args.kwargs["win"])
+        self.assertEqual(wins[0], wins[1])
+
+    def test_the_summary_still_describes_the_pipeline(self):
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        est = self.pipeline(mlp).fit(self.X, self.y)
+        body = self.log(est).viz.text.call_args[0][0]
+        self.assertIn("Pipeline", body)
+
+    def test_pipelines_sharing_a_model_keep_their_own_windows(self):
+        """The pane belongs to the Pipeline that was fitted, not to the model
+        object, which two pipelines can share."""
+        from sklearn.preprocessing import MinMaxScaler
+
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        logger = _logger()
+        wins = []
+        for first in (MinMaxScaler(), MinMaxScaler()):
+            est = self.pipeline(first, mlp).fit(self.X, self.y)
+            logger._log_plain(est, self.X, self.y, 0.1)
+            wins.append(logger.viz.line.call_args.kwargs["win"])
+        self.assertNotEqual(wins[0], wins[1])
+
+    def test_an_unhashable_final_model_still_gets_its_curve(self):
+        class Unhashable(MLPClassifier):
+            def __eq__(self, other):
+                return self is other
+
+            __hash__ = None
+
+        model = Unhashable(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        est = self.pipeline(model).fit(self.X, self.y)
+        self.assertEqual(self.titles(self.log(est)), ["Unhashable loss_curve_"])
+
+    def test_a_search_plots_its_refitted_models_curve(self):
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        search = GridSearchCV(
+            self.pipeline(mlp), {"mlpclassifier__alpha": [1e-4, 1e-2]}, cv=2
+        ).fit(self.X, self.y)
+        logger = _logger()
+        logger._log_cv(search, 0.1)
+        self.assertEqual(self.titles(logger), ["MLPClassifier loss_curve_"])
+
+    def test_a_search_without_refit_plots_no_curve(self):
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        search = GridSearchCV(
+            self.pipeline(mlp),
+            {"mlpclassifier__alpha": [1e-4, 1e-2]},
+            cv=2,
+            refit=False,
+        ).fit(self.X, self.y)
+        logger = _logger()
+        logger._log_cv(search, 0.1)
+        logger.viz.line.assert_not_called()
+
+    def test_a_stale_best_estimator_is_not_plotted_after_refit_false(self):
+        """sklearn keeps best_estimator_ from an earlier refit=True fit."""
+        mlp = MLPClassifier(hidden_layer_sizes=(2,), max_iter=5, random_state=0)
+        search = GridSearchCV(
+            self.pipeline(mlp), {"mlpclassifier__alpha": [1e-4, 1e-2]}, cv=2
+        ).fit(self.X, self.y)
+        search.set_params(refit=False).fit(self.X, self.y)
+        self.assertTrue(hasattr(search, "best_estimator_"))
+        logger = _logger()
+        logger._log_cv(search, 0.1)
+        logger.viz.line.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

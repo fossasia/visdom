@@ -8,6 +8,7 @@
 import datetime
 import functools
 import html
+import inspect
 import threading
 import time
 import warnings
@@ -116,6 +117,45 @@ class VisdomSklearnLogger:
         for _name, est_cls in all_estimators():
             instance._patch(est_cls, is_cv=False)
 
+    @staticmethod
+    def _fit_signature(original):
+        """Return ``(signature, data_param_names)`` for ``original``, if inspectable."""
+        try:
+            sig = inspect.signature(original)
+        except (ValueError, TypeError):
+            return None, ()
+        params = list(sig.parameters.values())
+        positional_kinds = (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        if not params or params[0].kind not in positional_kinds:
+            return None, ()
+        data_params = tuple(p.name for p in params[1:] if p.kind in positional_kinds)
+        return sig, data_params
+
+    @staticmethod
+    def _extract_fit_xy(args, kwargs, sig=None, data_params=(), self_est=None):
+        """Return ``(X, y)`` from positional or keyword ``fit()`` arguments."""
+        if sig is not None and data_params:
+            try:
+                bound = sig.bind_partial(self_est, *args, **kwargs)
+            except TypeError:
+                pass
+            else:
+                if len(data_params) == 1 and data_params[0] == "y":
+                    return bound.arguments.get("y"), None
+                X = bound.arguments.get(data_params[0])
+                y = (
+                    bound.arguments.get(data_params[1])
+                    if len(data_params) > 1
+                    else kwargs.get("y")
+                )
+                return X, y
+        X = args[0] if args else kwargs.get("X")
+        y = args[1] if len(args) > 1 else kwargs.get("y")
+        return X, y
+
     def _patch(self, cls, is_cv):
         if not hasattr(cls, "fit"):
             return
@@ -123,55 +163,37 @@ class VisdomSklearnLogger:
             return
 
         original = cls.fit
+        sig, data_params = self._fit_signature(original)
         visdom_cls = self.__class__
 
-        if is_cv:
-
-            @functools.wraps(original)
-            def patched_fit(self_est, *args, **kwargs):
-                logger = visdom_cls.active
-                logger._depth += 1
-                t0 = time.time()
+        @functools.wraps(original)
+        def patched_fit(self_est, *args, **kwargs):
+            logger = visdom_cls.active
+            if logger is None:
+                return original(self_est, *args, **kwargs)
+            logger._depth += 1
+            t0 = time.time()
+            try:
+                result = original(self_est, *args, **kwargs)
+            finally:
+                logger._depth -= 1
+            duration = time.time() - t0
+            if logger._depth == 0:
                 try:
-                    result = original(self_est, *args, **kwargs)
-                finally:
-                    logger._depth -= 1
-                duration = time.time() - t0
-                if logger._depth == 0:
-                    try:
+                    if is_cv:
                         logger._log_cv(self_est, duration)
-                    except Exception as e:
-                        warnings.warn(
-                            "VisdomSklearnLogger failed to log {}: {}".format(
-                                type(self_est).__name__, e
-                            )
+                    else:
+                        X, y = visdom_cls._extract_fit_xy(
+                            args, kwargs, sig, data_params, self_est
                         )
-                return result
-
-        else:
-
-            @functools.wraps(original)
-            def patched_fit(self_est, *args, **kwargs):
-                logger = visdom_cls.active
-                logger._depth += 1
-                t0 = time.time()
-                try:
-                    result = original(self_est, *args, **kwargs)
-                finally:
-                    logger._depth -= 1
-                duration = time.time() - t0
-                if logger._depth == 0:
-                    X = args[0] if args else None
-                    y = args[1] if len(args) > 1 else None
-                    try:
                         logger._log_plain(self_est, X, y, duration)
-                    except Exception as e:
-                        warnings.warn(
-                            "VisdomSklearnLogger failed to log {}: {}".format(
-                                type(self_est).__name__, e
-                            )
+                except Exception as e:
+                    warnings.warn(
+                        "VisdomSklearnLogger failed to log {}: {}".format(
+                            type(self_est).__name__, e
                         )
-                return result
+                    )
+            return result
 
         patched_fit._visdom_patched = True
         cls.fit = patched_fit
@@ -258,12 +280,17 @@ class VisdomSklearnLogger:
             params=param_rows,
         )
         self.viz.text(body, win=self._win(est, "summary"), env=self.env)
+        # best_estimator_ outlives a later refit=False fit, so check refit too.
+        best = getattr(est, "best_estimator_", None)
+        if getattr(est, "refit", False) and best is not None:
+            self._log_history(self._history_source(best), owner=est)
 
-    def _plot_history(self, est, curve, attr, xlabel, ylabel, x_start=1):
+    def _plot_history(self, est, curve, attr, xlabel, ylabel, x_start=1, owner=None):
+        """Plot ``est``'s ``curve``; ``owner`` (default ``est``) keys the pane."""
         self.viz.line(
             X=list(range(x_start, x_start + len(curve))),
             Y=curve,
-            win=self._win(est, attr),
+            win=self._win(est if owner is None else owner, attr),
             env=self.env,
             opts={
                 "title": "{} {}".format(type(est).__name__, attr),
@@ -292,7 +319,12 @@ class VisdomSklearnLogger:
     def _history_x_start(cls, est):
         return 0 if cls._counts_a_baseline(est) else 1
 
-    def _log_history(self, est):
+    def _log_history(self, est, owner=None):
+        """Plot ``est``'s training history in panes keyed on ``owner``.
+
+        ``owner`` is the estimator the user fitted, a Pipeline or a search,
+        when ``est`` is the model inside it.
+        """
         # loss_curve_ is reported per epoch over the training set; the
         # score histories are reported per boosting iteration.
         step = "epoch" if hasattr(est, "loss_curve_") else "iteration"
@@ -300,7 +332,9 @@ class VisdomSklearnLogger:
 
         loss_curve = getattr(est, "loss_curve_", None)
         if loss_curve is not None and len(loss_curve) > 0:
-            self._plot_history(est, loss_curve, "loss_curve_", "epoch", "loss")
+            self._plot_history(
+                est, loss_curve, "loss_curve_", "epoch", "loss", owner=owner
+            )
 
         # MLP* spell this plural, the boosting estimators singular. Kept out
         # of the loss_curve_ branch above: the boosting estimators report a
@@ -315,6 +349,7 @@ class VisdomSklearnLogger:
                     step,
                     "val_score",
                     x_start=x_start,
+                    owner=owner,
                 )
                 break
 
@@ -327,6 +362,7 @@ class VisdomSklearnLogger:
                 "iteration",
                 "train_score",
                 x_start=x_start,
+                owner=owner,
             )
 
     def _log_regression_diagnostics(self, est, X, y, summary_rows):
@@ -341,9 +377,11 @@ class VisdomSklearnLogger:
         prediction into an n x n matrix, and a multioutput y would widen
         the points past the two columns scatter() accepts.
         """
+        if y is None:
+            return None
         from sklearn.base import is_regressor
 
-        if not is_regressor(est) or y is None:
+        if not is_regressor(est):
             return None
         try:
             y_pred = est.predict(X)
@@ -374,11 +412,26 @@ class VisdomSklearnLogger:
             },
         )
 
+    @staticmethod
+    def _history_source(est):
+        """The estimator to read training history from for ``est``.
+
+        A Pipeline has no history of its own, so this is its final step, which
+        may not have any either (a ``"passthrough"`` step, a linear model).
+        Only the outer fit is logged, so without unwrapping, a model inside a
+        Pipeline never had its curve plotted.
+        """
+        from sklearn.pipeline import Pipeline
+
+        while isinstance(est, Pipeline):
+            est = est[-1]
+        return est
+
     def _log_plain(self, est, X, y, duration):
         summary_rows = [self._row("fit_time", "{:.2f}s".format(duration))]
 
         shape = getattr(X, "shape", None)
-        if shape is not None:
+        if shape:
             ncols = shape[1] if len(shape) > 1 else 1
             summary_rows.insert(
                 0, self._row("dataset", "{} x {}".format(shape[0], ncols))
@@ -413,4 +466,4 @@ class VisdomSklearnLogger:
         self.viz.text(body, win=self._win(est, "summary"), env=self.env)
         if residuals is not None:
             self._plot_residuals(est, residuals)
-        self._log_history(est)
+        self._log_history(self._history_source(est), owner=est)
