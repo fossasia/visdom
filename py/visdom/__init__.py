@@ -1211,7 +1211,7 @@ def _json_legend_label(label):
     if label is np.ma.masked:
         return None
     if isinstance(label, np.ma.mvoid):
-        return label.tolist()
+        return tuple(_json_legend_label(item) for item in label.tolist())
     if isinstance(label, (np.datetime64, np.timedelta64, datetime.timedelta)):
         return str(label)
     if isinstance(label, (datetime.date, datetime.time)):
@@ -1220,6 +1220,8 @@ def _json_legend_label(label):
         return label.decode("utf-8", errors="replace")
     if isinstance(label, np.generic):
         label = label.item()
+        if isinstance(label, tuple):
+            return tuple(_json_legend_label(item) for item in label)
         if isinstance(label, np.complexfloating):
             label = str(label)
         elif isinstance(label, np.floating):
@@ -5456,7 +5458,7 @@ class Visdom(object):
         labels = np.arange(1, X.shape[1] + 1)[None, :]
         labels = np.tile(labels, (X.shape[0], 1)).flatten()
 
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         opts["mode"] = "lines"
         _title2str(opts)
         _assert_opts(opts)
