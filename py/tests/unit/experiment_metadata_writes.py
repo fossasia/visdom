@@ -15,12 +15,14 @@ the second answered success.
 """
 
 import asyncio
+import gc
 from types import SimpleNamespace
 
 import pytest
 
 from visdom.data_model import JSONStore
 from visdom.server.handlers import web_handlers
+from visdom.utils import server_utils
 from visdom.utils.server_utils import snapshot_state
 
 pytestmark = pytest.mark.unit
@@ -29,10 +31,8 @@ METADATA_KEY = web_handlers.METADATA_KEY
 
 
 def make_handler(path):
-    server_state = SimpleNamespace(metadata_locks={}, provisional_metadata={})
     handler = SimpleNamespace(
-        server_state=server_state,
-        metadata_locks=server_state.metadata_locks,
+        provisional_metadata={},
         dirty_envs={},
         state={"main": {"jsons": {}, "reload": {}}},
         storage=JSONStore(str(path)),
@@ -44,7 +44,7 @@ def make_handler(path):
 
 def setter(handler, value):
     def mutate(_store):
-        handler.state["main"][METADATA_KEY] = value
+        handler.state["main"][METADATA_KEY] = {"name": value}
         return value
 
     return mutate
@@ -64,7 +64,7 @@ def test_a_later_write_waits_for_an_earlier_save_to_finish(monkeypatch, tmp_path
 
     async def save(_handler, _eid, on_saved):
         nonlocal release
-        seen.append(handler.state["main"].get(METADATA_KEY))
+        seen.append(handler.state["main"][METADATA_KEY]["name"])
         if len(seen) == 1:
             release = asyncio.Event()
             await release.wait()
@@ -88,7 +88,7 @@ def test_a_later_write_waits_for_an_earlier_save_to_finish(monkeypatch, tmp_path
         )
         await asyncio.sleep(0)
         # B has not touched the env while A's save is outstanding.
-        assert handler.state["main"][METADATA_KEY] == "A"
+        assert handler.state["main"][METADATA_KEY]["name"] == "A"
         release.set()
         with pytest.raises(OSError):
             await first
@@ -97,7 +97,7 @@ def test_a_later_write_waits_for_an_earlier_save_to_finish(monkeypatch, tmp_path
     run(scenario())
 
     assert seen == ["A", "B"]
-    assert handler.state["main"][METADATA_KEY] == "B"
+    assert handler.state["main"][METADATA_KEY]["name"] == "B"
 
 
 def test_a_lock_is_dropped_once_no_request_holds_it(monkeypatch, tmp_path):
@@ -119,7 +119,11 @@ def test_a_lock_is_dropped_once_no_request_holds_it(monkeypatch, tmp_path):
     with pytest.raises(KeyError):
         run(web_handlers._write_experiment_metadata(handler, "gone", missing))
 
-    assert handler.server_state.metadata_locks == {}
+    gc.collect()
+    held = [
+        key for key in server_utils._METADATA_WRITE_LOCKS if key[0] == id(handler.state)
+    ]
+    assert held == []
 
 
 def full_save_during(monkeypatch, handler, outcome):
@@ -130,10 +134,8 @@ def full_save_during(monkeypatch, handler, outcome):
         return None
 
     async def save(_handler, _eid, on_saved):
-        snapshot = snapshot_state(
-            handler.state, handler.server_state.provisional_metadata
-        )
-        handler.saved.append(snapshot["main"][METADATA_KEY])
+        snapshot = snapshot_state(handler.state, handler.provisional_metadata)
+        handler.saved.append(snapshot["main"][METADATA_KEY]["name"])
         if not taken:
             taken.update(snapshot)
             if outcome is not None:
@@ -142,7 +144,7 @@ def full_save_during(monkeypatch, handler, outcome):
 
     monkeypatch.setattr(web_handlers, "ensure_env_present", ensure)
     monkeypatch.setattr(web_handlers, "save_env_off_loop", save)
-    handler.state["main"][METADATA_KEY] = "before"
+    handler.state["main"][METADATA_KEY] = {"name": "before"}
     handler.saved = []
     return taken
 
@@ -160,9 +162,9 @@ def test_a_full_save_during_a_metadata_save_keeps_the_old_metadata(
             )
         )
 
-    assert taken["main"][METADATA_KEY] == "before"
-    assert handler.state["main"][METADATA_KEY] == "before"
-    assert handler.server_state.provisional_metadata == {}
+    assert taken["main"][METADATA_KEY]["name"] == "before"
+    assert handler.state["main"][METADATA_KEY]["name"] == "before"
+    assert handler.provisional_metadata == {}
 
 
 def test_a_metadata_save_that_succeeds_is_carried_by_a_full_save_behind_it(
@@ -177,10 +179,10 @@ def test_a_metadata_save_that_succeeds_is_carried_by_a_full_save_behind_it(
     # written after that save, so once "A" is committed the copy carries it
     # too, and "A" needs no second write of its own.
     assert handler.saved == ["before"]
-    assert taken["main"][METADATA_KEY] == "A"
-    assert handler.state["main"][METADATA_KEY] == "A"
+    assert taken["main"][METADATA_KEY]["name"] == "A"
+    assert handler.state["main"][METADATA_KEY]["name"] == "A"
     assert handler.marked == []
-    assert handler.server_state.provisional_metadata == {}
+    assert handler.provisional_metadata == {}
 
 
 def test_a_failed_metadata_save_is_not_written_again(monkeypatch, tmp_path):

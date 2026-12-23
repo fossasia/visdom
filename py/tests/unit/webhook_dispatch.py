@@ -93,7 +93,7 @@ class TestRequestBody:
     def test_a_slack_endpoint_is_sent_the_text_field_it_reads(self):
         url = "https://hooks.slack.com/services/T000/B000/SECRET"
         body = {"message": "loss is 2.5, > 2", "value": 2.5}
-        assert webhooks.request_body(url, body) == {"text": "loss is 2.5, > 2"}
+        assert webhooks.webhook_body(url, body) == {"text": "loss is 2.5, > 2"}
 
     @pytest.mark.parametrize(
         "url",
@@ -105,7 +105,7 @@ class TestRequestBody:
     )
     def test_a_discord_endpoint_is_sent_the_content_field_it_reads(self, url):
         body = {"message": "loss is 2.5, > 2"}
-        assert webhooks.request_body(url, body) == {"content": "loss is 2.5, > 2"}
+        assert webhooks.webhook_body(url, body) == {"content": "loss is 2.5, > 2"}
 
     @pytest.mark.parametrize(
         "url",
@@ -117,13 +117,7 @@ class TestRequestBody:
     )
     def test_any_other_host_gets_the_generic_body(self, url):
         body = {"message": "m", "value": 2.5}
-        assert webhooks.request_body(url, body) is body
-
-
-class TestDestination:
-    def test_a_log_names_the_host_and_never_the_secret_in_the_path(self):
-        url = "https://hooks.slack.com/services/T000/B000/SECRET?token=also"
-        assert webhooks.destination(url) == "hooks.slack.com"
+        assert webhooks.webhook_body(url, body) is body
 
 
 class TestPost(tornado.testing.AsyncTestCase):

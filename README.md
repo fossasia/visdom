@@ -1893,13 +1893,13 @@ Arguments:
 - `patience`: Observations without an improvement before `stalled` fires. Defaults to `10`, and applies to that condition alone.
 - `goal`: Which direction counts as an improvement for `stalled`, `"min"` (the default, for a loss) or `"max"` (for an accuracy). Applies to that condition alone.
 - `action`: How the firing is delivered. `"toast"` (the default) is a notification in every browser watching that environment. `"webhook"` POSTs the firing as JSON to `url` instead, which is the one that reaches you when no browser is open.
-- `url`: Where a `"webhook"` rule posts to, `http` or `https`. Required by that action and refused by `"toast"`, which posts nowhere. The server makes the request, so where it may post is the operator's decision, not the rule author's: a webhook rule is refused with `403` unless the server was started with `-allow_webhooks` and the url's host is named in `-webhook_hosts`. Loopback, link-local and private addresses are refused on top of that unless it was also started with `-allow_local_webhooks`.
+- `url`: Where a `"webhook"` rule posts to, `http` or `https`. Required by that action and refused by `"toast"`, which posts nowhere. The server makes the request, so where it may post is the operator's decision, not the rule author's: a webhook rule is refused with `403` unless the server was started with `-allow_webhooks` and the url's host is named in `-webhook_hosts`. Loopback, link-local and private addresses are refused on top of that unless it was also started with `-allow_local_webhooks`, whether written in the url or reached by resolving its hostname. A `hooks.slack.com` url is posted `{"text": message}` and a Discord webhook url `{"content": message}`, which is what those services display; any other receiver gets the generic JSON payload with the env, metric, condition, threshold, value, step and message.
 - `message`: Replaces the generated text with one of your own, in the toast and in the webhook body alike.
 - `env`: Environment whose metrics to watch. Defaults to the client's env.
 
 Setting the same metric and condition again replaces that rule and resets its streak; a metric may carry several rules of different conditions at once. An environment is limited to 20 rules. Returns the environment's complete rule list. A webhook `url` comes back cut to its scheme and host: the path of a Slack or Discord URL is the secret that posts to the channel, so a read never returns it.
 
-Rules live on the experiment record, so they are persisted with the environment and a restarted server picks up a streak where it left off. Uploading an environment JSON file restores the windows and layout only; the rules on its experiment record are not carried over by that upload. A finished experiment refuses a new rule — it will record no further observations, so the rule could never fire.
+Rules live on the experiment record, so they are persisted and forked with the environment, and a restarted server picks up a streak where it left off. Uploading an environment JSON file restores the windows and layout only; the rules on its experiment record are not carried over by that upload. A finished experiment refuses a new rule — it will record no further observations, so the rule could never fire.
 
 A `"webhook"` rule POSTs one JSON body per firing:
 
@@ -1928,7 +1928,7 @@ Arguments:
 
 #### vis.clear_alert
 
-This function stops watching a metric and returns the remaining rules. Every rule on `metric` is dropped unless `condition` names one of them, written either as it was set (`"> 2.0"`) or as the bare condition (`">"`). Clearing a rule that was never set is not an error, and is allowed on a finished run.
+This function stops watching a metric and returns the remaining rules. Every rule on `metric` is dropped unless `condition` names one of them, written either as it was set (`"> 2.0"`) or as the bare condition (`">"`). Clearing a rule that was never set is not an error, and is allowed on a finished run. An environment with no experiment at all is different: there is nothing to clear rules from, so the server answers `404` and the call returns its `{"success": false, "error": ...}` body.
 
 Arguments:
 - `metric`: The watched metric to stop watching.
