@@ -31,10 +31,12 @@ import logging
 import socket
 from urllib.parse import urlsplit
 
-from tornado.httpclient import AsyncHTTPClient
+from tornado.httpclient import AsyncHTTPClient, HTTPClientError
 from tornado.netutil import Resolver
 
 from visdom.utils.shared_utils import NanSafeEncoder
+
+logger = logging.getLogger(__name__)
 
 # Hostnames that name this machine without being an address.
 LOCAL_NAMES = ("localhost", "localhost.localdomain", "ip6-localhost")
@@ -53,6 +55,80 @@ SHUTDOWN_DRAIN = 2
 MAX_PENDING = 100
 
 
+def redact_url(url):
+    """``url`` with only its scheme and host left, for logs and replies.
+
+    A Slack or Discord webhook carries its secret in the path, so anything
+    past the host is a credential: whoever reads it can post to that channel.
+    The port stays because it says which receiver was meant, and nothing
+    else does.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except (TypeError, ValueError):
+        return "<invalid url>"
+    if not parts.scheme or not host:
+        return "<invalid url>"
+    if ":" in host:
+        host = "[{0}]".format(host)
+    if port is not None:
+        host = "{0}:{1}".format(host, port)
+    return "{0}://{1}".format(parts.scheme, host)
+
+
+def _host_of(url):
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_slack(url):
+    host = _host_of(url)
+    return host == "hooks.slack.com" or host.endswith(".hooks.slack.com")
+
+
+def _is_discord(url):
+    host = _host_of(url)
+    if host not in ("discord.com", "discordapp.com") and not host.endswith(
+        (".discord.com", ".discordapp.com")
+    ):
+        return False
+    return urlsplit(url).path.startswith("/api/webhooks/")
+
+
+def webhook_body(url, payload):
+    """The body to post to ``url`` for an alert described by ``payload``.
+
+    Slack's incoming webhooks read the message from ``text`` and Discord's
+    from ``content``; neither shows anything for the generic payload, so a
+    rule pointed at either would post and produce no message at all. Those
+    two get the one field they read. Every other receiver gets the generic
+    payload unchanged, which carries the message as well as the numbers
+    behind it.
+    """
+    message = payload.get("message") or ""
+    if _is_slack(url):
+        return {"text": message}
+    if _is_discord(url):
+        # Discord refuses content over 2000 characters.
+        return {"content": message[:2000]}
+    return payload
+
+
+def _failure_reason(error):
+    """What went wrong with a delivery, without anything that names the url.
+
+    An exception's own text can quote the url it was raised for, so only its
+    status or its type is kept.
+    """
+    if isinstance(error, HTTPClientError):
+        return "HTTP {0}".format(error.code)
+    return type(error).__name__
+
+
 def _is_local_address(host):
     """Whether ``host`` is a literal address that never leaves the network.
 
@@ -61,6 +137,12 @@ def _is_local_address(host):
     ``169.254.169.254`` is the cloud metadata service, and a server that will
     POST wherever a rule says is a server that will read its own credentials
     out and hand them to whoever wrote the rule.
+
+    The named predicates miss some of those ranges -- ``100.64.0.0/10``, the
+    carrier-grade NAT space, is neither private nor global -- so anything the
+    ``ipaddress`` module does not call globally reachable is refused too. An
+    IPv4 address written as IPv6 (``::ffff:127.0.0.1``) is judged as the
+    IPv4 address it carries.
 
     A *name* is not judged here: it is judged where it resolves, by
     :class:`_CheckedResolver`, which applies this same test to the addresses
@@ -71,6 +153,8 @@ def _is_local_address(host):
         address = ipaddress.ip_address(host)
     except ValueError:
         return host.lower() in LOCAL_NAMES
+    if address.version == 6 and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
     return (
         address.is_loopback
         or address.is_link_local
@@ -78,9 +162,6 @@ def _is_local_address(host):
         or address.is_unspecified
         or address.is_reserved
         or address.is_multicast
-        # Shared address space (100.64.0.0/10) is not "private" to the stdlib,
-        # yet some clouds serve their metadata there. Only a global address is
-        # a destination on the internet.
         or not address.is_global
     )
 
@@ -208,26 +289,6 @@ def payload(event, env_id, message):
     }
 
 
-# The hosts whose incoming-webhook endpoints take a message in a field of their
-# own and reject the generic body. A chat endpoint shows nothing for a body
-# with no field it reads, so these are sent the sentence in the field they use.
-# Every other host -- a custom receiver, or a relay the operator runs -- gets
-# the generic body.
-_SLACK_HOSTS = ("hooks.slack.com",)
-_DISCORD_DOMAINS = ("discord.com", "discordapp.com")
-
-
-def request_body(url, body):
-    """The body to send ``url``: the chat endpoint's field, or the generic body."""
-    host = (urlsplit(url).hostname or "").lower()
-    message = body.get("message", "")
-    if host in _SLACK_HOSTS:
-        return {"text": message}
-    if any(host == d or host.endswith("." + d) for d in _DISCORD_DOMAINS):
-        return {"content": message}
-    return body
-
-
 class DestinationRefused(Exception):
     """A name that resolved to an address this server does not post to."""
 
@@ -265,18 +326,6 @@ def _new_client(allow_local):
     )
 
 
-def destination(url):
-    """The host a url posts to, for a log line: never its path or query.
-
-    A Slack or Discord url carries its secret in the path, and the host alone
-    says where the request went without saying what to send to it.
-    """
-    try:
-        return urlsplit(url).hostname or "an unnamed host"
-    except ValueError:
-        return "an unparseable url"
-
-
 def _unreachable(error):
     """Why a request got no answer, as a sentence that names no url.
 
@@ -287,7 +336,7 @@ def _unreachable(error):
         return "was refused: {0}".format(error)
     if error is None:
         return "could not be reached"
-    return "could not be reached ({0})".format(type(error).__name__)
+    return "could not be reached ({0})".format(_failure_reason(error))
 
 
 async def post(url, body, client=None, allow_local=False):
@@ -310,7 +359,7 @@ async def post(url, body, client=None, allow_local=False):
         response = await client.fetch(
             url,
             method="POST",
-            body=json.dumps(request_body(url, body), cls=NanSafeEncoder),
+            body=json.dumps(webhook_body(url, body), cls=NanSafeEncoder),
             headers={"Content-Type": "application/json"},
             follow_redirects=False,
             connect_timeout=CONNECT_TIMEOUT,
@@ -336,11 +385,11 @@ async def post(url, body, client=None, allow_local=False):
     return "answered {0}".format(code)
 
 
-async def _deliver(url, body, client=None, allow_local=False):
+async def post_alert(url, body, client=None, allow_local=False):
     """One delivery attempt, with its failure ending in the log."""
     refusal = await post(url, body, client=client, allow_local=allow_local)
     if refusal is not None:
-        logging.warning("the alert webhook to %s %s", destination(url), refusal)
+        logger.warning("the alert webhook to %s %s", redact_url(url), refusal)
 
 
 def dispatch(policy, event, env_id, message, pending, client=None):
@@ -354,7 +403,7 @@ def dispatch(policy, event, env_id, message, pending, client=None):
     """
     refusal = policy.refusal(event.alert.url)
     if refusal is not None:
-        logging.warning(
+        logger.warning(
             "not posting the alert for %r in %r: %s",
             event.alert.key,
             env_id,
@@ -363,7 +412,7 @@ def dispatch(policy, event, env_id, message, pending, client=None):
         return None
 
     if len(pending) >= MAX_PENDING:
-        logging.warning(
+        logger.warning(
             "skipping the alert webhook for %r in %r: %d already in flight",
             event.alert.key,
             env_id,
@@ -374,7 +423,7 @@ def dispatch(policy, event, env_id, message, pending, client=None):
     body = payload(event, env_id, message)
     try:
         task = asyncio.ensure_future(
-            _deliver(
+            post_alert(
                 event.alert.url,
                 body,
                 client=client,
@@ -384,7 +433,7 @@ def dispatch(policy, event, env_id, message, pending, client=None):
     except RuntimeError:
         # No running loop to attach to, and still not a reason to fail the
         # thing that fired.
-        logging.warning(
+        logger.warning(
             "could not schedule the alert webhook for %r in %r", event.alert.key, env_id
         )
         return None

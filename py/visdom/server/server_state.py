@@ -28,8 +28,8 @@ from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
 from visdom.server.webhooks import WebhookPolicy
 from visdom.utils.server_utils import (
     LazyEnvData,
-    run_on_storage_executor,
     rewind_provisional,
+    run_on_storage_executor,
     snapshot_env,
 )
 from visdom.utils.shared_utils import warn_once
@@ -132,20 +132,16 @@ class StateAccessorsMixin:
         return self.server_state.held_envs
 
     @property
-    def metadata_locks(self):
-        return self.server_state.metadata_locks
-
-    @property
-    def provisional_metadata(self):
-        return self.server_state.provisional_metadata
-
-    @property
     def deleting_envs(self):
         return self.server_state.deleting_envs
 
     @property
     def env_delete_watches(self):
         return self.server_state.env_delete_watches
+
+    @property
+    def provisional_metadata(self):
+        return self.server_state.provisional_metadata
 
     def mark_dirty(self, eid):
         """Mark an environment for persistence through the shared state."""
@@ -187,16 +183,6 @@ class ServerState:
         self.subs = subs
         self.sources = sources
         self.storage = storage
-
-        # One lock per environment, held by a metadata write from the moment it
-        # reads the env until its save has finished or been rolled back.
-        self.metadata_locks = {}
-        # Envs whose metadata changed in memory but whose save of that change
-        # has not finished, each with a function that puts the last persisted
-        # metadata back into a copy of the env. Any other snapshot taken in the
-        # meantime is rewound with it, so a write that fails and is rolled back
-        # never reaches disk through some other save.
-        self.provisional_metadata = {}
 
         # Startup configuration (effectively immutable after construction).
         self.env_path = env_path
@@ -260,6 +246,11 @@ class ServerState:
         # these are told as the delete starts and keep saying so until their
         # holder is done.
         self.env_delete_watches = {}
+        # Metadata writes still waiting on their own save, keyed by env id,
+        # each with the rewind that takes its change back out of a copy. Every
+        # other save of that env applies it, so a change that may yet be rolled
+        # back never reaches disk through somebody else's write.
+        self.provisional_metadata = {}
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
         # A single worker keeps the writes serialized, so two saves of the same
@@ -353,11 +344,10 @@ class ServerState:
                 continue
             env = self.state.get(eid)
             snapshot = None if env is None else snapshot_env(env)
-            if snapshot is not None:
-                rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
+            rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             pending[eid] = marked
             snapshots[eid] = snapshot
 

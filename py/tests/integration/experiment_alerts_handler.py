@@ -27,6 +27,7 @@ from unittest import mock
 import pytest
 
 from visdom.data_model import JSONStore
+from visdom.server import webhooks
 from visdom.server.handlers import socket_handlers, web_handlers
 from visdom.experiments import ExperimentStore
 
@@ -152,6 +153,20 @@ class TestAlertsEndpoint(AlertsTestCase):
 
         self.assertEqual([rule["condition"] for rule in rules], ["nan"])
 
+    def test_set_and_clear_agree_on_a_metric_with_whitespace_around_it(self):
+        # Whichever way a rule treats a padded metric name, both halves of
+        # this endpoint have to treat it the same way: a rule that can be set
+        # is a rule that can be cleared under the name it was set with. The
+        # handler holds no opinion of its own about what names a series, and
+        # this is what says so if it ever starts to.
+        self.set_alert(metric="  loss  ", condition="> 2.0")
+        self.assertEqual(len(self.stored_alerts()), 1)
+
+        rules = json.loads(self.clear_alert("  loss  ").body)
+
+        self.assertEqual(rules, [])
+        self.assertEqual(self.stored_alerts(), [])
+
     def test_a_condition_may_be_named_without_its_operand(self):
         self.set_alert(condition="> 2.0")
         rules = json.loads(self.clear_alert("loss", condition=">").body)
@@ -204,6 +219,22 @@ class TestAlertsEndpoint(AlertsTestCase):
                 self.assertEqual(response.code, 400)
         self.assertEqual(self.stored_alerts(), [])
 
+    def test_a_refused_condition_keeps_a_non_latin1_character_in_its_error(self):
+        # U+4E2D is outside Latin-1, which is what a status line can carry; the
+        # error has to reach the body whole for the caller to read it.
+        response = self.post_json(
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 中"},
+            },
+        )
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("中", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
     def test_a_set_without_a_rule_object_is_400(self):
         for body in (
             {"action": "set", "eid": "main"},
@@ -224,11 +255,15 @@ class TestAlertsEndpoint(AlertsTestCase):
     def test_a_condition_outside_latin_1_is_refused_rather_than_breaking(self):
         # The explanation names what the caller sent, and tornado puts a
         # reason= on the HTTP status line, which is latin-1 and cannot carry
-        # it. A 400 whose body holds the text can.
-        response = self.set_alert(condition="> 2.0\u00b0C")
+        # it. A 400 whose body holds the text can. U+4E2D rather than a degree
+        # sign, which latin-1 *can* encode and so would not catch the error
+        # moving back onto the status line.
+        response = self.set_alert(condition="> 2.0\u4e2d")
 
         self.assertEqual(response.code, 400)
-        self.assertFalse(json.loads(response.body)["success"])
+        answer = json.loads(response.body)
+        self.assertFalse(answer["success"])
+        self.assertIn("\u4e2d", answer["error"])
 
     def test_an_environment_name_outside_latin_1_is_refused_the_same_way(self):
         self.log_metric(1.0, eid="env_\u00e9\u00e0\u00fc\u4e2d")
@@ -336,6 +371,28 @@ class TestWebhookRulesAreRefusedByDefault(AlertsTestCase):
         self.assertNotIn("-allow_webhooks", json.loads(response.body)["error"])
 
 
+class TestAWebhookTargetInTheSharedRange(AlertsTestCase):
+    """A shared-range address is refused even when the allowlist names it.
+
+    The allowlist is named here on purpose, and ``-allow_local_webhooks`` is
+    left off: 100.64.0.0/10 is carrier-grade NAT space, which Python does not
+    call private and which is not on the internet either, so only the address
+    check can refuse it.
+    """
+
+    app_kwargs = {
+        "allow_webhooks": True,
+        "webhook_hosts": ["100.100.100.200"],
+    }
+
+    def test_a_shared_address_is_403_even_when_named(self):
+        response = self.set_alert(action="webhook", url="http://100.100.100.200/t")
+
+        self.assertEqual(response.code, 403)
+        self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
+
 class TestWebhookRulesWithTheFlags(AlertsTestCase):
     app_kwargs = {
         "allow_webhooks": True,
@@ -384,6 +441,26 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
         )
         self.assertEqual(response.code, 200)
 
+    def test_a_webhook_rule_is_posted_and_never_toasted(self):
+        posted = []
+
+        async def post_alert(url, payload, **_kwargs):
+            posted.append((url, payload))
+
+        sub = self.subscribe()
+        with mock.patch.object(webhooks, "post_alert", post_alert):
+            self.set_alert(action="webhook", url="https://hooks.example.com/t")
+            self.log_metric(2.5, step=1)
+            # the post is spawned on the loop, so let it run before looking
+            self.io_loop.run_sync(lambda: asyncio.sleep(0.05))
+
+        self.assertEqual(self.notifications(sub), [])
+        self.assertEqual(len(posted), 1)
+        url, payload = posted[0]
+        self.assertEqual(url, "https://hooks.example.com/t")
+        self.assertEqual(payload["metric"], "loss")
+        self.assertEqual(payload["value"], 2.5)
+
     def test_a_host_nobody_named_is_403(self):
         response = self.set_alert(action="webhook", url="https://attacker.example/t")
 
@@ -403,6 +480,10 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
             action="webhook", url="http://169.254.169.254/latest/meta-data/"
         )
         self.assertEqual(response.code, 403)
+        # Refused by the address check, not only by the allowlist that does
+        # not name it either: without this the local check could go and the
+        # status alone would not notice.
+        self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
 
     def test_a_scheme_this_server_does_not_speak_is_400(self):
         response = self.set_alert(action="webhook", url="file:///etc/passwd")
@@ -415,21 +496,6 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
     def test_a_webhook_rule_can_be_cleared_like_any_other(self):
         self.set_alert(action="webhook", url="https://hooks.example.com/t")
         self.assertEqual(json.loads(self.clear_alert().body), [])
-
-
-class TestAlertsReadonly(AlertsTestCase):
-    app_kwargs = {"readonly": True}
-
-    def test_reading_the_rules_is_allowed(self):
-        response = self.fetch("/experiments/alerts?eid=main")
-        self.assertEqual(response.code, 200)
-        self.assertEqual(json.loads(response.body), [])
-
-    def test_setting_and_clearing_are_refused(self):
-        for response in (self.set_alert(), self.clear_alert("loss")):
-            self.assertEqual(response.code, 403)
-            self.assertFalse(json.loads(response.body)["success"])
-        self.assertEqual(self.stored_alerts(), [])
 
 
 class TestAlertWritesAreOnlyForChanges(AlertsTestCase):
@@ -505,14 +571,22 @@ class TestAlertWritesAreOnlyForChanges(AlertsTestCase):
         self.assertEqual(self.dirty(), 1)
 
 
-class TestAlertNotifications(AlertsTestCase):
-    def notifications(self, sub):
-        return [
-            message["data"]["message"]
-            for message in sub.sent
-            if message.get("command") == "notification"
-        ]
+class TestAlertsReadonly(AlertsTestCase):
+    app_kwargs = {"readonly": True}
 
+    def test_reading_the_rules_is_allowed(self):
+        response = self.fetch("/experiments/alerts?eid=main")
+        self.assertEqual(response.code, 200)
+        self.assertEqual(json.loads(response.body), [])
+
+    def test_setting_and_clearing_are_refused(self):
+        for response in (self.set_alert(), self.clear_alert("loss")):
+            self.assertEqual(response.code, 403)
+            self.assertFalse(json.loads(response.body)["success"])
+        self.assertEqual(self.stored_alerts(), [])
+
+
+class TestAlertNotifications(AlertsTestCase):
     def test_a_crossed_threshold_notifies_the_environment(self):
         sub = self.subscribe()
         self.set_alert(condition="> 2.0")
@@ -607,6 +681,14 @@ class TestAlertNotifications(AlertsTestCase):
             self.notifications(sub), ["main: loss is not a finite number at step 5"]
         )
 
+    def test_an_eid_that_is_not_a_string_is_refused_rather_than_raising(self):
+        # ``extract_eid`` escapes what it is given, which means calling
+        # ``strip`` on it: a JSON number would raise AttributeError out of
+        # the handler and answer 500, telling its sender nothing.
+        response = self.post_json("/experiments/alerts", {"action": "get", "eid": 42})
+        self.assertEqual(response.code, 400)
+        self.assertIn("eid", json.loads(response.body)["error"])
+
     def test_a_stall_watch_fires_on_the_run_that_stopped_improving(self):
         sub = self.subscribe()
         self.set_alert(metric="acc", condition="stalled", patience=2, goal="max")
@@ -645,12 +727,11 @@ class TestAlertNotifications(AlertsTestCase):
 
         self.assertEqual(self.notifications(sub), ["main: the loss diverged"])
 
-    def test_both_transports_get_the_same_notification(self):
-        # Every socket feature has to work in polling mode too, and this one
-        # gets that for free: ``notify`` writes one message to whatever is
-        # subscribed, so there is nothing transport-shaped in the path.
+    def test_a_websocket_subscriber_gets_the_notification(self):
+        # The polling transport is not faked here: it is exercised through the
+        # real polling wrapper in ``TestAlertNotificationsOverPolling``, which
+        # asserts the same message for a polling subscriber.
         websocket = self.subscribe(sid="websocket")
-        polling = self.subscribe(sid="polling")
         self.set_alert(condition="> 2.0")
 
         self.log_metric(2.5, step=1)
@@ -663,7 +744,6 @@ class TestAlertNotifications(AlertsTestCase):
             },
         }
         self.assertEqual(websocket.last("notification"), expected)
-        self.assertEqual(polling.last("notification"), expected)
 
     def test_only_the_environment_being_watched_hears_about_it(self):
         watching = self.subscribe(eid="main", sid="watching")
@@ -708,6 +788,49 @@ class TestAlertNotifications(AlertsTestCase):
 
         self.assertEqual(response.code, 200)
         self.assertEqual(self.notifications(sub), [])
+        # A 200 and a silent socket are also what dropping the observation
+        # would look like, so the point of this test is the third assertion:
+        # the metric reached the record the way it does without any rules.
+        experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual(experiment.latest_metric("loss").value, 2.5)
+
+
+class TestAlertNotificationsOverPolling(AlertsTestCase):
+    """The notification over the polling transport itself, not a fake of it.
+
+    ``TestAlertNotifications`` subscribes ``FakeSocket`` objects, which skip the
+    polling wrapper's delivery path. This server runs the way
+    ``visdom -use_frontend_client_polling`` does, and the subscriber is minted
+    and drained over HTTP the way the browser does it.
+    """
+
+    app_kwargs = {"use_frontend_client_polling": True}
+
+    def drain(self, sid):
+        """Every message queued for the polling subscriber ``sid``, decoded."""
+        response = self.post_json("/socket_wrap", {"sid": sid, "message_type": "query"})
+        answer = json.loads(response.body)
+        self.assertTrue(answer["success"], answer)
+        return [json.loads(message) for message in answer["messages"]]
+
+    def test_a_polling_subscriber_gets_the_same_notification(self):
+        sid = json.loads(self.fetch("/socket_wrap").body)["sid"]
+        self.drain(sid)
+        websocket = self.subscribe(sid="websocket")
+        self.set_alert(condition="> 2.0")
+
+        self.log_metric(2.5, step=1)
+
+        expected = {
+            "command": "notification",
+            "data": {
+                "message": "main: loss is 2.5, > 2.0 at step 1",
+                "type": "warning",
+            },
+        }
+        polled = [m for m in self.drain(sid) if m.get("command") == "notification"]
+        self.assertEqual(polled, [expected])
+        self.assertEqual(websocket.last("notification"), expected)
 
 
 class TestAWriteThatFails(AlertsTestCase):
@@ -862,6 +985,27 @@ class TestAWriteThatFails(AlertsTestCase):
         experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
         stored = [m for m in experiment.metrics if m.key == "loss"]
         self.assertEqual(len(stored), 1)
+
+    def test_a_failed_metric_save_takes_the_observation_back_out(self):
+        # The streak goes back to zero, so the observation that built it has
+        # to go too: left in the history it would be saved next to a rule that
+        # never counted it, and the retry would record it twice.
+        # A committed observation comes first, so a rollback that emptied the
+        # history rather than cutting it back would show.
+        sub = self.subscribe()
+        self.set_alert(condition="> 2.0", for_steps=2)
+        self.assertEqual(self.log_metric(1.0, step=0).code, 200)
+
+        self.break_next_save()
+        self.assertEqual(self.log_metric(2.5, step=1).code, 500)
+        self.assertEqual(self.log_metric(2.6, step=2).code, 200)
+
+        experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in experiment.metrics], [1.0, 2.6])
+        self.assertEqual(self.notifications(sub), [])
+
+        self.assertEqual(self.log_metric(2.7, step=3).code, 200)
+        self.assertEqual(len(self.notifications(sub)), 1)
 
     def test_a_failed_first_rule_is_not_left_on_the_environment(self):
         # The environment had no record at all, so there is no earlier rule

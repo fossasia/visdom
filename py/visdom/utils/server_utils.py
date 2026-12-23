@@ -24,6 +24,7 @@ import logging
 import os
 import errno
 import time
+import weakref
 from collections import OrderedDict
 
 import tornado.escape
@@ -317,49 +318,48 @@ def snapshot_env(env):
     return copy_json_data(dict(env))
 
 
-@contextlib.asynccontextmanager
-async def metadata_write_lock(handler, eid):
-    """Hold ``eid``'s metadata from the read of a change to the end of its save.
+# One lock per environment for the metadata writes, keyed by the state mapping
+# the environment lives in (each workspace has its own) and the env id. Held
+# weakly, so an environment nobody is writing to costs no entry here.
+_METADATA_WRITE_LOCKS = weakref.WeakValueDictionary()
 
-    A second write that began while the first waited on its save would be undone
-    by the first one's rollback, and its save would have reported success for a
-    change that is then gone from the live env. A read or a copy made in that
-    time would carry a change that may yet be refused, so those take it too.
 
-    Each entry counts the requests holding or waiting on its lock, and the last
-    of them to leave drops it, so a request for an env that does not exist, or
-    one since deleted, leaves nothing behind in the registry.
+def metadata_write_lock(handler, eid):
+    """The lock serialising ``eid``'s metadata writes, from fold to saved file.
+
+    Without it, a second request can fold its change into the record while the
+    first one's save is still off the loop. If the first save then fails there
+    is no rollback that is right for both: restoring the first request's
+    snapshot would erase the second request's answered change, and declining to
+    restore would leave the first request's failed rule live, or its spent
+    firing unrecoverable. Holding the lock across the save means the second
+    request folds only once the first has either committed or been rolled back.
+    The storage worker already writes one environment at a time, so the wait
+    costs a request no more disk time than it was going to spend anyway.
     """
-    locks = getattr(handler, "metadata_locks", None)
-    if locks is None:
-        yield
-        return
-    entry = locks.get(eid)
-    if entry is None:
-        entry = locks[eid] = [asyncio.Lock(), 0]
-    entry[1] += 1
-    try:
-        async with entry[0]:
-            yield
-    finally:
-        entry[1] -= 1
-        if entry[1] == 0 and locks.get(eid) is entry:
-            del locks[eid]
+    key = (id(handler.state), eid)
+    lock = _METADATA_WRITE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _METADATA_WRITE_LOCKS[key] = lock
+    return lock
 
 
 def rewind_provisional(provisional, eid, copied, source=None):
-    """Put ``eid``'s last persisted metadata back into ``copied``.
+    """Take an uncommitted metadata change of ``eid`` back out of ``copied``.
 
-    ``provisional`` holds the envs whose metadata write is still waiting on its
-    own save. Until that save succeeds the change may yet be rolled back, so a
-    copy taken by any other save must not carry it to disk.
+    ``provisional`` maps an env id to the rewind of a metadata write that is
+    still waiting on its own save. Until that save succeeds the change may yet
+    be rolled back, so a copy taken by any other save -- the autosave, a manual
+    save, a full ``save_all`` -- must not carry it to disk: a failed write would
+    otherwise still reach the file and come back after a restart.
 
     ``source`` is the env ``copied`` was taken from. The rewind is handed it so
     it can leave alone a different env filed under the same id meanwhile, such
     as one a fork put in its place.
     """
     rewind = provisional.get(eid) if provisional else None
-    if rewind is not None:
+    if rewind is not None and copied is not None:
         rewind(copied, source)
     return copied
 
@@ -367,7 +367,7 @@ def rewind_provisional(provisional, eid, copied, source=None):
 def snapshot_envs(state, eids, provisional=None):
     """Deep-copy the named envs, dropping the unknown and the still-cold ones.
 
-    Metadata listed in ``provisional`` is left out of the copies; see
+    Metadata changes listed in ``provisional`` are left out of the copies; see
     :func:`rewind_provisional`.
     """
     snapshot = {}

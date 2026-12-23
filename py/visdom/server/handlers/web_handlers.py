@@ -69,16 +69,15 @@ from visdom.utils.server_utils import (
     check_max_points,
     trim_plot_points,
 )
-from visdom.server import internal, metrics
+from visdom.server import internal, metrics, webhooks
 from visdom.server.handlers.base_handlers import BaseHandler
 from visdom.experiments import alerts as alert_rules
-from visdom.server import webhooks
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
-    METADATA_KEY,
     Experiment,
     ExperimentStore,
     ExperimentFinishedError,
+    METADATA_KEY,
     QueryParseError,
     retarget_experiment,
     STATUS_FINISHED,
@@ -1297,7 +1296,9 @@ def _decode_json_body(body):
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
+        # a body nested deeper than the decoder can recurse is as unreadable as
+        # a malformed one, and is the caller's error rather than a 500
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
@@ -1539,6 +1540,99 @@ def _no_write(eid, env):
     """
 
 
+def _alert_state_of(env):
+    """``env``'s alert rules as they stand, in the shape they go back in.
+
+    A copy of each rule, because the rules are folded in place: the list on the
+    record is the same list the next write serialises, so holding a reference
+    would hold the state after the change rather than the state before it.
+
+    Only the rules are copied, not the record. The rest of it is what the
+    request carried and what a retry carries again, while a rule's streak and
+    ``fire_count`` are derived state a retry cannot rebuild -- a firing that
+    has been spent is spent until the streak breaks.
+
+    An environment with no record yet answers with no rules rather than with
+    "nothing to go back to". Its first write creating the record is somebody
+    else's problem, but a rule *inside* that record is this one's: left there
+    by a write that failed, it would be read back by the next GET and folded
+    by the next metric, while nothing on disk has ever heard of it.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return []
+    alerts = blob.get("alerts")
+    if not isinstance(alerts, list):
+        return []
+    return [dict(rule) if isinstance(rule, dict) else rule for rule in alerts]
+
+
+def _restore_alert_state(env, before, after):
+    """Put ``before`` back on ``env``'s record, after a write of it failed.
+
+    The fold runs on the loop and the write of what it produced runs off it, so
+    a save that raises leaves behind a rule that has counted an observation
+    nobody will ever be told about: ``observe`` fires on the streak reaching
+    ``for_steps`` exactly, so a streak left standing at ``for_steps`` cannot
+    fire again until something breaks it, and the notification for that run is
+    gone rather than merely late. Putting the rules back means the retry the
+    500 asks for folds the observation again and fires on it. A rule the failed
+    request set is taken back out the same way, so a write answered with a 500
+    never leaves its rule live for the next GET to read or the next write to
+    persist.
+
+    Every metadata write of one environment holds that environment's
+    :func:`metadata_write_lock` from before ``before`` is read until the save
+    has returned, so no other alert change can land between the two: ``before``
+    is the last committed rule list, and restoring it reverts this request's
+    change and nothing else. ``after`` is checked all the same, for a record
+    replaced wholesale by something outside this path -- an environment
+    reloaded or overwritten while the save was in flight -- where the rules on
+    it are no longer this request's to put back.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return
+    live = blob.get("alerts")
+    if not isinstance(live, list) or live != after:
+        return
+    blob["alerts"] = before
+
+
+def _metadata_snapshot(env):
+    """``env``'s metadata blob, and a copy of the metric series it holds.
+
+    The series has to be copied, not referenced: an experiment read from the
+    blob wraps the very list the blob holds, so the observations a request
+    appends go into that list in place, and the blob it came from is changed
+    by the request even though the request replaces the blob itself.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return blob, None
+    metrics = blob.get("metrics")
+    return blob, (list(metrics) if isinstance(metrics, list) else None)
+
+
+def _restore_metadata(env, written, snapshot):
+    """Put back the metadata blob a failed save left behind, observations and all.
+
+    ``written`` is the blob the request installed on ``env``. It is restored
+    only while it is still the one installed, so a record replaced from outside
+    this path is left as it is, as :func:`_restore_alert_state` leaves it.
+    """
+    blob, metrics = snapshot
+    if env.get(METADATA_KEY) is not written:
+        return
+    if not isinstance(blob, dict):
+        if METADATA_KEY in env:
+            del env[METADATA_KEY]
+        return
+    if metrics is not None and isinstance(blob.get("metrics"), list):
+        blob["metrics"][:] = metrics
+    env[METADATA_KEY] = blob
+
+
 async def _write_experiment_metadata(handler, eid, mutate):
     """Apply one metadata change to ``eid``'s env; return it and whether it is new.
 
@@ -1560,127 +1654,126 @@ async def _write_experiment_metadata(handler, eid, mutate):
     worker in the order the loop made them. ``mutate`` runs before the env is
     filed under ``state`` and before anything is queued, so a change the store
     rejects leaves behind neither a new environment nor a write.
+
+    A write that is attempted and *fails* is the other case, and the alert
+    rules are the part of the record a retry cannot simply send again: see
+    :func:`_restore_alert_state` for what is put back, when it is not, and
+    why it is only them. The whole of it, from the read to the saved file,
+    runs under :func:`metadata_write_lock`, so writes to one environment
+    commit or roll back one at a time.
     """
-    # One writer per environment from the read to the end of its save; see
-    # :func:`metadata_write_lock`.
     async with metadata_write_lock(handler, eid):
-        return await _write_experiment_metadata_locked(handler, eid, mutate)
+        is_new_env = eid not in handler.state
+        await ensure_env_present(handler, eid)
+        env = handler.state.get(eid)
+        if env is None:
+            env = {"jsons": {}, "reload": {}}
 
+        # read before the change, so a failed write has something to put back
+        alerts_before = _alert_state_of(env)
+        metadata_before = _metadata_snapshot(env)
 
-async def _write_experiment_metadata_locked(handler, eid, mutate):
-    is_new_env = eid not in handler.state
-    await ensure_env_present(handler, eid)
-    env = handler.state.get(eid)
-    if env is None:
-        env = {"jsons": {}, "reload": {}}
-
-    # what the env held before this request, kept so a save that fails can put
-    # it back. The store restores its own blob on a failed write, but this
-    # save is made here, after the store has returned, so it is undone here.
-    # Without this the live env keeps the alert streak and fire count of a
-    # firing that was never persisted or delivered, and a retry sees the
-    # streak already advanced and never fires.
-    had_metadata = METADATA_KEY in env
-    previous_metadata = env.get(METADATA_KEY)
-
-    # the env is handed over directly rather than through ``state.get``: it has
-    # just been materialised, and a store that went looking for it again would
-    # read the file for an env that has none -- on the loop.
-    experiment = mutate(
-        ExperimentStore(
-            handler.storage,
-            env_provider=lambda _eid, _env=env: _env,
-            persist=_no_write,
+        # the env is handed over directly rather than through ``state.get``: it
+        # has just been materialised, and a store that went looking for it
+        # again would read the file for an env that has none -- on the loop.
+        experiment = mutate(
+            ExperimentStore(
+                handler.storage,
+                env_provider=lambda _eid, _env=env: _env,
+                persist=_no_write,
+            )
         )
-    )
-    if experiment is None:
-        return None, is_new_env
+        if experiment is None:
+            return None, is_new_env
 
-    filed_here = eid not in handler.state
-    if filed_here:
-        handler.state[eid] = env
+        # and read again after it, so the rollback can tell a record replaced
+        # from outside this path from the one this request left behind
+        alerts_after = _alert_state_of(env)
+        metadata_after = env.get(METADATA_KEY)
 
-    # Until this save succeeds the change can still be rolled back, so every
-    # other save of this env made meanwhile -- the autosave, a full save_all --
-    # copies the metadata as it was before. The snapshot for this save is taken
-    # as it is queued, before the rewind is registered, so it alone carries
-    # the change.
-    #
-    # Those copies are written after this one, by the same single worker. So
-    # once this write succeeds, and before the worker starts the next,
-    # ``commit`` puts the change into each of them: they neither write the old
-    # metadata over the new nor need a further save to repair it.
-    settling = threading.Lock()
-    committed = False
-    rewound = []
-    # Whether anything else changed this env while the save was in flight. An
-    # edit stays marked until a save covering it lands, and any such save takes
-    # its copy through ``rewind`` first, so looking there and once more in
-    # ``take_back`` misses none.
-    edited = False
+        filed_here = eid not in handler.state
+        if filed_here:
+            handler.state[eid] = env
 
-    def rewind(copied, source=None):
-        nonlocal edited
-        # Only a copy of this env: one a fork or a reload filed under the
-        # same id meanwhile has metadata of its own, not this.
-        if source is not None and source is not env:
-            return
-        edited = edited or eid in handler.dirty_envs
-        with settling:
-            if committed:
+        # Until this save succeeds the change can still be rolled back, so any
+        # other save of this env made meanwhile -- the autosave, a manual save,
+        # a full save_all -- copies the metadata as it was before it, which is
+        # what a failed save puts back. This save's own copy is taken as it is
+        # queued, before the rewind is registered, so it alone carries the
+        # change.
+        #
+        # Those copies are written after this one, by the same single worker.
+        # So once this write succeeds, and before the worker starts the next,
+        # ``commit`` puts the change into each of them: they neither write the
+        # old rules over the new ones nor need a further save to repair it.
+        settling = threading.Lock()
+        committed = False
+        rewound = []
+        # Whether anything else changed this env while the save was in flight.
+        edited = False
+
+        def rewind(copied, source=None):
+            nonlocal edited
+            # Only a copy of this env: one a fork or a reload filed under the
+            # same id meanwhile has rules of its own, not these.
+            if source is not None and source is not env:
                 return
-            rewound.append((copied, copied.get(METADATA_KEY)))
-            if had_metadata:
-                copied[METADATA_KEY] = copy_json_data(previous_metadata)
-            else:
-                copied.pop(METADATA_KEY, None)
+            edited = edited or eid in handler.dirty_envs
+            with settling:
+                if committed:
+                    return
+                rewound.append((copied, copied.get(METADATA_KEY)))
+                blob, metrics = metadata_before
+                if not isinstance(blob, dict):
+                    copied.pop(METADATA_KEY, None)
+                    return
+                restored = copy_json_data(blob)
+                if metrics is not None:
+                    restored["metrics"] = copy_json_data(metrics)
+                # the rules are folded in place, so the blob's own list already
+                # holds this request's change
+                restored["alerts"] = copy_json_data(alerts_before)
+                copied[METADATA_KEY] = restored
 
-    def commit():
-        nonlocal committed
-        with settling:
-            committed = True
-            for copied, changed in rewound:
-                copied[METADATA_KEY] = changed
+        def commit():
+            nonlocal committed
+            with settling:
+                committed = True
+                for copied, changed in rewound:
+                    copied[METADATA_KEY] = changed
 
-    def take_back():
-        """Put the env back as it was before this request changed it."""
-        if had_metadata:
-            env[METADATA_KEY] = previous_metadata
-        else:
-            env.pop(METADATA_KEY, None)
-        # Only an env this request filed and nothing else has used since. One
-        # whose only window was opened and closed again is empty too, but that
-        # window can still be brought back, so it is not this request's to drop.
-        # One mark is this save's own: a write that fails marks its env dirty.
-        if (
-            filed_here
-            and handler.state.get(eid) is env
-            and not env.get("jsons")
-            and not env.get("reload")
-            and not edited
-            and handler.dirty_envs.get(eid, 0) <= 1
-        ):
+        def drop_unused_env():
+            """Remove an env only this failed request filed, and any file of it."""
+            if (
+                not filed_here
+                or handler.state.get(eid) is not env
+                or env.get("jsons")
+                or env.get("reload")
+                or edited
+                # One mark is this save's own: a write that fails marks its env dirty.
+                or handler.dirty_envs.get(eid, 0) > 1
+            ):
+                return
             handler.state.pop(eid, None)
             if rewound:
-                # A save made meanwhile wrote this env without the change, as
-                # an empty file nothing else asked for. Left there, it comes
-                # back as an empty env on the next start. The delete is queued
-                # behind that save, so it removes what the save wrote, and
-                # nothing but that: the undo history is not from this request.
+                # Queued behind the overlapping save, so it removes the empty file that wrote.
                 delete_env_off_loop(handler, eid, keep_undo=True)
 
-    provisional = handler.server_state.provisional_metadata
-    saving = save_env_off_loop(handler, eid, on_saved=commit)
-    provisional[eid] = rewind
-    try:
-        await saving
-    except BaseException:
-        take_back()
-        raise
-    finally:
-        if provisional.get(eid) is rewind:
-            del provisional[eid]
-    return experiment, is_new_env
+        provisional = getattr(handler, "provisional_metadata", None)
+        saving = save_env_off_loop(handler, eid, on_saved=commit)
+        if provisional is not None:
+            provisional[eid] = rewind
+        try:
+            await saving
+        except Exception:
+            _restore_alert_state(env, alerts_before, alerts_after)
+            _restore_metadata(env, metadata_after, metadata_before)
+            drop_unused_env()
+            raise
+        finally:
+            if provisional is not None and provisional.get(eid) is rewind:
+                del provisional[eid]
+        return experiment, is_new_env
 
 
 # ---- Experiment reads, as they run on the storage worker ---- #
@@ -1897,31 +1990,28 @@ class ExperimentLogHandler(BaseHandler):
         request that is refused after a rule matched sends nothing, and the
         rule's streak goes unwritten with the rest of the refused record.
 
-        ``notify`` already reaches both WebSocket and polling clients, and
-        scoping the broadcast to ``eid`` means the people watching this run
-        hear about it rather than everyone with a browser open. A socket that
-        has gone away between the append and here must not take the request
-        down with it -- the observation is already recorded, and the caller
-        asked for a metric to be logged, not for an audience.
-
-        A webhook rule is handed to the dispatch instead, which starts the
-        request and does not wait for it.
+        A toast rule goes out through ``notify``, which reaches both WebSocket
+        and polling clients, scoped to ``eid`` so the people watching this run
+        hear about it rather than everyone with a browser open. A webhook rule
+        is a different delivery: it is posted to its url, after the policy is
+        asked again whether that url may be posted to, since the rule may have
+        been stored under flags this server no longer runs with. Neither path
+        may fail the request -- the observation is already recorded, and the
+        caller asked for a metric to be logged, not for an audience.
         """
         for event in fired:
             message = alert_rules.describe(event, env_id=eid)
-
-            if event.alert.action == alert_rules.ACTION_WEBHOOK:
-                webhooks.dispatch(
-                    handler.webhook_policy,
-                    event,
-                    eid,
-                    message,
-                    handler.pending_webhooks,
-                )
-                continue
-
             try:
-                notify(handler, message, type="warning", eid=eid)
+                if event.alert.action == alert_rules.ACTION_WEBHOOK:
+                    webhooks.dispatch(
+                        handler.webhook_policy,
+                        event,
+                        eid,
+                        message,
+                        handler.pending_webhooks,
+                    )
+                else:
+                    notify(handler, message, type="warning", eid=eid)
             except Exception:
                 logger.warning(
                     "could not deliver the alert %r for env %r",
@@ -2368,7 +2458,10 @@ class AlertsHandler(BaseHandler):
 
     The JSON body carries an ``action``:
 
-    * ``"get"`` (the default) -- this environment's rules, as a list.
+    * ``"get"`` (the default) -- this environment's rules, as a list. An
+      unnamed environment is ``main``, as it is everywhere else; there is no
+      read of every environment's rules, because a rule is something you set
+      on the run you are watching rather than something you browse.
     * ``"set"`` -- define one rule, given as the ``alert`` object. A repeat of
       the same metric and condition replaces that rule rather than adding a
       second one.
@@ -2491,6 +2584,7 @@ class AlertsHandler(BaseHandler):
 
         A write still waiting on its save may yet be rolled back, so the read
         waits its turn behind it and answers only with rules that committed.
+        With nothing in flight the lock is free and costs nothing.
         """
         async with metadata_write_lock(handler, eid):
             experiment = await _read_one_experiment(handler, eid)
@@ -2543,12 +2637,20 @@ class AlertsHandler(BaseHandler):
         """What a clear names, as ``((metric, condition), error)``.
 
         The condition may be absent, which names every rule on the metric.
+
+        The metric is passed through exactly as sent, because that is what
+        :class:`Alert` does with its own ``key`` and ``clear_alerts`` matches
+        the two with ``==``: a rule that can be set is a rule that has to be
+        clearable by the name it was set under. Trimming here while the rule
+        keeps its name verbatim is what turns a padded metric name into a
+        rule nobody can remove. A name that is only whitespace is still
+        refused -- it names no series either way. The two halves are kept
+        honest by ``test_set_and_clear_agree_on_a_metric_with_whitespace_
+        around_it`` rather than by this comment.
         """
         metric = args.get("metric")
         if not isinstance(metric, str) or not metric.strip():
             return None, "'metric' is required to clear an alert"
-        # Verbatim, like the rule it names: the rule keeps the metric name as it
-        # was set, so stripping it here would clear nothing.
         condition = args.get("condition")
         if condition is None:
             return (metric, None), None
@@ -2572,8 +2674,9 @@ class AlertsHandler(BaseHandler):
             return
 
         # Checked before ``extract_eid``, which escapes the value and would
-        # raise on anything without ``strip``, answering with a 500 rather
-        # than saying what was wrong with the request.
+        # raise ``AttributeError`` on anything without ``strip`` -- answering
+        # a request that named its environment as a number with a 500 rather
+        # than telling its sender what was wrong with it.
         if args.get("eid") is not None and not isinstance(args.get("eid"), str):
             AlertsHandler._refuse(
                 handler, 400, "'eid' must be a string naming an environment"
@@ -2614,9 +2717,16 @@ class AlertsHandler(BaseHandler):
             metric, condition = target
 
             def mutate(store):
-                # ``None`` is how a mutation says it changed nothing, so a
-                # clear that matched no rule queues no write of the whole
-                # environment. Counted, as clearing only ever removes.
+                # ``None`` is how a mutation says it changed nothing, and a
+                # clear that matched no rule is the one metadata change that
+                # routinely does. The store already declines to write an
+                # unchanged record, but it answers with the experiment either
+                # way, and ``_write_experiment_metadata`` cannot tell that
+                # from a change -- so it would queue a whole environment file
+                # for a request that removed nothing, and the handler would
+                # mark it dirty for the autosave to write again. Counted
+                # rather than compared: clearing only ever removes, so the
+                # list shrinking is the change.
                 before = len(store.get_alerts(eid))
                 experiment = store.clear_alerts(eid, metric, condition)
                 if len(experiment.get_alerts()) == before:
@@ -2644,7 +2754,11 @@ class AlertsHandler(BaseHandler):
             return
 
         if experiment is None:
-            # A clear that matched nothing: the rules are as they were.
+            # A clear that matched nothing. Nothing was written and nothing
+            # is dirty, so the answer is simply the list as it stands -- the
+            # same answer ``get`` gives, and the same 200 a clear that did
+            # remove a rule gives, because asking for a rule to be gone and
+            # finding it already gone is not an error.
             await AlertsHandler._write_alerts(handler, eid)
             return
 

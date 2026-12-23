@@ -14,6 +14,7 @@ from unittest import mock
 
 import pytest
 
+from visdom.experiments import ExperimentStore, build_alert
 from visdom.server.app import Application
 from visdom.server.handlers.socket_handlers import (
     WS_POLICY_VIOLATION,
@@ -224,16 +225,63 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
 
                 self.assertEqual(response.code, 403)
 
+    def seed_alert_rule(self):
+        """Set one rule in ``ws-a`` and nowhere else; answer with its key.
+
+        A read that comes back with it has read the bound workspace, which an
+        empty list could not tell apart from reading the empty global env.
+        """
+        response = self.post_as(
+            "key-a",
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 2"},
+            },
+        )
+        self.assertEqual(response.code, 200)
+        self.assertNotIn("experiment", self._app.state.get("main", {}))
+        return "loss"
+
     def test_a_viewer_can_read_alert_rules_over_post(self):
         # The endpoint carries its operation in its body, so the path alone
         # says "write" for the read this same handler answers over GET. A
         # viewer watching a run is exactly who reads the rules on it.
+        key = self.seed_alert_rule()
         for body in [{"action": "get", "eid": "main"}, {"eid": "main"}]:
             with self.subTest(body=body):
                 response = self.post_as("key-v", "/experiments/alerts", body)
 
                 self.assertEqual(response.code, 200)
-                self.assertEqual(json.loads(response.body), [])
+                self.assertEqual(
+                    [rule["key"] for rule in json.loads(response.body)], [key]
+                )
+
+    def test_a_viewer_never_sees_the_path_of_a_webhook_url(self):
+        self.seed_alert_rule()
+        space = self.space("ws-a")
+        url = "https://hooks.example.com/services/T0/B0/SECRET?token=abc"
+        ExperimentStore(space.storage, env_provider=space.state.get).set_alert(
+            "main", build_alert("loss", "nan", action="webhook", url=url)
+        )
+
+        for path, body in [
+            ("/experiments/alerts", {"action": "get", "eid": "main"}),
+            ("/experiments/search", {"query": ""}),
+            ("/experiments/compare", {"env_ids": ["main"]}),
+        ]:
+            with self.subTest(path=path):
+                response = self.post_as("key-v", path, body)
+
+                self.assertEqual(response.code, 200)
+                self.assertIn("https://hooks.example.com", response.body.decode())
+                self.assertNotIn("SECRET", response.body.decode())
+                self.assertNotIn("token", response.body.decode())
+
+        # what delivery posts to is the stored rule, url and all
+        stored = space.state["main"]["experiment"]["alerts"]
+        self.assertEqual(stored[1]["url"], url)
 
     def test_an_unreadable_alert_body_is_not_taken_for_a_read(self):
         # A body nobody can decode is not a read anybody can vouch for, so the
@@ -270,13 +318,7 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
     def test_a_full_workspace_can_still_read_and_clear_its_alert_rules(self):
         # Clearing only removes, so it joins close and delete_env in the
         # cleanup exemption; setting a rule stays refused.
-        rule = {"metric": "loss", "condition": "> 2"}
-        seeded = self.post_as(
-            "key-a",
-            "/experiments/alerts",
-            {"action": "set", "eid": "main", "alert": rule},
-        )
-        self.assertEqual(seeded.code, 200)
+        key = self.seed_alert_rule()
         self.gateway.full["ws-a"] = "out of storage"
 
         read = self.post_as("key-a", "/experiments/alerts", {"eid": "main"})
@@ -288,14 +330,15 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         left = self.post_as("key-a", "/experiments/alerts", {"eid": "main"})
 
         self.assertEqual(read.code, 200)
-        self.assertEqual([r["key"] for r in json.loads(read.body)], ["loss"])
+        self.assertEqual([rule["key"] for rule in json.loads(read.body)], [key])
         self.assertEqual(cleared.code, 200)
         self.assertEqual(json.loads(cleared.body), [])
-        # read back while still full: the clear removed it, not just said so
         self.assertEqual(left.code, 200)
         self.assertEqual(json.loads(left.body), [])
 
     def test_a_viewer_cannot_clear_an_alert_rule(self):
+        self.seed_alert_rule()
+
         response = self.post_as(
             "key-v",
             "/experiments/alerts",
@@ -380,6 +423,50 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         response = self.write({"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"})
 
         self.assertEqual(response.code, 503)
+
+
+class TestWorkspacesShareTheWebhookPolicy(WorkspaceRoutingCase):
+    """A workspace answers a webhook rule the way the server it runs in does.
+
+    The policy comes from flags the operator started the server with, and a
+    workspace that built its own would hold the refuse-everything default:
+    the same rule would be taken on the global scope and refused with 403
+    inside a workspace.
+    """
+
+    app_kwargs = {"allow_webhooks": True, "webhook_hosts": "hooks.example.com"}
+
+    def set_webhook_rule(self, headers):
+        return self.fetch(
+            "/experiments/alerts",
+            method="POST",
+            body=json.dumps(
+                {
+                    "action": "set",
+                    "eid": "main",
+                    "alert": {
+                        "metric": "loss",
+                        "condition": "nan",
+                        "action": "webhook",
+                        "url": "https://hooks.example.com/t",
+                    },
+                }
+            ),
+            headers={"Content-Type": "application/json", **headers},
+        )
+
+    def test_a_workspace_takes_a_webhook_rule_the_server_allows(self):
+        response = self.set_webhook_rule(
+            {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+        )
+
+        self.assertEqual(response.code, 200, response.body)
+        self.assertIs(
+            self.space("ws-a").webhook_policy, self._app.server_state.webhook_policy
+        )
+
+    def test_the_global_scope_takes_the_same_rule(self):
+        self.assertEqual(self.set_webhook_rule({}).code, 200)
 
 
 class TestWithoutAGateway(VisdomHTTPTestCase):
