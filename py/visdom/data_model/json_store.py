@@ -199,6 +199,12 @@ class JSONStore(DataStore):
         through this so they agree on the file a given ``eid`` maps to.
         """
         return escape_eid(eid.strip())
+    def _safe_filename_eid(self, eid):
+        """Return a filesystem-safe representation of ``eid``."""
+        safe_eid = self._safe_eid(eid)
+        if os.name == "nt":
+            safe_eid = safe_eid.replace(":", "_")
+        return safe_eid
 
     def _primary_path(self, eid):
         """Return the canonical ``<env_path>/<eid>.json`` path for ``eid``.
@@ -217,7 +223,7 @@ class JSONStore(DataStore):
         raises on mixed drives; the prefix form is the shape both static
         analysis and a reader recognise as "compared against env_path".
         """
-        safe_eid = self._safe_eid(eid)
+        safe_eid = self._safe_filename_eid(eid)
         base = os.path.abspath(self.env_path)
         path = os.path.abspath(os.path.join(base, "{0}.json".format(safe_eid)))
         if not path.startswith(os.path.join(base, "")):
@@ -230,7 +236,7 @@ class JSONStore(DataStore):
         No containment check is needed here: the filename is entirely a hex
         digest, so no part of ``eid`` survives into it.
         """
-        safe_eid = self._safe_eid(eid)
+        safe_eid = self._safe_filename_eid(eid)
         base = os.path.abspath(self.env_path)
         hashed_id = hashlib.sha256(safe_eid.encode("utf-8")).hexdigest()
         return os.path.abspath(os.path.join(base, "hash_{0}.json".format(hashed_id)))

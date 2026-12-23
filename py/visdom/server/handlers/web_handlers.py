@@ -1544,15 +1544,20 @@ class UploadEnvHandler(BaseHandler):
 
         uid = uuid.uuid4().hex[:8]
         new_eid = f"uploaded_{uid}"
-        if filename.endswith(".json"):
-            filename_without_ext = filename[:-5]
-            drive, _ = ntpath.splitdrive(filename_without_ext)
+        filename_without_ext = filename[:-5] if filename.endswith(".json") else filename
+        drive, tail = ntpath.splitdrive(filename_without_ext)
+        is_windows_drive_path=(
+            len(drive)==2
+            and drive[1]==":"
+            and tail.startswith(("\\","/"))
+        )
 
-            if drive:
-                suggested_name = escape_eid(ntpath.basename(filename_without_ext))
-            else:
-                suggested_name = escape_eid(posixpath.basename(filename_without_ext))
-            if suggested_name and suggested_name != "main":
+        if is_windows_drive_path:
+            suggested_name = escape_eid(ntpath.basename(filename_without_ext))
+        else:
+            suggested_name = escape_eid(posixpath.basename(filename_without_ext))
+        
+        if filename.endswith(".json") and suggested_name != "main" and suggested_name :
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
         self.state[new_eid] = {"jsons": data["jsons"], "reload": data["reload"]}
