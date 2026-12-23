@@ -81,6 +81,14 @@ const axisValue = (axis, value) =>
 
 const axisRef = (axis, fallback) => (axis && axis._id) || fallback;
 
+// 'x2' is kept in the layout as xaxis2
+const axisOf = (fullLayout, ref) =>
+  fullLayout?.[ref[0] + 'axis' + ref.slice(1)];
+
+// overlaid y axes share one plot area, so their notes can collide
+const plotArea = (fullLayout, yref) =>
+  axisOf(fullLayout, yref)?.overlaying || yref;
+
 // how much text fits is a share of the pane, so a note scales with the window
 const noteBounds = (plotElement) => ({
   perLine: Math.max(
@@ -128,18 +136,48 @@ const wrapNote = (note, perLine, maxLines) => {
   return lines.length <= maxLines ? shown : shown + '…';
 };
 
+// crowding is judged against the range of the note's own x axis
+const xSpan = (traces, fullLayout, xref) => {
+  const xaxis = axisOf(fullLayout, xref);
+  let min = Infinity;
+  let max = -Infinity;
+  (traces || []).forEach((trace) => {
+    if ((trace.xaxis || 'x') !== xref) return;
+    (trace.x || []).forEach((raw) => {
+      if (typeof raw !== 'number') return;
+      const v = axisValue(xaxis, raw);
+      if (!Number.isFinite(v)) return;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    });
+  });
+  return max > min ? max - min : 0;
+};
+
 // boxes on one point stack above it, nearby ones clear what is already
 // there, and a delete closes the gap. dragged boxes keep where they were put
-const restack = (annotations, span) => {
+const restack = (annotations, traces, fullLayout) => {
   const placed = [];
+  const spans = {};
+  // plotly reads a missing reference as the primary axis
+  const xrefOf = (a) => a.xref || 'x';
+  const yrefOf = (a) => a.yref || 'y';
 
   return annotations.map((a) => {
     if (!a.hovertext) return a;
 
     const dragged = isPinned(a);
-    const auto = placed.filter((p) => !isPinned(p) && p.xref === a.xref);
+    const xref = xrefOf(a);
+    const yref = yrefOf(a);
+    const span = (spans[xref] ??= xSpan(traces, fullLayout, xref));
+    const auto = placed.filter(
+      (p) =>
+        !isPinned(p) &&
+        xrefOf(p) === xref &&
+        plotArea(fullLayout, yrefOf(p)) === plotArea(fullLayout, yref)
+    );
     const onPoint = auto.filter(
-      (p) => p.yref === a.yref && p.x === a.x && p.y === a.y
+      (p) => yrefOf(p) === yref && p.x === a.x && p.y === a.y
     );
     const nearby = auto.filter(
       (p) => span > 0 && Math.abs(p.x - a.x) < span * crowdRatio()
@@ -167,22 +205,6 @@ const restack = (annotations, span) => {
 };
 
 const readAnnotations = (plotElement) => plotElement.layout?.annotations || [];
-
-// crowding is judged against the plot's own x range
-const xSpan = (traces, xaxis) => {
-  let min = Infinity;
-  let max = -Infinity;
-  (traces || []).forEach((trace) => {
-    (trace.x || []).forEach((raw) => {
-      if (typeof raw !== 'number') return;
-      const v = axisValue(xaxis, raw);
-      if (!Number.isFinite(v)) return;
-      if (v < min) min = v;
-      if (v > max) max = v;
-    });
-  });
-  return max > min ? max - min : 0;
-};
 
 // where the click landed inside the pane, so the editor opens next to it
 const mouseOffset = (eventdata, plotElement) => {
@@ -327,7 +349,8 @@ const useAnnotations = ({
     const plotElement = plotlyRef.current;
     const positioned = restack(
       annotations,
-      xSpan(content && content.data, plotElement._fullLayout?.xaxis)
+      content && content.data,
+      plotElement._fullLayout
     );
     Plotly.relayout(plotElement, { annotations: positioned });
 

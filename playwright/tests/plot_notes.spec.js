@@ -68,6 +68,15 @@ async function expectNoteOnPoint(graph, note, trace, index) {
   expect(Math.abs(target.y - point.y)).toBeLessThan(3);
 }
 
+async function noteOffsets(graph, count) {
+  const offsets = await graph.evaluate((el) =>
+    (el.layout.annotations || []).map((note) => note.ay)
+  );
+  expect(offsets).toHaveLength(count);
+  offsets.forEach((ay) => expect(typeof ay).toBe('number'));
+  return offsets;
+}
+
 const trace = (props) => ({
   type: 'scatter',
   mode: 'markers',
@@ -115,11 +124,72 @@ test('notes far apart on a log axis do not stack', async ({
 
   await addNote(page, graph, 0, 0, 'a');
   await addNote(page, graph, 0, 2, 'b');
-  const offsets = await graph.evaluate((el) =>
-    el.layout.annotations.map((note) => note.ay)
-  );
+  const offsets = await noteOffsets(graph, 2);
   expect(offsets[1]).toBe(offsets[0]);
 });
+
+test('notes on a log second x axis are spaced by that axis', async ({
+  page,
+  request,
+}) => {
+  const graph = await openPlot(
+    page,
+    request,
+    [
+      trace({ name: 'x1', x: [1, 500, 1000], y: [5, 6, 5] }),
+      trace({ name: 'x2', x: [1, 100, 1000], y: [1, 1, 1], xaxis: 'x2' }),
+    ],
+    { xaxis2: { type: 'log', overlaying: 'x', side: 'top' } }
+  );
+
+  await addNote(page, graph, 1, 0, 'a');
+  await addNote(page, graph, 1, 1, 'b');
+  const offsets = await noteOffsets(graph, 2);
+  expect(offsets[1]).toBe(offsets[0]);
+});
+
+test('a note stacks over one that leaves its axes out', async ({
+  page,
+  request,
+}) => {
+  const graph = await openPlot(
+    page,
+    request,
+    [trace({ name: 'loss', x: [1, 2, 3], y: [1, 2, 1] })],
+    {
+      annotations: [
+        { x: 2, y: 2, text: 'given', hovertext: 'given', ax: 0, ay: -30 },
+      ],
+    }
+  );
+
+  await addNote(page, graph, 0, 1, 'added');
+  const offsets = await noteOffsets(graph, 2);
+  expect(offsets[1]).toBeLessThan(offsets[0]);
+});
+
+for (const [name, yaxis2, stacked] of [
+  ['stack when the y axes overlay', { overlaying: 'y', side: 'right' }, true],
+  ['do not stack across y subplots', { domain: [0.6, 1] }, false],
+]) {
+  test(`notes at one x ${name}`, async ({ page, request }) => {
+    const graph = await openPlot(
+      page,
+      request,
+      [
+        trace({ name: 'y1', x: [1, 2, 3], y: [1, 2, 3] }),
+        trace({ name: 'y2', x: [1, 2, 3], y: [500, 900, 100], yaxis: 'y2' }),
+      ],
+      { yaxis: stacked ? {} : { domain: [0, 0.4] }, yaxis2 }
+    );
+
+    await addNote(page, graph, 0, 1, 'a');
+    await addNote(page, graph, 1, 1, 'b');
+    const offsets = await noteOffsets(graph, 2);
+    if (stacked) expect(offsets[1]).toBeLessThan(offsets[0]);
+    else expect(offsets[1]).toBe(offsets[0]);
+  });
+}
 
 test('a note on the second y axis points at the clicked point', async ({
   page,
