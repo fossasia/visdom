@@ -41,16 +41,14 @@ test.beforeEach(async ({ page }) => {
     window.queries = [];
     window.messages = [];
     window.heartbeats = [];
+    window.setups = [];
+    window.sends = [];
     window.disconnects = 0;
     let session = 0;
     window.fetch = async (_url, options) => {
-      if (!options) {
-        return { json: async () => ({ sid: `test-session-${++session}` }) };
-      }
-      const request = JSON.parse(options.body);
-      if (request.message_type === 'send') {
-        return { json: async () => ({ success: true }) };
-      }
+      const request = options?.body
+        ? JSON.parse(options.body)
+        : { message_type: 'setup' };
       const query = { signal: options.signal };
       const body = new Promise((resolve, reject) => {
         query.resolve = resolve;
@@ -70,6 +68,18 @@ test.beforeEach(async ({ page }) => {
       // Both promises can be rejected on abort, even before json() is called.
       body.catch(() => {});
       headers.catch(() => {});
+      if (request.message_type === 'setup') {
+        window.setups.push(query);
+        if (window.stallSetup === 'headers') return headers;
+        if (window.stallSetup === 'body') return { json: () => body };
+        return { json: async () => ({ sid: `test-session-${++session}` }) };
+      }
+      if (request.message_type === 'send') {
+        window.sends.push(query);
+        if (window.stallSend === 'headers') return headers;
+        if (window.stallSend === 'body') return { json: () => body };
+        return { json: async () => ({ success: true }) };
+      }
       if (request.message_type === 'heartbeat') {
         window.heartbeats.push(query);
         if (window.stallHeartbeat) return headers;
@@ -98,6 +108,61 @@ test.beforeEach(async ({ page }) => {
     await window.connect();
   });
 });
+
+for (const stage of ['headers', 'body']) {
+  test(`setup timeout at ${stage} allows a fresh connection`, async ({
+    page,
+  }) => {
+    await page.evaluate((stage) => {
+      window.poller.close();
+      window.ignoreAbort = true;
+      window.stallSetup = stage;
+      window.connect();
+    }, stage);
+    await page.clock.runFor(30000);
+    expect(await page.evaluate(() => window.setups[1].signal.aborted)).toBe(
+      true
+    );
+    expect(await page.evaluate(() => window.online)).toBe(false);
+    await page.evaluate(async () => {
+      window.stallSetup = null;
+      await window.connect();
+      window.setups[1].resolveHeaders();
+      window.setups[1].resolve({ sid: 'late-setup' });
+    });
+    expect(await page.evaluate(() => window.online)).toBe(true);
+    await page.clock.runFor(1000);
+    expect(await page.evaluate(() => window.queries.length)).toBe(1);
+    expect(await page.evaluate(() => window.setups.length)).toBe(3);
+  });
+
+  test(`send timeout at ${stage} never retries the command`, async ({
+    page,
+  }) => {
+    await page.evaluate((stage) => {
+      window.ignoreAbort = true;
+      window.stallSend = stage;
+      window.poller.send('delete command');
+    }, stage);
+    await page.clock.runFor(60000);
+    expect(await page.evaluate(() => window.sends[0].signal.aborted)).toBe(
+      true
+    );
+    expect(await page.evaluate(() => window.online)).toBe(false);
+    await page.clock.runFor(120000);
+    expect(await page.evaluate(() => window.sends.length)).toBe(1);
+    await page.evaluate(async () => {
+      window.stallSend = null;
+      await window.connect();
+      window.sends[0].resolveHeaders();
+      window.sends[0].resolve({ success: true });
+    });
+    await page.clock.runFor(1000);
+    expect(await page.evaluate(() => window.sends.length)).toBe(1);
+    expect(await page.evaluate(() => window.queries.length)).toBe(2);
+    expect(await page.evaluate(() => window.online)).toBe(true);
+  });
+}
 
 test('serializes timer and send-triggered queries through body dispatch', async ({
   page,

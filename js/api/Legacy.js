@@ -4,6 +4,8 @@ import { POLLING_INTERVAL } from '../settings.js';
 const QUERY_TIMEOUT = 60000;
 const HEARTBEAT_INTERVAL = 5000;
 const HEARTBEAT_TIMEOUT = 10000;
+const SETUP_TIMEOUT = 30000;
+const SEND_TIMEOUT = 60000;
 
 /**
  * Dispatch an array of raw server messages through a handler.
@@ -69,11 +71,11 @@ class Poller {
     this.target =
       url.protocol + '//' + url.host + correctPathname() + 'socket_wrap';
     this.onmessage = _handleMessage;
-    fetch(this.target)
-      .then((res) => {
-        return res.json();
-      })
+    this.request('setup', SETUP_TIMEOUT)
       .then((data) => {
+        if (typeof data.sid !== 'string' || !data.sid) {
+          throw new Error('Missing polling session id');
+        }
         this.finishSetup(data.sid);
       })
       .catch(() => this.close());
@@ -102,16 +104,20 @@ class Poller {
     this.onDisconnect();
   };
 
-  request = (messageType, timeout) => {
+  request = (messageType, timeout, message) => {
     const controller = new AbortController();
     // The deadline includes both receiving headers and reading the JSON body.
     const timer = window.setTimeout(() => this.close(), timeout);
     this.requests.set(controller, timer);
-    return postData(
-      this.target,
-      { message_type: messageType, sid: this.sid },
-      controller.signal
-    )
+    const response =
+      messageType === 'setup'
+        ? fetch(this.target, { signal: controller.signal })
+        : postData(
+            this.target,
+            { message_type: messageType, sid: this.sid, message },
+            controller.signal
+          );
+    return response
       .then((res) => res.json())
       .finally(() => {
         window.clearTimeout(timer);
@@ -140,23 +146,21 @@ class Poller {
 
   send = (msg) => {
     if (this.closed) return;
-    // Post a messge containing the desired command
-    postData(this.target, { message_type: 'send', sid: this.sid, message: msg })
-      .then((res) => res.json())
-      .then(
-        (result) => {
-          if (this.closed) return;
-          if (!result.success) {
-            this.close();
-          } else {
-            // Query once the current batch has been dispatched.
-            this.poll(true);
-          }
-        },
-        () => {
+    // A timed-out command may already have run on the server. Never replay it.
+    this.request('send', SEND_TIMEOUT, msg).then(
+      (result) => {
+        if (this.closed) return;
+        if (!result.success) {
           this.close();
+        } else {
+          // Query once the current batch has been dispatched.
+          this.poll(true);
         }
-      );
+      },
+      () => {
+        this.close();
+      }
+    );
   };
 
   poll = (followUp = false) => {

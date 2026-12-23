@@ -63,23 +63,28 @@ const ApiProvider = ({ children }) => {
       return;
     }
 
+    let socket;
     const _onConnect = () => {
+      if (_socket.current !== socket) return;
       setConnected(true);
     };
     const _onDisconnect = () => {
-      // Silent cleanup - logging handled by event handlers
-      apiHandlers.current.onDisconnect(_socket);
+      // Setup may fail before the dashboard receives its registration. The
+      // connection owner must clear its ref without waiting for a mounted UI.
+      if (_socket.current !== socket) return;
+      _socket.current = null;
       setConnected(false);
     };
 
     // eslint-disable-next-line no-undef
     if (USE_POLLING) {
-      _socket.current = new Poller(
+      socket = new Poller(
         correctPathname,
         handleMessage,
         _onConnect,
         _onDisconnect
       );
+      _socket.current = socket;
       return;
     }
 
@@ -93,7 +98,7 @@ const ApiProvider = ({ children }) => {
 
     const wsUrl = ws_protocol + '://' + url.host + correctPathname() + 'socket';
 
-    var socket = new WebSocket(wsUrl);
+    socket = new WebSocket(wsUrl);
 
     socket.onmessage = handleMessage;
     socket.onopen = _onConnect;
@@ -123,9 +128,11 @@ const ApiProvider = ({ children }) => {
 
   // Close the server connection and reset the _socket ref
   const disconnect = () => {
-    if (_socket.current) {
-      _socket.current.close();
-      _socket.current = null;
+    const socket = _socket.current;
+    if (socket) {
+      socket.close();
+      if (_socket.current === socket) _socket.current = null;
+      setConnected(false);
     }
   };
 

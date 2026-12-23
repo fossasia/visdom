@@ -224,7 +224,10 @@ without consuming queued messages. A query has a 60-second deadline covering
 both response headers and body; a heartbeat has a 10-second deadline. If either
 deadline expires, the browser aborts pending reads and shows the connection as
 offline. Use the connection control to reconnect. A successful send queues an
-immediate follow-up query if a batch is already being read.
+immediate follow-up query if a batch is already being read. Initial setup has a
+30-second deadline, and send requests have a 60-second deadline, also covering
+headers and body. Timed-out sends are never retried automatically: the server
+may already have carried out the command even if its response was lost.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 
