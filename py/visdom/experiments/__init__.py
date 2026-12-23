@@ -55,6 +55,7 @@ from visdom.experiments.store import (
     METADATA_KEY,
     retarget_experiment,
 )
+from visdom.experiments.suggest import SearchSpaceError, suggest
 from visdom.experiments.tags import (
     normalize_tags,
     tags_to_mapping,
@@ -96,6 +97,8 @@ __all__ = [
     "parse_query",
     "resolve_targets",
     "retarget_experiment",
+    "SearchSpaceError",
+    "suggest",
     "STATUS_FAILED",
     "STATUS_FINISHED",
     "STATUS_RUNNING",

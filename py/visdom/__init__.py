@@ -2316,12 +2316,14 @@ class Visdom(object):
     def suggest_experiment(self, params=None, env=None):
         """Ask the server to suggest parameters for the next run.
 
-        Reserved: the suggestion strategy (Optuna-backed) is not implemented
-        yet, so this returns the server's stub reply — a dict of
-        `{"status": "not_implemented", "suggestion": None, ...}` — rather than a
-        real suggestion. The method, its `params` search space (a dict of
-        `{name: spec}`) and the endpoint are in place so callers and the docs
-        are ready for when the strategy is wired in.
+        ``params`` maps names to a numeric ``[min, max]`` range, a non-empty
+        categorical choices list (use ``{"type": "categorical", "choices":
+        [...]}`` for two numeric choices), or a boolean choices list. The server uses
+        the complete stored run with the highest mean of its latest numeric
+        metrics within the requested environment. With no complete history it returns deterministic defaults:
+        the numeric midpoint, the first categorical choice, and ``False`` for
+        booleans when available. A response always includes ``status``,
+        ``suggestion``, ``observations`` and ``considered``.
 
         Returns the server's reply as a dict, or None on an offline client,
         which has no server to ask.

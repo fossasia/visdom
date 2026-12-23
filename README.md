@@ -435,7 +435,7 @@ Track experiment metadata (hyper-parameters, metrics, tags) alongside your plots
 - [`vis.finish_experiment`](#visfinish_experiment)  : mark an experiment terminal (finished/failed)
 - [`vis.search_experiments`](#vissearch_experiments)  : search experiments across envs with a query
 - [`vis.compare_experiments`](#viscompare_experiments)  : diff experiments field by field
-- [`vis.suggest_experiment`](#vissuggest_experiment)  : suggest parameters for the next run (reserved)
+- [`vis.suggest_experiment`](#vissuggest_experiment)  : suggest parameters for the next run
 - [`vis.hparams`](#vishparams)  : open a hyper-parameter pane over the selected runs
 - [`vis.update_hparams`](#visupdate_hparams)  : change or refresh an existing hyper-parameter pane
 
@@ -1808,11 +1808,13 @@ Returns a dict with the compared runs (`env_ids`, full `experiments`) and a `par
 
 #### vis.suggest_experiment
 
-> **Reserved**: this endpoint is a stub. Choosing the next set of hyper-parameters to try (an Optuna-backed search strategy) is planned for a later release, so the server currently replies `501 Not Implemented` and this function returns a stub dict `{"status": "not_implemented", "suggestion": None, ...}` rather than a real suggestion. The method, its arguments and the endpoint are in place so callers and docs are ready for when the strategy is wired in.
+This function returns a deterministic, dependency-free baseline suggestion from the experiment stored for the requested environment. It is not a random or optimizer-backed search strategy: the complete run with the highest mean of its latest numeric metric values is selected and its parameters are returned. Runs missing a requested parameter are ignored.
 
 Arguments:
-- `params`: The search space to suggest over, as a dict of `{name: spec}`. Currently ignored by the stub.
+- `params`: The search space to suggest over, as a dict of `{name: spec}`. A numeric parameter uses `[min, max]`; a categorical parameter uses a non-empty choices list (use `{"type": "categorical", "choices": [16, 32]}` for two numeric choices); a boolean parameter uses `[False, True]` or `{"type": "boolean"}`. Numeric specs may also use `{"type": "numeric", "min": ..., "max": ...}`. A two-number list always denotes a numeric range.
 - `env`: Environment (study) to suggest against. Defaults to the client's env.
+
+The response always contains `status`, `suggestion`, `observations`, and `considered`. With no complete history, `status` is `empty` and the suggestion uses the numeric midpoint, first categorical choice, and `False` for booleans when available. Invalid spaces return HTTP 400.
 
 #### vis.hparams
 

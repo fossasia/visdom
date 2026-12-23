@@ -51,6 +51,7 @@ from visdom import (
     _ExperimentReply,
     _LineUpdate,
     _OptOps,
+    _OptSearchSpace,
     _OptPath,
     _OptPlotlyTarget,
     _OptStr,
@@ -293,7 +294,7 @@ class AsyncVisdom:
     ) -> _ExperimentQueryReply: ...
     async def compare_experiments(self, env_ids: _EnvIds) -> _ExperimentQueryReply: ...
     async def suggest_experiment(
-        self, params: _OptOps = ..., env: _OptStr = ...
+        self, params: _OptSearchSpace = ..., env: _OptStr = ...
     ) -> _ExperimentQueryReply: ...
     async def hparams(
         self,

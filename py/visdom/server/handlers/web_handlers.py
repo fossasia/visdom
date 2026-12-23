@@ -74,8 +74,11 @@ from visdom.experiments import (
     Experiment,
     ExperimentStore,
     ExperimentFinishedError,
+    METADATA_KEY,
     QueryParseError,
     retarget_experiment,
+    SearchSpaceError,
+    suggest,
     STATUS_FINISHED,
     tags_to_mapping,
 )
@@ -1672,6 +1675,23 @@ def _stored_experiment_map(store):
     return {exp.env_id: exp for exp in ExperimentStore(store).list_experiments()}
 
 
+def _resident_suggest_experiment(state, eid):
+    """Return the loop's current metadata snapshot for the requested env."""
+    env = state.get(eid)
+    if env is None or (isinstance(env, LazyEnvData) and not env.is_loaded):
+        return {}
+    blob = env.get(METADATA_KEY)
+    return {eid: {METADATA_KEY: blob} if isinstance(blob, dict) else {}}
+
+
+def _suggest_experiment(store, params, eid, resident):
+    """Build a scoped suggestion from metadata off the loop."""
+    experiment_store = ExperimentStore(store, env_provider=resident.get)
+    experiment = experiment_store.get_experiment(eid)
+    experiments = () if experiment is None else (experiment,)
+    return suggest(experiments, params)
+
+
 class ExperimentLogHandler(BaseHandler):
     """POST ``/experiments/log`` — record experiment metadata for an environment.
 
@@ -2075,42 +2095,37 @@ class ExperimentCompareHandler(BaseHandler):
 class ExperimentSuggestHandler(BaseHandler):
     """POST ``/experiments/suggest`` — suggest parameters for the next run.
 
-    Reserved endpoint. Choosing the next set of hyper-parameters to try is a
-    search-strategy problem (Optuna-backed) that belongs to a later release, so
-    this is a stub: it accepts the request and replies ``501 Not Implemented``
-    with a JSON body rather than a made-up suggestion. Wiring the route, the
-    :meth:`Visdom.suggest_experiment` client method and the API docs now means
-    the strategy can be dropped in later without changing the surface, and a
-    caller gets a stable, decodable answer it can tell apart from a real one::
-
-        {"status": "not_implemented", "detail": "...", "suggestion": null}
-
-    The request body is validated and passed through like the sibling handlers
-    so that shape is already in place, but it is otherwise ignored until the
-    strategy lands. A body that is not a JSON object is still rejected with 400:
-    a caller sending a malformed search space should hear about it now rather
-    than have it silently accepted here and rejected once the strategy lands.
+    The baseline is deterministic and dependency-free. Numeric ranges are
+    represented by ``[min, max]`` (or ``{"type": "numeric", "min": ...,
+    "max": ...}``), categorical spaces by a non-empty list, and boolean spaces
+    by ``[False, True]`` or ``{"type": "boolean"}``. The best complete run in
+    the requested environment is the one with the highest mean of its latest
+    numeric metrics. If there is no complete history, the reply contains
+    deterministic defaults.
     """
 
-    #: The stub reply, carrying ``suggestion: null`` so the eventual field is
-    #: already named and a caller can distinguish the stub from a real result.
-    NOT_IMPLEMENTED = {
-        "status": "not_implemented",
-        "detail": (
-            "experiment suggestion is not implemented yet; the endpoint is "
-            "reserved for a later release"
-        ),
-        "suggestion": None,
-    }
-
     @staticmethod
-    def wrap_func(handler, args):
-        handler.set_status(501)
-        handler.write_json(ExperimentSuggestHandler.NOT_IMPLEMENTED)
+    async def wrap_func(handler, args):
+        params = args.get("params", {})
+        if params is None:
+            params = {}
+        eid = extract_eid(args)
+        try:
+            reply = await run_on_storage_executor(
+                handler,
+                _suggest_experiment,
+                handler.storage,
+                params,
+                eid,
+                _resident_suggest_experiment(handler.state, eid),
+            )
+        except SearchSpaceError as error:
+            raise tornado.web.HTTPError(400, reason=str(error)) from error
+        handler.write_json(reply)
 
     @check_auth
-    def post(self):
-        self.wrap_func(self, _decode_json_body(self.request.body))
+    async def post(self):
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class TagsHandler(BaseHandler):

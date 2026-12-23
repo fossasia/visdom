@@ -28,6 +28,7 @@ from typing import (
 # The options parameters can be strongly-typed with the proposed TypedDict type once that is incorporated into the standard.
 # See  http://mypy.readthedocs.io/en/latest/more_types.html#typeddict.
 _OptOps = Optional[Mapping[Text, Any]]
+_OptSearchSpace = Optional[Mapping[Text, Any]]
 _OptStr = Optional[Text]  # For optional string parameters, like 'window' and 'env'.
 # A required file path, with `Path`, custom `os.PathLike`, and `bytes` accepted.
 _Path = Union[Text, bytes, os.PathLike[str], os.PathLike[bytes]]
@@ -191,7 +192,7 @@ class Visdom:
     ) -> _ExperimentQueryReply: ...
     def compare_experiments(self, env_ids: _EnvIds) -> _ExperimentQueryReply: ...
     def suggest_experiment(
-        self, params: _OptOps = ..., env: _OptStr = ...
+        self, params: _OptSearchSpace = ..., env: _OptStr = ...
     ) -> _ExperimentQueryReply: ...
     def hparams(
         self,

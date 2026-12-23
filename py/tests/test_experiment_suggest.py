@@ -6,19 +6,11 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Tests for the experiment suggest stub.
-
-``/experiments/suggest`` is a reserved endpoint: the suggestion strategy
-(Optuna-backed) lands in a later release, so for now the server replies
-``501 Not Implemented`` with a JSON stub. These tests pin that contract from
-both ends — the endpoint through a real
-:class:`~visdom.server.app.Application` with Tornado's ``AsyncHTTPTestCase``,
-and the ``Visdom.suggest_experiment`` message shape with a mocked transport (no
-server) — so the surface stays stable until the strategy is wired in.
-"""
+"""Tests for the dependency-free experiment suggestion baseline."""
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -27,13 +19,15 @@ import pytest
 import tornado.testing
 
 from visdom import Visdom
+from visdom.data_model.json_store import JSONStore
+from visdom.experiments import Experiment, ExperimentStore, SearchSpaceError, suggest
 from visdom.server.app import Application
 
 pytestmark = pytest.mark.integration
 
 
 class TestSuggestEndpoint(tornado.testing.AsyncHTTPTestCase):
-    """POST /experiments/suggest is a 501 stub with a JSON body."""
+    """POST /experiments/suggest returns a deterministic suggestion."""
 
     def setUp(self):
         self._tmp_dir = tempfile.mkdtemp(prefix="visdom_exp_suggest_api_")
@@ -54,31 +48,105 @@ class TestSuggestEndpoint(tornado.testing.AsyncHTTPTestCase):
             headers={"Content-Type": "application/json"},
         )
 
-    def test_stub_returns_501(self):
-        """The reserved endpoint reports that it is not implemented."""
-        self.assertEqual(self.suggest({}).code, 501)
+    def test_empty_history_has_stable_defaults(self):
+        resp = self.suggest(
+            {
+                "params": {
+                    "lr": [0.0, 1.0],
+                    "optimizer": ["adam", "sgd"],
+                    "amp": [False, True],
+                }
+            }
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(
+            json.loads(resp.body),
+            {
+                "status": "empty",
+                "suggestion": {"lr": 0.5, "optimizer": "adam", "amp": False},
+                "observations": 0,
+                "considered": 0,
+                "best_experiment": None,
+            },
+        )
 
-    def test_stub_body_is_json_not_implemented(self):
-        """The body is a decodable stub a caller can recognise as such."""
-        body = json.loads(self.suggest({}).body)
-        self.assertEqual(body["status"], "not_implemented")
-        self.assertIsNone(body["suggestion"])
-        self.assertIn("detail", body)
+    def test_missing_params_is_an_empty_search_space(self):
+        reply = json.loads(self.post_raw("").body)
+        self.assertEqual(reply["status"], "empty")
+        self.assertEqual(reply["suggestion"], {})
 
-    def test_params_body_is_accepted_and_ignored(self):
-        """A search space in the body is parsed without error, then ignored."""
-        resp = self.suggest({"eid": "run-a", "params": {"lr": [0.1, 0.01]}})
-        self.assertEqual(resp.code, 501)
-        self.assertIsNone(json.loads(resp.body)["suggestion"])
+    def test_history_uses_best_latest_metric_and_ignores_incomplete_runs(self):
+        store = ExperimentStore(JSONStore(self._tmp_dir))
+        store.log_experiment(
+            "target", params={"lr": 0.2, "optimizer": "sgd", "amp": False}
+        )
+        store.log_metric("target", "accuracy", 0.8)
+        store.log_experiment(
+            "other", params={"lr": 0.8, "optimizer": "adam", "amp": True}
+        )
+        store.log_experiment("incomplete", params={"lr": 0.1})
+        store.log_metric("incomplete", "accuracy", 1.0)
 
-    def test_missing_body_is_still_the_stub(self):
-        """The body is optional, so no body at all still reaches the stub."""
-        self.assertEqual(self.post_raw("").code, 501)
+        body = {
+            "params": {
+                "lr": [0.0, 1.0],
+                "optimizer": ["adam", "sgd"],
+                "amp": [False, True],
+            },
+            "eid": "target",
+        }
+        reply = json.loads(self.suggest(body).body)
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(
+            reply["suggestion"], {"lr": 0.2, "optimizer": "sgd", "amp": False}
+        )
+        self.assertEqual(reply["observations"], 1)
+        self.assertEqual(reply["considered"], 1)
+        self.assertEqual(reply["best_experiment"], "target")
+
+    def test_live_metadata_is_used_before_it_is_saved(self):
+        experiment = Experiment("live")
+        experiment.set_param("lr", 0.25)
+        experiment.add_metric("accuracy", 0.99)
+        self._app.state["live"] = {
+            "jsons": {},
+            "reload": {},
+            "experiment": experiment.to_dict(),
+        }
+        reply = json.loads(
+            self.suggest({"eid": "live", "params": {"lr": [0.0, 1.0]}}).body
+        )
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(reply["best_experiment"], "live")
+        self.assertEqual(reply["suggestion"], {"lr": 0.25})
+
+    def test_missing_params_does_not_make_request_fail(self):
+        store = ExperimentStore(JSONStore(self._tmp_dir))
+        store.log_experiment("incomplete", params={"lr": 0.1})
+        reply = json.loads(
+            self.suggest(
+                {
+                    "eid": "incomplete",
+                    "params": {
+                        "lr": [0.0, 1.0],
+                        "batch": {"type": "categorical", "choices": [16, 32]},
+                    },
+                }
+            ).body
+        )
+        self.assertEqual(reply["status"], "empty")
+        self.assertEqual(reply["suggestion"], {"lr": 0.5, "batch": 16})
+        self.assertEqual(reply["observations"], 1)
 
     def test_malformed_json_is_400(self):
         """A body that is not JSON is the caller's error, not a 500."""
         resp = self.post_raw("{not json")
         self.assertEqual(resp.code, 400)
+
+    def test_invalid_search_space_is_400(self):
+        self.assertEqual(self.suggest({"params": {"lr": [1, 0]}}).code, 400)
+        self.assertEqual(self.suggest({"params": {"lr": []}}).code, 400)
+        self.assertEqual(self.suggest({"params": {"lr": [0, 10**309]}}).code, 400)
 
     def test_non_object_body_is_400(self):
         """A JSON list or scalar carries no search space to read, so reject it."""
@@ -118,7 +186,7 @@ class TestSuggestClientMessage(unittest.TestCase):
     def test_suggest_message_shape(self):
         """The message posts to the suggest endpoint and carries params.
 
-        ``_send`` stamps an ``eid`` on every message; the stub ignores it.
+        ``_send`` stamps an ``eid`` on every message.
         """
         msg, endpoint = self.suggest()
         self.assertEqual(endpoint, "experiments/suggest")
@@ -187,6 +255,83 @@ class TestExperimentQueriesOffline(unittest.TestCase):
             self.assertIsNone(self.vis.compare_experiments(["run-a"]))
             self.assertIsNone(self.vis.suggest_experiment())
         post.assert_not_called()
+
+
+class TestSuggestBaseline(unittest.TestCase):
+    """Exercise numeric edge cases and metric ranking independently of HTTP."""
+
+    @staticmethod
+    def _experiment(env_id, params, metrics):
+        experiment = Experiment(env_id)
+        for key, value in params.items():
+            experiment.set_param(key, value)
+        for key, value in metrics:
+            experiment.add_metric(key, value)
+        return experiment
+
+    def test_metric_mean_ranks_runs_not_metric_sum(self):
+        lower_mean = self._experiment(
+            "lower", {"lr": 0.1}, [("m1", 100.0), ("m2", 100.0)]
+        )
+        higher_mean = self._experiment("higher", {"lr": 0.2}, [("m1", 150.0)])
+        reply = suggest([lower_mean, higher_mean], {"lr": [0.0, 1.0]})
+        self.assertEqual(reply["best_experiment"], "higher")
+        self.assertEqual(reply["metric_score"], 150.0)
+
+    def test_metric_mean_does_not_overflow(self):
+        lower_mean = self._experiment(
+            "lower", {"lr": 0.1}, [("m1", 1e308), ("m2", 1e308)]
+        )
+        higher_mean = self._experiment("higher", {"lr": 0.2}, [("m1", 1.5e308)])
+        reply = suggest([lower_mean, higher_mean], {"lr": [0.0, 1.0]})
+        self.assertEqual(reply["best_experiment"], "higher")
+        max_float = sys.float_info.max
+        exact_max = self._experiment(
+            "exact",
+            {"lr": 0.3},
+            [("m1", max_float), ("m2", max_float), ("m3", max_float)],
+        )
+        reply = suggest([exact_max], {"lr": [0.0, 1.0]})
+        self.assertEqual(reply["metric_score"], max_float)
+
+    def test_midpoint_is_finite_and_not_truncated(self):
+        self.assertEqual(suggest([], {"x": [0, 3]})["suggestion"], {"x": 1.5})
+        self.assertEqual(suggest([], {"x": [-1e308, 1e308]})["suggestion"], {"x": 0.0})
+        self.assertEqual(
+            suggest([], {"x": [5e-324, 5e-324]})["suggestion"], {"x": 5e-324}
+        )
+        singleton = 9007199254740993
+        self.assertEqual(
+            suggest([], {"x": [singleton, singleton]})["suggestion"], {"x": singleton}
+        )
+
+    def test_numeric_categorical_choices_are_explicit(self):
+        reply = suggest([], {"batch": {"type": "categorical", "choices": [16, 32]}})
+        self.assertEqual(reply["suggestion"], {"batch": 16})
+        run = self._experiment("run", {"batch": 32}, [("metric", 1.0)])
+        reply = suggest(
+            [run], {"batch": {"type": "categorical", "choices": [16.0, 32.0]}}
+        )
+        self.assertEqual(reply["suggestion"], {"batch": 32})
+
+    def test_nonfinite_numeric_bounds_are_rejected(self):
+        with self.assertRaises(SearchSpaceError):
+            suggest([], {"x": [float("-inf"), 0.0]})
+        with self.assertRaises(SearchSpaceError):
+            suggest([], {"x": [0, 10**309]})
+        with self.assertRaises(SearchSpaceError):
+            suggest([], {"x": {"type": "categorical", "choices": [float("inf")]}})
+
+    def test_boolean_history_requires_a_boolean(self):
+        run = self._experiment("run", {"amp": 1}, [("metric", 1.0)])
+        reply = suggest([run], {"amp": {"type": "boolean"}})
+        self.assertEqual(reply["status"], "empty")
+
+    def test_unscored_history_uses_defaults(self):
+        run = self._experiment("run", {"lr": 0.25}, [])
+        reply = suggest([run], {"lr": [0.0, 1.0]})
+        self.assertEqual(reply["status"], "empty")
+        self.assertEqual(reply["suggestion"], {"lr": 0.5})
 
 
 if __name__ == "__main__":
