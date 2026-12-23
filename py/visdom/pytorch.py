@@ -22,7 +22,8 @@ class VisdomLogger:
 
     Passing params opts into experiment tracking: the run is recorded in
     the ExperimentStore (viz.experiment() on enter, viz.log_metrics()
-    alongside every plotted point, viz.finish_experiment() on exit) so it
+    for finite metrics until the server rejects a write, and
+    viz.finish_experiment() on exit) so it
     becomes queryable via viz.search_experiments() / viz.compare_experiments().
     Without params, VisdomLogger only ever calls viz.line() — same as
     before this existed. status is "failed" if the with-block raised,
@@ -112,6 +113,7 @@ class VisdomLogger:
         return True
 
     def __enter__(self):
+        self._log_metrics_enabled = True
         self._tracking = self._params is not None and self._is_main
         if self._tracking:
             try:
@@ -165,13 +167,12 @@ class VisdomLogger:
             if (
                 self._tracking
                 and self._log_metrics_enabled
-                and math.isfinite(value)
+                and (not isinstance(value, float) or math.isfinite(value))
             ):
-                reply = self.viz.log_metrics(
-                    {name: value}, step=x_val, env=self.env
-                )
+                reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
                 msg = "log metric {!r}".format(name)
-                if not self._check_experiment_reply(reply, msg):
+                if not self._check_experiment_reply(reply, msg) and reply is not False:
+                    # False is the client's sentinel for a transport failure.
                     self._log_metrics_enabled = False
         except Exception as e:
             warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))

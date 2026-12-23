@@ -435,17 +435,41 @@ class TestRank(unittest.TestCase):
         dist.get_rank.assert_not_called()
 
     def test_rejected_log_metrics_disables_further_calls_but_finishes(self):
-        logger = _logger(params={"lr": 0.01})
+        logger = _logger(params={"lr": 0.01}, is_main_process=True)
         logger.viz.experiment.return_value = {"env_id": "test_env"}
         logger.viz.log_metrics.return_value = {"error": "rejected"}
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
         with logger:
             logger.log("loss", 1.0)
             logger.log("loss", 0.5)
         self.assertEqual(logger.viz.log_metrics.call_count, 1)
         logger.viz.finish_experiment.assert_called_once()
 
+        logger.viz.log_metrics.reset_mock()
+        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
+        with logger:
+            logger.log("loss", 0.25)
+        logger.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.25}, step=3, env=logger.env
+        )
+
+    def test_network_failure_does_not_disable_later_metrics(self):
+        logger = _logger(params={"lr": 0.01}, is_main_process=True)
+        reply = {"env_id": "test_env"}
+        logger.viz.experiment.return_value = reply
+        logger.viz.finish_experiment.return_value = reply
+        logger.viz.log_metrics.side_effect = [False, ConnectionError("offline"), reply]
+        with logger:
+            logger.log("loss", 1.0)
+            logger.log("loss", 0.5)
+            logger.log("loss", 0.25)
+        self.assertEqual(logger.viz.log_metrics.call_count, 3)
+        logger.viz.log_metrics.assert_called_with(
+            {"loss": 0.25}, step=3, env=logger.env
+        )
+
     def test_non_finite_values_are_not_forwarded_to_log_metrics(self):
-        logger = _logger(params={"lr": 0.01})
+        logger = _logger(params={"lr": 0.01}, is_main_process=True)
         logger.viz.experiment.return_value = {"env_id": "test_env"}
         with logger:
             logger.log("loss", float("nan"))
