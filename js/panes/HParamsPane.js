@@ -24,7 +24,6 @@ import HParamsTable from './hparams/HParamsTable';
 import {
   applyFilters,
   buildFilterSpecs,
-  buildMetricHistoryCsv,
   buildRowIds,
   collectStatuses,
   countActiveFilters,
@@ -34,7 +33,7 @@ import {
   exportJson,
   filterRecords,
   HParamsMessage,
-  loadMetricHistories,
+  loadMetricHistoryCsv,
   useHParamsColumns,
 } from './hparams/hparamsUtils';
 import Pane from './Pane';
@@ -181,6 +180,12 @@ var HParamsPane = (props) => {
   const selectedRecords = selectionActive ? selectedVisible : NO_RECORDS;
 
   const exportRecords = selectionActive ? selectedVisible : visibleRecords;
+  const historyRecords = useMemo(
+    () => selectionActive
+      ? records.filter((record) => tableSelected.has(rowIds.get(record)))
+      : visibleRecords,
+    [selectionActive, records, tableSelected, rowIds, visibleRecords]
+  );
   const exportScope = selectionActive ? 'selected' : 'shown';
   const handleExportCsv = useCallback(() => {
     exportCsv(exportRecords, columns, 'visdom_hparams.csv');
@@ -195,30 +200,38 @@ var HParamsPane = (props) => {
 
   const handleExportHistory = useCallback(async () => {
     const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 30000);
     historyRequest.current = controller;
     setHistoryLoading(true);
     setHistoryError(null);
     try {
-      const experiments = await loadMetricHistories(
-        exportRecords,
+      const csv = await loadMetricHistoryCsv(
+        historyRecords,
         controller.signal
       );
       if (!controller.signal.aborted) {
         downloadText(
-          buildMetricHistoryCsv(experiments),
+          csv,
           'visdom_metric_history.csv',
           'text/csv;charset=utf-8'
         );
       }
     } catch (err) {
-      if (!controller.signal.aborted) {
+      if (timedOut) {
+        setHistoryError('History export timed out. Please try fewer runs.');
+      } else if (!controller.signal.aborted) {
         setHistoryError(err.message || 'Could not export metric history.');
       }
     } finally {
-      if (!controller.signal.aborted) setHistoryLoading(false);
+      clearTimeout(timeout);
+      if (!controller.signal.aborted || timedOut) setHistoryLoading(false);
       if (historyRequest.current === controller) historyRequest.current = null;
     }
-  }, [exportRecords]);
+  }, [historyRecords]);
 
   const handleDownload = useCallback(() => {
     downloadJson(content, 'visdom_hparams.json');
@@ -439,7 +452,7 @@ var HParamsPane = (props) => {
                   type="button"
                   className="hparams-export-btn"
                   onClick={handleExportHistory}
-                  disabled={exportRecords.length === 0 || historyLoading}
+                  disabled={historyRecords.length === 0 || historyLoading}
                   title={'Download metric history for the ' + exportScope + ' runs as CSV'}
                 >
                   {historyLoading ? 'Loading history…' : 'History CSV'}

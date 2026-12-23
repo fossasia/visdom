@@ -64,13 +64,25 @@ v.hparams(env_ids=ids, env='${prefix}')
   );
   expect(selectedCsv.split('\r\n')).toHaveLength(4);
   expect(selectedCsv).not.toContain(ids[1]);
+  const search = page.getByRole('textbox', { name: 'Search runs' });
+  await search.fill(ids[1]);
+  await expect(selected).toHaveCount(0);
+  const hiddenDownload = page.waitForEvent('download');
+  await button.click();
+  const hiddenCsv = fs.readFileSync(
+    await (await hiddenDownload).path(),
+    'utf8'
+  );
+  expect(hiddenCsv).toContain(ids[0]);
+  expect(hiddenCsv).not.toContain(ids[1]);
+  await search.clear();
   await selected.uncheck();
   await page.route('**/experiments/compare', (route) =>
     route.fulfill({
       json: {
         experiments: ids.map((id) => ({
           env_id: id,
-          name: '=SUM(1,2)',
+          name: '\n=SUM(1,2)',
           metrics: [{ key: 'loss,"quoted"', value: 0.5 }],
         })),
       },
@@ -79,7 +91,7 @@ v.hparams(env_ids=ids, env='${prefix}')
   const escapedDownload = page.waitForEvent('download');
   await button.click();
   const escaped = fs.readFileSync(await (await escapedDownload).path(), 'utf8');
-  expect(escaped).toContain('"\'=SUM(1,2)"');
+  expect(escaped).toContain('"\'\n=SUM(1,2)"');
   expect(escaped).toContain('"loss,""quoted""",,0.5,');
   await page.unroute('**/experiments/compare');
   await page.route('**/experiments/compare', (route) =>
@@ -89,4 +101,27 @@ v.hparams(env_ids=ids, env='${prefix}')
   await expect(page.getByRole('alert')).toContainText(
     'Could not load metric history'
   );
+  await page.unroute('**/experiments/compare');
+  await page.route('**/experiments/compare', (route) =>
+    route.fulfill({
+      json: {
+        experiments: ids.map((id) => ({
+          env_id: id,
+          metrics: Array(100001).fill({ key: 'loss', value: 1 }),
+        })),
+      },
+    })
+  );
+  await button.click();
+  await expect(page.getByRole('alert')).toContainText('too large');
+  await page.unroute('**/experiments/compare');
+  await page.clock.install();
+  await page.route('**/experiments/compare', () => {});
+  await button.click();
+  await expect(
+    page.getByRole('button', { name: 'Loading history…' })
+  ).toBeVisible();
+  await page.clock.fastForward(31000);
+  await expect(page.getByRole('alert')).toContainText('timed out');
+  await expect(button).toBeEnabled();
 });
