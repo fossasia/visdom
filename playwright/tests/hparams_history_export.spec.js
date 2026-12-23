@@ -83,7 +83,10 @@ v.hparams(env_ids=ids, env='${prefix}')
         experiments: ids.map((id) => ({
           env_id: id,
           name: '\n=SUM(1,2)',
-          metrics: [{ key: 'loss,"quoted"', value: 0.5 }],
+          metrics: [
+            { key: 'loss,"quoted"', value: 0.5 },
+            { key: '+' + '1'.repeat(20000) + 'x', value: -1.25 },
+          ],
         })),
       },
     })
@@ -93,6 +96,8 @@ v.hparams(env_ids=ids, env='${prefix}')
   const escaped = fs.readFileSync(await (await escapedDownload).path(), 'utf8');
   expect(escaped).toContain('"\'\n=SUM(1,2)"');
   expect(escaped).toContain('"loss,""quoted""",,0.5,');
+  expect(escaped).toContain('"\'+' + '1'.repeat(20000) + 'x"');
+  expect(escaped).toContain(',-1.25,');
   await page.unroute('**/experiments/compare');
   await page.route('**/experiments/compare', (route) =>
     route.fulfill({ status: 500 })

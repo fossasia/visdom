@@ -677,7 +677,7 @@ const CSV_MIME = 'text/csv;charset=utf-8';
 const JSON_MIME = 'application/json';
 const NEEDS_QUOTING = /[",\r\n]/;
 const FORMULA_START = /^(?:[\t\r\n]|\s*[=+\-@])/;
-const NUMERIC = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
+const NUMERIC = /^[-+]?(\d+(?:\.\d*)?|\.\d+)([eE][-+]?\d+)?$/;
 
 function csvCell(value) {
   if (isMissing(value)) return '';
