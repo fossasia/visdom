@@ -1193,7 +1193,7 @@ class ForkEnvHandler(BaseHandler):
             args = tornado.escape.json_decode(
                 tornado.escape.to_basestring(self.request.body)
             )
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             raise tornado.web.HTTPError(
                 400, reason="request body must be valid JSON"
             ) from None

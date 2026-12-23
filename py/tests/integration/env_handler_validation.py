@@ -118,9 +118,13 @@ class TestEnvStateValidation(VisdomHTTPTestCase):
             self.assertIn("request body must be an object", resp.reason)
 
     def test_an_empty_body_lists_environments(self):
+        self.create_text_window(eid="listed_env", content="hello")
         resp = post_raw(self, "/env_state", "")
         self.assertEqual(resp.code, 200)
-        self.assertIsInstance(json.loads(resp.body), list)
+        eids = json.loads(resp.body)
+        self.assertIsInstance(eids, list)
+        self.assertIn("main", eids)
+        self.assertIn("listed_env", eids)
 
     def test_non_string_eid_preserves_str_coercion_and_returns_404_when_missing(self):
         resp = self.post_json("/env_state", {"eid": 7})
@@ -131,3 +135,12 @@ class TestEnvStateValidation(VisdomHTTPTestCase):
         resp = self.post_json("/env_state", {"eid": "state_test"})
         self.assertEqual(resp.code, 200)
         self.assertIn("w1", json.loads(resp.body))
+
+
+class TestForkEnvValidation(VisdomHTTPTestCase):
+    """POST ``/fork_env`` answers 400 for deeply nested payloads."""
+
+    def test_a_deeply_nested_body_is_a_bad_request(self):
+        nested = "[" * 2000 + "]" * 2000
+        resp = post_raw(self, "/fork_env", nested)
+        self.assertEqual(resp.code, 400)
