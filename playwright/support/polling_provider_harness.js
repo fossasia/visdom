@@ -7,7 +7,7 @@
  *
  */
 
-import React, { useContext } from 'react';
+import React, { useContext, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import ApiContext from '../../js/api/ApiContext';
@@ -15,12 +15,35 @@ import ApiProvider from '../../js/api/ApiProvider';
 
 function Connection() {
   const api = useContext(ApiContext);
+  window.currentSession = api.sessionInfo.id;
+  const [panes, setPanes] = useState({});
+  useEffect(() => {
+    if (api.sessionInfo.id) api.sendEnvQuery(['main']);
+  }, [api.sessionInfo.id]);
   // Before registration, the dashboard has no mounted cleanup callback.
-  api.apiHandlers.current = { onDisconnect: () => {} };
+  api.apiHandlers.current = {
+    onDisconnect: () => {},
+    onRegister: () => setPanes({}),
+    onEnvUpdate: () => {},
+    onTagsSync: () => {},
+    onWindowMessage: ({ cmd }) =>
+      setPanes((previous) => ({ ...previous, [cmd.id]: cmd.content })),
+    onCloseMessage: (id) =>
+      setPanes((previous) => {
+        const next = { ...previous };
+        delete next[id];
+        return next;
+      }),
+  };
   return React.createElement(
-    'button',
-    { onClick: api.toggleOnlineState },
-    api.connected ? 'online' : 'offline'
+    'div',
+    null,
+    React.createElement(
+      'button',
+      { onClick: api.toggleOnlineState },
+      api.connected ? 'online' : 'offline'
+    ),
+    React.createElement('pre', { id: 'panes' }, JSON.stringify(panes))
   );
 }
 

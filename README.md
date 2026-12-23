@@ -228,6 +228,10 @@ immediate follow-up query if a batch is already being read. Initial setup has a
 30-second deadline, and send requests have a 60-second deadline, also covering
 headers and body. Timed-out sends are never retried automatically: the server
 may already have carried out the command even if its response was lost.
+Heartbeats keep their cadence while earlier heartbeat bodies are transferring,
+with at most two outstanding. Reconnecting clears old panes and pending patches
+before loading a fresh snapshot, so a lost close or update message cannot leave
+the dashboard showing stale panes. Transient notifications are not replayed.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 

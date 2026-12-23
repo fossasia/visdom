@@ -64,6 +64,9 @@ const ApiProvider = ({ children }) => {
     }
 
     let socket;
+    const _onMessage = (event) => {
+      if (_socket.current === socket) handleMessage(event);
+    };
     const _onConnect = () => {
       if (_socket.current !== socket) return;
       setConnected(true);
@@ -80,7 +83,7 @@ const ApiProvider = ({ children }) => {
     if (USE_POLLING) {
       socket = new Poller(
         correctPathname,
-        handleMessage,
+        _onMessage,
         _onConnect,
         _onDisconnect
       );
@@ -100,7 +103,7 @@ const ApiProvider = ({ children }) => {
 
     socket = new WebSocket(wsUrl);
 
-    socket.onmessage = handleMessage;
+    socket.onmessage = _onMessage;
     socket.onopen = _onConnect;
     socket.onerror = (event) => {
       // Log error but don't call _onDisconnect here (let onclose handle it)
@@ -162,6 +165,9 @@ const ApiProvider = ({ children }) => {
     var cmd = JSON.parse(evt.data);
     switch (cmd.command) {
       case 'register':
+        // Discard old panes and pending patches before accepting messages
+        // from a new session, which will request a fresh snapshot.
+        apiHandlers.current.onRegister();
         setSessionInfo((prev) => ({
           ...prev,
           id: cmd.data,
@@ -215,7 +221,12 @@ const ApiProvider = ({ children }) => {
   };
 
   // we need to update the socket-callback so that we have an up-to date state
-  if (_socket.current) _socket.current.onmessage = handleMessage;
+  if (_socket.current) {
+    const socket = _socket.current;
+    socket.onmessage = (event) => {
+      if (_socket.current === socket) handleMessage(event);
+    };
+  }
 
   // --------------- //
   // API send events //

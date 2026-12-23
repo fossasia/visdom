@@ -11,7 +11,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const webpack = require('webpack');
+const babel = require('@babel/core');
 const { test, expect } = require('@playwright/test');
 
 let bundle;
@@ -147,11 +149,161 @@ test('late WebSocket callbacks cannot clear a replacement connection', async ({
   await page.evaluate(() => {
     window.sockets[0].onclose({ wasClean: true });
     window.sockets[0].onopen();
+    window.sockets[0].onmessage({
+      data: JSON.stringify({ command: 'register', data: 'old-session' }),
+    });
   });
+  expect(await page.evaluate(() => window.currentSession)).toBe(null);
   await expect(
     page.getByRole('button', { name: 'online', exact: true })
   ).toBeVisible();
   await page.getByRole('button', { name: 'online', exact: true }).click();
   await page.getByRole('button', { name: 'offline', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.sockets.length)).toBe(3);
+});
+
+test('reconnect replaces panes after a drained query times out', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    window.serverPanes = { deleted: 'old pane', kept: 'before' };
+    window.queue = [];
+    window.snapshots = 0;
+    let session = 0;
+    let registered = false;
+    window.fetch = async (_url, options) => {
+      if (!options.body) {
+        registered = false;
+        return { json: async () => ({ sid: `session-${++session}` }) };
+      }
+      const request = JSON.parse(options.body);
+      if (request.message_type !== 'query') {
+        return { json: async () => ({ success: true }) };
+      }
+      if (!registered) {
+        registered = true;
+        return {
+          json: async () => ({
+            success: true,
+            messages: [
+              JSON.stringify({
+                command: 'register',
+                data: `session-${session}`,
+              }),
+            ],
+          }),
+        };
+      }
+      // The server has already drained this batch before the body stalls.
+      const batch = window.queue.splice(0);
+      if (window.holdBatch) {
+        window.holdBatch = false;
+        window.heldSignal = options.signal;
+        return {
+          json: () =>
+            new Promise((resolve) => {
+              window.finishOldBatch = () =>
+                resolve({ success: true, messages: batch });
+            }),
+        };
+      }
+      return { json: async () => ({ success: true, messages: batch }) };
+    };
+  });
+  await page.route('**/experiments/tags', (route) =>
+    route.fulfill({ contentType: 'application/json', body: '{}' })
+  );
+  await page.route('**/env/main', async (route) => {
+    await page.evaluate(() => {
+      window.snapshots++;
+      window.queue.push(
+        ...Object.entries(window.serverPanes).map(([id, content]) =>
+          JSON.stringify({ command: 'window', id, content })
+        )
+      );
+    });
+    await route.fulfill({ body: '' });
+  });
+  await openProvider(page);
+  await page.clock.runFor(500);
+  await expect.poll(() => page.evaluate(() => window.snapshots)).toBe(1);
+  await page.clock.runFor(500);
+  await expect(page.locator('#panes')).toHaveText(
+    JSON.stringify({ deleted: 'old pane', kept: 'before' })
+  );
+  await page.evaluate(() => {
+    window.serverPanes = { kept: 'after', created: 'new pane' };
+    window.queue.push(
+      JSON.stringify({ command: 'close', data: 'deleted' }),
+      JSON.stringify({ command: 'window', id: 'kept', content: 'after' })
+    );
+    window.holdBatch = true;
+  });
+  await page.clock.runFor(500);
+  await page.clock.runFor(60000);
+  expect(await page.evaluate(() => window.heldSignal.aborted)).toBe(true);
+  await page.evaluate(() => {
+    window.serverPanes.kept = 'latest';
+  });
+  await page.getByRole('button', { name: 'offline', exact: true }).click();
+  await page.clock.runFor(500);
+  await expect.poll(() => page.evaluate(() => window.snapshots)).toBe(2);
+  await expect(page.locator('#panes')).toHaveText('{}');
+  await page.clock.runFor(500);
+  const expected = JSON.stringify({ kept: 'latest', created: 'new pane' });
+  await expect(page.locator('#panes')).toHaveText(expected);
+  await page.evaluate(() => window.finishOldBatch());
+  await expect(page.locator('#panes')).toHaveText(expected);
+});
+
+test('registration clears pending panes and patch versions in the App', () => {
+  // Execute the actual callback without bundling unrelated dashboard widgets.
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../js/main.js'),
+    'utf8'
+  );
+  const ast = babel.parseSync(source, {
+    babelrc: false,
+    configFile: false,
+    parserOpts: { plugins: ['jsx'] },
+  });
+  let callback;
+  babel.traverse(ast, {
+    VariableDeclarator(p) {
+      if (p.node.id.name === 'onRegister') callback = p.node.init;
+    },
+  });
+  expect(callback).toBeTruthy();
+  const state = { panes: { stale: {} }, layout: [{ i: 'stale' }] };
+  let committed;
+  let cancelled;
+  let focused = 'stale';
+  const scope = {
+    _timeoutID: { current: 42 },
+    _pendingPanes: { current: [{ id: 'stale' }] },
+    _pendingPanesVersions: { current: { stale: 8 } },
+    _envReloadInFlight: { current: true },
+    latestRef: { current: { storeData: state } },
+    clearTimeout: (id) => {
+      cancelled = id;
+    },
+    setStoreData: (value) => {
+      committed = value;
+    },
+    setFocusedPaneID: (value) => {
+      focused = value;
+    },
+  };
+  vm.runInNewContext(
+    `(${source.slice(callback.start, callback.end)})`,
+    scope
+  )();
+  expect(cancelled).toBe(42);
+  expect(scope._timeoutID.current).toBe(null);
+  expect(scope._pendingPanes.current).toEqual([]);
+  expect(scope._pendingPanesVersions.current).toEqual({});
+  expect(scope._envReloadInFlight.current).toBe(false);
+  expect(committed).toEqual({ panes: {}, layout: [] });
+  expect(scope.latestRef.current.storeData).toBe(committed);
+  expect(focused).toBe(null);
 });

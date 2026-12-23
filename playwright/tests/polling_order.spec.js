@@ -82,6 +82,7 @@ test.beforeEach(async ({ page }) => {
       }
       if (request.message_type === 'heartbeat') {
         window.heartbeats.push(query);
+        if (window.slowHeartbeatBody) return { json: () => body };
         if (window.stallHeartbeat) return headers;
         return { json: async () => ({ success: !window.refuseHeartbeat }) };
       }
@@ -223,6 +224,41 @@ test('timer ticks renew the lease without draining a slow response', async ({
   // The completed first query's deadline must not close the next slow query.
   await page.clock.runFor(45000);
   expect(await page.evaluate(() => window.online)).toBe(true);
+  expect(await page.evaluate(() => window.disconnects)).toBe(0);
+});
+
+test('slow heartbeat bodies do not postpone the next heartbeat', async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    window.slowHeartbeatBody = true;
+  });
+  await page.clock.runFor(5500);
+  expect(await page.evaluate(() => window.heartbeats.length)).toBe(1);
+  await page.clock.runFor(5000);
+  expect(await page.evaluate(() => window.heartbeats.length)).toBe(2);
+  expect(await page.evaluate(() => window.poller.heartbeatsPending)).toBe(2);
+  await page.clock.runFor(4000);
+  await page.evaluate(() => {
+    window.heartbeats[0].resolve({ success: true });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.poller.heartbeatsPending))
+    .toBe(1);
+  await page.clock.runFor(1000);
+  expect(await page.evaluate(() => window.heartbeats.length)).toBe(3);
+  expect(await page.evaluate(() => window.queries.length)).toBe(1);
+  await page.evaluate(() => {
+    window.heartbeats[1].resolve({ success: true });
+    window.heartbeats[2].resolve({ success: true });
+    window.queries[0].resolve({
+      success: true,
+      messages: [JSON.stringify({ content: 'slow query survived' })],
+    });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.messages))
+    .toEqual([{ content: 'slow query survived' }]);
   expect(await page.evaluate(() => window.disconnects)).toBe(0);
 });
 

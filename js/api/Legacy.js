@@ -4,6 +4,7 @@ import { POLLING_INTERVAL } from '../settings.js';
 const QUERY_TIMEOUT = 60000;
 const HEARTBEAT_INTERVAL = 5000;
 const HEARTBEAT_TIMEOUT = 10000;
+const MAX_HEARTBEATS_PENDING = 2;
 const SETUP_TIMEOUT = 30000;
 const SEND_TIMEOUT = 60000;
 
@@ -64,7 +65,7 @@ class Poller {
     this.onDisconnect = onDisconnect;
     this.queryPending = false;
     this.queryAgain = false;
-    this.heartbeatPending = false;
+    this.heartbeatsPending = 0;
     this.closed = false;
     this.requests = new Map();
     var url = window.location;
@@ -100,7 +101,6 @@ class Poller {
     this.requests.clear();
     this.queryPending = false;
     this.queryAgain = false;
-    this.heartbeatPending = false;
     this.onDisconnect();
   };
 
@@ -127,20 +127,20 @@ class Poller {
 
   keepAlive = () => {
     if (
-      this.heartbeatPending ||
+      this.heartbeatsPending >= MAX_HEARTBEATS_PENDING ||
       performance.now() - this.lastHeartbeat < HEARTBEAT_INTERVAL
     ) {
       return;
     }
     this.lastHeartbeat = performance.now();
-    this.heartbeatPending = true;
+    this.heartbeatsPending++;
     this.request('heartbeat', HEARTBEAT_TIMEOUT)
       .then((result) => {
         if (!this.closed && !result.success) this.close();
       })
       .catch(() => this.close())
       .finally(() => {
-        this.heartbeatPending = false;
+        this.heartbeatsPending--;
       });
   };
 

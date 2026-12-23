@@ -1250,7 +1250,19 @@ const App = () => {
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
   const onCloseMessage = closePane;
+  const onRegister = () => {
+    clearTimeout(_timeoutID.current);
+    _timeoutID.current = null;
+    _pendingPanes.current = [];
+    _pendingPanesVersions.current = {};
+    _envReloadInFlight.current = false;
+    const next = { ...latestRef.current.storeData, panes: {}, layout: [] };
+    latestRef.current.storeData = next;
+    setStoreData(next);
+    setFocusedPaneID(null);
+  };
   apiHandlers.current = {
+    onRegister,
     onWindowMessage,
     onLayoutMessage,
     onReloadMessage,
