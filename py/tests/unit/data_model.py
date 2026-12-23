@@ -249,6 +249,47 @@ def test_load_layouts_missing_returns_empty(store):
     assert store.load_layouts() == ""
 
 
+@pytest.fixture
+def cp1252_default(monkeypatch):
+    """Make ``open`` default to cp1252 in the store, as it does on Windows."""
+
+    def windows_open(path, mode="r", encoding=None):
+        if encoding in (None, "locale"):
+            encoding = "cp1252"
+        return open(path, mode, encoding=encoding)
+
+    monkeypatch.setattr(json_store_module, "open", windows_open, raising=False)
+
+
+@pytest.mark.parametrize("eid", ["caf\u00e9", "\u8bad\u7ec3", "run \U0001f680"])
+def test_layouts_keep_any_env_name_on_windows(store, env_path, cp1252_default, eid):
+    """The blob names every env, so one non-ASCII name must not stop a save."""
+    blob = json.dumps({eid: {"view A": {}}}, ensure_ascii=False)
+    store.save_layouts(blob)
+    assert store.load_layouts() == blob
+    with open(os.path.join(env_path, "view", "layouts.json"), "rb") as fn:
+        assert fn.read().decode("utf-8") == blob
+
+
+def test_load_layouts_reads_a_file_saved_in_the_old_encoding(
+    store, env_path, cp1252_default
+):
+    """Views saved on Windows before the switch to UTF-8 still load."""
+    blob = '{"caf\u00e9": {"view A": {}}}'
+    os.mkdir(os.path.join(env_path, "view"))
+    with open(os.path.join(env_path, "view", "layouts.json"), "wb") as fn:
+        fn.write(blob.encode("cp1252"))
+    assert store.load_layouts() == blob
+
+
+def test_failed_layout_save_keeps_the_previous_views(store):
+    """A blob that cannot be written leaves the saved views as they were."""
+    store.save_layouts('{"main": {"view A": {}}}')
+    with pytest.raises(UnicodeEncodeError):
+        store.save_layouts("\ud800")  # a lone surrogate, invalid in UTF-8
+    assert store.load_layouts() == '{"main": {"view A": {}}}'
+
+
 def test_undo_round_trip(store):
     """A saved undo stack reads back unchanged."""
     stack = [["win_0", {"id": "win_0"}], ["win_1", {"id": "win_1"}]]

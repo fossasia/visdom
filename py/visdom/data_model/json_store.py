@@ -298,7 +298,7 @@ class JSONStore(DataStore):
         :meth:`save_undo`.
         """
         tmp = path + ".tmp"
-        with open(tmp, "w") as fn:
+        with open(tmp, "w", encoding="utf-8") as fn:
             fn.write(payload)
         os.replace(tmp, path)
         # Every write this process makes passes through here, so dropping the
@@ -647,13 +647,17 @@ class JSONStore(DataStore):
         return os.path.join(self.env_path, "view", LAYOUT_FILE)
 
     def save_layouts(self, layouts):
-        """Write the saved-views layout string; no-op when persistence is off."""
+        """Write the saved-views layout string; no-op when persistence is off.
+
+        The string names every environment, so it can hold any character. The
+        write is atomic (see :meth:`_atomic_write`), so a failed save keeps the
+        views already on disk.
+        """
         if self.env_path is None:
             return
         layout_path = self._layout_path()
         ensure_dir_exists(os.path.dirname(layout_path))
-        with open(layout_path, "w") as fn:
-            fn.write(layouts)
+        self._atomic_write(layout_path, layouts)
 
     def load_layouts(self):
         """Read the saved-views layout string; return ``""`` if none is stored."""
@@ -661,8 +665,13 @@ class JSONStore(DataStore):
             return ""
         layout_path = self._layout_path()
         if os.path.isfile(layout_path):
-            with open(layout_path, "r") as fn:
-                return fn.read()
+            try:
+                with open(layout_path, "r", encoding="utf-8") as fn:
+                    return fn.read()
+            except UnicodeDecodeError:
+                # Older versions wrote this file in the system's encoding.
+                with open(layout_path, "r", encoding="locale") as fn:
+                    return fn.read()
         return ""
 
     def _undo_paths(self, eid):
