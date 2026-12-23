@@ -9,9 +9,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import tornado.web
 
 from visdom.server.handlers.web_handlers import EnvHandler, escape_eid
+
+
+pytestmark = pytest.mark.unit
 
 
 class TestEnvHandlerGet(unittest.TestCase):
