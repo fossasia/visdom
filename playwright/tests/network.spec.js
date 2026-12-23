@@ -108,6 +108,14 @@ test('graphs on the same page keep their own arrows and labels', async ({
       ],
     },
     {
+      win: 'directed-2',
+      directed: true,
+      edges: [
+        { source: 0, target: 1, label: 'e-one' },
+        { source: 1, target: 2, label: 'e-two' },
+      ],
+    },
+    {
       win: 'undirected',
       directed: false,
       edges: [
@@ -136,7 +144,7 @@ test('graphs on the same page keep their own arrows and labels', async ({
     expect(response.ok()).toBe(true);
   }
   await page.goto(`/env/${env}`);
-  await expect(page.locator('.Network_Div .edgelabel')).toHaveCount(4);
+  await expect(page.locator('.Network_Div .edgelabel')).toHaveCount(6);
 
   // Look every reference up the way the browser does, in the whole document,
   // then check that it lands inside the graph that made it.
@@ -144,15 +152,18 @@ test('graphs on the same page keep their own arrows and labels', async ({
     .locator('.Network_Div svg')
     .evaluateAll((svgs) =>
       svgs.map((svg) => {
-        const isOwn = (id) => svg.contains(document.getElementById(id));
+        const isOwn = (id, tag) => {
+          const target = document.getElementById(id);
+          return svg.contains(target) && target.matches(tag);
+        };
         return {
           labels: [...svg.querySelectorAll('textPath')].map((label) => ({
             text: label.textContent,
-            ownEdge: isOwn(label.href.baseVal.slice(1)),
+            ownEdge: isOwn(label.href.baseVal.slice(1), 'path'),
           })),
           arrows: [...svg.querySelectorAll('.link')].map((link) => {
             const marker = link.getAttribute('marker-end');
-            return marker && isOwn(marker.match(/#([^)"']+)/)[1]);
+            return marker && isOwn(marker.match(/#([^)"']+)/)[1], 'marker');
           }),
         };
       })
@@ -165,6 +176,13 @@ test('graphs on the same page keep their own arrows and labels', async ({
       labels: [
         { text: 'd-one', ownEdge: true },
         { text: 'd-two', ownEdge: true },
+      ],
+      arrows: [true, true],
+    },
+    'e-one': {
+      labels: [
+        { text: 'e-one', ownEdge: true },
+        { text: 'e-two', ownEdge: true },
       ],
       arrows: [true, true],
     },
