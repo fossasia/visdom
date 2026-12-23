@@ -169,6 +169,8 @@ var PlotPane = (props) => {
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
   const redrawn = useRef(Promise.resolve(true));
+  const pendingRedraws = useRef(new Set());
+  const plotGeneration = useRef(0);
 
   const content = isHistory
     ? props.content[Math.min(actualSelected, props.content.length - 1)]
@@ -319,10 +321,12 @@ var PlotPane = (props) => {
   useEffect(() => {
     const plotElement = plotlyRef.current;
     if (!plotElement) return;
+    const generation = ++plotGeneration.current;
 
     const resizeObserver = new ResizeObserver(() => {
       redrawn.current.then((redrawSucceeded) => {
         if (
+          generation === plotGeneration.current &&
           redrawSucceeded &&
           plotElement._fullLayout &&
           isDisplayed(plotElement)
@@ -333,7 +337,15 @@ var PlotPane = (props) => {
     });
 
     resizeObserver.observe(plotElement);
-    return () => resizeObserver.disconnect();
+    return () => {
+      resizeObserver.disconnect();
+      // An earlier redraw may finish after the latest one. Let every pending
+      // draw settle before disposing the captured element instead of reading
+      // a cleared ref. A replayed mount effect must keep its live plot intact.
+      Promise.allSettled([...pendingRedraws.current]).then(() => {
+        if (generation === plotGeneration.current) Plotly.purge(plotElement);
+      });
+    };
   }, []);
   useEffect(() => {
     if (previousContent && content) {
@@ -537,6 +549,9 @@ var PlotPane = (props) => {
         return false;
       }
     );
+    const redraw = redrawn.current;
+    pendingRedraws.current.add(redraw);
+    redraw.finally(() => pendingRedraws.current.delete(redraw));
   };
 
   // check if data can be smoothed
