@@ -1094,9 +1094,13 @@ class DeleteEnvHandler(BaseHandler):
         request handler below, and tests -- await what comes back. ``None``
         means there was nothing to delete.
         """
+        if not isinstance(args, Mapping):
+            raise tornado.web.HTTPError(400, reason="request body must be an object")
         eid = args.get("eid")
         if eid is None:
             return None
+        if not isinstance(eid, str):
+            raise tornado.web.HTTPError(400, reason="invalid required field: eid")
         eid = escape_eid(eid)
         if eid == "main":
             return None
@@ -1108,9 +1112,7 @@ class DeleteEnvHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         removal = self.wrap_func(self, args)
         if removal is not None:
             await removal
@@ -1119,6 +1121,8 @@ class DeleteEnvHandler(BaseHandler):
 class EnvStateHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
+        if not isinstance(args, Mapping):
+            raise tornado.web.HTTPError(400, reason="request body must be an object")
         eid = args.get("eid")
         if eid is not None:
             eid = escape_eid(str(eid))
@@ -1133,9 +1137,7 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))
@@ -1332,7 +1334,7 @@ def _decode_json_body(body):
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
