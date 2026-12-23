@@ -1816,6 +1816,11 @@ Arguments:
 
 #### vis.hparams
 
+Use **History CSV** in the hyperparameter pane to download every recorded
+metric observation for selected runs, or visible runs when none are selected.
+The CSV includes environment ID, run name, metric name, step, value and
+timestamp. The **CSV** button exports the summary table.
+
 This function opens a hyper-parameter pane over the experiments logged on the server. The selection is resolved server-side: the matching runs are flattened into one record each — the run's hyper-parameters, the latest value of each of its metrics, and its tags — and registered as an `hparams` window, so the pane appears in the browser like any other visualization and reloads with its environment. The environment is saved as soon as the pane exists, so it survives a server restart without an explicit save. The pane heads the window with how many runs, params, metrics and tags the selection holds and lists the runs by name with their status; its download button saves the records as JSON.
 
 ```python

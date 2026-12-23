@@ -707,6 +707,42 @@ export function buildCsv(records, columns) {
   return lines.join('\r\n');
 }
 
+export function buildMetricHistoryCsv(experiments) {
+  const lines = [['env_id', 'run', 'metric', 'step', 'value', 'timestamp'].join(',')];
+  (experiments || []).forEach((experiment) => {
+    (experiment.metrics || []).forEach((metric) => {
+      if (!metric) return;
+      lines.push(
+        [experiment.env_id, runLabel(experiment), metric.key, metric.step,
+          metric.value, metric.timestamp].map(csvCell).join(',')
+      );
+    });
+  });
+  return lines.join('\r\n');
+}
+
+export async function loadMetricHistories(records, signal) {
+  const ids = Array.from(
+    new Set((records || []).map((record) => record.env_id))
+  );
+  if (ids.some((id) => typeof id !== 'string' || !id)) {
+    throw new Error('A selected run has no environment ID.');
+  }
+  const experiments = [];
+  for (const batch of batchIds(ids)) {
+    const reply = await fetchExperimentComparison(batch, signal);
+    const loaded = (reply && reply.experiments) || [];
+    const byId = new Map(
+      loaded.map((experiment) => [experiment.env_id, experiment])
+    );
+    for (const id of batch) {
+      if (!byId.has(id)) throw new Error('Could not load history for ' + id + '.');
+      experiments.push(byId.get(id));
+    }
+  }
+  return experiments;
+}
+
 export function buildJson(records, paramKeys, metricKeys, tagKeys) {
   return JSON.stringify(
     {

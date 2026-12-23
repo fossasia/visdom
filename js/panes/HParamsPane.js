@@ -24,14 +24,17 @@ import HParamsTable from './hparams/HParamsTable';
 import {
   applyFilters,
   buildFilterSpecs,
+  buildMetricHistoryCsv,
   buildRowIds,
   collectStatuses,
   countActiveFilters,
   downloadJson,
+  downloadText,
   exportCsv,
   exportJson,
   filterRecords,
   HParamsMessage,
+  loadMetricHistories,
   useHParamsColumns,
 } from './hparams/hparamsUtils';
 import Pane from './Pane';
@@ -93,6 +96,12 @@ var HParamsPane = (props) => {
   const [parcoordsColorBy, setParcoordsColorBy] = useState(null);
   const [metricsKey, setMetricsKey] = useState(null);
   const metricsCache = useRef(null);
+  const historyRequest = useRef(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(null);
+  useEffect(() => () => {
+    if (historyRequest.current) historyRequest.current.abort();
+  }, []);
   if (metricsCache.current === null) metricsCache.current = new Map();
   const [filtersOpen, setFiltersOpen] = useState(true);
   const [filters, setFilters] = useState({ statuses: [], columns: {} });
@@ -183,6 +192,33 @@ var HParamsPane = (props) => {
       'visdom_hparams.json'
     );
   }, [exportRecords, paramKeys, metricKeys, tagKeys]);
+
+  const handleExportHistory = useCallback(async () => {
+    const controller = new AbortController();
+    historyRequest.current = controller;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const experiments = await loadMetricHistories(
+        exportRecords,
+        controller.signal
+      );
+      if (!controller.signal.aborted) {
+        downloadText(
+          buildMetricHistoryCsv(experiments),
+          'visdom_metric_history.csv',
+          'text/csv;charset=utf-8'
+        );
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setHistoryError(err.message || 'Could not export metric history.');
+      }
+    } finally {
+      if (!controller.signal.aborted) setHistoryLoading(false);
+      if (historyRequest.current === controller) historyRequest.current = null;
+    }
+  }, [exportRecords]);
 
   const handleDownload = useCallback(() => {
     downloadJson(content, 'visdom_hparams.json');
@@ -399,9 +435,19 @@ var HParamsPane = (props) => {
                 >
                   JSON
                 </button>
+                <button
+                  type="button"
+                  className="hparams-export-btn"
+                  onClick={handleExportHistory}
+                  disabled={exportRecords.length === 0 || historyLoading}
+                  title={'Download metric history for the ' + exportScope + ' runs as CSV'}
+                >
+                  {historyLoading ? 'Loading history…' : 'History CSV'}
+                </button>
               </span>
             </span>
           </div>
+          {historyError && <p role="alert">{historyError}</p>}
           <p className="hparams-sr-only" role="status" aria-live="polite">
             {visibleRecords.length} of {records.length} runs shown
             {selectionActive ? ', ' + tableSelected.size + ' selected' : ''}
