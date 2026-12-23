@@ -75,6 +75,12 @@ const traceColor = (point) => {
   return undefined;
 };
 
+// plotly places annotations on a log axis by exponent
+const axisValue = (axis, value) =>
+  axis && axis.type === 'log' ? Math.log10(value) : value;
+
+const axisRef = (axis, fallback) => (axis && axis._id) || fallback;
+
 // how much text fits is a share of the pane, so a note scales with the window
 const noteBounds = (plotElement) => ({
   perLine: Math.max(
@@ -131,8 +137,10 @@ const restack = (annotations, span) => {
     if (!a.hovertext) return a;
 
     const dragged = isPinned(a);
-    const auto = placed.filter((p) => !isPinned(p));
-    const onPoint = auto.filter((p) => p.x === a.x && p.y === a.y);
+    const auto = placed.filter((p) => !isPinned(p) && p.xref === a.xref);
+    const onPoint = auto.filter(
+      (p) => p.yref === a.yref && p.x === a.x && p.y === a.y
+    );
     const nearby = auto.filter(
       (p) => span > 0 && Math.abs(p.x - a.x) < span * crowdRatio()
     );
@@ -161,12 +169,14 @@ const restack = (annotations, span) => {
 const readAnnotations = (plotElement) => plotElement.layout?.annotations || [];
 
 // crowding is judged against the plot's own x range
-const xSpan = (traces) => {
+const xSpan = (traces, xaxis) => {
   let min = Infinity;
   let max = -Infinity;
   (traces || []).forEach((trace) => {
-    (trace.x || []).forEach((v) => {
-      if (typeof v !== 'number') return;
+    (trace.x || []).forEach((raw) => {
+      if (typeof raw !== 'number') return;
+      const v = axisValue(xaxis, raw);
+      if (!Number.isFinite(v)) return;
       if (v < min) min = v;
       if (v > max) max = v;
     });
@@ -185,8 +195,10 @@ const mouseOffset = (eventdata, plotElement) => {
 };
 
 const pendingFromPoint = (eventdata, point, plotElement) => ({
-  x: point.x,
-  y: point.y,
+  x: axisValue(point.xaxis, point.x),
+  y: axisValue(point.yaxis, point.y),
+  xref: axisRef(point.xaxis, 'x'),
+  yref: axisRef(point.yaxis, 'y'),
   name: point.fullData && point.fullData.name,
   color: traceColor(point),
   ...mouseOffset(eventdata, plotElement),
@@ -195,6 +207,8 @@ const pendingFromPoint = (eventdata, point, plotElement) => ({
 const pendingFromNote = (eventdata, note, plotElement) => ({
   x: note.x,
   y: note.y,
+  xref: note.xref,
+  yref: note.yref,
   name: note.name,
   color: note.font && note.font.color,
   index: eventdata.index,
@@ -221,8 +235,8 @@ const buildAnnotation = (pendingPoint, noteText, plotElement, previous) => {
   const annotation = {
     x: pendingPoint.x,
     y: pendingPoint.y,
-    xref: 'x',
-    yref: 'y',
+    xref: pendingPoint.xref,
+    yref: pendingPoint.yref,
     text: wrapNote(noteText, bounds.perLine, bounds.lines),
     align: 'left',
     hovertext: escapeNote(noteText.trim()),
@@ -310,8 +324,12 @@ const useAnnotations = ({
   }, [pendingPoint, noteText]);
 
   const applyAnnotations = (annotations) => {
-    const positioned = restack(annotations, xSpan(content && content.data));
-    Plotly.relayout(plotlyRef.current, { annotations: positioned });
+    const plotElement = plotlyRef.current;
+    const positioned = restack(
+      annotations,
+      xSpan(content && content.data, plotElement._fullLayout?.xaxis)
+    );
+    Plotly.relayout(plotElement, { annotations: positioned });
 
     if (content && content.layout) {
       content.layout.annotations = positioned;
