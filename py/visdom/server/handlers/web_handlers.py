@@ -12,6 +12,7 @@ and processing the web events themselves and interfacing with the server as
 necessary, but defers underlying manipulations of the server's data to
 the data_model itself.
 """
+import ntpath
 import posixpath
 import asyncio
 import getpass
@@ -1544,7 +1545,13 @@ class UploadEnvHandler(BaseHandler):
         uid = uuid.uuid4().hex[:8]
         new_eid = f"uploaded_{uid}"
         if filename.endswith(".json"):
-            suggested_name = escape_eid(posixpath.basename(filename[:-5]))
+            filename_without_ext = filename[:-5]
+            drive, _ = ntpath.splitdrive(filename_without_ext)
+
+            if drive:
+                suggested_name = escape_eid(ntpath.basename(filename_without_ext))
+            else:
+                suggested_name = escape_eid(posixpath.basename(filename_without_ext))
             if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 

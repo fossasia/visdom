@@ -127,6 +127,10 @@ class TestUploadEnvNaming(UploadTestCase):
         _, body = self.upload_json("a\\b.json", self.exported_env())
         self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
         self.assertNotIn("\\", body["eid"])
+    def test_drive_qualified_filename_drops_the_drive_prefix(self):
+            _, body = self.upload_json(r"C:\foo\bar.json", self.exported_env())
+            self.assertTrue(body["eid"].startswith("uploaded_bar_"))
+            self.assertNotIn(":", body["eid"])
 
     def test_two_uploads_of_one_file_do_not_overwrite_each_other(self):
         _, first = self.upload_json("run.json", self.exported_env("first"))
@@ -283,3 +287,4 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         first = self.create_text_window()
         second = self.create_text_window()
         self.assertEqual(sorted(self.get_win_data()), sorted([first, second]))
+    
