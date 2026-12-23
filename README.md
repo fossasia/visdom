@@ -1820,7 +1820,7 @@ Use **History CSV** in the hyperparameter pane to download every recorded
 metric observation for selected runs, or visible runs when none are selected.
 The CSV includes environment ID, run name, metric name, step, value and
 timestamp. The **CSV** button exports the summary table.
-History CSV includes selected runs even when a filter hides them. Exports
+History CSV uses the same visible selection as the summary CSV. Exports
 are limited to 100,000 observations and 10 million CSV characters. Each
 history response is limited to 16 MiB and the export times out after 30 seconds.
 Select fewer runs if an export exceeds these limits.

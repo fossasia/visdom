@@ -718,9 +718,15 @@ export function buildMetricHistoryCsv(experiments, budget) {
     (experiment.metrics || []).forEach((metric) => {
       if (!metric) return;
       const line = [
-        experiment.env_id, runLabel(experiment), metric.key, metric.step,
-        metric.value, metric.timestamp,
-      ].map(csvCell).join(',');
+        experiment.env_id,
+        runLabel(experiment),
+        metric.key,
+        metric.step,
+        metric.value,
+        metric.timestamp,
+      ]
+        .map(csvCell)
+        .join(',');
       budget.rows += 1;
       budget.chars += line.length + 2;
       if (
@@ -747,7 +753,9 @@ export async function loadMetricHistoryCsv(records, signal) {
   for (let i = 0; i < ids.length; i += HISTORY_BATCH_SIZE) {
     const batch = ids.slice(i, i + HISTORY_BATCH_SIZE);
     const reply = await fetchExperimentComparison(
-      batch, signal, HISTORY_RESPONSE_LIMIT
+      batch,
+      signal,
+      HISTORY_RESPONSE_LIMIT
     );
     const loaded = (reply && reply.experiments) || [];
     const byId = new Map(

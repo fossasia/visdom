@@ -98,9 +98,12 @@ var HParamsPane = (props) => {
   const historyRequest = useRef(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState(null);
-  useEffect(() => () => {
-    if (historyRequest.current) historyRequest.current.abort();
-  }, []);
+  useEffect(
+    () => () => {
+      if (historyRequest.current) historyRequest.current.abort();
+    },
+    []
+  );
   if (metricsCache.current === null) metricsCache.current = new Map();
   const [filtersOpen, setFiltersOpen] = useState(true);
   const [filters, setFilters] = useState({ statuses: [], columns: {} });
@@ -180,12 +183,7 @@ var HParamsPane = (props) => {
   const selectedRecords = selectionActive ? selectedVisible : NO_RECORDS;
 
   const exportRecords = selectionActive ? selectedVisible : visibleRecords;
-  const historyRecords = useMemo(
-    () => selectionActive
-      ? records.filter((record) => tableSelected.has(rowIds.get(record)))
-      : visibleRecords,
-    [selectionActive, records, tableSelected, rowIds, visibleRecords]
-  );
+  const historyRecords = exportRecords;
   const exportScope = selectionActive ? 'selected' : 'shown';
   const handleExportCsv = useCallback(() => {
     exportCsv(exportRecords, columns, 'visdom_hparams.csv');
@@ -209,10 +207,7 @@ var HParamsPane = (props) => {
     setHistoryLoading(true);
     setHistoryError(null);
     try {
-      const csv = await loadMetricHistoryCsv(
-        historyRecords,
-        controller.signal
-      );
+      const csv = await loadMetricHistoryCsv(historyRecords, controller.signal);
       if (!controller.signal.aborted) {
         downloadText(
           csv,
@@ -453,7 +448,11 @@ var HParamsPane = (props) => {
                   className="hparams-export-btn"
                   onClick={handleExportHistory}
                   disabled={historyRecords.length === 0 || historyLoading}
-                  title={'Download metric history for the ' + exportScope + ' runs as CSV'}
+                  title={
+                    'Download metric history for the ' +
+                    exportScope +
+                    ' runs as CSV'
+                  }
                 >
                   {historyLoading ? 'Loading history…' : 'History CSV'}
                 </button>

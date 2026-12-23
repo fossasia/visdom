@@ -67,14 +67,10 @@ v.hparams(env_ids=ids, env='${prefix}')
   const search = page.getByRole('textbox', { name: 'Search runs' });
   await search.fill(ids[1]);
   await expect(selected).toHaveCount(0);
-  const hiddenDownload = page.waitForEvent('download');
-  await button.click();
-  const hiddenCsv = fs.readFileSync(
-    await (await hiddenDownload).path(),
-    'utf8'
-  );
-  expect(hiddenCsv).toContain(ids[0]);
-  expect(hiddenCsv).not.toContain(ids[1]);
+  await expect(button).toBeDisabled();
+  await expect(
+    page.getByRole('button', { name: 'CSV', exact: true })
+  ).toBeDisabled();
   await search.clear();
   await selected.uncheck();
   await page.route('**/experiments/compare', (route) =>
