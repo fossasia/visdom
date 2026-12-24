@@ -64,6 +64,8 @@ from visdom.utils.server_utils import (
     forget_closed_panes,
     notify,
     LazyEnvData,
+    check_max_points,
+    trim_plot_points,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
@@ -260,6 +262,19 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
                 return False
+            for key in ("error_x", "error_y", "error_z"):
+                incoming = new_trace.get(key)
+                if not isinstance(incoming, dict):
+                    continue
+                existing = target.get(key)
+                for prop in ("array", "arrayminus"):
+                    if isinstance(incoming.get(prop), list) and (
+                        not isinstance(existing, dict)
+                        or not isinstance(existing.get(prop), list)
+                    ):
+                        # Creating error containers/arrays needs parent add ops
+                        # from the general path, as with new marker properties.
+                        return False
         return True
 
     @staticmethod
@@ -322,6 +337,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
+        check_max_points(args.get("opts") or {})
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(
@@ -342,6 +358,7 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
+            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -395,6 +412,7 @@ class UpdateHandler(BaseHandler):
         # a version on a patch that carries no change and rerolls ``contentID``
         # to make the frontend redraw the pane it already has. Leave both alone
         # and hand back an empty patch, which ``wrap_func`` declines to send.
+        trim_plot_points(p)
         if p == old_p:
             return p, []
 
@@ -664,6 +682,7 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -689,6 +708,39 @@ class UpdateHandler(BaseHandler):
                 # extends a list in place, and still rebinds anything else
                 # exactly as the concatenation did.
                 series += new_trace[axis]
+
+            if append:
+                for key in ("error_x", "error_y", "error_z"):
+                    incoming = new_trace.get(key)
+                    if not isinstance(incoming, dict):
+                        continue
+                    for prop in ("array", "arrayminus"):
+                        values = incoming.get(prop)
+                        if not isinstance(values, list):
+                            continue
+                        errors = pdata[idx].get(key)
+                        if not isinstance(errors, dict):
+                            errors = pdata[idx][key] = {
+                                k: v
+                                for k, v in incoming.items()
+                                if k not in ("array", "arrayminus")
+                            }
+                        if not isinstance(errors.get(prop), list):
+                            errors[prop] = []
+                        series = errors[prop]
+                        # Missing earlier errors must not shift this batch's
+                        # values onto points from before the append. Ignore
+                        # excess values so they cannot shift a later batch.
+                        additions = [None] * max(
+                            0, previous_points - len(series)
+                        ) + values[: len(new_trace["x"])]
+                        if record_ops is not None:
+                            path = f"/content/data/{idx}/{key}/{prop}"
+                            record_ops.extend(
+                                {"op": "add", "path": f"{path}/{at}", "value": value}
+                                for at, value in enumerate(additions, len(series))
+                            )
+                        series.extend(additions)
 
             # handle marker properties
             if "marker" not in new_trace:
@@ -1149,6 +1201,7 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     @check_auth
     def get(self, eid):
+        eid = escape_eid(eid)
         if eid not in self.state:
             raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
         self.render(
@@ -1343,10 +1396,12 @@ class DataHandler(BaseHandler):
                 if "win" in args and args["win"] is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
                     return
+                # Keep eid out of reason: status reason must be ASCII-safe,
+                # and eids are free-form unicode
                 raise tornado.web.HTTPError(
-                    404, reason=f"environment '{eid}' not found"
+                    404,
+                    reason="environment not found",
                 )
-
             if "win" in args and args["win"] is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
