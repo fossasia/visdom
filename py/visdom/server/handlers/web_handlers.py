@@ -32,7 +32,9 @@ from visdom.utils.shared_utils import (
     get_rand_id,
     _coerce_image_slider_index,
     _is_missing_value,
+    trace_identity_indices,
     NanSafeEncoder,
+    TRACE_NAME_KEY,
 )
 from visdom.utils.server_utils import (
     check_auth,
@@ -59,6 +61,7 @@ from visdom.utils.server_utils import (
     load_env,
     broadcast,
     update_window,
+    label_named_traces,
     hash_password_off_loop,
     push_deleted_many_off_loop,
     forget_closed_panes,
@@ -149,7 +152,9 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        # A trace relabelled by a one-entry legend answers to the name it was
+        # addressed by (``label_named_traces``); otherwise ``name`` is that name.
+        return trace_identity_indices(pdata, name)
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -206,11 +211,10 @@ class UpdateHandler(BaseHandler):
         legend = args["opts"]["legend"]
         name = args.get("name")
         if name is not None:
-            if not legend:
+            if len(legend) != 1:
                 return True
-            return all(
-                d.get("name") == legend[0] for d in pdata if d.get("name") == name
-            )
+            idxs = trace_identity_indices(pdata, name)
+            return all(pdata[i].get("name") == legend[0] for i in idxs)
         return all(
             d.get("name") == legend[i] for i, d in enumerate(pdata) if i < len(legend)
         )
@@ -672,7 +676,13 @@ class UpdateHandler(BaseHandler):
         # from the update alone.
         if len(idxs) == 0:
             trace = dict(new_data[0])
+            trace.pop(TRACE_NAME_KEY, None)
             trace["name"] = name
+            # Labelled as ``update_window`` labels an existing trace, so the
+            # first point and every later one land on the same trace.
+            legend = (args.get("opts") or {}).get("legend")
+            if name is not None and legend is not None:
+                label_named_traces([trace], name, legend)
             pdata.append(trace)
             return p
 

@@ -44,6 +44,7 @@ from visdom.server.handlers.web_handlers import (
     UpdateHandler,
 )
 from visdom.utils.server_utils import LazyEnvData
+from visdom.utils.shared_utils import trace_identity
 
 from testutils.fakes import SpyStore
 from testutils.http import VisdomHTTPTestCase
@@ -534,7 +535,213 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
             name="first",
             opts=dict(legend=["renamed"]),
         )
-        self.assertEqual(self.traces("r"), [("first", [3.0]), ("renamed", [1.0, 2.0])])
+        # The renamed trace still answers to "first", so the appended point
+        # joins it instead of starting a second trace.
+        self.assertEqual(self.traces("r"), [("renamed", [1.0, 2.0, 3.0])])
+
+    def test_a_one_entry_legend_labels_one_trace_across_named_appends(self):
+        for preflight in (True, False):
+            with self.subTest(preflight=preflight):
+                vis = self.client(preflight)
+                win = "label_{}".format(preflight)
+                opts = dict(title="Loss", legend=["Training loss"])
+                for epoch in range(5):
+                    vis.line(
+                        X=np.array([epoch]),
+                        Y=np.array([2.0 - 0.5 * epoch]),
+                        win=win,
+                        update="append",
+                        name="train",
+                        opts=opts,
+                    )
+                self.assertEqual(
+                    self.traces(win),
+                    [("Training loss", [2.0, 1.5, 1.0, 0.5, 0.0])],
+                )
+                self.assertEqual(opts, dict(title="Loss", legend=["Training loss"]))
+
+                vis.line(X=None, Y=None, win=win, update="remove", name="train")
+                self.assertEqual(self.traces(win), [])
+
+    def test_a_name_missing_from_a_positional_legend_gets_its_own_trace(self):
+        vis = self.client(True)
+        opts = dict(legend=["train", "val"])
+        vis.line(
+            X=np.array([0, 1]),
+            Y=np.column_stack([[1.0, 2.0], [3.0, 4.0]]),
+            win="extra",
+            opts=opts,
+        )
+        for step in range(2, 6):
+            vis.line(
+                X=np.array([step]),
+                Y=np.array([float(step)]),
+                win="extra",
+                update="append",
+                name="test",
+                opts=opts,
+            )
+        self.assertEqual(
+            self.traces("extra"),
+            [
+                ("test", [2.0, 3.0, 4.0, 5.0]),
+                ("train", [1.0, 2.0]),
+                ("val", [3.0, 4.0]),
+            ],
+        )
+
+    def test_a_name_in_the_legend_keeps_its_name_as_identity(self):
+        vis = self.client(True)
+        opts = dict(legend=["train", "val"])
+        for step in range(2):
+            for name in ("train", "val"):
+                vis.line(
+                    X=np.array([step]),
+                    Y=np.array([float(step)]),
+                    win="plain",
+                    update="append",
+                    name=name,
+                    opts=opts,
+                )
+        data = self.get_win_data("plain")["content"]["data"]
+        self.assertEqual(
+            sorted((trace["name"], trace["x"]) for trace in data),
+            [("train", [0.0, 1.0]), ("val", [0.0, 1.0])],
+        )
+        self.assertFalse(any("_visdom_trace_name" in trace for trace in data))
+
+    def test_traceopts_cannot_override_the_named_trace_identity(self):
+        # With a one-entry legend Visdom sets the identity itself; without one
+        # the identity is the name. traceopts must not replace either.
+        for label, legend in (("Training loss", ["Training loss"]), ("train", None)):
+            with self.subTest(legend=legend):
+                vis = self.client(True)
+                win = "reserved_{}".format(label)
+                opts = dict(
+                    traceopts={"plotly": {label: {"_visdom_trace_name": "other"}}}
+                )
+                if legend is not None:
+                    opts["legend"] = legend
+                for epoch in range(3):
+                    vis.line(
+                        X=np.array([epoch]),
+                        Y=np.array([float(epoch)]),
+                        win=win,
+                        update="append",
+                        name="train",
+                        opts=opts,
+                    )
+                data = self.get_win_data(win)["content"]["data"]
+                self.assertEqual(
+                    [(trace["name"], trace["x"]) for trace in data],
+                    [(label, [0.0, 1.0, 2.0])],
+                )
+                self.assertEqual(trace_identity(data[0]), "train")
+
+    def test_an_unnamed_legend_update_still_renames_positionally(self):
+        vis = self.client(True)
+        vis.line(
+            X=np.array([0, 1]),
+            Y=np.column_stack([[1.0, 2.0], [3.0, 4.0]]),
+            win="positional",
+            opts=dict(legend=["a", "b"]),
+        )
+        vis.update_window_opts("positional", dict(legend=["train", "val"]))
+        self.assertEqual(
+            [
+                trace["name"]
+                for trace in self.get_win_data("positional")["content"]["data"]
+            ],
+            ["train", "val"],
+        )
+        vis.line(
+            X=np.array([2]),
+            Y=np.array([[5.0, 6.0]]),
+            win="positional",
+            update="append",
+            opts=dict(legend=["first", "second"]),
+        )
+        self.assertEqual(
+            self.traces("positional"),
+            [("first", [1.0, 2.0, 5.0]), ("second", [3.0, 4.0, 6.0])],
+        )
+
+    def relabelled(self, vis, win):
+        """Two traces: ``train`` labelled "Training loss", and ``val``."""
+        for name, legend in (("train", ["Training loss"]), ("val", None)):
+            vis.line(
+                X=np.array([0]),
+                Y=np.array([1.0]),
+                win=win,
+                update="append",
+                name=name,
+                opts=dict(legend=legend) if legend else {},
+            )
+
+    def test_a_positional_rename_is_the_name_later_updates_reach(self):
+        vis = self.client(True)
+        for update, expected in (
+            ("append", [("renamed", [1.0, 2.0, 3.0]), ("val", [1.0])]),
+            ("replace", [("renamed", [2.0, 3.0]), ("val", [1.0])]),
+            ("remove", [("val", [1.0])]),
+        ):
+            with self.subTest(update=update):
+                self.relabelled(vis, update)
+                vis.update_window_opts(update, dict(legend=["renamed", "val"]))
+                points = (
+                    dict(X=None, Y=None)
+                    if update == "remove"
+                    else dict(X=np.array([1, 2]), Y=np.array([2.0, 3.0]))
+                )
+                vis.line(win=update, update=update, name="renamed", **points)
+                self.assertEqual(self.traces(update), expected)
+
+    def test_resending_the_same_labels_positionally_keeps_the_identity(self):
+        vis = self.client(True)
+        self.relabelled(vis, "same")
+        vis.update_window_opts("same", dict(legend=["Training loss", "val"]))
+        vis.line(
+            X=np.array([1]),
+            Y=np.array([2.0]),
+            win="same",
+            update="append",
+            name="train",
+        )
+        self.assertEqual(
+            self.traces("same"), [("Training loss", [1.0, 2.0]), ("val", [1.0])]
+        )
+
+    def test_a_relabelled_trace_is_reached_next_to_an_unnamed_one(self):
+        vis = self.client(True)
+        for update, expected in (
+            ("append", [(None, [7]), ("Training loss", [1.0, 1.5, 2.0, 3.0])]),
+            ("replace", [(None, [7]), ("Training loss", [2.0, 3.0])]),
+            ("remove", [(None, [7])]),
+        ):
+            with self.subTest(update=update):
+                win = self.create_window(
+                    [
+                        {"type": "scatter", "x": [0], "y": [7]},
+                        {"type": "scatter", "x": [0], "y": [1.0], "name": "train"},
+                    ],
+                    win="mixed_" + update,
+                )
+                vis.line(
+                    X=np.array([0.5]),
+                    Y=np.array([1.5]),
+                    win=win,
+                    update="append",
+                    name="train",
+                    opts=dict(legend=["Training loss"]),
+                )
+                points = (
+                    dict(X=None, Y=None)
+                    if update == "remove"
+                    else dict(X=np.array([1, 2]), Y=np.array([2.0, 3.0]))
+                )
+                vis.line(win=win, update=update, name="train", **points)
+                data = self.get_win_data(win)["content"]["data"]
+                self.assertEqual([(t.get("name"), t["y"]) for t in data], expected)
 
     def test_a_new_plot_keeps_the_legend_entry_of_its_label(self):
         vis = self.client(True)
@@ -546,6 +753,53 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
             opts=dict(legend=["train", "val"]),
         )
         self.assertEqual([name for name, _ in self.traces("s")], ["val"])
+
+    def test_a_named_initial_plot_with_one_legend_entry_appends_to_it(self):
+        vis = self.client(True)
+        vis.line(
+            X=np.array([0, 1]),
+            Y=np.array([1.0, 2.0]),
+            win="named_initial",
+            name="train",
+            opts=dict(legend=["Training loss"]),
+        )
+        vis.line(
+            X=np.array([2]),
+            Y=np.array([3.0]),
+            win="named_initial",
+            update="append",
+            name="train",
+        )
+        self.assertEqual(
+            self.traces("named_initial"),
+            [("Training loss", [1.0, 2.0, 3.0])],
+        )
+
+    def test_a_one_entry_legend_can_restore_the_original_trace_label(self):
+        vis = self.client(True)
+        self.relabelled(vis, "restore_name")
+        vis.line(
+            X=np.array([1]),
+            Y=np.array([2.0]),
+            win="restore_name",
+            update="append",
+            name="train",
+            opts=dict(legend=["Training loss"]),
+        )
+        vis.line(
+            X=np.array([2]),
+            Y=np.array([3.0]),
+            win="restore_name",
+            update="append",
+            name="train",
+            opts=dict(legend=["train"]),
+        )
+        data = self.get_win_data("restore_name")["content"]["data"]
+        self.assertEqual(
+            [(trace.get("name"), trace["y"]) for trace in data],
+            [("train", [1.0, 2.0, 3.0]), ("val", [1.0])],
+        )
+        self.assertNotIn("_visdom_trace_name", data[0])
 
 
 class TestWindowOrdering(VisdomHTTPTestCase):
