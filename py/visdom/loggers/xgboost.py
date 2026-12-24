@@ -339,6 +339,8 @@ class VisdomXGBLogger(TrainingCallback):
     def _start_run(self):
         start, self._run_pending = self._run_start, False
         continues = self._continues(start)
+        # The curve is this run's now; after_training names its model.
+        self._curve_id = None
         self._silent_end = self._silent_id = None
         self._fresh = not continues
         # Another model's run, or one that can't say, must not overwrite the curve.

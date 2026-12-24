@@ -20,6 +20,19 @@ from visdom.loggers.xgboost import VisdomXGBLogger
 pytestmark = pytest.mark.unit
 
 
+class _Interrupt(xgb.callback.TrainingCallback):
+    """Stops training before round ``at``, the way Ctrl+C does."""
+
+    def __init__(self, at):
+        super().__init__()
+        self.at = at
+
+    def before_iteration(self, model, epoch, evals_log):
+        if epoch == self.at:
+            raise KeyboardInterrupt
+        return False
+
+
 def _unconnected_visdom():
     with (
         patch.object(visdom.Visdom, "_handle_post", return_value=True),
@@ -403,8 +416,11 @@ class TestContinuationIsMatchedByModel(unittest.TestCase):
             **kwargs,
         )
 
-    def _later_calls(self, resume, params=None, autolog=False):
-        """Train 3 rounds, then 2 more from ``resume(first)``; the calls after."""
+    def _later_calls(self, resume, params=None, autolog=False, between=None):
+        """Train 3 rounds, then 2 more from ``resume(first)``; the calls after.
+
+        ``between(callbacks)``, if given, runs in between the two.
+        """
         logger = VisdomXGBLogger(self.viz, env="xgb_test")
         if autolog:
             VisdomXGBLogger.autolog(viz=self.viz, env="xgb_test")
@@ -419,8 +435,38 @@ class TestContinuationIsMatchedByModel(unittest.TestCase):
 
         with patch.object(self.viz, "line", side_effect=line) as calls:
             first = self._train(3, **callbacks)
+            if between:
+                between(callbacks)
+            done = calls.call_count
             self._train(2, params=params, xgb_model=resume(first), **callbacks)
-        return calls.call_args_list[3:], created
+        return calls.call_args_list[done:], created
+
+    def _interrupted_run(self, callbacks):
+        # Another model, stopped after plotting as many rounds.
+        with self.assertRaises(KeyboardInterrupt):
+            xgb.train(
+                self.PARAMS,
+                self.other,
+                10,
+                evals=[(self.other, "eval")],
+                verbose_eval=False,
+                callbacks=callbacks.get("callbacks", []) + [_Interrupt(3)],
+            )
+
+    def test_resuming_after_an_interrupted_run_opens_a_new_window(self):
+        later, created = self._later_calls(
+            lambda first: first, between=self._interrupted_run
+        )
+        self.assertEqual([c.kwargs["X"][0] for c in later], [3, 4])
+        self.assertEqual([c.kwargs.get("win") for c in later], [None, "win1"])
+        self.assertEqual(created, ["win0", "win1"])
+
+    def test_autolog_resuming_after_an_interrupted_run_opens_a_new_window(self):
+        later, created = self._later_calls(
+            lambda first: first, autolog=True, between=self._interrupted_run
+        )
+        self.assertEqual([c.kwargs.get("win") for c in later], [None, "win2"])
+        self.assertEqual(created, ["win0", "win1", "win2"])
 
     def test_an_unrelated_model_of_the_same_size_starts_its_own_curve(self):
         unrelated = xgb.train(self.PARAMS, self.other, 3)
