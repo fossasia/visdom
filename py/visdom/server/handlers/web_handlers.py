@@ -1094,8 +1094,6 @@ class DeleteEnvHandler(BaseHandler):
         request handler below, and tests -- await what comes back. ``None``
         means there was nothing to delete.
         """
-        if not isinstance(args, Mapping):
-            raise tornado.web.HTTPError(400, reason="request body must be an object")
         eid = args.get("eid")
         if eid is None:
             return None
@@ -1121,8 +1119,6 @@ class DeleteEnvHandler(BaseHandler):
 class EnvStateHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
-        if not isinstance(args, Mapping):
-            raise tornado.web.HTTPError(400, reason="request body must be an object")
         eid = args.get("eid")
         if eid is not None:
             eid = escape_eid(str(eid))
