@@ -584,3 +584,89 @@ class TestUnsupportedUpdate(PlotUpdateTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize(
+    "direction, update_z, update_x, update_y, expected_z, expected_x, expected_y",
+    [
+        (
+            "appendRow",
+            [[5, 6]],
+            ["a", "b"],
+            ["e"],
+            [[1, 2], [3, 4], [5, 6]],
+            ["a", "b"],
+            ["c", "d", "e"],
+        ),
+        (
+            "prependRow",
+            [[5, 6]],
+            ["a", "b"],
+            ["e"],
+            [[5, 6], [1, 2], [3, 4]],
+            ["a", "b"],
+            ["e", "c", "d"],
+        ),
+        (
+            "appendColumn",
+            [[7], [8]],
+            ["e"],
+            ["c", "d"],
+            [[1, 2, 7], [3, 4, 8]],
+            ["a", "b", "e"],
+            ["c", "d"],
+        ),
+        (
+            "prependColumn",
+            [[7], [8]],
+            ["e"],
+            ["c", "d"],
+            [[7, 1, 2], [8, 3, 4]],
+            ["e", "a", "b"],
+            ["c", "d"],
+        ),
+    ],
+)
+def test_client_nancolor_directional_updates(
+    direction, update_z, update_x, update_y, expected_z, expected_x, expected_y
+):
+    """Exercise actual client payloads through the HTTP application."""
+    import numpy as np
+    from unittest.mock import patch
+    from visdom import Visdom
+
+    case = PlotUpdateTestCase()
+    case.setUp()
+    try:
+        client = Visdom.__new__(Visdom)
+        with patch.object(client, "_send") as send:
+            client.heatmap(
+                np.array([[1, 2], [3, 4]]),
+                env="main",
+                opts={
+                    "nancolor": "gray",
+                    "columnnames": ["a", "b"],
+                    "rownames": ["c", "d"],
+                },
+            )
+            payload = send.call_args.args[0]
+            assert send.call_args.kwargs["endpoint"] == "events"
+            win = case.post_json("/events", payload).body.decode()
+            client.heatmap(
+                np.array(update_z),
+                win=win,
+                env="main",
+                update=direction,
+                opts={"nancolor": "gray", "columnnames": update_x, "rownames": update_y},
+            )
+            payload = send.call_args.args[0]
+            assert send.call_args.kwargs["endpoint"] == "update"
+            assert case.post_json("/update", payload).code == 200
+        background, data = case.traces(win)
+        assert data["z"] == expected_z
+        assert background["z"] == [[0] * len(row) for row in expected_z]
+        for trace in (background, data):
+            assert trace["x"] == expected_x
+            assert trace["y"] == expected_y
+    finally:
+        case.tearDown()
