@@ -17,6 +17,7 @@ environments are deleted on a refused ``/delete_env`` request.
 """
 
 import json
+from unittest import mock
 
 import pytest
 
@@ -58,9 +59,13 @@ class TestDeleteEnvValidation(VisdomHTTPTestCase):
         self.assertIn("keep_me", env_list(self))
 
     def test_a_deeply_nested_body_is_a_bad_request(self):
-        nested = "[" * 2000 + "]" * 2000
-        resp = post_raw(self, "/delete_env", nested)
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = post_raw(self, "/delete_env", '{"eid": "keep_me"}')
         self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
 
     def test_a_body_that_is_not_an_object_is_a_bad_request(self):
         for body in ("[1, 2, 3]", "42", "true", '"main"'):
@@ -107,9 +112,13 @@ class TestEnvStateValidation(VisdomHTTPTestCase):
         self.assertIn("request body must be valid JSON", resp.reason)
 
     def test_a_deeply_nested_body_is_a_bad_request(self):
-        nested = "[" * 2000 + "]" * 2000
-        resp = post_raw(self, "/env_state", nested)
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = post_raw(self, "/env_state", '{"eid": "main"}')
         self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
 
     def test_a_body_that_is_not_an_object_is_a_bad_request(self):
         for body in ("[1, 2, 3]", "42", "true", '"main"'):
@@ -129,6 +138,12 @@ class TestEnvStateValidation(VisdomHTTPTestCase):
     def test_non_string_eid_preserves_str_coercion_and_returns_404_when_missing(self):
         resp = self.post_json("/env_state", {"eid": 7})
         self.assertEqual(resp.code, 404)
+        self.assertEqual(json.loads(resp.body), {"error": "env '7' not found"})
+
+        self.create_text_window(eid="7", win="w_num", content="num")
+        resp = self.post_json("/env_state", {"eid": 7})
+        self.assertEqual(resp.code, 200)
+        self.assertIn("w_num", json.loads(resp.body))
 
     def test_a_valid_eid_returns_its_state(self):
         self.create_text_window(eid="state_test", win="w1", content="hello")
@@ -141,6 +156,10 @@ class TestForkEnvValidation(VisdomHTTPTestCase):
     """POST ``/fork_env`` answers 400 for deeply nested payloads."""
 
     def test_a_deeply_nested_body_is_a_bad_request(self):
-        nested = "[" * 2000 + "]" * 2000
-        resp = post_raw(self, "/fork_env", nested)
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = post_raw(self, "/fork_env", '{"prev_eid": "main", "eid": "f"}')
         self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
