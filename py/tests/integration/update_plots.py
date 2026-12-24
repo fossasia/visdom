@@ -674,3 +674,19 @@ def test_client_nancolor_directional_updates(
             assert trace["y"] == expected_y
     finally:
         case.tearDown()
+
+
+class TestNancolorRecoveryAndValidation(NancolorHeatmapMixin, PlotUpdateTestCase):
+    def test_remove_then_append_restores_both_traces(self):
+        win = self.create_nancolor_heatmap()
+        self.update(win, [], name=None, delete=True)
+        self.update_nancolor_heatmap(win, [[5, 6]], "appendRow", y=["e"])
+        background, data = self.traces(win)
+        self.assertEqual(background["z"], [[0, 0]])
+        self.assertEqual(data["z"], [[5, 6]])
+
+    def test_mismatched_update_leaves_both_traces_unchanged(self):
+        win = self.create_nancolor_heatmap()
+        before = self.traces(win)
+        self.update_nancolor_heatmap(win, [[5, 6, 7]], "appendRow", y=["e"])
+        self.assertEqual(self.traces(win), before)
