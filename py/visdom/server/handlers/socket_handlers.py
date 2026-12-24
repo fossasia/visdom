@@ -26,13 +26,8 @@ from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandl
 from visdom.server.workspace_manager import WorkspaceAuthError
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
-    advance_env_generation,
-    begin_env_save,
     check_auth,
     broadcast_envs,
-    end_env_save,
-    get_env_generation,
-    get_pending_env_broadcasts,
     send_to_sources,
     broadcast,
     count_deleted_off_loop,
@@ -48,7 +43,6 @@ from visdom.utils.server_utils import (
     save_env_off_loop,
     save_layouts_off_loop,
     snapshot_env,
-    visible_envs,
 )
 from visdom.experiments import retarget_experiment
 
@@ -249,37 +243,24 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     # the env being saved under a new id was deleted while it
                     # was being read; there is nothing left to copy.
                     return
-                pending = get_pending_env_broadcasts(self)
-                gen = begin_env_save(self, msg["eid"])
+                is_new_env = msg["eid"] not in self.state
+                self.state[msg["eid"]] = retarget_experiment(
+                    snapshot_env(source), msg["eid"]
+                )
+                self.state[msg["eid"]]["reload"] = msg["data"]
+                self.eid = msg["eid"]
+                saved = False
                 try:
-                    if msg["eid"] not in self.state:
-                        pending[msg["eid"]] = gen
-                    self.state[msg["eid"]] = retarget_experiment(
-                        snapshot_env(source), msg["eid"]
-                    )
-                    self.state[msg["eid"]]["reload"] = msg["data"]
-                    self.eid = msg["eid"]
+                    res = await save_env_off_loop(self, self.eid)
+                    saved = True if self.env_path is None else bool(res)
+                except OSError as e:
+                    logging.error(f"failed to save environment {self.eid}: {e}")
                     saved = False
-                    try:
-                        res = await save_env_off_loop(self, self.eid)
-                        saved = True if self.env_path is None else bool(res)
-                    except OSError as e:
-                        logging.error(f"failed to save environment {self.eid}: {e}")
-                        saved = False
-                    if (
-                        msg["eid"] not in self.state
-                        or get_env_generation(self, msg["eid"]) != gen
-                    ):
-                        # Dropped, deleted, or replaced while the save was in flight.
-                        return
-                    if saved and pending.get(msg["eid"]) == gen:
-                        # The browser that forked adds the env to its own list;
-                        # every other one only learns of it from this. Sent once
-                        # the copy is saved, in the order /fork_env uses.
-                        pending.pop(msg["eid"], None)
-                        broadcast_envs(self)
-                finally:
-                    end_env_save(self, msg["eid"])
+                if saved and is_new_env and msg["eid"] in self.state:
+                    # The browser that forked adds the env to its own list;
+                    # every other one only learns of it from this. Sent once
+                    # the copy is saved, in the order /fork_env uses.
+                    broadcast_envs(self)
 
         elif cmd == "save_all":
             fire_and_forget_save_all(self)
@@ -289,7 +270,6 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 eid = escape_eid(msg["eid"])
                 if eid == "main":
                     return
-                advance_env_generation(self, eid)
                 logging.info(f"closing environment {eid}")
                 self.state.pop(eid, None)
                 removal = delete_env_off_loop(self, eid)
@@ -854,7 +834,7 @@ class SocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
                     "command": "register",
                     "data": self.sid,
                     "readonly": self.readonly,
-                    "envList": sorted(visible_envs(self)),
+                    "envList": sorted(list(self.state.keys())),
                 },
                 cls=NanSafeEncoder,
             )
