@@ -35,4 +35,42 @@ export function fetchExperimentComparison(envIds, signal) {
     });
 }
 
+// Read the alert rules of one environment.
+export function fetchMetricAlerts(eid) {
+  return window
+    .fetch(serverPath() + 'experiments/alerts?eid=' + encodeURIComponent(eid), {
+      credentials: 'same-origin',
+    })
+    .then(readAlertReply);
+}
+
+// Define (action: 'set') or drop (action: 'clear') alert rules. Resolves to
+// the environment's rules after the change.
+export function updateMetricAlerts(body) {
+  return window
+    .fetch(serverPath() + 'experiments/alerts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+    })
+    .then(readAlertReply);
+}
+
+// JSON.parse rounds an integer past 2^53, so such a threshold is kept as text.
+// A quote inside a JSON string is escaped, so only the field itself matches.
+const parseRules = (text) =>
+  JSON.parse(text.replace(/("threshold":\s*)(-?\d{16,})(?=[\s,}])/g, '$1"$2"'));
+
+function readAlertReply(res) {
+  return res
+    .text()
+    .then(parseRules)
+    .catch(() => ({}))
+    .then((data) => {
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    });
+}
+
 export default fetchExperimentComparison;

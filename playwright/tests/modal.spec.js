@@ -18,6 +18,7 @@ const {
 
 const envmodal = 'div[aria-label="Environment Management Modal"] ';
 const envbutton = 'button[title="Manage Environments"] ';
+const envname = envmodal + 'input[aria-label="Environment name"]';
 const envselecttrigger = envmodal + 'button.env-select-trigger';
 const envselectpanel = envmodal + '#env-select-panel';
 const viewmodal = 'div[aria-label="Layout Views Management Modal"] ';
@@ -79,7 +80,7 @@ test.describe.serial('Test Env Modal', () => {
 
     // fork the env at this point
     await page.locator(envbutton).click();
-    const forkInput = page.locator(envmodal + 'input[type="text"]');
+    const forkInput = page.locator(envname);
     const currentEnvName = await forkInput.inputValue();
     await forkInput.fill(currentEnvName + '_fork');
     await page.locator('button', { hasText: 'fork' }).click();
@@ -93,13 +94,13 @@ test.describe.serial('Test Env Modal', () => {
 
     // create a second fork for batch delete testing
     await page.locator(envbutton).click();
-    await page.locator(envmodal + 'input[type="text"]').fill(env + '_fork2');
+    await page.locator(envname).fill(env + '_fork2');
     await page.locator('button', { hasText: 'fork' }).click();
     await page.locator(envmodal).press('Escape');
 
     // create a third fork for filtered Select All testing
     await page.locator(envbutton).click();
-    await page.locator(envmodal + 'input[type="text"]').fill(env + '_fork3');
+    await page.locator(envname).fill(env + '_fork3');
     await page.locator('button', { hasText: 'fork' }).click();
     await page.locator(envmodal).press('Escape');
 
