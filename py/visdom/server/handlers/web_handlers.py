@@ -2396,13 +2396,29 @@ class EvictHandler(InternalHandler):
         if payload is None:
             return
 
-        slug = (payload.get("workspace_slug") or "").strip()
+        raw_slug = payload.get("workspace_slug")
+        if raw_slug is None:
+            slug = ""
+        elif not isinstance(raw_slug, str):
+            self.set_status(400)
+            self.write({"error": "workspace_slug must be a string"})
+            return
+        else:
+            slug = raw_slug.strip()
         if not slug:
             self.set_status(400)
             self.write({"error": "workspace_slug is required"})
             return
 
-        reason = (payload.get("reason") or "").strip() or None
+        raw_reason = payload.get("reason")
+        if raw_reason is None:
+            reason = None
+        elif not isinstance(raw_reason, str):
+            self.set_status(400)
+            self.write({"error": "reason must be a string"})
+            return
+        else:
+            reason = raw_reason.strip() or None
         evict = getattr(self._app, "evict_workspace", None)
         if evict is None:
             self.set_status(503)

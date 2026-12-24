@@ -100,7 +100,9 @@ class TestTheInternalPort(InternalPortCase):
                 with self.subTest(path=path, raw=raw):
                     resp = self.signed_post_raw(path, raw)
                     self.assertEqual(resp.code, 400)
-                    self.assertEqual(json.loads(resp.body), {"error": "body must be JSON"})
+                    self.assertEqual(
+                        json.loads(resp.body), {"error": "body must be JSON"}
+                    )
 
             with self.subTest(path=path, recursion=True):
                 with mock.patch(
@@ -118,6 +120,29 @@ class TestTheInternalPort(InternalPortCase):
                     self.assertEqual(
                         json.loads(resp.body), {"error": "body must be a JSON object"}
                     )
+
+    def test_evicting_rejects_non_string_slug_and_reason(self):
+        for bad_slug in (123, ["alpha"], True, False, {"slug": "alpha"}):
+            with self.subTest(workspace_slug=bad_slug):
+                resp = self.signed_post(
+                    "/_evict", {"workspace_slug": bad_slug}, "admin-key"
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body), {"error": "workspace_slug must be a string"}
+                )
+
+        for bad_reason in (123, ["maintenance"], True, False, {"reason": "x"}):
+            with self.subTest(reason=bad_reason):
+                resp = self.signed_post(
+                    "/_evict",
+                    {"workspace_slug": "alpha", "reason": bad_reason},
+                    "admin-key",
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body), {"error": "reason must be a string"}
+                )
 
     def test_evicting_needs_the_admin_key(self):
         body = {"workspace_slug": "alpha"}
