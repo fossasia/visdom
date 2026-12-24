@@ -1122,13 +1122,32 @@ def test_contour_masked_values_ignored_in_missing_bound(capture_send):
     assert sent["payload"]["data"][0]["zmax"] == 4.0
 
 
-@pytest.mark.filterwarnings("ignore:.*converting a masked element to nan")
-@pytest.mark.parametrize("method", ["surf", "contour"])
-def test_surface_fully_masked_input_is_all_gaps(capture_send, method):
-    """Input with every value masked is sent as gaps instead of raising."""
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_fully_masked_input_is_all_gaps(capture_send, method, opts):
+    """Input with every value masked is sent as gaps, without a warning."""
     X = np.ma.masked_all((2, 2))
-    sent = capture_send(lambda v: getattr(v, method)(X))
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
     assert sent["payload"]["data"][0]["z"] == [[None, None], [None, None]]
+
+
+@pytest.mark.parametrize(
+    "X, z",
+    [
+        (np.array([[1, 2], [3, 4]], dtype=object), [[1, 2], [3, 4]]),
+        (
+            np.ma.array([[1, 999], [3, 4]], mask=[[0, 1], [0, 0]], dtype=object),
+            [[1, None], [3, 4]],
+        ),
+    ],
+    ids=["plain", "masked"],
+)
+def test_surf_object_array_renders(capture_send, X, z):
+    """Numbers stored with dtype=object still get a color range."""
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["z"] == z
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 4.0
 
 
 # ---------------------------------------------------------------------- mesh ----
