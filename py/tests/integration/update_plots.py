@@ -198,7 +198,7 @@ class NancolorHeatmapMixin:
         )
 
     def update_nancolor_heatmap(self, win, z, update_dir, x=None, y=None):
-        bg_z = [[0] * len(z[0])] * len(z) if update_dir != "replace" else z
+        bg_z = [[0] * len(row) for row in z]
         return self.update(
             win,
             [
