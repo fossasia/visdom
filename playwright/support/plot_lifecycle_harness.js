@@ -19,6 +19,7 @@ window.renderPlots = ({
   revision = 1,
   temporary = true,
   strict = false,
+  readonly = true,
   traceType = 'scatter',
 } = {}) => {
   const panes = ['anchor', ...(temporary ? ['temporary'] : [])].map((id) =>
@@ -47,7 +48,7 @@ window.renderPlots = ({
     ApiContext.Provider,
     {
       value: {
-        sessionInfo: { readonly: true },
+        sessionInfo: { readonly },
         sendPlotLayoutUpdate: () => {},
       },
     },

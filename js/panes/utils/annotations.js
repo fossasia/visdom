@@ -314,6 +314,7 @@ const clampEditor = (editor, pendingPoint) => {
 // the marker button, the hint bar and the floating editor.
 const useAnnotations = ({
   plotlyRef,
+  trackOperation,
   content,
   envID,
   paneID,
@@ -352,7 +353,7 @@ const useAnnotations = ({
       content && content.data,
       plotElement._fullLayout
     );
-    Plotly.relayout(plotElement, { annotations: positioned });
+    trackOperation(Plotly.relayout(plotElement, { annotations: positioned }));
 
     if (content && content.layout) {
       content.layout.annotations = positioned;

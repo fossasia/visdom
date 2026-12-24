@@ -169,8 +169,15 @@ var PlotPane = (props) => {
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
   const redrawn = useRef(Promise.resolve(true));
-  const pendingRedraws = useRef(new Set());
+  const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
+
+  const trackOperation = (operation) => {
+    const pending = pendingOperations.current;
+    pending.add(operation);
+    const done = () => pending.delete(operation);
+    operation.then(done, done);
+  };
 
   const content = isHistory
     ? props.content[Math.min(actualSelected, props.content.length - 1)]
@@ -186,6 +193,7 @@ var PlotPane = (props) => {
 
   const annotations = useAnnotations({
     plotlyRef,
+    trackOperation,
     content,
     envID: props.envID,
     paneID: props.id,
@@ -327,11 +335,12 @@ var PlotPane = (props) => {
       redrawn.current.then((redrawSucceeded) => {
         if (
           generation === plotGeneration.current &&
+          plotlyRef.current === plotElement &&
           redrawSucceeded &&
           plotElement._fullLayout &&
           isDisplayed(plotElement)
         ) {
-          Plotly.Plots.resize(plotElement);
+          trackOperation(Plotly.Plots.resize(plotElement));
         }
       });
     });
@@ -339,10 +348,10 @@ var PlotPane = (props) => {
     resizeObserver.observe(plotElement);
     return () => {
       resizeObserver.disconnect();
-      // An earlier redraw may finish after the latest one. Let every pending
-      // draw settle before disposing the captured element instead of reading
-      // a cleared ref. A replayed mount effect must keep its live plot intact.
-      Promise.allSettled([...pendingRedraws.current]).then(() => {
+      // Redraws, resizes and annotation edits can finish out of order.
+      // Use the captured element since React clears the ref on unmount.
+      Promise.allSettled([...pendingOperations.current]).then(() => {
+        // A replayed mount effect must keep its live plot intact.
         if (generation === plotGeneration.current) Plotly.purge(plotElement);
       });
     };
@@ -549,9 +558,7 @@ var PlotPane = (props) => {
         return false;
       }
     );
-    const redraw = redrawn.current;
-    pendingRedraws.current.add(redraw);
-    redraw.finally(() => pendingRedraws.current.delete(redraw));
+    trackOperation(redrawn.current);
   };
 
   // check if data can be smoothed

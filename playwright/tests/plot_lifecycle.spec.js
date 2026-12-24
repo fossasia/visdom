@@ -117,7 +117,7 @@ async function mockPlotly(page) {
         window.purged.push(element.id);
         delete element._fullLayout;
       },
-      Plots: { resize: () => window.resizes++ },
+      Plots: { resize: async () => window.resizes++ },
     };
   });
   await page.addScriptTag({ content: bundle });
@@ -215,7 +215,6 @@ async function realPlotly(page) {
   await page.evaluate(() => {
     window.completed = 0;
     window.purges = 0;
-    window.lostContexts = 0;
     const react = Plotly.react,
       purge = Plotly.purge;
     Plotly.react = (...args) =>
@@ -227,14 +226,42 @@ async function realPlotly(page) {
       window.purges++;
       return purge(...args);
     };
-    document.addEventListener(
-      'webglcontextlost',
-      () => window.lostContexts++,
-      true
-    );
   });
   await page.addScriptTag({ content: bundle });
 }
+
+test('closing during an annotation waits for relayout before purge', async ({
+  page,
+}) => {
+  await realPlotly(page);
+  await page.addStyleTag({
+    path: path.resolve(__dirname, '../../py/visdom/static/css/style.css'),
+  });
+  await page.evaluate(() => window.renderPlots({ readonly: false }));
+  const graph = page.locator('#temporary-1');
+  await graph.locator('[data-title="annotate points"]').click({ force: true });
+  await graph.evaluate((el) => {
+    el.emit('plotly_click', {
+      points: [{ x: 0, y: 0, fullData: el._fullData[0] }],
+    });
+  });
+  const note = page.locator('.annotate-editor input');
+  await note.fill('checkpoint');
+  await page.evaluate(() => {
+    const relayout = Plotly.relayout;
+    Plotly.relayout = (...args) =>
+      new Promise((resolve, reject) => {
+        window.finishNote = () => relayout(...args).then(resolve, reject);
+      });
+  });
+  await note.press('Enter');
+  await page.evaluate(() =>
+    window.renderPlots({ temporary: false, readonly: false })
+  );
+  expect(await page.evaluate(() => window.purges)).toBe(0);
+  await page.evaluate(() => window.finishNote());
+  await expect.poll(() => page.evaluate(() => window.purges)).toBe(1);
+});
 
 test('a pending real Plotly redraw is disposed after closing', async ({
   page,
@@ -266,6 +293,7 @@ test('repeatedly closing 3D panes preserves an existing WebGL plot', async ({
 }) => {
   test.setTimeout(90000);
   await realPlotly(page);
+  const session = await page.context().newCDPSession(page);
   for (let cycle = 0; cycle < 20; cycle++) {
     const completed = await page.evaluate(() => window.completed);
     await page.evaluate(
@@ -275,13 +303,29 @@ test('repeatedly closing 3D panes preserves an existing WebGL plot', async ({
     );
     await expect
       .poll(() => page.evaluate(() => window.completed))
-      .toBeGreaterThan(completed);
+      .toBe(completed + (cycle === 0 ? 2 : 1));
+    if (cycle === 0) {
+      await page.evaluate(() => {
+        const canvas = document.querySelector('#anchor canvas');
+        window.anchorContext =
+          canvas.getContext('webgl2') || canvas.getContext('webgl');
+        window.anchorLost = false;
+        canvas.addEventListener('webglcontextlost', () => {
+          window.anchorLost = true;
+        });
+      });
+    }
     await page.evaluate(() =>
       window.renderPlots({ temporary: false, traceType: 'scatter3d' })
     );
     await expect.poll(() => page.evaluate(() => window.purges)).toBe(cycle + 1);
+    // Avoid depending on the runner's garbage collection schedule.
+    await session.send('HeapProfiler.collectGarbage');
   }
-  expect(await page.evaluate(() => window.lostContexts)).toBe(0);
+  expect(await page.evaluate(() => window.anchorLost)).toBe(false);
+  expect(await page.evaluate(() => window.anchorContext.isContextLost())).toBe(
+    false
+  );
   expect(
     await page.evaluate(() =>
       Boolean(document.getElementById('anchor')._fullLayout.scene)
