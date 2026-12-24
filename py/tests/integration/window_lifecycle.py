@@ -91,6 +91,14 @@ class TestWindowRead(VisdomHTTPTestCase):
     def test_read_specific_window_nonexistent_env_returns_404(self):
         resp = self.post_json("/win_data", {"eid": "nonexistent_env", "win": "w1"})
         self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, "environment not found")
+
+    def test_read_nonexistent_env_unicode_eid_returns_404(self):
+        resp = self.post_json(
+            "/win_data", {"eid": "nonexistent_env_日本語_🚀", "win": "any_win"}
+        )
+        self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, "environment not found")
 
 
 class TestWindowWrite(VisdomHTTPTestCase):
@@ -130,6 +138,12 @@ class TestWindowClose(VisdomHTTPTestCase):
     def test_close_all_windows_nonexistent_env_is_noop(self):
         resp = self.close_window(win=None, eid="nonexistent_env")
         self.assertEqual(resp.code, 200)
+
+    def test_close_window_in_nonexistent_unicode_env_is_noop(self):
+        win = self.create_text_window(content="preserve")
+        resp = self.close_window(win=win, eid="nonexistent_env_日本語_🚀")
+        self.assertEqual(resp.code, 200)
+        self.assertTrue(self.win_exists(win))
 
 
 class TestCloseWritesUndoOffTheLoop(VisdomHTTPTestCase):
@@ -374,6 +388,164 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         self.assertEqual(pane["type"], "image_history")
         self.assertEqual(len(pane["content"]), 2)
         self.assertNotEqual(pane["content"][0]["src"], pane["content"][1]["src"])
+
+    def test_missing_heatmap_gets_the_same_layout_as_normal_creation(self):
+        vis = self.client(use_preflight_checks=False)
+        data = np.array([[1.0, 2.0], [3.0, 4.0]])
+        opts = dict(title="Heat", xlabel="epoch", ylabel="sample", marginleft=7)
+        vis.heatmap(data, win="normal", opts=dict(opts))
+        normal = self.get_win_data("normal")["content"]
+        self.assertEqual(normal["layout"]["xaxis"]["title"], {"text": "epoch"})
+        self.assertEqual(normal["layout"]["yaxis"]["title"], {"text": "sample"})
+        self.assertEqual(normal["layout"]["margin"]["l"], 7)
+
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            with self.subTest(update=update):
+                self.assertFalse(self.win_exists(update))
+                vis.heatmap(data, win=update, update=update, opts=dict(opts))
+                self.assertEqual(self.get_win_data(update)["content"], normal)
+        self.assertEqual(vis.requests, ["events"] + ["update"] * 4)
+
+    def test_later_appends_keep_the_existing_layout_and_extend_data(self):
+        vis = self.client(use_preflight_checks=False)
+        data = np.array([[1.0, 2.0], [3.0, 4.0]])
+        opts = dict(title="Original", xlabel="epoch", ylabel="sample", marginleft=7)
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            for append_created in (False, True):
+                with self.subTest(update=update, append_created=append_created):
+                    win = "{}_{}".format(update, append_created)
+                    vis.heatmap(
+                        data,
+                        win=win,
+                        update=update if append_created else None,
+                        opts=dict(opts),
+                    )
+                    layout = self.get_win_data(win)["content"]["layout"]
+                    axis = 0 if update.endswith("Row") else 1
+                    extra = np.full((1, 2) if axis == 0 else (2, 1), 5.0)
+                    vis.heatmap(
+                        extra,
+                        win=win,
+                        update=update,
+                        opts=dict(title="Changed", xlabel="changed", marginleft=99),
+                    )
+                    content = self.get_win_data(win)["content"]
+                    self.assertEqual(content["layout"], layout)
+                    pieces = (
+                        (extra, data) if update.startswith("prepend") else (data, extra)
+                    )
+                    self.assertEqual(
+                        content["data"][0]["z"],
+                        np.concatenate(pieces, axis=axis).tolist(),
+                    )
+
+
+class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
+    client = TestClientCreatesWithoutPreflight.client
+
+    def traces(self, win):
+        data = self.get_win_data(win)["content"]["data"]
+        return sorted((trace["name"], trace["y"]) for trace in data)
+
+    def test_each_name_appends_to_its_own_trace(self):
+        for preflight in (True, False):
+            with self.subTest(preflight=preflight):
+                vis = self.client(preflight)
+                win = "loss_{}".format(preflight)
+                opts = dict(title="Loss", legend=["train", "val"])
+                for step in range(3):
+                    for name, sign in (("val", -1.0), ("train", 1.0)):
+                        vis.line(
+                            X=np.array([step]),
+                            Y=np.array([sign * (step + 1)]),
+                            win=win,
+                            update="append",
+                            name=name,
+                            opts=opts,
+                        )
+                self.assertEqual(
+                    self.traces(win),
+                    [("train", [1.0, 2.0, 3.0]), ("val", [-1.0, -2.0, -3.0])],
+                )
+                self.assertEqual(opts, dict(title="Loss", legend=["train", "val"]))
+                layout = self.get_win_data(win)["content"]["layout"]
+                self.assertTrue(layout.get("showlegend"))
+
+    def test_appends_to_a_plot_created_with_the_legend(self):
+        vis = self.client(True)
+        opts = dict(legend=["train", "val"])
+        vis.line(X=np.array([0]), Y=np.array([[1.0, -1.0]]), win="acc", opts=opts)
+        for step in (1, 2):
+            vis.line(
+                X=np.array([step]),
+                Y=np.array([1.0 + step]),
+                win="acc",
+                update="append",
+                name="train",
+                opts=opts,
+            )
+            vis.line(
+                X=np.array([step]),
+                Y=np.array([-1.0 - step]),
+                win="acc",
+                update="append",
+                name="val",
+                opts=opts,
+            )
+        self.assertEqual(
+            self.traces("acc"),
+            [("train", [1.0, 2.0, 3.0]), ("val", [-1.0, -2.0, -3.0])],
+        )
+
+    def test_alternating_named_appends_stay_on_the_fast_path(self):
+        vis = self.client(True)
+        sent = []
+        post = vis._handle_post
+
+        def record(url, data=None):
+            sent.append(json.loads(data))
+            return post(url, data)
+
+        vis._handle_post = record
+        opts = dict(title="Loss", legend=["train", "val"])
+        for step in range(3):
+            for name in ("train", "val"):
+                vis.line(
+                    X=np.array([step]),
+                    Y=np.array([float(step)]),
+                    win="fast",
+                    update="append",
+                    name=name,
+                    opts=opts,
+                )
+        updates = [args for args in sent if args.get("append")]
+        pane = self.get_win_data("fast")
+        for args in updates[-2:]:
+            self.assertTrue(UpdateHandler.appendable(pane, args), args["name"])
+
+    def test_a_single_entry_legend_still_renames_the_trace(self):
+        vis = self.client(True)
+        vis.line(X=np.array([0, 1]), Y=np.array([1.0, 2.0]), win="r", name="first")
+        vis.line(
+            X=np.array([2]),
+            Y=np.array([3.0]),
+            win="r",
+            update="append",
+            name="first",
+            opts=dict(legend=["renamed"]),
+        )
+        self.assertEqual(self.traces("r"), [("first", [3.0]), ("renamed", [1.0, 2.0])])
+
+    def test_a_new_plot_keeps_the_legend_entry_of_its_label(self):
+        vis = self.client(True)
+        vis.scatter(
+            X=np.array([[0.0, 1.0]]),
+            Y=np.array([2]),
+            win="s",
+            name="train",
+            opts=dict(legend=["train", "val"]),
+        )
+        self.assertEqual([name for name, _ in self.traces("s")], ["val"])
 
 
 class TestWindowOrdering(VisdomHTTPTestCase):

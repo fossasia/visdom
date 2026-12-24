@@ -10,9 +10,19 @@ We want to make contributing to this project as easy and transparent as possible
 
 ## Pull Requests
 
-We actively welcome your pull requests.
+Keep at most three PRs open at a time. Keep drafts on your fork and open a PR
+when it is ready for review. At the limit, address feedback and wait for a
+reviewed PR to merge or close before opening another.
 
-1. Fork the repo and create your branch from `master`.
+Follow the [self-review workflow](https://github.com/fossasia/visdom/blob/dev/.github/skills/pr-self-review/SKILL.md).
+Review your diff, run the relevant checks and complete the PR template. If AI
+helped create the PR, add the author attribution above automated summaries.
+Post one short comment with the reviewed commit, fixes, test results and open
+questions. If AI helped review the PR, name those tools in the final review
+attribution line. See the [contributor guide](https://github.com/fossasia/visdom/blob/dev/CONTRIBUTING.md#ai-usage-guidelines)
+for both formats. After each push, review the new diff and update the same comment.
+
+1. Fork the repo, create your branch from `dev`, and target `dev` when opening your pull request.
 2. If you've added code that should be tested, add tests.
 3. If you've changed APIs, update the documentation.
 4. If you change `js/`, commit the React-compiled version of `main.js`. For details, see "Contributing to the UI" below.

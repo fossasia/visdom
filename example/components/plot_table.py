@@ -22,3 +22,17 @@ def table(viz, env, args):
         env=env,
         opts={"title": "Leaderboard"},
     )
+
+
+def table_readonly(viz, env, args):
+    headers = ["Run", "Converged", "Early stop"]
+    rows = [
+        ["alpha", True, False],
+        ["beta", False, True],
+    ]
+    viz.table(
+        data=rows,
+        headers=headers,
+        env=env,
+        opts={"title": "Run status", "editable": False},
+    )
