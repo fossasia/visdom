@@ -2255,6 +2255,20 @@ class InternalHandler(BaseHandler):
             self.set_status(401)
             self.finish({"error": "This endpoint needs a signed request."})
 
+    def _decode_json_object(self):
+        """Decode request body as a JSON object; write 400 and return None on error."""
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except (ValueError, RecursionError):
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return None
+        if not isinstance(payload, Mapping):
+            self.set_status(400)
+            self.write({"error": "body must be a JSON object"})
+            return None
+        return payload
+
 
 class ActivityHandler(InternalHandler):
     """Reports who is connected to each workspace this instance currently holds.
@@ -2378,11 +2392,8 @@ class EvictHandler(InternalHandler):
         self._app = app
 
     def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
         slug = (payload.get("workspace_slug") or "").strip()
@@ -2422,11 +2433,8 @@ class RetireHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
         workspace_id = (str(payload.get("workspace_id") or "")).strip()
@@ -2482,11 +2490,8 @@ class DropHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
         drop = getattr(self._app, "drop_workspace", None)

@@ -86,6 +86,39 @@ class TestTheInternalPort(InternalPortCase):
             headers=internal.signed_headers(key, "POST", path, raw),
         )
 
+    def signed_post_raw(self, path, raw, key="admin-key"):
+        return self.fetch(
+            path,
+            method="POST",
+            body=raw,
+            headers=internal.signed_headers(key, "POST", path, raw),
+        )
+
+    def test_internal_post_endpoints_reject_malformed_and_non_object_json(self):
+        for path in ("/_evict", "/_retire", "/_drop"):
+            for raw in (b"{not json", b"\xff\xfe"):
+                with self.subTest(path=path, raw=raw):
+                    resp = self.signed_post_raw(path, raw)
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(json.loads(resp.body), {"error": "body must be JSON"})
+
+            with self.subTest(path=path, recursion=True):
+                with mock.patch(
+                    "tornado.escape.json_decode",
+                    side_effect=RecursionError("maximum recursion depth exceeded"),
+                ):
+                    resp = self.signed_post_raw(path, b"{}")
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(json.loads(resp.body), {"error": "body must be JSON"})
+
+            for bad_payload in ([1, 2, 3], "text", 42, None, True):
+                with self.subTest(path=path, payload=bad_payload):
+                    resp = self.signed_post(path, bad_payload, "admin-key")
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(
+                        json.loads(resp.body), {"error": "body must be a JSON object"}
+                    )
+
     def test_evicting_needs_the_admin_key(self):
         body = {"workspace_slug": "alpha"}
 
