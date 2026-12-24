@@ -5215,7 +5215,9 @@ class Visdom(object):
         is supplied. A missing explicit limit then defaults to the data bound.
         """
 
-        X = np.asarray(X)
+        # np.ma.asarray keeps a masked array's mask, which np.asarray drops, so
+        # masked values are sent as gaps and left out of the color range.
+        X = np.ma.asarray(X)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 2, (

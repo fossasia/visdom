@@ -1097,6 +1097,40 @@ def test_contour_layout_is_flat(capture_send):
     assert "scene" not in sent["payload"]["layout"]
 
 
+@pytest.mark.parametrize("method", ["surf", "contour"])
+def test_surface_masked_values_are_sent_as_gaps(capture_send, method):
+    """Regression: np.asarray() used to drop a masked array's mask, so the
+    hidden values were drawn as if they were real data."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: getattr(v, method)(X))
+    assert sent["payload"]["data"][0]["z"] == [[1.0, None], [3.0, 4.0]]
+
+
+def test_surf_masked_values_ignored_in_range(capture_send):
+    """Masked values do not leak into the default color range."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 4.0
+
+
+def test_contour_masked_values_ignored_in_missing_bound(capture_send):
+    """A bound filled in from the data skips masked values too."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: v.contour(X, opts={"xmin": 0.0}))
+    assert sent["payload"]["data"][0]["zmin"] == 0.0
+    assert sent["payload"]["data"][0]["zmax"] == 4.0
+
+
+@pytest.mark.filterwarnings("ignore:.*converting a masked element to nan")
+@pytest.mark.parametrize("method", ["surf", "contour"])
+def test_surface_fully_masked_input_is_all_gaps(capture_send, method):
+    """Input with every value masked is sent as gaps instead of raising."""
+    X = np.ma.masked_all((2, 2))
+    sent = capture_send(lambda v: getattr(v, method)(X))
+    assert sent["payload"]["data"][0]["z"] == [[None, None], [None, None]]
+
+
 # ---------------------------------------------------------------------- mesh ----
 
 
