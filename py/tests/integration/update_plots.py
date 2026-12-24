@@ -657,7 +657,11 @@ def test_client_nancolor_directional_updates(
                 win=win,
                 env="main",
                 update=direction,
-                opts={"nancolor": "gray", "columnnames": update_x, "rownames": update_y},
+                opts={
+                    "nancolor": "gray",
+                    "columnnames": update_x,
+                    "rownames": update_y,
+                },
             )
             payload = send.call_args.args[0]
             assert send.call_args.kwargs["endpoint"] == "update"
