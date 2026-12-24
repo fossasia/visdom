@@ -80,7 +80,7 @@ def close_reason(message):
 def _decode_socket_message(message):
     try:
         msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
-    except (TypeError, ValueError, UnicodeDecodeError):
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError):
         logging.warning("ignoring malformed socket message")
         return None
     if not isinstance(msg, dict):
