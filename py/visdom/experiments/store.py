@@ -537,7 +537,7 @@ class ExperimentStore:
         end = keep
         return page[offset:end], total
 
-    def _load_named(self, env_ids):
+    def get_experiments(self, env_ids):
         """Return the experiments for ``env_ids``, in the order asked for.
 
         Duplicate ids collapse to their first occurrence: a comparison is keyed
@@ -589,7 +589,7 @@ class ExperimentStore:
         ids on, which also keeps the diff honest — it always describes exactly the
         runs that were named.
         """
-        return build_comparison(self._load_named(env_ids))
+        return build_comparison(self.get_experiments(env_ids))
 
     def delete_experiment(self, env_id):
         """Drop the experiment blob from ``env_id`` (keeping the env itself).

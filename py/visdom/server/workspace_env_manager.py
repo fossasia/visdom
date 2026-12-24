@@ -315,8 +315,8 @@ class WorkspaceEnvManager:
             self._disk_scanned_at = now
             return self._disk_cache
 
-    def loaded_space(self, workspace_id):
-        """The state for a workspace only if something has already built it.
+    def loaded_space(self, workspace_id, slug=None):
+        """Return an existing workspace and refresh its slug when supplied.
 
         ``space`` creates one on demand, which is right for a request arriving
         for that workspace and wrong for a caller sweeping every workspace on
@@ -324,7 +324,10 @@ class WorkspaceEnvManager:
         been dormant, so a tidy-up would leave a file behind everywhere it went.
         """
         with self._lock:
-            return self._states.get(canonical_id(workspace_id))
+            state = self._states.get(canonical_id(workspace_id))
+            if state is not None and slug and state.slug != slug:
+                state.slug = slug
+            return state
 
     def workspace_storage(self, workspace_id):
         """A store over one workspace's directory, without building its state.
