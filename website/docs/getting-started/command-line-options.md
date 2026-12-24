@@ -23,7 +23,6 @@ The following options can be provided to the server:
 | `-save_interval` | Seconds between automatic saves of changed environments (default = 30). Set to 0 to disable the timer |
 | `-save_threshold` | Save an environment early once it has taken this many updates (default = 50), so a busy one is not left unsaved for a whole interval. Set to 0 to disable |
 | `-env_idle_seconds` | Drop a saved environment from memory once nothing has touched it for this many seconds; it is read back from disk on next use (default = 0, keep every loaded environment in memory; otherwise at least 10) |
-| `-debug` | Run the server in debug mode (enables live reload and disables compiled template caching) |
 
 ## Saving
 
