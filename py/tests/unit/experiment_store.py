@@ -1004,3 +1004,25 @@ def test_a_page_filtered_and_sorted_by_a_nested_param(nested_runs, field):
     page, total = nested_runs.search_page(field + " > 0.005", sort_by=field, limit=1)
     assert [exp.env_id for exp in page] == ["run_b"]
     assert total == 2
+
+
+def test_a_bare_path_reads_the_nested_param_before_a_dotted_name(experiments):
+    """Both params spell ``optimizer.schedule.lr``; the nested one comes first."""
+    experiments.log_experiment(
+        "run",
+        params={
+            "optimizer": {"schedule": {"lr": 0.01}},
+            "optimizer.schedule": {"lr": 0.9},
+        },
+    )
+    assert len(experiments.search("optimizer.schedule.lr = 0.01")) == 1
+    assert experiments.search("optimizer.schedule.lr = 0.9") == []
+
+
+def test_a_dict_param_with_a_dotted_name_is_reached_namespaced(experiments):
+    """``param.optimizer.schedule`` is one name, with ``lr`` inside it."""
+    for env_id, lr in (("run_a", 0.01), ("run_b", 0.1), ("run_c", 0.001)):
+        experiments.log_experiment(env_id, params={"optimizer.schedule": {"lr": lr}})
+    field = "param.optimizer.schedule.lr"
+    found = experiments.search(field + " > 0.005", sort_by=field)
+    assert [exp.env_id for exp in found] == ["run_b", "run_a"]
