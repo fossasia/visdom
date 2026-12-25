@@ -249,6 +249,38 @@ def test_load_layouts_missing_returns_empty(store):
     assert store.load_layouts() == ""
 
 
+@pytest.fixture
+def cp1252_default(monkeypatch):
+    """Make ``open`` default to cp1252 in the store, as it does on Windows."""
+
+    def windows_open(path, mode="r"):
+        return open(path, mode, encoding="cp1252")
+
+    monkeypatch.setattr(json_store_module, "open", windows_open, raising=False)
+
+
+@pytest.mark.parametrize("eid", ["\u03bb=0.1", "\u8bad\u7ec3", "run \U0001f680"])
+def test_layouts_keep_any_env_name_on_windows(store, env_path, cp1252_default, eid):
+    """The blob names every env, so one non-ASCII name must not stop a save."""
+    blob = json.dumps({eid: {"view A": {}}}, ensure_ascii=False)
+    store.save_layouts(blob)
+    assert json.loads(store.load_layouts()) == json.loads(blob)
+    with open(os.path.join(env_path, "view", "layouts.json"), "rb") as fn:
+        assert fn.read().isascii()
+
+
+@pytest.mark.parametrize("eid", ["caf\u00e9", "\u00c2\u00a3"])
+def test_load_layouts_reads_a_file_with_unescaped_names(
+    store, env_path, cp1252_default, eid
+):
+    """Files from older versions keep their names, even ones that look like UTF-8."""
+    blob = json.dumps({eid: {"view A": {}}}, ensure_ascii=False)
+    os.mkdir(os.path.join(env_path, "view"))
+    with open(os.path.join(env_path, "view", "layouts.json"), "wb") as fn:
+        fn.write(blob.encode("cp1252"))
+    assert store.load_layouts() == blob
+
+
 def test_undo_round_trip(store):
     """A saved undo stack reads back unchanged."""
     stack = [["win_0", {"id": "win_0"}], ["win_1", {"id": "win_1"}]]
@@ -545,6 +577,17 @@ def test_interrupted_undo_save_keeps_the_previous_stack(store, monkeypatch):
         store.save_undo("main", [["win_1", {"id": "win_1"}]])
 
     assert store.load_undo("main") == [["win_0", {"id": "win_0"}]]
+
+
+def test_interrupted_layout_save_keeps_the_previous_views(store, monkeypatch):
+    """The saved views get the same guarantee as the environments."""
+    store.save_layouts('{"main": {"view A": {}}}')
+
+    _fail_after(monkeypatch, prefix_bytes=4)
+    with pytest.raises(OSError):
+        store.save_layouts('{"main": {"view B": {}}}')
+
+    assert store.load_layouts() == '{"main": {"view A": {}}}'
 
 
 # -- Name collisions ---------------------------------------------------------
