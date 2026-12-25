@@ -88,7 +88,12 @@ function ViewModal(props) {
         </select>
         <button
           className="btn btn-default"
-          disabled={!connected || !selectText || layoutList.size <= 1}
+          disabled={
+            !connected ||
+            !selectText ||
+            selectText === DEFAULT_LAYOUT ||
+            layoutList.size <= 1
+          }
           onClick={() => onLayoutDelete(selectText)}
         >
           Delete
