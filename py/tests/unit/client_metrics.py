@@ -28,7 +28,7 @@ Two conventions worth knowing before editing this file:
 import datetime
 import warnings
 from decimal import Decimal
-from unittest.mock import patch
+from types import FunctionType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -346,9 +346,11 @@ def test_trapz_area_returns_a_plain_float():
 
 def test_trapz_area_falls_back_when_numpy_has_no_trapezoid():
     """Exercise the fallback whether or not NumPy provides np.trapezoid."""
-    with patch.object(np, "trapezoid", None, create=True):
-        with patch.object(np, "trapz", lambda y, x: 42.0, create=True):
-            assert _trapz_area(np.array([0.0, 1.0]), np.array([0.0, 1.0])) == 42.0
+    # Give only this call a legacy NumPy namespace, leaving other callers alone.
+    legacy_np = SimpleNamespace(trapz=lambda y, x: 42.0)
+    namespace = dict(_trapz_area.__globals__, np=legacy_np)
+    area = FunctionType(_trapz_area.__code__, namespace)
+    assert area(np.array([0.0, 1.0]), np.array([0.0, 1.0])) == 42.0
 
 
 @pytest.mark.parametrize(
