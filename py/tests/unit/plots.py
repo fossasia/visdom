@@ -1131,6 +1131,17 @@ def test_surface_fully_masked_input_is_all_gaps(capture_send, method, opts):
     assert sent["payload"]["data"][0]["z"] == [[None, None], [None, None]]
 
 
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_masked_input_with_only_nan_visible(capture_send, method, opts):
+    """A masked array whose visible values are all NaN is sent without a warning."""
+    X = np.ma.array([[np.nan, 999.0]], mask=[[False, True]])
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    nan_cell, masked_cell = sent["payload"]["data"][0]["z"][0]
+    assert np.isnan(nan_cell)
+    assert masked_cell is None
+
+
 @pytest.mark.parametrize(
     "X, z",
     [
