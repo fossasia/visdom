@@ -29,6 +29,7 @@ from components.image import (
     image_svg,
     image_slider_sync,
     image_compare_basic,
+    image_compare_mixed_formats,
     image_heatmap_basic,
 )
 from components.plot_scatter import (
@@ -117,7 +118,7 @@ from components.plot_violin import (
     plot_violin_with_points,
     plot_violin_horizontal,
 )
-from components.plot_table import html_table, table, table_readonly
+from components.plot_table import html_table, table, table_csv, table_readonly
 
 
 def wait_seconds(value):
