@@ -669,7 +669,9 @@ To enable [experiment tracking](#vissearch_experiments), pass `params={}` or add
 
 If omitted, `viz` defaults to a new `visdom.Visdom()` client. The first run uses `env`, then falls back to the client's non-`main` environment or a timestamp with a random suffix. Each later tracked `train()` on the same callback gets a fresh environment, including each hyperparameter search trial. An explicit name becomes the prefix for later runs. Use `callback.env` to find the current one.
 
-Use a fresh environment for tracking. If the environment already has a running or finished experiment, or the server cannot confirm it is free, the callback warns and continues plotting there without recording or finishing an experiment. The check does not reserve the name. Give concurrent jobs distinct names, including when replaying offline logs, which cannot check the server.
+Use a new environment for each tracked run. Online, the callback checks for saved experiments and for environments already on the server. Even an apparently empty environment can hold an experiment in memory. If the name is taken or either check fails, the callback warns and continues plotting without recording or finishing an experiment. Pass a new name to `VisdomCallback` because `Visdom(env=...)` creates its environment when it connects. Give concurrent jobs distinct names. The check does not reserve them.
+
+Offline clients skip both checks without warning. The standard `log_to_filename` log contains plot events only. If you capture and replay experiment requests, choose an environment with no experiment on the replay server for each run, even when replaying runs one after another.
 
 Only the main process logs. Each request runs synchronously on the training thread. Visdom failures produce warnings. Finishing an experiment and saving the environment are best-effort. If training raises or the finish request fails, the experiment can stay `running`. Evaluations after training update only the plots.
 

@@ -36,9 +36,11 @@ class VisdomCallback(TrainerCallback):
     Check these values for secrets before enabling tracking. Transformers
     masks arguments ending in ``_token``, but other credentials can remain.
 
-    Use a fresh env for each tracked run. If an online lookup finds a run
-    or fails, the callback warns and only plots. Subsequent tracked calls
-    to ``train()`` use separate envs, including hyperparameter search trials.
+    Use a fresh env for each tracked run. Online, the callback warns and
+    only plots if the env already exists or a lookup fails. The check does
+    not reserve the name, so give concurrent jobs distinct names. Offline
+    clients skip the check. Subsequent tracked calls to ``train()`` use
+    separate envs, including hyperparameter search trials.
     Finishing the experiment and saving the env are best-effort. If training
     raises or the finish request fails, the experiment may stay running.
 
@@ -83,25 +85,32 @@ class VisdomCallback(TrainerCallback):
         if self.viz.offline:
             return True
         try:
-            # Match the server's stored ID and ask only for the count.
-            eid = escape_eid(self.env).replace('"', r"\"")
-            reply = self.viz.search_experiments(query=f'env_id = "{eid}"', limit=0)
+            eid = escape_eid(self.env)
+            quoted = eid.replace('"', r"\"")
+            reply = self.viz.search_experiments(query=f'env_id = "{quoted}"', limit=0)
             total = reply["total"]
             if type(total) is not int or total < 0:
                 raise ValueError("invalid experiment count")
+            if total:
+                reason = "This environment already has an experiment."
+            else:
+                # Search only sees persisted runs. The server lists resident
+                # envs but cannot tell us whether they hold an untagged run.
+                envs = self.viz.get_env_list()
+                if not isinstance(envs, list) or not all(
+                    isinstance(e, str) for e in envs
+                ):
+                    raise ValueError("invalid environment list")
+                if eid not in envs:
+                    return True
+                reason = "This environment already exists and may have an experiment."
         except Exception:
-            warnings.warn(
-                "VisdomCallback failed to check for an existing experiment. "
-                "Skipping tracking for this run."
-            )
-            return False
-        if total:
-            warnings.warn(
-                "This environment already has an experiment. Skipping tracking "
-                "for this run. Choose a fresh env to track a new experiment."
-            )
-            return False
-        return True
+            reason = "VisdomCallback failed to check for an existing experiment."
+        warnings.warn(
+            f"{reason} Skipping tracking for this run. "
+            "Choose a fresh env to track a new experiment."
+        )
+        return False
 
     @staticmethod
     def _model_params(model):

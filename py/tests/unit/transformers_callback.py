@@ -45,6 +45,7 @@ def _mock_viz():
     viz.env = "main"
     viz.offline = False
     viz.search_experiments.return_value = {"total": 0}
+    viz.get_env_list.return_value = ["main"]
     viz.line.side_effect = lambda **kw: kw.get("win") or "window_" + kw["opts"]["title"]
     viz.experiment.return_value = {"env_id": "run"}
     viz.log_metrics.return_value = {"env_id": "run"}
@@ -146,6 +147,7 @@ def test_default_plots_without_collecting_config():
     args.to_sanitized_dict.assert_not_called()
     model.config.to_dict.assert_not_called()
     viz.search_experiments.assert_not_called()
+    viz.get_env_list.assert_not_called()
     viz.experiment.assert_not_called()
     viz.log_metrics.assert_not_called()
     viz.finish_experiment.assert_not_called()
@@ -180,10 +182,20 @@ def test_occupied_env_only_plots_and_next_trial_can_track(args, client_env):
     assert viz.experiment.call_args.kwargs["env"] == callback.env
 
 
-@pytest.mark.parametrize("reply", [None, "<html>error</html>", {"total": False}])
-def test_failed_lookup_skips_tracking(args, reply):
+@pytest.mark.parametrize(
+    "lookup, reply",
+    [
+        ("search_experiments", None),
+        ("search_experiments", "<html>error</html>"),
+        ("search_experiments", {"total": False}),
+        ("get_env_list", None),
+        ("get_env_list", "<html>error</html>"),
+        ("get_env_list", [None]),
+    ],
+)
+def test_failed_lookup_skips_tracking(args, lookup, reply):
     viz = _mock_viz()
-    viz.search_experiments.return_value = reply
+    getattr(viz, lookup).return_value = reply
     callback = VisdomCallback(viz, env="run", params={})
     with pytest.warns(UserWarning, match="failed to check"):
         _begin(callback, args)
@@ -200,6 +212,7 @@ def test_offline_tracking_does_not_query_server(args):
     viz.offline = True
     _begin(VisdomCallback(viz, env="offline", params={}), args)
     viz.search_experiments.assert_not_called()
+    viz.get_env_list.assert_not_called()
     viz.experiment.assert_called_once()
 
 
