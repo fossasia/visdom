@@ -850,6 +850,9 @@ monitor.stop()
 - `env`: environment to plot in (default: the client's own env)
 - `interval`: seconds between samples (default: 5)
 - `is_main_process`: set `True` or `False` to choose which process is monitored; by default only global rank 0 of a distributed job is
+- `gpu`: set `False` to leave out the GPU plots (default: `True`)
+
+**Note:** if `nvidia-ml-py` (NVIDIA) or `amdsmi` (AMD) is installed and finds a GPU, up to two more plots, `GPU usage (%)` and `GPU memory (MB)` (windows `system_gpu_util`, `system_gpu_mem`), show one line per GPU that library can read. NVIDIA is tried first, and a metric a GPU cannot report is left out. These are whole-device numbers, not the share of this script. Without the library or a device nothing extra is plotted.
 
 **Note:** the windows have fixed ids (`system_cpu`, `system_ram`), so a second run in the same env replaces them instead of adding more.
 
@@ -1384,7 +1387,8 @@ The following plot-specific `opts` are currently supported:
 This function draws a 2D histogram (density map) of paired data. It takes as
 input two `N` tensors `X` and `Y` of equal length that hold the coordinates of
 `N` points; the points are binned into a 2D grid and each cell is colored by
-the number of points that fall in it.
+the number of points that fall in it. If either coordinate is masked in a
+NumPy array, the pair is omitted.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1407,6 +1411,7 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
+Masked entries in a NumPy masked array are excluded from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1628,7 +1633,7 @@ Optional arguments:
 
 #### vis.get_env_list
 
-This function returns a list of all of the environments on the server at the time of calling. It takes no arguments.
+This function returns a list of all of the environments on the server at the time of calling. It takes no arguments. Returns `None` if the request fails or returns an invalid reply (unless `raise_exceptions=True`).
 
 
 #### vis.get_window_data
