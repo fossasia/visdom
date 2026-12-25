@@ -280,6 +280,91 @@ def loadfile(filename):
         return fileobj.read()
 
 
+# The markup _extract_svg() looks at: a comment, a CDATA section, a processing
+# instruction, a declaration such as <!DOCTYPE>, an <svg> start tag or an
+# </svg> end tag. The tag name may be followed by any whitespace (Inkscape puts
+# each attribute on its own line), by "/" or by ">".
+_SVG_MARKUP = re.compile(r"<(?:!--|!\[CDATA\[|\?|!|svg(?=[\s/>])|/svg\s*>)")
+# The rest of an <svg> start tag; quoted attribute values may contain ">".
+_SVG_START_TAG_REST = re.compile(r"[^>\"']*(?:(?:\"[^\"]*\"|'[^']*')[^>\"']*)*>")
+_SVG_SECTION_ENDS = {"<!--": "-->", "<![CDATA[": "]]>", "<?": "?>"}
+
+
+def _skip_declaration(svgstr, pos):
+    """Return the index just past the declaration (such as ``<!DOCTYPE``)
+    whose body starts at ``pos``, or -1 if it is not terminated.
+
+    The quoted strings, comments, processing instructions and ``[...]``
+    internal subset of a DOCTYPE may contain ">", so they are stepped over.
+    """
+    depth = 0
+    while pos < len(svgstr):
+        char = svgstr[pos]
+        if char in "\"'":
+            close = svgstr.find(char, pos + 1)
+            if close < 0:
+                return -1
+            pos = close + 1
+        elif svgstr.startswith(("<!--", "<?"), pos):
+            # Search past the whole opener, as "<!-->" does not close itself.
+            opener = "<!--" if svgstr.startswith("<!--", pos) else "<?"
+            end = _SVG_SECTION_ENDS[opener]
+            close = svgstr.find(end, pos + len(opener))
+            if close < 0:
+                return -1
+            pos = close + len(end)
+        elif char == ">" and depth <= 0:
+            return pos + 1
+        else:
+            depth += {"[": 1, "]": -1}.get(char, 0)
+            pos += 1
+    return -1
+
+
+def _extract_svg(svgstr):
+    """Return the root ``<svg>`` element of ``svgstr``, or None if it has none.
+
+    Comments, CDATA sections, processing instructions and declarations are
+    skipped, so ``<svg>`` text inside them is neither taken for the root nor
+    for its end. A self-closing root is returned as it is; otherwise the
+    element runs to the last ``</svg>``. The input is read in a single pass,
+    so malformed markup cannot make it slow.
+    """
+    start = end = None
+    pos = 0
+    while True:
+        match = _SVG_MARKUP.search(svgstr, pos)
+        if match is None:
+            break
+        token = match.group(0)
+        pos = match.end()
+        if token == "<svg":
+            if start is not None:
+                continue
+            tag = _SVG_START_TAG_REST.match(svgstr, pos)
+            if tag is None:
+                return None
+            if svgstr[tag.end() - 2] == "/":
+                return svgstr[match.start() : tag.end()]
+            start, pos = match.start(), tag.end()
+        elif token.startswith("</"):
+            if start is not None:
+                end = pos
+        else:
+            if token in _SVG_SECTION_ENDS:
+                close = svgstr.find(_SVG_SECTION_ENDS[token], pos)
+                if close >= 0:
+                    close += len(_SVG_SECTION_ENDS[token])
+            else:
+                close = _skip_declaration(svgstr, pos)
+            if close < 0:
+                break
+            pos = close
+    if start is None or end is None:
+        return None
+    return svgstr[start:end]
+
+
 # Anything not 'append' replaces the data, so a typo such as 'apend' would
 # silently wipe the plot. 'insert' and 'new' are kept because the examples
 # use them to add a trace.
@@ -2849,9 +2934,9 @@ class Visdom(object):
             svgstr = loadfile(svgfile).decode("utf-8")
 
         assert svgstr is not None, "should specify SVG string or filename"
-        svg = re.search("<svg .+</svg>", svgstr, re.DOTALL)
+        svg = _extract_svg(svgstr)
         assert svg is not None, "could not parse SVG string"
-        return self.text(text=svg.group(0), win=win, env=env, opts=opts)
+        return self.text(text=svg, win=win, env=env, opts=opts)
 
     def matplot(self, plot, opts=None, env=None, win=None):
         """
@@ -3784,6 +3869,7 @@ class Visdom(object):
                 raise ValueError(
                     "video tensor's channel dim should be 1 (grayscale) or 3 (bgr)"
                 )
+            assert tensor.size > 0, "video tensor must not be empty"
             bytestr, mimetype = self._encode(tensor, opts["fps"])
 
         flags = " ".join([k for k in ("autoplay", "loop") if opts[k]])
@@ -5136,7 +5222,8 @@ class Visdom(object):
         This function draws a 2D histogram (density map) of paired data. It
         takes two `N` tensors `X` and `Y` of equal length that hold the
         coordinates of `N` points; the points are binned into a 2D grid and
-        each cell is colored by the number of points that fall in it.
+        each cell is colored by the number of points that fall in it. If
+        either coordinate is masked in a NumPy array, the pair is omitted.
 
         The following plot-specific `opts` are supported:
 
@@ -5150,10 +5237,17 @@ class Visdom(object):
                            `'probability density'`
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+        # Convert matrix-backed data to ndarrays so squeeze can remove an axis.
+        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
+        Y = np.ma.array(np.asarray(Y), mask=np.ma.getmask(Y), copy=False)
+        X = np.atleast_1d(X.squeeze())
+        Y = np.atleast_1d(Y.squeeze())
         assert X.ndim == 1 and Y.ndim == 1, "X and Y should be one-dimensional"
         assert len(X) == len(Y), "X and Y should have the same length"
+
+        if np.ma.is_masked(X) or np.ma.is_masked(Y):
+            valid = ~(np.ma.getmaskarray(X) | np.ma.getmaskarray(Y))
+            X, Y = X[valid], Y[valid]
 
         opts = {} if opts is None else opts
         opts["colormap"] = opts.get("colormap", "Viridis")

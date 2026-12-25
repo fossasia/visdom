@@ -1178,9 +1178,17 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
-        for wid in env.get("jsons", {}).keys():
+        wids = list(env.get("jsons", {}).keys())
+        if ix == 0:
+            # A title can be on several panes of the first env, but only the
+            # pane name2Wid picked for it seeds the merged pane. Visit those
+            # first, so the env's other panes with the title merge into a pane
+            # that is already seeded, as a later env's panes do.
+            wids.sort(key=lambda w: w + "_compare" not in seed_wids)
+        for wid in wids:
             win = env["jsons"][wid]
             ptype = win.get("type", None)
             if ptype not in ["plot", "image"]:
@@ -1194,6 +1202,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 continue
 
             destWid = name2Wid[title]
+            is_seed = ix == 0 and destWid == wid + "_compare"
             destWidJson = res["jsons"][destWid]
             if "content" not in destWidJson:
                 continue  # nothing in the base env to merge into
@@ -1208,7 +1217,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             # envId is the enumeration of the selected environments (not the
             # long environment id string), to make combined plot lines readable.
             if ptype == "image":
-                if ix == 0 and destWid not in seen_dest_wids:
+                if is_seed and destWid not in seen_dest_wids:
                     if not isinstance(destWidJson["content"], dict):
                         # Bail before marking the pane initialised, so a later
                         # env cannot treat a base we never converted to a list
@@ -1230,7 +1239,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 else:
                     if destWid not in seen_dest_wids:
                         continue  # base image never initialised; skip
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     next_img = copy_json_data(win["content"])
                     caption = next_img.get("caption")
                     next_img["caption"] = "{}_{}".format(
@@ -1245,7 +1256,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     continue  # Skip windows with no usable data
                 if not all(_is_named_trace(trace) for trace in base_data):
                     continue  # Skip windows with unnamed data
-                if ix == 0:
+                if is_seed:
                     destWidJson["has_compare"] = False
                     # Plotly treats layout as optional, so a stored plot can
                     # legitimately carry none. Give the merged pane one rather
@@ -1274,7 +1285,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                         continue
                     if not all(_is_named_trace(trace) for trace in incoming_data):
                         continue  # not the right format for this plot
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     for data in incoming_data:
                         data = copy_json_data(data)
                         data["name"] = "{}_{}".format(eidNums[eid], data["name"])

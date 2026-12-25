@@ -1387,7 +1387,8 @@ The following plot-specific `opts` are currently supported:
 This function draws a 2D histogram (density map) of paired data. It takes as
 input two `N` tensors `X` and `Y` of equal length that hold the coordinates of
 `N` points; the points are binned into a 2D grid and each cell is colored by
-the number of points that fall in it.
+the number of points that fall in it. If either coordinate is masked in a
+NumPy array, the pair is omitted.
 
 The following plot-specific `opts` are currently supported:
 

@@ -591,5 +591,8 @@ class ExperimentStore:
         if experiment is None:
             return False
         del env[METADATA_KEY]
-        self.datastore.save_env(env_id, env)
+        if self.persist is None:
+            self.datastore.save_env(env_id, env)
+        else:
+            self.persist(env_id, env)
         return True
