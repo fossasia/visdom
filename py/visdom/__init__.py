@@ -1231,6 +1231,12 @@ def _json_legend_label(label):
 
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
+    # Boolean addition acts like OR, and float16 can round adjacent heights
+    # before they are averaged. Widen only the affected integration inputs.
+    if np.asarray(y).dtype.type in (np.bool_, np.float16):
+        y = np.asarray(y, dtype=np.float64)
+    if np.asarray(x).dtype.type in (np.bool_, np.float16):
+        x = np.asarray(x, dtype=np.float64)
     trapezoid = getattr(np, "trapezoid", None)
     if trapezoid is not None:
         return float(trapezoid(y, x))
