@@ -30,8 +30,9 @@ import pytest
 
 from visdom.server.defaults import MAX_SOCKET_WAIT
 from visdom.server.handlers.socket_handlers import SocketWrapper, VisSocketWrapper
+from visdom.utils.server_utils import broadcast_tags, notify
 
-from testutils import socket_double
+from testutils import open_sub, socket_double
 from testutils.http import VisdomHTTPTestCase
 
 pytestmark = pytest.mark.integration
@@ -339,6 +340,44 @@ class TestPollingCommandParity(PollingTestCase):
         self.assertEqual(len(self.query(first)), 1)
         self.assertEqual(len(self.query(second)), 1)
 
+    def test_viewer_closing_during_write_does_not_abort_the_post(self):
+        first, second, other = self.sub_sid(), self.sub_sid(), self.sub_sid()
+        slow = self._app.subs[first]
+        self._app.subs[second].eid = ["main", "other"]
+        self._app.subs[other].eid = "main-copy"
+        self.query(second)
+        self.query(other)
+
+        # Model a queue limit closing the socket synchronously on enqueue.
+        with mock.patch.object(
+            slow, "write_message", side_effect=lambda msg: slow.close()
+        ):
+            win = self.create_text_window(win="loss", content="latest")
+
+        self.assertEqual(win, "loss")
+        self.assertNotIn(first, self._app.subs)
+        self.assertEqual([m["content"] for m in self.query(second)], ["latest"])
+        self.assertEqual(self.query(other), [])
+
+    def test_source_closing_during_write_does_not_interrupt_forwarding(self):
+        win = self.create_text_window()
+        first, second = self.source_sid(), self.source_sid()
+        sid = self.sub_sid()
+        self.query(second, route="/vis_socket_wrap")
+        slow = self._app.sources[first]
+
+        with mock.patch.object(
+            slow, "write_message", side_effect=lambda msg: slow.close()
+        ):
+            resp = self.send(sid, {"cmd": "close", "eid": "main", "data": win})
+
+        self.assertTrue(json.loads(resp.body)["success"])
+        self.assertNotIn(first, self._app.sources)
+        events = self.query(second, route="/vis_socket_wrap")
+        self.assertEqual(
+            [(e["event_type"], e["target"]) for e in events], [("close", win)]
+        )
+
     def test_an_env_update_reaches_every_polling_subscriber_identically(self):
         """``broadcast_envs`` encodes once and hands the same string to each.
 
@@ -371,6 +410,79 @@ class TestPollingCommandParity(PollingTestCase):
         self.assertEqual(self.query(second), expected)
 
 
+class TestPollingQueueLimit(PollingTestCase):
+    app_kwargs = {"max_poll_queue_bytes": 2048}
+
+    def test_slow_viewer_closes_while_active_viewer_keeps_receiving(self):
+        slow, active = self.sub_sid(), self.sub_sid()
+        self.query(slow)
+        self.query(active)
+        stalled = self._app.subs[slow]
+        for step in range(8):
+            content = str(step) + "x" * 600
+            self.assertEqual(
+                self.create_text_window(win="live", content=content), "live"
+            )
+            self.assertEqual([m["content"] for m in self.query(active)], [content])
+            self.assertLessEqual(stalled.queued_bytes, 2048)
+
+        self.assertNotIn(slow, self._app.subs)
+        self.assertFalse(stalled.messages)
+        self.assertEqual(stalled.queued_bytes, 0)
+        result = json.loads(self.poll("/socket_wrap", slow, "query").body)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["reason"], "closed")
+        fresh = self.sub_sid()
+        self.post_json("/env/main", {"sid": fresh})
+        panes = [m for m in self.query(fresh) if m["command"] == "window"]
+        self.assertEqual([m["content"] for m in panes], [content])
+
+    def test_source_queue_closes_on_one_oversized_echo(self):
+        sid = self.source_sid()
+        self.query(sid, "/vis_socket_wrap")
+        self.send(sid, {"cmd": "echo", "data": "x" * 2049}, "/vis_socket_wrap")
+        self.assertNotIn(sid, self._app.sources)
+        result = json.loads(self.poll("/vis_socket_wrap", sid, "query").body)
+        self.assertEqual(result["reason"], "closed")
+
+    def test_overflow_during_environment_load_does_not_resurrect_the_queue(self):
+        for path, loader in [
+            ("/env/main", "warm_env"),
+            ("/compare/main+main", "ensure_env_present"),
+        ]:
+            with self.subTest(path=path):
+                sid = self.sub_sid()
+                viewer = self._app.subs[sid]
+
+                async def overflow(*args):
+                    viewer.write_message("x" * 2049)
+                    return 0
+
+                with mock.patch(
+                    "visdom.server.handlers.web_handlers." + loader, overflow
+                ):
+                    response = self.post_json(path, {"sid": sid})
+
+                self.assertEqual(response.code, 200)
+                self.assertNotIn(sid, self._app.subs)
+                self.assertFalse(viewer.messages)
+
+    def test_workspace_inherits_queue_limit(self):
+        space = self._app.workspace_env_manager.space("example")
+        self.assertEqual(space.max_poll_queue_bytes, 2048)
+
+
+class TestPollingHandshakeOverflow(PollingTestCase):
+    app_kwargs = {"max_poll_queue_messages": 1}
+
+    def test_handshake_overflow_does_not_return_a_dead_session(self):
+        result = json.loads(self.fetch("/socket_wrap").body)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["reason"], "closed")
+        self.assertNotIn("sid", result)
+        self.assertFalse(self._app.subs)
+
+
 class TestPollingUnderReadonly(PollingTestCase):
     app_kwargs = {"use_frontend_client_polling": True, "readonly": True}
 
@@ -387,6 +499,26 @@ class TestPollingUnderReadonly(PollingTestCase):
 
         self.assertTrue(json.loads(resp.body)["success"])
         self.assertIn("expt", self._app.state)
+
+
+@pytest.mark.parametrize("command", ["tags_update", "notification"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_closing_during_a_write_preserves_other_recipients(app, command, explicit):
+    slow, active, other = open_sub(app), open_sub(app), open_sub(app)
+    active.get_messages()
+    other.get_messages()
+    targets = (s for s in app.subs.values() if s is not other) if explicit else None
+    with mock.patch.object(slow, "write_message", side_effect=lambda msg: slow.close()):
+        if command == "tags_update":
+            broadcast_tags(app, "main", {"run": "1"}, target_subs=targets)
+        else:
+            notify(app, "saved", target_subs=targets)
+
+    assert slow.sid not in app.subs
+    assert [json.loads(m)["command"] for m in active.get_messages()] == [command]
+    assert [json.loads(m)["command"] for m in other.get_messages()] == (
+        [] if explicit else [command]
+    )
 
 
 # -- The idle reaper ---------------------------------------------------------
@@ -465,12 +597,7 @@ def test_a_query_postpones_the_reaper(app):
 
 
 def test_the_queue_holds_everything_written_between_polls(app):
-    """Nothing bounds ``messages``; a client that stops polling accumulates.
-
-    Pinned down as current behaviour. The reaper above is what keeps it from
-    growing forever, so the two belong together: drop the reaper and this deque
-    is an unbounded leak per abandoned client.
-    """
+    """With both queue limits off, the reaper is the only bound."""
     sub = socket_double(SocketWrapper, app)
     for n in range(200):
         sub.write_message(json.dumps({"n": n}))
