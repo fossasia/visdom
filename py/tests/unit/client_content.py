@@ -509,6 +509,36 @@ def test_table_preserves_dict_lookup_with_numpy_date_headers(capture_send):
 
 
 @pytest.mark.parametrize("method", ["table", "html_table"])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        np.array(["2026-01-01T00:00:00.000000001"], dtype="datetime64[ns]"),
+        np.array([123456789], dtype="timedelta64[ns]"),
+    ],
+    ids=["datetime64_ns", "timedelta64_ns"],
+)
+def test_tables_preserve_dict_lookup_with_ns_temporal_headers(
+    capture_send, method, headers
+):
+    sent = capture_send(
+        lambda v: getattr(v, method)(
+            [{headers.tolist()[0]: "kept"}],
+            headers=headers,
+        )
+    )
+    expected_header = str(headers[0])
+    if method == "table":
+        assert block(sent)["content"] == {
+            "headers": [expected_header],
+            "rows": [["kept"]],
+        }
+    else:
+        html = block(sent)["content"]
+        assert f"<th>{expected_header}</th>" in html
+        assert "<td>kept</td>" in html
+
+
+@pytest.mark.parametrize("method", ["table", "html_table"])
 def test_tables_preserve_legacy_numpy_temporal_display(capture_send, method):
     nat_array = np.array([["NaT", "2026-01-01T12:30:00"]], dtype="datetime64[s]")
     nat_ns = np.array([["NaT"]], dtype="datetime64[ns]")

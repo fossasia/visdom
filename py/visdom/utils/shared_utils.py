@@ -118,16 +118,39 @@ def _coerce_image_slider_index(index):
     )
 
 
-def _is_torch_tensor(value):
+def _resolve_torch_types():
+    """Return the torch tensor types to unwrap, without importing torch.
+
+    ``import torch`` at module scope cost every ``import visdom`` well over a
+    second, to build an isinstance tuple. It is not needed: a caller cannot be
+    holding a tensor unless they imported torch themselves, so torch being
+    absent from ``sys.modules`` is proof there is nothing here to unwrap. When
+    it is present this is three attribute reads, not an import.
+
+    The types are read fresh every call rather than cached. A cache would have
+    to be invalidated whenever torch rebinds them -- a reload keeps the same
+    module object, and a torch caught mid-import has no ``nn`` yet but grows
+    one moments later -- and a stale entry there is silent: tensors would stop
+    being converted and reach the server as unserialisable objects. Rereading
+    costs a dict lookup per plotted argument, which is what the old
+    module-scope list cost to iterate.
+
+    Each type is resolved on its own. A partially initialised torch -- an
+    ``import visdom`` from inside torch's own import, or a stub standing in
+    for it -- can have ``Tensor`` without ``nn`` yet, and dropping the type it
+    does have would pass a real tensor through unconverted, to reach the
+    server as an object it cannot serialise.
+    """
     torch = sys.modules.get("torch")
     if torch is None:
-        return False
+        return ()
     nn = getattr(torch, "nn", None)
-    kinds = tuple(
-        kind
-        for kind in (getattr(torch, "Tensor", None), getattr(nn, "Parameter", None))
-        if isinstance(kind, type)
-    )
+    kinds = (getattr(torch, "Tensor", None), getattr(nn, "Parameter", None))
+    return tuple(kind for kind in kinds if isinstance(kind, type))
+
+
+def _is_torch_tensor(value):
+    kinds = _resolve_torch_types()
     return bool(kinds) and isinstance(value, kinds)
 
 
@@ -168,7 +191,7 @@ def _temporal_header_keys(arr):
             keys_per_header.append((None,))
             continue
         candidates = []
-        if native_h is not None and type(native_h) is not int:
+        if native_h is not None:
             candidates.append(native_h)
         candidates.append(str(raw_h))
         candidates.append(raw_h)
