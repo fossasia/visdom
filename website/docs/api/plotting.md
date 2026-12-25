@@ -373,7 +373,7 @@ vis.quiver(X=U, Y=V, opts=dict(title='Quiver Plot'))
 vis.mesh(X, Y=None, win=None, env=None, opts=None)
 ```
 
-This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`.
+This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two vertices; without `Y`, the vertices outline one filled polygon.
 
 **Supported opts:**
 
