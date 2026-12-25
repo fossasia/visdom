@@ -200,7 +200,7 @@ def test_malformed_newline_terminated_record_raises_on_append(tmp_path):
         handle.write("{not-valid-json\n")
     original = open(path, "rb").read()
 
-    # read() and count() still stop at the malformed line.
+    # Reads skip the malformed record without modifying the file.
     assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": 1.0}]
     assert store.count("main", "loss") == 1
 
@@ -208,6 +208,28 @@ def test_malformed_newline_terminated_record_raises_on_append(tmp_path):
     with pytest.raises(ValueError, match="Malformed"):
         store.append("main", "loss", "train", [1], [2.0])
     assert open(path, "rb").read() == original
+
+
+@pytest.mark.parametrize("ending", ["\n", ""])
+def test_malformed_middle_line_does_not_hide_later_points(tmp_path, ending):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = store._window_path("main", "loss")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write('{not-valid-json\n{"t":"train","x":2,"y":3.0}' + ending)
+
+    expected = [
+        {"trace": "train", "x": 0, "y": 1.0},
+        {"trace": "train", "x": 2, "y": 3.0},
+    ]
+    assert store.read("main", "loss") == expected
+    assert store.count("main", "loss") == 2
+
+    assert store.append("main", "loss", "train", [3], [4.0]) == 1
+    expected.append({"trace": "train", "x": 3, "y": 4.0})
+    assert store.count("main", "loss", trace_name="train") == 3
+    assert store.read("main", "loss") == expected
+    assert store.read("main", "loss", offset=1, limit=2) == expected[1:]
 
 
 def test_incomplete_only_line_truncates_to_empty(tmp_path):
