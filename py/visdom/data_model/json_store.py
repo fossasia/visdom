@@ -20,6 +20,7 @@ import time
 from visdom.data_model.base import (
     CORRUPT_JSON,
     DataStore,
+    EnvSaveError,
     read_json_file,
     UNREADABLE_JSON,
 )
@@ -258,7 +259,10 @@ class JSONStore(DataStore):
 
     def save_env(self, eid, env_data):
         """Persist a single environment; return ``True`` if written, else ``False``."""
-        return bool(self.save_envs({eid: env_data}, [eid]))
+        try:
+            return bool(self.save_envs({eid: env_data}, [eid]))
+        except EnvSaveError as error:
+            raise error.failed[eid] from None
 
     def save_envs(self, state, eids):
         """Persist the named subset of ``state``; return the ids actually written.
@@ -271,11 +275,20 @@ class JSONStore(DataStore):
             return []
         os.makedirs(os.path.abspath(self.env_path), exist_ok=True)
         written = []
+        failed = {}
         for eid in eids:
             if eid not in state:
                 continue
-            if self.serialize_env(eid, state[eid]):
+            try:
+                saved = self.serialize_env(eid, state[eid])
+            except Exception as error:
+                logging.exception("Could not save environment %r", eid)
+                failed[eid] = error
+                continue
+            if saved:
                 written.append(eid)
+        if failed:
+            raise EnvSaveError(written, failed) from next(iter(failed.values()))
         return written
 
     def _atomic_write(self, path, payload):
