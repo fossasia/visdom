@@ -1,0 +1,197 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0
+ * https://www.apache.org/licenses/LICENSE-2.0
+ */
+
+import './ScalarHistory.css';
+
+import { History } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import ReactModal from 'react-modal';
+
+import serverPath from '../api/serverPath';
+import { MODAL_STYLE } from '../settings';
+
+const PAGE_SIZE = 1000;
+
+async function readPage(eid, win, offset, signal) {
+  const response = await fetch(serverPath() + 'win_data', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ eid, win, history: { offset, limit: PAGE_SIZE } }),
+    signal,
+  });
+  if (!response.ok) throw new Error('History unavailable');
+  const page = await response.json();
+  if (
+    page?.offset !== offset ||
+    typeof page.has_more !== 'boolean' ||
+    !Array.isArray(page.points) ||
+    page.points.length > PAGE_SIZE ||
+    !page.points.every((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y))
+  ) {
+    throw new Error('Invalid history page');
+  }
+  return page;
+}
+
+// Keep Plotly's mutable data and layout separate from the live pane. Only the
+// coordinates are archived, so live marker arrays and edits do not apply here.
+function HistoryPlot({ points, mode }) {
+  const graph = useRef(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const node = graph.current;
+    const trace = {
+      type: 'scatter',
+      mode: points.length === 1 ? 'markers' : mode,
+      x: points.map((p) => p.x),
+      y: points.map((p) => p.y),
+    };
+    Plotly.newPlot(
+      node,
+      [trace],
+      { margin: { t: 15, r: 25, b: 45, l: 60 } },
+      { displayModeBar: false, responsive: true }
+    ).catch(() => setFailed(true));
+    return () => Plotly.purge(node);
+  }, [points, mode]);
+
+  return failed ? (
+    <p role="alert">Could not draw this page.</p>
+  ) : (
+    <div
+      ref={graph}
+      role="img"
+      aria-label={
+        `Archived plot of ${points.length} points ` +
+        `from x ${points[0].x} to ${points[points.length - 1].x}`
+      }
+      style={{ height: '100%', width: '100%' }}
+    />
+  );
+}
+
+function HistoryDialog({ eid, win, title, mode, onClose }) {
+  const dialog = useRef(null);
+  const [request, setRequest] = useState({ offset: 0 });
+  const [page, setPage] = useState(null);
+  const [failed, setFailed] = useState(false);
+  const { offset } = request;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    let active = true;
+    readPage(eid, win, offset, controller.signal)
+      .then((result) => {
+        if (active) setPage(result);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      })
+      .finally(() => clearTimeout(timeout));
+    return () => {
+      active = false;
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [eid, win, request]);
+
+  const load = (offset) => {
+    // The clicked control disappears or becomes disabled while loading.
+    // Keep focus in the dialog so Escape and Tab continue to work.
+    dialog.current.focus();
+    setFailed(false);
+    setPage(null);
+    setRequest({ offset });
+  };
+  const count = page?.points.length;
+  return (
+    <ReactModal
+      isOpen
+      appElement={document.getElementById('app')}
+      contentRef={(node) => {
+        dialog.current = node;
+      }}
+      contentLabel="Plot history"
+      onRequestClose={onClose}
+      style={{
+        overlay: { zIndex: 1050 },
+        content: {
+          ...MODAL_STYLE.content,
+          width: 'min(840px, 94vw)',
+          maxHeight: '94vh',
+        },
+      }}
+    >
+      <div className="scalar-history-row">
+        <h2>Plot history · {title || win}</h2>
+        <button className="btn btn-primary btn-sm" onClick={onClose}>
+          Back to live
+        </button>
+      </div>
+      <div className="scalar-history-chart">
+        {failed ? (
+          <div role="alert">
+            Could not load the archived points.{' '}
+            <button
+              className="btn btn-default btn-sm"
+              onClick={() => load(offset)}
+            >
+              Retry
+            </button>
+          </div>
+        ) : page ? (
+          count ? (
+            <HistoryPlot points={page.points} mode={mode} />
+          ) : (
+            <p role="status">No archived points on this page.</p>
+          )
+        ) : (
+          <p role="status">Loading history…</p>
+        )}
+      </div>
+      <div className="scalar-history-row">
+        <button
+          className="btn btn-default btn-sm"
+          disabled={offset === 0 || (!page && !failed)}
+          onClick={() => load(offset - PAGE_SIZE)}
+        >
+          Previous
+        </button>
+        <span role="status">
+          {count === 1 && `Point ${offset + 1}`}
+          {count > 1 && `Points ${offset + 1}–${offset + count}`}
+        </span>
+        <button
+          className="btn btn-default btn-sm"
+          disabled={!page?.has_more}
+          onClick={() => load(offset + PAGE_SIZE)}
+        >
+          Next
+        </button>
+      </div>
+    </ReactModal>
+  );
+}
+
+export default function ScalarHistory(props) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        className="pull-right"
+        title="View plot history"
+        aria-label="View plot history"
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
+      >
+        <History size={12} aria-hidden="true" />
+      </button>
+      {open && <HistoryDialog {...props} onClose={() => setOpen(false)} />}
+    </>
+  );
+}

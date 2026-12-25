@@ -1,0 +1,130 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0
+ * https://www.apache.org/licenses/LICENSE-2.0
+ */
+
+const { test, expect } = require('@playwright/test');
+
+const trace = (x) => ({
+  type: 'scatter',
+  mode: 'lines',
+  name: 'training',
+  x,
+  y: x.map((n) => n * 2),
+});
+
+async function createPlot(request, eid, x, archived = true) {
+  const response = await request.post('/events', {
+    data: {
+      eid,
+      win: 'loss',
+      layout: {},
+      opts: { title: 'Loss', archive_history: archived, max_points: 2 },
+      data: [trace(x)],
+    },
+  });
+  expect(await response.text()).toBe('loss');
+}
+
+const openButton = (page) =>
+  page.getByRole('button', { name: 'View plot history' });
+const historyDialog = (page) =>
+  page.getByRole('dialog', { name: 'Plot history' });
+const livePlot = (page) => page.locator('.layout .js-plotly-plot');
+const xs = (locator) => locator.evaluate((el) => el.data?.[0]?.x);
+
+test('pages through archived points while the live trace advances', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-pages-' + Date.now();
+  const x = Array.from({ length: 1001 }, (_, i) => i);
+  await createPlot(request, eid, x);
+  await page.goto('/env/' + eid);
+  await expect.poll(() => xs(livePlot(page))).toEqual([999, 1000]);
+  await openButton(page).click();
+
+  const dialog = historyDialog(page);
+  const previous = dialog.getByRole('button', { name: 'Previous' });
+  const next = dialog.getByRole('button', { name: 'Next' });
+  const archive = dialog.locator('.js-plotly-plot');
+  await expect(previous).toBeDisabled();
+  await expect.poll(() => xs(archive)).toEqual(x.slice(0, 1000));
+  await next.click();
+  await expect(dialog).toContainText('Point 1001');
+  await expect.poll(() => xs(archive)).toEqual([1000]);
+  await expect(next).toBeDisabled();
+  await previous.click();
+  await expect(dialog).toContainText('Points 1–1000');
+
+  const response = await request.post('/update', {
+    data: { eid, win: 'loss', append: true, data: [trace([1001])] },
+  });
+  expect(response.ok()).toBeTruthy();
+  await expect.poll(() => xs(livePlot(page))).toEqual([1000, 1001]);
+  expect(await xs(archive)).toEqual(x.slice(0, 1000));
+  await dialog.getByRole('button', { name: 'Back to live' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(openButton(page)).toBeFocused();
+  expect(await xs(livePlot(page))).toEqual([1000, 1001]);
+});
+
+test('retries a failed page and dismisses history with Escape', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-retry-' + Date.now();
+  await createPlot(request, eid, [1, 2, 3]);
+  await page.goto('/env/' + eid);
+  await page.route('**/win_data', (route) => route.fulfill({ status: 503 }), {
+    times: 1,
+  });
+  await openButton(page).click();
+  const dialog = historyDialog(page);
+  await expect(dialog.getByRole('alert')).toContainText('Could not load');
+  await dialog.getByRole('button', { name: 'Retry' }).click();
+  await expect(dialog).toContainText('Points 1–3');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
+test('replacing the run discards an in-flight history request', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-replace-' + Date.now();
+  await createPlot(request, eid, [1, 2, 3]);
+  await page.goto('/env/' + eid);
+  const intercepted = new Promise((resolve) => {
+    page.route('**/win_data', resolve, { times: 1 });
+  });
+  await openButton(page).click();
+  const stale = await intercepted;
+  await expect(historyDialog(page)).toContainText('Loading history');
+  await createPlot(request, eid, [4, 5, 6]);
+  await expect(historyDialog(page)).toHaveCount(0);
+  await openButton(page).click();
+  const graph = historyDialog(page).locator('.js-plotly-plot');
+  await expect.poll(() => xs(graph)).toEqual([4, 5, 6]);
+  await stale.fulfill({
+    json: { offset: 0, points: [{ x: 1, y: 2 }], has_more: false },
+  });
+  expect(await xs(graph)).toEqual([4, 5, 6]);
+});
+
+test('ordinary rolling windows and comparisons have no history button', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-plain-' + Date.now();
+  const other = eid + '-other';
+  await createPlot(request, eid, [1, 2, 3], false);
+  await page.goto('/env/' + eid);
+  await expect(livePlot(page)).toBeVisible();
+  await expect(openButton(page)).toHaveCount(0);
+
+  await createPlot(request, other, [3, 4, 5]);
+  await page.goto('/compare/' + other + '+' + eid);
+  await expect(livePlot(page).first()).toBeVisible();
+  await expect(openButton(page)).toHaveCount(0);
+});

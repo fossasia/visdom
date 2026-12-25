@@ -1657,6 +1657,11 @@ creating a line or scatter plot. The live plot and saved window retain the
 latest `max_points` samples. The server keeps all initial and appended
 coordinates in a separate file on disk, so disk usage grows with the run.
 
+To browse earlier points, open a single environment and choose **View plot
+history** in the plot's title bar. **Previous** and **Next** move through
+1,000 points at a time, starting with the oldest. The live plot keeps
+updating underneath. Choose **Back to live** or press Escape to return.
+
 Use one 2D trace with finite numeric coordinates. Append to the same trace
 without changing its name. Replotting the window starts a new history.
 Closing a pane preserves its archive for undo. The server keeps the files
