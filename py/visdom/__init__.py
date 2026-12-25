@@ -24,6 +24,7 @@ import json
 import hashlib
 import ipaddress
 
+import datetime
 import math
 import re
 import base64
@@ -1162,9 +1163,34 @@ def _column_legend_opts(opts):
         return {}
     legend = opts.get("legend")
     if isndarray(legend):
-        legend = [_json_legend_label(label) for label in legend.tolist()]
-        opts = dict(opts, legend=legend)
+        opts = dict(opts, legend=_label_list(legend))
     return opts
+
+
+def _list_name_opts(opts):
+    """Return ``opts`` with ndarray ``rownames`` and ``columnnames`` as lists.
+
+    The caller's dict is copied, not changed, when something is converted.
+    Names are one per row or column, so an array of any shape is read flat.
+    """
+    if opts is None:
+        return {}
+    names = {
+        key: _label_list(opts[key])
+        for key in ("rownames", "columnnames")
+        if isndarray(opts.get(key))
+    }
+    return dict(opts, **names) if names else opts
+
+
+def _label_list(labels):
+    """Return an ndarray of labels as a flat list of values JSON can carry.
+
+    The elements are read one by one rather than through ``tolist()``, which
+    turns a nanosecond ``datetime64`` into a bare integer. ``flat`` is used as
+    ``ravel()`` leaves an ``np.matrix`` two-dimensional.
+    """
+    return [_json_legend_label(label) for label in labels.flat]
 
 
 def _json_legend_label(label):
@@ -1172,8 +1198,21 @@ def _json_legend_label(label):
 
     ``item()`` hands back a NumPy scalar for extended precision types, so
     those go through ``float``/``complex`` instead. One too large for a
-    double is kept as its text rather than collapsing to infinity.
+    double is kept as its text rather than collapsing to infinity. Dates and
+    times become ISO 8601 text, which Plotly reads as dates. A masked entry
+    is missing, so it is sent as ``null``, as ``tolist()`` would give it. A
+    record of a structured masked array goes through its own ``tolist()``,
+    which gives its masked fields as ``null`` too, where ``item()`` would give
+    their hidden values.
     """
+    if label is np.ma.masked:
+        return None
+    if isinstance(label, np.ma.mvoid):
+        return label.tolist()
+    if isinstance(label, (np.datetime64, np.timedelta64, datetime.timedelta)):
+        return str(label)
+    if isinstance(label, (datetime.date, datetime.time)):
+        return label.isoformat()
     if isinstance(label, bytes):
         return label.decode("utf-8", errors="replace")
     if isinstance(label, np.generic):
@@ -1192,6 +1231,12 @@ def _json_legend_label(label):
 
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
+    # Boolean addition acts like OR, and float16 can round adjacent heights
+    # before they are averaged. Widen only the affected integration inputs.
+    if np.asarray(y).dtype.type in (np.bool_, np.float16):
+        y = np.asarray(y, dtype=np.float64)
+    if np.asarray(x).dtype.type in (np.bool_, np.float16):
+        x = np.asarray(x, dtype=np.float64)
     trapezoid = getattr(np, "trapezoid", None)
     if trapezoid is not None:
         return float(trapezoid(y, x))
@@ -2190,6 +2235,8 @@ class Visdom(object):
 
         A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`,
         `tag.owner`) when it is ambiguous; metrics compare on their latest value.
+        Quote a name that is not a plain identifier, such as one with a space or
+        a slash: `"Train Loss" < 0.5`, `"metric.val/loss" < 0.5`.
         `query=None` returns everything. Results are sorted by `sort_by` (any of
         those same names, newest-created first by default) and paged with
         `limit`/`offset`.
@@ -2473,36 +2520,67 @@ class Visdom(object):
             quiet=True,
         )
 
+    def _parse_json_reply(self, response, expected_type, item_type=None):
+        """Parse and validate JSON; return None on bad replies unless raise_exceptions."""
+        if not self.raise_exceptions and not isinstance(
+            response, (str, bytes, bytearray)
+        ):
+            return None
+        try:
+            parsed = json.loads(response)
+        except (ValueError, RecursionError):
+            if self.raise_exceptions:
+                raise
+            return None
+
+        if not isinstance(parsed, expected_type):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} response, got {}".format(
+                        expected_type.__name__, type(parsed).__name__
+                    )
+                )
+            return None
+        if item_type is not None and not all(
+            isinstance(item, item_type) for item in parsed
+        ):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} of {} items".format(
+                        expected_type.__name__, item_type.__name__
+                    )
+                )
+            return None
+        return parsed
+
     def get_env_list(self):
         """
         This function returns a list of all of the env names that are currently
-        in the server.
+        in the server, or None if the request fails or returns an invalid reply
+        (when raise_exceptions is not True).
         """
         if self.offline:
             return list(self.env_list)
-        else:
-            # `default_eid=False` matters here: `/env_state` answers with one
-            # env's windows when it is given an `eid`, and with the env list
-            # only when it is not.
-            return json.loads(
-                self._send({}, endpoint="env_state", quiet=True, default_eid=False)
-            )
+        # `default_eid=False` matters here: `/env_state` answers with one
+        # env's windows when it is given an `eid`, and with the env list
+        # only when it is not.
+        response = self._send({}, endpoint="env_state", quiet=True, default_eid=False)
+        return self._parse_json_reply(response, list, item_type=str)
 
     def get_env_state(self, env):
         """
         This function returns the state of a specific environment,
         containing all window data as a dict of {window_id: window_json}.
 
-        Returns None if the environment does not exist.
+        Returns None if the environment does not exist, or if the request fails
+        or returns an invalid reply (when raise_exceptions is not True).
         """
         assert isinstance(env, str), "env should be a string"
         if self.offline:
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
-        if response is False:
-            return None
-        parsed = json.loads(response)
-        if isinstance(parsed, dict) and "error" in parsed:
+        parsed = self._parse_json_reply(response, dict)
+        if parsed is None or "error" in parsed:
             return None
         return parsed
 
@@ -2896,16 +2974,15 @@ class Visdom(object):
             # If opts title is not added, the title is not added to the top right of the window.
             # We add the paramater to opts manually if it exists.
             opts = dict()
-            if "title" in figure_dict["layout"]:
-                title_prop = figure_dict["layout"]["title"]
-
-                # The title is now officially under a 'text' subproperty. Previously, the property
-                # itself could also directly reference the title.
-                # Although this latter behavior is now deprecated, we support both possibilities.
-                # Docs reference: https://plot.ly/python/reference/#layout-title-text
-                opts["title"] = (
-                    title_prop["text"] if "text" in title_prop else title_prop
-                )
+            # _normalize_title_strings has already turned a bare string title
+            # into {"text": ...}. Only that text names the pane; a title that
+            # just sets styling (title_x, title_font, ...), or anything else,
+            # leaves the pane title unset.
+            # Docs reference: https://plot.ly/python/reference/#layout-title-text
+            title_prop = figure_dict["layout"].get("title")
+            if isinstance(title_prop, dict) and title_prop.get("text") is not None:
+                opts["title"] = title_prop["text"]
+                _title2str(opts)
             if "width" in figure_dict["layout"]:
                 opts["width"] = figure_dict["layout"]["width"]
             if "height" in figure_dict["layout"]:
@@ -3896,7 +3973,7 @@ class Visdom(object):
         - `opts.markercolor`      : marker color (`np.array`; default = `None`)
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
-        - `opts.textlabels`       : text label for each point (`list`: default = `None`)
+        - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
         - `opts.legend`           : `list` or `tuple` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
@@ -3999,7 +4076,16 @@ class Visdom(object):
 
         L = opts.get("textlabels")
         if L is not None:
-            L = np.ravel(L)
+            if isndarray(L):
+                # ``opts`` is sent along with the traces, so it needs a list too.
+                opts["textlabels"] = _label_list(L)
+                # An object array keeps each label as it is. ``np.ravel`` would
+                # settle on one dtype, making text of the 1 in ``[1, "a"]`` and
+                # rounding large ``uint64`` values.
+                L = np.empty(len(opts["textlabels"]), dtype=object)
+                L[:] = opts["textlabels"]
+            else:
+                L = np.ravel(L)
             assert len(L) == X.shape[0], "textlabels and X should have same shape"
 
         _title2str(opts)
@@ -4626,8 +4712,8 @@ class Visdom(object):
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
-        - `opts.columnnames`: `list` containing x-axis labels
-        - `opts.rownames`: `list` containing y-axis labels
+        - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+        - `opts.rownames`: `list` or `ndarray` containing y-axis labels
         - `opts.nancolor`: if not None, color for plotting nan
                            (`string`; default = `None`)
         """
@@ -4658,7 +4744,7 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = {} if opts is None else opts
+        opts = _list_name_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -4912,11 +4998,11 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
 
-            - `opts.rownames`: `list` containing x-axis labels
+            - `opts.rownames`: `list` or `ndarray` containing x-axis labels
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = _column_legend_opts(opts)
+        opts = _list_name_opts(_column_legend_opts(opts))
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
