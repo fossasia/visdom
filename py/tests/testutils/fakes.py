@@ -86,7 +86,9 @@ class FakeHandler:
         max_plot_history=4,
     ):
         self.state = {} if state is None else state
-        self.storage = JSONStore(env_path) if storage is None else storage
+        self.storage = (
+            JSONStore(env_path, readonly=readonly) if storage is None else storage
+        )
         self.subs = {} if subs is None else subs
         self.sources = {} if sources is None else sources
         self.readonly = readonly

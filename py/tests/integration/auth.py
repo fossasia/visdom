@@ -496,18 +496,16 @@ class TestReadonlyRejectsWrites(VisdomHTTPTestCase):
         self.assertIn("expt", self._app.state)
 
     def test_saving_is_refused(self):
-        """The pane held in memory never reaches the env file on disk.
+        """The pane held in memory never reaches the disk.
 
-        ``main.json`` itself exists either way — ``load_state`` writes it at
-        startup, before any request has been served — so the assertion is on
-        its contents.
+        A readonly server writes no env file at all, not even ``main.json`` at
+        startup.
         """
         self._seed()
 
         self._assert_403("/save", {"data": ["main"]})
 
-        with open(os.path.join(self.env_path, "main.json")) as env_file:
-            self.assertEqual(json.load(env_file)["jsons"], {})
+        self.assertFalse(os.path.exists(os.path.join(self.env_path, "main.json")))
 
     def test_forking_is_refused(self):
         self._assert_403("/fork_env", {"prev_eid": "main", "eid": "copy"})

@@ -171,7 +171,10 @@ class TestTagsEndpointReadonly(VisdomHTTPTestCase):
     app_kwargs = {"readonly": True}
 
     def test_reads_are_allowed_but_writes_are_rejected(self):
-        ExperimentStore(self._app.storage).update_tags("main", {"dataset": "cifar10"})
+        # The server's own store is readonly, so seed the file with another one.
+        ExperimentStore(JSONStore(self.env_path)).update_tags(
+            "main", {"dataset": "cifar10"}
+        )
 
         response = self.fetch("/experiments/tags?eid=main")
         self.assertEqual(response.code, 200)

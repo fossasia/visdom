@@ -77,3 +77,10 @@ class TestCorruptEnvFilesReadonlyEager(DamagedEnvFile, VisdomHTTPTestCase):
 
     def test_loading_at_startup_leaves_a_corrupt_file_alone(self):
         self.assert_left_alone()
+
+    def test_saving_at_shutdown_writes_nothing(self):
+        """The env was loaded empty, so a save would replace the file."""
+        self.assertIn("run", self._app.state)
+        self._app.shutdown_storage()
+        self.assert_left_alone()
+        self.assertEqual(os.listdir(self.env_path), ["run.json"])

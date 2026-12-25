@@ -147,8 +147,8 @@ class JSONStore(DataStore):
         ``meta_cache_bytes`` caps the metadata cache (see :meth:`_read_meta`);
         it is a constructor argument rather than only a module constant so a
         test can set a budget small enough to evict in a handful of reads.
-        ``readonly`` is the server's ``-readonly`` flag: reads then leave a
-        damaged env file where it is.
+        ``readonly`` is the server's ``-readonly`` flag: saves then write
+        nothing, and reads leave a damaged env file where it is.
         """
         self.env_path = env_path
         self.readonly = readonly
@@ -277,7 +277,7 @@ class JSONStore(DataStore):
         filename, so a crafted id cannot write outside ``env_path``. The real
         (unsanitised) ids are returned, matching how callers refer to them.
         """
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return []
         os.makedirs(os.path.abspath(self.env_path), exist_ok=True)
         written = []
@@ -735,7 +735,7 @@ class JSONStore(DataStore):
 
     def save_layouts(self, layouts):
         """Write the saved-views layout string; no-op when persistence is off."""
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return
         layout_path = self._layout_path()
         ensure_dir_exists(os.path.dirname(layout_path))
@@ -781,7 +781,7 @@ class JSONStore(DataStore):
 
     def save_undo(self, eid, stack):
         """Atomically persist ``eid``'s undo stack; no-op when persistence is off."""
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return
         undo_dir, plain, hashed = self._undo_paths(eid)
         os.makedirs(undo_dir, exist_ok=True)
