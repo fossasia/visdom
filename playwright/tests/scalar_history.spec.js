@@ -41,6 +41,7 @@ test('pages through archived points while the live trace advances', async ({
   const x = Array.from({ length: 1001 }, (_, i) => i);
   await createPlot(request, eid, x);
   await page.goto('/env/' + eid);
+  await livePlot(page).waitFor();
   await expect.poll(() => xs(livePlot(page))).toEqual([999, 1000]);
   await openButton(page).click();
 
@@ -110,6 +111,30 @@ test('replacing the run discards an in-flight history request', async ({
     json: { offset: 0, points: [{ x: 1, y: 2 }], has_more: false },
   });
   expect(await xs(graph)).toEqual([4, 5, 6]);
+});
+
+test('text-only traces have visible and labelled archived coordinates', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-labels-' + Date.now();
+  const response = await request.post('/events', {
+    data: {
+      eid,
+      win: 'labels',
+      layout: {},
+      opts: { archive_history: true, max_points: 2 },
+      data: [{ ...trace([1, 2, 3]), mode: 'text', text: ['a', 'b', 'c'] }],
+    },
+  });
+  expect(await response.text()).toBe('labels');
+  await page.goto('/env/' + eid);
+  await openButton(page).click();
+  const dialog = historyDialog(page);
+  await expect(dialog.locator('.scatterlayer .point')).toHaveCount(3);
+  await expect(
+    dialog.getByRole('img', { name: /from \(1, 2\) to \(3, 6\)/ })
+  ).toBeVisible();
 });
 
 test('ordinary rolling windows and comparisons have no history button', async ({

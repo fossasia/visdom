@@ -41,12 +41,19 @@ async function readPage(eid, win, offset, signal) {
 function HistoryPlot({ points, mode }) {
   const graph = useRef(null);
   const [failed, setFailed] = useState(false);
+  const first = points[0];
+  const last = points[points.length - 1];
 
   useEffect(() => {
     const node = graph.current;
     const trace = {
       type: 'scatter',
-      mode: points.length === 1 ? 'markers' : mode,
+      // Text labels are not archived. Show the coordinates as markers
+      // when the live trace would otherwise draw nothing.
+      mode:
+        points.length === 1 || mode === 'text' || mode === 'none'
+          ? 'markers'
+          : mode,
       x: points.map((p) => p.x),
       y: points.map((p) => p.y),
     };
@@ -66,8 +73,10 @@ function HistoryPlot({ points, mode }) {
       ref={graph}
       role="img"
       aria-label={
-        `Archived plot of ${points.length} points ` +
-        `from x ${points[0].x} to ${points[points.length - 1].x}`
+        points.length === 1
+          ? `Archived point (${first.x}, ${first.y})`
+          : `Archived plot of ${points.length} points ` +
+            `from (${first.x}, ${first.y}) to (${last.x}, ${last.y})`
       }
       style={{ height: '100%', width: '100%' }}
     />
