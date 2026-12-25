@@ -195,6 +195,46 @@ def test_line_inf_y_passes_through(capture_send):
     assert np.isinf(y_vals[2])
 
 
+MASKED_LINE = np.ma.array([3.0, 777.0, 5.0], mask=[False, True, False])
+
+
+@pytest.mark.parametrize(
+    "Y, kwargs",
+    [
+        (MASKED_LINE, {}),
+        (MASKED_LINE, {"X": [1, 2, 3], "win": "w", "update": "append"}),
+        (np.ma.array(np.matrix([[3.0], [777.0], [5.0]]), mask=[[0], [1], [0]]), {}),
+    ],
+    ids=["create", "append", "matrix"],
+)
+def test_line_masked_y_is_sent_as_a_gap(capture_send, Y, kwargs):
+    """A masked value breaks the line, as NaN does, instead of being drawn."""
+    sent = capture_send(lambda v: v.line(Y, **kwargs))
+    assert sent["payload"]["data"][0]["y"] == [3.0, None, 5.0]
+
+
+def test_line_masked_value_hides_only_its_own_line(capture_send):
+    """In a 2D Y, a masked value leaves the other lines complete."""
+    Y = np.ma.array([[3.0, 1.0], [777.0, 2.0]], mask=[[0, 0], [1, 0]])
+    sent = capture_send(lambda v: v.line(Y, X=[10.0, 20.0]))
+    first, second = sent["payload"]["data"]
+    assert (first["x"], first["y"]) == ([10.0, 20.0], [3.0, None])
+    assert (second["x"], second["y"]) == ([10.0, 20.0], [1.0, 2.0])
+
+
+@pytest.mark.parametrize("axis", ["X", "Z"])
+def test_line_masked_x_and_z_are_sent_as_gaps(capture_send, axis):
+    """A mask on X or Z is kept when only that input is masked."""
+    sent = capture_send(lambda v: v.line([1, 2, 3], **{axis: MASKED_LINE}))
+    assert sent["payload"]["data"][0][axis.lower()] == [3.0, None, 5.0]
+
+
+def test_line_fully_masked_y_is_all_gaps(capture_send):
+    """A line with every value masked is sent as gaps only."""
+    sent = capture_send(lambda v: v.line(np.ma.masked_all(3)))
+    assert sent["payload"]["data"][0]["y"] == [None, None, None]
+
+
 # ------------------------------------------------------------------- scatter ----
 
 
