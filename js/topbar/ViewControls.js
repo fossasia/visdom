@@ -7,7 +7,14 @@
  *
  */
 
-import { Download, FolderOpen, LayoutGrid, Undo2, Upload } from 'lucide-react';
+import {
+  Download,
+  FolderOpen,
+  GitCompareArrows,
+  LayoutGrid,
+  Undo2,
+  Upload,
+} from 'lucide-react';
 import React, { useContext, useEffect, useRef, useState } from 'react';
 
 import ApiContext from '../api/ApiContext';
@@ -26,6 +33,7 @@ function ViewControls(props) {
     onUndoButton,
     canUndo,
     onExportHtml,
+    onComparePlotsButton,
   } = props;
 
   const fileInputRef = useRef(null);
@@ -232,6 +240,15 @@ function ViewControls(props) {
           aria-label="Export as HTML"
         >
           <Download size={14} />
+        </button>
+        <button
+          title="Compare Plots"
+          className="btn btn-default btn-sm"
+          disabled={!(connected && envIDs.length === 1 && !readonly)}
+          onClick={onComparePlotsButton}
+          aria-label="Compare Plots"
+        >
+          <GitCompareArrows size={14} />
         </button>
       </div>
     </span>

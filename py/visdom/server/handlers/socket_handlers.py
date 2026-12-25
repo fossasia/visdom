@@ -26,6 +26,7 @@ from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandl
 from visdom.server.workspace_manager import WorkspaceAuthError
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
+    build_compare_plot_content,
     check_auth,
     broadcast_envs,
     send_to_sources,
@@ -35,6 +36,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     escape_eid,
     hold_envs,
+    parse_compare_sources,
     push_deleted_off_loop,
     pop_deleted_off_loop,
     broadcast_undo_state,
@@ -713,6 +715,128 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             broadcast_msg["eid"] = eid
             broadcast(self, json.dumps(broadcast_msg, cls=NanSafeEncoder), eid)
             self.mark_dirty(eid)
+
+        elif cmd in ("create_compare_pane", "update_compare_pane"):
+            await self._handle_compare_pane_cmd(cmd, msg)
+
+    async def _handle_compare_pane_cmd(self, cmd, msg):
+        """Create or update a persisted ``compare_plot`` pane inside one env."""
+        raw_eid = msg.get("eid")
+        if not isinstance(raw_eid, str) or not raw_eid.strip():
+            logging.warning(f"{cmd}: invalid eid {raw_eid!r}, dropping event")
+            return
+        eid = escape_eid(raw_eid)
+        if eid not in self.state:
+            logging.warning(f"{cmd}: env {eid!r} not found, dropping event")
+            return
+
+        is_update = cmd == "update_compare_pane"
+        win = msg.get("win")
+        if is_update and (not isinstance(win, str) or not win.strip()):
+            logging.warning(f"{cmd}: invalid win {win!r}, dropping event")
+            return
+
+        title = msg.get("title")
+        if title is not None and not isinstance(title, str):
+            logging.warning(
+                f"{cmd}: expected str title, got {type(title).__name__!r}, dropping event"
+            )
+            return
+
+        sources = parse_compare_sources(
+            msg.get("sources"), exclude_win=win if is_update else None
+        )
+        if sources is None:
+            logging.warning(f"{cmd}: invalid or empty sources, dropping event")
+            return
+
+        environment = await ensure_env_loaded(self, eid)
+        if environment is None or self.state.get(eid) is not environment:
+            return
+        env = environment["jsons"]
+
+        if is_update:
+            p = env.get(win)
+            if not isinstance(p, dict) or p.get("type") != "compare_plot":
+                logging.warning(
+                    f"{cmd}: compare pane {win!r} not found in env {eid!r}, dropping event"
+                )
+                return
+            existing_layout = (
+                p["content"].get("layout")
+                if isinstance(p.get("content"), dict)
+                else None
+            )
+            content, resolved_sources, resolved_title = build_compare_plot_content(
+                env, sources, title, existing_layout=existing_layout
+            )
+            if not resolved_sources:
+                notify(
+                    self,
+                    "Selected plot traces are no longer available.",
+                    type="warning",
+                    target_subs=[self],
+                )
+                return
+            p["title"] = resolved_title
+            p["sources"] = resolved_sources
+            p["content"] = content
+            p["version"] = p.get("version", 1) + 1
+            p["contentID"] = get_rand_id()
+            patch = [
+                {"op": "add", "path": "/title", "value": p["title"]},
+                {"op": "add", "path": "/sources", "value": p["sources"]},
+                {"op": "add", "path": "/content", "value": p["content"]},
+                {"op": "add", "path": "/contentID", "value": p["contentID"]},
+                {"op": "add", "path": "/version", "value": p["version"]},
+            ]
+            broadcast_packet = {
+                "command": "window_update",
+                "win": win,
+                "eid": eid,
+                "content": patch,
+                "version": p["version"],
+            }
+            broadcast(self, json.dumps(broadcast_packet, cls=NanSafeEncoder), eid)
+            self.mark_dirty(eid)
+            return
+
+        content, resolved_sources, resolved_title = build_compare_plot_content(
+            env, sources, title
+        )
+        if not resolved_sources:
+            notify(
+                self,
+                "Selected plot traces are no longer available.",
+                type="warning",
+                target_subs=[self],
+            )
+            return
+
+        win_id = get_new_window_id()
+        while win_id in env:
+            win_id = get_new_window_id()
+        max_i = max((w.get("i", -1) for w in env.values()), default=-1)
+        p = {
+            "command": "window",
+            "version": 1,
+            "id": win_id,
+            "i": max_i + 1,
+            "title": resolved_title,
+            "inflate": True,
+            "width": None,
+            "height": None,
+            "contentID": get_rand_id(),
+            "comment": "",
+            "type": "compare_plot",
+            "sources": resolved_sources,
+            "content": content,
+        }
+        env[win_id] = p
+        broadcast_msg = dict(p)
+        broadcast_msg["eid"] = eid
+        broadcast(self, json.dumps(broadcast_msg, cls=NanSafeEncoder), eid)
+        self.mark_dirty(eid)
 
 
 class AnySocketWrapper(AnySocketHandlerOrWrapper):

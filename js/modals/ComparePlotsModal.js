@@ -1,0 +1,250 @@
+/**
+ * Copyright 2017-present, The Visdom Authors
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ *
+ */
+
+import './ComparePlotsModal.css';
+
+import React, { useContext, useEffect, useMemo, useState } from 'react';
+import ReactModal from 'react-modal';
+
+import ApiContext from '../api/ApiContext';
+import { getComparablePlots } from '../panes/utils/comparePlots';
+import { MODAL_STYLE } from '../settings';
+
+const COMPARE_MODAL_STYLE = {
+  ...MODAL_STYLE,
+  content: {
+    ...MODAL_STYLE.content,
+    maxHeight: 'calc(100vh - 40px)',
+    overflowY: 'auto',
+    width: 'min(640px, calc(100vw - 40px))',
+  },
+};
+
+const sourceKey = (win, traceIdx) => `${win}::${traceIdx}`;
+
+function ComparePlotsModal({
+  show,
+  panes,
+  editingPane,
+  onModalClose,
+  onSubmit,
+}) {
+  const { connected, sessionInfo } = useContext(ApiContext);
+  const canWrite = connected && !sessionInfo?.readonly;
+  const isEditing = Boolean(editingPane);
+
+  const [title, setTitle] = useState('');
+  const [filterText, setFilterText] = useState('');
+  const [selectedKeys, setSelectedKeys] = useState([]);
+
+  const plotGroups = useMemo(
+    () => (show ? getComparablePlots(panes) : []),
+    [show, panes]
+  );
+
+  useEffect(() => {
+    if (!show) return;
+    setFilterText('');
+    if (editingPane) {
+      setTitle(editingPane.title || '');
+      const initial = Array.isArray(editingPane.sources)
+        ? editingPane.sources.map((src) => sourceKey(src.win, src.traceIdx))
+        : [];
+      setSelectedKeys(initial);
+    } else {
+      setTitle('');
+      setSelectedKeys([]);
+    }
+  }, [show, editingPane]);
+
+  const selectedSet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+
+  const filteredGroups = useMemo(() => {
+    const query = filterText.trim().toLowerCase();
+    if (!query) return plotGroups;
+    return plotGroups
+      .map((group) => {
+        if (group.title.toLowerCase().includes(query)) {
+          return group;
+        }
+        const matchingTraces = group.traces.filter((t) =>
+          t.name.toLowerCase().includes(query)
+        );
+        return matchingTraces.length > 0
+          ? { ...group, traces: matchingTraces }
+          : null;
+      })
+      .filter(Boolean);
+  }, [plotGroups, filterText]);
+
+  const toggleTrace = (win, traceIdx) => {
+    const key = sourceKey(win, traceIdx);
+    setSelectedKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const toggleGroup = (group) => {
+    const groupKeys = group.traces.map((t) => sourceKey(t.win, t.traceIdx));
+    const allSelected = groupKeys.every((k) => selectedSet.has(k));
+    setSelectedKeys((prev) => {
+      if (allSelected) {
+        const removeSet = new Set(groupKeys);
+        return prev.filter((k) => !removeSet.has(k));
+      }
+      const next = new Set(prev);
+      groupKeys.forEach((k) => next.add(k));
+      return Array.from(next);
+    });
+  };
+
+  const orderedSelectedSources = useMemo(() => {
+    const available = [];
+    const seen = new Set();
+    plotGroups.forEach((group) => {
+      group.traces.forEach((trace) => {
+        const key = sourceKey(trace.win, trace.traceIdx);
+        if (selectedSet.has(key) && !seen.has(key)) {
+          seen.add(key);
+          available.push({ win: trace.win, traceIdx: trace.traceIdx });
+        }
+      });
+    });
+    return available;
+  }, [plotGroups, selectedSet]);
+
+  const canSubmit = canWrite && orderedSelectedSources.length >= 2;
+
+  const handleConfirm = () => {
+    if (!canSubmit) return;
+    onSubmit({
+      win: editingPane ? editingPane.id : null,
+      title: title.trim() || null,
+      sources: orderedSelectedSources,
+    });
+    onModalClose();
+  };
+
+  return (
+    <ReactModal
+      isOpen={show}
+      onRequestClose={onModalClose}
+      contentLabel="Compare Plots Modal"
+      ariaHideApp={false}
+      style={COMPARE_MODAL_STYLE}
+    >
+      <span className="visdom-title">
+        {isEditing ? 'Edit Compared Plots' : 'Compare Plots'}
+      </span>
+
+      <div className="compare-modal-field">
+        <label htmlFor="compare-pane-title">Chart title (optional)</label>
+        <input
+          id="compare-pane-title"
+          aria-label="Compare plot title"
+          className="form-control"
+          type="text"
+          placeholder="Auto-generated from selected plots"
+          value={title}
+          onChange={(ev) => setTitle(ev.target.value)}
+        />
+      </div>
+
+      <div className="compare-modal-field">
+        <label htmlFor="compare-pane-filter">Select traces to compare</label>
+        <input
+          id="compare-pane-filter"
+          aria-label="Filter plot traces"
+          className="form-control"
+          type="text"
+          placeholder="Filter plots or traces..."
+          value={filterText}
+          onChange={(ev) => setFilterText(ev.target.value)}
+        />
+      </div>
+
+      <div className="compare-modal-list">
+        {filteredGroups.length === 0 ? (
+          <div className="compare-modal-empty">
+            {plotGroups.length === 0
+              ? 'No plot panes with traces found in this environment.'
+              : 'No plots match your filter.'}
+          </div>
+        ) : (
+          filteredGroups.map((group) => {
+            const allGroupSelected = group.traces.every((t) =>
+              selectedSet.has(sourceKey(t.win, t.traceIdx))
+            );
+            return (
+              <div key={group.win} className="compare-modal-group">
+                <div className="compare-modal-group-header">
+                  <span>{group.title}</span>
+                  {group.traces.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn btn-link btn-xs"
+                      onClick={() => toggleGroup(group)}
+                    >
+                      {allGroupSelected ? 'Deselect all' : 'Select all'}
+                    </button>
+                  )}
+                </div>
+                {group.traces.map((trace) => {
+                  const key = sourceKey(trace.win, trace.traceIdx);
+                  return (
+                    <label key={key} className="compare-modal-trace">
+                      <input
+                        type="checkbox"
+                        checked={selectedSet.has(key)}
+                        onChange={() => toggleTrace(trace.win, trace.traceIdx)}
+                      />
+                      <span>{trace.name}</span>
+                      <span className="compare-modal-trace-type">
+                        ({trace.type})
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <div className="compare-modal-footer">
+        <span className="compare-modal-hint">
+          {orderedSelectedSources.length < 2
+            ? `Select at least 2 traces (${
+                orderedSelectedSources.length
+              } selected)`
+            : `${orderedSelectedSources.length} traces selected`}
+        </span>
+        <div className="compare-modal-actions">
+          <button
+            type="button"
+            className="btn btn-default"
+            onClick={onModalClose}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!canSubmit}
+            onClick={handleConfirm}
+          >
+            {isEditing ? 'Update Compare Pane' : 'Create Compare Pane'}
+          </button>
+        </div>
+      </div>
+    </ReactModal>
+  );
+}
+
+export default ComparePlotsModal;

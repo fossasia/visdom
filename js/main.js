@@ -16,6 +16,7 @@ import 'rc-slider/assets/index.css';
 import 'rc-tree-select/assets/index.less';
 
 import React, {
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -33,9 +34,11 @@ import { useResizeDetector } from 'react-resize-detector';
 import ApiContext from './api/ApiContext';
 import ApiProvider from './api/ApiProvider';
 import EventSystem from './EventSystem';
+import ComparePlotsModal from './modals/ComparePlotsModal';
 import EnvModal from './modals/EnvModal';
 import ViewModal from './modals/ViewModal';
 import TextPane from './panes/TextPane';
+import { resolveComparePane } from './panes/utils/comparePlots';
 import {
   DEFAULT_LAYOUT,
   MARGIN,
@@ -104,6 +107,7 @@ const PaneWrapper = React.memo(
     envID,
     onClose,
     onFocus,
+    onEditCompare,
     isFocused,
     defaultWidth,
     defaultHeight,
@@ -124,6 +128,7 @@ const PaneWrapper = React.memo(
           envID={envID}
           onClose={onClose}
           onFocus={onFocus}
+          onEditCompare={onEditCompare}
           isFocused={isFocused}
           w={panelayout.w}
           h={panelayout.h}
@@ -144,6 +149,7 @@ const PaneWrapper = React.memo(
     )
       return false;
     else if (props.envID !== nextProps.envID) return false;
+    else if (props.onEditCompare !== nextProps.onEditCompare) return false;
     else if (props.isFocused !== nextProps.isFocused) return false;
     else if (props.defaultWidth !== nextProps.defaultWidth) return false;
     else if (props.defaultHeight !== nextProps.defaultHeight) return false;
@@ -168,6 +174,8 @@ const App = () => {
     sendPaneClose,
     sendUndo,
     sendPaneLayoutUpdate,
+    sendCreateComparePane,
+    sendUpdateComparePane,
     sessionInfo,
     toggleOnlineState,
   } = useContext(ApiContext);
@@ -195,6 +203,10 @@ const App = () => {
   // user-changeable
   const [showEnvModal, setShowEnvModal] = useState(false);
   const [showViewModal, setShowViewModal] = useState(false);
+  const [compareModalState, setCompareModalState] = useState({
+    show: false,
+    editingPane: null,
+  });
   const [focusedPaneID, setFocusedPaneID] = useState(null);
   const [selection, setSelection] = useState({
     envIDs: use_envs,
@@ -214,6 +226,7 @@ const App = () => {
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
+  const resolvedCompareCache = useRef(new Map());
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
@@ -1029,6 +1042,66 @@ const App = () => {
     if (mounted.current) relayout();
   };
 
+  const openCreateCompareModal = useCallback(() => {
+    setCompareModalState({ show: true, editingPane: null });
+  }, []);
+
+  const openEditCompareModal = useCallback((pane) => {
+    setCompareModalState({ show: true, editingPane: pane });
+  }, []);
+
+  const closeCompareModal = useCallback(() => {
+    setCompareModalState({ show: false, editingPane: null });
+  }, []);
+
+  const handleCompareSubmit = useCallback(
+    ({ win, title, sources }) => {
+      const activeEnv = latestRef.current.selection.envIDs[0];
+      if (!activeEnv) return;
+      if (win) {
+        sendUpdateComparePane(activeEnv, win, title, sources);
+      } else {
+        sendCreateComparePane(activeEnv, title, sources);
+      }
+    },
+    [sendCreateComparePane, sendUpdateComparePane]
+  );
+
+  const resolvedPanes = useMemo(() => {
+    const cache = resolvedCompareCache.current;
+    const nextCache = new Map();
+    const result = {};
+
+    Object.keys(storeData.panes).forEach((id) => {
+      const rawPane = storeData.panes[id];
+      if (!rawPane || rawPane.type !== 'compare_plot') {
+        result[id] = rawPane;
+        return;
+      }
+      const sources = Array.isArray(rawPane.sources) ? rawPane.sources : [];
+      const sourceRefs = sources.map((src) =>
+        src && typeof src.win === 'string'
+          ? storeData.panes[src.win]
+          : undefined
+      );
+      const cached = cache.get(id);
+      const cacheValid =
+        cached &&
+        cached.rawPane === rawPane &&
+        cached.sourceRefs.length === sourceRefs.length &&
+        cached.sourceRefs.every((ref, idx) => ref === sourceRefs[idx]);
+
+      const resolvedPane = cacheValid
+        ? cached.resolvedPane
+        : resolveComparePane(rawPane, storeData.panes);
+      nextCache.set(id, { rawPane, sourceRefs, resolvedPane });
+      result[id] = resolvedPane;
+    });
+
+    resolvedCompareCache.current = nextCache;
+    return result;
+  }, [storeData.panes]);
+
   let panes = useMemo(() => {
     let layoutById = new Map();
     for (let i = 0; i < storeData.layout.length; i++) {
@@ -1038,8 +1111,8 @@ const App = () => {
 
     let filter = getValidFilter(filterString);
 
-    return Object.keys(storeData.panes).map((id) => {
-      let pane = storeData.panes[id];
+    return Object.keys(resolvedPanes).map((id) => {
+      let pane = resolvedPanes[id];
 
       try {
         let Comp = PANES[pane.type];
@@ -1065,6 +1138,11 @@ const App = () => {
               envID={selection.envIDs[0]}
               onClose={closePane}
               onFocus={focusPane}
+              onEditCompare={
+                selection.envIDs.length === 1 && pane.type === 'compare_plot'
+                  ? openEditCompareModal
+                  : undefined
+              }
               isFocused={pane.id === focusedPaneID}
               defaultWidth={_width}
               defaultHeight={_height}
@@ -1094,7 +1172,7 @@ const App = () => {
       }
     });
   }, [
-    storeData.panes,
+    resolvedPanes,
     storeData.layout,
     filterString,
     focusedPaneID,
@@ -1137,7 +1215,7 @@ const App = () => {
 
     const paneData = {};
     sortedIds.forEach((id) => {
-      const pane = storeData.panes[id];
+      const pane = resolvedPanes[id];
       const li = layoutMap.get(id);
       if (!li) return;
       paneData[id] = {
@@ -1188,6 +1266,14 @@ const App = () => {
       onLayoutSave={onLayoutSave.bind(this)}
       show={showViewModal}
     />,
+    <ComparePlotsModal
+      key="ComparePlotsModal"
+      show={compareModalState.show}
+      panes={storeData.panes}
+      editingPane={compareModalState.editingPane}
+      onModalClose={closeCompareModal}
+      onSubmit={handleCompareSubmit}
+    />,
   ];
 
   let envControls = (
@@ -1231,6 +1317,7 @@ const App = () => {
       onUndoButton={() => sendUndo(selection.envIDs[0])}
       onEnvSelect={onEnvSelect}
       onExportHtml={exportCurrentEnvToHtml}
+      onComparePlotsButton={openCreateCompareModal}
     />
   );
   let filterControl = (

@@ -550,6 +550,13 @@ class UpdateHandler(BaseHandler):
                 p.get("id"),
             )
             return p
+        if p["type"] == "compare_plot":
+            logging.warning(
+                "update(): ignoring /update call on win %r, which is a "
+                "'compare_plot' pane",
+                p.get("id"),
+            )
+            return p
 
         pdata = p["content"]["data"]
 

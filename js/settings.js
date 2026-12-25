@@ -1,3 +1,4 @@
+import ComparePane from './panes/ComparePane';
 import EmbeddingsPane from './panes/EmbeddingsPane';
 import HParamsPane from './panes/HParamsPane';
 import ImageComparePane from './panes/ImageComparePane';
@@ -16,6 +17,7 @@ const PANES = {
   image: ImagePane,
   image_history: ImagePane,
   image_compare: ImageComparePane,
+  compare_plot: ComparePane,
   plot: PlotPane,
   plot_history: PlotPane,
   text: TextPane,
@@ -29,6 +31,7 @@ const PANE_SIZE = {
   image: [20, 20],
   image_history: [20, 20],
   image_compare: [40, 20],
+  compare_plot: [30, 24],
   plot: [30, 24],
   plot_history: [30, 24],
   text: [20, 20],

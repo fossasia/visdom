@@ -394,6 +394,31 @@ const ApiProvider = ({ children }) => {
     });
   };
 
+  const sendCreateComparePane = (envID, title, sources) => {
+    if (!envID || sessionInfo.readonly) {
+      return;
+    }
+    sendSocketMessage({
+      cmd: 'create_compare_pane',
+      eid: envID,
+      title: title,
+      sources: sources,
+    });
+  };
+
+  const sendUpdateComparePane = (envID, win, title, sources) => {
+    if (!envID || !win || sessionInfo.readonly) {
+      return;
+    }
+    sendSocketMessage({
+      cmd: 'update_compare_pane',
+      eid: envID,
+      win: win,
+      title: title,
+      sources: sources,
+    });
+  };
+
   // Save layout lists to the server
   const sendLayoutsSave = (layoutLists) => {
     // pushes layouts to the server
@@ -457,8 +482,10 @@ const ApiProvider = ({ children }) => {
         sendPlotLayoutUpdate,
         sendPaneMessage,
         sendSaveAll,
+        sendCreateComparePane,
         sendTableEdit,
         sendUndo,
+        sendUpdateComparePane,
         sessionInfo,
         setConnected,
         toggleOnlineState,

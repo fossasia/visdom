@@ -1,0 +1,297 @@
+/**
+ * Copyright 2017-present, The Visdom Authors
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ *
+ */
+
+const { spawnSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { test, expect } = require('@playwright/test');
+const { getPythonExecutable } = require('../support/helpers');
+
+const setupPlotsScript = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(
+    X=np.array([0.0, 1.0, 2.0]),
+    Y=np.array([1.0, 0.5, 0.25]),
+    win='metric1',
+    opts=dict(title='Metric 1', legend=['train_loss']),
+)
+viz.line(
+    X=np.array([0.0, 1.0, 2.0]),
+    Y=np.array([0.2, 0.6, 0.85]),
+    win='metric2',
+    opts=dict(title='Metric 2', legend=['val_acc']),
+)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([0.3, 0.4]),
+    win='metric3',
+    opts=dict(title='Metric 3', legend=['lr']),
+)
+viz.save([env])
+`;
+
+const setupDisambiguationScript = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([1.0, 2.0]),
+    win='num_a',
+    opts=dict(title='Run A'),
+)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([2.0, 1.0]),
+    win='num_b',
+    opts=dict(title='Run B'),
+)
+viz.save([env])
+`;
+
+const appendMetric1Script = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(
+    X=np.array([3.0]),
+    Y=np.array([0.1]),
+    win='metric1',
+    update='append',
+)
+`;
+
+const cleanupEnvScript = `
+import sys, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, use_incoming_socket=False)
+viz.delete_env(env)
+`;
+
+function runPython(script, args) {
+  const pyDir = path.join(__dirname, '..', '..', 'py');
+  const existingPyPath = process.env.PYTHONPATH;
+  const pythonPath = existingPyPath
+    ? `${pyDir}${path.delimiter}${existingPyPath}`
+    : pyDir;
+  const result = spawnSync(getPythonExecutable(), ['-c', script, ...args], {
+    encoding: 'utf-8',
+    env: { ...process.env, PYTHONPATH: pythonPath },
+  });
+  if (result.status !== 0) {
+    throw new Error(
+      `Python script failed (${result.status}):\n${result.stderr}\n${result.stdout}`
+    );
+  }
+}
+
+function newEnv() {
+  return `compare_plots_${Math.floor(Math.random() * 1e6)}`;
+}
+
+const modalSelector = 'div[aria-label="Compare Plots Modal"]';
+const compareBtnSelector = 'button[title="Compare Plots"]';
+
+test.describe('In-Env Plot Comparison Pane', () => {
+  test('creates, updates live, persists across reload, and edits', async ({
+    page,
+  }) => {
+    const env = newEnv();
+    runPython(setupPlotsScript, [env]);
+
+    try {
+      await page.goto(`/env/${env}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.layout .window')).toHaveCount(3);
+
+      // Open Compare Plots modal and verify validation hint & filter
+      await page.locator(compareBtnSelector).click();
+      const modal = page.locator(modalSelector);
+      await expect(modal).toBeVisible();
+
+      const submitBtn = modal.locator('button', {
+        hasText: 'Create Compare Pane',
+      });
+      await expect(submitBtn).toBeDisabled();
+
+      await modal
+        .locator('input[aria-label="Filter plot traces"]')
+        .fill('Metric 1');
+      await expect(modal.locator('.compare-modal-group')).toHaveCount(1);
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'train_loss' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await expect(submitBtn).toBeDisabled();
+
+      await modal.locator('input[aria-label="Filter plot traces"]').fill('');
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'val_acc' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await expect(submitBtn).toBeEnabled();
+
+      await modal
+        .locator('input[aria-label="Compare plot title"]')
+        .fill('Loss vs Acc');
+      await submitBtn.click();
+      await expect(modal).toHaveCount(0);
+
+      // Compare pane renders with both selected traces
+      const comparePane = page.locator('.window-compare_plot');
+      await expect(comparePane).toHaveCount(1);
+      await expect(comparePane.locator('.bar')).toContainText('Loss vs Acc');
+      await expect
+        .poll(async () => {
+          return await comparePane
+            .locator('.plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              lengths: (el.data || []).map((t) => (t.y || []).length),
+            }));
+        })
+        .toEqual({ names: ['train_loss', 'val_acc'], lengths: [3, 3] });
+
+      // Live append to Metric 1 propagates automatically to the compare pane
+      runPython(appendMetric1Script, [env]);
+      await expect
+        .poll(async () => {
+          return await comparePane
+            .locator('.plotly-graph-div')
+            .evaluate((el) => (el.data?.[0]?.y || []).length);
+        })
+        .toBe(4);
+
+      // Persists across full page reload (with updated traces)
+      await page.reload();
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.window-compare_plot')).toHaveCount(1);
+      await expect(page.locator('.window-compare_plot .bar')).toContainText(
+        'Loss vs Acc'
+      );
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              lengths: (el.data || []).map((t) => (t.y || []).length),
+            }));
+        })
+        .toEqual({ names: ['train_loss', 'val_acc'], lengths: [4, 3] });
+
+      // Edit compared plots from the pane title bar
+      await page
+        .locator('.window-compare_plot button[title="edit compared plots"]')
+        .click();
+      await expect(modal).toBeVisible();
+      await modal
+        .locator('input[aria-label="Compare plot title"]')
+        .fill('Loss vs LR');
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'val_acc' })
+        .locator('input[type="checkbox"]')
+        .uncheck();
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'lr' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal.locator('button', { hasText: 'Update Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      await expect(page.locator('.window-compare_plot .bar')).toContainText(
+        'Loss vs LR'
+      );
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['train_loss', 'lr']);
+
+      // HTML export includes the compare pane
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        page.locator('button[title="Export as HTML"]').click(),
+      ]);
+      const downloadPath = await download.path();
+      const html = fs.readFileSync(downloadPath, 'utf-8');
+      expect(html).toContain('Loss vs LR');
+      expect(html).toContain('"type":"compare_plot"');
+
+      // Close and Undo restores the compare pane and its traces
+      await page.locator('.window-compare_plot button.pane-close').click();
+      await expect(page.locator('.window-compare_plot')).toHaveCount(0);
+      await page.locator('button[title="Undo Close"]').click();
+      await expect(page.locator('.window-compare_plot')).toHaveCount(1);
+      await expect(page.locator('.window-compare_plot .bar')).toContainText(
+        'Loss vs LR'
+      );
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['train_loss', 'lr']);
+    } finally {
+      runPython(cleanupEnvScript, [env]);
+    }
+  });
+
+  test('disambiguates default trace names, auto-titles, and disables in multi-env compare', async ({
+    page,
+  }) => {
+    const envA = newEnv();
+    const envB = newEnv();
+    runPython(setupDisambiguationScript, [envA]);
+    runPython(setupDisambiguationScript, [envB]);
+
+    try {
+      await page.goto(`/env/${envA}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.layout .window')).toHaveCount(2);
+
+      await page.locator(compareBtnSelector).click();
+      const modal = page.locator(modalSelector);
+      await expect(modal).toBeVisible();
+
+      const checkboxes = modal.locator(
+        '.compare-modal-trace input[type="checkbox"]'
+      );
+      await expect(checkboxes).toHaveCount(2);
+      await checkboxes.nth(0).check();
+      await checkboxes.nth(1).check();
+      await modal.locator('button', { hasText: 'Create Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      await expect(page.locator('.window-compare_plot .bar')).toContainText(
+        'Compare: Run A, Run B'
+      );
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['Run A (1)', 'Run B (1)']);
+
+      // In multi-env compare view, Compare Plots button is disabled
+      await page.goto(`/compare/${envA}+${envB}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator(compareBtnSelector)).toBeDisabled();
+    } finally {
+      runPython(cleanupEnvScript, [envA]);
+      runPython(cleanupEnvScript, [envB]);
+    }
+  });
+});

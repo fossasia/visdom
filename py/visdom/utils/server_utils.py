@@ -1056,6 +1056,132 @@ def window(args):
     return p
 
 
+def parse_compare_sources(raw_sources, exclude_win=None):
+    """Validate and deduplicate ``[{win, traceIdx}, ...]`` compare sources."""
+    if not isinstance(raw_sources, Sequence) or isinstance(
+        raw_sources, (str, bytes, bytearray)
+    ):
+        return None
+    normalized = []
+    seen = set()
+    for item in raw_sources:
+        if not isinstance(item, Mapping):
+            return None
+        win = item.get("win")
+        trace_idx = item.get("traceIdx")
+        if not isinstance(win, str) or not win.strip():
+            return None
+        if (
+            not isinstance(trace_idx, int)
+            or isinstance(trace_idx, bool)
+            or trace_idx < 0
+        ):
+            return None
+        if exclude_win is not None and win == exclude_win:
+            continue
+        key = (win, trace_idx)
+        if key not in seen:
+            seen.add(key)
+            normalized.append({"win": win, "traceIdx": trace_idx})
+    return normalized if normalized else None
+
+
+def _format_compare_trace_name(pane_label, raw_name, trace_idx, duplicate_names):
+    """Return a legend name that disambiguates numeric or colliding trace names."""
+    name_str = (
+        raw_name
+        if isinstance(raw_name, str)
+        else ("" if raw_name is None else str(raw_name))
+    )
+    trimmed = name_str.strip()
+    if not trimmed:
+        return (
+            f"{pane_label} (trace {trace_idx})" if pane_label else f"trace {trace_idx}"
+        )
+    if trimmed.isdigit():
+        return f"{pane_label} ({trimmed})" if pane_label else trimmed
+    if trimmed in duplicate_names and pane_label:
+        return f"{pane_label}: {trimmed}"
+    return trimmed
+
+
+def build_compare_plot_content(env_jsons, sources, title=None, existing_layout=None):
+    """Build merged Plotly ``content`` from selected plot traces in one env."""
+    entries = []
+    for src in sources:
+        win = src["win"]
+        trace_idx = src["traceIdx"]
+        pane = env_jsons.get(win)
+        if not isinstance(pane, Mapping) or pane.get("type") != "plot":
+            continue
+        content = pane.get("content")
+        data = content.get("data") if isinstance(content, Mapping) else None
+        if not isinstance(data, list) or not (0 <= trace_idx < len(data)):
+            continue
+        trace = data[trace_idx]
+        if not isinstance(trace, Mapping):
+            continue
+        raw_title = pane.get("title")
+        pane_label = (
+            raw_title.strip()
+            if isinstance(raw_title, str) and raw_title.strip()
+            else win
+        )
+        entries.append((win, trace_idx, pane_label, trace))
+
+    if not entries:
+        return None, [], ""
+
+    name_counts = {}
+    for _win, _idx, _label, trace in entries:
+        raw_name = trace.get("name")
+        trimmed = (
+            raw_name.strip()
+            if isinstance(raw_name, str)
+            else ("" if raw_name is None else str(raw_name).strip())
+        )
+        if trimmed:
+            name_counts[trimmed] = name_counts.get(trimmed, 0) + 1
+    duplicate_names = {name for name, count in name_counts.items() if count > 1}
+
+    merged_traces = []
+    resolved_sources = []
+    unique_labels = []
+    seen_labels = set()
+    for win, trace_idx, pane_label, trace in entries:
+        trace_copy = copy_json_data(dict(trace))
+        # Plot all compared traces on the shared compare axes.
+        trace_copy.pop("xaxis", None)
+        trace_copy.pop("yaxis", None)
+        trace_copy["name"] = _format_compare_trace_name(
+            pane_label, trace.get("name"), trace_idx, duplicate_names
+        )
+        merged_traces.append(trace_copy)
+        resolved_sources.append({"win": win, "traceIdx": trace_idx})
+        if pane_label and pane_label not in seen_labels:
+            seen_labels.add(pane_label)
+            unique_labels.append(pane_label)
+
+    if isinstance(title, str) and title.strip():
+        resolved_title = title.strip()
+    elif unique_labels:
+        summary = ", ".join(unique_labels[:3])
+        if len(unique_labels) > 3:
+            summary += f" (+{len(unique_labels) - 3} more)"
+        resolved_title = f"Compare: {summary}"
+    else:
+        resolved_title = "Compare Plots"
+
+    if isinstance(existing_layout, Mapping):
+        layout = copy_json_data(dict(existing_layout))
+    else:
+        layout = {"margin": {"l": 60, "r": 60, "t": 60, "b": 60}}
+    layout["showlegend"] = True
+    layout["title"] = {"text": resolved_title}
+
+    return {"data": merged_traces, "layout": layout}, resolved_sources, resolved_title
+
+
 def _is_named_trace(trace):
     """True if ``trace`` is a mapping carrying a ``name``.
 

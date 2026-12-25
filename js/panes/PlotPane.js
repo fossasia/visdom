@@ -165,6 +165,8 @@ var PlotPane = (props) => {
   const content = isHistory
     ? props.content[Math.min(actualSelected, props.content.length - 1)]
     : props.content;
+  const latestContentRef = useRef(content);
+  latestContentRef.current = content;
 
   const previousContent = usePrevious(content);
 
@@ -373,6 +375,7 @@ var PlotPane = (props) => {
   }, [
     content,
     props.version,
+    props.datarevision,
     actualSelected,
     smoothWidgetActive,
     smoothvalue,
@@ -404,10 +407,11 @@ var PlotPane = (props) => {
           );
         }
 
-        if (content && content.layout) {
-          content.layout.shapes = shapes;
+        const currentContent = latestContentRef.current;
+        if (currentContent && currentContent.layout) {
+          currentContent.layout.shapes = shapes;
           if (patch.annotations) {
-            content.layout.annotations = patch.annotations;
+            currentContent.layout.annotations = patch.annotations;
           }
         }
 
@@ -425,7 +429,7 @@ var PlotPane = (props) => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
       clearTimeout(layoutUpdateTimeout.current);
     };
-  }, [props.envID, props.id, actualSelected, content]);
+  }, [props.envID, props.id, actualSelected]);
 
   // rendering
   // ---------
@@ -488,7 +492,8 @@ var PlotPane = (props) => {
 
     // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
-    content.layout.datarevision = props.version + '_' + actualSelected;
+    content.layout.datarevision =
+      props.datarevision ?? props.version + '_' + actualSelected;
 
     // Adjust top margin and title position
     layout.margin = layout.margin || {};
@@ -614,7 +619,7 @@ var PlotPane = (props) => {
       handleMetadataExport={handleMetadataExport}
       handleLatexExport={handleLatexExport}
       onPropertyUpdate={handlePropertyUpdate}
-      barwidgets={[smooth_widget_button]}
+      barwidgets={[...(props.extraBarWidgets || []), smooth_widget_button]}
       widgets={[
         history_widget,
         caption_widget,
@@ -646,9 +651,12 @@ var PlotPane = (props) => {
 // (previously known as shouldComponentUpdate)
 PlotPane = React.memo(PlotPane, (props, nextProps) => {
   if (props.contentID !== nextProps.contentID) return false;
+  else if (props.datarevision !== nextProps.datarevision) return false;
+  else if (props.title !== nextProps.title) return false;
   else if (props.h !== nextProps.h || props.w !== nextProps.w) return false;
   else if (props.comment !== nextProps.comment) return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props.extraBarWidgets !== nextProps.extraBarWidgets) return false;
   return true;
 });
 

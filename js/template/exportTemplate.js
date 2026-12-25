@@ -60,8 +60,12 @@ function renderContent(id, pane, pc) {
   const c = pane.content;
   const t = pane.type;
 
-  // Any Plotly-compatible pane (plot, surface, or unknown with .data)
-  if ((t === 'plot' || t === 'surface') && c && c.data) {
+  // Any Plotly-compatible pane (plot, surface, compare_plot, or .data)
+  if (
+    (t === 'plot' || t === 'surface' || t === 'compare_plot') &&
+    c &&
+    c.data
+  ) {
     const layout = Object.assign({}, c.layout || {});
     layout.autosize = true;
     if (!layout.margin) layout.margin = {};

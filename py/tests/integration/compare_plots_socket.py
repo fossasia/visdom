@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+
+# Copyright 2017-present, The Visdom Authors
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Integration tests for ``create_compare_pane`` and ``update_compare_pane``."""
+
+import asyncio
+import copy
+import json
+
+import jsonpatch
+import pytest
+
+from visdom.server.handlers.web_handlers import UpdateHandler
+from visdom.utils.server_utils import LazyEnvData
+
+from testutils import commands, last, open_sub, sent
+from testutils.http import VisdomHTTPTestCase
+
+pytestmark = pytest.mark.integration
+
+
+def send(sock, **msg):
+    asyncio.run(sock.on_message(json.dumps(msg)))
+
+
+def plot_pane(win, title, traces, i=0):
+    return {
+        "id": win,
+        "i": i,
+        "type": "plot",
+        "title": title,
+        "contentID": f"cid_{win}",
+        "version": 1,
+        "content": {"data": traces, "layout": {"title": {"text": title}}},
+    }
+
+
+@pytest.fixture
+def env(app):
+    app.state["expt"] = {
+        "jsons": {
+            "w1": plot_pane(
+                "w1",
+                "Metric 1",
+                [{"type": "scatter", "name": "m1", "x": [0, 1], "y": [1, 2]}],
+                i=0,
+            ),
+            "w2": plot_pane(
+                "w2",
+                "Metric 2",
+                [{"type": "scatter", "name": "m2", "x": [0, 1], "y": [3, 4]}],
+                i=1,
+            ),
+        },
+        "reload": {},
+    }
+    return app
+
+
+def test_create_compare_pane_persists_and_broadcasts(env):
+    sub = open_sub(env)
+    sub.eid = "expt"
+    other_sub = open_sub(env)
+    other_sub.eid = "main"
+    before_other = len(sent(other_sub))
+
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="M1 vs M2",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+
+    created = [
+        p
+        for p in env.state["expt"]["jsons"].values()
+        if p.get("type") == "compare_plot"
+    ]
+    assert len(created) == 1
+    pane = created[0]
+    assert pane["title"] == "M1 vs M2"
+    assert pane["sources"] == [
+        {"win": "w1", "traceIdx": 0},
+        {"win": "w2", "traceIdx": 0},
+    ]
+    assert [t["name"] for t in pane["content"]["data"]] == ["m1", "m2"]
+    assert "expt" in env.dirty_envs
+
+    msg = last(sub, "window")
+    assert msg["id"] == pane["id"]
+    assert msg["eid"] == "expt"
+    assert msg["type"] == "compare_plot"
+    assert len(sent(other_sub)) == before_other
+
+
+def test_create_compare_pane_escapes_eid_and_loads_lazy_env(
+    app_factory, inline_executor
+):
+    first = app_factory()
+    first.state["a_b"] = {
+        "jsons": {
+            "w1": plot_pane("w1", "A", [{"type": "scatter", "name": "a", "y": [1]}]),
+            "w2": plot_pane("w2", "B", [{"type": "scatter", "name": "b", "y": [2]}]),
+        },
+        "reload": {},
+    }
+    first.shutdown_storage()
+
+    lazy_app = app_factory(eager_data_loading=False)
+    assert isinstance(lazy_app.state["a_b"], LazyEnvData)
+    sub = open_sub(lazy_app)
+    sub.eid = "a_b"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="a/b",
+        title="Slash Env",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+
+    compare_panes = [
+        p
+        for p in lazy_app.state["a_b"]["jsons"].values()
+        if p.get("type") == "compare_plot"
+    ]
+    assert len(compare_panes) == 1
+    assert compare_panes[0]["title"] == "Slash Env"
+    lazy_app.shutdown_storage()
+
+
+def test_create_compare_pane_survives_save_and_reload(app_factory, inline_executor):
+    first = app_factory()
+    first.state["expt"] = {
+        "jsons": {
+            "w1": plot_pane("w1", "A", [{"type": "scatter", "name": "a", "y": [1]}]),
+            "w2": plot_pane("w2", "B", [{"type": "scatter", "name": "b", "y": [2]}]),
+        },
+        "reload": {},
+    }
+    sub = open_sub(first)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Reload Test",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    created_id = next(
+        p["id"]
+        for p in first.state["expt"]["jsons"].values()
+        if p.get("type") == "compare_plot"
+    )
+    first.shutdown_storage()
+
+    reloaded = app_factory()
+    reloaded_panes = reloaded.state["expt"]["jsons"]
+    compare_panes = [
+        p for p in reloaded_panes.values() if p.get("type") == "compare_plot"
+    ]
+    assert len(compare_panes) == 1
+    assert compare_panes[0]["id"] == created_id
+    assert compare_panes[0]["title"] == "Reload Test"
+    assert [t["name"] for t in compare_panes[0]["content"]["data"]] == ["a", "b"]
+    assert compare_panes[0]["sources"] == [
+        {"win": "w1", "traceIdx": 0},
+        {"win": "w2", "traceIdx": 0},
+    ]
+    reloaded.shutdown_storage()
+
+
+def test_update_compare_pane_patches_pane_and_preserves_layout(env):
+    env.state["expt"]["jsons"]["w3"] = plot_pane(
+        "w3", "Metric 3", [{"type": "scatter", "name": "m3", "y": [5]}], i=2
+    )
+    sub = open_sub(env)
+    sub.eid = "expt"
+
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Initial",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    pane = next(
+        p
+        for p in env.state["expt"]["jsons"].values()
+        if p.get("type") == "compare_plot"
+    )
+    initial_client_copy = copy.deepcopy(pane)
+    send(
+        sub,
+        cmd="update_plot_layout",
+        eid="expt",
+        win=pane["id"],
+        data={"annotations": [{"text": "note", "x": 0, "y": 1}]},
+    )
+    initial_client_copy = jsonpatch.apply_patch(
+        initial_client_copy, last(sub, "window_update")["content"]
+    )
+
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=pane["id"],
+        title="Updated",
+        sources=[
+            {"win": "w1", "traceIdx": 0},
+            {"win": "w3", "traceIdx": 0},
+            {"win": pane["id"], "traceIdx": 0},
+        ],
+    )
+
+    updated = env.state["expt"]["jsons"][pane["id"]]
+    assert updated["title"] == "Updated"
+    assert updated["version"] == 3
+    assert updated["sources"] == [
+        {"win": "w1", "traceIdx": 0},
+        {"win": "w3", "traceIdx": 0},
+    ]
+    assert [t["name"] for t in updated["content"]["data"]] == ["m1", "m3"]
+    assert updated["content"]["layout"]["annotations"] == [
+        {"text": "note", "x": 0, "y": 1}
+    ]
+
+    patch_msg = last(sub, "window_update")
+    assert patch_msg["eid"] == "expt"
+    assert patch_msg["win"] == pane["id"]
+    assert patch_msg["version"] == 3
+    patched = jsonpatch.apply_patch(initial_client_copy, patch_msg["content"])
+    assert patched["title"] == "Updated"
+    assert [t["name"] for t in patched["content"]["data"]] == ["m1", "m3"]
+
+
+def test_update_comment_and_update_handler_on_compare_pane(env):
+    sub = open_sub(env)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Commentable",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    pane = next(
+        p
+        for p in env.state["expt"]["jsons"].values()
+        if p.get("type") == "compare_plot"
+    )
+    send(
+        sub,
+        cmd="update_comment",
+        eid="expt",
+        win=pane["id"],
+        data="compare note",
+    )
+    assert pane["comment"] == "compare note"
+
+    before = copy.deepcopy(pane)
+    UpdateHandler.update(
+        pane,
+        {"data": [{"type": "scatter", "x": [9], "y": [9]}], "append": True},
+        max_text_lines=500,
+        max_old_content=50,
+        max_image_history=4,
+        max_plot_history=4,
+    )
+    assert pane == before
+
+
+def test_compare_pane_close_and_undo_round_trip(env, inline_executor):
+    sub = open_sub(env)
+    sub.eid = "expt"
+
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Undoable",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    win_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+
+    send(sub, cmd="close", eid="expt", data=win_id)
+    assert win_id not in env.state["expt"]["jsons"]
+    assert last(sub, "undo_state")["count"] == 1
+
+    send(sub, cmd="undo", eid="expt")
+    assert win_id in env.state["expt"]["jsons"]
+    assert env.state["expt"]["jsons"][win_id]["type"] == "compare_plot"
+    assert last(sub, "undo_state")["count"] == 0
+    restored = last(sub, "window")
+    assert restored["eid"] == "expt"
+    assert restored["type"] == "compare_plot"
+
+
+def test_compare_pane_rejects_readonly_and_malformed_requests(app_factory):
+    app = app_factory()
+    app.state["expt"] = {
+        "jsons": {
+            "w1": plot_pane("w1", "M1", [{"type": "scatter", "name": "m1", "y": [1]}]),
+            "w2": plot_pane("w2", "M2", [{"type": "scatter", "name": "m2", "y": [2]}]),
+        },
+        "reload": {},
+    }
+    sub = open_sub(app)
+    sub.eid = "expt"
+
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        sources=[{"win": "missing", "traceIdx": 0}],
+    )
+    assert "notification" in commands(sub)
+    assert len(app.state["expt"]["jsons"]) == 2
+
+    # Create one valid compare pane to test update rejections too.
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Valid",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in app.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=cmp_id,
+        sources=[{"win": "missing", "traceIdx": 0}],
+    )
+    assert app.state["expt"]["jsons"][cmp_id]["version"] == 1
+
+    before = len(sent(sub))
+    send(sub, cmd="create_compare_pane", eid="expt", sources="not-a-list")
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="   ",
+        sources=[{"win": "w1", "traceIdx": 0}],
+    )
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title=123,
+        sources=[{"win": "w1", "traceIdx": 0}],
+    )
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="ghost",
+        sources=[{"win": "w1", "traceIdx": 0}],
+    )
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win="w1",
+        sources=[{"win": "w2", "traceIdx": 0}],
+    )
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win="",
+        sources=[{"win": "w1", "traceIdx": 0}],
+    )
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=cmp_id,
+        sources=[{"win": cmp_id, "traceIdx": 0}],
+    )
+    assert len(sent(sub)) == before
+
+    ro_app = app_factory(readonly=True)
+    ro_app.state["expt"] = {
+        "jsons": {
+            "w1": plot_pane("w1", "M1", [{"type": "scatter", "name": "m1", "y": [1]}]),
+            "w2": plot_pane("w2", "M2", [{"type": "scatter", "name": "m2", "y": [2]}]),
+            "cmp": {
+                "id": "cmp",
+                "type": "compare_plot",
+                "title": "Existing",
+                "sources": [{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+                "content": {"data": [], "layout": {}},
+                "version": 1,
+            },
+        },
+        "reload": {},
+    }
+    ro_sub = open_sub(ro_app)
+    ro_sub.eid = "expt"
+    send(
+        ro_sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    send(
+        ro_sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win="cmp",
+        title="Should Not Apply",
+        sources=[{"win": "w1", "traceIdx": 0}],
+    )
+    assert len(ro_app.state["expt"]["jsons"]) == 3
+    assert ro_app.state["expt"]["jsons"]["cmp"]["title"] == "Existing"
+
+
+class TestComparePanePollingParity(VisdomHTTPTestCase):
+    app_kwargs = {"use_frontend_client_polling": True}
+
+    def test_create_and_update_compare_pane_over_polling(self):
+        self._app.state["main"]["jsons"] = {
+            "w1": plot_pane(
+                "w1", "Loss", [{"type": "scatter", "name": "loss", "y": [1]}]
+            ),
+            "w2": plot_pane(
+                "w2", "Acc", [{"type": "scatter", "name": "acc", "y": [2]}], i=1
+            ),
+        }
+        sid = json.loads(self.fetch("/socket_wrap").body)["sid"]
+        self.post_json("/env/main", {"sid": sid})
+        self.post_json("/socket_wrap", {"sid": sid, "message_type": "query"})
+
+        create_resp = json.loads(
+            self.post_json(
+                "/socket_wrap",
+                {
+                    "sid": sid,
+                    "message_type": "send",
+                    "message": json.dumps(
+                        {
+                            "cmd": "create_compare_pane",
+                            "eid": "main",
+                            "title": "Polling Compare",
+                            "sources": [
+                                {"win": "w1", "traceIdx": 0},
+                                {"win": "w2", "traceIdx": 0},
+                            ],
+                        }
+                    ),
+                },
+            ).body
+        )
+        self.assertTrue(create_resp["success"])
+
+        polled = json.loads(
+            self.post_json("/socket_wrap", {"sid": sid, "message_type": "query"}).body
+        )
+        msgs = [json.loads(m) for m in polled["messages"]]
+        created = [m for m in msgs if m.get("type") == "compare_plot"]
+        self.assertEqual(len(created), 1)
+        win_id = created[0]["id"]
+        self.assertEqual(created[0]["title"], "Polling Compare")
+
+        update_resp = json.loads(
+            self.post_json(
+                "/socket_wrap",
+                {
+                    "sid": sid,
+                    "message_type": "send",
+                    "message": json.dumps(
+                        {
+                            "cmd": "update_compare_pane",
+                            "eid": "main",
+                            "win": win_id,
+                            "title": "Polling Updated",
+                            "sources": [
+                                {"win": "w2", "traceIdx": 0},
+                                {"win": "w1", "traceIdx": 0},
+                            ],
+                        }
+                    ),
+                },
+            ).body
+        )
+        self.assertTrue(update_resp["success"])
+
+        polled_after = json.loads(
+            self.post_json("/socket_wrap", {"sid": sid, "message_type": "query"}).body
+        )
+        updates = [
+            json.loads(m)
+            for m in polled_after["messages"]
+            if json.loads(m).get("command") == "window_update"
+        ]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["win"], win_id)
+        self.assertEqual(updates[0]["version"], 2)
