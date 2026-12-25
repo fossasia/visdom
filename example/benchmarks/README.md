@@ -157,8 +157,19 @@ assets.
   the existing idle eviction setting against the default, which disables it.
 - `polling` replaces points in a fixed-size trace while one viewer stops
   polling. It measures RSS before draining and verifies the backlog afterward.
-  Keep this run short enough for the server's stale-viewer timeout. A reaped
-  viewer fails the benchmark instead of reporting an empty backlog.
+  Compare the default with a 1 MiB per-viewer queue using the same inputs.
+
+  ```sh
+  python example/benchmarks/server_memory.py polling --updates 400
+  python example/benchmarks/server_memory.py polling --updates 400 --max-poll-queue-bytes 1048576
+  ```
+
+  The limit applies only to this workload. Set it high enough for the initial
+  dashboard. The benchmark checks the final trace even if the viewer has
+  disconnected. It reports `queue_limit_exceeded: true` and zero remaining
+  messages only when the server logged an overflow and the session is closed.
+  A stale viewer, failed handshake or incomplete backlog fails the run.
+  Keep the stall below the 15-second idle timeout when comparing runs.
 
 Pass one workload name as the positional argument to run it alone. JSON output
 includes settings, RSS before and after the requests, RSS after the optional

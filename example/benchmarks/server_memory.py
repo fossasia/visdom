@@ -18,10 +18,11 @@ import time
 import requests
 
 import _harness as harness
+from visdom.server.handlers.socket_handlers import POLL_QUEUE_OVERFLOW
 
 
 @contextmanager
-def server(env_dir, idle_seconds):
+def server(env_dir, idle_seconds, max_poll_queue_bytes=0):
     """Launch only the HTTP server, without downloading browser assets."""
     port_file = env_dir.parent / "port"
     port_file.unlink(missing_ok=True)
@@ -33,6 +34,7 @@ from visdom.server.run_server import start_server
 
 start_server(port=0, bind_local=True, base_url="", env_path=sys.argv[1],
              env_idle_seconds=int(sys.argv[3]),
+             max_poll_queue_bytes=int(sys.argv[4]),
              print_func=lambda port: Path(sys.argv[2]).write_text(str(port)))
 """
     with (
@@ -45,6 +47,7 @@ start_server(port=0, bind_local=True, base_url="", env_path=sys.argv[1],
                 str(env_dir),
                 str(port_file),
                 str(idle_seconds),
+                str(max_poll_queue_bytes),
             ],
             cwd=harness._PY,
             stdout=log,
@@ -75,7 +78,7 @@ start_server(port=0, bind_local=True, base_url="", env_path=sys.argv[1],
                 response.raise_for_status()
                 return response
 
-            yield process.pid, call
+            yield process.pid, call, log
         except requests.RequestException as exc:
             log.seek(0)
             raise RuntimeError(log.read().decode(errors="replace")) from exc
@@ -143,13 +146,47 @@ def poll(call, sid):
     return result["messages"]
 
 
+def polling_backlog(call, sid, log, updates, limit):
+    result = call("socket_wrap", {"sid": sid, "message_type": "query"}).json()
+    if not result["success"]:
+        # This server has exactly one viewer. A stale-session timeout also
+        # returns "closed", but only a queue overflow emits this warning.
+        log.seek(0)
+        if not (
+            limit
+            and result["reason"] == "closed"
+            and POLL_QUEUE_OVERFLOW.encode() in log.read()
+        ):
+            raise RuntimeError(f"Unexpected polling disconnect: {result}")
+        return dict(
+            queue_limit_exceeded=True, queued_messages=0, queued_message_bytes=0
+        )
+
+    messages = result["messages"]
+    size = sum(len(msg.encode("utf-8")) for msg in messages)
+    if len(messages) != updates:
+        raise RuntimeError(f"Expected {updates} queued updates, got {len(messages)}")
+    if limit and size > limit:
+        raise RuntimeError(f"Queue exceeded its {limit} byte limit: {size}")
+    return dict(
+        queue_limit_exceeded=False,
+        queued_messages=len(messages),
+        queued_message_bytes=size,
+    )
+
+
 def trace_workload(env_dir, args, stalled):
     eid, win = "benchmark", "trace"
+    limit = args.max_poll_queue_bytes if stalled else 0
+
     create, _ = harness.line_payloads(args.points_per_trace, win=win, env=eid)
-    with server(env_dir, args.env_idle_seconds) as (pid, call):
+    with server(env_dir, args.env_idle_seconds, limit) as (pid, call, log):
         call("events", create)
         if stalled:
-            sid = call("socket_wrap").json()["sid"]
+            viewer = call("socket_wrap").json()
+            if not viewer["success"]:
+                raise RuntimeError(f"Polling handshake failed: {viewer}")
+            sid = viewer["sid"]
             call(f"env/{eid}", {"sid": sid})
             poll(call, sid)
 
@@ -177,18 +214,13 @@ def trace_workload(env_dir, args, stalled):
             pid, lambda: timed_requests(call, route, updates(), win), args
         )
         if stalled:
-            messages = poll(call, sid)
-            metrics["queued_messages"] = len(messages)
-            metrics["queued_message_bytes"] = sum(
-                len(msg.encode("utf-8")) for msg in messages
-            )
-            if len(messages) != args.updates:
-                raise RuntimeError(
-                    f"Expected {args.updates} queued updates, got {len(messages)}"
-                )
+            metrics.update(polling_backlog(call, sid, log, args.updates, limit))
 
         pane = call("win_data", {"eid": eid, "win": win}).json()
-        retained = len(pane["content"]["data"][0]["x"])
+        trace = pane["content"]["data"][0]
+        if stalled and trace["y"] != [args.updates] * args.points_per_trace:
+            raise RuntimeError("The final update is missing from the stored trace")
+        retained = len(trace["x"])
         expected = args.points_per_trace + (
             0 if stalled else args.updates * args.batch_size
         )
@@ -200,14 +232,14 @@ def trace_workload(env_dir, args, stalled):
 def dashboard_workload(env_dir, args):
     ids = [f"dashboard-{i}" for i in range(args.dashboards)]
     create, _ = harness.line_payloads(args.points_per_trace)
-    with server(env_dir, args.env_idle_seconds) as (_, call):
+    with server(env_dir, args.env_idle_seconds) as (_, call, _):
         for eid in ids:
             call("events", dict(create, eid=eid))
         saved = call("save", {"data": ids}).json()
         if set(saved) != set(ids):
             raise RuntimeError(f"Unexpected saved environments: {saved}")
 
-    with server(env_dir, args.env_idle_seconds) as (pid, call):
+    with server(env_dir, args.env_idle_seconds) as (pid, call, _):
         sid = call("socket_wrap").json()["sid"]
         poll(call, sid)
 
@@ -245,7 +277,15 @@ def main():
     parser.add_argument("--sample-interval-ms", type=harness.positive_int, default=100)
     parser.add_argument("--settle-seconds", type=harness.non_negative_int, default=0)
     parser.add_argument("--env-idle-seconds", type=harness.non_negative_int, default=0)
+    parser.add_argument(
+        "--max-poll-queue-bytes",
+        type=harness.non_negative_int,
+        default=0,
+        help="Per-viewer byte limit for the polling workload only (default unlimited)",
+    )
     args = parser.parse_args()
+    if args.max_poll_queue_bytes and args.scenario not in ("all", "polling"):
+        parser.error("--max-poll-queue-bytes requires the polling workload")
     if 0 < args.env_idle_seconds < 10:
         parser.error("--env-idle-seconds must be 0 (off) or at least 10")
     workloads = {
