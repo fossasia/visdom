@@ -1134,8 +1134,26 @@ def _normalized_trace_name(trace):
     return _stringify_trace_name(trace.get("name"))
 
 
-def _resolve_source_trace(src_data, trace_idx, trace_name=None):
-    """Resolve a trace by name first (handling reorders/deletes), else by index."""
+def _unnamed_trace_ordinal(src_data, trace_idx):
+    """Return the 0-based ordinal of an unnamed trace within ``src_data``."""
+    if not isinstance(src_data, list) or not (0 <= trace_idx < len(src_data)):
+        return None
+    candidate = src_data[trace_idx]
+    if not isinstance(candidate, Mapping) or _normalized_trace_name(candidate):
+        return None
+    return sum(
+        1
+        for i in range(trace_idx)
+        if isinstance(src_data[i], Mapping) and not _normalized_trace_name(src_data[i])
+    )
+
+
+def _is_nonneg_int(val):
+    return not isinstance(val, bool) and isinstance(val, int) and val >= 0
+
+
+def _resolve_source_trace(src_data, trace_idx, trace_name=None, unnamed_idx=None):
+    """Resolve a trace by name or unnamed ordinal first, else by index."""
     if not isinstance(src_data, list):
         return None, trace_idx
     target_name = trace_name.strip() if isinstance(trace_name, str) else ""
@@ -1154,35 +1172,48 @@ def _resolve_source_trace(src_data, trace_idx, trace_name=None):
             ):
                 return candidate, idx
         return None, trace_idx
+    if _is_nonneg_int(unnamed_idx):
+        seen_unnamed = 0
+        for idx, candidate in enumerate(src_data):
+            if isinstance(candidate, Mapping) and not _normalized_trace_name(candidate):
+                if seen_unnamed == unnamed_idx:
+                    return candidate, idx
+                seen_unnamed += 1
+        return None, trace_idx
     if 0 <= trace_idx < len(src_data) and isinstance(src_data[trace_idx], Mapping):
         return src_data[trace_idx], trace_idx
     return None, trace_idx
 
 
 def _parse_compare_source_item(item):
-    """Validate one ``{win, traceIdx, traceName?}`` entry or return ``None``."""
+    """Validate one ``{win, traceIdx, traceName?, unnamedIdx?}`` entry."""
     if not isinstance(item, Mapping):
         return None
     win = item.get("win")
     trace_idx = item.get("traceIdx")
     trace_name = item.get("traceName")
+    unnamed_idx = item.get("unnamedIdx")
     if not isinstance(win, str) or not win.strip():
         return None
-    if not isinstance(trace_idx, int) or isinstance(trace_idx, bool) or trace_idx < 0:
+    if not _is_nonneg_int(trace_idx):
         return None
     if trace_name is not None and not isinstance(trace_name, str):
+        return None
+    if unnamed_idx is not None and not _is_nonneg_int(unnamed_idx):
         return None
     entry = {"win": win, "traceIdx": trace_idx}
     norm_name = trace_name.strip() if isinstance(trace_name, str) else ""
     if norm_name:
         entry["traceName"] = norm_name
+    elif unnamed_idx is not None:
+        entry["unnamedIdx"] = unnamed_idx
     return entry
 
 
 def parse_compare_sources(raw_sources, exclude_win=None):
-    """Validate and deduplicate ``[{win, traceIdx, traceName?}, ...]`` compare sources."""
-    if not isinstance(raw_sources, Sequence) or isinstance(
-        raw_sources, (str, bytes, bytearray)
+    """Validate and deduplicate ``[{win, traceIdx, traceName?, unnamedIdx?}, ...]``."""
+    if isinstance(raw_sources, (str, bytes, bytearray)) or not isinstance(
+        raw_sources, Sequence
     ):
         return None
     normalized = []
@@ -1195,11 +1226,12 @@ def parse_compare_sources(raw_sources, exclude_win=None):
         if exclude_win is not None and win == exclude_win:
             continue
         norm_name = entry.get("traceName", "")
-        key = (
-            (win, entry["traceIdx"], norm_name)
-            if norm_name
-            else (win, entry["traceIdx"])
-        )
+        if norm_name:
+            key = (win, entry["traceIdx"], "named", norm_name)
+        elif "unnamedIdx" in entry:
+            key = (win, entry["traceIdx"], "unnamed", entry["unnamedIdx"])
+        else:
+            key = (win, entry["traceIdx"])
         if key not in seen:
             seen.add(key)
             normalized.append(entry)
@@ -1232,6 +1264,11 @@ def find_existing_compare_snapshot_trace(old_sources, old_data, src):
     trace_idx = src.get("traceIdx")
     target_name = src.get("traceName")
     norm_name = target_name.strip() if isinstance(target_name, str) else ""
+    unnamed_idx = src.get("unnamedIdx")
+    has_unnamed = _is_nonneg_int(unnamed_idx)
+
+    name_matches = []
+    unnamed_matches = []
     for idx, old_src in enumerate(old_sources):
         if idx >= len(old_data) or not isinstance(old_src, Mapping):
             continue
@@ -1241,9 +1278,22 @@ def find_existing_compare_snapshot_trace(old_sources, old_data, src):
         norm_old = old_name.strip() if isinstance(old_name, str) else ""
         if norm_name and norm_old:
             if norm_name == norm_old:
+                if old_src.get("traceIdx") == trace_idx:
+                    return old_data[idx]
+                name_matches.append(old_data[idx])
+        elif not norm_name and not norm_old:
+            old_unnamed = old_src.get("unnamedIdx")
+            if has_unnamed and _is_nonneg_int(old_unnamed):
+                if old_unnamed == unnamed_idx:
+                    if old_src.get("traceIdx") == trace_idx:
+                        return old_data[idx]
+                    unnamed_matches.append(old_data[idx])
+            elif old_src.get("traceIdx") == trace_idx:
                 return old_data[idx]
-        elif old_src.get("traceIdx") == trace_idx and not (norm_name or norm_old):
-            return old_data[idx]
+    if len(name_matches) == 1:
+        return name_matches[0]
+    if len(unnamed_matches) == 1:
+        return unnamed_matches[0]
     return None
 
 
@@ -1266,16 +1316,21 @@ def build_compare_plot_content(
         win = src["win"]
         trace_idx = src["traceIdx"]
         trace_name = src.get("traceName")
+        unnamed_idx = src.get("unnamedIdx")
         pane = env_jsons.get(win)
         trace = None
         resolved_idx = trace_idx
+        resolved_unnamed_idx = unnamed_idx if _is_nonneg_int(unnamed_idx) else None
         pane_label = win
         from_snapshot = False
         if isinstance(pane, Mapping) and pane.get("type") == "plot":
             content = pane.get("content")
             data = content.get("data") if isinstance(content, Mapping) else None
-            trace, resolved_idx = _resolve_source_trace(data, trace_idx, trace_name)
+            trace, resolved_idx = _resolve_source_trace(
+                data, trace_idx, trace_name, unnamed_idx=unnamed_idx
+            )
             if trace is not None:
+                resolved_unnamed_idx = _unnamed_trace_ordinal(data, resolved_idx)
                 raw_title = pane.get("title")
                 pane_label = (
                     raw_title.strip()
@@ -1293,14 +1348,22 @@ def build_compare_plot_content(
         if trace is None:
             continue
         entries.append(
-            (win, resolved_idx, trace_name, pane_label, trace, from_snapshot)
+            (
+                win,
+                resolved_idx,
+                trace_name,
+                resolved_unnamed_idx,
+                pane_label,
+                trace,
+                from_snapshot,
+            )
         )
 
     if not entries:
         return None, [], ""
 
     win_raw_titles = {}
-    for win, _idx, _tname, raw_title, _trace, from_snapshot in entries:
+    for win, _idx, _tname, _uidx, raw_title, _trace, from_snapshot in entries:
         if not from_snapshot and win not in win_raw_titles:
             win_raw_titles[win] = raw_title
     title_counts = {}
@@ -1308,7 +1371,7 @@ def build_compare_plot_content(
         title_counts[raw_title] = title_counts.get(raw_title, 0) + 1
 
     name_counts = {}
-    for _win, _idx, orig_name, _label, trace, from_snapshot in entries:
+    for _win, _idx, orig_name, _uidx, _label, trace, from_snapshot in entries:
         trimmed = (
             orig_name.strip()
             if from_snapshot and isinstance(orig_name, str)
@@ -1322,7 +1385,15 @@ def build_compare_plot_content(
     resolved_sources = []
     unique_labels = []
     seen_labels = set()
-    for win, resolved_idx, orig_name, raw_title, trace, from_snapshot in entries:
+    for (
+        win,
+        resolved_idx,
+        orig_name,
+        orig_unnamed_idx,
+        raw_title,
+        trace,
+        from_snapshot,
+    ) in entries:
         pane_label = (
             f"{raw_title} [{win}]"
             if not from_snapshot and title_counts.get(raw_title, 0) > 1
@@ -1343,6 +1414,8 @@ def build_compare_plot_content(
         src_entry = {"win": win, "traceIdx": resolved_idx}
         if source_name:
             src_entry["traceName"] = source_name
+        elif orig_unnamed_idx is not None:
+            src_entry["unnamedIdx"] = orig_unnamed_idx
         resolved_sources.append(src_entry)
         if not from_snapshot and pane_label and pane_label not in seen_labels:
             seen_labels.add(pane_label)
@@ -1376,8 +1449,10 @@ def build_compare_plot_content(
     return {"data": merged_traces, "layout": layout}, resolved_sources, resolved_title
 
 
-_COMPARE_SNAPSHOT_FIELDS = ("title", "sources", "content", "version", "contentID")
+_CLOSE_SURVIVING_FIELDS = ("title", "sources", "content")
+_CLOSE_CLOSING_FIELDS = ("title", "sources", "content", "contentID")
 _MISSING = object()
+_CLOSE_REFRESH_CHAINS = {}
 
 
 def _build_compare_update_patch(cmp_pane):
@@ -1388,6 +1463,67 @@ def _build_compare_update_patch(cmp_pane):
         {"op": "add", "path": "/contentID", "value": cmp_pane["contentID"]},
         {"op": "add", "path": "/version", "value": cmp_pane["version"]},
     ]
+
+
+def _publish_prepared_compare_entry(handler, eid, env, cmp_id, entry):
+    jsons = env.get("jsons") if isinstance(env, Mapping) else None
+    cmp_pane = entry["pane"]
+    if (
+        not isinstance(jsons, dict)
+        or jsons.get(cmp_id) is not cmp_pane
+        or cmp_pane.get("content") is not entry["content"]
+    ):
+        return False
+    cmp_pane["version"] = cmp_pane.get("version", 1) + 1
+    cmp_pane["contentID"] = get_rand_id()
+    handler.mark_dirty(eid)
+    broadcast(
+        handler,
+        json.dumps(
+            {
+                "command": "window_update",
+                "win": cmp_id,
+                "eid": eid,
+                "content": _build_compare_update_patch(cmp_pane),
+                "version": cmp_pane["version"],
+            },
+            cls=NanSafeEncoder,
+        ),
+        eid,
+    )
+    return True
+
+
+def _restore_compare_fields(cmp_pane, prev, prep_cid):
+    curr_content = cmp_pane.get("content")
+    curr_cid = cmp_pane.get("contentID")
+    prev_content = prev.get("content", _MISSING)
+    for field, value in prev.items():
+        if value is _MISSING:
+            cmp_pane.pop(field, None)
+        else:
+            cmp_pane[field] = value
+    # Preserve concurrent update_plot_layout edits made to layout while awaiting.
+    if (
+        "contentID" not in prev
+        and curr_cid != prep_cid
+        and isinstance(curr_content, dict)
+        and isinstance(prev_content, dict)
+    ):
+        prev_content["layout"] = curr_content.get("layout")
+
+
+def _drop_chain_entry(pane_key, entry, up_to=False):
+    chain = _CLOSE_REFRESH_CHAINS.get(pane_key)
+    if not chain or entry not in chain:
+        return
+    if up_to:
+        idx = chain.index(entry)
+        del chain[: idx + 1]
+    else:
+        chain.remove(entry)
+    if not chain:
+        _CLOSE_REFRESH_CHAINS.pop(pane_key, None)
 
 
 def _iter_compare_refresh_candidates(env_jsons, target_wins=None):
@@ -1481,67 +1617,104 @@ def prepare_compare_panes_for_close(env_jsons, closing_wins):
         resolved_sources,
         resolved_title,
     ) in _iter_compare_refresh_candidates(env_jsons, target_wins=closing_wins):
-        prev = {
-            field: cmp_pane.get(field, _MISSING) for field in _COMPARE_SNAPSHOT_FIELDS
-        }
-        expected_version = cmp_pane.get("version", 1)
+        fields = _CLOSE_CLOSING_FIELDS if is_closing else _CLOSE_SURVIVING_FIELDS
+        prev = {field: cmp_pane.get(field, _MISSING) for field in fields}
+        prep_cid = cmp_pane.get("contentID")
         cmp_pane["title"] = resolved_title
         cmp_pane["sources"] = resolved_sources
         cmp_pane["content"] = content
         if is_closing:
             cmp_pane["contentID"] = get_rand_id()
-        pending.append((cmp_id, cmp_pane, prev, expected_version, is_closing))
+        entry = {
+            "pane": cmp_pane,
+            "prev": prev,
+            "prep_cid": prep_cid,
+            "content": content,
+            "is_closing": is_closing,
+            "status": "pending",
+            "handler": None,
+            "eid": None,
+        }
+        _CLOSE_REFRESH_CHAINS.setdefault(id(cmp_pane), []).append(entry)
+        pending.append((cmp_id, entry))
     return pending
 
 
 def publish_compare_close_refreshes(handler, eid, env, pending):
     """Bump versions and broadcast ``window_update`` for surviving compare panes."""
     jsons = env.get("jsons") if isinstance(env, Mapping) else None
-    if not isinstance(jsons, dict):
-        return
-    for cmp_id, cmp_pane, _prev, expected_version, is_closing in pending:
-        if is_closing:
-            continue
+    for cmp_id, entry in pending:
+        cmp_pane = entry["pane"]
+        pane_key = id(cmp_pane)
+        chain = _CLOSE_REFRESH_CHAINS.get(pane_key)
         if (
-            jsons.get(cmp_id) is not cmp_pane
-            or cmp_pane.get("version", 1) != expected_version
+            entry["is_closing"]
+            or not isinstance(jsons, dict)
+            or jsons.get(cmp_id) is not cmp_pane
         ):
+            _drop_chain_entry(pane_key, entry)
             continue
-        cmp_pane["version"] = expected_version + 1
-        cmp_pane["contentID"] = get_rand_id()
-        handler.mark_dirty(eid)
-        broadcast(
-            handler,
-            json.dumps(
-                {
-                    "command": "window_update",
-                    "win": cmp_id,
-                    "eid": eid,
-                    "content": _build_compare_update_patch(cmp_pane),
-                    "version": cmp_pane["version"],
-                },
-                cls=NanSafeEncoder,
-            ),
-            eid,
-        )
+        if cmp_pane.get("content") is entry["content"]:
+            _publish_prepared_compare_entry(handler, eid, env, cmp_id, entry)
+            _drop_chain_entry(pane_key, entry, up_to=True)
+            continue
+        # If a newer concurrent close preparation currently owns the pane's
+        # content, record our commitment so its rollback can still publish us.
+        if chain and entry in chain:
+            idx = chain.index(entry)
+            current_content = cmp_pane.get("content")
+            has_newer_owner = any(
+                later["status"] == "pending" and later["content"] is current_content
+                for later in chain[idx + 1 :]
+            )
+            if has_newer_owner:
+                entry["status"] = "committed"
+                entry["handler"] = handler
+                entry["eid"] = eid
+            else:
+                _drop_chain_entry(pane_key, entry, up_to=True)
 
 
 def rollback_compare_close_refreshes(env, pending):
     """Restore pre-close compare pane fields after an aborted undo write."""
     jsons = env.get("jsons") if isinstance(env, Mapping) else None
-    if not isinstance(jsons, dict):
-        return
-    for cmp_id, cmp_pane, prev, expected_version, _is_closing in pending:
-        if (
-            jsons.get(cmp_id) is not cmp_pane
-            or cmp_pane.get("version", 1) != expected_version
-        ):
+    for cmp_id, entry in pending:
+        cmp_pane = entry["pane"]
+        pane_key = id(cmp_pane)
+        chain = _CLOSE_REFRESH_CHAINS.get(pane_key)
+        if not isinstance(jsons, dict) or jsons.get(cmp_id) is not cmp_pane:
+            _drop_chain_entry(pane_key, entry)
             continue
-        for field, value in prev.items():
-            if value is _MISSING:
-                cmp_pane.pop(field, None)
-            else:
-                cmp_pane[field] = value
+        if cmp_pane.get("content") is entry["content"]:
+            _restore_compare_fields(cmp_pane, entry["prev"], entry["prep_cid"])
+            if chain and entry in chain:
+                idx = chain.index(entry)
+                prev_entry = chain[idx - 1] if idx > 0 else None
+                del chain[idx]
+                if (
+                    prev_entry is not None
+                    and prev_entry["status"] == "committed"
+                    and cmp_pane.get("content") is prev_entry["content"]
+                ):
+                    _publish_prepared_compare_entry(
+                        prev_entry["handler"],
+                        prev_entry["eid"],
+                        env,
+                        cmp_id,
+                        prev_entry,
+                    )
+                    del chain[:idx]
+                if not chain:
+                    _CLOSE_REFRESH_CHAINS.pop(pane_key, None)
+            continue
+        # Another pending close is ahead of us; pass our pre-close state forward
+        # so if that newer close also fails, it restores past our aborted edit.
+        if chain and entry in chain:
+            idx = chain.index(entry)
+            if idx + 1 < len(chain):
+                chain[idx + 1]["prev"] = entry["prev"]
+                chain[idx + 1]["prep_cid"] = entry["prep_cid"]
+            _drop_chain_entry(pane_key, entry)
 
 
 def refresh_compare_panes_in_state(state):

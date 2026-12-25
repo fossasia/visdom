@@ -98,6 +98,25 @@ const resolveSourceTrace = (data, src) => {
     return { trace: null, resolvedIdx: traceIdx };
   }
 
+  const unnamedIdx = src.unnamedIdx;
+  if (Number.isInteger(unnamedIdx) && unnamedIdx >= 0) {
+    let seenUnnamed = 0;
+    for (let i = 0; i < data.length; i += 1) {
+      const candidate = data[i];
+      if (
+        candidate &&
+        typeof candidate === 'object' &&
+        getRawTraceName(candidate) === ''
+      ) {
+        if (seenUnnamed === unnamedIdx) {
+          return { trace: candidate, resolvedIdx: i };
+        }
+        seenUnnamed += 1;
+      }
+    }
+    return { trace: null, resolvedIdx: traceIdx };
+  }
+
   const fallbackCandidate = data[traceIdx];
   return fallbackCandidate && typeof fallbackCandidate === 'object'
     ? { trace: fallbackCandidate, resolvedIdx: traceIdx }

@@ -586,4 +586,230 @@ test.describe('In-Env Plot Comparison Pane', () => {
       runPython(cleanupEnvScript, [env]);
     }
   });
+
+  test('keeps live pane named unavailable separate from saved snapshot keys and tracks live deletions in modal', async ({
+    page,
+  }) => {
+    const env = newEnv();
+    const setupScript = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(
+    X=np.column_stack([np.array([0.0, 1.0]), np.array([0.0, 1.0])]),
+    Y=np.column_stack([np.array([1.0, 2.0]), np.array([10.0, 20.0])]),
+    win='multi',
+    opts=dict(title='Multi', legend=['drop_me', 'keep_me']),
+)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([5.0, 6.0]),
+    win='unavailable',
+    opts=dict(title='Live Unavailable Pane', legend=['live_trace']),
+)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([7.0, 8.0]),
+    win='other',
+    opts=dict(title='Other Pane', legend=['other_trace']),
+)
+viz.save([env])
+`;
+    runPython(setupScript, [env]);
+
+    try {
+      await page.goto(`/env/${env}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.layout .window')).toHaveCount(3);
+
+      // 1) In create modal, check drop_me while modal is open, delete drop_me,
+      //    and verify modal blocks submit and flags drop_me as unavailable instead
+      //    of selecting keep_me.
+      await page.locator(compareBtnSelector).click();
+      const modal = page.locator(modalSelector);
+      await expect(modal).toBeVisible();
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'drop_me' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'other_trace' })
+        .locator('input[type="checkbox"]')
+        .check();
+      const createBtn = modal.locator('button', {
+        hasText: 'Create Compare Pane',
+      });
+      await expect(createBtn).toBeEnabled();
+
+      runPython(deleteFirstTraceScript, [env]);
+      await expect(modal.locator('[role="alert"]')).toContainText(
+        'no longer available'
+      );
+      await expect(createBtn).toBeDisabled();
+      await expect(
+        modal
+          .locator('.compare-modal-group', { hasText: 'Multi' })
+          .locator('.compare-modal-trace', { hasText: 'keep_me' })
+          .locator('input[type="checkbox"]')
+      ).not.toBeChecked();
+
+      // Unchecking vanished drop_me removes it and checking keep_me creates the compare pane.
+      const missingGroup = modal.locator('.compare-modal-group', {
+        hasText: 'No Longer Available',
+      });
+      await missingGroup.locator('input[type="checkbox"]').click();
+      await expect(missingGroup).toHaveCount(0);
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'keep_me' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await expect(createBtn).toBeEnabled();
+      await createBtn.click();
+      await expect(modal).toHaveCount(0);
+
+      // 2) Close Other Pane so its entry becomes unavailable::[1] in edit mode;
+      //    live pane with win='unavailable' (live_trace) must remain unchecked!
+      await page
+        .locator('.window-plot')
+        .filter({ has: page.locator('.bar', { hasText: 'Other Pane' }) })
+        .locator('button.pane-close')
+        .click();
+      await expect(page.locator('.window-plot')).toHaveCount(2);
+
+      await page
+        .locator('.window-compare_plot button[title="edit compared plots"]')
+        .click();
+      await expect(modal).toBeVisible();
+      await expect(
+        modal
+          .locator('.compare-modal-trace', { hasText: 'live_trace' })
+          .locator('input[type="checkbox"]')
+      ).not.toBeChecked();
+      await expect(
+        modal
+          .locator('.compare-modal-unavailable-group')
+          .locator('input[type="checkbox"]')
+      ).toBeChecked();
+      await modal.locator('button', { hasText: 'Cancel' }).click();
+      await expect(modal).toHaveCount(0);
+    } finally {
+      runPython(cleanupEnvScript, [env]);
+    }
+  });
+
+  test('tracks unnamed trace across source trace deletion without shifting to other trace', async ({
+    page,
+  }) => {
+    const env = newEnv();
+    const setupUnnamedScript = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(
+    X=np.column_stack([np.array([0.0, 1.0]), np.array([0.0, 1.0]), np.array([0.0, 1.0])]),
+    Y=np.column_stack([np.array([1.0, 2.0]), np.array([10.0, 20.0]), np.array([90.0, 99.0])]),
+    win='multi',
+    opts=dict(title='Multi', legend=['drop_me', '', 'other']),
+)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([5.0, 6.0]),
+    win='single',
+    opts=dict(title='Single', legend=[1.0]),
+)
+viz.save([env])
+`;
+    runPython(setupUnnamedScript, [env]);
+
+    try {
+      await page.goto(`/env/${env}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.layout .window')).toHaveCount(2);
+
+      await page.locator(compareBtnSelector).click();
+      const modal = page.locator(modalSelector);
+      await modal
+        .locator('.compare-modal-group', { hasText: 'Multi' })
+        .locator('.compare-modal-trace', { hasText: 'trace 1' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal
+        .locator('.compare-modal-group', { hasText: 'Single' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal.locator('button', { hasText: 'Create Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              y0: el.data?.[0]?.y,
+            }));
+        })
+        .toEqual({ names: ['Multi (trace 1)', 'Single (1)'], y0: [10, 20] });
+
+      // Remove drop_me so 'other' shifts into index 1 while the unnamed trace
+      // shifts to index 0; compare pane must stay bound to the unnamed trace.
+      runPython(deleteFirstTraceScript, [env]);
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-plot')
+            .filter({ has: page.locator('.bar', { hasText: 'Multi' }) })
+            .locator('.plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['', 'other']);
+
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              y0: el.data?.[0]?.y,
+            }));
+        })
+        .toEqual({ names: ['Multi (trace 0)', 'Single (1)'], y0: [10, 20] });
+
+      // Edit modal must keep the shifted unnamed trace selected, not 'other'.
+      await page
+        .locator('.window-compare_plot button[title="edit compared plots"]')
+        .click();
+      await expect(modal).toBeVisible();
+      const multiGroup = modal.locator('.compare-modal-group', {
+        hasText: 'Multi',
+      });
+      await expect(
+        multiGroup
+          .locator('.compare-modal-trace', { hasText: 'trace 0' })
+          .locator('input[type="checkbox"]')
+      ).toBeChecked();
+      await expect(
+        multiGroup
+          .locator('.compare-modal-trace', { hasText: 'other' })
+          .locator('input[type="checkbox"]')
+      ).not.toBeChecked();
+
+      await modal.locator('#compare-pane-title').fill('Unnamed Kept');
+      await modal.locator('button', { hasText: 'Update Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              y0: el.data?.[0]?.y,
+            }));
+        })
+        .toEqual({ names: ['Multi (trace 0)', 'Single (1)'], y0: [10, 20] });
+    } finally {
+      runPython(cleanupEnvScript, [env]);
+    }
+  });
 });

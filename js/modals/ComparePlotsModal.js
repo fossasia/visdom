@@ -9,7 +9,7 @@
 
 import './ComparePlotsModal.css';
 
-import React, { useContext, useEffect, useMemo, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import ReactModal from 'react-modal';
 
 import ApiContext from '../api/ApiContext';
@@ -33,8 +33,43 @@ const COMPARE_MODAL_STYLE = {
   },
 };
 
-const sourceKey = (win, traceIdx) => `${win}::${traceIdx}`;
-const unavailableKey = (idx) => `unavailable::${idx}`;
+const liveNamedKey = (win, rawName, occurrence) =>
+  `live::${JSON.stringify([win, 'named', rawName, occurrence])}`;
+const liveUnnamedKey = (win, unnamedIdx) =>
+  `live::${JSON.stringify([win, 'unnamed', unnamedIdx])}`;
+const unavailableKey = (idx) => `unavailable::${JSON.stringify([idx])}`;
+
+const buildSelectionMeta = ({
+  key,
+  win,
+  traceIdx,
+  traceName,
+  unnamedIdx,
+  label,
+}) => {
+  const meta = {
+    key,
+    win,
+    traceIdx,
+    traceName: traceName || '',
+    label,
+  };
+  if (!meta.traceName && Number.isInteger(unnamedIdx) && unnamedIdx >= 0) {
+    meta.unnamedIdx = unnamedIdx;
+  }
+  return meta;
+};
+
+const toSourcePayload = (item) => {
+  const payload = { win: item.win, traceIdx: item.traceIdx };
+  const name = item.rawName ?? item.traceName;
+  if (name) {
+    payload.traceName = name;
+  } else if (Number.isInteger(item.unnamedIdx) && item.unnamedIdx >= 0) {
+    payload.unnamedIdx = item.unnamedIdx;
+  }
+  return payload;
+};
 
 function ComparePlotsModal({
   show,
@@ -49,14 +84,50 @@ function ComparePlotsModal({
 
   const [title, setTitle] = useState('');
   const [filterText, setFilterText] = useState('');
-  const [selectedKeys, setSelectedKeys] = useState([]);
+  const [selectedMap, setSelectedMap] = useState({});
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const sessionTokenRef = useRef(0);
 
-  const plotGroups = useMemo(
-    () => (show ? getComparablePlots(panes) : []),
-    [show, panes]
-  );
+  const plotGroups = useMemo(() => {
+    if (!show) return [];
+    return getComparablePlots(panes).map((group) => {
+      const nameOccurrences = new Map();
+      let unnamedCount = 0;
+      return {
+        ...group,
+        traces: group.traces.map((trace) => {
+          let selectionKey;
+          let unnamedIdx = null;
+          if (trace.rawName) {
+            const occ = nameOccurrences.get(trace.rawName) || 0;
+            nameOccurrences.set(trace.rawName, occ + 1);
+            selectionKey = liveNamedKey(trace.win, trace.rawName, occ);
+          } else {
+            unnamedIdx = unnamedCount;
+            unnamedCount += 1;
+            selectionKey = liveUnnamedKey(trace.win, unnamedIdx);
+          }
+          return {
+            ...trace,
+            unnamedIdx,
+            selectionKey,
+            groupTitle: group.title,
+          };
+        }),
+      };
+    });
+  }, [show, panes]);
+
+  const liveByKey = useMemo(() => {
+    const map = new Map();
+    plotGroups.forEach((group) => {
+      group.traces.forEach((trace) => {
+        map.set(trace.selectionKey, trace);
+      });
+    });
+    return map;
+  }, [plotGroups]);
 
   const unavailableSources = useMemo(() => {
     if (!show || !editingPane || !Array.isArray(editingPane.sources)) {
@@ -85,6 +156,8 @@ function ComparePlotsModal({
         };
         if (trimmedName) {
           item.traceName = trimmedName;
+        } else if (Number.isInteger(src.unnamedIdx) && src.unnamedIdx >= 0) {
+          item.unnamedIdx = src.unnamedIdx;
         }
         items.push(item);
       }
@@ -92,34 +165,125 @@ function ComparePlotsModal({
     return items;
   }, [show, editingPane, panes]);
 
+  const unavailableByKey = useMemo(() => {
+    const map = new Map();
+    unavailableSources.forEach((src) => {
+      map.set(src.key, src);
+    });
+    return map;
+  }, [unavailableSources]);
+
   useEffect(() => {
+    sessionTokenRef.current += 1;
     if (!show) return;
     setFilterText('');
     setSubmitError('');
     setSubmitting(false);
     if (editingPane) {
       setTitle(editingPane.title || '');
-      const initial = Array.isArray(editingPane.sources)
-        ? editingPane.sources
-            .map((src, idx) => {
-              if (!src || typeof src.win !== 'string') {
-                return null;
-              }
-              const resolved = resolvePaneSource(panes, src);
-              return resolved.trace
-                ? sourceKey(src.win, resolved.resolvedIdx)
-                : unavailableKey(idx);
-            })
-            .filter(Boolean)
-        : [];
-      setSelectedKeys(initial);
+      const initial = {};
+      if (Array.isArray(editingPane.sources)) {
+        editingPane.sources.forEach((src, idx) => {
+          if (!src || typeof src.win !== 'string') {
+            return;
+          }
+          const resolved = resolvePaneSource(panes, src);
+          if (resolved.trace) {
+            const matched = plotGroups
+              .find((g) => g.win === src.win)
+              ?.traces.find((t) => t.traceIdx === resolved.resolvedIdx);
+            if (matched) {
+              initial[matched.selectionKey] = buildSelectionMeta({
+                key: matched.selectionKey,
+                win: matched.win,
+                traceIdx: matched.traceIdx,
+                traceName: matched.rawName,
+                unnamedIdx: matched.unnamedIdx,
+                label: `${matched.groupTitle}: ${matched.name}`,
+              });
+            }
+          } else {
+            const uKey = unavailableKey(idx);
+            const unavail = unavailableByKey.get(uKey);
+            if (unavail) {
+              initial[uKey] = buildSelectionMeta({
+                key: uKey,
+                win: unavail.win,
+                traceIdx: unavail.traceIdx,
+                traceName: unavail.traceName,
+                unnamedIdx: unavail.unnamedIdx,
+                label: unavail.label,
+              });
+            }
+          }
+        });
+      }
+      setSelectedMap(initial);
     } else {
       setTitle('');
-      setSelectedKeys([]);
+      setSelectedMap({});
     }
   }, [show, editingPane]);
 
-  const selectedSet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+  // If an already-saved editing source becomes unavailable while the modal is
+  // open, migrate its live selection key to its saved-snapshot key so it
+  // remains preserved instead of flagging as newly vanished.
+  useEffect(() => {
+    if (!show || !isEditing || unavailableSources.length === 0) {
+      return;
+    }
+    setSelectedMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      const claimedUnavail = new Set(
+        Object.keys(prev).filter((k) => unavailableByKey.has(k))
+      );
+      Object.entries(prev).forEach(([key, entry]) => {
+        if (!key.startsWith('live::') || liveByKey.has(key)) {
+          return;
+        }
+        const match =
+          unavailableSources.find(
+            (u) =>
+              !claimedUnavail.has(u.key) &&
+              u.win === entry.win &&
+              u.traceIdx === entry.traceIdx &&
+              (u.traceName || '') === (entry.traceName || '') &&
+              (u.unnamedIdx ?? null) === (entry.unnamedIdx ?? null)
+          ) ||
+          (entry.traceName
+            ? unavailableSources.find(
+                (u) =>
+                  !claimedUnavail.has(u.key) &&
+                  u.win === entry.win &&
+                  u.traceName === entry.traceName
+              )
+            : Number.isInteger(entry.unnamedIdx)
+              ? unavailableSources.find(
+                  (u) =>
+                    !claimedUnavail.has(u.key) &&
+                    u.win === entry.win &&
+                    !u.traceName &&
+                    u.unnamedIdx === entry.unnamedIdx
+                )
+              : null);
+        if (match) {
+          claimedUnavail.add(match.key);
+          delete next[key];
+          next[match.key] = buildSelectionMeta(match);
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [show, isEditing, liveByKey, unavailableSources, unavailableByKey]);
+
+  const missingSelections = useMemo(() => {
+    if (!show) return [];
+    return Object.values(selectedMap).filter(
+      (entry) => !liveByKey.has(entry.key) && !unavailableByKey.has(entry.key)
+    );
+  }, [show, selectedMap, liveByKey, unavailableByKey]);
 
   const filteredGroups = useMemo(() => {
     const query = filterText.trim().toLowerCase();
@@ -149,25 +313,53 @@ function ComparePlotsModal({
     );
   }, [unavailableSources, filterText]);
 
-  const toggleKey = (key) => {
-    setSubmitError('');
-    setSelectedKeys((prev) =>
-      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+  const filteredMissing = useMemo(() => {
+    const query = filterText.trim().toLowerCase();
+    if (!query) return missingSelections;
+    return missingSelections.filter(
+      (item) =>
+        item.label.toLowerCase().includes(query) ||
+        item.win.toLowerCase().includes(query)
     );
+  }, [missingSelections, filterText]);
+
+  const toggleItem = (key, meta) => {
+    setSubmitError('');
+    setSelectedMap((prev) => {
+      const next = { ...prev };
+      if (Object.prototype.hasOwnProperty.call(next, key)) {
+        delete next[key];
+      } else {
+        next[key] = meta;
+      }
+      return next;
+    });
   };
 
   const toggleGroup = (group) => {
-    const groupKeys = group.traces.map((t) => sourceKey(t.win, t.traceIdx));
-    const allSelected = groupKeys.every((k) => selectedSet.has(k));
+    const allSelected = group.traces.every((t) =>
+      Object.prototype.hasOwnProperty.call(selectedMap, t.selectionKey)
+    );
     setSubmitError('');
-    setSelectedKeys((prev) => {
+    setSelectedMap((prev) => {
+      const next = { ...prev };
       if (allSelected) {
-        const removeSet = new Set(groupKeys);
-        return prev.filter((k) => !removeSet.has(k));
+        group.traces.forEach((t) => {
+          delete next[t.selectionKey];
+        });
+      } else {
+        group.traces.forEach((t) => {
+          next[t.selectionKey] = buildSelectionMeta({
+            key: t.selectionKey,
+            win: t.win,
+            traceIdx: t.traceIdx,
+            traceName: t.rawName,
+            unnamedIdx: t.unnamedIdx,
+            label: `${group.title}: ${t.name}`,
+          });
+        });
       }
-      const next = new Set(prev);
-      groupKeys.forEach((k) => next.add(k));
-      return Array.from(next);
+      return next;
     });
   };
 
@@ -176,50 +368,57 @@ function ComparePlotsModal({
     const seen = new Set();
     plotGroups.forEach((group) => {
       group.traces.forEach((trace) => {
-        const key = sourceKey(trace.win, trace.traceIdx);
-        if (selectedSet.has(key) && !seen.has(key)) {
-          seen.add(key);
-          const item = { win: trace.win, traceIdx: trace.traceIdx };
-          if (trace.rawName) {
-            item.traceName = trace.rawName;
-          }
-          available.push(item);
+        if (
+          Object.prototype.hasOwnProperty.call(
+            selectedMap,
+            trace.selectionKey
+          ) &&
+          !seen.has(trace.selectionKey)
+        ) {
+          seen.add(trace.selectionKey);
+          available.push(toSourcePayload(trace));
         }
       });
     });
     unavailableSources.forEach((src) => {
-      if (selectedSet.has(src.key)) {
-        const item = { win: src.win, traceIdx: src.traceIdx };
-        if (src.traceName) {
-          item.traceName = src.traceName;
-        }
-        available.push(item);
+      if (Object.prototype.hasOwnProperty.call(selectedMap, src.key)) {
+        available.push(toSourcePayload(src));
       }
     });
     return available;
-  }, [plotGroups, unavailableSources, selectedSet]);
+  }, [plotGroups, unavailableSources, selectedMap]);
 
+  const hasMissingSelections = missingSelections.length > 0;
   const exceedsLimit = orderedSelectedSources.length > MAX_COMPARE_SOURCES;
   const canSubmit =
     canWrite &&
     !submitting &&
+    !hasMissingSelections &&
     orderedSelectedSources.length >= 2 &&
     !exceedsLimit;
 
-  const finishSubmit = (sent) => {
-    setSubmitting(false);
-    if (sent === false) {
-      setSubmitError(
-        'Failed to send compare request. Check your connection and try again.'
-      );
-      return;
-    }
+  const handleClose = () => {
+    sessionTokenRef.current += 1;
     onModalClose();
   };
 
   const handleConfirm = () => {
     if (!canSubmit) return;
     setSubmitError('');
+    const submitToken = sessionTokenRef.current;
+    const finishSubmit = (sent) => {
+      if (submitToken !== sessionTokenRef.current) {
+        return;
+      }
+      setSubmitting(false);
+      if (sent === false) {
+        setSubmitError(
+          'Failed to send compare request. Check your connection and try again.'
+        );
+        return;
+      }
+      handleClose();
+    };
     const sent = onSubmit({
       win: editingPane ? editingPane.id : null,
       title: title.trim() || null,
@@ -234,8 +433,9 @@ function ComparePlotsModal({
   };
 
   const selectedCount = orderedSelectedSources.length;
-  const hintText =
-    selectedCount < 2
+  const hintText = hasMissingSelections
+    ? `${missingSelections.length} selected trace(s) no longer available`
+    : selectedCount < 2
       ? `Select at least 2 traces (${selectedCount} selected)`
       : exceedsLimit
         ? `Select at most ${MAX_COMPARE_SOURCES} traces ` +
@@ -245,7 +445,7 @@ function ComparePlotsModal({
   return (
     <ReactModal
       isOpen={show}
-      onRequestClose={onModalClose}
+      onRequestClose={handleClose}
       contentLabel="Compare Plots Modal"
       ariaHideApp={false}
       style={COMPARE_MODAL_STYLE}
@@ -284,9 +484,13 @@ function ComparePlotsModal({
       </div>
 
       <div className="compare-modal-list">
-        {filteredGroups.length === 0 && filteredUnavailable.length === 0 ? (
+        {filteredGroups.length === 0 &&
+        filteredUnavailable.length === 0 &&
+        filteredMissing.length === 0 ? (
           <div className="compare-modal-empty">
-            {plotGroups.length === 0 && unavailableSources.length === 0
+            {plotGroups.length === 0 &&
+            unavailableSources.length === 0 &&
+            missingSelections.length === 0
               ? 'No plot panes with traces found in this environment.'
               : 'No plots match your filter.'}
           </div>
@@ -294,7 +498,10 @@ function ComparePlotsModal({
           <>
             {filteredGroups.map((group) => {
               const allGroupSelected = group.traces.every((t) =>
-                selectedSet.has(sourceKey(t.win, t.traceIdx))
+                Object.prototype.hasOwnProperty.call(
+                  selectedMap,
+                  t.selectionKey
+                )
               );
               return (
                 <div key={group.win} className="compare-modal-group">
@@ -311,13 +518,28 @@ function ComparePlotsModal({
                     )}
                   </div>
                   {group.traces.map((trace) => {
-                    const key = sourceKey(trace.win, trace.traceIdx);
+                    const key = trace.selectionKey;
                     return (
                       <label key={key} className="compare-modal-trace">
                         <input
                           type="checkbox"
-                          checked={selectedSet.has(key)}
-                          onChange={() => toggleKey(key)}
+                          checked={Object.prototype.hasOwnProperty.call(
+                            selectedMap,
+                            key
+                          )}
+                          onChange={() =>
+                            toggleItem(
+                              key,
+                              buildSelectionMeta({
+                                key,
+                                win: trace.win,
+                                traceIdx: trace.traceIdx,
+                                traceName: trace.rawName,
+                                unnamedIdx: trace.unnamedIdx,
+                                label: `${group.title}: ${trace.name}`,
+                              })
+                            )
+                          }
                         />
                         <span>{trace.name}</span>
                         <span className="compare-modal-trace-type">
@@ -342,8 +564,13 @@ function ComparePlotsModal({
                   <label key={src.key} className="compare-modal-trace">
                     <input
                       type="checkbox"
-                      checked={selectedSet.has(src.key)}
-                      onChange={() => toggleKey(src.key)}
+                      checked={Object.prototype.hasOwnProperty.call(
+                        selectedMap,
+                        src.key
+                      )}
+                      onChange={() =>
+                        toggleItem(src.key, buildSelectionMeta(src))
+                      }
                     />
                     <span>{src.label}</span>
                     <span className="compare-modal-trace-type">
@@ -353,13 +580,41 @@ function ComparePlotsModal({
                 ))}
               </div>
             )}
+            {filteredMissing.length > 0 && (
+              <div
+                className={
+                  'compare-modal-group compare-modal-unavailable-group'
+                }
+              >
+                <div className="compare-modal-group-header">
+                  <span>No Longer Available</span>
+                </div>
+                {filteredMissing.map((item) => (
+                  <label key={item.key} className="compare-modal-trace">
+                    <input
+                      type="checkbox"
+                      checked={Object.prototype.hasOwnProperty.call(
+                        selectedMap,
+                        item.key
+                      )}
+                      onChange={() => toggleItem(item.key, item)}
+                    />
+                    <span>{item.label}</span>
+                    <span className="compare-modal-trace-type">
+                      (unavailable)
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
           </>
         )}
       </div>
 
-      {submitError && (
+      {(submitError || hasMissingSelections) && (
         <div className="compare-modal-error" role="alert">
-          {submitError}
+          {submitError ||
+            'One or more selected traces are no longer available. Uncheck them before submitting.'}
         </div>
       )}
 
@@ -369,7 +624,7 @@ function ComparePlotsModal({
           <button
             type="button"
             className="btn btn-default"
-            onClick={onModalClose}
+            onClick={handleClose}
           >
             Cancel
           </button>

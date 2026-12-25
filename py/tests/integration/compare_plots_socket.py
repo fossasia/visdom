@@ -879,3 +879,194 @@ def test_malformed_compare_sources_do_not_break_data_load_or_shutdown(
     )
     assert app.state["expt"]["jsons"]["cmp_ok"]["content"]["data"][0]["y"] == [1, 2]
     app.shutdown_storage()
+
+
+def test_update_compare_pane_preserves_duplicate_named_closed_snapshots(env):
+    env.state["expt"]["jsons"]["w_dup"] = plot_pane(
+        "w_dup",
+        "DupPlot",
+        [
+            {"type": "scatter", "name": "train", "y": [11]},
+            {"type": "scatter", "name": "train", "y": [22]},
+        ],
+    )
+    sub = open_sub(env)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Dup Snapshots",
+        sources=[
+            {"win": "w_dup", "traceIdx": 0, "traceName": "train"},
+            {"win": "w_dup", "traceIdx": 1, "traceName": "train"},
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+        ],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+    env.state["expt"]["jsons"].pop("w_dup")
+
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=cmp_id,
+        title="Dup Snapshots Renamed",
+        sources=[
+            {"win": "w_dup", "traceIdx": 0, "traceName": "train"},
+            {"win": "w_dup", "traceIdx": 1, "traceName": "train"},
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+        ],
+    )
+    assert [t["y"] for t in env.state["expt"]["jsons"][cmp_id]["content"]["data"]] == [
+        [11],
+        [22],
+        [3, 4],
+    ]
+
+
+def test_close_publish_survives_concurrent_comment_and_concurrent_closes(env):
+    sub = open_sub(env)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Concurrent Close",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+    cmp_pane = env.state["expt"]["jsons"][cmp_id]
+    env_obj = env.state["expt"]
+
+    # 1) Unrelated comment during pending close must not block snapshot publication.
+    env_obj["jsons"]["w1"]["content"]["data"][0]["y"].append(55)
+    pending_a = server_utils.prepare_compare_panes_for_close(env_obj["jsons"], {"w1"})
+    env_obj["jsons"].pop("w1")
+    send(sub, cmd="update_comment", eid="expt", win=cmp_id, data="mid-close note")
+    assert cmp_pane["version"] == 2
+    server_utils.publish_compare_close_refreshes(sub, "expt", env_obj, pending_a)
+    assert cmp_pane["version"] == 3
+    assert cmp_pane["comment"] == "mid-close note"
+    assert cmp_pane["content"]["data"][0]["y"] == [1, 2, 55]
+    assert last(sub, "window_update")["version"] == 3
+
+    # 2) Concurrent close A fails while close B holds newer snapshot -> A rollback must not clobber B.
+    env_obj["jsons"]["w1"] = plot_pane(
+        "w1", "Metric 1", [{"type": "scatter", "name": "m1", "y": [1, 2, 99]}]
+    )
+    pending_a = server_utils.prepare_compare_panes_for_close(env_obj["jsons"], {"w1"})
+    env_obj["jsons"].pop("w1")
+    env_obj["jsons"]["w2"]["content"]["data"][0]["y"].append(88)
+    pending_b = server_utils.prepare_compare_panes_for_close(env_obj["jsons"], {"w2"})
+    env_obj["jsons"].pop("w2")
+
+    server_utils.rollback_compare_close_refreshes(env_obj, pending_a)
+    assert cmp_pane["content"]["data"][1]["y"] == [3, 4, 88]
+    server_utils.publish_compare_close_refreshes(sub, "expt", env_obj, pending_b)
+    assert cmp_pane["version"] == 4
+    assert cmp_pane["content"]["data"][1]["y"] == [3, 4, 88]
+
+    # 3) Concurrent close A commits first, then close B fails -> B rollback publishes A.
+    env_obj["jsons"]["w1"] = plot_pane(
+        "w1", "Metric 1", [{"type": "scatter", "name": "m1", "y": [1, 2, 101]}]
+    )
+    env_obj["jsons"]["w2"] = plot_pane(
+        "w2", "Metric 2", [{"type": "scatter", "name": "m2", "y": [3, 4, 88]}]
+    )
+    pending_a = server_utils.prepare_compare_panes_for_close(env_obj["jsons"], {"w1"})
+    env_obj["jsons"].pop("w1")
+    env_obj["jsons"]["w2"]["content"]["data"][0]["y"].append(202)
+    pending_b = server_utils.prepare_compare_panes_for_close(env_obj["jsons"], {"w2"})
+    env_obj["jsons"].pop("w2")
+
+    server_utils.publish_compare_close_refreshes(sub, "expt", env_obj, pending_a)
+    assert cmp_pane["version"] == 4
+    server_utils.rollback_compare_close_refreshes(env_obj, pending_b)
+    assert cmp_pane["version"] == 5
+    assert cmp_pane["content"]["data"][0]["y"] == [1, 2, 101]
+    assert cmp_pane["content"]["data"][1]["y"] == [3, 4, 88]
+    assert last(sub, "window_update")["version"] == 5
+
+
+def test_unnamed_trace_preserved_across_source_trace_removal_and_close(
+    env, inline_executor
+):
+    from visdom.server.handlers.web_handlers import UpdateHandler
+
+    env.state["expt"]["jsons"]["w_unnamed"] = plot_pane(
+        "w_unnamed",
+        "Mixed Traces",
+        [
+            {"type": "scatter", "name": "drop_me", "x": [0, 1], "y": [1, 2]},
+            {"type": "scatter", "name": "", "x": [0, 1], "y": [10, 20]},
+            {"type": "scatter", "name": "other", "x": [0, 1], "y": [90, 99]},
+        ],
+    )
+    sub = open_sub(env)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Unnamed Identity",
+        sources=[{"win": "w_unnamed", "traceIdx": 1}, {"win": "w2", "traceIdx": 0}],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+    cmp_pane = env.state["expt"]["jsons"][cmp_id]
+    assert cmp_pane["sources"] == [
+        {"win": "w_unnamed", "traceIdx": 1, "unnamedIdx": 0},
+        {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+    ]
+
+    # Remove drop_me via UpdateHandler.update so `other` shifts into index 1.
+    UpdateHandler.update(
+        env.state["expt"]["jsons"]["w_unnamed"],
+        {"name": "drop_me", "delete": True, "data": []},
+        max_text_lines=500,
+        max_old_content=50,
+        max_image_history=4,
+        max_plot_history=4,
+    )
+    assert [
+        t["name"] for t in env.state["expt"]["jsons"]["w_unnamed"]["content"]["data"]
+    ] == [
+        "",
+        "other",
+    ]
+
+    # Closing w_unnamed refreshes cmp_pane's snapshot using the shifted unnamed trace.
+    send(sub, cmd="close", eid="expt", data="w_unnamed")
+    assert cmp_pane["sources"] == [
+        {"win": "w_unnamed", "traceIdx": 0, "unnamedIdx": 0},
+        {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+    ]
+    assert [t["y"] for t in cmp_pane["content"]["data"]] == [[10, 20], [3, 4]]
+    assert cmp_pane["content"]["data"][0]["name"] == "Mixed Traces (trace 0)"
+
+    # Editing title preserves closed unnamed trace snapshot by unnamedIdx.
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=cmp_id,
+        title="Unnamed Identity Renamed",
+        sources=[
+            {"win": "w_unnamed", "traceIdx": 1, "unnamedIdx": 0},
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+        ],
+    )
+    assert cmp_pane["title"] == "Unnamed Identity Renamed"
+    assert [t["y"] for t in cmp_pane["content"]["data"]] == [[10, 20], [3, 4]]

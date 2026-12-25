@@ -73,6 +73,12 @@ def test_parse_compare_sources_deduplicates_and_excludes_self():
         [{"win": "w1", "traceIdx": 1.0}, {"win": "w2", "traceIdx": 0}],
         [{"win": "w1", "traceIdx": "0"}, {"win": "w2", "traceIdx": 0}],
         [{"win": "w1", "traceIdx": 0, "traceName": 123}, {"win": "w2", "traceIdx": 0}],
+        [{"win": "w1", "traceIdx": 0, "unnamedIdx": -1}, {"win": "w2", "traceIdx": 0}],
+        [
+            {"win": "w1", "traceIdx": 0, "unnamedIdx": True},
+            {"win": "w2", "traceIdx": 0},
+        ],
+        [{"win": "w1", "traceIdx": 0, "unnamedIdx": "0"}, {"win": "w2", "traceIdx": 0}],
         ["bad", "bad2"],
     ],
 )
@@ -561,3 +567,112 @@ def test_build_compare_plot_content_preserves_prefix_when_duplicate_source_close
 
     assert len(resolved) == 2
     assert [t["name"] for t in content["data"]] == ["A: loss", "B: loss"]
+
+
+def test_find_existing_compare_snapshot_trace_preserves_duplicate_name_indices():
+    old_sources = [
+        {"win": "w1", "traceIdx": 0, "traceName": "train"},
+        {"win": "w1", "traceIdx": 1, "traceName": "train"},
+        {"win": "w2", "traceIdx": 1, "traceName": "solo"},
+    ]
+    old_data = [
+        {"name": "train (0)", "y": [10]},
+        {"name": "train (1)", "y": [20]},
+        {"name": "solo", "y": [30]},
+    ]
+
+    assert (
+        find_existing_compare_snapshot_trace(
+            old_sources, old_data, {"win": "w1", "traceIdx": 0, "traceName": "train"}
+        )
+        == old_data[0]
+    )
+    assert (
+        find_existing_compare_snapshot_trace(
+            old_sources, old_data, {"win": "w1", "traceIdx": 1, "traceName": "train"}
+        )
+        == old_data[1]
+    )
+    # Unique name falls back across shifted index; duplicated name at missing index does not.
+    assert (
+        find_existing_compare_snapshot_trace(
+            old_sources, old_data, {"win": "w2", "traceIdx": 0, "traceName": "solo"}
+        )
+        == old_data[2]
+    )
+    assert (
+        find_existing_compare_snapshot_trace(
+            old_sources, old_data, {"win": "w1", "traceIdx": 2, "traceName": "train"}
+        )
+        is None
+    )
+
+
+def test_build_compare_plot_content_tracks_unnamed_trace_after_prefix_deletion():
+    env_jsons = {
+        "w1": _plot_pane(
+            "w1",
+            "Multi",
+            [
+                {"type": "scatter", "name": "drop_me", "y": [1]},
+                {"type": "scatter", "y": [10, 20]},
+                {"type": "scatter", "name": "other", "y": [99]},
+            ],
+        ),
+        "w2": _plot_pane(
+            "w2", "Single", [{"type": "scatter", "name": "solo", "y": [7]}]
+        ),
+    }
+
+    content, resolved, _title = build_compare_plot_content(
+        env_jsons,
+        [{"win": "w1", "traceIdx": 1}, {"win": "w2", "traceIdx": 0}],
+    )
+    assert resolved == [
+        {"win": "w1", "traceIdx": 1, "unnamedIdx": 0},
+        {"win": "w2", "traceIdx": 0, "traceName": "solo"},
+    ]
+    assert [t["y"] for t in content["data"]] == [[10, 20], [7]]
+    assert content["data"][0]["name"] == "Multi (trace 1)"
+
+    # Simulate deleting drop_me so `other` shifts into saved index 1 while
+    # the selected unnamed trace shifts to index 0.
+    env_jsons["w1"]["content"]["data"] = [
+        {"type": "scatter", "y": [10, 20]},
+        {"type": "scatter", "name": "other", "y": [99]},
+    ]
+    rebuilt, rebuilt_sources, _title = build_compare_plot_content(
+        env_jsons, resolved, fallback_data=content["data"]
+    )
+    assert rebuilt_sources == [
+        {"win": "w1", "traceIdx": 0, "unnamedIdx": 0},
+        {"win": "w2", "traceIdx": 0, "traceName": "solo"},
+    ]
+    assert [t["y"] for t in rebuilt["data"]] == [[10, 20], [7]]
+    assert rebuilt["data"][0]["name"] == "Multi (trace 0)"
+
+    # If all unnamed traces disappear, keep the saved snapshot rather than picking `other`.
+    env_jsons["w1"]["content"]["data"] = [
+        {"type": "scatter", "name": "other", "y": [99]}
+    ]
+    fallback_only, fallback_sources, _title = build_compare_plot_content(
+        env_jsons, resolved, fallback_data=content["data"]
+    )
+    assert fallback_sources == resolved
+    assert [t["y"] for t in fallback_only["data"]] == [[10, 20], [7]]
+    assert (
+        find_existing_compare_snapshot_trace(
+            resolved,
+            content["data"],
+            {"win": "w1", "traceIdx": 0, "unnamedIdx": 0},
+        )
+        == content["data"][0]
+    )
+    assert (
+        find_existing_compare_snapshot_trace(
+            resolved,
+            content["data"],
+            {"win": "w1", "traceIdx": 1, "unnamedIdx": 1},
+        )
+        is None
+    )
