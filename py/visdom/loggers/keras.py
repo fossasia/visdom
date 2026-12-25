@@ -8,6 +8,8 @@
 import datetime
 import warnings
 
+from visdom.utils.shared_utils import get_rand_id
+
 try:
     from tensorflow.keras.callbacks import Callback
 except ImportError:
@@ -65,9 +67,10 @@ class VisdomKerasLogger(Callback):
 
     Tracking finishes the env's experiment when fit() returns, and a
     finished experiment rejects further writes, so one env holds one
-    tracked run. Give each run in a sweep its own env; reusing an env
-    keeps plotting but leaves the later runs out of the experiment
-    record. Keras reports no exception to on_train_end, so a tracked run
+    tracked run. With the default client, create a new logger per run
+    to get a distinct environment automatically. If you set an env on
+    the logger or client, choose a different one for each tracked run.
+    Keras reports no exception to on_train_end, so a tracked run
     is always recorded as "finished" — call viz.finish_experiment(
     status="failed", env=...) directly to record a run that did not.
 
@@ -94,12 +97,16 @@ class VisdomKerasLogger(Callback):
     def __init__(self, viz, env=None, log_every=None, params=None):
         super().__init__()
         self.viz = viz
-        _viz_env = getattr(viz, "env", None)
-        self.env = (
-            env
-            or (_viz_env if _viz_env and _viz_env != "main" else None)
-            or "keras_{}".format(datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
-        )
+        client_env = getattr(viz, "env", None)
+        if env:
+            self.env = env
+        elif client_env and client_env != "main":
+            self.env = client_env
+        else:
+            self.env = datetime.datetime.now().strftime("keras_%Y%m%d_%H%M%S")
+            if params is not None:
+                # Runs created in the same second must not share an experiment.
+                self.env += f"_{get_rand_id()}"
         if log_every is not None:
             log_every = int(log_every)
             if log_every < 1:
