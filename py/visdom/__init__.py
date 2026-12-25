@@ -24,14 +24,18 @@ import json
 import hashlib
 import ipaddress
 
+import datetime
 import math
 import re
 import base64
 import binascii
+import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
+from decimal import Decimal
 import numbers
+import operator
 from urllib.parse import quote, urlparse, urlunparse
 import logging
 import warnings
@@ -317,6 +321,17 @@ def _finite_range(ar, *, as_float=True):
     if as_float:
         return float(ar_min), float(ar_max)
     return ar_min.item(), ar_max.item()
+
+
+def _json_strings(value):
+    """``value`` with an ndarray turned into a list and bytes decoded to text."""
+    if isndarray(value):
+        value = value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_json_strings(item) for item in value]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 def _title2str(opts):
@@ -857,6 +872,216 @@ def _compute_pr_curve(y_true, y_score, pos_label=1):
     return precision, recall
 
 
+def _squeeze_vector(x):
+    """Turn an (n, 1) column into 1-D; other shapes are left as they are.
+
+    A (1, k) row is not flattened: it may be one sample's class scores.
+    """
+    x = np.asarray(x)
+    if x.ndim == 2 and x.shape[1] == 1:
+        x = x.reshape(-1)
+    return x
+
+
+def _is_missing(value):
+    if value is None:
+        return True
+    try:
+        return bool(value != value)  # NaN and NaT
+    except (TypeError, ValueError):
+        return True  # pandas NA can't be compared
+
+
+_LABEL_KINDS = "y_true should hold only numbers or only strings, with no missing values"
+
+
+def _label_vector(y_true):
+    """Return labels as a typed 1-D array, refusing missing or mixed values.
+
+    Checked value by value first: numpy would turn ``["yes", nan]`` into
+    ``["yes", "nan"]`` and ``[0, "1"]`` into ``["0", "1"]``. Labels that a
+    typed array would merge, such as ``2**63 - 1`` and ``2**63`` as floats,
+    are kept as objects.
+    """
+    if isinstance(y_true, (list, tuple)):
+        y_true = np.array(y_true, dtype=object)
+    y_true = _squeeze_vector(y_true)
+    if y_true.dtype.kind not in "biufUSO":
+        raise ValueError(_LABEL_KINDS)  # complex, datetime (NaT), ...
+    if y_true.dtype != object or y_true.ndim != 1:
+        return y_true
+    values = y_true.tolist()
+    if any(isinstance(value, (list, tuple)) for value in values):
+        raise ValueError("y_true and y_prob should have 1 dim")
+    kinds = {
+        str if isinstance(value, str) else bytes if isinstance(value, bytes) else None
+        for value in values
+    }
+    if len(kinds) > 1 or any(_is_missing(v) for v in values):
+        raise ValueError(_LABEL_KINDS)
+    values = [_plain_label(value) for value in values]
+    if not all(isinstance(v, (str, bytes, numbers.Real)) for v in values):
+        raise ValueError(_LABEL_KINDS)
+    if any(isinstance(v, float) and not math.isfinite(v) for v in values):
+        raise ValueError("y_true should only contain finite values")
+    typed = np.array(values)
+    if typed.dtype.kind in "biufUS" and typed.tolist() != values:
+        typed = np.array(values, dtype=object)
+    return typed
+
+
+def _could_be_label(labels, pos_label):
+    """Whether ``pos_label`` is a value of the same kind as ``labels``."""
+    if _is_missing(pos_label):
+        return False
+    kind = labels.dtype.kind
+    if kind == "O" and isinstance(labels[0], (str, bytes)):
+        return isinstance(pos_label, str if isinstance(labels[0], str) else bytes)
+    if kind in "biuf" or kind == "O" and isinstance(labels[0], numbers.Real):
+        return isinstance(pos_label, numbers.Integral) or (
+            isinstance(pos_label, numbers.Real) and math.isfinite(pos_label)
+        )
+    if kind == "U":
+        return isinstance(pos_label, str)
+    if kind == "S":
+        return isinstance(pos_label, bytes)
+    return False
+
+
+def _plain_label(value):
+    """A numpy number as a Python one, which compares exactly with any other."""
+    return value.item() if isinstance(value, (np.number, np.bool_)) else value
+
+
+def _same_label(a, b):
+    return bool(_plain_label(a) == _plain_label(b))
+
+
+def _equal_to(values, labels, label):
+    """``values == label``, given the distinct ``labels`` in ``values``.
+
+    Only those are compared with it, since numpy would cast the values first:
+    an int array against a float compares ``2**53`` and ``2**53 + 1`` as equal.
+    """
+    if values.dtype == object:
+        return np.array([_same_label(value, label) for value in values])
+    mask = np.zeros(values.shape, dtype=bool)
+    for value in labels:
+        if _same_label(value, label):
+            mask |= values == value
+    return mask
+
+
+def _calibration_pos_label(labels, pos_label):
+    """Return the positive class, following sklearn.
+
+    With ``pos_label=None`` the labels must be {0, 1} or {-1, 1} (or one of
+    them), and 1 is positive. A given ``pos_label`` must be a value of the
+    same kind as the labels, and one of them when both classes are present.
+    A single class can't show what the other class is, so there it may be
+    absent: those samples are all negatives.
+    """
+    if pos_label is None:
+        values = set(labels.tolist())
+        if labels.dtype.kind not in "biuf" or not (
+            values <= {0, 1} or values <= {-1, 1}
+        ):
+            raise ValueError(
+                "y_true takes values {} and pos_label is not specified: make "
+                "y_true take values in {{0, 1}} or {{-1, 1}}, or pass "
+                "pos_label".format(labels.tolist())
+            )
+        return 1
+    if not _could_be_label(labels, pos_label):
+        raise ValueError(
+            "pos_label={!r} can't be a label of y_true, which holds {}".format(
+                pos_label, labels.tolist()
+            )
+        )
+    if len(labels) == 2 and not any(_same_label(v, pos_label) for v in labels):
+        raise ValueError(
+            "pos_label={!r} is not one of the labels {}".format(
+                pos_label, labels.tolist()
+            )
+        )
+    return pos_label
+
+
+# Each bin costs a few arrays of n_bins floats, so a huge count would only
+# exhaust memory; no reliability diagram needs more bins than this.
+_MAX_CALIBRATION_BINS = 10**6
+
+
+def _compute_calibration_curve(
+    y_true, y_prob, n_bins=10, strategy="uniform", pos_label=1
+):
+    """Bin predicted probabilities and compare them with observed frequencies.
+
+    Returns ``(prob_true, prob_pred, counts, ece)`` for the non-empty bins:
+    the fraction of positives, the mean predicted probability, the number of
+    samples in each bin, and the expected calibration error. The binning and
+    the ``pos_label`` rules are the same as
+    ``sklearn.calibration.calibration_curve``.
+    """
+    y_true = _label_vector(y_true)
+    y_prob = _squeeze_vector(y_prob)
+    if y_prob.dtype == object and y_prob.ndim == 1:
+        y_prob = np.array(y_prob.tolist())
+    if np.iscomplexobj(y_prob):
+        raise ValueError("y_prob should only contain real values")
+    if y_prob.dtype.kind not in "biuf":
+        raise ValueError("y_prob should be numeric probabilities")
+    y_prob = y_prob.astype(float)
+    if y_true.ndim != 1 or y_prob.ndim != 1:
+        raise ValueError("y_true and y_prob should have 1 dim")
+    if y_true.shape[0] != y_prob.shape[0]:
+        raise ValueError("y_true and y_prob should match")
+    if y_true.shape[0] == 0:
+        raise ValueError("y_true and y_prob should be non-empty")
+    if not np.all(np.isfinite(y_prob)):
+        raise ValueError("y_prob should only contain finite values")
+    if y_prob.min() < 0 or y_prob.max() > 1:
+        raise ValueError("y_prob should be probabilities in [0, 1]")
+    if y_true.dtype.kind == "f" and not np.all(np.isfinite(y_true)):
+        raise ValueError("y_true should only contain finite values")
+    labels = np.unique(y_true)
+    if len(labels) > 2:
+        raise ValueError("calibration_curve supports binary labels only")
+    pos_label = _calibration_pos_label(labels, pos_label)
+    if isinstance(n_bins, bool) or not isinstance(n_bins, (int, np.integer)):
+        raise ValueError("n_bins should be a positive integer")
+    if not 1 <= n_bins <= _MAX_CALIBRATION_BINS:
+        raise ValueError(
+            "n_bins should be a positive integer up to {}".format(_MAX_CALIBRATION_BINS)
+        )
+
+    if strategy == "uniform":
+        bins = np.linspace(0.0, 1.0, n_bins + 1)
+    elif strategy == "quantile":
+        bins = np.percentile(y_prob, np.linspace(0, 1, n_bins + 1) * 100)
+    else:
+        raise ValueError("strategy should be 'uniform' or 'quantile'")
+
+    positive = _equal_to(y_true, labels, pos_label).astype(float)
+    if not positive.any():
+        warnings.warn(
+            "y_true has no samples of pos_label={!r}, so every bin's fraction "
+            "of positives is 0".format(pos_label),
+            stacklevel=3,
+        )
+    binids = np.searchsorted(bins[1:-1], y_prob)
+    bin_sums = np.bincount(binids, weights=y_prob, minlength=n_bins)
+    bin_true = np.bincount(binids, weights=positive, minlength=n_bins)
+    bin_total = np.bincount(binids, minlength=n_bins)
+
+    nonzero = bin_total != 0
+    counts = bin_total[nonzero]
+    prob_true = bin_true[nonzero] / counts
+    prob_pred = bin_sums[nonzero] / counts
+    ece = float(np.sum(counts * np.abs(prob_true - prob_pred)) / y_prob.shape[0])
+    return prob_true, prob_pred, counts, ece
+
+
 def _coerce_curve_xy(x, y, x_name, y_name, y_tiebreak_descending=False):
     """Validate and sort precomputed curve arrays by x, breaking ties in y.
 
@@ -938,9 +1163,34 @@ def _column_legend_opts(opts):
         return {}
     legend = opts.get("legend")
     if isndarray(legend):
-        legend = [_json_legend_label(label) for label in legend.tolist()]
-        opts = dict(opts, legend=legend)
+        opts = dict(opts, legend=_label_list(legend))
     return opts
+
+
+def _list_name_opts(opts):
+    """Return ``opts`` with ndarray ``rownames`` and ``columnnames`` as lists.
+
+    The caller's dict is copied, not changed, when something is converted.
+    Names are one per row or column, so an array of any shape is read flat.
+    """
+    if opts is None:
+        return {}
+    names = {
+        key: _label_list(opts[key])
+        for key in ("rownames", "columnnames")
+        if isndarray(opts.get(key))
+    }
+    return dict(opts, **names) if names else opts
+
+
+def _label_list(labels):
+    """Return an ndarray of labels as a flat list of values JSON can carry.
+
+    The elements are read one by one rather than through ``tolist()``, which
+    turns a nanosecond ``datetime64`` into a bare integer. ``flat`` is used as
+    ``ravel()`` leaves an ``np.matrix`` two-dimensional.
+    """
+    return [_json_legend_label(label) for label in labels.flat]
 
 
 def _json_legend_label(label):
@@ -948,8 +1198,21 @@ def _json_legend_label(label):
 
     ``item()`` hands back a NumPy scalar for extended precision types, so
     those go through ``float``/``complex`` instead. One too large for a
-    double is kept as its text rather than collapsing to infinity.
+    double is kept as its text rather than collapsing to infinity. Dates and
+    times become ISO 8601 text, which Plotly reads as dates. A masked entry
+    is missing, so it is sent as ``null``, as ``tolist()`` would give it. A
+    record of a structured masked array goes through its own ``tolist()``,
+    which gives its masked fields as ``null`` too, where ``item()`` would give
+    their hidden values.
     """
+    if label is np.ma.masked:
+        return None
+    if isinstance(label, np.ma.mvoid):
+        return label.tolist()
+    if isinstance(label, (np.datetime64, np.timedelta64, datetime.timedelta)):
+        return str(label)
+    if isinstance(label, (datetime.date, datetime.time)):
+        return label.isoformat()
     if isinstance(label, bytes):
         return label.decode("utf-8", errors="replace")
     if isinstance(label, np.generic):
@@ -1966,6 +2229,8 @@ class Visdom(object):
 
         A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`,
         `tag.owner`) when it is ambiguous; metrics compare on their latest value.
+        Quote a name that is not a plain identifier, such as one with a space or
+        a slash: `"Train Loss" < 0.5`, `"metric.val/loss" < 0.5`.
         `query=None` returns everything. Results are sorted by `sort_by` (any of
         those same names, newest-created first by default) and paged with
         `limit`/`offset`.
@@ -2940,10 +3205,19 @@ class Visdom(object):
                 img = np.transpose(img, (1, 2, 0))
                 im = Image.fromarray(img, mode="RGBA")
             else:
-                raise ValueError(
+                message = (
                     f"Unsupported number of image channels: {nchannels}. "
                     "Only 1 (grayscale), 3 (RGB), or 4 (RGBA) channels are supported."
                 )
+                # (8, 8, 3) may be an HxWxC image or an 8-channel feature map,
+                # so the transpose is offered, not asserted.
+                if img.shape[0] > 4 and img.shape[1] > 4 and img.shape[2] in (1, 3, 4):
+                    message += (
+                        f" If shape {img.shape} is HxWxC (channels last), use"
+                        " np.transpose(img, (2, 0, 1)), or img.permute(2, 0, 1)"
+                        " for a torch tensor, first."
+                    )
+                raise ValueError(message)
         else:
             raise ValueError(
                 f"Unsupported image dimensions: {img.ndim}. "
@@ -3205,12 +3479,39 @@ class Visdom(object):
             if tensor.shape[0] == 1:  # if single-channel, convert to 3-channel
                 tensor = np.repeat(tensor, 3, 0)
             return self.image(tensor, win, env, opts)
+        if tensor.ndim == 4 and tensor.shape[1] not in (1, 3, 4):
+            # Checked before the grid, so the message names the batch's shape.
+            message = (
+                f"Unsupported number of image channels: {tensor.shape[1]}. "
+                "Only 1 (grayscale), 3 (RGB), or 4 (RGBA) channels are supported."
+            )
+            if (
+                tensor.shape[1] > 4  # both sides look like an image's,
+                and tensor.shape[2] > 4  # as in image()
+                and tensor.shape[3] in (1, 3, 4)
+                and tensor.size
+            ):
+                message += (
+                    f" If shape {tensor.shape} is NxHxWxC (channels last), use"
+                    " np.transpose(batch, (0, 3, 1, 2)), or batch.permute(0, 3, 1, 2)"
+                    " for a torch tensor, first."
+                )
+            raise ValueError(message)
         if tensor.ndim == 4 and tensor.shape[1] == 1:  # single-channel images
             tensor = np.repeat(tensor, 3, 1)
 
         # make 4D tensor of images into a grid
         nmaps = tensor.shape[0]
-        xmaps = min(nrow, nmaps)
+        if nmaps == 0:
+            raise ValueError("images() needs at least one image")
+        # Any integer index value, such as np.array(2) or torch.tensor(2).
+        try:
+            rows = 0 if isinstance(nrow, bool) else operator.index(nrow)
+        except TypeError:
+            rows = 0
+        if rows < 1:
+            raise ValueError("nrow should be a positive integer, got {!r}".format(nrow))
+        xmaps = min(rows, nmaps)
         ymaps = int(math.ceil(float(nmaps) / xmaps))
         height = int(tensor.shape[2] + 2 * padding)
         width = int(tensor.shape[3] + 2 * padding)
@@ -3295,6 +3596,7 @@ class Visdom(object):
             assert tensor.ndim == 1 or (
                 tensor.ndim == 2 and tensor.shape[1] == 2
             ), "tensor should be 1D vector or 2D matrix with 2 columns (or 2 rows)"
+            assert tensor.size > 0, "audio tensor must not be empty"
             # Checked after the shape, so the channel count is the real one.
             channels = tensor.shape[1] if tensor.ndim == 2 else 1
             opts["sample_frequency"] = _audio_sample_rate(
@@ -3489,6 +3791,13 @@ class Visdom(object):
         `step` can be a scalar or a 1D series matching the metric length. When
         `update='append'`, `step` must be specified to avoid repeatedly appending
         points at the same x-coordinate.
+
+        `opts.legend` can map metric names to display labels. Reuse this mapping
+        on updates to keep labels attached to their metrics when the order changes
+        or only a subset is updated. Missing keys use the metric name, which
+        cannot match another metric's mapped label. List/tuple legends are
+        positional at creation. Updates use metric names and warn if the supplied
+        labels differ from the current metric names.
         """
         _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
@@ -3538,17 +3847,43 @@ class Visdom(object):
         if opts.get("legend") is None:
             legend = names
             opts["legend"] = legend
+        elif isinstance(opts["legend"], Mapping):
+            mapping = opts["legend"]
+            labels = mapping.values()
+            assert all(
+                isinstance(label, str) for label in labels
+            ), "legend mapping values should be strings"
+            reserved_labels = set(labels)
+            assert len(reserved_labels) == len(
+                mapping
+            ), "legend labels should be unique"
+            assert all(
+                name in mapping or name not in reserved_labels for name in names
+            ), "legend labels should be unique"
+            legend = [mapping.get(name, name) for name in names]
+            assert len(set(legend)) == len(legend), "legend labels should be unique"
+            opts["legend"] = legend
         else:
             legend = opts["legend"]
             assert isinstance(legend, (tuple, list)), "legend should be a list or tuple"
-            assert len(legend) >= len(
-                names
-            ), "legend should have at least as many entries as metrics"
+            if update is None:
+                assert len(legend) >= len(
+                    names
+                ), "legend should have at least as many entries as metrics"
+            else:
+                if list(legend) != names:
+                    warnings.warn(
+                        "Positional legends do not select traces on learning_curve updates. "
+                        "Use a metric-name mapping for custom labels.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                legend = names
 
         if update is not None:
             result = None
-            # Send one named update per metric so mapping order cannot swap traces.
-            for name, values in zip(names, series):
+            # A keyed legend keeps custom trace names stable across updates.
+            for name, values in zip(legend, series):
                 metric_opts = None
                 if update != "remove":
                     metric_opts = dict(opts)
@@ -3602,7 +3937,7 @@ class Visdom(object):
         - `opts.markercolor`      : marker color (`np.array`; default = `None`)
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
-        - `opts.textlabels`       : text label for each point (`list`: default = `None`)
+        - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
         - `opts.legend`           : `list` or `tuple` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
@@ -3616,6 +3951,7 @@ class Visdom(object):
             )
 
         send_layout_create = False
+        named_update = update is not None and name is not None
 
         if update == "remove":
             assert win is not None
@@ -3704,7 +4040,16 @@ class Visdom(object):
 
         L = opts.get("textlabels")
         if L is not None:
-            L = np.ravel(L)
+            if isndarray(L):
+                # ``opts`` is sent along with the traces, so it needs a list too.
+                opts["textlabels"] = _label_list(L)
+                # An object array keeps each label as it is. ``np.ravel`` would
+                # settle on one dtype, making text of the 1 in ``[1, "a"]`` and
+                # rounding large ``uint64`` values.
+                L = np.empty(len(opts["textlabels"]), dtype=object)
+                L[:] = opts["textlabels"]
+            else:
+                L = np.ravel(L)
             assert len(L) == X.shape[0], "textlabels and X should have same shape"
 
         _title2str(opts)
@@ -3755,7 +4100,9 @@ class Visdom(object):
         for position, k in enumerate(labels):
             ind = runs[position]
             if run_lengths[position]:
-                if opts.get("legend") is not None:
+                if named_update and name in (opts.get("legend") or ()):
+                    trace_name = name
+                elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
                 elif len(labels) == 1 and name is not None:
                     trace_name = name
@@ -3851,6 +4198,10 @@ class Visdom(object):
                     endpoint = "update"
             return self._send(data_to_send, endpoint=endpoint)
 
+        sent_opts = opts
+        if update and name is not None and name in (opts.get("legend") or ()):
+            sent_opts = {key: val for key, val in opts.items() if key != "legend"}
+
         # Only send updates to the layout on the first plot, future updates
         # need to use `update_window_opts`
         data_to_send = {
@@ -3858,7 +4209,7 @@ class Visdom(object):
             "win": win,
             "eid": env,
             "layout": _opts2layout(opts, is3d) if update is None else {},
-            "opts": opts,
+            "opts": sent_opts,
         }
         endpoint = "events"
         if update:
@@ -4215,6 +4566,96 @@ class Visdom(object):
             }
         )
 
+    def calibration_curve(
+        self,
+        y_true,
+        y_prob,
+        n_bins=10,
+        strategy="uniform",
+        pos_label=1,
+        win=None,
+        env=None,
+        opts=None,
+    ):
+        """
+        Draw a calibration curve (reliability diagram) for binary
+        classification.
+
+        Predicted probabilities `y_prob` are grouped into `n_bins` bins, and
+        each bin's mean predicted probability is plotted against the fraction
+        of positives in it. `strategy` is `uniform` (equal-width bins) or
+        `quantile` (bins with about the same number of samples). Empty bins
+        are skipped, and `n_bins` can be up to 1,000,000. The title shows the
+        expected calibration error (ECE).
+
+        `y_true` and `y_prob` are 1-D, or `(n, 1)` columns. Labels are numbers
+        or strings. `pos_label` is the positive class (default 1, as in
+        `roc_curve`). `None` infers it as sklearn does, for {0, 1} or {-1, 1}
+        labels. It must be a value of the same kind as the labels, and one of
+        them when both classes are present. If no sample is positive, a
+        warning says so.
+
+        The following `opts` are supported:
+
+        - `opts.title`      : plot title (`string`; default includes ECE)
+        - `opts.legend`     : two legend labels for curve and diagonal (`list`)
+        - `opts.xlabel`     : x-axis label (`string`; default = `Mean predicted probability`)
+        - `opts.ylabel`     : y-axis label (`string`; default = `Fraction of positives`)
+        - `opts.layoutopts` : additional backend layout options (`dict`)
+        """
+        # Lists are not converted up front, so missing labels can be seen.
+        if not isinstance(y_true, (list, tuple)):
+            y_true = _to_numpy(y_true)
+        y_prob = _to_numpy(y_prob)
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+
+        prob_true, prob_pred, counts, ece = _compute_calibration_curve(
+            y_true=y_true,
+            y_prob=y_prob,
+            n_bins=n_bins,
+            strategy=strategy,
+            pos_label=pos_label,
+        )
+
+        opts = dict(opts)
+        opts["xlabel"] = opts.get("xlabel", "Mean predicted probability")
+        opts["ylabel"] = opts.get("ylabel", "Fraction of positives")
+        opts["legend"] = _curve_legend(
+            opts.get("legend"), ["Model", "Perfectly calibrated"]
+        )
+        opts["title"] = opts.get("title", "Calibration Curve (ECE={:.4f})".format(ece))
+
+        data = [
+            {
+                "x": prob_pred.tolist(),
+                "y": prob_true.tolist(),
+                "text": ["n={}".format(int(c)) for c in counts],
+                "name": opts["legend"][0],
+                "type": "scatter",
+                "mode": "lines+markers",
+            },
+            {
+                "x": [0.0, 1.0],
+                "y": [0.0, 1.0],
+                "name": opts["legend"][1],
+                "type": "scatter",
+                "mode": "lines",
+                "line": {"dash": "dash"},
+            },
+        ]
+
+        return self._send(
+            {
+                "data": data,
+                "win": win,
+                "eid": env,
+                "layout": _opts2layout(opts),
+                "opts": opts,
+            }
+        )
+
     @pytorch_wrap
     def heatmap(self, X, win=None, env=None, update=None, opts=None):
         """
@@ -4235,8 +4676,8 @@ class Visdom(object):
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
-        - `opts.columnnames`: `list` containing x-axis labels
-        - `opts.rownames`: `list` containing y-axis labels
+        - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+        - `opts.rownames`: `list` or `ndarray` containing y-axis labels
         - `opts.nancolor`: if not None, color for plotting nan
                            (`string`; default = `None`)
         """
@@ -4267,7 +4708,7 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = {} if opts is None else opts
+        opts = _list_name_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -4521,11 +4962,11 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
 
-            - `opts.rownames`: `list` containing x-axis labels
+            - `opts.rownames`: `list` or `ndarray` containing x-axis labels
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = _column_legend_opts(opts)
+        opts = _list_name_opts(_column_legend_opts(opts))
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
@@ -5245,18 +5686,22 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.labels`     : list of node labels (alternative to the `labels` arg)
+        - `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
         - `opts.pad`        : node padding in px (`number`; default = 15)
         - `opts.thickness`  : node thickness in px (`number`; default = 20)
         - `opts.orientation`: `'h'` (default) or `'v'`
-        - `opts.nodecolor`  : node color(s) (`string` or list of strings)
-        - `opts.linkcolor`  : link color(s) (`string` or list of strings)
+        - `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+        - `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
         - `opts.layoutopts` : `dict` of additional backend layout options, e.g.
           `layoutopts = {'plotly': {'font': {'size': 10}}}`.
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        # opts are sent along with the plot, so they have to be JSON serializable too.
+        for key in ("labels", "nodecolor", "linkcolor"):
+            if opts.get(key) is not None:
+                opts[key] = _json_strings(opts[key])
 
         source = np.asarray(source)
         target = np.asarray(target)
@@ -5302,7 +5747,7 @@ class Visdom(object):
 
         node = {"pad": pad, "thickness": thickness}
         if labels is not None:
-            node["label"] = list(labels)
+            node["label"] = _json_strings(list(labels))
         if opts.get("nodecolor") is not None:
             node["color"] = opts.get("nodecolor")
 
@@ -5333,7 +5778,6 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
     def dual_axis_lines(self, X=None, Y1=None, Y2=None, opts=None, win=None, env=None):
         """
         This function will create a line plot using plotly with different Y-Axis.
@@ -5361,13 +5805,32 @@ class Visdom(object):
         - `opts.bottom` :  Set the bottom margin of the plot
         - `opts.right` :  Set the right margin of the plot
         - `opts.left` :  Set the left margin of the plot
+        - `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`)
         """
         assert X is not None, "X Cannot be None"
         assert Y1 is not None, "Y1 Cannot be None"
         assert Y2 is not None, "Y2 Cannot be None"
-        X = np.asarray(X)
-        Y1 = np.asarray(Y1)
-        Y2 = np.asarray(Y2)
+
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+        if opts.get("xtype") is not None:
+            xtype = opts.get("xtype")
+            assert isstr(xtype), "xtype should be a string"
+            assert xtype in (
+                "linear",
+                "log",
+                "date",
+                "category",
+            ), "xtype should be one of 'linear', 'log', 'date', 'category'"
+
+        # Convert after preserving the raw sequence so mixed inputs like
+        # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
+        raw_X = X
+        X = np.asarray(_to_numpy(X))
+        Y1 = np.asarray(_to_numpy(Y1))
+        Y2 = np.asarray(_to_numpy(Y2))
+
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
         if X.ndim == 2 and X.shape[1] == 1:
@@ -5377,11 +5840,58 @@ class Visdom(object):
             # assertion below.
             X, Y1, Y2 = X.reshape(-1), Y1.reshape(-1), Y2.reshape(-1)
         assert X.ndim == 1, "values of X should be one-dimensional"
-        if opts is None:
-            opts = {}
-            opts["height"] = 300
-            opts["width"] = 500
-        X = X.astype(float).tolist()
+
+        if isinstance(raw_X, (list, tuple)) and any(
+            isinstance(
+                row[0] if isinstance(row, (list, tuple)) else row,
+                (bool, np.bool_),
+            )
+            for row in raw_X
+        ):
+            raise TypeError(
+                "values of X must be numeric, datetime, or string categories"
+            )
+
+        inferred_xtype = None
+        if hasattr(X, "dtype") and np.issubdtype(X.dtype, np.number):
+            X = X.astype(float).tolist()
+        elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.datetime64):
+            X = X.astype(str).tolist()
+            inferred_xtype = "date"
+        elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.character):
+            X = X.astype(str).tolist()
+            inferred_xtype = "category"
+        elif len(X) == 0:
+            X = []
+        elif all(
+            isinstance(val, (datetime.date, datetime.datetime, np.datetime64))
+            for val in X
+        ):
+            X = [
+                val.isoformat() if hasattr(val, "isoformat") else str(val) for val in X
+            ]
+            inferred_xtype = "date"
+        elif all(isinstance(val, str) for val in X):
+            X = [str(val) for val in X]
+            inferred_xtype = "category"
+        elif all(
+            isinstance(val, (numbers.Real, np.number, Decimal))
+            and not isinstance(val, (bool, np.bool_))
+            for val in X
+        ):
+            X = [float(val) for val in X]
+        elif all(
+            isinstance(val, (str, numbers.Real, np.number, Decimal))
+            and not isinstance(val, (bool, np.bool_))
+            for val in X
+        ) and any(isinstance(val, str) for val in X):
+            X = [str(val) for val in X]
+            inferred_xtype = "category"
+        else:
+            raise TypeError(
+                "values of X must be numeric, datetime, or string categories"
+            )
+
         Y1 = Y1.astype(float).tolist()
         Y2 = Y2.astype(float).tolist()
         trace1 = {
@@ -5427,6 +5937,11 @@ class Visdom(object):
                 "l": opts.get("left", 60),
             },
         }
+        if opts.get("xtype") is not None:
+            layout["xaxis"] = {"type": opts["xtype"]}
+        elif inferred_xtype is not None:
+            layout["xaxis"] = {"type": inferred_xtype}
+
         if "height" not in opts:
             opts["height"] = 300
         if "width" not in opts:
