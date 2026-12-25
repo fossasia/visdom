@@ -848,6 +848,9 @@ monitor.stop()
 - `env`: environment to plot in (default: the client's own env)
 - `interval`: seconds between samples (default: 5)
 - `is_main_process`: set `True` or `False` to choose which process is monitored; by default only global rank 0 of a distributed job is
+- `gpu`: set `False` to leave out the GPU plots (default: `True`)
+
+**Note:** if `nvidia-ml-py` (NVIDIA) or `amdsmi` (AMD) is installed and finds a GPU, up to two more plots, `GPU usage (%)` and `GPU memory (MB)` (windows `system_gpu_util`, `system_gpu_mem`), show one line per GPU that library can read. NVIDIA is tried first, and a metric a GPU cannot report is left out. These are whole-device numbers, not the share of this script. Without the library or a device nothing extra is plotted.
 
 **Note:** the windows have fixed ids (`system_cpu`, `system_ram`), so a second run in the same env replaces them instead of adding more.
 
@@ -1150,7 +1153,7 @@ The following `opts` are supported:
 - `opts.markercolor`      : color per marker. (`torch.*Tensor`; default = `nil`)
 - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
 - `opts.legend`           : `table` containing legend names
-- `opts.textlabels`       : text label for each point (`list`: default = `None`)
+- `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
 - `opts.aspectmode`       : how the three axes of a 3D plot are scaled (`string`; default = `'auto'`). One of:
   - `auto`   : proportional to the data extents (like `data`), but Plotly switches to `cube` when one axis spans more than 4x the others -- so a plot with one dominant dimension silently renders distorted.
   - `data`   : always proportional to the data extents, so 1 unit looks the same on every axis -- use this for point clouds, SLAM maps, trajectories, or anything where shape must be preserved.
@@ -1322,8 +1325,8 @@ The following `opts` are supported:
 - `opts.colormap`   : colormap (`string`; default = `'Viridis'`)
 - `opts.xmin`       : clip minimum value (`number`; default = `X:min()`)
 - `opts.xmax`       : clip maximum value (`number`; default = `X:max()`)
-- `opts.columnnames`: `table` containing x-axis labels
-- `opts.rownames`   : `table` containing y-axis labels
+- `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+- `opts.rownames`   : `list` or `ndarray` containing y-axis labels
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.nancolor`   : color for plotting `NaN`s. If this is `None`, `NaN`s will be plotted as transparent. (`string`; default = `None`)
 
@@ -1363,7 +1366,7 @@ that contains the corresponding x-axis values.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.rownames`: `table` containing x-axis labels
+- `opts.rownames`: `list` or `ndarray` containing x-axis labels
 - `opts.stacked`    : stack multiple columns in `X`
 - `opts.legend`     : `table` containing legend labels
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
@@ -1626,7 +1629,7 @@ Optional arguments:
 
 #### vis.get_env_list
 
-This function returns a list of all of the environments on the server at the time of calling. It takes no arguments.
+This function returns a list of all of the environments on the server at the time of calling. It takes no arguments. Returns `None` if the request fails or returns an invalid reply (unless `raise_exceptions=True`).
 
 
 #### vis.get_window_data
@@ -1778,11 +1781,12 @@ Arguments:
 
 #### vis.search_experiments
 
-This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
+This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Quote a name that is not a plain identifier, such as one with a space or a slash. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
 
 ```python
 vis.search_experiments("lr < 0.01 AND acc > 0.9")
 vis.search_experiments("status = finished AND (dataset contains mnist)")
+vis.search_experiments('"Train Loss" < 0.5 AND "metric.val/loss" < 0.6')
 ```
 
 Arguments:

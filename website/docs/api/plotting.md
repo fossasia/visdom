@@ -52,7 +52,7 @@ vis.scatter(X=np.random.rand(20, 2), win=win, update='append')
 | `opts.markercolor` | `nil` | Color per marker (`torch.*Tensor`) |
 | `opts.markerborderwidth` | `0.5` | Marker border line width (`float`) |
 | `opts.legend` | — | Table containing legend names |
-| `opts.textlabels` | `None` | Text label for each point (`list`) |
+| `opts.textlabels` | `None` | Text label for each point (`list` or `ndarray`) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 | `opts.traceopts` | — | Dict mapping trace names to additional trace options |
 | `opts.webgl` | `false` | Use WebGL for plotting (`boolean`) |
@@ -194,8 +194,8 @@ vis.heatmap(
 | `opts.colormap` | `'Viridis'` | Colormap (`string`) |
 | `opts.xmin` | `X:min()` | Clip minimum value (`number`) |
 | `opts.xmax` | `X:max()` | Clip maximum value (`number`) |
-| `opts.columnnames` | — | Table containing x-axis labels |
-| `opts.rownames` | — | Table containing y-axis labels |
+| `opts.columnnames` | — | `list` or `ndarray` containing x-axis labels |
+| `opts.rownames` | — | `list` or `ndarray` containing y-axis labels |
 | `opts.layoutopts` | — | Dict of additional layout options |
 | `opts.nancolor` | `None` | Color for plotting `NaN`s (`string`) |
 
@@ -232,7 +232,7 @@ vis.bar(
 
 | Option | Description |
 |--------|-------------|
-| `opts.rownames` | Table containing x-axis labels |
+| `opts.rownames` | `list` or `ndarray` containing x-axis labels |
 | `opts.stacked` | Stack multiple columns in `X` |
 | `opts.legend` | Table containing legend labels |
 | `opts.layoutopts` | Dict of additional layout options |
