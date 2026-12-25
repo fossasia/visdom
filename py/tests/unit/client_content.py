@@ -561,6 +561,15 @@ def test_tables_preserve_legacy_numpy_temporal_display(capture_send, method):
         assert "<td>0:01:30</td>" in block(sent_td)["content"]
 
 
+def test_table_does_not_mutate_caller_opts(capture_send):
+    caller_opts = {"title": "leaderboard"}
+    sent = capture_send(
+        lambda v: v.table([[1, 2]], headers=["a", "b"], opts=caller_opts)
+    )
+    assert sent["payload"]["opts"]["editable"] is True
+    assert caller_opts == {"title": "leaderboard"}
+
+
 # ------------------------------------------------------------ html_table ----
 
 

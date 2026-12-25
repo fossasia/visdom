@@ -1259,6 +1259,11 @@ class EnvHandler(BaseHandler):
                 if self.readonly:
                     reject_readonly(self)
                     return
+                refusal = self.storage_refusal()
+                if refusal:
+                    self.set_status(402)
+                    self.finish({"error": refusal})
+                    return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
 
@@ -1446,6 +1451,12 @@ class DataHandler(BaseHandler):
             # that also reads, so it cannot be refused by the decorator.
             if handler.readonly:
                 reject_readonly(handler)
+                return
+
+            refusal = handler.storage_refusal()
+            if refusal:
+                handler.set_status(402)
+                handler.finish({"error": refusal})
                 return
 
             # The pane arrives as a JSON-encoded string. Everything that can be
@@ -2290,6 +2301,12 @@ class TagsHandler(BaseHandler):
                     "in readonly mode",
                 }
             )
+            return
+
+        refusal = handler.storage_refusal()
+        if refusal:
+            handler.set_status(402)
+            handler.finish({"error": refusal})
             return
 
         if "tags" not in args:
