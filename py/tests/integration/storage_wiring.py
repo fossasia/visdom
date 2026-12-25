@@ -836,6 +836,23 @@ def test_http_close_of_a_whole_env_can_be_undone_pane_by_pane(spy_store, env_pat
     assert pop_deleted(spy_store, "expt")[0] == "win_0"
 
 
+def test_http_close_reports_the_undo_count_and_the_closed_panes(spy_store, env_path):
+    """Browsers are not relied on to report a close back to the server."""
+    env = env_with("win_0", "win_1")
+    handler = close_handler(spy_store, env_path, {"expt": env})
+    sub = handler.add_sub(eid="expt")
+    source = handler.sources["py"] = FakeSocket()
+
+    close_over_http(handler, eid="expt", win=None)
+
+    assert sub.last()["command"] == "undo_state"
+    assert sub.last()["count"] == 2
+    events = source.sent
+    assert [event["event_type"] for event in events] == ["close", "close"]
+    assert [event["target"] for event in events] == ["win_0", "win_1"]
+    assert [event["pane_data"]["id"] for event in events] == ["win_0", "win_1"]
+
+
 def test_http_close_of_a_pane_that_is_already_gone_writes_nothing(spy_store, env_path):
     """Nothing was closed, so there is nothing to record -- but it is announced."""
     handler = close_handler(spy_store, env_path, {"expt": env_payload()})

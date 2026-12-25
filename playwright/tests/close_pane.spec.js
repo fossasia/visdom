@@ -1,0 +1,70 @@
+/**
+ * Copyright 2017-present, The Visdom Authors
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ *
+ */
+
+const { spawnSync } = require('child_process');
+const { test, expect } = require('@playwright/test');
+const { getPythonExecutable } = require('../support/helpers');
+
+const script = `
+import json, sys, time, visdom
+viz = visdom.Visdom(port=8098, env=sys.argv[1], raise_exceptions=True)
+wins = ['one', 'two', 'three', 'four']
+
+def draw():
+    for win in wins:
+        viz.text(win, win=win, opts=dict(title=win))
+`;
+
+function run(env, code) {
+  const result = spawnSync(getPythonExecutable(), ['-c', script + code, env], {
+    encoding: 'utf-8',
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout.trim();
+}
+
+test.describe('Closing panes from a script', () => {
+  let env;
+
+  test.beforeEach(async ({ page }) => {
+    env = `closepane_${Math.floor(Math.random() * 1e6)}`;
+    run(env, 'draw()');
+    await page.goto(`/env/${env}`);
+    await expect(page.locator('.layout .window')).toHaveCount(4);
+  });
+
+  test('keeps panes that are drawn again right away', async ({ page }) => {
+    // the browser has to answer between two draws, so give it a few chances
+    const lost = run(
+      env,
+      `
+lost = 0
+for _ in range(8):
+    viz.close()
+    draw()
+    time.sleep(0.7)
+    lost += len(wins) - len(json.loads(viz.get_window_data()))
+print(lost)
+`
+    );
+    expect(lost).toBe('0');
+    await expect(page.locator('.layout .window')).toHaveCount(4);
+  });
+
+  test('updates the page and can be undone', async ({ page }) => {
+    const undo = page.locator('button[title="Undo Close"]');
+    await expect(undo).toBeDisabled();
+
+    run(env, "viz.close('two')");
+    await expect(page.locator('.layout .window')).toHaveCount(3);
+
+    await undo.click();
+    await expect(page.locator('.layout .window')).toHaveCount(4);
+  });
+});
