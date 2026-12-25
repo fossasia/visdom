@@ -165,6 +165,91 @@ def test_incomplete_trailing_record_is_recovered_consistently(tmp_path):
     ]
 
 
+def test_append_preserves_large_integers_without_overflow(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    big = 10**400
+
+    assert store.append("main", "loss", "train", [0], [big]) == 1
+    assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": big}]
+    assert store.count("main", "loss") == 1
+
+
+def test_complete_final_record_without_newline_is_preserved(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = store._window_path("main", "loss")
+
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write('{"t":"train","x":1,"y":2.0}')
+
+    assert store.count("main", "loss") == 2
+    assert store.append("main", "loss", "train", [2], [3.0]) == 1
+    assert store.read("main", "loss") == [
+        {"trace": "train", "x": 0, "y": 1.0},
+        {"trace": "train", "x": 1, "y": 2.0},
+        {"trace": "train", "x": 2, "y": 3.0},
+    ]
+
+
+def test_malformed_newline_terminated_record_raises_on_append(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = store._window_path("main", "loss")
+
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("{not-valid-json\n")
+    original = open(path, "rb").read()
+
+    # read() and count() still stop at the malformed line.
+    assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": 1.0}]
+    assert store.count("main", "loss") == 1
+
+    # append() refuses to silently truncate a newline-terminated malformed line.
+    with pytest.raises(ValueError, match="Malformed"):
+        store.append("main", "loss", "train", [1], [2.0])
+    assert open(path, "rb").read() == original
+
+
+def test_incomplete_only_line_truncates_to_empty(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    path = store._window_path("main", "loss")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write('{"t":"train","x":')
+
+    assert store.append("main", "loss", "train", [0], [1.5]) == 1
+    assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": 1.5}]
+
+
+def test_invalid_records_are_skipped_in_read_and_count(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = store._window_path("main", "loss")
+
+    invalid_lines = [
+        "null",
+        "123",
+        '"hello"',
+        "[1, 2]",
+        "{}",
+        '{"t":"train","x":1}',
+        '{"t":"train","x":"bad","y":2.0}',
+        '{"t":"train","x":true,"y":2.0}',
+        '{"t":"train","x":1,"y":NaN}',
+    ]
+    with open(path, "a", encoding="utf-8") as handle:
+        for line in invalid_lines:
+            handle.write(line + "\n")
+        handle.write('{"t":"train","x":2,"y":3.0}\n')
+
+    assert store.count("main", "loss") == 2
+    assert store.count("main", "loss", trace_name="train") == 2
+    assert store.read("main", "loss") == [
+        {"trace": "train", "x": 0, "y": 1.0},
+        {"trace": "train", "x": 2, "y": 3.0},
+    ]
+
+
 def test_concurrent_operations_do_not_raise(tmp_path):
     store = ScalarHistoryStore(tmp_path)
     errors = []

@@ -29,7 +29,7 @@ def _to_scalar(value):
         value = value.item()
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("Scalar history only accepts numeric x and y values")
-    if not math.isfinite(value):
+    if isinstance(value, float) and not math.isfinite(value):
         raise ValueError("Scalar history only accepts finite numeric x and y values")
     return value
 
@@ -75,46 +75,107 @@ class ScalarHistoryStore:
         return norm_path
 
     @staticmethod
-    def _truncate_incomplete_tail(path):
-        """Truncate an incomplete trailing JSONL record before appending."""
+    def _is_valid_record(record):
+        """Return True when *record* is a dict with finite numeric x and y."""
+        if not isinstance(record, dict):
+            return False
+        for key in ("x", "y"):
+            value = record.get(key)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or (isinstance(value, float) and not math.isfinite(value))
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _truncate_incomplete_tail(path, chunk_size=65536):
+        """Truncate an incomplete trailing fragment; reject malformed complete lines."""
         if not os.path.exists(path):
             return
         with open(path, "r+b") as handle:
             handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            if size == 0:
+            end = handle.tell()
+            if end == 0:
                 return
-            last_good = 0
-            handle.seek(0)
-            while True:
-                line = handle.readline()
-                if not line:
-                    break
-                if not line.endswith(b"\n"):
-                    handle.truncate(last_good)
-                    return
+
+            handle.seek(end - 1)
+            ends_with_newline = handle.read(1) == b"\n"
+
+            def find_prev_newline(before_pos):
+                """Return index of last b'\\n' in [0, before_pos), or -1."""
+                pos = before_pos
+                while pos > 0:
+                    read_start = max(0, pos - chunk_size)
+                    handle.seek(read_start)
+                    chunk = handle.read(pos - read_start)
+                    idx = chunk.rfind(b"\n")
+                    if idx != -1:
+                        return read_start + idx
+                    pos = read_start
+                return -1
+
+            if not ends_with_newline:
+                # Keep a complete final record lacking '\n'; truncate only an incomplete fragment.
+                last_nl = find_prev_newline(end)
+                line_start = last_nl + 1
+                handle.seek(line_start)
+                stripped = handle.read(end - line_start).strip()
+                if stripped:
+                    try:
+                        record = json.loads(stripped.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+                    else:
+                        if ScalarHistoryStore._is_valid_record(record):
+                            handle.seek(0, os.SEEK_END)
+                            handle.write(b"\n")
+                            return
+                handle.truncate(line_start)
+                return
+
+            # File ends with a newline: walk backward past blank lines to validate
+            # only the final non-empty record.
+            line_end = end - 1
+            while line_end >= 0:
+                prev_nl = find_prev_newline(line_end)
+                line_start = prev_nl + 1
+                handle.seek(line_start)
+                line = handle.read(line_end - line_start)
                 stripped = line.strip()
                 if stripped:
                     try:
-                        json.loads(stripped.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        handle.truncate(last_good)
-                        return
-                last_good = handle.tell()
+                        record = json.loads(stripped.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise ValueError(
+                            "Malformed newline-terminated record in history file"
+                        ) from exc
+                    if not ScalarHistoryStore._is_valid_record(record):
+                        raise ValueError(
+                            "Invalid newline-terminated record in history file"
+                        )
+                    return
+                if prev_nl == -1:
+                    return
+                line_end = prev_nl
 
     @staticmethod
     def _iter_records(path):
-        """Yield parsed JSONL records, ignoring any incomplete trailing record."""
+        """Yield valid parsed JSONL records, stopping at a malformed line."""
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 stripped = line.strip()
                 if not stripped:
                     continue
                 try:
-                    yield json.loads(stripped)
+                    record = json.loads(stripped)
                 except json.JSONDecodeError:
                     # Stop at an incomplete trailing record left by a partial write.
                     return
+                if not ScalarHistoryStore._is_valid_record(record):
+                    continue
+                yield record
 
     def append(self, eid, win_id, trace_name, xs, ys):
         """Append scalar ``(x, y)`` pairs for *trace_name* and return count written."""
