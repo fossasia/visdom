@@ -1325,6 +1325,20 @@ def test_a_corrupt_env_file_is_set_aside_and_the_env_starts_empty(store, env_pat
     assert "run" not in store.list_envs()
 
 
+def test_a_readonly_store_leaves_a_corrupt_env_file_alone(env_path):
+    """With ``-readonly`` nothing on disk changes, even for a damaged file."""
+    path, damaged = _write_corrupt_env(JSONStore(env_path), env_path)
+    store = JSONStore(env_path, readonly=True)
+
+    assert store.load_env("run") == {}
+
+    assert os.listdir(env_path) == ["run.json"]
+    with open(path, "rb") as fn:
+        assert fn.read() == damaged
+    # A fork of the store keeps the flag.
+    assert copy.deepcopy(store).readonly is True
+
+
 @needs_file_permissions
 def test_a_file_that_cannot_be_opened_is_not_moved(store, env_path):
     """Only a file that was read and found damaged is set aside."""

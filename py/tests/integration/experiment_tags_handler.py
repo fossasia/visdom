@@ -295,8 +295,8 @@ class TestConcurrentMetadataWrites(VisdomHTTPTestCase):
 class ThreadRecordingStore(JSONStore):
     """JSONStore that remembers which thread each metadata read ran on."""
 
-    def __init__(self, env_path):
-        super().__init__(env_path)
+    def __init__(self, env_path, **kwargs):
+        super().__init__(env_path, **kwargs)
         self.read_threads = []
 
     def list_envs(self):

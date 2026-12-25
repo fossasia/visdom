@@ -175,8 +175,8 @@ class SpyStore(JSONStore):
     IOLoop.
     """
 
-    def __init__(self, env_path):
-        super().__init__(env_path)
+    def __init__(self, env_path, **kwargs):
+        super().__init__(env_path, **kwargs)
         self.calls = {
             "list_envs": 0,
             "load_env": [],

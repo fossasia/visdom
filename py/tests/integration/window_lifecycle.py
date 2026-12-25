@@ -602,8 +602,8 @@ def cold_env():
 class ThreadRecordingStore(JSONStore):
     """JSONStore that remembers which thread each read ran on."""
 
-    def __init__(self, env_path):
-        super().__init__(env_path)
+    def __init__(self, env_path, **kwargs):
+        super().__init__(env_path, **kwargs)
         self.load_threads = []
 
     def load_env(self, eid):

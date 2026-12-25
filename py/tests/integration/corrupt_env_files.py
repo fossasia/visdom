@@ -20,7 +20,7 @@ pytestmark = pytest.mark.integration
 ENV = {"jsons": {"loss": {"id": "loss", "content": "old run"}}, "reload": {}}
 
 
-class TestCorruptEnvFiles(VisdomHTTPTestCase):
+class DamagedEnvFile:
     def get_app(self):
         # The file has to be damaged before the server starts and lists it.
         payload = json.dumps(ENV).encode("utf-8")
@@ -30,6 +30,16 @@ class TestCorruptEnvFiles(VisdomHTTPTestCase):
             fn.write(self.damaged)
         return super().get_app()
 
+    def assert_left_alone(self):
+        self.assertEqual(
+            [n for n in os.listdir(self.env_path) if n.startswith("run.json")],
+            ["run.json"],
+        )
+        with open(self.path, "rb") as fn:
+            self.assertEqual(fn.read(), self.damaged)
+
+
+class TestCorruptEnvFiles(DamagedEnvFile, VisdomHTTPTestCase):
     def test_writing_to_an_env_with_a_corrupt_file_works(self):
         resp = self.post_json(
             "/events",
@@ -51,3 +61,19 @@ class TestCorruptEnvFiles(VisdomHTTPTestCase):
             self.assertEqual(fn.read(), self.damaged)
         with open(self.path) as fn:
             self.assertEqual(list(json.load(fn)["jsons"]), ["notes"])
+
+
+class TestCorruptEnvFilesReadonly(DamagedEnvFile, VisdomHTTPTestCase):
+    app_kwargs = {"readonly": True}
+
+    def test_reading_an_env_with_a_corrupt_file_leaves_it_alone(self):
+        self.assertIs(self._app.storage.readonly, True)
+        self.assertEqual(self._app.storage.load_env("run"), {})
+        self.assert_left_alone()
+
+
+class TestCorruptEnvFilesReadonlyEager(DamagedEnvFile, VisdomHTTPTestCase):
+    app_kwargs = {"readonly": True, "eager_data_loading": True}
+
+    def test_loading_at_startup_leaves_a_corrupt_file_alone(self):
+        self.assert_left_alone()

@@ -139,14 +139,19 @@ class JSONStore(DataStore):
     as a no-op (matching Visdom's in-memory-only mode).
     """
 
-    def __init__(self, env_path, meta_cache_bytes=DEFAULT_META_CACHE_BYTES):
+    def __init__(
+        self, env_path, meta_cache_bytes=DEFAULT_META_CACHE_BYTES, readonly=False
+    ):
         """Create a store rooted at ``env_path`` (``None`` disables persistence).
 
         ``meta_cache_bytes`` caps the metadata cache (see :meth:`_read_meta`);
         it is a constructor argument rather than only a module constant so a
         test can set a budget small enough to evict in a handful of reads.
+        ``readonly`` is the server's ``-readonly`` flag: reads then leave a
+        damaged env file where it is.
         """
         self.env_path = env_path
+        self.readonly = readonly
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
         # entry to the end, and eviction takes from the front. See
@@ -190,6 +195,7 @@ class JSONStore(DataStore):
         twin = type(self)(
             copy.deepcopy(self.env_path, memo),
             meta_cache_bytes=self._meta_cache_bytes,
+            readonly=self.readonly,
         )
         memo[id(self)] = twin
         return twin
@@ -376,6 +382,9 @@ class JSONStore(DataStore):
             return {}
         data = read_json_file(path, default=None, corrupt=CORRUPT_JSON)
         if data is CORRUPT_JSON:
+            if self.readonly:
+                # A readonly server changes nothing on disk.
+                return {}
             set_aside = self._set_aside_corrupt_env(eid, path)
             if set_aside is not None:
                 return set_aside

@@ -335,7 +335,9 @@ class WorkspaceEnvManager:
         """
         if self.base_env_path is None:
             return JSONStore(None)
-        return JSONStore(self._workspace_path(workspace_id))
+        return JSONStore(
+            self._workspace_path(workspace_id), readonly=self.default_state.readonly
+        )
 
     def workspace_directory(self, workspace_id):
         """Where one workspace's files live, or ``None`` for anything else.
@@ -431,7 +433,7 @@ class WorkspaceEnvManager:
         else:
             env_path = self._workspace_path(workspace_id)
             ensure_dir_exists(env_path)
-            storage = JSONStore(env_path)
+            storage = JSONStore(env_path, readonly=self.default_state.readonly)
 
         settings = {
             name: getattr(self.default_state, name) for name in _INHERITED_SETTINGS
