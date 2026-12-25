@@ -52,7 +52,10 @@ from visdom import (
     _LineUpdate,
     _OptOps,
     _OptPath,
+    _OptPlotlyTarget,
     _OptStr,
+    _Path,
+    _PlotlyTarget,
     _SendReturn,
     _TagMap,
 )
@@ -319,7 +322,7 @@ class AsyncVisdom:
     async def delete_env(self, env: Text) -> _SendReturn: ...
     async def delete_envs(self, env_list: _EnvIds) -> _SendReturn: ...
     async def fork_env(self, prev_eid: Text, eid: Text) -> _SendReturn: ...
-    async def get_env_list(self) -> List[Text]: ...
+    async def get_env_list(self) -> Optional[List[Text]]: ...
     async def get_env_state(self, env: Text) -> Optional[Mapping[Text, Any]]: ...
     async def win_exists(self, win: Text, env: _OptStr = ...) -> Optional[bool]: ...
     async def check_connection(
@@ -340,7 +343,7 @@ class AsyncVisdom:
     async def svg(
         self,
         svgstr: _OptStr = ...,
-        svgfile: _OptStr = ...,
+        svgfile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -349,14 +352,14 @@ class AsyncVisdom:
         self, plot: Any, opts: _OptOps = ..., env: _OptStr = ..., win: _OptStr = ...
     ) -> _SendReturn: ...
     async def save_plotly_figure(
-        self, figure: Any, filepath: Text, **kwargs: Any
+        self, figure: Any, filepath: _PlotlyTarget, **kwargs: Any
     ) -> None: ...
     async def plotlyplot(
         self,
         figure: Any,
         win: _OptStr = ...,
         env: _OptStr = ...,
-        save_path: _OptStr = ...,
+        save_path: _OptPlotlyTarget = ...,
         save_kwargs: Optional[Mapping[Text, Any]] = ...,
     ) -> _SendReturn: ...
     async def image(
@@ -484,6 +487,17 @@ class AsyncVisdom:
         precision: Optional[Tensor] = ...,
         recall: Optional[Tensor] = ...,
         pos_label: Union[int, float] = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
+    async def calibration_curve(
+        self,
+        y_true: Tensor,
+        y_prob: Tensor,
+        n_bins: int = ...,
+        strategy: Text = ...,
+        pos_label: Optional[Union[int, float, str, bytes]] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,

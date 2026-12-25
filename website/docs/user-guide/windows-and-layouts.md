@@ -30,7 +30,7 @@ Every window has an ID. You can either let Visdom auto-generate one or specify i
 ```python
 # Auto-generated ID (returned by the function)
 win_id = vis.line(Y=[1, 2, 3], X=[1, 2, 3])
-print(win_id)  # e.g. "window_38fa9db440d6a4"
+print(win_id)  # e.g. "window_5f8c3a2e-9d41-4b6e-8a7f-2c3d4e5f6a7b"
 
 # Explicit ID (easier to reference later)
 vis.line(Y=[1, 2, 3], X=[1, 2, 3], win='loss_plot')
