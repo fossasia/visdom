@@ -36,7 +36,7 @@ WRITE_ENDPOINTS = {
     "restore_run",
 }
 
-FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log"}
+FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log", "hparams"}
 
 # Methods that must not change server state, so they need no origin check.
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
