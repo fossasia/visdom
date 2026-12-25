@@ -404,7 +404,17 @@ def _axisformat3d(xyz, opts):
             opts.get(xyz + "tickmin") is not None
             and opts.get(xyz + "tickmax") is not None
         )
-        has_step = has_ticks and opts.get(xyz + "tickstep") is not None
+        # A zero step means automatic ticks to Plotly, so it gets no nticks.
+        # Nor do date bounds, which Plotly takes as strings: there is no
+        # dividing their span, and the step reaches Plotly as dtick anyway.
+        has_step = (
+            has_ticks
+            and bool(opts.get(xyz + "tickstep"))
+            and all(
+                isinstance(opts.get(xyz + i), numbers.Real)
+                for i in ("tickmin", "tickmax", "tickstep")
+            )
+        )
         label = opts.get(xyz + "label")
         return {
             "type": opts.get(xyz + "type"),
@@ -425,6 +435,7 @@ def _axisformat3d(xyz, opts):
                 else None
             ),
             "dtick": opts.get(xyz + "tickstep"),
+            "showticklabels": opts.get(xyz + "tick"),
             "tickfont": opts.get(xyz + "tickfont"),
         }
 
@@ -3797,10 +3808,18 @@ class Visdom(object):
         This function allows pushing new options to an existing plot window
         without updating the content
         """
+        layout = _opts2layout(opts)
+        # The window may be 3D, where the axes live under ``scene``. Only the
+        # axes the opts name are sent; the server merges them into a 3D
+        # window's scene and ignores them on a 2D one.
+        # ``layoutopts`` can take the scene out with a ``None``.
+        scene = _opts2layout(opts, is3d=True).get("scene")
+        if scene:
+            layout["scene"] = scene
         data_to_send = {
             "win": win,
             "eid": env,
-            "layout": _opts2layout(opts),
+            "layout": layout,
             "opts": opts,
         }
         return self._send(data_to_send, endpoint="update")
