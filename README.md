@@ -497,7 +497,7 @@ viz.search_experiments("lr < 0.01 AND status = finished")
 viz.compare_experiments(["my_run", "my_other_run"])
 ```
 
-Tracking is opt-in: without `params`, `VisdomLogger` only ever calls `viz.line()`, unchanged from before this existed. With `params`, the run's status is recorded as `finished` on a normal exit or `failed` if the `with`-block raised, and every logged numeric scalar (including non-finite floats such as `nan`/`inf`) is mirrored into the experiment alongside the chart it is plotted on; further metric forwarding stops only if the server clearly rejects a `log_metrics()` write, while `finish_experiment()` still runs on exit.
+Tracking is opt-in: without `params`, `VisdomLogger` only ever calls `viz.line()`, unchanged from before this existed. With `params`, the run's status is recorded as `finished` on a normal exit or `failed` if the `with`-block raised, and every logged numeric scalar (including non-finite floats such as `nan`/`inf`, which the client encodes as `None`/`null` so earlier finite values do not remain latest) is forwarded to the experiment alongside the chart it is plotted on; further metric forwarding stops only if the server clearly rejects a `log_metrics()` write, while `finish_experiment()` still runs on exit.
 
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance

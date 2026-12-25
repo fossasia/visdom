@@ -37,6 +37,17 @@ _REJECTION_PHRASES = (
 )
 
 
+_TRANSIENT_PHRASES = (
+    "unavailable",
+    "try again",
+    "timed out",
+    "timeout",
+    "bad gateway",
+    "gateway timeout",
+    "temporarily",
+)
+
+
 def _extract_http_status(text):
     """Extract an HTTP status code from a status line or HTML error page."""
     for match in _STATUS_MARKER_RE.finditer(text):
@@ -46,31 +57,43 @@ def _extract_http_status(text):
     return None
 
 
-def _is_rejected_reply(reply):
-    """Return True only when ``reply`` shows the server clearly rejected the write."""
+def _is_rejection_status(status):
+    """Return True if HTTP ``status`` is a clear non-transient 4xx rejection."""
+    return 400 <= status < 500 and status not in (408, 429)
+
+
+def _is_rejected_reply(reply, status=None):
+    """Return True only when ``reply`` (and optional HTTP ``status``) clearly rejects the write."""
     if reply is True or reply is False or reply is None:
         return False
+    if type(status) is int:
+        if status >= 500 or status in (408, 429):
+            return False
+        if _is_rejection_status(status):
+            return True
     if isinstance(reply, dict):
         if "env_id" in reply:
             return False
-        status = reply.get("status", reply.get("status_code"))
-        if (
-            not isinstance(status, bool)
-            and isinstance(status, int)
-            and (status >= 500 or status in (408, 429))
-        ):
-            return False
+        reply_status = reply.get("status", reply.get("status_code"))
+        if type(reply_status) is int:
+            if reply_status >= 500 or reply_status in (408, 429):
+                return False
+            if _is_rejection_status(reply_status):
+                return True
         detail = reply.get("error") or reply.get("detail") or reply.get("message")
         if isinstance(detail, str):
             code = _extract_http_status(detail)
             if code is not None:
-                return 400 <= code < 500 and code not in (408, 429)
+                return _is_rejection_status(code)
+            lowered_detail = detail.lower()
+            if any(phrase in lowered_detail for phrase in _TRANSIENT_PHRASES):
+                return False
         return True
     if not isinstance(reply, str):
         return False
-    status = _extract_http_status(reply)
-    if status is not None:
-        return 400 <= status < 500 and status not in (408, 429)
+    code = _extract_http_status(reply)
+    if code is not None:
+        return _is_rejection_status(code)
     lowered = reply.lower()
     return any(phrase in lowered for phrase in _REJECTION_PHRASES)
 
@@ -87,12 +110,13 @@ class VisdomLogger:
     the ExperimentStore (viz.experiment() on enter, viz.log_metrics()
     alongside every plotted point, and viz.finish_experiment() on exit) so
     it becomes queryable via viz.search_experiments() /
-    viz.compare_experiments(). Non-finite values (such as nan/inf) are still
-    forwarded so queries see the diverged state; if the server clearly
-    rejects a log_metrics() write, further metric forwarding stops for the
-    rest of the run while finish_experiment() still runs on exit. Without
-    params, VisdomLogger only ever calls viz.line() — same as before this
-    existed. status is "failed" if the with-block raised, "finished"
+    viz.compare_experiments(). Non-finite floats (such as nan/inf) are still
+    forwarded to log_metrics() (encoded as None/null by the client) rather
+    than leaving an earlier finite value as the latest metric; if the server
+    clearly rejects a log_metrics() write, further metric forwarding stops
+    for the rest of the run while finish_experiment() still runs on exit.
+    Without params, VisdomLogger only ever calls viz.line() — same as before
+    this existed. status is "failed" if the with-block raised, "finished"
     otherwise.
 
     Under distributed training (torchrun, SLURM, mp.spawn) only the main
@@ -239,7 +263,8 @@ class VisdomLogger:
         if self._metric_tracking:
             try:
                 reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
-                if _is_rejected_reply(reply):
+                status = getattr(self.viz, "_last_http_status", None)
+                if _is_rejected_reply(reply, status=status):
                     self._metric_tracking = False
                     warnings.warn(
                         "VisdomLogger failed to log metric {!r}: {}; "

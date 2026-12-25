@@ -1938,6 +1938,20 @@ class Visdom(object):
             seen.popitem(last=False)
         logger.warning(message)
 
+    def _set_last_http_status(self, status):
+        """Record the calling thread's most recent HTTP POST status code."""
+        store = self.__dict__.get("_last_http_status_local")
+        if store is None:
+            store = threading.local()
+            self.__dict__["_last_http_status_local"] = store
+        store.status = status
+
+    @property
+    def _last_http_status(self):
+        """Return the calling thread's most recent HTTP POST status code, if any."""
+        store = self.__dict__.get("_last_http_status_local")
+        return None if store is None else getattr(store, "status", None)
+
     def _handle_post(self, url, data=None):
         """
         This function has the responsibility of sending the request to the
@@ -1950,6 +1964,7 @@ class Visdom(object):
         had_session = self._session is not None
         try:
             r = self.session.post(url, data=data, timeout=(20, None))
+            self._set_last_http_status(r.status_code)
             self._note_refusal(r.status_code, r.text)
             return r.text
         except requests.exceptions.SSLError:
@@ -1966,6 +1981,7 @@ class Visdom(object):
                     pass
                 self._session = None
             r = self.session.post(url, data=data, timeout=(20, None))
+            self._set_last_http_status(r.status_code)
             self._note_refusal(r.status_code, r.text)
             return r.text
 
@@ -2009,6 +2025,7 @@ class Visdom(object):
         if self._on_send is not None:
             self._on_send(msg, endpoint)
 
+        self._set_last_http_status(None)
         if self.offline:
             # If offline, don't even try to post
             return msg["win"] if "win" in msg else True
@@ -2021,6 +2038,7 @@ class Visdom(object):
                 data=json.dumps(msg, cls=NanSafeEncoder),
             )
         except requests.exceptions.SSLError as e:
+            self._set_last_http_status(None)
             ssl_msg = (
                 "SSL certificate verification failed for {}:{}. "
                 "If using a self-signed certificate, pass ssl_verify=False. "
@@ -2038,6 +2056,7 @@ class Visdom(object):
                     print(ssl_msg)
                 return False
         except (requests.RequestException, requests.ConnectionError, requests.Timeout):
+            self._set_last_http_status(None)
             if self.raise_exceptions:
                 raise ConnectionError("Error connecting to Visdom server")
             else:
