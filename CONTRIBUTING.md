@@ -163,8 +163,36 @@ After each push, review the new diff and update the same comment.
 7. Make sure your code lints.
     - For JavaScript-Files, use `npm lint`
     - For Python-Files, use `black py` (`pip install black==23.1`)
-    - To do that automatically before each `git commit`, enable pre-commit hooks: `pre-commit install`.
+    - [Set up pre-commit hooks](#pre-commit-hooks) to check staged files before each commit.
 8. If you haven't already, complete the Contributor License Agreement ("CLA").
+
+
+## Pre-commit hooks
+
+Run pre-commit with Python 3.12 or 3.13, the versions tested in
+[CI](.github/workflows/python-tests.yml). Python 3.14 removed `ast.Str`,
+which Black 23.1.0 uses to format Python files. Visdom itself still
+requires Python 3.12 or newer.
+
+From the repository root on macOS or Linux, create a fresh virtual
+environment and check that the Black hook runs on a Python file.
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install pre-commit
+pre-commit install
+pre-commit run black --files py/visdom/__init__.py
+```
+
+If the hook still reports an `ast.Str` error, pre-commit may have reused a
+cached Python 3.14 environment. Give this checkout its own hook cache and
+repeat the `export` in each new shell before committing.
+
+```sh
+export PRE_COMMIT_HOME="$PWD/.venv/pre-commit-cache"
+pre-commit run black --files py/visdom/__init__.py
+```
 
 
 ## Python Tests

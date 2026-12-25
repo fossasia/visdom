@@ -30,7 +30,8 @@ for both formats. After each push, review the new diff and update the same comme
 6. Make sure your code lints.
    - For JavaScript files, use `npm lint`
    - For Python files, use `black py` (`pip install black==23.1`)
-   - To do that automatically before each `git commit`, enable pre-commit hooks: `pre-commit install`.
+   - [Set up pre-commit hooks](https://github.com/fossasia/visdom/blob/dev/CONTRIBUTING.md#pre-commit-hooks)
+     with Python 3.12 or 3.13 to check staged files before each commit.
 7. If you haven't already, complete the Contributor License Agreement ("CLA").
 
 ## Contributing to the UI
