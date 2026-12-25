@@ -8,6 +8,7 @@
 import datetime
 import functools
 import html
+import inspect
 import threading
 import time
 import warnings
@@ -116,6 +117,45 @@ class VisdomSklearnLogger:
         for _name, est_cls in all_estimators():
             instance._patch(est_cls, is_cv=False)
 
+    @staticmethod
+    def _fit_signature(original):
+        """Return ``(signature, data_param_names)`` for ``original``, if inspectable."""
+        try:
+            sig = inspect.signature(original)
+        except (ValueError, TypeError):
+            return None, ()
+        params = list(sig.parameters.values())
+        positional_kinds = (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        if not params or params[0].kind not in positional_kinds:
+            return None, ()
+        data_params = tuple(p.name for p in params[1:] if p.kind in positional_kinds)
+        return sig, data_params
+
+    @staticmethod
+    def _extract_fit_xy(args, kwargs, sig=None, data_params=(), self_est=None):
+        """Return ``(X, y)`` from positional or keyword ``fit()`` arguments."""
+        if sig is not None and data_params:
+            try:
+                bound = sig.bind_partial(self_est, *args, **kwargs)
+            except TypeError:
+                pass
+            else:
+                if len(data_params) == 1 and data_params[0] == "y":
+                    return bound.arguments.get("y"), None
+                X = bound.arguments.get(data_params[0])
+                y = (
+                    bound.arguments.get(data_params[1])
+                    if len(data_params) > 1
+                    else kwargs.get("y")
+                )
+                return X, y
+        X = args[0] if args else kwargs.get("X")
+        y = args[1] if len(args) > 1 else kwargs.get("y")
+        return X, y
+
     def _patch(self, cls, is_cv):
         if not hasattr(cls, "fit"):
             return
@@ -123,55 +163,37 @@ class VisdomSklearnLogger:
             return
 
         original = cls.fit
+        sig, data_params = self._fit_signature(original)
         visdom_cls = self.__class__
 
-        if is_cv:
-
-            @functools.wraps(original)
-            def patched_fit(self_est, *args, **kwargs):
-                logger = visdom_cls.active
-                logger._depth += 1
-                t0 = time.time()
+        @functools.wraps(original)
+        def patched_fit(self_est, *args, **kwargs):
+            logger = visdom_cls.active
+            if logger is None:
+                return original(self_est, *args, **kwargs)
+            logger._depth += 1
+            t0 = time.time()
+            try:
+                result = original(self_est, *args, **kwargs)
+            finally:
+                logger._depth -= 1
+            duration = time.time() - t0
+            if logger._depth == 0:
                 try:
-                    result = original(self_est, *args, **kwargs)
-                finally:
-                    logger._depth -= 1
-                duration = time.time() - t0
-                if logger._depth == 0:
-                    try:
+                    if is_cv:
                         logger._log_cv(self_est, duration)
-                    except Exception as e:
-                        warnings.warn(
-                            "VisdomSklearnLogger failed to log {}: {}".format(
-                                type(self_est).__name__, e
-                            )
+                    else:
+                        X, y = visdom_cls._extract_fit_xy(
+                            args, kwargs, sig, data_params, self_est
                         )
-                return result
-
-        else:
-
-            @functools.wraps(original)
-            def patched_fit(self_est, *args, **kwargs):
-                logger = visdom_cls.active
-                logger._depth += 1
-                t0 = time.time()
-                try:
-                    result = original(self_est, *args, **kwargs)
-                finally:
-                    logger._depth -= 1
-                duration = time.time() - t0
-                if logger._depth == 0:
-                    X = args[0] if args else None
-                    y = args[1] if len(args) > 1 else None
-                    try:
                         logger._log_plain(self_est, X, y, duration)
-                    except Exception as e:
-                        warnings.warn(
-                            "VisdomSklearnLogger failed to log {}: {}".format(
-                                type(self_est).__name__, e
-                            )
+                except Exception as e:
+                    warnings.warn(
+                        "VisdomSklearnLogger failed to log {}: {}".format(
+                            type(self_est).__name__, e
                         )
-                return result
+                    )
+            return result
 
         patched_fit._visdom_patched = True
         cls.fit = patched_fit
@@ -355,9 +377,11 @@ class VisdomSklearnLogger:
         prediction into an n x n matrix, and a multioutput y would widen
         the points past the two columns scatter() accepts.
         """
+        if y is None:
+            return None
         from sklearn.base import is_regressor
 
-        if not is_regressor(est) or y is None:
+        if not is_regressor(est):
             return None
         try:
             y_pred = est.predict(X)
@@ -407,7 +431,7 @@ class VisdomSklearnLogger:
         summary_rows = [self._row("fit_time", "{:.2f}s".format(duration))]
 
         shape = getattr(X, "shape", None)
-        if shape is not None:
+        if shape:
             ncols = shape[1] if len(shape) > 1 else 1
             summary_rows.insert(
                 0, self._row("dataset", "{} x {}".format(shape[0], ncols))
