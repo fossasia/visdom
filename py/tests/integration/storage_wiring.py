@@ -1332,6 +1332,21 @@ def race_close_with_rewrite(handler, store, eid, rewritten, **args):
     asyncio.run(main())
 
 
+def test_http_close_tells_sources_about_a_pane_written_again_behind_it(
+    spy_store, env_path, storage_worker
+):
+    """The first pane still closed, so callbacks get its event and its data."""
+    handler = close_handler(spy_store, env_path, {"expt": env_with("win_0")})
+    handler.storage_executor = storage_worker
+    source = handler.sources["py"] = FakeSocket()
+
+    race_close_with_rewrite(handler, spy_store, "expt", "win_0", win="win_0")
+
+    assert [event["event_type"] for event in source.sent] == ["close"]
+    assert source.last()["pane_data"] == {"id": "win_0"}
+    assert "win_0" in handler.state["expt"]["jsons"]
+
+
 def test_http_close_does_not_announce_a_pane_written_again_behind_it(
     spy_store, env_path, storage_worker
 ):

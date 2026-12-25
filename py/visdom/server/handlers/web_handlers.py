@@ -1079,12 +1079,6 @@ class CloseHandler(BaseHandler):
                 return
 
         for key, p_data in closed:
-            if key in env["jsons"]:
-                # A pane was written back under this id while the undo stack
-                # was: the window there now is a new one, not the one this
-                # close popped, and it is not this close's to announce.
-                continue
-            broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
             if p_data is not None:
                 event = {
                     "event_type": "close",
@@ -1093,6 +1087,12 @@ class CloseHandler(BaseHandler):
                     "pane_data": p_data,
                 }
                 send_to_sources(handler, event)
+            if key in env["jsons"]:
+                # A pane was written back under this id while the undo stack
+                # was: the window there now is a new one, not the one this
+                # close popped, and it is not this close's to announce.
+                continue
+            broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
         if panes:
             broadcast_undo_state(handler, eid, handler.storage, undo_count)
 
