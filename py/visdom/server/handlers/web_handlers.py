@@ -2359,6 +2359,20 @@ class InternalHandler(BaseHandler):
             self.set_status(401)
             self.finish({"error": "This endpoint needs a signed request."})
 
+    def _decode_json_object(self):
+        """Decode request body as a JSON object; write 400 and return None on error."""
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except (ValueError, RecursionError):
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return None
+        if not isinstance(payload, Mapping):
+            self.set_status(400)
+            self.write({"error": "body must be a JSON object"})
+            return None
+        return payload
+
 
 class ActivityHandler(InternalHandler):
     """Reports who is connected to each workspace this instance currently holds.
@@ -2482,20 +2496,33 @@ class EvictHandler(InternalHandler):
         self._app = app
 
     def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        slug = (payload.get("workspace_slug") or "").strip()
+        raw_slug = payload.get("workspace_slug")
+        if raw_slug is None:
+            slug = ""
+        elif not isinstance(raw_slug, str):
+            self.set_status(400)
+            self.write({"error": "workspace_slug must be a string"})
+            return
+        else:
+            slug = raw_slug.strip()
         if not slug:
             self.set_status(400)
             self.write({"error": "workspace_slug is required"})
             return
 
-        reason = (payload.get("reason") or "").strip() or None
+        raw_reason = payload.get("reason")
+        if raw_reason is None:
+            reason = None
+        elif not isinstance(raw_reason, str):
+            self.set_status(400)
+            self.write({"error": "reason must be a string"})
+            return
+        else:
+            reason = raw_reason.strip() or None
         evict = getattr(self._app, "evict_workspace", None)
         if evict is None:
             self.set_status(503)
@@ -2526,14 +2553,19 @@ class RetireHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        workspace_id = (str(payload.get("workspace_id") or "")).strip()
+        raw_workspace_id = payload.get("workspace_id")
+        if raw_workspace_id is None:
+            workspace_id = ""
+        elif not isinstance(raw_workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+        else:
+            workspace_id = raw_workspace_id.strip()
         if not workspace_id:
             self.set_status(400)
             self.write({"error": "workspace_id is required"})
@@ -2586,11 +2618,8 @@ class DropHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
         drop = getattr(self._app, "drop_workspace", None)
