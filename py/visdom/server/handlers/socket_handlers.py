@@ -51,6 +51,18 @@ WS_POLICY_VIOLATION = 1008
 WS_TRY_AGAIN_LATER = 1013
 WS_REASON_BYTES = 123
 
+POLL_QUEUE_OVERFLOW = "Polling queue limit exceeded"
+
+
+def _message_size(msg):
+    """Return the approximate wire byte size of a queued polling message."""
+    if isinstance(msg, (bytes, bytearray)):
+        return len(msg)
+    if not isinstance(msg, str):
+        msg = str(msg)
+    return len(msg) if msg.isascii() else len(msg.encode("utf-8"))
+
+
 STORAGE_LIMITED_CMDS = (
     "save",
     "save_all",
@@ -734,6 +746,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
 
 class AnySocketWrapper(AnySocketHandlerOrWrapper):
+    _poll_closed = False
+    queued_bytes = 0
+
     def __init__(self, *args, **kwargs):
         self.polling = True
         super().__init__(*args, **kwargs)
@@ -742,25 +757,48 @@ class AnySocketWrapper(AnySocketHandlerOrWrapper):
         super().initialize(server_state)
 
         self.messages = deque()
+        self.queued_bytes = 0
         self.last_read_time = time.time()
         self.open()
-        self.server_state.ensure_socket_monitor()
+        if not self._poll_closed:
+            self.server_state.ensure_socket_monitor()
 
     def socket_wrap_monitor_thread(self):
         """Compatibility entry point for the ServerState polling reaper."""
         return self.server_state.reap_stale_connections()
 
     def close(self, code=None, reason=None):
+        self._poll_closed = True
+        self.messages.clear()
+        self.queued_bytes = 0
         self.on_close()
 
     def write_message(self, msg):
+        # A handshake or environment load can keep writing after overflow.
+        if self._poll_closed:
+            return
+        max_bytes = self.server_state.max_poll_queue_bytes
+        max_messages = self.server_state.max_poll_queue_messages
+        size = _message_size(msg) if max_bytes else 0
+        if (max_messages and len(self.messages) >= max_messages) or (
+            max_bytes and self.queued_bytes + size > max_bytes
+        ):
+            # Discarding individual patches would leave a connected viewer
+            # applying updates against the wrong version. Fail the handshake
+            # too if the initial state itself exceeds the limit.
+            self.refusal = POLL_QUEUE_OVERFLOW
+            logging.warning("%s, closing session", self.refusal)
+            self.close(code=WS_TRY_AGAIN_LATER, reason=self.refusal)
+            return
         self.messages.append(msg)
+        self.queued_bytes += size
 
     def get_messages(self):
         to_send = []
         while len(self.messages) > 0:
             message = self.messages.popleft()
             to_send.append(message)
+        self.queued_bytes = 0
         self.last_read_time = time.time()
         return to_send
 
