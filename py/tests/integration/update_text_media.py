@@ -199,6 +199,79 @@ class TestImageHistorySelection(ImageHistoryTestCase):
         self.assertEqual(resp.code, 400)
         self.assertIn(b"win is not image_history", resp.body)
 
+    def test_selection_without_an_index_is_rejected(self):
+        win = self.create_image_history()
+        resp = self.update(win, [{"type": "image_update_selected"}])
+        self.assertEqual(resp.code, 400)
+        self.assertIn(b"image slider index must be an integer", resp.body)
+
+
+class PlotHistoryTestCase(VisdomHTTPTestCase):
+    """Creates a plot history pane with ``frames`` frames."""
+
+    @staticmethod
+    def frame(title):
+        return {
+            "data": [{"type": "scatter", "x": [1], "y": [1]}],
+            "layout": {"title": title},
+        }
+
+    def create_plot_history(self, frames=2):
+        win = self.create_window(
+            [{"type": "plot_history", "content": self.frame("f0")}]
+        )
+        for i in range(1, frames):
+            self.update(win, [{"type": "plot_history", "content": self.frame(f"f{i}")}])
+        return win
+
+    def select_plot(self, win, index):
+        return self.update(win, [{"type": "plot_update_selected", "selected": index}])
+
+
+class TestPlotHistorySelection(PlotHistoryTestCase):
+    """``plot_update_selected`` validates and clamps like the image slider."""
+
+    def test_selection_moves_the_cursor(self):
+        win = self.create_plot_history()
+        self.assertEqual(self.select_plot(win, 0).code, 200)
+        self.assertEqual(self.get_win_data(win)["selected"], 0)
+
+    def test_selection_is_clamped_into_range(self):
+        win = self.create_plot_history()
+        self.select_plot(win, 99)
+        self.assertEqual(self.get_win_data(win)["selected"], 1)
+        self.select_plot(win, -5)
+        self.assertEqual(self.get_win_data(win)["selected"], 0)
+
+    def test_integral_float_index_is_accepted(self):
+        win = self.create_plot_history()
+        self.assertEqual(self.select_plot(win, 0.0).code, 200)
+        self.assertEqual(self.get_win_data(win)["selected"], 0)
+
+    def test_string_index_is_rejected(self):
+        win = self.create_plot_history()
+        resp = self.select_plot(win, "1")
+        self.assertEqual(resp.code, 400)
+        self.assertIn(b"plot slider index must be an integer", resp.body)
+        self.assertEqual(self.get_win_data(win)["selected"], 1)
+
+    def test_fractional_index_is_rejected(self):
+        win = self.create_plot_history()
+        self.assertEqual(self.select_plot(win, 0.5).code, 400)
+
+    def test_missing_index_is_rejected(self):
+        win = self.create_plot_history()
+        resp = self.update(win, [{"type": "plot_update_selected"}])
+        self.assertEqual(resp.code, 400)
+        self.assertIn(b"plot slider index must be an integer", resp.body)
+
+    def test_selection_on_a_text_pane_is_rejected(self):
+        win = self.create_text_window(content="not a plot")
+        resp = self.select_plot(win, 0)
+        self.assertEqual(resp.code, 400)
+        self.assertIn(b"win is not plot_history", resp.body)
+        self.assertEqual(self.get_win_data(win)["content"], "not a plot")
+
 
 class OptsOnlyUpdateTestCase(VisdomHTTPTestCase):
     """``Visdom.update_window_opts`` sends ``layout``/``opts`` and no ``data``.
