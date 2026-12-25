@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+"""Unit tests for the disk-backed scalar metric history store (issue #2177)."""
+
+import os
+import threading
+
+import numpy as np
+import pytest
+
+from visdom.server.history_store import ScalarHistoryStore
+
+pytestmark = pytest.mark.unit
+
+
+def test_append_read_count_and_pagination(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+
+    written = store.append("main", "loss", "train", [0, 1, 2], [1.5, 1.0, 0.5])
+    assert written == 3
+    assert store.append("main", "loss", "val", [0, 1], [1.8, 1.2]) == 2
+
+    assert store.count("main", "loss") == 5
+    assert store.count("main", "loss", trace_name="train") == 3
+    assert store.count("main", "loss", trace_name="val") == 2
+
+    page = store.read("main", "loss", trace_name="train", offset=1, limit=2)
+    assert page == [
+        {"trace": "train", "x": 1, "y": 1.0},
+        {"trace": "train", "x": 2, "y": 0.5},
+    ]
+    assert store.read("main", "loss", limit=0) == []
+
+
+def test_read_and_count_missing_window_return_empty(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    assert store.read("main", "missing") == []
+    assert store.count("main", "missing") == 0
+
+
+def test_append_validates_lengths_and_scalar_types(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+
+    with pytest.raises(ValueError, match="same length"):
+        store.append("main", "loss", "train", [0, 1], [1.0])
+
+    with pytest.raises(ValueError, match="numeric"):
+        store.append("main", "loss", "train", [0], ["bad"])
+
+    with pytest.raises(ValueError, match="numeric"):
+        store.append("main", "loss", "train", [True], [1.0])
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            store.append("main", "loss", "train", [0], [bad])
+
+    assert store.append("main", "loss", "train", [], []) == 0
+
+
+def test_append_accepts_numpy_arrays_and_scalars(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    xs = np.array([0, 1, 2], dtype=np.int64)
+    ys = np.array([1.25, 0.75, 0.5], dtype=np.float32)
+
+    assert store.append("main", "loss", "train", xs, ys) == 3
+    assert store.append("main", "loss", "train", np.array([]), np.array([])) == 0
+    assert store.read("main", "loss") == [
+        {"trace": "train", "x": 0, "y": 1.25},
+        {"trace": "train", "x": 1, "y": 0.75},
+        {"trace": "train", "x": 2, "y": 0.5},
+    ]
+
+
+def test_delete_window_and_delete_env(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("exp1", "win_a", "loss", [0], [1.0])
+    store.append("exp1", "win_b", "loss", [0], [2.0])
+
+    assert store.delete_window("exp1", "win_a") is True
+    assert store.delete_window("exp1", "win_a") is False
+    assert store.count("exp1", "win_a") == 0
+    assert store.count("exp1", "win_b") == 1
+
+    assert store.delete_env("exp1") is True
+    assert store.delete_env("exp1") is False
+    assert store.count("exp1", "win_b") == 0
+
+
+def test_window_path_is_contained_in_history_root(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("../escape", "../../win", "loss", [1], [2.0])
+
+    history_root = os.path.realpath(tmp_path / "history")
+    stored_files = list((tmp_path / "history").rglob("*.jsonl"))
+    assert len(stored_files) == 1
+    assert (
+        os.path.commonpath([history_root, os.path.realpath(stored_files[0])])
+        == history_root
+    )
+
+
+def test_distinct_env_ids_do_not_collide_and_long_or_drive_ids_work(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("a/b", "loss", "train", [0], [1.0])
+    store.append("a_b", "loss", "train", [0], [2.0])
+    assert store.read("a/b", "loss") == [{"trace": "train", "x": 0, "y": 1.0}]
+    assert store.read("a_b", "loss") == [{"trace": "train", "x": 0, "y": 2.0}]
+
+    assert store.delete_env("a/b") is True
+    assert store.read("a_b", "loss") == [{"trace": "train", "x": 0, "y": 2.0}]
+
+    long_eid = "env_" + ("x" * 400)
+    assert store.append(long_eid, "loss", "train", [1], [3.0]) == 1
+    assert store.count(long_eid, "loss") == 1
+
+    assert store.append("C:drive_env", "loss", "train", [2], [4.0]) == 1
+    assert store.read("C:drive_env", "loss") == [{"trace": "train", "x": 2, "y": 4.0}]
+
+
+def test_symlinks_inside_history_root_are_rejected(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("real", "win", "train", [0], [1.0])
+    store.append("victim", "win", "train", [0], [2.0])
+
+    victim_dir = store._env_dir("victim")
+    symlink_env = store._env_dir("alias_env")
+    os.symlink(victim_dir, symlink_env)
+    with pytest.raises(ValueError, match="symlink"):
+        store.delete_env("alias_env")
+
+    real_file = store._window_path("real", "win")
+    # Point a hashed window path at another window inside the same env.
+    store.append("real", "other", "train", [0], [3.0])
+    other_file = store._window_path("real", "other")
+    os.remove(other_file)
+    os.symlink(real_file, other_file)
+    assert os.path.islink(other_file)
+    with pytest.raises(ValueError, match="symlink"):
+        store.delete_window("real", "other")
+
+
+def test_incomplete_trailing_record_is_recovered_consistently(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0, 1], [1.0, 2.0])
+    path = store._window_path("main", "loss")
+
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write('{"t":"train","x":2,"y":')
+
+    expected = [
+        {"trace": "train", "x": 0, "y": 1.0},
+        {"trace": "train", "x": 1, "y": 2.0},
+    ]
+    assert store.read("main", "loss") == expected
+    assert store.count("main", "loss") == 2
+    assert store.count("main", "loss", trace_name="train") == 2
+
+    # A subsequent append truncates the partial fragment before writing.
+    assert store.append("main", "loss", "train", [2], [3.0]) == 1
+    assert store.count("main", "loss") == 3
+    assert store.count("main", "loss", trace_name="train") == 3
+    assert store.read("main", "loss") == expected + [
+        {"trace": "train", "x": 2, "y": 3.0}
+    ]
+
+
+def test_append_preserves_large_integers_without_overflow(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    big = 10**400
+
+    assert store.append("main", "loss", "train", [0], [big]) == 1
+    assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": big}]
+    assert store.count("main", "loss") == 1
+
+
+def test_complete_final_record_without_newline_is_preserved(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = store._window_path("main", "loss")
+
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write('{"t":"train","x":1,"y":2.0}')
+
+    assert store.count("main", "loss") == 2
+    assert store.append("main", "loss", "train", [2], [3.0]) == 1
+    assert store.read("main", "loss") == [
+        {"trace": "train", "x": 0, "y": 1.0},
+        {"trace": "train", "x": 1, "y": 2.0},
+        {"trace": "train", "x": 2, "y": 3.0},
+    ]
+
+
+def test_malformed_newline_terminated_record_raises_on_append(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = store._window_path("main", "loss")
+
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("{not-valid-json\n")
+    original = open(path, "rb").read()
+
+    # read() and count() still stop at the malformed line.
+    assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": 1.0}]
+    assert store.count("main", "loss") == 1
+
+    # append() refuses to silently truncate a newline-terminated malformed line.
+    with pytest.raises(ValueError, match="Malformed"):
+        store.append("main", "loss", "train", [1], [2.0])
+    assert open(path, "rb").read() == original
+
+
+def test_incomplete_only_line_truncates_to_empty(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    path = store._window_path("main", "loss")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write('{"t":"train","x":')
+
+    assert store.append("main", "loss", "train", [0], [1.5]) == 1
+    assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": 1.5}]
+
+
+def test_invalid_records_are_skipped_in_read_and_count(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = store._window_path("main", "loss")
+
+    invalid_lines = [
+        "null",
+        "123",
+        '"hello"',
+        "[1, 2]",
+        "{}",
+        '{"t":"train","x":1}',
+        '{"t":"train","x":"bad","y":2.0}',
+        '{"t":"train","x":true,"y":2.0}',
+        '{"t":"train","x":1,"y":NaN}',
+    ]
+    with open(path, "a", encoding="utf-8") as handle:
+        for line in invalid_lines:
+            handle.write(line + "\n")
+        handle.write('{"t":"train","x":2,"y":3.0}\n')
+
+    assert store.count("main", "loss") == 2
+    assert store.count("main", "loss", trace_name="train") == 2
+    assert store.read("main", "loss") == [
+        {"trace": "train", "x": 0, "y": 1.0},
+        {"trace": "train", "x": 2, "y": 3.0},
+    ]
+
+
+def test_concurrent_operations_do_not_raise(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    errors = []
+
+    def writer():
+        try:
+            for i in range(50):
+                store.append("main", "loss", "train", [i], [float(i)])
+        except Exception as exc:
+            errors.append(exc)
+
+    def reader():
+        try:
+            for _ in range(50):
+                store.read("main", "loss")
+                store.count("main", "loss")
+        except Exception as exc:
+            errors.append(exc)
+
+    def deleter():
+        try:
+            for _ in range(15):
+                store.delete_window("main", "loss")
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=writer),
+        threading.Thread(target=reader),
+        threading.Thread(target=deleter),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
