@@ -168,39 +168,3 @@ export async function resolveWorkflowRunPr({ github, context, core, prFile = '.p
 
   return { status: 'unresolved', pr: null };
 }
-
-/**
- * Determines from trusted GitHub timeline events and live PR state whether a
- * `new-contributor-guard` run corresponds to a genuine `ready_for_review`
- * transition rather than an initial open or reopen. Does not require an
- * earlier `opened` run to have succeeded in adding `new-contributor`.
- */
-export function isTrustedReadyForReview({
-  events,
-  pr,
-  run,
-  windowMs = 10 * 60 * 1000,
-}) {
-  if (!pr || pr.draft) return false;
-
-  const readyEvents = (events ?? []).filter((e) => e?.event === 'ready_for_review' && e?.created_at);
-  if (readyEvents.length === 0) return false;
-  const latestReadyMs = Math.max(...readyEvents.map((e) => new Date(e.created_at).getTime()));
-
-  const prCreatedMs = pr.created_at ? new Date(pr.created_at).getTime() : 0;
-  if (latestReadyMs <= prCreatedMs) return false;
-
-  const reopenedEvents = (events ?? []).filter((e) => e?.event === 'reopened' && e?.created_at);
-  if (reopenedEvents.length > 0) {
-    const latestReopenedMs = Math.max(...reopenedEvents.map((e) => new Date(e.created_at).getTime()));
-    if (latestReadyMs <= latestReopenedMs) return false;
-  }
-
-  if (run?.created_at) {
-    const runCreatedMs = new Date(run.created_at).getTime();
-    if (latestReadyMs > runCreatedMs + 60_000) return false;
-    if (runCreatedMs - latestReadyMs > windowMs) return false;
-  }
-
-  return true;
-}

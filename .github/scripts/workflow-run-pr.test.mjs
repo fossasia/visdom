@@ -6,7 +6,6 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  isTrustedReadyForReview,
   prMatchesWorkflowRun,
   readArtifactPrNumber,
   resolveWorkflowRunPr,
@@ -15,7 +14,7 @@ import {
 function makeContext({ run }) {
   return {
     eventName: 'workflow_run',
-    repo: { owner: 'fossasia', repo: 'eventyay' },
+    repo: { owner: 'fossasia', repo: 'visdom' },
     payload: { workflow_run: run },
   };
 }
@@ -228,48 +227,4 @@ test('resolveWorkflowRunPr returns unresolved when no matching PR exists', async
   });
   assert.equal(res.status, 'unresolved');
   assert.equal(res.pr, null);
-});
-
-test('isTrustedReadyForReview grants exemption for genuine ready_for_review even when opened failed to label', () => {
-  const basePr = {
-    draft: false,
-    created_at: '2026-12-03T10:00:00Z',
-    labels: [{ name: 'new-contributor' }],
-  };
-  const run = { created_at: '2026-12-03T12:01:00Z' };
-
-  assert.equal(
-    isTrustedReadyForReview({
-      events: [{ event: 'ready_for_review', created_at: '2026-12-03T12:00:30Z' }],
-      pr: basePr,
-      run,
-    }),
-    true,
-  );
-
-  // Failed earlier opened run left PR without new-contributor label; genuine ready_for_review still exempts
-  assert.equal(
-    isTrustedReadyForReview({
-      events: [{ event: 'ready_for_review', created_at: '2026-12-03T12:00:30Z' }],
-      pr: { ...basePr, labels: [] },
-      run,
-    }),
-    true,
-  );
-
-  // Spoofed/missing ready_for_review on newly opened PR
-  assert.equal(isTrustedReadyForReview({ events: [], pr: basePr, run }), false);
-
-  // Reopened after an earlier ready_for_review
-  assert.equal(
-    isTrustedReadyForReview({
-      events: [
-        { event: 'ready_for_review', created_at: '2026-12-03T11:00:00Z' },
-        { event: 'reopened', created_at: '2026-12-03T12:00:00Z' },
-      ],
-      pr: basePr,
-      run,
-    }),
-    false,
-  );
 });
