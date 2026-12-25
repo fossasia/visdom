@@ -138,6 +138,37 @@ class TestHparamsUpdateEndpoint(tornado.testing.AsyncHTTPTestCase):
         self.update({"win": "hp1", "opts": {"title": "Sweep v2"}})
         self.assertEqual(self._window("hp1")["title"], "Sweep v2")
 
+    def test_opts_that_are_not_an_object_are_400_on_create(self):
+        """A non-object opts is refused, and no pane is created."""
+        for opts in ("x", 5, 1.5, True, [], ["title"]):
+            with self.subTest(opts=opts):
+                resp = self.create({"query": "lr < 1", "win": "hp2", "opts": opts})
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(resp.reason, "opts must be an object")
+                self.assertNotIn("hp2", self._app.state["main"]["jsons"])
+
+    def test_opts_that_are_not_an_object_are_400_on_update(self):
+        """A non-object opts is refused, and the pane is left as it was."""
+        self.create({"query": "lr < 0.01", "win": "hp1", "opts": {"title": "Sweep"}})
+        before = dict(self._window("hp1"))
+        for opts in ("x", 5, 1.5, True, [], ["title"]):
+            with self.subTest(opts=opts):
+                resp = self.update({"win": "hp1", "query": "lr < 1", "opts": opts})
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(resp.reason, "opts must be an object")
+                self.assertEqual(self._window("hp1"), before)
+
+    def test_null_or_empty_opts_still_work(self):
+        """A null or empty opts is the same as leaving it out."""
+        for opts in (None, {}):
+            with self.subTest(opts=opts):
+                resp = self.create({"query": "lr < 1", "win": "hp3", "opts": opts})
+                self.assertEqual(resp.code, 200)
+                self.assertEqual(self._window("hp3")["title"], "Hyperparameters")
+                resp = self.update({"win": "hp3", "opts": opts})
+                self.assertEqual(resp.code, 200)
+                self.assertEqual(self._window("hp3")["title"], "Hyperparameters")
+
     def test_missing_win_is_400(self):
         self.assertEqual(self.update({"query": "lr < 1"}).code, 400)
 
