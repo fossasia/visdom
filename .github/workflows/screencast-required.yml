@@ -180,22 +180,18 @@ jobs:
 
                 const cycle = screencastCycle(events, LABEL);
                 if (!cycle) continue;
-                const after = ts => ts && Date.parse(ts) > cycle.labelledAt;
 
                 const inline = await github.paginate(github.rest.pulls.listReviewComments, {
                   owner, repo, pull_number: n, per_page: 100,
                 });
 
-                const videoInComments = events.some(e => {
-                  switch (e.event) {
-                    case 'commented':
-                      return (e.user?.login ?? e.actor?.login) === author && after(e.created_at) && hasVideoText(e.body);
-                    case 'reviewed':
-                      return e.user?.login === author && after(e.submitted_at) && hasVideoText(e.body);
-                    default:
-                      return false;
-                  }
-                }) || inline.some(c => c.user?.login === author && after(c.created_at) && hasVideoText(c.body));
+                // Only inline comments lack a timeline position to break timestamp ties.
+                const videoInComments = cycle.eventsAfterLabel.some(e =>
+                  (e.event === 'commented' || e.event === 'reviewed') &&
+                  (e.user?.login ?? e.actor?.login) === author && hasVideoText(e.body)
+                ) || inline.some(c =>
+                  c.user?.login === author && Date.parse(c.created_at) > cycle.labelledAt && hasVideoText(c.body)
+                );
                 const videoInDescription = hasVideoText(pr.body);
                 const holds = events.filter(e => e.event === 'labeled' && e.label?.name === HOLD_LABEL);
                 const heldByWorkflow = pr.labels.some(l => l.name === HOLD_LABEL)

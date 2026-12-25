@@ -26,7 +26,8 @@ export function screencastCycle(events, label) {
   );
   if (start === -1 || events[start].event === 'unlabeled') return null;
 
-  const comments = events.slice(start + 1).filter(
+  const eventsAfterLabel = events.slice(start + 1);
+  const comments = eventsAfterLabel.filter(
     (e) => e.event === 'commented' && (e.user?.login ?? e.actor?.login) === BOT,
   );
   const request = comments.findIndex(
@@ -34,6 +35,7 @@ export function screencastCycle(events, label) {
   );
   const followups = request === -1 ? [] : comments.slice(request + 1);
   return {
+    eventsAfterLabel,
     labelledAt: Date.parse(events[start].created_at),
     requestedAt: request === -1 ? null : Date.parse(comments[request].created_at),
     reminded: followups.some((e) => e.body?.includes(REMIND_MARKER)),

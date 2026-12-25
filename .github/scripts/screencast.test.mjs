@@ -47,6 +47,15 @@ test('same-second relabels start a new cycle and old markers cannot suppress it'
   assert.equal(action(events, 168 * hour), 'hold');
 });
 
+test('only comments and reviews after the label belong to the cycle even in the same second', () => {
+  const video = 'https://example.org/demo.mp4';
+  const before = comment('https://example.org/old.mp4', 0, 'alice');
+  const after = comment(video, 0, 'alice');
+  const review = { event: 'reviewed', body: video, submitted_at: time(0), user: { login: 'alice' } };
+  const events = [labelled, before, review, unlabelled, labelled, after, review];
+  assert.deepEqual(screencastCycle(events, label).eventsAfterLabel, [after, review]);
+});
+
 test('recognizes pre-migration bot requests but ignores reminders and copied comments', () => {
   const legacy = 'Before we can review this pull request, please add a **short screencast video**';
   const reminder = comment(`${REMIND_MARKER}\nfriendly reminder: please add a **short screencast video**`);
