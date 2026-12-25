@@ -1473,7 +1473,8 @@ The following `opts` are supported:
 #### vis.mesh
 This function draws a mesh plot from a set of vertices defined in an
 `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or
-`Mx3` matrix `Y`.
+`Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two vertices;
+without `Y`, the vertices outline one filled polygon.
 
 The following `opts` are supported:
 
