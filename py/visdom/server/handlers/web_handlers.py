@@ -24,7 +24,7 @@ import os
 import uuid
 from collections import OrderedDict
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 
 import tornado.escape
 from visdom.utils.shared_utils import (
@@ -35,6 +35,7 @@ from visdom.utils.shared_utils import (
     NanSafeEncoder,
 )
 from visdom.utils.server_utils import (
+    CONTENT_PANE_TYPES,
     check_auth,
     check_readonly,
     create_args_for_append,
@@ -89,9 +90,7 @@ class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        req = _decode_json_body(self.request.body)
 
         if req.get("func") is not None:
             raise Exception(
@@ -101,6 +100,35 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
+        # ``window()`` reads ``data[0]["type"]``. Say what is wrong with the
+        # request here, as a 400, instead of letting that raise a KeyError,
+        # IndexError or TypeError and answer 500. Only what ``window()`` itself
+        # needs is checked: panes such as ``table`` and ``image`` carry no
+        # ``content``, so asking for more would refuse valid plots.
+        data = req.get("data")
+        if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
+            raise tornado.web.HTTPError(
+                400, reason="'data' must be a non-empty list of traces"
+            )
+        if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
+            raise tornado.web.HTTPError(
+                400,
+                reason="the first entry of 'data' must be an object with a string 'type'",
+            )
+        if "opts" in req and not isinstance(req["opts"], Mapping):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
+
+        is_visdom_content_pane = (
+            data[0]["type"] in CONTENT_PANE_TYPES and "content" in data[0]
+        )
+        if not is_visdom_content_pane:
+            layout = req.get("layout")
+            if layout is not None and not isinstance(layout, Mapping):
+                raise tornado.web.HTTPError(
+                    400, reason="'layout' must be an object for plot requests"
+                )
+
+        _validate_eid(req)
         eid = extract_eid(req)
         await ensure_env_loaded(self, eid)
 
@@ -113,6 +141,8 @@ class ExistsHandler(BaseHandler):
     def wrap_func(handler, args):
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
+        if not isinstance(args["win"], Hashable):
+            raise tornado.web.HTTPError(400, reason="'win' must be hashable")
         eid = extract_eid(args)
         if eid in handler.state and args["win"] in handler.state[eid]["jsons"]:
             handler.write("true")
@@ -842,6 +872,8 @@ class UpdateHandler(BaseHandler):
     def wrap_func(handler, args):
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
+        if not isinstance(args["win"], Hashable):
+            raise tornado.web.HTTPError(400, reason="'win' must be hashable")
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:
@@ -850,6 +882,26 @@ class UpdateHandler(BaseHandler):
             )
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
+        if "data" in args and args["data"] is not None:
+            if not isinstance(args["data"], Sequence) or isinstance(
+                args["data"], (str, bytes)
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason="'data' must be a list of traces"
+                )
+        if (
+            "layout" in args
+            and args["layout"] is not None
+            and not isinstance(args["layout"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'layout' must be an object")
+        if (
+            "opts" in args
+            and args["opts"] is not None
+            and not isinstance(args["opts"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
+        _validate_eid(args)
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -971,9 +1023,8 @@ class UpdateHandler(BaseHandler):
         if self.login_enabled and not self.current_user:
             self.set_status(400)
             return
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
+        _validate_eid(args)
         await ensure_env_loaded(self, extract_eid(args))
         self.wrap_func(self, args)
 
@@ -1317,22 +1368,33 @@ class CompareHandler(BaseHandler):
                 return
 
 
+_JSON_WHITESPACE = " \t\n\r"
+
+
+def _validate_eid(args):
+    raw_eid = args.get("eid")
+    if raw_eid is not None and not isinstance(raw_eid, str):
+        raise tornado.web.HTTPError(400, reason="'eid' must be a string")
+
+
 def _decode_json_body(body):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
     as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
+    it needs are missing. Only JSON whitespace is trimmed, so a non-breaking
+    space or any other Unicode space stays in the text and is rejected.
+    Anything else that is not a JSON object is the caller's error: without
+    this check, malformed JSON, a bare list, or nesting past the decoder's
+    recursion limit would surface as an unhandled exception and a 500 rather
+    than a 400 naming what was wrong with the request.
     """
     try:
-        text = tornado.escape.to_basestring(body).strip()
+        text = tornado.escape.to_basestring(body).strip(_JSON_WHITESPACE)
         if not text:
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
