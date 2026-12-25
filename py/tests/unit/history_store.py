@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -207,6 +208,25 @@ def test_complete_final_record_without_newline_is_preserved(tmp_path):
         {"trace": "train", "x": 1, "y": 2.0},
         {"trace": "train", "x": 2, "y": 3.0},
     ]
+
+
+@pytest.mark.parametrize("last_record", [b'{"x":1,"y":2}', b"{broken"])
+def test_trailing_blank_lines_are_scanned_once_per_chunk(tmp_path, last_record):
+    path = tmp_path / "history.jsonl"
+    original = b'{"x":0,"y":1}\n' + last_record + b"\n" + b" \t\r\n" * 200
+    path.write_bytes(original)
+    with path.open("r+b") as handle, patch.object(
+        handle, "read", wraps=handle.read
+    ) as read, patch("visdom.server.history_store.open", return_value=handle):
+        if last_record == b"{broken":
+            with pytest.raises(ValueError, match="Malformed"):
+                ScalarHistoryStore._truncate_incomplete_tail(path, chunk_size=32)
+        else:
+            ScalarHistoryStore._truncate_incomplete_tail(path, chunk_size=32)
+
+    # Allow a final-byte probe in addition to one pass through the file.
+    assert sum(call.args[0] for call in read.call_args_list) <= len(original) + 1
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("suffix", [b"", b" \t", b"\n \t"])
