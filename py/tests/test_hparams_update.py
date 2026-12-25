@@ -173,6 +173,34 @@ class TestHparamsUpdateEndpoint(tornado.testing.AsyncHTTPTestCase):
         self.create({"query": "lr < 0.01", "win": "hp1"})
         self.assertEqual(self.update({"win": "hp1", "query": "lr <<< 3"}).code, 400)
 
+    def _post_raw(self, path, body):
+        return self.fetch(
+            path,
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def test_a_body_that_is_not_an_object_is_400_on_both_endpoints(self):
+        """A list, string, number or null body used to raise out as a 500."""
+        self.create({"query": "lr < 0.01", "win": "hp1"})
+        before = self._window("hp1")["content"]
+        for path in ("/experiments/hparams", "/experiments/hparams/update"):
+            for body in ("[]", '["hp1"]', '"hp1"', "5", "null"):
+                with self.subTest(path=path, body=body):
+                    resp = self._post_raw(path, body)
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(resp.reason, "request body must be an object")
+        self.assertEqual(self._window("hp1")["content"], before)
+
+    def test_a_body_that_is_not_json_is_400_on_both_endpoints(self):
+        for path in ("/experiments/hparams", "/experiments/hparams/update"):
+            for body in ("not json", "{oops", '{"win": "hp1",}'):
+                with self.subTest(path=path, body=body):
+                    resp = self._post_raw(path, body)
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(resp.reason, "request body must be valid JSON")
+
 
 def seed_runs(store):
     """Log two runs whose ``lr`` puts them on either side of 0.01."""
