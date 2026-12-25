@@ -396,9 +396,9 @@ const ApiProvider = ({ children }) => {
 
   const sendCreateComparePane = (envID, title, sources) => {
     if (!envID || sessionInfo.readonly) {
-      return;
+      return false;
     }
-    sendSocketMessage({
+    return sendSocketMessage({
       cmd: 'create_compare_pane',
       eid: envID,
       title: title,
@@ -408,9 +408,9 @@ const ApiProvider = ({ children }) => {
 
   const sendUpdateComparePane = (envID, win, title, sources) => {
     if (!envID || !win || sessionInfo.readonly) {
-      return;
+      return false;
     }
-    sendSocketMessage({
+    return sendSocketMessage({
       cmd: 'update_compare_pane',
       eid: envID,
       win: win,

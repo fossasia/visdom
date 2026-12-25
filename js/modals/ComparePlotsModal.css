@@ -83,3 +83,12 @@
   font-size: 12px;
   color: #6b6b6b;
 }
+
+.compare-modal-error {
+  margin-top: 10px;
+  padding: 6px 10px;
+  border-radius: 4px;
+  background: #fdecea;
+  color: #b71c1c;
+  font-size: 12px;
+}

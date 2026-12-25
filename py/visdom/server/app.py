@@ -29,6 +29,7 @@ from visdom.utils.server_utils import (
     broadcast_envs,
     delete_env_off_loop,
     purge_env,
+    refresh_compare_panes_in_state,
 )
 from visdom.data_model.json_store import JSONStore
 from visdom.server.workspace_manager import WorkspaceManager
@@ -723,6 +724,7 @@ class Application(tornado.web.Application):
             for _workspace_id, state in self.workspace_env_manager.workspace_spaces():
                 try:
                     if state.env_path is not None:
+                        refresh_compare_panes_in_state(state.state)
                         state.storage.save_all(state.state)
                 except Exception as error:
                     failures.append(error)

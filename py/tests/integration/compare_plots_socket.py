@@ -15,8 +15,9 @@ import json
 import jsonpatch
 import pytest
 
-from visdom.server.handlers.web_handlers import UpdateHandler
-from visdom.utils.server_utils import LazyEnvData
+from visdom.server.handlers.web_handlers import CloseHandler, UpdateHandler
+from visdom.utils import server_utils
+from visdom.utils.server_utils import LazyEnvData, MAX_COMPARE_SOURCES
 
 from testutils import commands, last, open_sub, sent
 from testutils.http import VisdomHTTPTestCase
@@ -86,8 +87,8 @@ def test_create_compare_pane_persists_and_broadcasts(env):
     pane = created[0]
     assert pane["title"] == "M1 vs M2"
     assert pane["sources"] == [
-        {"win": "w1", "traceIdx": 0},
-        {"win": "w2", "traceIdx": 0},
+        {"win": "w1", "traceIdx": 0, "traceName": "m1"},
+        {"win": "w2", "traceIdx": 0, "traceName": "m2"},
     ]
     assert [t["name"] for t in pane["content"]["data"]] == ["m1", "m2"]
     assert "expt" in env.dirty_envs
@@ -157,6 +158,8 @@ def test_create_compare_pane_survives_save_and_reload(app_factory, inline_execut
         for p in first.state["expt"]["jsons"].values()
         if p.get("type") == "compare_plot"
     )
+    # Simulate a later live append to w1 before saving to disk.
+    first.state["expt"]["jsons"]["w1"]["content"]["data"][0]["y"].append(99)
     first.shutdown_storage()
 
     reloaded = app_factory()
@@ -168,11 +171,42 @@ def test_create_compare_pane_survives_save_and_reload(app_factory, inline_execut
     assert compare_panes[0]["id"] == created_id
     assert compare_panes[0]["title"] == "Reload Test"
     assert [t["name"] for t in compare_panes[0]["content"]["data"]] == ["a", "b"]
-    assert compare_panes[0]["sources"] == [
-        {"win": "w1", "traceIdx": 0},
-        {"win": "w2", "traceIdx": 0},
-    ]
+    assert compare_panes[0]["content"]["data"][0]["y"] == [1, 99]
     reloaded.shutdown_storage()
+
+
+def test_closing_source_plot_syncs_compare_snapshot(env, inline_executor):
+    sub = open_sub(env)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Sync on Close",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+
+    # Simulate an append to w1 after compare pane creation, then close w1 via socket.
+    env.state["expt"]["jsons"]["w1"]["content"]["data"][0]["y"].append(42)
+    send(sub, cmd="close", eid="expt", data="w1")
+
+    cmp_pane = env.state["expt"]["jsons"][cmp_id]
+    assert cmp_pane["content"]["data"][0]["y"] == [1, 2, 42]
+    assert cmp_pane["version"] == 2
+    patch_msg = last(sub, "window_update")
+    assert patch_msg["win"] == cmp_id
+    assert patch_msg["version"] == 2
+
+    # Same sync works when closed through HTTP CloseHandler.
+    env.state["expt"]["jsons"]["w2"]["content"]["data"][0]["y"].append(88)
+    asyncio.run(CloseHandler.wrap_func(sub, {"eid": "expt", "win": "w2"}))
+    assert cmp_pane["content"]["data"][1]["y"] == [3, 4, 88]
+    assert cmp_pane["version"] == 3
 
 
 def test_update_compare_pane_patches_pane_and_preserves_layout(env):
@@ -223,8 +257,8 @@ def test_update_compare_pane_patches_pane_and_preserves_layout(env):
     assert updated["title"] == "Updated"
     assert updated["version"] == 3
     assert updated["sources"] == [
-        {"win": "w1", "traceIdx": 0},
-        {"win": "w3", "traceIdx": 0},
+        {"win": "w1", "traceIdx": 0, "traceName": "m1"},
+        {"win": "w3", "traceIdx": 0, "traceName": "m3"},
     ]
     assert [t["name"] for t in updated["content"]["data"]] == ["m1", "m3"]
     assert updated["content"]["layout"]["annotations"] == [
@@ -273,6 +307,15 @@ def test_update_comment_and_update_handler_on_compare_pane(env):
         max_image_history=4,
         max_plot_history=4,
     )
+    # Opts/layout-only /update calls must also leave compare_plot untouched.
+    UpdateHandler.update(
+        pane,
+        {"opts": {"title": "Hijacked"}, "layout": {"title": {"text": "Hijacked"}}},
+        max_text_lines=500,
+        max_old_content=50,
+        max_image_history=4,
+        max_plot_history=4,
+    )
     assert pane == before
 
 
@@ -306,6 +349,76 @@ def test_compare_pane_close_and_undo_round_trip(env, inline_executor):
     assert restored["type"] == "compare_plot"
 
 
+def test_compare_pane_enforces_limits_storage_refusal_and_load_errors(
+    app_factory, monkeypatch
+):
+    app = app_factory()
+    app.state["expt"] = {
+        "jsons": {
+            "w1": plot_pane("w1", "M1", [{"type": "scatter", "name": "m1", "y": [1]}]),
+            "w2": plot_pane("w2", "M2", [{"type": "scatter", "name": "m2", "y": [2]}]),
+        },
+        "reload": {},
+    }
+    sub = open_sub(app)
+    sub.eid = "expt"
+
+    # Workspace storage_refusal blocks creation and notifies subscriber.
+    monkeypatch.setattr(
+        sub, "storage_refusal", lambda: "workspace storage quota exceeded"
+    )
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    assert last(sub, "notification")["data"]["type"] == "error"
+    assert len(app.state["expt"]["jsons"]) == 2
+    monkeypatch.setattr(sub, "storage_refusal", lambda: None)
+
+    # Fewer than 2 resolved traces notifies and creates nothing.
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "missing", "traceIdx": 0}],
+    )
+    assert last(sub, "notification")["data"]["type"] == "warning"
+    assert len(app.state["expt"]["jsons"]) == 2
+
+    # More than MAX_COMPARE_SOURCES notifies and creates nothing.
+    too_many = [{"win": f"w{i}", "traceIdx": 0} for i in range(MAX_COMPARE_SOURCES + 1)]
+    send(sub, cmd="create_compare_pane", eid="expt", sources=too_many)
+    assert "more than" in last(sub, "notification")["data"]["message"]
+
+    # Exceeding byte limit notifies and creates nothing.
+    monkeypatch.setattr(server_utils, "MAX_COMPARE_DATA_BYTES", 20)
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    assert "size limit" in last(sub, "notification")["data"]["message"]
+    assert len(app.state["expt"]["jsons"]) == 2
+
+    # Cold env load error notifies subscriber cleanly.
+    async def fail_load(_handler, _eid):
+        raise OSError("disk read failed")
+
+    monkeypatch.setattr(
+        "visdom.server.handlers.socket_handlers.ensure_env_loaded", fail_load
+    )
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    assert "Could not load environment" in last(sub, "notification")["data"]["message"]
+
+
 def test_compare_pane_rejects_readonly_and_malformed_requests(app_factory):
     app = app_factory()
     app.state["expt"] = {
@@ -318,16 +431,6 @@ def test_compare_pane_rejects_readonly_and_malformed_requests(app_factory):
     sub = open_sub(app)
     sub.eid = "expt"
 
-    send(
-        sub,
-        cmd="create_compare_pane",
-        eid="expt",
-        sources=[{"win": "missing", "traceIdx": 0}],
-    )
-    assert "notification" in commands(sub)
-    assert len(app.state["expt"]["jsons"]) == 2
-
-    # Create one valid compare pane to test update rejections too.
     send(
         sub,
         cmd="create_compare_pane",
@@ -345,8 +448,9 @@ def test_compare_pane_rejects_readonly_and_malformed_requests(app_factory):
         cmd="update_compare_pane",
         eid="expt",
         win=cmp_id,
-        sources=[{"win": "missing", "traceIdx": 0}],
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "missing", "traceIdx": 0}],
     )
+    assert "notification" in commands(sub)
     assert app.state["expt"]["jsons"][cmp_id]["version"] == 1
 
     before = len(sent(sub))
@@ -354,42 +458,48 @@ def test_compare_pane_rejects_readonly_and_malformed_requests(app_factory):
     send(
         sub,
         cmd="create_compare_pane",
-        eid="   ",
+        eid="expt",
         sources=[{"win": "w1", "traceIdx": 0}],
+    )
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="   ",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
     )
     send(
         sub,
         cmd="create_compare_pane",
         eid="expt",
         title=123,
-        sources=[{"win": "w1", "traceIdx": 0}],
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
     )
     send(
         sub,
         cmd="create_compare_pane",
         eid="ghost",
-        sources=[{"win": "w1", "traceIdx": 0}],
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
     )
     send(
         sub,
         cmd="update_compare_pane",
         eid="expt",
         win="w1",
-        sources=[{"win": "w2", "traceIdx": 0}],
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
     )
     send(
         sub,
         cmd="update_compare_pane",
         eid="expt",
         win="",
-        sources=[{"win": "w1", "traceIdx": 0}],
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
     )
     send(
         sub,
         cmd="update_compare_pane",
         eid="expt",
         win=cmp_id,
-        sources=[{"win": cmp_id, "traceIdx": 0}],
+        sources=[{"win": cmp_id, "traceIdx": 0}, {"win": "w1", "traceIdx": 0}],
     )
     assert len(sent(sub)) == before
 
@@ -423,7 +533,7 @@ def test_compare_pane_rejects_readonly_and_malformed_requests(app_factory):
         eid="expt",
         win="cmp",
         title="Should Not Apply",
-        sources=[{"win": "w1", "traceIdx": 0}],
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
     )
     assert len(ro_app.state["expt"]["jsons"]) == 3
     assert ro_app.state["expt"]["jsons"]["cmp"]["title"] == "Existing"

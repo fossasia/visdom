@@ -28,6 +28,7 @@ from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
 from visdom.utils.server_utils import (
     LazyEnvData,
+    refresh_compare_panes_in_state,
     run_on_storage_executor,
     snapshot_env,
 )
@@ -564,6 +565,7 @@ class ServerState:
             self.stop_autosave()
             self.stop_env_eviction()
             self.storage_executor.shutdown(wait=True)
+            refresh_compare_panes_in_state(self.state)
             self.storage.save_all(self.state)
             self._storage_shut_down = True
             self.dirty_envs.clear()

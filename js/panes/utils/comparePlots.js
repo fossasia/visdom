@@ -20,16 +20,17 @@ const copyTrace = (trace) => {
   return copy;
 };
 
-const getTraceDisplayName = (trace, traceIdx) => {
+const getRawTraceName = (trace) => {
   const rawName = trace?.name;
-  const trimmed =
-    typeof rawName === 'string'
-      ? rawName.trim()
-      : rawName == null
-        ? ''
-        : String(rawName).trim();
-  return trimmed || `trace ${traceIdx}`;
+  return typeof rawName === 'string'
+    ? rawName.trim()
+    : rawName == null
+      ? ''
+      : String(rawName).trim();
 };
+
+const getTraceDisplayName = (trace, traceIdx) =>
+  getRawTraceName(trace) || `trace ${traceIdx}`;
 
 const formatCompareTraceName = (
   paneLabel,
@@ -53,6 +54,39 @@ const formatCompareTraceName = (
     return `${paneLabel}: ${trimmed}`;
   }
   return trimmed;
+};
+
+const resolveSourceTrace = (data, src) => {
+  if (!Array.isArray(data) || !src) {
+    return { trace: null, resolvedIdx: src?.traceIdx ?? -1 };
+  }
+  const traceIdx = src.traceIdx;
+  const targetName =
+    typeof src.traceName === 'string' ? src.traceName.trim() : '';
+
+  if (targetName) {
+    const candidate = data[traceIdx];
+    if (
+      candidate &&
+      typeof candidate === 'object' &&
+      getRawTraceName(candidate) === targetName
+    ) {
+      return { trace: candidate, resolvedIdx: traceIdx };
+    }
+    const matchedIdx = data.findIndex(
+      (item) =>
+        item && typeof item === 'object' && getRawTraceName(item) === targetName
+    );
+    if (matchedIdx !== -1) {
+      return { trace: data[matchedIdx], resolvedIdx: matchedIdx };
+    }
+    return { trace: null, resolvedIdx: traceIdx };
+  }
+
+  const fallbackCandidate = data[traceIdx];
+  return fallbackCandidate && typeof fallbackCandidate === 'object'
+    ? { trace: fallbackCandidate, resolvedIdx: traceIdx }
+    : { trace: null, resolvedIdx: traceIdx };
 };
 
 const getComparablePlots = (panes) => {
@@ -80,6 +114,7 @@ const getComparablePlots = (panes) => {
         traces: pane.content.data.map((trace, traceIdx) => ({
           win: pane.id,
           traceIdx,
+          rawName: getRawTraceName(trace),
           name: getTraceDisplayName(trace, traceIdx),
           type: trace?.type || 'plot',
         })),
@@ -108,12 +143,12 @@ const resolveComparePane = (pane, panes) => {
       return;
     }
     const srcPane = panes?.[src.win];
-    const liveTrace =
+    const resolved =
       srcPane && srcPane.type === 'plot' && Array.isArray(srcPane.content?.data)
-        ? srcPane.content.data[src.traceIdx]
-        : null;
+        ? resolveSourceTrace(srcPane.content.data, src)
+        : { trace: null, resolvedIdx: src.traceIdx };
 
-    if (liveTrace && typeof liveTrace === 'object') {
+    if (resolved.trace) {
       const paneLabel =
         typeof srcPane.title === 'string' && srcPane.title.trim()
           ? srcPane.title.trim()
@@ -122,8 +157,8 @@ const resolveComparePane = (pane, panes) => {
       sourceVersions.push(String(srcPane.version ?? 1));
       entries.push({
         paneLabel,
-        traceIdx: src.traceIdx,
-        trace: liveTrace,
+        traceIdx: resolved.resolvedIdx,
+        trace: resolved.trace,
         fromSnapshot: false,
       });
     } else if (fallbackData[idx] && typeof fallbackData[idx] === 'object') {
@@ -143,14 +178,9 @@ const resolveComparePane = (pane, panes) => {
   }
 
   const nameCounts = new Map();
-  entries.forEach(({ trace }) => {
-    const raw = trace?.name;
-    const trimmed =
-      typeof raw === 'string'
-        ? raw.trim()
-        : raw == null
-          ? ''
-          : String(raw).trim();
+  entries.forEach(({ trace, fromSnapshot }) => {
+    if (fromSnapshot) return;
+    const trimmed = getRawTraceName(trace);
     if (trimmed) {
       nameCounts.set(trimmed, (nameCounts.get(trimmed) || 0) + 1);
     }
@@ -194,4 +224,9 @@ const resolveComparePane = (pane, panes) => {
   };
 };
 
-export { formatCompareTraceName, getComparablePlots, resolveComparePane };
+export {
+  formatCompareTraceName,
+  getComparablePlots,
+  resolveComparePane,
+  resolveSourceTrace,
+};

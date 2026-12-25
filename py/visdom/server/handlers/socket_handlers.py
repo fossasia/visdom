@@ -26,6 +26,7 @@ from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandl
 from visdom.server.workspace_manager import WorkspaceAuthError
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
+    CompareLimitError,
     build_compare_plot_content,
     check_auth,
     broadcast_envs,
@@ -42,6 +43,7 @@ from visdom.utils.server_utils import (
     broadcast_undo_state,
     notify,
     fire_and_forget_save_all,
+    refresh_compare_panes_in_env,
     save_env_off_loop,
     save_layouts_off_loop,
     snapshot_env,
@@ -148,7 +150,12 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         cmd = msg.get("cmd")
         if self.readonly:
             return
-        refusal = self.storage_refusal() if cmd in ("save", "save_layouts") else None
+        refusal = (
+            self.storage_refusal()
+            if cmd
+            in ("save", "save_layouts", "create_compare_pane", "update_compare_pane")
+            else None
+        )
         if refusal:
             notify(self, refusal, type="error", target_subs=[self])
             return
@@ -166,6 +173,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 if env is None:
                     return
                 with hold_envs(self, [eid]):
+                    refreshed_compares = []
+                    if msg["data"] in env["jsons"]:
+                        refreshed_compares = refresh_compare_panes_in_env(
+                            env["jsons"], target_wins={msg["data"]}
+                        )
                     p_data = env["jsons"].pop(msg["data"], None)
                     if p_data is not None:
                         undo_count = await push_deleted_off_loop(
@@ -184,6 +196,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     return
                 if p_data is not None:
                     self.mark_dirty(eid)
+                for cmp_id, cmp_version, cmp_patch in refreshed_compares:
+                    broadcast(
+                        self,
+                        json.dumps(
+                            {
+                                "command": "window_update",
+                                "win": cmp_id,
+                                "eid": eid,
+                                "content": cmp_patch,
+                                "version": cmp_version,
+                            },
+                            cls=NanSafeEncoder,
+                        ),
+                        eid,
+                    )
                 event = {
                     "event_type": "close",
                     "target": msg["data"],
@@ -743,14 +770,28 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             )
             return
 
-        sources = parse_compare_sources(
-            msg.get("sources"), exclude_win=win if is_update else None
-        )
+        try:
+            sources = parse_compare_sources(
+                msg.get("sources"), exclude_win=win if is_update else None
+            )
+        except CompareLimitError as exc:
+            notify(self, str(exc), type="warning", target_subs=[self])
+            return
         if sources is None:
-            logging.warning(f"{cmd}: invalid or empty sources, dropping event")
+            logging.warning(f"{cmd}: invalid or insufficient sources, dropping event")
             return
 
-        environment = await ensure_env_loaded(self, eid)
+        try:
+            environment = await ensure_env_loaded(self, eid)
+        except Exception as exc:
+            logging.warning(f"{cmd}: failed to load env {eid!r}: {exc}")
+            notify(
+                self,
+                f"Could not load environment '{eid}'.",
+                type="error",
+                target_subs=[self],
+            )
+            return
         if environment is None or self.state.get(eid) is not environment:
             return
         env = environment["jsons"]
@@ -767,13 +808,17 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 if isinstance(p.get("content"), dict)
                 else None
             )
-            content, resolved_sources, resolved_title = build_compare_plot_content(
-                env, sources, title, existing_layout=existing_layout
-            )
-            if not resolved_sources:
+            try:
+                content, resolved_sources, resolved_title = build_compare_plot_content(
+                    env, sources, title, existing_layout=existing_layout
+                )
+            except CompareLimitError as exc:
+                notify(self, str(exc), type="warning", target_subs=[self])
+                return
+            if len(resolved_sources) < 2:
                 notify(
                     self,
-                    "Selected plot traces are no longer available.",
+                    "Select at least two available plot traces to compare.",
                     type="warning",
                     target_subs=[self],
                 )
@@ -801,13 +846,17 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             self.mark_dirty(eid)
             return
 
-        content, resolved_sources, resolved_title = build_compare_plot_content(
-            env, sources, title
-        )
-        if not resolved_sources:
+        try:
+            content, resolved_sources, resolved_title = build_compare_plot_content(
+                env, sources, title
+            )
+        except CompareLimitError as exc:
+            notify(self, str(exc), type="warning", target_subs=[self])
+            return
+        if len(resolved_sources) < 2:
             notify(
                 self,
-                "Selected plot traces are no longer available.",
+                "Select at least two available plot traces to compare.",
                 type="warning",
                 target_subs=[self],
             )

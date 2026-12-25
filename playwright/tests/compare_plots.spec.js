@@ -57,6 +57,32 @@ viz.line(
 viz.save([env])
 `;
 
+const setupReorderScript = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(
+    X=np.column_stack([np.array([0.0, 1.0]), np.array([0.0, 1.0])]),
+    Y=np.column_stack([np.array([1.0, 2.0]), np.array([10.0, 20.0])]),
+    win='multi',
+    opts=dict(title='Multi', legend=['drop_me', 'keep_me']),
+)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([5.0, 6.0]),
+    win='single',
+    opts=dict(title='Single', legend=['target']),
+)
+viz.save([env])
+`;
+
+const deleteFirstTraceScript = `
+import sys, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(X=None, Y=None, win='multi', name='drop_me', update='remove')
+`;
+
 const appendMetric1Script = `
 import sys, numpy as np, visdom
 env = sys.argv[1]
@@ -101,7 +127,7 @@ const modalSelector = 'div[aria-label="Compare Plots Modal"]';
 const compareBtnSelector = 'button[title="Compare Plots"]';
 
 test.describe('In-Env Plot Comparison Pane', () => {
-  test('creates, updates live, persists across reload, and edits', async ({
+  test('creates, updates live, persists across reload, edits, and keeps closed snapshot', async ({
     page,
   }) => {
     const env = newEnv();
@@ -188,6 +214,26 @@ test.describe('In-Env Plot Comparison Pane', () => {
         })
         .toEqual({ names: ['train_loss', 'val_acc'], lengths: [4, 3] });
 
+      // Close source Metric 1 pane and verify ComparePane retains the appended point
+      await page
+        .locator('.window-plot')
+        .filter({ has: page.locator('.bar', { hasText: 'Metric 1' }) })
+        .locator('button.pane-close')
+        .click();
+      await expect(page.locator('.window-plot')).toHaveCount(2);
+      await page.reload();
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              lengths: (el.data || []).map((t) => (t.y || []).length),
+            }));
+        })
+        .toEqual({ names: ['train_loss', 'val_acc'], lengths: [4, 3] });
+
       // Edit compared plots from the pane title bar
       await page
         .locator('.window-compare_plot button[title="edit compared plots"]')
@@ -195,11 +241,7 @@ test.describe('In-Env Plot Comparison Pane', () => {
       await expect(modal).toBeVisible();
       await modal
         .locator('input[aria-label="Compare plot title"]')
-        .fill('Loss vs LR');
-      await modal
-        .locator('.compare-modal-trace', { hasText: 'val_acc' })
-        .locator('input[type="checkbox"]')
-        .uncheck();
+        .fill('Acc vs LR');
       await modal
         .locator('.compare-modal-trace', { hasText: 'lr' })
         .locator('input[type="checkbox"]')
@@ -208,7 +250,7 @@ test.describe('In-Env Plot Comparison Pane', () => {
       await expect(modal).toHaveCount(0);
 
       await expect(page.locator('.window-compare_plot .bar')).toContainText(
-        'Loss vs LR'
+        'Acc vs LR'
       );
       await expect
         .poll(async () => {
@@ -216,7 +258,7 @@ test.describe('In-Env Plot Comparison Pane', () => {
             .locator('.window-compare_plot .plotly-graph-div')
             .evaluate((el) => (el.data || []).map((t) => t.name));
         })
-        .toEqual(['train_loss', 'lr']);
+        .toEqual(['val_acc', 'lr']);
 
       // HTML export includes the compare pane
       const [download] = await Promise.all([
@@ -225,7 +267,7 @@ test.describe('In-Env Plot Comparison Pane', () => {
       ]);
       const downloadPath = await download.path();
       const html = fs.readFileSync(downloadPath, 'utf-8');
-      expect(html).toContain('Loss vs LR');
+      expect(html).toContain('Acc vs LR');
       expect(html).toContain('"type":"compare_plot"');
 
       // Close and Undo restores the compare pane and its traces
@@ -234,7 +276,7 @@ test.describe('In-Env Plot Comparison Pane', () => {
       await page.locator('button[title="Undo Close"]').click();
       await expect(page.locator('.window-compare_plot')).toHaveCount(1);
       await expect(page.locator('.window-compare_plot .bar')).toContainText(
-        'Loss vs LR'
+        'Acc vs LR'
       );
       await expect
         .poll(async () => {
@@ -242,7 +284,56 @@ test.describe('In-Env Plot Comparison Pane', () => {
             .locator('.window-compare_plot .plotly-graph-div')
             .evaluate((el) => (el.data || []).map((t) => t.name));
         })
-        .toEqual(['train_loss', 'lr']);
+        .toEqual(['val_acc', 'lr']);
+    } finally {
+      runPython(cleanupEnvScript, [env]);
+    }
+  });
+
+  test('tracks selected trace by name across source trace deletion', async ({
+    page,
+  }) => {
+    const env = newEnv();
+    runPython(setupReorderScript, [env]);
+
+    try {
+      await page.goto(`/env/${env}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.layout .window')).toHaveCount(2);
+
+      await page.locator(compareBtnSelector).click();
+      const modal = page.locator(modalSelector);
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'keep_me' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'target' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal.locator('button', { hasText: 'Create Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['keep_me', 'target']);
+
+      // Remove drop_me so keep_me shifts from index 1 to index 0.
+      runPython(deleteFirstTraceScript, [env]);
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              y0: el.data?.[0]?.y,
+            }));
+        })
+        .toEqual({ names: ['keep_me', 'target'], y0: [10, 20] });
     } finally {
       runPython(cleanupEnvScript, [env]);
     }

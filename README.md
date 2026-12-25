@@ -107,6 +107,14 @@ From the main page it is possible to compare different environments using the en
 
 > **Note**: The compare envs view is not robust to high throughput data, as the server is responsible for generating the compared content. Do not compare an environment that is receiving a high quantity of updates on any plot, as every update will request regenerating the comparison. If you need to compare two plots that are receiving high quantities of data, have them share the same window on a singular env.
 
+#### Comparing Plots Within an Environment
+
+When viewing a single environment, click the **Compare Plots** button in the topbar `View` controls to combine traces from two or more plot panes in that environment into one persisted `compare_plot` pane without changing Python code. The pane updates live as source plots receive new data, preserves selections across reloads, and can be edited from its title bar.
+
+Frontend socket commands (supported over both WebSocket `/socket` and polling `/socket_wrap`, max 20 traces / 16 MB):
+- `create_compare_pane`: `{"cmd": "create_compare_pane", "eid": "<env>", "title": "<optional>", "sources": [{"win": "<win_id>", "traceIdx": 0, "traceName": "<optional>"}, ...]}` (requires at least 2 resolved traces).
+- `update_compare_pane`: `{"cmd": "update_compare_pane", "eid": "<env>", "win": "<compare_win_id>", "title": "<optional>", "sources": [...]}` (requires at least 2 resolved traces).
+
 #### Clearing Environments
 You can use the eraser button to remove all of the current contents of an environment. This closes the plot windows for that environment but keeps the empty environment for new plots.
 

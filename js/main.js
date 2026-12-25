@@ -1057,12 +1057,11 @@ const App = () => {
   const handleCompareSubmit = useCallback(
     ({ win, title, sources }) => {
       const activeEnv = latestRef.current.selection.envIDs[0];
-      if (!activeEnv) return;
+      if (!activeEnv) return false;
       if (win) {
-        sendUpdateComparePane(activeEnv, win, title, sources);
-      } else {
-        sendCreateComparePane(activeEnv, title, sources);
+        return sendUpdateComparePane(activeEnv, win, title, sources);
       }
+      return sendCreateComparePane(activeEnv, title, sources);
     },
     [sendCreateComparePane, sendUpdateComparePane]
   );

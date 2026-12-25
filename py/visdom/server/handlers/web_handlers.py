@@ -58,6 +58,7 @@ from visdom.utils.server_utils import (
     compare_envs,
     load_env,
     broadcast,
+    refresh_compare_panes_in_env,
     update_window,
     hash_password_off_loop,
     push_deleted_many_off_loop,
@@ -485,6 +486,13 @@ class UpdateHandler(BaseHandler):
         describing an append as it is performed -- see ``appendable``, which is
         what decides whether the caller may ask for them.
         """
+        if p["type"] == "compare_plot":
+            logging.warning(
+                "update(): ignoring /update call on win %r, which is a "
+                "'compare_plot' pane",
+                p.get("id"),
+            )
+            return p
         if not args.get("data") and not args.get("delete") and args.get("name") is None:
             # opts/layout-only update (e.g. update_window_opts): works for
             # any pane type. A delete/named update also carries no data but
@@ -547,13 +555,6 @@ class UpdateHandler(BaseHandler):
                 "update(): ignoring /update call on win %r, which is a "
                 "'table' pane; use vis.table() to replace its content "
                 "instead",
-                p.get("id"),
-            )
-            return p
-        if p["type"] == "compare_plot":
-            logging.warning(
-                "update(): ignoring /update call on win %r, which is a "
-                "'compare_plot' pane",
                 p.get("id"),
             )
             return p
@@ -1017,6 +1018,12 @@ class CloseHandler(BaseHandler):
 
         env = handler.state[eid]
         keys = list(env["jsons"].keys()) if win is None else [win]
+        closing_wins = {k for k in keys if k in env["jsons"]}
+        refreshed_compares = (
+            refresh_compare_panes_in_env(env["jsons"], target_wins=closing_wins)
+            if closing_wins
+            else []
+        )
         closed = []
         for key in keys:
             p_data = env["jsons"].pop(key, None)
@@ -1071,6 +1078,22 @@ class CloseHandler(BaseHandler):
                 # the env these panes belonged to is gone, along with the file
                 # just written, so there is nothing left to announce.
                 return
+
+        for cmp_id, cmp_version, cmp_patch in refreshed_compares:
+            broadcast(
+                handler,
+                json.dumps(
+                    {
+                        "command": "window_update",
+                        "win": cmp_id,
+                        "eid": eid,
+                        "content": cmp_patch,
+                        "version": cmp_version,
+                    },
+                    cls=NanSafeEncoder,
+                ),
+                eid,
+            )
 
         for key, _p_data in closed:
             if key in env["jsons"]:
@@ -1395,6 +1418,14 @@ class DataHandler(BaseHandler):
             else:
                 handler.state[eid]["jsons"][args["win"]] = data
 
+            if any(
+                isinstance(p, dict) and p.get("type") == "compare_plot"
+                for p in handler.state[eid]["jsons"].values()
+            ):
+                refresh_compare_panes_in_env(
+                    handler.state[eid]["jsons"], bump_version=False
+                )
+
             handler.mark_dirty(eid)
             broadcast_envs(handler)
         else:
@@ -1408,6 +1439,13 @@ class DataHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     404,
                     reason="environment not found",
+                )
+            if any(
+                isinstance(p, dict) and p.get("type") == "compare_plot"
+                for p in handler.state[eid]["jsons"].values()
+            ):
+                refresh_compare_panes_in_env(
+                    handler.state[eid]["jsons"], bump_version=False
                 )
             if "win" in args and args["win"] is None:
                 handler.write(

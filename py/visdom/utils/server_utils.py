@@ -313,7 +313,13 @@ def snapshot_env(env):
     """
     if isinstance(env, LazyEnvData) and not env.is_loaded:
         return None
-    return copy_json_data(dict(env))
+    copied = copy_json_data(dict(env))
+    jsons = copied.get("jsons")
+    if isinstance(jsons, dict) and any(
+        isinstance(p, dict) and p.get("type") == "compare_plot" for p in jsons.values()
+    ):
+        refresh_compare_panes_in_env(jsons, bump_version=False)
+    return copied
 
 
 def snapshot_envs(state, eids):
@@ -1056,8 +1062,50 @@ def window(args):
     return p
 
 
+MAX_COMPARE_SOURCES = 20
+MAX_COMPARE_DATA_BYTES = 16 * 1024 * 1024
+
+
+class CompareLimitError(ValueError):
+    """Raised when a compare_plot exceeds source count or serialized size limits."""
+
+
+def _normalized_trace_name(trace):
+    if not isinstance(trace, Mapping):
+        return ""
+    raw = trace.get("name")
+    if isinstance(raw, str):
+        return raw.strip()
+    return "" if raw is None else str(raw).strip()
+
+
+def _resolve_source_trace(src_data, trace_idx, trace_name=None):
+    """Resolve a trace by name first (handling reorders/deletes), else by index."""
+    if not isinstance(src_data, list):
+        return None, trace_idx
+    target_name = trace_name.strip() if isinstance(trace_name, str) else ""
+    if target_name:
+        if 0 <= trace_idx < len(src_data):
+            candidate = src_data[trace_idx]
+            if (
+                isinstance(candidate, Mapping)
+                and _normalized_trace_name(candidate) == target_name
+            ):
+                return candidate, trace_idx
+        for idx, candidate in enumerate(src_data):
+            if (
+                isinstance(candidate, Mapping)
+                and _normalized_trace_name(candidate) == target_name
+            ):
+                return candidate, idx
+        return None, trace_idx
+    if 0 <= trace_idx < len(src_data) and isinstance(src_data[trace_idx], Mapping):
+        return src_data[trace_idx], trace_idx
+    return None, trace_idx
+
+
 def parse_compare_sources(raw_sources, exclude_win=None):
-    """Validate and deduplicate ``[{win, traceIdx}, ...]`` compare sources."""
+    """Validate and deduplicate ``[{win, traceIdx, traceName?}, ...]`` compare sources."""
     if not isinstance(raw_sources, Sequence) or isinstance(
         raw_sources, (str, bytes, bytearray)
     ):
@@ -1069,6 +1117,7 @@ def parse_compare_sources(raw_sources, exclude_win=None):
             return None
         win = item.get("win")
         trace_idx = item.get("traceIdx")
+        trace_name = item.get("traceName")
         if not isinstance(win, str) or not win.strip():
             return None
         if (
@@ -1077,13 +1126,22 @@ def parse_compare_sources(raw_sources, exclude_win=None):
             or trace_idx < 0
         ):
             return None
+        if trace_name is not None and not isinstance(trace_name, str):
+            return None
         if exclude_win is not None and win == exclude_win:
             continue
         key = (win, trace_idx)
         if key not in seen:
             seen.add(key)
-            normalized.append({"win": win, "traceIdx": trace_idx})
-    return normalized if normalized else None
+            entry = {"win": win, "traceIdx": trace_idx}
+            if isinstance(trace_name, str) and trace_name.strip():
+                entry["traceName"] = trace_name.strip()
+            normalized.append(entry)
+    if len(normalized) > MAX_COMPARE_SOURCES:
+        raise CompareLimitError(
+            f"Cannot compare more than {MAX_COMPARE_SOURCES} traces at once."
+        )
+    return normalized if len(normalized) >= 2 else None
 
 
 def _format_compare_trace_name(pane_label, raw_name, trace_idx, duplicate_names):
@@ -1105,41 +1163,63 @@ def _format_compare_trace_name(pane_label, raw_name, trace_idx, duplicate_names)
     return trimmed
 
 
-def build_compare_plot_content(env_jsons, sources, title=None, existing_layout=None):
+_DEFAULT_MAX_BYTES = object()
+
+
+def build_compare_plot_content(
+    env_jsons,
+    sources,
+    title=None,
+    existing_layout=None,
+    fallback_data=None,
+    max_bytes=_DEFAULT_MAX_BYTES,
+):
     """Build merged Plotly ``content`` from selected plot traces in one env."""
+    if max_bytes is _DEFAULT_MAX_BYTES:
+        max_bytes = MAX_COMPARE_DATA_BYTES
     entries = []
-    for src in sources:
+    for idx, src in enumerate(sources):
         win = src["win"]
         trace_idx = src["traceIdx"]
+        trace_name = src.get("traceName")
         pane = env_jsons.get(win)
-        if not isinstance(pane, Mapping) or pane.get("type") != "plot":
+        trace = None
+        resolved_idx = trace_idx
+        pane_label = win
+        from_snapshot = False
+        if isinstance(pane, Mapping) and pane.get("type") == "plot":
+            content = pane.get("content")
+            data = content.get("data") if isinstance(content, Mapping) else None
+            trace, resolved_idx = _resolve_source_trace(data, trace_idx, trace_name)
+            if trace is not None:
+                raw_title = pane.get("title")
+                pane_label = (
+                    raw_title.strip()
+                    if isinstance(raw_title, str) and raw_title.strip()
+                    else win
+                )
+        if (
+            trace is None
+            and isinstance(fallback_data, list)
+            and idx < len(fallback_data)
+            and isinstance(fallback_data[idx], Mapping)
+        ):
+            trace = fallback_data[idx]
+            from_snapshot = True
+        if trace is None:
             continue
-        content = pane.get("content")
-        data = content.get("data") if isinstance(content, Mapping) else None
-        if not isinstance(data, list) or not (0 <= trace_idx < len(data)):
-            continue
-        trace = data[trace_idx]
-        if not isinstance(trace, Mapping):
-            continue
-        raw_title = pane.get("title")
-        pane_label = (
-            raw_title.strip()
-            if isinstance(raw_title, str) and raw_title.strip()
-            else win
+        entries.append(
+            (win, resolved_idx, trace_name, pane_label, trace, from_snapshot)
         )
-        entries.append((win, trace_idx, pane_label, trace))
 
     if not entries:
         return None, [], ""
 
     name_counts = {}
-    for _win, _idx, _label, trace in entries:
-        raw_name = trace.get("name")
-        trimmed = (
-            raw_name.strip()
-            if isinstance(raw_name, str)
-            else ("" if raw_name is None else str(raw_name).strip())
-        )
+    for _win, _idx, _tname, _label, trace, from_snapshot in entries:
+        if from_snapshot:
+            continue
+        trimmed = _normalized_trace_name(trace)
         if trimmed:
             name_counts[trimmed] = name_counts.get(trimmed, 0) + 1
     duplicate_names = {name for name, count in name_counts.items() if count > 1}
@@ -1148,19 +1228,34 @@ def build_compare_plot_content(env_jsons, sources, title=None, existing_layout=N
     resolved_sources = []
     unique_labels = []
     seen_labels = set()
-    for win, trace_idx, pane_label, trace in entries:
+    for win, resolved_idx, orig_name, pane_label, trace, from_snapshot in entries:
         trace_copy = copy_json_data(dict(trace))
         # Plot all compared traces on the shared compare axes.
         trace_copy.pop("xaxis", None)
         trace_copy.pop("yaxis", None)
-        trace_copy["name"] = _format_compare_trace_name(
-            pane_label, trace.get("name"), trace_idx, duplicate_names
-        )
+        if not from_snapshot:
+            trace_copy["name"] = _format_compare_trace_name(
+                pane_label, trace.get("name"), resolved_idx, duplicate_names
+            )
+            source_name = _normalized_trace_name(trace)
+        else:
+            source_name = orig_name.strip() if isinstance(orig_name, str) else ""
         merged_traces.append(trace_copy)
-        resolved_sources.append({"win": win, "traceIdx": trace_idx})
-        if pane_label and pane_label not in seen_labels:
+        src_entry = {"win": win, "traceIdx": resolved_idx}
+        if source_name:
+            src_entry["traceName"] = source_name
+        resolved_sources.append(src_entry)
+        if not from_snapshot and pane_label and pane_label not in seen_labels:
             seen_labels.add(pane_label)
             unique_labels.append(pane_label)
+
+    if max_bytes is not None:
+        encoded = json.dumps(merged_traces, cls=NanSafeEncoder).encode("utf-8")
+        if len(encoded) > max_bytes:
+            limit_mb = max(1, max_bytes // (1024 * 1024))
+            raise CompareLimitError(
+                f"Comparison payload exceeds the {limit_mb} MB size limit."
+            )
 
     if isinstance(title, str) and title.strip():
         resolved_title = title.strip()
@@ -1180,6 +1275,70 @@ def build_compare_plot_content(env_jsons, sources, title=None, existing_layout=N
     layout["title"] = {"text": resolved_title}
 
     return {"data": merged_traces, "layout": layout}, resolved_sources, resolved_title
+
+
+def refresh_compare_panes_in_env(env_jsons, target_wins=None, bump_version=True):
+    """Synchronize persisted ``compare_plot`` snapshots with current source plots."""
+    if not isinstance(env_jsons, dict):
+        return []
+    refreshed = []
+    for cmp_id, cmp_pane in list(env_jsons.items()):
+        if not isinstance(cmp_pane, dict) or cmp_pane.get("type") != "compare_plot":
+            continue
+        if target_wins is not None and cmp_id in target_wins:
+            continue
+        sources = cmp_pane.get("sources")
+        if not isinstance(sources, list) or not sources:
+            continue
+        if target_wins is not None and not any(
+            isinstance(src, Mapping) and src.get("win") in target_wins
+            for src in sources
+        ):
+            continue
+        old_content = cmp_pane.get("content")
+        old_data = old_content.get("data") if isinstance(old_content, dict) else None
+        existing_layout = (
+            old_content.get("layout") if isinstance(old_content, dict) else None
+        )
+        try:
+            content, resolved_sources, resolved_title = build_compare_plot_content(
+                env_jsons,
+                sources,
+                title=cmp_pane.get("title"),
+                existing_layout=existing_layout,
+                fallback_data=old_data,
+            )
+        except CompareLimitError as exc:
+            logging.warning(f"refresh_compare_panes_in_env: skipping {cmp_id!r}: {exc}")
+            continue
+        if content is None:
+            continue
+        if content.get("data") == old_data and resolved_sources == sources:
+            continue
+        cmp_pane["title"] = resolved_title
+        cmp_pane["sources"] = resolved_sources
+        cmp_pane["content"] = content
+        if bump_version:
+            cmp_pane["version"] = cmp_pane.get("version", 1) + 1
+            cmp_pane["contentID"] = get_rand_id()
+            patch = [
+                {"op": "add", "path": "/title", "value": cmp_pane["title"]},
+                {"op": "add", "path": "/sources", "value": cmp_pane["sources"]},
+                {"op": "add", "path": "/content", "value": cmp_pane["content"]},
+                {"op": "add", "path": "/contentID", "value": cmp_pane["contentID"]},
+                {"op": "add", "path": "/version", "value": cmp_pane["version"]},
+            ]
+            refreshed.append((cmp_id, cmp_pane["version"], patch))
+    return refreshed
+
+
+def refresh_compare_panes_in_state(state):
+    """Synchronize compare-pane snapshots across loaded environments in state."""
+    for env in list(state.values()):
+        if isinstance(env, LazyEnvData) and not env.is_loaded:
+            continue
+        if isinstance(env, (Mapping, LazyEnvData)):
+            refresh_compare_panes_in_env(env.get("jsons"), bump_version=False)
 
 
 def _is_named_trace(trace):
@@ -1499,7 +1658,13 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
             json.dumps({"command": "reload", "data": env["reload"]}, cls=NanSafeEncoder)
         )
 
-    jsons = list(env.get("jsons", {}).values())
+    jsons_dict = env.get("jsons", {})
+    if isinstance(jsons_dict, dict) and any(
+        isinstance(p, dict) and p.get("type") == "compare_plot"
+        for p in jsons_dict.values()
+    ):
+        refresh_compare_panes_in_env(jsons_dict, bump_version=False)
+    jsons = list(jsons_dict.values())
     windows = sorted(jsons, key=lambda k: ("i" not in k, k.get("i", None)))
     for v in windows:
         msg = dict(v)

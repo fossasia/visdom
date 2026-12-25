@@ -13,8 +13,13 @@ import React, { useContext, useEffect, useMemo, useState } from 'react';
 import ReactModal from 'react-modal';
 
 import ApiContext from '../api/ApiContext';
-import { getComparablePlots } from '../panes/utils/comparePlots';
+import {
+  getComparablePlots,
+  resolveSourceTrace,
+} from '../panes/utils/comparePlots';
 import { MODAL_STYLE } from '../settings';
+
+const MAX_COMPARE_SOURCES = 20;
 
 const COMPARE_MODAL_STYLE = {
   ...MODAL_STYLE,
@@ -42,6 +47,7 @@ function ComparePlotsModal({
   const [title, setTitle] = useState('');
   const [filterText, setFilterText] = useState('');
   const [selectedKeys, setSelectedKeys] = useState([]);
+  const [submitError, setSubmitError] = useState('');
 
   const plotGroups = useMemo(
     () => (show ? getComparablePlots(panes) : []),
@@ -51,10 +57,19 @@ function ComparePlotsModal({
   useEffect(() => {
     if (!show) return;
     setFilterText('');
+    setSubmitError('');
     if (editingPane) {
       setTitle(editingPane.title || '');
       const initial = Array.isArray(editingPane.sources)
-        ? editingPane.sources.map((src) => sourceKey(src.win, src.traceIdx))
+        ? editingPane.sources
+            .map((src) => {
+              const srcData = panes?.[src.win]?.content?.data;
+              const resolved = resolveSourceTrace(srcData, src);
+              return resolved.trace
+                ? sourceKey(src.win, resolved.resolvedIdx)
+                : sourceKey(src.win, src.traceIdx);
+            })
+            .filter(Boolean)
         : [];
       setSelectedKeys(initial);
     } else {
@@ -85,6 +100,7 @@ function ComparePlotsModal({
 
   const toggleTrace = (win, traceIdx) => {
     const key = sourceKey(win, traceIdx);
+    setSubmitError('');
     setSelectedKeys((prev) =>
       prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
     );
@@ -93,6 +109,7 @@ function ComparePlotsModal({
   const toggleGroup = (group) => {
     const groupKeys = group.traces.map((t) => sourceKey(t.win, t.traceIdx));
     const allSelected = groupKeys.every((k) => selectedSet.has(k));
+    setSubmitError('');
     setSelectedKeys((prev) => {
       if (allSelected) {
         const removeSet = new Set(groupKeys);
@@ -112,24 +129,45 @@ function ComparePlotsModal({
         const key = sourceKey(trace.win, trace.traceIdx);
         if (selectedSet.has(key) && !seen.has(key)) {
           seen.add(key);
-          available.push({ win: trace.win, traceIdx: trace.traceIdx });
+          const item = { win: trace.win, traceIdx: trace.traceIdx };
+          if (trace.rawName) {
+            item.traceName = trace.rawName;
+          }
+          available.push(item);
         }
       });
     });
     return available;
   }, [plotGroups, selectedSet]);
 
-  const canSubmit = canWrite && orderedSelectedSources.length >= 2;
+  const exceedsLimit = orderedSelectedSources.length > MAX_COMPARE_SOURCES;
+  const canSubmit =
+    canWrite && orderedSelectedSources.length >= 2 && !exceedsLimit;
 
   const handleConfirm = () => {
     if (!canSubmit) return;
-    onSubmit({
+    const sent = onSubmit({
       win: editingPane ? editingPane.id : null,
       title: title.trim() || null,
       sources: orderedSelectedSources,
     });
+    if (sent === false) {
+      setSubmitError(
+        'Failed to send compare request. Check your connection and try again.'
+      );
+      return;
+    }
     onModalClose();
   };
+
+  const selectedCount = orderedSelectedSources.length;
+  const hintText =
+    selectedCount < 2
+      ? `Select at least 2 traces (${selectedCount} selected)`
+      : exceedsLimit
+        ? `Select at most ${MAX_COMPARE_SOURCES} traces ` +
+          `(${selectedCount} selected)`
+        : `${selectedCount} traces selected`;
 
   return (
     <ReactModal
@@ -152,7 +190,10 @@ function ComparePlotsModal({
           type="text"
           placeholder="Auto-generated from selected plots"
           value={title}
-          onChange={(ev) => setTitle(ev.target.value)}
+          onChange={(ev) => {
+            setSubmitError('');
+            setTitle(ev.target.value);
+          }}
         />
       </div>
 
@@ -217,14 +258,14 @@ function ComparePlotsModal({
         )}
       </div>
 
+      {submitError && (
+        <div className="compare-modal-error" role="alert">
+          {submitError}
+        </div>
+      )}
+
       <div className="compare-modal-footer">
-        <span className="compare-modal-hint">
-          {orderedSelectedSources.length < 2
-            ? `Select at least 2 traces (${
-                orderedSelectedSources.length
-              } selected)`
-            : `${orderedSelectedSources.length} traces selected`}
-        </span>
+        <span className="compare-modal-hint">{hintText}</span>
         <div className="compare-modal-actions">
           <button
             type="button"
