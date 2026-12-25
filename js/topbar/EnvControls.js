@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Download,
   Eraser,
   Eye,
   File,
@@ -105,6 +106,13 @@ function EnvControls(props) {
   const validEnvIDs = envIDs.filter((env) => slist.indexOf(env) !== -1);
   const currentIdx = envIDs.length > 0 ? slist.indexOf(envIDs[0]) : -1;
   const hasSingleSelectedEnv = envIDs.length === 1 && currentIdx !== -1;
+  const onDownloadEnv = () => {
+    const base = window.location.origin + (window.base_url || '');
+    const link = document.createElement('a');
+    link.href = `${base}/download_env?eid=${encodeURIComponent(envIDs[0])}`;
+    link.download = '';
+    link.click();
+  };
   const onPrevEnv = () => {
     if (hasSingleSelectedEnv && currentIdx > 0) {
       onEnvSelect([slist[currentIdx - 1]]);
@@ -211,6 +219,16 @@ function EnvControls(props) {
           onClick={sendSaveAll}
         >
           <Save size={14} />
+        </button>
+        <button
+          type="button"
+          title="Download Environment JSON"
+          aria-label="Download Environment JSON"
+          className="btn btn-default btn-sm"
+          disabled={!connected || !hasSingleSelectedEnv}
+          onClick={onDownloadEnv}
+        >
+          <Download size={14} />
         </button>
         <button
           title="Manage Environments"

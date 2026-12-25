@@ -21,12 +21,14 @@ import jsonpatch
 import logging
 import math
 import os
+import re
 import uuid
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
 
 import tornado.escape
+import tornado.web
 from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
@@ -1599,6 +1601,34 @@ class ErrorHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="Invalid status code")
 
         raise tornado.web.HTTPError(status_code)
+
+
+class DownloadEnvHandler(BaseHandler):
+    @check_auth
+    async def get(self):
+        # Require the exact ID shown in the selector. Normalizing a missing ID
+        # could otherwise serve a different environment (e.g. a/b -> a_b).
+        requested = self.get_query_argument("eid", "", strip=False)
+        eid = escape_eid(requested)
+        if not eid or eid != requested:
+            raise tornado.web.HTTPError(404)
+
+        env = await ensure_env_loaded(self, eid)
+        if env is None:
+            raise tornado.web.HTTPError(404)
+
+        # Only export the two fields consumed by UploadEnvHandler.
+        payload = snapshot_env({"jsons": env["jsons"], "reload": env["reload"]})
+        body = await asyncio.to_thread(
+            json.dumps, payload, cls=NanSafeEncoder, separators=(",", ":")
+        )
+        name = re.sub(r"[^a-zA-Z0-9_-]", "_", eid)[:200]
+        self.set_header("Content-Type", "application/json; charset=UTF-8")
+        self.set_header(
+            "Content-Disposition", f'attachment; filename="visdom-{name}.json"'
+        )
+        self.set_header("Cache-Control", "no-store")
+        self.write(body)
 
 
 class UploadEnvHandler(BaseHandler):

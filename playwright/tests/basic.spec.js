@@ -8,6 +8,7 @@
  */
 
 const { test, expect } = require('@playwright/test');
+const { readFile } = require('fs/promises');
 
 test.describe('Test Setup', () => {
   test.beforeEach(async ({ page }) => {
@@ -50,6 +51,22 @@ test.describe('Test Setup', () => {
     await page.locator('.rc-tree-select').click();
     const tree = page.locator('.rc-tree-select-tree');
     await expect(tree.locator('text=main').first()).toBeVisible();
+  });
+
+  test('downloads the selected environment as JSON', async ({ page }) => {
+    const button = page.getByRole('button', {
+      name: 'Download Environment JSON',
+    });
+    await expect(button).toBeEnabled();
+    const pending = page.waitForEvent('download');
+    await button.click();
+    const download = await pending;
+    expect(download.suggestedFilename()).toBe('visdom-main.json');
+    const dashboard = JSON.parse(await readFile(await download.path(), 'utf8'));
+    expect(Object.keys(dashboard).sort()).toEqual(['jsons', 'reload']);
+
+    await page.locator('.rc-tree-select-clear').first().click({ force: true });
+    await expect(button).toBeDisabled();
   });
 
   test('env selection works', async ({ page }) => {
