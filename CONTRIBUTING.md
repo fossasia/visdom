@@ -174,14 +174,21 @@ Run pre-commit with Python 3.12 or 3.13, the versions tested in
 which Black 23.1.0 uses to format Python files. Visdom itself still
 requires Python 3.12 or newer.
 
-From the repository root on macOS or Linux, create a fresh virtual
-environment and check that the Black hook runs on a Python file.
+From the repository root on macOS or Linux, choose an **unused directory**.
+If `.venv` already exists, set `hook_env` to a different path, such as
+`"$HOME/.visdom-hooks"`. The `mkdir` check stops the setup from reusing
+an existing environment's Python links.
+
+For Python 3.13, use `python3.13 -m venv "$hook_env"` in place of the
+Python 3.12 command below.
 
 ```sh
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install pre-commit
-pre-commit install
+hook_env="$PWD/.venv"
+mkdir "$hook_env" &&
+python3.12 -m venv "$hook_env" &&
+. "$hook_env/bin/activate" &&
+python -m pip install pre-commit &&
+pre-commit install &&
 pre-commit run black --files py/visdom/__init__.py
 ```
 
@@ -190,7 +197,7 @@ cached Python 3.14 environment. Give this checkout its own hook cache and
 repeat the `export` in each new shell before committing.
 
 ```sh
-export PRE_COMMIT_HOME="$PWD/.venv/pre-commit-cache"
+export PRE_COMMIT_HOME="$VIRTUAL_ENV/pre-commit-cache"
 pre-commit run black --files py/visdom/__init__.py
 ```
 
