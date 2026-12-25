@@ -16,7 +16,12 @@ import React, {
   useState,
 } from 'react';
 
-import { COLUMN_GROUPS, formatValue, keepsMissing } from './hparamsUtils';
+import {
+  COLUMN_GROUPS,
+  formatValue,
+  keepsMissing,
+  sameValue,
+} from './hparamsUtils';
 
 const entryFor = (spec, entry) =>
   entry ||
@@ -63,7 +68,7 @@ const CategoryFilter = ({ spec, entry, onChange }) => {
   const selected = (entry && entry.values) || [];
   const toggle = (value) => {
     const next = selected.slice();
-    const at = next.indexOf(value);
+    const at = next.findIndex((picked) => sameValue(picked, value));
     if (at === -1) next.push(value);
     else next.splice(at, 1);
     onChange(spec.id, { ...entryFor(spec, entry), values: next });
@@ -75,7 +80,7 @@ const CategoryFilter = ({ spec, entry, onChange }) => {
         <label className="hparams-filter-check" key={index}>
           <input
             type="checkbox"
-            checked={selected.indexOf(value) !== -1}
+            checked={selected.some((picked) => sameValue(picked, value))}
             onChange={() => toggle(value)}
           />
           <span>{formatValue(value)}</span>

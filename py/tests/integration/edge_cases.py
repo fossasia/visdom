@@ -38,6 +38,10 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
     def test_forward_slash_becomes_underscore(self):
         self._assert_escaped_to("a/b", "a_b")
 
+    def test_env_page_escapes_environment_ids(self):
+        self._assert_escaped_to("a/b", "a_b")
+        self.assertEqual(self.fetch("/env/a%2Fb").code, 200)
+
     def test_backslash_becomes_underscore(self):
         self._assert_escaped_to("a\\b", "a_b")
 
