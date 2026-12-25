@@ -1162,6 +1162,9 @@ def test_audio_rejects_an_unknown_file_type(offline_client, tmp_path):
         ({}, "should specify audio tensor or file"),
         (dict(tensor=np.zeros((3, 3))), "tensor should be 1D vector or 2D matrix"),
         (dict(tensor=np.zeros((6, 100))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.array([])), "audio tensor must not be empty"),
+        (dict(tensor=np.zeros((0, 2))), "audio tensor must not be empty"),
+        (dict(tensor=np.zeros((2, 0))), "audio tensor must not be empty"),
     ],
 )
 def test_audio_rejects_malformed_input(offline_client, kwargs, message):
