@@ -51,6 +51,20 @@ WS_POLICY_VIOLATION = 1008
 WS_TRY_AGAIN_LATER = 1013
 WS_REASON_BYTES = 123
 
+# Bounds for stalled HTTP polling viewers (issue #2177).
+MAX_POLL_QUEUE_MESSAGES = 1000
+MAX_POLL_QUEUE_BYTES = 16 * 1024 * 1024
+
+
+def _message_size(msg):
+    """Return the approximate wire byte size of a queued polling message."""
+    if isinstance(msg, (bytes, bytearray)):
+        return len(msg)
+    if isinstance(msg, str):
+        return len(msg.encode("utf-8"))
+    return len(str(msg).encode("utf-8"))
+
+
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
 # TODO Try to standardize the code between the client-server and
@@ -724,6 +738,7 @@ class AnySocketWrapper(AnySocketHandlerOrWrapper):
         super().initialize(server_state)
 
         self.messages = deque()
+        self.queued_bytes = 0
         self.last_read_time = time.time()
         self.open()
         self.server_state.ensure_socket_monitor()
@@ -733,16 +748,38 @@ class AnySocketWrapper(AnySocketHandlerOrWrapper):
         return self.server_state.reap_stale_connections()
 
     def close(self, code=None, reason=None):
+        if hasattr(self, "messages"):
+            self.messages.clear()
+        self.queued_bytes = 0
         self.on_close()
 
     def write_message(self, msg):
+        size = _message_size(msg)
+        queued_bytes = getattr(self, "queued_bytes", 0)
+        if self.messages and (
+            len(self.messages) + 1 > MAX_POLL_QUEUE_MESSAGES
+            or queued_bytes + size > MAX_POLL_QUEUE_BYTES
+        ):
+            logging.warning(
+                "Closing polling socket %s: queue limit exceeded (%d messages, %d bytes)",
+                getattr(self, "sid", None),
+                len(self.messages) + 1,
+                queued_bytes + size,
+            )
+            self.close(
+                code=WS_TRY_AGAIN_LATER,
+                reason="Polling queue limit exceeded",
+            )
+            return
         self.messages.append(msg)
+        self.queued_bytes = queued_bytes + size
 
     def get_messages(self):
         to_send = []
         while len(self.messages) > 0:
             message = self.messages.popleft()
             to_send.append(message)
+        self.queued_bytes = 0
         self.last_read_time = time.time()
         return to_send
 
