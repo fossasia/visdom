@@ -330,6 +330,15 @@ def test_table_rejects_rows_that_are_not_one_dimensional(capture_send):
         capture_send(lambda v: v.table([np.array([[1, 2]])], headers=["a", "b"]))
 
 
+def test_table_does_not_mutate_caller_opts(capture_send):
+    caller_opts = {"title": "leaderboard"}
+    sent = capture_send(
+        lambda v: v.table([[1, 2]], headers=["a", "b"], opts=caller_opts)
+    )
+    assert sent["payload"]["opts"]["editable"] is True
+    assert caller_opts == {"title": "leaderboard"}
+
+
 # ------------------------------------------------------------ html_table ----
 
 

@@ -260,6 +260,13 @@ def test_stem_is_sent_as_a_line_mode_scatter(capture_send):
     assert sent["payload"]["opts"]["mode"] == "lines"
 
 
+def test_stem_does_not_mutate_caller_opts(capture_send):
+    caller_opts = {"title": "my stem"}
+    sent = capture_send(lambda v: v.stem(X=np.array([1.0, 2.0]), opts=caller_opts))
+    assert sent["payload"]["opts"]["mode"] == "lines"
+    assert caller_opts == {"title": "my stem"}
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "kwargs, message",
