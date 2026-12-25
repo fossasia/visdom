@@ -1,0 +1,125 @@
+/**
+ * Copyright 2017-present, The Visdom Authors
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ *
+ */
+
+const { spawnSync } = require('child_process');
+const { test, expect } = require('@playwright/test');
+const { getPythonExecutable } = require('../support/helpers');
+
+const script = `
+import sys, visdom
+viz = visdom.Visdom(port=8098, env=sys.argv[1], raise_exceptions=True)
+for name in ('one', 'two', 'three'):
+    viz.text(name, win=name, opts=dict(title=name, width=250, height=200))
+`;
+
+const panes = (page) => page.locator('.layout .react-grid-item');
+
+const pane = (page, name) => panes(page).filter({ hasText: name });
+
+async function openPanes(page, env) {
+  await page.goto(`/env/${env}`);
+  await expect(panes(page)).toHaveCount(3);
+  // let the grid settle (initial width measurement + relayout)
+  await page.waitForTimeout(1000);
+}
+
+const paneBoxes = async (page) => {
+  const boxes = {};
+  for (const name of ['one', 'two', 'three']) {
+    const box = await pane(page, name).boundingBox();
+    boxes[name] = [box.x, box.y, box.width, box.height].map(Math.round);
+  }
+  return boxes;
+};
+
+async function dragMouse(page, locator, deltaX, deltaY) {
+  const box = await locator.boundingBox();
+  const startX = box.x + box.width / 2;
+  const startY = box.y + box.height / 2;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + deltaX, startY + deltaY, { steps: 16 });
+  await page.mouse.up();
+  // wait out the drop animation and the delayed localStorage write
+  await page.waitForTimeout(800);
+}
+
+async function saveEnv(page) {
+  await page.locator('button[title="Manage Environments"]').click();
+  const modal = page.locator('div[aria-label="Environment Management Modal"]');
+  await modal.getByRole('button', { name: 'save', exact: true }).click();
+  await modal.press('Escape');
+  await expect(modal).toHaveCount(0);
+}
+
+const resizeHandle = (page, name) =>
+  pane(page, name).locator('.react-resizable-handle').first();
+
+test.describe('Saved pane layout', () => {
+  let env, otherPage;
+
+  test.beforeEach(async ({ page, browser }) => {
+    env = `savedlayout_${Math.floor(Math.random() * 1e6)}`;
+    const result = spawnSync(getPythonExecutable(), ['-c', script, env], {
+      encoding: 'utf-8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+
+    await openPanes(page, env);
+    const initial = await paneBoxes(page);
+
+    // a second browser that has already seen the default layout
+    const context = await browser.newContext({
+      viewport: page.viewportSize(),
+    });
+    otherPage = await context.newPage();
+    await openPanes(otherPage, env);
+
+    await dragMouse(page, pane(page, 'three').locator('.bar'), -520, 0);
+    await dragMouse(page, resizeHandle(page, 'two'), 60, 45);
+    expect(await paneBoxes(page)).not.toEqual(initial);
+    await saveEnv(page);
+  });
+
+  test.afterEach(async () => {
+    await otherPage.context().close();
+  });
+
+  test('is restored in a new browser', async ({ page, browser }) => {
+    const context = await browser.newContext({
+      viewport: page.viewportSize(),
+    });
+    const newPage = await context.newPage();
+    await openPanes(newPage, env);
+    expect(await paneBoxes(newPage)).toEqual(await paneBoxes(page));
+    await context.close();
+  });
+
+  test('replaces an older layout in another browser', async ({ page }) => {
+    await openPanes(otherPage, env);
+    expect(await paneBoxes(otherPage)).toEqual(await paneBoxes(page));
+
+    // and again for a layout saved after that
+    await dragMouse(page, pane(page, 'three').locator('.bar'), 640, 0);
+    await saveEnv(page);
+    await openPanes(otherPage, env);
+    expect(await paneBoxes(otherPage)).toEqual(await paneBoxes(page));
+  });
+
+  test('does not undo later unsaved moves', async ({ page }) => {
+    const saved = await paneBoxes(page);
+    await dragMouse(page, resizeHandle(page, 'three'), 40, 30);
+    await dragMouse(page, pane(page, 'three').locator('.bar'), 640, 0);
+    const moved = await paneBoxes(page);
+    expect(moved).not.toEqual(saved);
+
+    await openPanes(page, env);
+    expect(await paneBoxes(page)).toEqual(moved);
+  });
+});

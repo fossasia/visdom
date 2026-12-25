@@ -252,6 +252,18 @@ const App = () => {
   // append env to pane id for localStorage key
   const keyLS = (key) => selection.envIDs[0] + '_' + key;
 
+  // Remember the last layout the server had for a pane, to notice when it is
+  // changed from another browser. Returns whether it differs from before.
+  const syncedKeyLS = (env, paneID) => 'synced_layout_' + env + '_' + paneID;
+  const markLayoutSynced = (env, paneID, layout) => {
+    const synced = JSON.stringify(
+      layout && [layout.x, layout.y, layout.w, layout.h]
+    );
+    if (localStorage.getItem(syncedKeyLS(env, paneID)) === synced) return false;
+    localStorage.setItem(syncedKeyLS(env, paneID), synced);
+    return true;
+  };
+
   // Ensure the regex filter is valid
   const getValidFilter = (filter) => {
     try {
@@ -463,9 +475,14 @@ const App = () => {
     }
   };
 
-  const onReloadMessage = (cmd) => {
-    for (var it in cmd.data) {
-      localStorage.setItem(keyLS(it), JSON.stringify(cmd.data[it]));
+  const onReloadMessage = (savedLayouts) => {
+    for (const paneID in savedLayouts) {
+      const saved = savedLayouts[paneID];
+      // Moves only reach the server on save, so a saved layout that did not
+      // change must not replace the one in this browser.
+      if (markLayoutSynced(selection.envIDs[0], paneID, saved)) {
+        localStorage.setItem(keyLS(paneID), JSON.stringify(saved));
+      }
     }
   };
 
@@ -529,6 +546,9 @@ const App = () => {
     }
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
+      localStorage.removeItem(
+        syncedKeyLS(latestRef.current.selection.envIDs[0], paneID)
+      );
       sendPaneClose(paneID, latestRef.current.selection.envIDs[0]);
     }
 
@@ -670,6 +690,9 @@ const App = () => {
       );
       payload[paneID] =
         storedLayout || getLayoutItem(storeData.layout, paneID) || null;
+      if (!sessionInfo.readonly) {
+        markLayoutSynced(env, paneID, payload[paneID]);
+      }
     });
 
     sendEnvSave(env, selection.envIDs[0], payload);
@@ -710,6 +733,14 @@ const App = () => {
     if (latestRef.current.focusedPaneID != null) setFocusedPaneID(null);
   };
 
+  const syncPaneLayout = (layoutItem) => {
+    const env = latestRef.current.selection.envIDs[0];
+    sendPaneLayoutUpdate(env, layoutItem);
+    if (connected && !latestRef.current.sessionInfo.readonly) {
+      markLayoutSynced(env, layoutItem.i, layoutItem);
+    }
+  };
+
   const resizePane = (layout, oldLayoutItem, layoutItem) => {
     // update layout according to user interaction
     setSelection((prev) => ({
@@ -718,7 +749,7 @@ const App = () => {
     }));
     focusPane(layoutItem.i);
     updateLayout(layout);
-    sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], layoutItem);
+    syncPaneLayout(layoutItem);
   };
 
   const handlePaneDoubleClick = (e, panelayout) => {
@@ -742,7 +773,7 @@ const App = () => {
       }));
       focusPane(panelayout.i);
       updateLayout(storeData.layout);
-      sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], panelayout);
+      syncPaneLayout(panelayout);
     }
   };
 
