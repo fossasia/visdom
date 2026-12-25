@@ -67,6 +67,24 @@ test.describe('Text Pane', () => {
     await page.keyboard.type(')');
 
     await expect(content).toContainText('checking callback :)');
+
+    const keyDownPrevented = () =>
+      layoutWrapper.evaluate((element) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'x',
+          bubbles: true,
+          cancelable: true,
+        });
+        element.dispatchEvent(event);
+        return event.defaultPrevented;
+      });
+    expect(await keyDownPrevented()).toBe(true);
+    await layoutWrapper.blur();
+    await expect(page.locator('.window.focus')).toHaveCount(0);
+    expect(await keyDownPrevented()).toBe(false);
+    await bar.click();
+    await layoutWrapper.press('y');
+    await expect(content).toContainText('checking callback :)y');
   });
 
   test('text_close', async ({ page }) => {

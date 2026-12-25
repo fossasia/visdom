@@ -27,6 +27,7 @@ from collections import OrderedDict
 
 import tornado.escape
 import tornado.ioloop
+import tornado.web
 
 MAX_ENV_NAME_LEN = 25
 from collections.abc import Mapping, Sequence
@@ -375,6 +376,8 @@ def _hold_unsaved(handler, eids):
     to -- is not marked, because no retry could ever clear it and the autosave
     would deep-copy the env on every tick for nothing.
     """
+    from visdom.data_model.base import EnvSaveError
+
     held = getattr(handler, "held_envs", None)
     dirty = getattr(handler, "dirty_envs", None)
     if held is None or dirty is None:
@@ -384,13 +387,15 @@ def _hold_unsaved(handler, eids):
         held[eid] += 1
 
     def release(future):
-        failed = future.cancelled() or future.exception() is not None
+        error = None if future.cancelled() else future.exception()
+        failed = future.cancelled() or error is not None
+        written = set(error.written) if isinstance(error, EnvSaveError) else set()
         for eid in eids:
             if held.get(eid, 0) > 1:
                 held[eid] -= 1
             else:
                 held.pop(eid, None)
-            if failed:
+            if failed and eid not in written:
                 dirty[eid] += 1
 
     return release
@@ -751,6 +756,223 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def check_max_points(opts):
+    limit = opts.get("max_points")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise tornado.web.HTTPError(400, reason="max_points must be a positive integer")
+
+
+# Per-point trace attributes that Plotly maps by sample index, as
+# ``(path, ...)`` key paths relative to the trace.
+POINT_ARRAY_PATHS = (
+    ("text",),
+    ("texttemplate",),
+    ("textposition",),
+    ("hovertext",),
+    ("hovertemplate",),
+    ("customdata",),
+    ("ids",),
+    ("error_x", "array"),
+    ("error_x", "arrayminus"),
+    ("error_y", "array"),
+    ("error_y", "arrayminus"),
+    ("error_z", "array"),
+    ("error_z", "arrayminus"),
+    ("textfont", "color"),
+    ("textfont", "size"),
+    ("textfont", "family"),
+    ("marker", "color"),
+    ("marker", "size"),
+    ("marker", "symbol"),
+    ("marker", "opacity"),
+    ("marker", "angle"),
+    ("marker", "line", "color"),
+    ("marker", "line", "width"),
+)
+
+
+def _coordinate_rows(trace, axis):
+    """Return ``(path, samples)`` rows for a coordinate axis.
+
+    A multicategory axis is a list of category rows, each holding one entry
+    per sample, so its samples are trimmed within every row.
+    """
+    values = trace.get(axis)
+    if not isinstance(values, list):
+        return []
+    if values and all(isinstance(row, list) for row in values):
+        return [(f"{axis}/{i}", row) for i, row in enumerate(values)]
+    return [(axis, values)]
+
+
+def _point_array(trace, path):
+    node = trace
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, list) else None
+
+
+def trim_plot_points(pane, ops=None):
+    """Evict the same leading samples from coordinates and point attributes."""
+    limit = pane.get("max_points")
+    if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
+        return
+    content = pane.get("content")
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(data, list):
+        return
+    for idx, trace in enumerate(data):
+        if not isinstance(trace, dict):
+            continue
+        if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
+            continue
+        # A 2D mesh is a shape, not a run of samples.
+        if trace.get("meta") == "mesh":
+            continue
+        is_3d = trace["type"] == "scatter3d"
+        coordinates = [
+            row
+            for axis in (("x", "y", "z") if is_3d else ("x", "y"))
+            for row in _coordinate_rows(trace, axis)
+        ]
+        lengths = [len(values) for _, values in coordinates]
+        if not lengths or max(lengths) <= limit:
+            continue
+        plotted = min(lengths)
+        expired = max(0, plotted - limit)
+        xs, ys = trace.get("x"), trace.get("y")
+        # Plotly derives a missing axis from its origin and step. Preserve
+        # the coordinates of the retained samples as the oldest ones expire.
+        if not is_3d and (xs is None or ys is None):
+            axis = "x" if xs is None else "y"
+            origin_key = axis + "0"
+            origin = trace.get(origin_key, 0)
+            step = trace.get("d" + axis, 1)
+            if not isinstance(origin, (int, float)) or not isinstance(
+                step, (int, float)
+            ):
+                continue
+            trace[origin_key] = origin + expired * (step or 1)
+            if ops is not None:
+                ops.append(
+                    {
+                        "op": "add",
+                        "path": f"/content/data/{idx}/{origin_key}",
+                        "value": trace[origin_key],
+                    }
+                )
+        # ``selectedpoints`` holds sample indices rather than one entry per
+        # sample: keep the retained ones and shift them to the new origin.
+        selected = trace.get("selectedpoints")
+        if isinstance(selected, list):
+            rebased = [
+                i - expired
+                for i in selected
+                if type(i) is int and expired <= i < plotted
+            ]
+            if rebased != selected:
+                selected[:] = rebased
+                if ops is not None:
+                    ops.append(
+                        {
+                            "op": "replace",
+                            "path": f"/content/data/{idx}/selectedpoints",
+                            "value": rebased[:],
+                        }
+                    )
+        arrays = coordinates + [
+            ("/".join(path), _point_array(trace, path)) for path in POINT_ARRAY_PATHS
+        ]
+        for key, values in arrays:
+            if values is None:
+                continue
+            path = f"/content/data/{idx}/{key}"
+            if len(values) > plotted:
+                # Drop the unplotted suffix as well as expired leading samples.
+                values[:] = values[expired:plotted]
+                if ops is not None:
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                continue
+            count = min(expired, len(values))
+            del values[:count]
+            if ops is not None and count:
+                if count > len(values):
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                else:
+                    ops.extend(
+                        {"op": "remove", "path": path + "/0"} for _ in range(count)
+                    )
+
+
+_TRACE_TYPES_3D = frozenset(
+    ("scatter3d", "surface", "mesh3d", "cone", "streamtube", "volume", "isosurface")
+)
+
+_SCENE_AXES = ("xaxis", "yaxis", "zaxis")
+
+
+def _scene_of(content):
+    """The scene a ``scene`` update merges into, or ``None`` on a 2D window.
+
+    A 3D window built with an empty layout (``plotlyplot`` allows that) has no
+    scene yet; its traces still make it 3D, so it gets an empty one.
+    """
+    layout = content["layout"]
+    current = layout.get("scene")
+    if isinstance(current, dict):
+        return current
+    traces = content.get("data")
+    if isinstance(traces, list) and any(
+        isinstance(t, dict) and t.get("type") in _TRACE_TYPES_3D for t in traces
+    ):
+        return {}
+    return None
+
+
+def _merged_scene_entry(current, key, val):
+    """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
+    old = current.get(key)
+    if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
+        merged = {**old, **val}
+        # ``nticks`` is worked out from the step, so it goes when the step does.
+        if "dtick" in val and "nticks" not in val:
+            merged.pop("nticks", None)
+        return merged
+    return val
+
+
+def _merge_scene(content, scene):
+    """Merge a ``scene`` update into a 3D window one key at a time.
+
+    ``update_window_opts`` cannot know whether its window is 3D, so it sends
+    the axes it names under ``scene`` as well as at the top level. Replacing
+    the whole scene would drop the axes the update left out, and replacing a
+    whole axis would drop its title and range, so an axis is merged setting by
+    setting and any other entry replaces its own key. The update is ignored on
+    a 2D window.
+    """
+    current = _scene_of(content)
+    if current is not None and isinstance(scene, dict):
+        for key, val in scene.items():
+            current[key] = _merged_scene_entry(current, key, val)
+        content["layout"]["scene"] = current
+
+
+def scene_update_is_noop(content, scene):
+    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+    current = _scene_of(content)
+    if current is None or not isinstance(scene, dict):
+        return True
+    if "scene" not in content["layout"]:
+        return False
+    return all(
+        key in current and current[key] == _merged_scene_entry(current, key, val)
+        for key, val in scene.items()
+    )
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -765,7 +987,11 @@ def update_window(p, args):
     layout_update = args.get("layout", {})
     if has_layout:
         for layout_name, layout_val in layout_update.items():
-            if layout_val is not None:
+            if layout_val is None:
+                continue
+            if layout_name == "scene":
+                _merge_scene(content, layout_val)
+            else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
     for opt_name, opt_val in opts.items():
@@ -821,11 +1047,19 @@ def create_args_for_append(args):
     it. Clients that don't send the key are unaffected -- the layout stays
     whatever ``layout`` held, defaulting to ``{}`` rather than raising when the
     request omits it entirely.
+
+    ``opts_create`` does the same for opts: defaults such as a pane title,
+    which must not change an existing window (``UpdateHandler`` drops them
+    from ``opts`` when the window is there). ``opts`` wins over them, as on
+    the call that creates a window.
     """
     layout = args.get("layout")
     if not layout:
         layout = args.get("layout_create")
-    return dict(args, layout=layout if isinstance(layout, dict) else {})
+    created = dict(args, layout=layout if isinstance(layout, dict) else {})
+    if isinstance(args.get("opts_create"), dict):
+        created["opts"] = dict(args["opts_create"], **(args.get("opts") or {}))
+    return created
 
 
 def window(args):
@@ -896,6 +1130,10 @@ def window(args):
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
+        if opts.get("max_points") is not None:
+            check_max_points(opts)
+            p["max_points"] = opts["max_points"]
+            trim_plot_points(p)
 
     return p
 
@@ -951,9 +1189,17 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
-        for wid in env.get("jsons", {}).keys():
+        wids = list(env.get("jsons", {}).keys())
+        if ix == 0:
+            # A title can be on several panes of the first env, but only the
+            # pane name2Wid picked for it seeds the merged pane. Visit those
+            # first, so the env's other panes with the title merge into a pane
+            # that is already seeded, as a later env's panes do.
+            wids.sort(key=lambda w: w + "_compare" not in seed_wids)
+        for wid in wids:
             win = env["jsons"][wid]
             ptype = win.get("type", None)
             if ptype not in ["plot", "image"]:
@@ -967,6 +1213,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 continue
 
             destWid = name2Wid[title]
+            is_seed = ix == 0 and destWid == wid + "_compare"
             destWidJson = res["jsons"][destWid]
             if "content" not in destWidJson:
                 continue  # nothing in the base env to merge into
@@ -981,7 +1228,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             # envId is the enumeration of the selected environments (not the
             # long environment id string), to make combined plot lines readable.
             if ptype == "image":
-                if ix == 0 and destWid not in seen_dest_wids:
+                if is_seed and destWid not in seen_dest_wids:
                     if not isinstance(destWidJson["content"], dict):
                         # Bail before marking the pane initialised, so a later
                         # env cannot treat a base we never converted to a list
@@ -1003,7 +1250,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 else:
                     if destWid not in seen_dest_wids:
                         continue  # base image never initialised; skip
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     next_img = copy_json_data(win["content"])
                     caption = next_img.get("caption")
                     next_img["caption"] = "{}_{}".format(
@@ -1018,7 +1267,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     continue  # Skip windows with no usable data
                 if not all(_is_named_trace(trace) for trace in base_data):
                     continue  # Skip windows with unnamed data
-                if ix == 0:
+                if is_seed:
                     destWidJson["has_compare"] = False
                     # Plotly treats layout as optional, so a stored plot can
                     # legitimately carry none. Give the merged pane one rather
@@ -1047,7 +1296,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                         continue
                     if not all(_is_named_trace(trace) for trace in incoming_data):
                         continue  # not the right format for this plot
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     for data in incoming_data:
                         data = copy_json_data(data)
                         data["name"] = "{}_{}".format(eidNums[eid], data["name"])
