@@ -376,6 +376,8 @@ def _hold_unsaved(handler, eids):
     to -- is not marked, because no retry could ever clear it and the autosave
     would deep-copy the env on every tick for nothing.
     """
+    from visdom.data_model.base import EnvSaveError
+
     held = getattr(handler, "held_envs", None)
     dirty = getattr(handler, "dirty_envs", None)
     if held is None or dirty is None:
@@ -385,13 +387,15 @@ def _hold_unsaved(handler, eids):
         held[eid] += 1
 
     def release(future):
-        failed = future.cancelled() or future.exception() is not None
+        error = None if future.cancelled() else future.exception()
+        failed = future.cancelled() or error is not None
+        written = set(error.written) if isinstance(error, EnvSaveError) else set()
         for eid in eids:
             if held.get(eid, 0) > 1:
                 held[eid] -= 1
             else:
                 held.pop(eid, None)
-            if failed:
+            if failed and eid not in written:
                 dirty[eid] += 1
 
     return release
@@ -768,6 +772,12 @@ POINT_ARRAY_PATHS = (
     ("hovertemplate",),
     ("customdata",),
     ("ids",),
+    ("error_x", "array"),
+    ("error_x", "arrayminus"),
+    ("error_y", "array"),
+    ("error_y", "arrayminus"),
+    ("error_z", "array"),
+    ("error_z", "arrayminus"),
     ("textfont", "color"),
     ("textfont", "size"),
     ("textfont", "family"),
@@ -893,6 +903,73 @@ def trim_plot_points(pane, ops=None):
                     )
 
 
+_TRACE_TYPES_3D = frozenset(
+    ("scatter3d", "surface", "mesh3d", "cone", "streamtube", "volume", "isosurface")
+)
+
+_SCENE_AXES = ("xaxis", "yaxis", "zaxis")
+
+
+def _scene_of(content):
+    """The scene a ``scene`` update merges into, or ``None`` on a 2D window.
+
+    A 3D window built with an empty layout (``plotlyplot`` allows that) has no
+    scene yet; its traces still make it 3D, so it gets an empty one.
+    """
+    layout = content["layout"]
+    current = layout.get("scene")
+    if isinstance(current, dict):
+        return current
+    traces = content.get("data")
+    if isinstance(traces, list) and any(
+        isinstance(t, dict) and t.get("type") in _TRACE_TYPES_3D for t in traces
+    ):
+        return {}
+    return None
+
+
+def _merged_scene_entry(current, key, val):
+    """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
+    old = current.get(key)
+    if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
+        merged = {**old, **val}
+        # ``nticks`` is worked out from the step, so it goes when the step does.
+        if "dtick" in val and "nticks" not in val:
+            merged.pop("nticks", None)
+        return merged
+    return val
+
+
+def _merge_scene(content, scene):
+    """Merge a ``scene`` update into a 3D window one key at a time.
+
+    ``update_window_opts`` cannot know whether its window is 3D, so it sends
+    the axes it names under ``scene`` as well as at the top level. Replacing
+    the whole scene would drop the axes the update left out, and replacing a
+    whole axis would drop its title and range, so an axis is merged setting by
+    setting and any other entry replaces its own key. The update is ignored on
+    a 2D window.
+    """
+    current = _scene_of(content)
+    if current is not None and isinstance(scene, dict):
+        for key, val in scene.items():
+            current[key] = _merged_scene_entry(current, key, val)
+        content["layout"]["scene"] = current
+
+
+def scene_update_is_noop(content, scene):
+    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+    current = _scene_of(content)
+    if current is None or not isinstance(scene, dict):
+        return True
+    if "scene" not in content["layout"]:
+        return False
+    return all(
+        key in current and current[key] == _merged_scene_entry(current, key, val)
+        for key, val in scene.items()
+    )
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -907,7 +984,11 @@ def update_window(p, args):
     layout_update = args.get("layout", {})
     if has_layout:
         for layout_name, layout_val in layout_update.items():
-            if layout_val is not None:
+            if layout_val is None:
+                continue
+            if layout_name == "scene":
+                _merge_scene(content, layout_val)
+            else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
     for opt_name, opt_val in opts.items():
@@ -1097,9 +1178,17 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
-        for wid in env.get("jsons", {}).keys():
+        wids = list(env.get("jsons", {}).keys())
+        if ix == 0:
+            # A title can be on several panes of the first env, but only the
+            # pane name2Wid picked for it seeds the merged pane. Visit those
+            # first, so the env's other panes with the title merge into a pane
+            # that is already seeded, as a later env's panes do.
+            wids.sort(key=lambda w: w + "_compare" not in seed_wids)
+        for wid in wids:
             win = env["jsons"][wid]
             ptype = win.get("type", None)
             if ptype not in ["plot", "image"]:
@@ -1113,6 +1202,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 continue
 
             destWid = name2Wid[title]
+            is_seed = ix == 0 and destWid == wid + "_compare"
             destWidJson = res["jsons"][destWid]
             if "content" not in destWidJson:
                 continue  # nothing in the base env to merge into
@@ -1127,7 +1217,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             # envId is the enumeration of the selected environments (not the
             # long environment id string), to make combined plot lines readable.
             if ptype == "image":
-                if ix == 0 and destWid not in seen_dest_wids:
+                if is_seed and destWid not in seen_dest_wids:
                     if not isinstance(destWidJson["content"], dict):
                         # Bail before marking the pane initialised, so a later
                         # env cannot treat a base we never converted to a list
@@ -1149,7 +1239,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 else:
                     if destWid not in seen_dest_wids:
                         continue  # base image never initialised; skip
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     next_img = copy_json_data(win["content"])
                     caption = next_img.get("caption")
                     next_img["caption"] = "{}_{}".format(
@@ -1164,7 +1256,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     continue  # Skip windows with no usable data
                 if not all(_is_named_trace(trace) for trace in base_data):
                     continue  # Skip windows with unnamed data
-                if ix == 0:
+                if is_seed:
                     destWidJson["has_compare"] = False
                     # Plotly treats layout as optional, so a stored plot can
                     # legitimately carry none. Give the merged pane one rather
@@ -1193,7 +1285,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                         continue
                     if not all(_is_named_trace(trace) for trace in incoming_data):
                         continue  # not the right format for this plot
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     for data in incoming_data:
                         data = copy_json_data(data)
                         data["name"] = "{}_{}".format(eidNums[eid], data["name"])
