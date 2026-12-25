@@ -666,6 +666,11 @@ class UpdateHandler(BaseHandler):
             for k in new_data:
                 if new_data[k] is not None or not append:
                     plot[k] = new_data[k]
+            # The loop above copies the payload's own "name" too, which would
+            # drop the requested name and make the next named update add a
+            # duplicate heatmap. Keep the trace under the name it was asked by.
+            if name is not None:
+                plot["name"] = name
 
             return p
 

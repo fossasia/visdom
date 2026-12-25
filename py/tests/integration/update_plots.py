@@ -311,6 +311,34 @@ class TestNamedUpdateWithUnnamedTraces(PlotUpdateTestCase):
         self.assertEqual(resp.code, 200)
         self.assertEqual([t.get("name") for t in self.traces(win)], [None])
 
+    def test_a_named_heatmap_replace_keeps_the_requested_name(self):
+        """A replace copies every payload key onto the trace. A payload with
+        ``"name": None`` must not unname the trace, or the next update with
+        that name finds nothing and adds a duplicate heatmap.
+        """
+        win = self.create_heatmap()
+
+        def replace_b(z, **extra):
+            resp = self.update(
+                win,
+                [{"type": "heatmap", "z": z, "x": None, "y": None, **extra}],
+                name="b",
+                updateDir="replace",
+                append=False,
+            )
+            self.assertEqual(resp.code, 200)
+
+        replace_b([[5, 6], [7, 8]])
+        replace_b([[1, 1], [1, 1]], name=None)
+        names = [t.get("name") for t in self.traces(win)]
+        self.assertEqual(names.count("b"), 1, names)
+
+        replace_b([[2, 2], [2, 2]])
+        traces = self.traces(win)
+        names = [t.get("name") for t in traces]
+        self.assertEqual(names, [None, "b"])
+        self.assertEqual(traces[1]["z"], [[2, 2], [2, 2]])
+
     def test_a_named_append_without_opts_takes_the_fast_path(self):
         """With no ``opts`` the append is checked by ``appendable`` first."""
         win = self.create_mixed()
