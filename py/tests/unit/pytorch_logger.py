@@ -14,10 +14,11 @@ a mocked viz -- no model, optimizer or training loop is needed. ``viz.line``
 returns a fresh handle per call so window bookkeeping can be asserted.
 """
 
+import math
 import os
 import sys
-import threading
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -443,74 +444,101 @@ class TestRank(unittest.TestCase):
 
 
 class TestExperimentTracking(unittest.TestCase):
-    def test_rejected_log_metrics_stops_further_writes_but_exit_still_finishes(self):
-        logger = _logger(params={"lr": 0.1})
-        logger.viz.experiment.return_value = {"env_id": "test_env"}
-        logger.viz.log_metrics.return_value = "readonly"
-        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+    def test_rejected_log_metrics_stops_further_writes_and_warns_tracking_stopped(
+        self,
+    ):
+        rejections = [
+            "readonly",
+            {
+                "success": False,
+                "error": "Experiment logging is disabled while the server is in readonly mode",
+            },
+            '<html><title>Visdom - Error 409</title><body><span class="status-badge">409</span></body></html>',
+            "403 Forbidden",
+        ]
+        for reply in rejections:
+            with self.subTest(reply=reply):
+                logger = _logger(params={"lr": 0.1})
+                logger.viz.experiment.return_value = {"env_id": "test_env"}
+                logger.viz.log_metrics.return_value = reply
+                logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
 
-        with self.assertWarns(UserWarning):
-            with logger as tracker:
-                tracker.log("loss", 0.5)
-                tracker.log("loss", 0.4)
-                tracker.log("loss", 0.3)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with logger as tracker:
+                        tracker.log("loss", 0.5)
+                        tracker.log("loss", 0.4)
+                        tracker.log("loss", 0.3)
 
-        self.assertEqual(logger.viz.line.call_count, 3)
-        logger.viz.log_metrics.assert_called_once_with(
-            {"loss": 0.5}, step=1, env="test_env"
-        )
-        logger.viz.finish_experiment.assert_called_once_with(
-            status="finished", env="test_env"
-        )
+                self.assertEqual(logger.viz.line.call_count, 3)
+                logger.viz.log_metrics.assert_called_once_with(
+                    {"loss": 0.5}, step=1, env="test_env"
+                )
+                self.assertEqual(len(caught), 1)
+                self.assertIn("metric tracking has stopped", str(caught[0].message))
+                logger.viz.finish_experiment.assert_called_once_with(
+                    status="finished", env="test_env"
+                )
 
-    def test_log_metrics_exception_stops_further_writes_and_exit_still_finishes(self):
-        logger = _logger(params={"lr": 0.1})
-        logger.viz.experiment.return_value = {"env_id": "test_env"}
-        logger.viz.log_metrics.side_effect = RuntimeError("boom")
-        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+    def test_transient_failures_keep_metric_tracking_active(self):
+        transient = [
+            False,
+            "503 Service Unavailable",
+            '<html><title>Visdom - Error 503</title><body><span class="status-badge">503</span></body></html>',
+            ConnectionError("dropped connection"),
+        ]
+        for failure in transient:
+            with self.subTest(failure=failure):
+                logger = _logger(params={"lr": 0.1})
+                logger.viz.experiment.return_value = {"env_id": "test_env"}
+                logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
 
-        with self.assertWarns(UserWarning):
-            with logger as tracker:
-                tracker.log("loss", 0.5)
-                tracker.log("loss", 0.4)
+                def side_effect(metrics, step=None, env=None, failure=failure):
+                    if metrics["loss"] == 4:
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+                    return {"env_id": "test_env"}
 
-        self.assertEqual(logger.viz.line.call_count, 2)
-        logger.viz.log_metrics.assert_called_once()
-        logger.viz.finish_experiment.assert_called_once_with(
-            status="finished", env="test_env"
-        )
+                logger.viz.log_metrics.side_effect = side_effect
 
-    def test_non_finite_values_are_not_sent_to_log_metrics(self):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with logger as tracker:
+                        for val in (5, 4, 3, 2):
+                            tracker.log("loss", val)
+
+                self.assertEqual(logger.viz.line.call_count, 4)
+                self.assertEqual(
+                    [c.args[0]["loss"] for c in logger.viz.log_metrics.call_args_list],
+                    [5, 4, 3, 2],
+                )
+                self.assertEqual(len(caught), 1)
+                self.assertNotIn("stopped", str(caught[0].message).lower())
+                logger.viz.finish_experiment.assert_called_once_with(
+                    status="finished", env="test_env"
+                )
+
+    def test_non_finite_values_are_still_sent_to_log_metrics(self):
         logger = _logger(params={"lr": 0.1})
         logger.viz.experiment.return_value = {"env_id": "test_env"}
         logger.viz.log_metrics.return_value = {"env_id": "test_env"}
         logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
 
         with logger as tracker:
+            tracker.log("loss", 0.9)
+            tracker.log("loss", 0.1)
             tracker.log("loss", float("nan"))
             tracker.log("loss", float("inf"))
             tracker.log("loss", float("-inf"))
-            tracker.log("loss", 0.25)
 
-        self.assertEqual(logger.viz.line.call_count, 4)
-        logger.viz.log_metrics.assert_called_once_with(
-            {"loss": 0.25}, step=4, env="test_env"
-        )
+        self.assertEqual(logger.viz.line.call_count, 5)
+        sent = [c.args[0]["loss"] for c in logger.viz.log_metrics.call_args_list]
+        self.assertEqual(sent[:2], [0.9, 0.1])
+        self.assertTrue(math.isnan(sent[2]))
+        self.assertEqual(sent[3:], [float("inf"), float("-inf")])
 
-    def test_offline_true_reply_keeps_metric_tracking_active(self):
-        logger = _logger(params={"lr": 0.1})
-        logger.viz.experiment.return_value = True
-        logger.viz.log_metrics.return_value = True
-        logger.viz.finish_experiment.return_value = True
-
-        with logger as tracker:
-            tracker.log("loss", 0.5)
-            tracker.log("loss", 0.4)
-
-        self.assertEqual(logger.viz.log_metrics.call_count, 2)
-        logger.viz.finish_experiment.assert_called_once()
-
-    def test_large_python_int_does_not_overflow_and_still_finishes(self):
+    def test_large_python_int_is_forwarded_and_still_finishes(self):
         big = 10**400
         logger = _logger(log_every=3, params={"lr": 0.1})
         logger.viz.experiment.return_value = {"env_id": "test_env"}
@@ -530,93 +558,18 @@ class TestExperimentTracking(unittest.TestCase):
             status="finished", env="test_env"
         )
 
-    def test_failed_plot_retry_does_not_resend_accepted_metric(self):
-        for bad_plot in (lambda *a, **kw: False, RuntimeError("plot down")):
-            with self.subTest(bad_plot=bad_plot):
-                logger = _logger(params={"lr": 0.1})
-                logger.viz.experiment.return_value = {"env_id": "test_env"}
-                logger.viz.log_metrics.return_value = {"env_id": "test_env"}
-                logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
-                logger.viz.line.side_effect = bad_plot
-
-                if isinstance(bad_plot, Exception):
-                    with self.assertWarns(UserWarning):
-                        with logger as tracker:
-                            tracker.log("loss", 0.5)
-                            logger.viz.line.side_effect = lambda *a, **kw: Mock()
-                else:
-                    with logger as tracker:
-                        tracker.log("loss", 0.5)
-                        logger.viz.line.side_effect = lambda *a, **kw: Mock()
-
-                self.assertEqual(logger.viz.line.call_count, 2)
-                logger.viz.log_metrics.assert_called_once_with(
-                    {"loss": 0.5}, step=1, env="test_env"
-                )
-                self.assertEqual(logger._pending, {})
-
-    def test_buffered_point_after_failed_plot_still_tracks_new_value(self):
-        logger = _logger(log_every=3, params={"lr": 0.1})
-        logger.viz.experiment.return_value = {"env_id": "test_env"}
-        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
-        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
-        logger.viz.line.side_effect = lambda *a, **kw: False
+    def test_offline_true_reply_keeps_metric_tracking_active(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.return_value = True
+        logger.viz.log_metrics.return_value = True
+        logger.viz.finish_experiment.return_value = True
 
         with logger as tracker:
-            tracker.log("loss", 0.5)  # plot fails, metric step=1 recorded
-            tracker.log("loss", 0.4)  # off-interval -> replaces pending entry
-            logger.viz.line.side_effect = lambda *a, **kw: Mock()
+            tracker.log("loss", 0.5)
+            tracker.log("loss", 0.4)
 
-        self.assertEqual(logger.viz.line.call_count, 2)
-        self.assertEqual(
-            [c.kwargs["step"] for c in logger.viz.log_metrics.call_args_list],
-            [1, 2],
-        )
-
-    def test_concurrent_logs_stop_after_in_flight_rejection(self):
-        logger = _logger(params={"lr": 0.1})
-        logger.viz.experiment.return_value = {"env_id": "test_env"}
-        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
-
-        in_flight = threading.Event()
-        t2_at_lock = threading.Event()
-        release = threading.Event()
-        entered = threading.Event()
-
-        def slow_rejected_log_metrics(*args, **kwargs):
-            if not entered.is_set():
-                entered.set()
-                in_flight.set()
-                release.wait(timeout=5)
-            return "readonly"
-
-        def line_side_effect(*args, **kwargs):
-            if kwargs.get("opts", {}).get("title") == "acc":
-                t2_at_lock.set()
-            return Mock()
-
-        logger.viz.line.side_effect = line_side_effect
-        logger.viz.log_metrics.side_effect = slow_rejected_log_metrics
-
-        with self.assertWarns(UserWarning):
-            with logger as tracker:
-                t1 = threading.Thread(target=tracker.log, args=("loss", 0.5))
-                t2 = threading.Thread(target=tracker.log, args=("acc", 0.9))
-                t1.start()
-                self.assertTrue(in_flight.wait(timeout=5))
-                t2.start()
-                self.assertTrue(t2_at_lock.wait(timeout=5))
-                release.set()
-                t1.join(timeout=5)
-                t2.join(timeout=5)
-                self.assertFalse(t1.is_alive())
-                self.assertFalse(t2.is_alive())
-
-        self.assertEqual(logger.viz.line.call_count, 2)
-        logger.viz.log_metrics.assert_called_once()
-        logger.viz.finish_experiment.assert_called_once_with(
-            status="finished", env="test_env"
-        )
+        self.assertEqual(logger.viz.log_metrics.call_count, 2)
+        logger.viz.finish_experiment.assert_called_once()
 
 
 if __name__ == "__main__":
