@@ -4,7 +4,9 @@
 """Unit tests for the disk-backed scalar metric history store (issue #2177)."""
 
 import os
+import sys
 import threading
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -140,13 +142,29 @@ def test_symlinks_inside_history_root_are_rejected(tmp_path):
         store.delete_window("real", "other")
 
 
-def test_incomplete_trailing_record_is_recovered_consistently(tmp_path):
+@pytest.fixture(params=["partial", "invalid-utf8", "integer-limit", "nesting-limit"])
+def damaged_record(request):
+    if request.param == "partial":
+        return b'{"t":"train","x":2,"y":'
+    if request.param == "invalid-utf8":
+        return b'{"t":"tr\xffain","x":1,"y":2}'
+    if request.param == "integer-limit":
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if not limit:
+            pytest.skip("This interpreter has no integer digit limit")
+        return b'{"x":' + b"9" * (limit + 1) + b',"y":2}'
+    # CPython's JSON decoder can have a separate C recursion limit.
+    # Leave the arrays open so this is still malformed on other interpreters.
+    return b"[" * 12000
+
+
+def test_incomplete_trailing_record_is_recovered_consistently(tmp_path, damaged_record):
     store = ScalarHistoryStore(tmp_path)
     store.append("main", "loss", "train", [0, 1], [1.0, 2.0])
     path = store._window_path("main", "loss")
 
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write('{"t":"train","x":2,"y":')
+    with open(path, "ab") as handle:
+        handle.write(damaged_record)
 
     expected = [
         {"trace": "train", "x": 0, "y": 1.0},
@@ -191,14 +209,16 @@ def test_complete_final_record_without_newline_is_preserved(tmp_path):
     ]
 
 
-def test_malformed_newline_terminated_record_raises_on_append(tmp_path):
+@pytest.mark.parametrize("suffix", [b"", b" \t", b"\n \t"])
+def test_malformed_newline_terminated_record_raises_on_append(
+    tmp_path, damaged_record, suffix
+):
     store = ScalarHistoryStore(tmp_path)
     store.append("main", "loss", "train", [0], [1.0])
-    path = store._window_path("main", "loss")
-
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write("{not-valid-json\n")
-    original = open(path, "rb").read()
+    path = Path(store._window_path("main", "loss"))
+    with path.open("ab") as handle:
+        handle.write(damaged_record + b"\n" + suffix)
+    original = path.read_bytes()
 
     # Reads skip the malformed record without modifying the file.
     assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": 1.0}]
@@ -207,16 +227,19 @@ def test_malformed_newline_terminated_record_raises_on_append(tmp_path):
     # append() refuses to silently truncate a newline-terminated malformed line.
     with pytest.raises(ValueError, match="Malformed"):
         store.append("main", "loss", "train", [1], [2.0])
-    assert open(path, "rb").read() == original
+    assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("ending", ["\n", ""])
-def test_malformed_middle_line_does_not_hide_later_points(tmp_path, ending):
+@pytest.mark.parametrize("ending", [b"\n", b""])
+def test_malformed_middle_line_does_not_hide_later_points(
+    tmp_path, damaged_record, ending
+):
     store = ScalarHistoryStore(tmp_path)
     store.append("main", "loss", "train", [0], [1.0])
-    path = store._window_path("main", "loss")
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write('{not-valid-json\n{"t":"train","x":2,"y":3.0}' + ending)
+    path = Path(store._window_path("main", "loss"))
+    with path.open("ab") as handle:
+        handle.write(damaged_record + b'\n{"t":"train","x":2,"y":3.0}' + ending)
+    original = path.read_bytes()
 
     expected = [
         {"trace": "train", "x": 0, "y": 1.0},
@@ -224,8 +247,12 @@ def test_malformed_middle_line_does_not_hide_later_points(tmp_path, ending):
     ]
     assert store.read("main", "loss") == expected
     assert store.count("main", "loss") == 2
+    assert path.read_bytes() == original
 
     assert store.append("main", "loss", "train", [3], [4.0]) == 1
+    separator = b"" if ending else b"\n"
+    appended = b'{"t":"train","x":3,"y":4.0}' + os.linesep.encode()
+    assert path.read_bytes() == original + separator + appended
     expected.append({"trace": "train", "x": 3, "y": 4.0})
     assert store.count("main", "loss", trace_name="train") == 3
     assert store.read("main", "loss") == expected
@@ -272,7 +299,8 @@ def test_invalid_records_are_skipped_in_read_and_count(tmp_path):
     ]
 
 
-def test_concurrent_operations_do_not_raise(tmp_path):
+@pytest.mark.parametrize("delete", [False, True])
+def test_concurrent_operations_preserve_each_retained_point(tmp_path, delete):
     store = ScalarHistoryStore(tmp_path)
     errors = []
 
@@ -301,11 +329,19 @@ def test_concurrent_operations_do_not_raise(tmp_path):
     threads = [
         threading.Thread(target=writer),
         threading.Thread(target=reader),
-        threading.Thread(target=deleter),
     ]
+    if delete:
+        threads.append(threading.Thread(target=deleter))
     for t in threads:
         t.start()
     for t in threads:
         t.join()
 
     assert errors == []
+    # A delete can remove only a prefix of this single writer's sequence.
+    points = store.read("main", "loss")
+    start = 50 - len(points) if delete else 0
+    assert start >= 0
+    assert points == [
+        {"trace": "train", "x": i, "y": float(i)} for i in range(start, 50)
+    ]

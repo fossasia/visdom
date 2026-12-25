@@ -45,7 +45,11 @@ def _check_not_symlink(path, label):
 
 
 class ScalarHistoryStore:
-    """Append-only JSONL archive for evicted scalar ``(x, y)`` plot points."""
+    """Append-only JSONL archive for scalar plot points.
+
+    The lock protects only this instance. Share one instance per root across
+    threads, or serialize access externally across instances and processes.
+    """
 
     def __init__(self, root_dir):
         self.root_dir = os.path.realpath(os.path.join(os.fspath(root_dir), "history"))
@@ -90,6 +94,19 @@ class ScalarHistoryStore:
         return True
 
     @staticmethod
+    def _decode_record(line):
+        """Decode one UTF-8 line without replacing damaged trace names."""
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            # ValueError covers invalid UTF-8, JSON syntax and integer digit
+            # limits. Deeply nested input can also exceed the decoder stack.
+            raise ValueError("Malformed record in history file") from exc
+        if not ScalarHistoryStore._is_valid_record(record):
+            raise ValueError("Invalid record in history file")
+        return record
+
+    @staticmethod
     def _truncate_incomplete_tail(path, chunk_size=65536):
         """Repair a partial write or reject a malformed newline-terminated tail."""
         if not os.path.exists(path):
@@ -117,64 +134,50 @@ class ScalarHistoryStore:
                 return -1
 
             if not ends_with_newline:
-                # Keep a complete final record lacking '\n'; truncate only an incomplete fragment.
-                last_nl = find_prev_newline(end)
-                line_start = last_nl + 1
+                # Preserve a valid final point even if its newline was lost.
+                line_start = find_prev_newline(end) + 1
                 handle.seek(line_start)
                 stripped = handle.read(end - line_start).strip()
                 if stripped:
                     try:
-                        record = json.loads(stripped.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        ScalarHistoryStore._decode_record(stripped)
+                    except ValueError:
                         pass
                     else:
-                        if ScalarHistoryStore._is_valid_record(record):
-                            handle.seek(0, os.SEEK_END)
-                            handle.write(b"\n")
-                            return
-                handle.truncate(line_start)
-                return
+                        handle.seek(0, os.SEEK_END)
+                        handle.write(b"\n")
+                        return
+                # Validate the preceding record before removing a partial
+                # write or whitespace. A rejected append must change no bytes.
+                end = line_start
 
-            # File ends with a newline: walk backward past blank lines to validate
-            # only the final non-empty record.
+            # Walk backward past blanks to the last newline-terminated point.
             line_end = end - 1
             while line_end >= 0:
                 prev_nl = find_prev_newline(line_end)
                 line_start = prev_nl + 1
                 handle.seek(line_start)
-                line = handle.read(line_end - line_start)
-                stripped = line.strip()
+                stripped = handle.read(line_end - line_start).strip()
                 if stripped:
-                    try:
-                        record = json.loads(stripped.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise ValueError(
-                            "Malformed newline-terminated record in history file"
-                        ) from exc
-                    if not ScalarHistoryStore._is_valid_record(record):
-                        raise ValueError(
-                            "Invalid newline-terminated record in history file"
-                        )
-                    return
-                if prev_nl == -1:
-                    return
+                    ScalarHistoryStore._decode_record(stripped)
+                    break
                 line_end = prev_nl
+            if not ends_with_newline:
+                handle.truncate(end)
 
     @staticmethod
     def _iter_records(path):
         """Yield valid points in file order, skipping malformed records."""
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        with open(path, "rb") as handle:
             for line in handle:
                 stripped = line.strip()
                 if not stripped:
                     continue
                 try:
-                    record = json.loads(stripped)
-                except json.JSONDecodeError:
+                    record = ScalarHistoryStore._decode_record(stripped)
+                except ValueError:
                     # A partial tail ends the iteration naturally. A damaged
                     # line in the middle must not hide later valid appends.
-                    continue
-                if not ScalarHistoryStore._is_valid_record(record):
                     continue
                 yield record
 
