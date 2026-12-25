@@ -5536,8 +5536,8 @@ class Visdom(object):
             # compute tip points:
             alpha = 0.33  # size of arrow head relative to vector length
             beta = 0.33  # width of the base of the arrow head
-            Xbeta = (X + 1e-5) * beta
-            Ybeta = (Y + 1e-5) * beta
+            Xbeta = X * beta
+            Ybeta = Y * beta
             lX = np.add(-alpha * np.add(X, Ybeta), tipX)
             rX = np.add(-alpha * np.add(X, -Ybeta), tipX)
             lY = np.add(-alpha * np.add(Y, -Xbeta), tipY)
