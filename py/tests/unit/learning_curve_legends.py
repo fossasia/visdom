@@ -12,28 +12,34 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize("update", ["append", "replace", "remove"])
 @pytest.mark.parametrize("legend_type", [list, tuple])
 @pytest.mark.parametrize(
-    "metrics, labels",
+    "metrics, labels, expected_names",
     [
-        ({"val": [0.9]}, ["train", "val"]),
-        ({"val": [0.9], "train": [0.8]}, ["train", "val"]),
-        ({"train": [0.8], "val": [0.9]}, ["train", 1]),
+        # More labels than metrics, and no recorded window: the metric key is
+        # used so a label that may belong to another metric is not guessed.
+        ({"val": [0.9]}, ["train", "val"], ["val"]),
+        # One label per metric selects those display labels, in metric order.
+        ({"val": [0.9], "train": [0.8]}, ["train", "val"], ["train", "val"]),
+        ({"train": [0.8], "val": [0.9]}, ["train", 1], ["train", "1"]),
     ],
 )
-def test_positional_updates_warn_and_use_metric_names(
-    offline_client, update, legend_type, metrics, labels
+def test_positional_updates_target_display_labels(
+    offline_client, update, legend_type, metrics, labels, expected_names
 ):
+    """List and tuple legends select the displayed trace, including on update.
+
+    A label is coerced to text so a non-string entry is still the trace name.
+    """
     opts = {"legend": legend_type(labels)}
     with (
         patch.object(offline_client, "_send", return_value="losses") as send,
         patch.object(offline_client, "win_exists", return_value=True),
-        pytest.warns(UserWarning, match="metric-name mapping"),
     ):
         offline_client.learning_curve(
             metrics, step=[1], win="losses", opts=opts, update=update
         )
 
     messages = [call.args[0] for call in send.call_args_list]
-    assert [message["name"] for message in messages] == list(metrics)
+    assert [message["name"] for message in messages] == expected_names
     assert opts == {"legend": legend_type(labels)}
     if update == "remove":
         assert all(message["delete"] and message["data"] == [] for message in messages)

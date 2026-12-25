@@ -68,7 +68,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 from tornado.simple_httpclient import HTTPTimeoutError
 from tornado.websocket import websocket_connect
 
-from visdom import Visdom, _is_loopback
+from visdom import Visdom, _is_loopback, _post_response_body
 
 logger = logging.getLogger(__name__)
 
@@ -335,7 +335,7 @@ class _AsyncTransport(object):
         text = response.body.decode("utf-8") if response.body else ""
         if self.on_refusal is not None:
             self.on_refusal(response.code, text)
-        return text
+        return _post_response_body(response.code, text)
 
     def close(self):
         if self._client is not None:

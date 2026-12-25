@@ -1279,6 +1279,10 @@ The following `opts` are supported:
 #### vis.learning_curve
 This function draws named machine-learning metrics as line plots. It accepts a mapping from metric names to scalar values or equal-length 1D series and forwards to [`vis.line`](#visline).
 
+The Visdom server uses metric keys for `append`, `replace`, and `remove`. The entries in `opts['legend']` are display labels and may be shared by multiple metrics. Duplicate labels require a current client and server. Recreate older curves with duplicate labels so their traces receive metric keys.
+
+A list or tuple legend is positional. Creation and updates use those entries as display labels. An update can pass the full legend, only the labels of the metrics it changes, or none: labels already recorded for this window stay attached to their metrics. A list that does not line up one-for-one with the metrics of a window this client did not create addresses those metrics by their keys.
+
 For example:
 
 ```python
@@ -1299,7 +1303,7 @@ vis.learning_curve(
 ```
 
 
-For custom labels, use a metric-name mapping such as `opts={"legend": {"train_loss": "Training loss", "val_loss": "Validation loss"}}`. Pass the same mapping on updates and removals: metric order can change, and a subset of metrics can be updated without shifting labels. Missing mapping keys keep their metric names. Labels must be unique strings, and a fallback metric name cannot reuse an explicitly mapped label, even across separate calls. List/tuple legends remain positional when creating a plot. Updates and removals with list/tuple legends target metric names, as before, and warn when the list differs from the supplied metric names. Use the mapping form to update or remove traces whose display labels differ from their metric names.
+For labels that follow the metric rather than the position, use a metric-name mapping such as `opts={"legend": {"train_loss": "Training loss", "val_loss": "Validation loss"}}`. Pass the same mapping on updates and removals: metric order can change, and a subset of metrics can be updated without shifting labels. Missing mapping keys keep their metric names. Mapped labels must be unique strings, and a fallback metric name cannot reuse an explicitly mapped label, even across separate calls.
 
 #### vis.stem
 This function draws a stem plot. It takes as input an `N` or `NxM` tensor

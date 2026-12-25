@@ -184,6 +184,9 @@ def test_the_asyncio_client_listens_to_its_transport(caplog):
 
     transport = inner.transport
     with caplog.at_level(logging.WARNING, logger="visdom"):
-        asyncio.run(transport.post("https://visdom.dev/vis/events", "{}"))
+        returned = asyncio.run(transport.post("https://visdom.dev/vis/events", "{}"))
 
+    assert returned == BAD_KEY
+    assert inner._send_failed(returned)
+    assert not inner._send_failed(BAD_KEY)
     assert _warnings(caplog) == [MESSAGE]
