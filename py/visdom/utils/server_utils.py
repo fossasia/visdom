@@ -27,7 +27,7 @@ import errno
 import secrets
 import time
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 import tornado.escape
 import tornado.ioloop
@@ -1287,6 +1287,21 @@ def _is_named_trace(trace):
     return isinstance(trace, dict) and "name" in trace
 
 
+def _shared_text_titles(envs):
+    """Return the titles of text panes that at least two of ``envs`` have."""
+    counts = Counter()
+    for env in envs.values():
+        # A set, so two panes with the same title in one env count once.
+        counts.update(
+            {
+                win["title"]
+                for win in env.get("jsons", {}).values()
+                if win.get("type") == "text" and win.get("title")
+            }
+        )
+    return {title for title, count in counts.items() if count > 1}
+
+
 def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     """Send a comparison of the named envs to one subscriber.
 
@@ -1454,22 +1469,31 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         ):
             del res["jsons"][destWid]
 
-    if show_all:
-        for eid in sorted(envs.keys()):
+    # Text cannot be merged like traces, so when envs share a text title, each
+    # env's own pane is shown. ``show_all`` shows every pane this way.
+    text_titles = _shared_text_titles(envs)
+    text_positions = {}
+    if show_all or text_titles:
+        for eid, env in envs.items():
             eid_num = eidNums[eid]
-            for wid, win in envs[eid].get("jsons", {}).items():
+            for wid, win in env.get("jsons", {}).items():
                 win_title = win.get("title", "")
-                new_wid = "{}_env_{}".format(eid, wid)
-                if new_wid in res["jsons"]:
+                is_shared_text = win.get("type") == "text" and win_title in text_titles
+                if not (show_all or is_shared_text):
                     continue
+                new_wid = "{}_env_{}".format(eid, wid)
+                while new_wid in res["jsons"]:
+                    new_wid += "_"  # another env and pane can give the same id
                 win_copy = copy_json_data(win)
                 win_copy["id"] = new_wid
-                label = (
-                    "[{}] {}".format(eid_num, html.escape(win_title))
-                    if win_title
-                    else "[{}]".format(eid_num)
-                )
-                win_copy["title"] = label
+                if is_shared_text and "i" in win_copy:
+                    # Reuse the first env's position to keep the panes together.
+                    win_copy["i"] = text_positions.setdefault(win_title, win_copy["i"])
+                # React escapes the pane title itself; Plotly reads its own as HTML.
+                label = win_copy["title"] = "[{}]".format(eid_num)
+                if win_title:
+                    win_copy["title"] = "{} {}".format(label, win_title)
+                    label = "{} {}".format(label, html.escape(win_title))
                 if isinstance(win_copy.get("layout"), dict):
                     win_copy["layout"]["title"] = {"text": label}
                 if isinstance(win_copy.get("content"), dict) and isinstance(

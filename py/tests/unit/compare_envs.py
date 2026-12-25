@@ -12,6 +12,7 @@ Comparing environments merges several envs into one synthetic env and pushes it
 down a subscriber socket. The merge is driven entirely by pane ``title``: panes
 sharing a title across envs are combined into a single pane, everything else is
 dropped, and a legend maps each env to the label its traces were renamed with.
+Text cannot be merged, so each env's text pane is shown on its own instead.
 
 The function writes to a socket instead of returning, so every assertion here
 reads ``FakeSocket.sent``. Two rules are easy to break and are pinned
@@ -531,10 +532,12 @@ def test_a_shared_title_with_different_types_is_not_merged(fake_socket, store):
 
 
 def test_unsupported_pane_types_are_dropped(fake_socket, store):
-    """Only plot and image compare; text and friends never gain ``has_compare``."""
-    state = {"a": _env(_text_pane("w1", "notes")), "b": _env(_text_pane("w2", "notes"))}
+    """Only plot, image and text compare; a table never gains ``has_compare``."""
+    first, second = _text_pane("w1", "notes"), _text_pane("w2", "notes")
+    first["type"] = second["type"] = "table"
+    state = {"a": _env(first), "b": _env(second)}
     compare_envs(state, ["a", "b"], fake_socket, store)
-    assert _by_title(fake_socket, "notes") is None
+    assert _titles(fake_socket) == ["compare_legend"]
 
 
 def test_a_contributing_pane_without_content_is_skipped(fake_socket, store):
@@ -731,6 +734,111 @@ def test_same_titled_images_in_one_env_each_join_the_strip(eids, fake_socket, st
     ]
 
 
+# -- Text ---------------------------------------------------------------------
+
+
+def _texts(socket):
+    """``(title, content)`` of the text panes, without the legend."""
+    return [
+        (win["title"], win["content"])
+        for win in _windows(socket)
+        if win["type"] == "text" and win["title"] != "compare_legend"
+    ]
+
+
+def test_matching_text_panes_are_shown_once_per_env(fake_socket, store):
+    """Each env keeps its own text, labelled like the merged traces are."""
+    first, second = _text_pane("w1", "config"), _text_pane("w2", "config")
+    first["content"], second["content"] = "lr=0.1", "lr=0.01"
+    state = {"a": _env(first), "b": _env(second)}
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert _texts(fake_socket) == [("[a] config", "lr=0.1"), ("[b] config", "lr=0.01")]
+    assert all(win["has_compare"] is True for win in _windows(fake_socket))
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ([_text_pane("w1", "config")], [_text_pane("w2", "other")]),
+        ([_text_pane("w1", ""), _text_pane("w2", "x")], [_text_pane("w1", "")]),
+        ([_text_pane("w1", "x"), _text_pane("w2", "x")], []),
+        ([_text_pane("w1", "loss")], [_plot_pane("w2", "loss")]),
+    ],
+    ids=["different titles", "empty title", "twice in one env", "different types"],
+)
+def test_text_that_two_envs_do_not_share_is_dropped(fake_socket, store, first, second):
+    state = {"a": _env(*first), "b": _env(*second)}
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert _titles(fake_socket) == ["compare_legend"]
+
+
+def test_text_only_later_envs_share_is_shown(fake_socket, store):
+    """Unlike a plot, text needs no pane in the first env to merge into."""
+    state = {
+        "a": _env(),
+        "b": _env(_text_pane("w1", "config")),
+        "c": _env(_text_pane("w1", "config")),
+    }
+    compare_envs(state, ["a", "b", "c"], fake_socket, store)
+    assert [title for title, _ in _texts(fake_socket)] == ["[b] config", "[c] config"]
+
+
+def test_another_pane_type_with_the_shared_text_title_is_dropped(fake_socket, store):
+    """Only the text panes are shown, not a table that has the same title."""
+    table = _text_pane("w1", "config")
+    table["type"] = "table"
+    text = _text_pane("w1", "config")
+    state = {"a": _env(text), "b": _env(text), "c": _env(table)}
+    compare_envs(state, ["a", "b", "c"], fake_socket, store)
+    assert _titles(fake_socket) == ["[a] config", "[b] config", "compare_legend"]
+
+
+def test_matching_text_panes_sit_together_in_the_selected_order(fake_socket, store):
+    """The panes of one title follow each other, wherever each env had its own."""
+    state = {
+        "a": _env(_text_pane("w1", "notes", i=1), _text_pane("w2", "config", i=9)),
+        "b": _env(_text_pane("w1", "config", i=2), _text_pane("w2", "notes", i=5)),
+    }
+    compare_envs(state, ["b", "a"], fake_socket, store)
+    assert [title for title, _ in _texts(fake_socket)] == [
+        "[b] config",
+        "[a] config",
+        "[b] notes",
+        "[a] notes",
+    ]
+
+
+def test_text_panes_whose_ids_would_clash_are_all_shown(fake_socket, store):
+    """Env ``a`` + pane ``b_env_c`` and env ``a_env_b`` + pane ``c`` look alike."""
+    state = {
+        "a": _env(_text_pane("b_env_c", "config")),
+        "a_env_b": _env(_text_pane("c", "config")),
+    }
+    compare_envs(state, ["a", "a_env_b"], fake_socket, store)
+    assert len(_texts(fake_socket)) == 2
+    assert len({win["id"] for win in _windows(fake_socket)}) == 3
+
+
+def test_show_all_does_not_repeat_the_matching_text(fake_socket, store):
+    """``show_all`` shows these panes already, with the same ids."""
+    state = {"a": _env(_text_pane("w1", "x")), "b": _env(_text_pane("w1", "x"))}
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    compare_envs(state, ["a", "b"], fake_socket, store, show_all=True)
+    panes = _windows(fake_socket)
+    assert len(panes) == 6
+    assert panes[:3] == panes[3:]
+
+
+def test_comparing_text_does_not_change_the_source_envs(fake_socket, store):
+    state = {
+        "a": _env(_text_pane("w1", "x", i=1)),
+        "b": _env(_text_pane("w1", "x", i=7)),
+    }
+    before = copy.deepcopy(state)
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert state == before
+
+
 # -- show_all -----------------------------------------------------------------
 
 
@@ -749,14 +857,17 @@ def test_show_all_labels_every_pane_with_its_env(fake_socket, store):
     assert sorted(_titles(fake_socket)) == ["[a] notes", "[b] notes", "compare_legend"]
 
 
-def test_show_all_escapes_the_pane_title(fake_socket, store):
-    state = {"a": _env(_text_pane("w1", "<script>"))}
+def test_show_all_escapes_only_the_plotly_title(fake_socket, store):
+    """Plotly reads its title as HTML; React shows the pane title as it is."""
+    state = {"a": _env(_plot_pane("w1", "<b>loss"))}
     compare_envs(state, ["a"], fake_socket, store, show_all=True)
-    assert "[a] &lt;script&gt;" in _titles(fake_socket)
+    pane = _by_title(fake_socket, "[a] <b>loss")
+    assert pane["content"]["layout"]["title"] == {"text": "[a] &lt;b&gt;loss"}
 
 
-def test_show_all_labels_an_untitled_pane_with_the_env_alone(fake_socket, store):
-    pane = _text_pane("w1", "")
+@pytest.mark.parametrize("title", ["", None])
+def test_show_all_labels_an_untitled_pane_with_the_env_alone(fake_socket, store, title):
+    pane = _text_pane("w1", title)
     state = {"a": _env(pane)}
     compare_envs(state, ["a"], fake_socket, store, show_all=True)
     assert "[a]" in _titles(fake_socket)
