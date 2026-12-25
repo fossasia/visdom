@@ -18,7 +18,7 @@ import sys
 import warnings
 from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -92,7 +92,7 @@ def test_creates_a_client_when_none_is_given():
 def test_records_scalar_model_config(args):
     viz = _mock_viz()
     model = SimpleNamespace(config=BertConfig(hidden_size=64))
-    VisdomCallback(viz, env="run").on_train_begin(
+    VisdomCallback(viz, env="run", params={}).on_train_begin(
         args, _state(), TrainerControl(), model=model
     )
 
@@ -106,6 +106,48 @@ def test_env_resolution():
     assert VisdomCallback(_mock_viz(), env="mine").env == "mine"
     assert VisdomCallback(SimpleNamespace(env="from_viz")).env == "from_viz"
     assert VisdomCallback(_mock_viz()).env.startswith("transformers_")
+
+
+def test_same_second_callbacks_keep_separate_histories(args):
+    viz = _mock_viz()
+    with patch("visdom.loggers.transformers.datetime") as clock:
+        clock.datetime.now.return_value.strftime.return_value = (
+            "transformers_20260601_120000"
+        )
+        first = VisdomCallback(viz, params={})
+        second = VisdomCallback(viz, params={})
+    assert first.env != second.env
+
+    for callback, loss in [(first, 2.0), (second, 1.0)]:
+        _begin(callback, args)
+        _log(callback, args, {"loss": loss}, step=1)
+        _end(callback, args)
+
+    assert viz.log_metrics.call_args_list == [
+        call({"loss": 2.0}, step=1, env=first.env),
+        call({"loss": 1.0}, step=1, env=second.env),
+    ]
+    assert viz.finish_experiment.call_args_list == [
+        call(env=first.env),
+        call(env=second.env),
+    ]
+
+
+def test_default_plots_without_collecting_config():
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+    args, model = Mock(), Mock()
+    callback.on_train_begin(args, _state(), TrainerControl(), model=model)
+    _log(callback, args, {"loss": 1.0}, step=1)
+    _end(callback, args)
+
+    args.to_sanitized_dict.assert_not_called()
+    model.config.to_dict.assert_not_called()
+    viz.experiment.assert_not_called()
+    viz.log_metrics.assert_not_called()
+    viz.finish_experiment.assert_not_called()
+    viz.line.assert_called_once()
+    viz.save.assert_called_once_with(["run"])
 
 
 def test_params_must_be_a_dict():
@@ -141,7 +183,7 @@ def test_eval_metric_shares_the_train_window(args):
 
 def test_end_of_training_summary_is_recorded_but_not_plotted(args):
     viz = _mock_viz()
-    callback = VisdomCallback(viz, env="run")
+    callback = VisdomCallback(viz, env="run", params={})
     _begin(callback, args)
     _log(callback, args, {"train_loss": 0.4, "total_flos": 0.0}, step=20)
     _end(callback, args)
@@ -154,7 +196,7 @@ def test_end_of_training_summary_is_recorded_but_not_plotted(args):
 
 def test_logs_after_training_are_plotted_but_not_recorded(args):
     viz = _mock_viz()
-    callback = VisdomCallback(viz, env="run")
+    callback = VisdomCallback(viz, env="run", params={})
     _begin(callback, args)
     _end(callback, args)
     _log(callback, args, {"eval_loss": 0.3}, step=20)
@@ -176,11 +218,35 @@ def test_second_train_opens_new_windows(args):
     _begin(callback, args)
     _log(callback, args, {"loss": 1.0}, step=1)
     assert "win" not in viz.line.call_args.kwargs
+    assert viz.line.call_args.kwargs["env"] == "run"
+
+
+def test_every_search_trial_records_its_own_config_and_metrics(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="sweep", params={"dataset": "imdb"})
+    envs = []
+    for lr in [0.1, 0.01, 0.001]:
+        args.learning_rate = lr
+        _begin(callback, args)
+        envs.append(callback.env)
+        _log(callback, args, {"loss": 1.0}, step=1)
+        _end(callback, args)
+
+        params = viz.experiment.call_args.kwargs["params"]
+        assert params["learning_rate"] == lr
+        assert params["dataset"] == "imdb"
+        assert "win" not in viz.line.call_args.kwargs
+
+    assert envs[0] == "sweep"
+    assert len(set(envs)) == 3
+    for method in (viz.experiment, viz.line, viz.log_metrics, viz.finish_experiment):
+        assert [c.kwargs["env"] for c in method.call_args_list] == envs
+    assert viz.save.call_args_list == [call([env]) for env in envs]
 
 
 def test_other_ranks_do_nothing(args):
     viz = _mock_viz()
-    callback = VisdomCallback(viz, env="run")
+    callback = VisdomCallback(viz, env="run", params={})
     _begin(callback, args, rank_zero=False)
     _log(callback, args, {"loss": 1.0}, rank_zero=False)
     _end(callback, args, rank_zero=False)
@@ -191,7 +257,7 @@ def test_other_ranks_do_nothing(args):
 def test_rejected_experiment_warns_and_keeps_plotting(args):
     viz = _mock_viz()
     viz.experiment.return_value = "<html>409: Conflict</html>"
-    callback = VisdomCallback(viz, env="run")
+    callback = VisdomCallback(viz, env="run", params={})
     with pytest.warns(UserWarning, match="rejected it") as caught:
         _begin(callback, args)
     assert "<html>" not in str(caught[0].message)
@@ -207,7 +273,7 @@ def test_visdom_errors_never_reach_the_trainer(args):
     viz = _mock_viz()
     for method in (viz.experiment, viz.line, viz.save):
         method.side_effect = ConnectionError("down")
-    callback = VisdomCallback(viz, env="run")
+    callback = VisdomCallback(viz, env="run", params={})
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         _begin(callback, args)
@@ -278,9 +344,10 @@ def test_real_trainer_run(tmp_path):
         ),
         train_dataset=data,
         eval_dataset=data,
-        callbacks=[VisdomCallback(viz, env="run")],
+        callbacks=[VisdomCallback(viz, env="run", params={})],
     )
     trainer.train()
+    trainer.evaluate(metric_key_prefix="test")
 
     plotted = {}
     for call in viz.line.call_args_list:
@@ -288,6 +355,7 @@ def test_real_trainer_run(tmp_path):
         plotted.setdefault((win, call.kwargs["name"]), []).extend(call.kwargs["X"])
     assert plotted[("window_loss", "train")] == [1, 2]
     assert plotted[("window_loss", "eval")] == [2]
+    assert plotted[("window_loss", "test")] == [2]
     assert plotted[("window_learning_rate", "train")] == [1, 2]
     assert ("window_train_loss", "train") not in plotted
     viz.finish_experiment.assert_called_once_with(env="run")

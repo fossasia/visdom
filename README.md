@@ -653,21 +653,20 @@ from transformers import Trainer
 from visdom.loggers import VisdomCallback
 
 viz = visdom.Visdom()
-callback = VisdomCallback(viz, env="finetune", params={"dataset": "imdb"})
+callback = VisdomCallback(viz, env="finetune")
 
 trainer = Trainer(model=model, args=args, train_dataset=train_ds,
                   eval_dataset=eval_ds, callbacks=[callback])
 trainer.train()
 ```
 
-Everything the Trainer logs is plotted against the global step, one window per metric, including the learning rate; `eval_<name>` is drawn on the same window as `<name>`. How often is set by `TrainingArguments` (`logging_steps`, `eval_strategy`). The `TrainingArguments` (token values masked by `transformers`), the scalar fields of `model.config` and the logged metrics are also recorded as an experiment (see [`vis.search_experiments`](#vissearch_experiments)). When training ends the run is marked `finished` and the env is saved. The end-of-training summary (`train_loss`, `train_runtime`, ...) is recorded but not plotted.
+By default the callback plots numeric metrics against the global step and saves the environment when training ends. The `loss`, `eval_loss` and `test_loss` metrics share one window with separate traces. The same rule applies to other metrics with `eval_` or `test_` prefixes. Use `logging_steps` and `eval_strategy` in `TrainingArguments` to control how often the Trainer logs.
 
-**Parameters:**
-- `viz`: a connected `visdom.Visdom()` instance (default: creates one)
-- `env`: environment name (default: `viz.env` unless it is `main`, otherwise auto-generated from timestamp)
-- `params`: extra experiment params to record with the run config (default: `None`)
+To enable [experiment tracking](#vissearch_experiments), pass `params={}` or add your own fields with `params={"dataset": "imdb"}`. This records the training arguments, scalar fields of `model.config` and metrics, including the final summary that is omitted from plots. **Check for secrets before opting in.** Transformers masks values for argument names ending in `_token`, but a custom `api_key`, a password in a checkpoint URL or secrets in the model config or `params` can be stored in plain text.
 
-**Note:** a finished experiment rejects further writes, so give every run its own env. A later `train()` or `evaluate()` still plots (a later `train()` in new windows) but is not recorded. `Trainer` skips the end-of-training hook when training raises, so such a run stays `running`. Only the main process logs. Each send is a synchronous request on the training thread.
+If omitted, `viz` defaults to a new `visdom.Visdom()` client. The first run uses `env`, then falls back to the client's non-`main` environment or a timestamp with a random suffix. Each later tracked `train()` on the same callback gets a fresh environment, including each hyperparameter search trial. An explicit name becomes the prefix for later runs. Use `callback.env` to find the current one.
+
+Training completion marks the experiment `finished`. Later evaluations update only the plots. If training raises, `Trainer` skips the end hook and the experiment stays `running`. Only the main process logs. Each send is a synchronous request on the training thread.
 
 See `example/train_transformers_example.py` for a full working example.
 

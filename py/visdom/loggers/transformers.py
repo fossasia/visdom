@@ -8,6 +8,8 @@
 import datetime
 import warnings
 
+from visdom.utils.shared_utils import get_rand_id
+
 try:
     from transformers import TrainerCallback
 except ImportError:
@@ -23,21 +25,21 @@ class VisdomCallback(TrainerCallback):
     Pass an instance via ``callbacks=`` to ``Trainer``, or to any trainer
     built on it, such as TRL's. Every number the Trainer logs is plotted
     against the global step, one window per metric, including the learning
-    rate. ``eval_<name>`` is the "eval" trace on the window where ``<name>``
-    is the "train" trace. How often that happens is set by
+    rate. ``eval_<name>`` and ``test_<name>`` share the window for ``<name>``
+    with separate "eval" and "test" traces. How often that happens is set by
     ``TrainingArguments`` (``logging_steps``, ``eval_strategy``).
 
-    The ``TrainingArguments``, with token values masked by ``transformers``,
-    and the scalar fields of ``model.config`` (prefixed ``model.``) are
-    recorded as the run's experiment params. Logged metrics are recorded
-    too, and the run is marked ``finished`` and its env saved when
-    training ends. The one-off summary the Trainer logs last (``train_loss``,
-    ``train_runtime``, ...) is recorded but not plotted.
+    Pass ``params={}`` to opt into experiment tracking. This records
+    ``TrainingArguments``, scalar fields of ``model.config`` (prefixed
+    ``model.``) and metrics, including the unplotted final summary.
+    Check these values for secrets before enabling tracking. Transformers
+    masks arguments ending in ``_token``, but other credentials can remain.
 
-    A finished experiment rejects further writes, so an env records one run:
-    later ``train()`` or ``evaluate()`` calls still plot, but are left out of
-    the experiment. A later ``train()`` opens new windows. ``Trainer`` does not call ``on_train_end`` when training
-    raises, so such a run stays ``running``.
+    Each ``train()`` opens fresh windows and saves the env on completion.
+    A tracked run finishes then, so later evaluations only plot. Subsequent
+    tracked runs use separate envs, including hyperparameter search trials.
+    If training raises, ``Trainer`` skips ``on_train_end`` and the experiment
+    stays ``running``.
 
     Only the world-zero process logs. Visdom failures are warnings, never
     errors, but each send is a synchronous request on the training thread.
@@ -51,9 +53,9 @@ class VisdomCallback(TrainerCallback):
     """
 
     def __init__(self, viz=None, env=None, params=None):
-        """``viz`` defaults to a new ``visdom.Visdom()``. ``params`` are
-        extra experiment params, such as a dataset name. They win over a
-        recorded config field of the same name."""
+        """``viz`` defaults to a new ``visdom.Visdom()``. Passing a dict as
+        ``params`` enables experiment tracking. Its entries take precedence
+        over recorded config fields with the same name."""
         if params is not None and not isinstance(params, dict):
             raise TypeError("params must be a dict of {name: value}")
         if viz is None:
@@ -61,18 +63,19 @@ class VisdomCallback(TrainerCallback):
 
             viz = visdom.Visdom()
         self.viz = viz
-        _viz_env = getattr(viz, "env", None)
-        self.env = (
-            env
-            or (_viz_env if _viz_env and _viz_env != "main" else None)
-            or "transformers_{}".format(
-                datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            )
-        )
-        self._params = dict(params or {})
+        client_env = getattr(viz, "env", None)
+        self._base_env = env or (client_env if client_env != "main" else None)
+        self.env = self._base_env or self._new_env()
+        self._params = None if params is None else dict(params)
         self._wins = {}
         self._trained = False
         self._tracking = False
+
+    def _new_env(self):
+        base = self._base_env or datetime.datetime.now().strftime(
+            "transformers_%Y%m%d_%H%M%S"
+        )
+        return f"{base}_{get_rand_id()[:8]}"
 
     @staticmethod
     def _model_params(model):
@@ -109,8 +112,8 @@ class VisdomCallback(TrainerCallback):
         return False
 
     def _plot(self, key, step, value):
-        if key.startswith("eval_"):
-            title, trace = key[len("eval_") :], "eval"
+        if key.startswith(("eval_", "test_")):
+            trace, title = key.split("_", 1)
         else:
             title, trace = key, "train"
         win = self._wins.get(title)
@@ -148,7 +151,12 @@ class VisdomCallback(TrainerCallback):
         # Not on the first, which would orphan an earlier evaluate()'s.
         if self._trained:
             self._wins = {}
+            if self._params is not None:
+                # The previous experiment is terminal and rejects new writes.
+                self.env = self._new_env()
         self._trained = True
+        if self._params is None:
+            return
         params = {k: v for k, v in args.to_sanitized_dict().items() if v != "None"}
         params.update(self._model_params(kwargs.get("model")))
         params.update(self._params)
