@@ -91,7 +91,7 @@ class ScalarHistoryStore:
 
     @staticmethod
     def _truncate_incomplete_tail(path, chunk_size=65536):
-        """Truncate an incomplete trailing fragment; reject malformed complete lines."""
+        """Repair a partial write or reject a malformed newline-terminated tail."""
         if not os.path.exists(path):
             return
         with open(path, "r+b") as handle:
@@ -162,7 +162,7 @@ class ScalarHistoryStore:
 
     @staticmethod
     def _iter_records(path):
-        """Yield valid parsed JSONL records, stopping at a malformed line."""
+        """Yield valid points in file order, skipping malformed records."""
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 stripped = line.strip()
@@ -171,8 +171,9 @@ class ScalarHistoryStore:
                 try:
                     record = json.loads(stripped)
                 except json.JSONDecodeError:
-                    # Stop at an incomplete trailing record left by a partial write.
-                    return
+                    # A partial tail ends the iteration naturally. A damaged
+                    # line in the middle must not hide later valid appends.
+                    continue
                 if not ScalarHistoryStore._is_valid_record(record):
                     continue
                 yield record
