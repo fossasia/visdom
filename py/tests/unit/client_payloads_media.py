@@ -1723,9 +1723,27 @@ def test_gif_loop_false_omits_repeat_and_duration_quantizes(capture_send):
         assert "loop" not in im.info
         assert im.info["duration"] == 20
 
-    sent_sub_10 = capture_send(lambda v: v.gif(tensor=frames, opts={"duration": 3}))
-    with _decode_gif_payload(sent_sub_10) as im:
-        assert im.info["duration"] == 10
+    sent_sub_20 = capture_send(lambda v: v.gif(tensor=frames, opts={"duration": 3}))
+    with _decode_gif_payload(sent_sub_20) as im:
+        assert im.info["duration"] == 20
+
+    sent_high_fps = capture_send(lambda v: v.gif(tensor=frames, opts={"fps": 100}))
+    with _decode_gif_payload(sent_high_fps) as im:
+        assert im.info["duration"] == 20
+
+
+def test_gif_rgba_clears_previous_frame_with_disposal_2(capture_send):
+    frames = np.zeros((2, 4, 4, 4), dtype=np.uint8)
+    frames[0, 0, 0] = [255, 0, 0, 255]
+    frames[1, 3, 3] = [0, 255, 0, 255]
+
+    sent = capture_send(lambda v: v.gif(tensor=frames))
+    with _decode_gif_payload(sent) as im:
+        assert im.disposal_method == 2
+        im.seek(1)
+        assert im.disposal_method == 2
+        assert im.convert("RGBA").getpixel((0, 0))[3] == 0
+        assert im.convert("RGBA").getpixel((3, 3)) == (0, 255, 0, 255)
 
 
 def test_async_visdom_exposes_gif_in_proxied():

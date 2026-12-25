@@ -3852,7 +3852,7 @@ class Visdom(object):
                 fps = opts.get("fps", 10)
                 assert fps > 0, "fps should be positive"
                 duration_ms = 1000.0 / fps
-            duration = max(10, int(round(duration_ms / 10.0)) * 10)
+            duration = max(20, int(round(duration_ms / 10.0)) * 10)
 
             loop_opt = opts.get("loop", 0)
             if isinstance(loop_opt, bool):
@@ -3867,6 +3867,8 @@ class Visdom(object):
                 "append_images": frames[1:],
                 "duration": duration,
             }
+            if mode == "RGBA":
+                save_kwargs["disposal"] = 2
             if loop is not None:
                 save_kwargs["loop"] = loop
 
