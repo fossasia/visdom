@@ -120,24 +120,28 @@ class ScalarHistoryStore:
             handle.seek(end - 1)
             ends_with_newline = handle.read(1) == b"\n"
 
-            def find_prev_newline(before_pos):
-                """Return index of last b'\\n' in [0, before_pos), or -1."""
-                pos = before_pos
+            def last_line(pos, *, skip_blanks=False):
+                """Return the start and contents of the last line before pos."""
+                parts = []
                 while pos > 0:
-                    read_start = max(0, pos - chunk_size)
-                    handle.seek(read_start)
-                    chunk = handle.read(pos - read_start)
+                    size = min(pos, chunk_size)
+                    pos -= size
+                    handle.seek(pos)
+                    chunk = handle.read(size)
+                    if skip_blanks and not parts:
+                        chunk = chunk.rstrip()
+                        if not chunk:
+                            continue
                     idx = chunk.rfind(b"\n")
+                    parts.append(chunk[idx + 1 :])
                     if idx != -1:
-                        return read_start + idx
-                    pos = read_start
-                return -1
+                        pos += idx + 1
+                        break
+                return pos, b"".join(reversed(parts)).strip()
 
             if not ends_with_newline:
                 # Preserve a valid final point even if its newline was lost.
-                line_start = find_prev_newline(end) + 1
-                handle.seek(line_start)
-                stripped = handle.read(end - line_start).strip()
+                line_start, stripped = last_line(end)
                 if stripped:
                     try:
                         ScalarHistoryStore._decode_record(stripped)
@@ -151,17 +155,10 @@ class ScalarHistoryStore:
                 # write or whitespace. A rejected append must change no bytes.
                 end = line_start
 
-            # Walk backward past blanks to the last newline-terminated point.
-            line_end = end - 1
-            while line_end >= 0:
-                prev_nl = find_prev_newline(line_end)
-                line_start = prev_nl + 1
-                handle.seek(line_start)
-                stripped = handle.read(line_end - line_start).strip()
-                if stripped:
-                    ScalarHistoryStore._decode_record(stripped)
-                    break
-                line_end = prev_nl
+            # Skip whole chunks of trailing whitespace in a single scan.
+            _, stripped = last_line(end, skip_blanks=True)
+            if stripped:
+                ScalarHistoryStore._decode_record(stripped)
             if not ends_with_newline:
                 handle.truncate(end)
 
