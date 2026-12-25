@@ -29,6 +29,7 @@ from components.image import (
     image_svg,
     image_slider_sync,
     image_compare_basic,
+    image_compare_mixed_formats,
     image_heatmap_basic,
 )
 from components.plot_scatter import (
