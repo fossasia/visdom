@@ -174,7 +174,7 @@ const ApiProvider = ({ children }) => {
         });
         break;
       case 'reload':
-        apiHandlers.current.onReloadMessage(cmd.data);
+        apiHandlers.current.onReloadMessage(cmd);
         break;
       case 'close':
         apiHandlers.current.onCloseMessage(cmd.data);

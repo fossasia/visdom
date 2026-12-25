@@ -9,7 +9,11 @@
 
 const { spawnSync } = require('child_process');
 const { test, expect } = require('@playwright/test');
-const { getPythonExecutable } = require('../support/helpers');
+const {
+  closeEnvs,
+  getPythonExecutable,
+  openEnv,
+} = require('../support/helpers');
 
 const script = `
 import sys, visdom
@@ -17,6 +21,13 @@ viz = visdom.Visdom(port=8098, env=sys.argv[1], raise_exceptions=True)
 for name in ('one', 'two', 'three'):
     viz.text(name, win=name, opts=dict(title=name, width=250, height=200))
 `;
+
+function createPanes(env) {
+  const result = spawnSync(getPythonExecutable(), ['-c', script, env], {
+    encoding: 'utf-8',
+  });
+  expect(result.status, result.stderr).toBe(0);
+}
 
 const panes = (page) => page.locator('.layout .react-grid-item');
 
@@ -66,10 +77,7 @@ test.describe('Saved pane layout', () => {
 
   test.beforeEach(async ({ page, browser }) => {
     env = `savedlayout_${Math.floor(Math.random() * 1e6)}`;
-    const result = spawnSync(getPythonExecutable(), ['-c', script, env], {
-      encoding: 'utf-8',
-    });
-    expect(result.status, result.stderr).toBe(0);
+    createPanes(env);
 
     await openPanes(page, env);
     const initial = await paneBoxes(page);
@@ -121,5 +129,39 @@ test.describe('Saved pane layout', () => {
 
     await openPanes(page, env);
     expect(await paneBoxes(page)).toEqual(moved);
+  });
+
+  test('is not applied to another environment', async ({ page }, testInfo) => {
+    test.skip(
+      testInfo.config.metadata.transport === 'polling',
+      'delays messages on the WebSocket'
+    );
+    const otherEnv = `${env}other`;
+    createPanes(otherEnv);
+
+    let held = null;
+    await page.routeWebSocket(/socket/, (ws) => {
+      const server = ws.connectToServer();
+      server.onMessage((message) => {
+        if (held) held.push(() => ws.send(message));
+        else ws.send(message);
+      });
+    });
+    await openPanes(page, otherEnv);
+    const initial = await paneBoxes(page);
+
+    // the saved env's messages only arrive after switching back from it
+    held = [];
+    await closeEnvs(page);
+    await openEnv(page, env);
+    await closeEnvs(page);
+    await openEnv(page, otherEnv);
+    await page.waitForTimeout(500);
+    const late = held;
+    held = null;
+    late.forEach((send) => send());
+
+    await openPanes(page, otherEnv);
+    expect(await paneBoxes(page)).toEqual(initial);
   });
 });

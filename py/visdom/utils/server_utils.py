@@ -1373,7 +1373,10 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     }
     if "reload" in res:
         socket.write_message(
-            json.dumps({"command": "reload", "data": res["reload"]}, cls=NanSafeEncoder)
+            json.dumps(
+                {"command": "reload", "data": res["reload"], "eid": base_eid},
+                cls=NanSafeEncoder,
+            )
         )
 
     jsons = list(res.get("jsons", {}).values())
@@ -1465,7 +1468,10 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
     if "reload" in env:
         socket.write_message(
-            json.dumps({"command": "reload", "data": env["reload"]}, cls=NanSafeEncoder)
+            json.dumps(
+                {"command": "reload", "data": env["reload"], "eid": eid},
+                cls=NanSafeEncoder,
+            )
         )
 
     jsons = list(env.get("jsons", {}).values())

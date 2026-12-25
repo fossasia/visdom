@@ -250,7 +250,7 @@ const App = () => {
   // ---------------- //
 
   // append env to pane id for localStorage key
-  const keyLS = (key) => selection.envIDs[0] + '_' + key;
+  const keyLS = (key, env = selection.envIDs[0]) => env + '_' + key;
 
   // Remember the last layout the server had for a pane, to notice when it is
   // changed from another browser. Returns whether it differs from before.
@@ -475,13 +475,16 @@ const App = () => {
     }
   };
 
-  const onReloadMessage = (savedLayouts) => {
-    for (const paneID in savedLayouts) {
-      const saved = savedLayouts[paneID];
+  const onReloadMessage = ({ data, eid }) => {
+    for (const paneID in data) {
+      const layoutKey = keyLS(paneID, eid);
       // Moves only reach the server on save, so a saved layout that did not
       // change must not replace the one in this browser.
-      if (markLayoutSynced(selection.envIDs[0], paneID, saved)) {
-        localStorage.setItem(keyLS(paneID), JSON.stringify(saved));
+      if (
+        markLayoutSynced(eid, paneID, data[paneID]) ||
+        localStorage.getItem(layoutKey) === null
+      ) {
+        localStorage.setItem(layoutKey, JSON.stringify(data[paneID]));
       }
     }
   };
@@ -546,9 +549,6 @@ const App = () => {
     }
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
-      localStorage.removeItem(
-        syncedKeyLS(latestRef.current.selection.envIDs[0], paneID)
-      );
       sendPaneClose(paneID, latestRef.current.selection.envIDs[0]);
     }
 
