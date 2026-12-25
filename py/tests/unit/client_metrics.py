@@ -132,7 +132,9 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
         np.array([0.0, 1.0, -np.inf]),
         np.array([0.0, 1.0, complex(1.0, float("inf"))]),
         np.array([0.0, 1.0, complex(1.0, float("nan"))]),
-        np.array([np.timedelta64(1, "s"), np.timedelta64(2, "s"), np.timedelta64("NaT", "s")]),
+        np.array(
+            [np.timedelta64(1, "s"), np.timedelta64(2, "s"), np.timedelta64("NaT", "s")]
+        ),
         np.array([0, 1, None], dtype=object),
         np.array([0, 1, np.longdouble("inf")], dtype=object),
         np.array([Fraction(0), 1, np.longdouble("inf")], dtype=object),
@@ -1649,3 +1651,72 @@ def test_curves_accept_extreme_finite_scores(capture_send, method, dtype):
         assert curve["y"] == [1.0, 1.0, 0.5]
     assert "AUC=1.0000" in payload["opts"]["title"]
     np.testing.assert_array_equal(scores, original)
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_curves_accept_datetime_date_and_enum_labels(capture_send, method):
+    import enum
+
+    class Label(enum.Enum):
+        NEG = 0
+        POS = 1
+
+    cases = [
+        (
+            np.array(["2026-01-01", "2026-01-02"], dtype="datetime64"),
+            np.datetime64("2026-01-02"),
+        ),
+        (
+            [datetime.date(2026, 1, 1), datetime.date(2026, 1, 2)],
+            datetime.date(2026, 1, 2),
+        ),
+        ([Label.NEG, Label.POS], Label.POS),
+    ]
+    for y_true, pos_label in cases:
+        payload = capture_send(
+            lambda client, y=y_true, p=pos_label: getattr(client, method)(
+                y_true=y, y_score=[0.1, 0.9], pos_label=p
+            )
+        )["payload"]
+        assert "AUC=1.0000" in payload["opts"]["title"]
+
+
+def test_curves_reject_nat_datetime_labels():
+    y_true = np.array(["2026-01-01", "NaT"], dtype="datetime64")
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        _binary_clf_curve(y_true, [0.1, 0.9], pos_label=np.datetime64("2026-01-01"))
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_curves_accept_tensor_list_and_tensor_pos_label(
+    capture_send, monkeypatch, method
+):
+    import visdom as visdom_mod
+
+    class _FakeTensor:
+        def __init__(self, value):
+            self._arr = np.array(value)
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    monkeypatch.setattr(visdom_mod, "torch_types", (_FakeTensor,))
+
+    y_list = [_FakeTensor(0), _FakeTensor(1)]
+    y_tuple = (_FakeTensor(0), _FakeTensor(1))
+    scores = _FakeTensor([0.1, 0.9])
+    pos = _FakeTensor(1)
+
+    for labels in (y_list, y_tuple):
+        payload = capture_send(
+            lambda client, y=labels: getattr(client, method)(
+                y_true=y, y_score=scores, pos_label=pos
+            )
+        )["payload"]
+        assert "AUC=1.0000" in payload["opts"]["title"]

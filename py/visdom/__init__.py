@@ -854,14 +854,21 @@ def _filter_binary_clf_inputs(y_true, y_score):
     if not np.all(np.isfinite(y_score_arr)):
         raise ValueError("y_score should only contain finite values")
 
-    if y_true_arr.dtype.kind == "c":
+    if y_true_arr.dtype.kind in ("f", "c"):
         if not np.all(np.isfinite(y_true_arr)):
             raise ValueError("y_true should only contain finite values")
-    elif y_true_arr.dtype == object and any(
-        isinstance(v, (Decimal, complex, np.complexfloating))
-        for v in y_true_arr.tolist()
-    ):
-        for val in y_true_arr.tolist():
+    elif y_true_arr.dtype.kind in ("M", "m"):
+        if np.any(np.isnat(y_true_arr)):
+            raise ValueError("y_true should only contain finite values")
+    elif y_true_arr.dtype == object:
+        kinds = _resolve_torch_types()
+        if torch_types:
+            kinds = tuple(torch_types) + kinds
+        raw_vals = y_true_arr.tolist()
+        if kinds and any(isinstance(v, kinds) for v in raw_vals):
+            raw_vals = [_to_numpy(v) for v in raw_vals]
+            y_true_arr = np.array(raw_vals, dtype=object)
+        for val in raw_vals:
             if _is_missing(val):
                 raise ValueError(_LABEL_KINDS)
             if isinstance(val, Decimal) and not val.is_finite():
@@ -874,12 +881,13 @@ def _filter_binary_clf_inputs(y_true, y_score):
                 np.isfinite(val)
             ):
                 raise ValueError("y_true should only contain finite values")
+            if isinstance(val, np.ndarray) and val.ndim == 0:
+                if val.dtype.kind in ("f", "c") and not bool(np.isfinite(val)):
+                    raise ValueError("y_true should only contain finite values")
+                if val.dtype.kind in ("M", "m") and bool(np.isnat(val)):
+                    raise ValueError("y_true should only contain finite values")
             if isinstance(val, float) and not math.isfinite(val):
                 raise ValueError("y_true should only contain finite values")
-    else:
-        _label_vector(y_true_arr)
-        if y_true_arr.dtype.kind == "f" and not np.all(np.isfinite(y_true_arr)):
-            raise ValueError("y_true should only contain finite values")
 
     return y_true_arr, y_score_arr
 
@@ -887,6 +895,7 @@ def _filter_binary_clf_inputs(y_true, y_score):
 def _binary_clf_curve(y_true, y_score, pos_label=1):
     """Compute true/false positives per distinct score threshold."""
     y_true_arr, y_score_arr = _filter_binary_clf_inputs(y_true, y_score)
+    pos_label = _to_numpy(pos_label)
 
     y_true_pos = y_true_arr == pos_label
     desc_score_indices = np.argsort(y_score_arr, kind="mergesort")[::-1]
@@ -4419,6 +4428,7 @@ class Visdom(object):
             if not isinstance(y_true, (list, tuple)):
                 y_true = _to_numpy(y_true)
             y_score = _to_numpy(y_score)
+            pos_label = _to_numpy(pos_label)
             fpr, tpr = _compute_roc_curve(
                 y_true=_ravel_preserving_mask(y_true),
                 y_score=_ravel_preserving_mask(y_score),
@@ -4515,6 +4525,7 @@ class Visdom(object):
             if not isinstance(y_true, (list, tuple)):
                 y_true = _to_numpy(y_true)
             y_score = _to_numpy(y_score)
+            pos_label = _to_numpy(pos_label)
             y_true_1d = _ravel_preserving_mask(y_true)
             y_score_1d = _ravel_preserving_mask(y_score)
             precision, recall = _compute_pr_curve(
@@ -5021,9 +5032,7 @@ class Visdom(object):
         if X.ndim == 1:
             if legend is not None:
                 X = X[None, :]
-                assert (
-                    rownames is None
-                ), "both rownames and legend cannot be specified \
+                assert rownames is None, "both rownames and legend cannot be specified \
                     for one-dimensional X values"
             else:
                 X = X[:, None]
@@ -5614,9 +5623,11 @@ class Visdom(object):
             # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
             labels = [
-                label.decode("utf-8", errors="replace")
-                if isinstance(label, bytes)
-                else label
+                (
+                    label.decode("utf-8", errors="replace")
+                    if isinstance(label, bytes)
+                    else label
+                )
                 for label in labels
             ]
             assert len(labels) == len(
