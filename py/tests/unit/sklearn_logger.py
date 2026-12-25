@@ -527,6 +527,95 @@ class TestPatchDepth(unittest.TestCase):
                 result = Est().fit(np.zeros((2, 1)), np.zeros(2))
         self.assertIsInstance(result, Est)
 
+    def _assert_linear_diagnostics_logged(self, fit_call):
+        """Run a regression fit call and verify target-dependent metrics."""
+
+        class Reg(LinearRegression):
+            pass
+
+        self.logger._patch(Reg, is_cv=False)
+        X = np.array([[0.0], [1.0], [2.0], [3.0]])
+        y = np.array([1.0, 3.0, 3.0, 5.0])
+        fit_call(Reg(), X, y)
+
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn("4 x 1", body)
+        self.assertIn("train_score", body)
+        self.assertIn("0.9000", body)
+        self.assertIn("train_rmse", body)
+        self.assertIn("0.4472", body)
+        self.assertIn("train_mae", body)
+        self.assertIn("0.4000", body)
+
+        self.logger.viz.scatter.assert_called_once()
+        scatter_pts = self.logger.viz.scatter.call_args.kwargs["X"]
+        expected_pts = np.array([[1.2, -0.2], [2.4, 0.6], [3.6, -0.6], [4.8, 0.2]])
+        np.testing.assert_allclose(scatter_pts, expected_pts)
+
+    def test_keyword_xy_forwarded_to_plain_logging(self):
+        """Calling fit(X=..., y=...) logs dataset shape, score, and residuals."""
+        self._assert_linear_diagnostics_logged(lambda reg, X, y: reg.fit(X=X, y=y))
+
+    def test_positional_x_keyword_y_forwarded_to_plain_logging(self):
+        """Calling fit(X, y=...) still preserves y for score and residuals."""
+        self._assert_linear_diagnostics_logged(lambda reg, X, y: reg.fit(X, y=y))
+
+    def test_keyword_y_only_estimator_logs_dataset_shape(self):
+        """Estimators whose sole fit argument is y still log dataset shape."""
+        from sklearn.preprocessing import LabelEncoder
+
+        class Encoder(LabelEncoder):
+            pass
+
+        self.logger._patch(Encoder, is_cv=False)
+        Encoder().fit(y=np.array(["a", "b", "c", "a"]))
+
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn("4 x 1", body)
+
+    def test_keyword_x_without_y_logs_dataset_shape(self):
+        """Unsupervised estimators called as fit(X=...) keep dataset shape."""
+        from sklearn.base import BaseEstimator
+
+        class Unsupervised(BaseEstimator):
+            def fit(self, X):
+                return self
+
+        self.logger._patch(Unsupervised, is_cv=False)
+        Unsupervised().fit(X=np.zeros((5, 3)))
+
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn("5 x 3", body)
+
+    def test_inactive_logger_does_not_crash_patched_fit(self):
+        """Clearing VisdomSklearnLogger.active lets patched fit() run normally."""
+
+        class Est:
+            def fit(self, X, y=None):
+                return "fitted"
+
+        class SearchEst:
+            def fit(self, X, y=None):
+                return "cv-fitted"
+
+        self.logger._patch(Est, is_cv=False)
+        self.logger._patch(SearchEst, is_cv=True)
+        VisdomSklearnLogger.active = None
+
+        self.assertEqual(Est().fit(np.zeros((2, 1)), np.zeros(2)), "fitted")
+        self.assertEqual(SearchEst().fit(np.zeros((2, 1)), np.zeros(2)), "cv-fitted")
+        self.logger.viz.text.assert_not_called()
+        self.logger.viz.bar.assert_not_called()
+
+    def test_zero_dimensional_x_does_not_raise_in_log_plain(self):
+        """A 0-D array passed as X skips the dataset row instead of crashing."""
+        est = LogisticRegression().fit(
+            np.array([[0.0], [1.0], [2.0], [3.0]]), np.array([0, 0, 1, 1])
+        )
+        self.logger._log_plain(est, np.array(1.0), None, 0.1)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertNotIn("dataset", body)
+
 
 class TestPipelineHistory(unittest.TestCase):
     """Only the outer fit is logged, and a Pipeline has no history of its
