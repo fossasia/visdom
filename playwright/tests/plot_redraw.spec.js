@@ -241,6 +241,21 @@ test.describe('plot redraws', () => {
   });
 });
 
+test('a 2D mesh keeps its opacity and offers no smoothing', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await runDemo(page, 'plot_special_mesh_2d');
+  const graphs = page.locator(plotSelector);
+  await expect(graphs).toHaveCount(2);
+  await expect
+    .poll(() =>
+      graphs.evaluateAll((els) => els.map((el) => el.data?.[0]?.opacity))
+    )
+    .toEqual([0.25, 0.25]);
+  await expect(page.locator('button[title="smooth lines"]')).toHaveCount(0);
+});
+
 test('a live rolling trace keeps its newest samples', async ({
   page,
   request,

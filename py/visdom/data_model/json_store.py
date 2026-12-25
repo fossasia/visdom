@@ -16,12 +16,18 @@ import os
 import re
 import threading
 
-from visdom.data_model.base import DataStore, read_json_file, UNREADABLE_JSON
+from visdom.data_model.base import (
+    DataStore,
+    EnvSaveError,
+    read_json_file,
+    UNREADABLE_JSON,
+)
 from visdom.server.defaults import LAYOUT_FILE, UNDO_DIRNAME
 from visdom.utils.server_utils import escape_eid, LazyEnvData
 from visdom.utils.shared_utils import copy_json_data, ensure_dir_exists, NanSafeEncoder
 
 HASHED_ENV_RE = re.compile(r"^hash_[a-f0-9]{64}\.json$", re.IGNORECASE)
+NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 
 #: The small facts an env file holds outside its windows: the experiment
 #: metadata blob and, for a ``hash_<sha256>.json`` fallback, the real env id.
@@ -250,7 +256,10 @@ class JSONStore(DataStore):
 
     def save_env(self, eid, env_data):
         """Persist a single environment; return ``True`` if written, else ``False``."""
-        return bool(self.save_envs({eid: env_data}, [eid]))
+        try:
+            return bool(self.save_envs({eid: env_data}, [eid]))
+        except EnvSaveError as error:
+            raise error.failed[eid] from None
 
     def save_envs(self, state, eids):
         """Persist the named subset of ``state``; return the ids actually written.
@@ -263,11 +272,20 @@ class JSONStore(DataStore):
             return []
         os.makedirs(os.path.abspath(self.env_path), exist_ok=True)
         written = []
+        failed = {}
         for eid in eids:
             if eid not in state:
                 continue
-            if self.serialize_env(eid, state[eid]):
+            try:
+                saved = self.serialize_env(eid, state[eid])
+            except Exception as error:
+                logging.exception("Could not save environment %r", eid)
+                failed[eid] = error
+                continue
+            if saved:
                 written.append(eid)
+        if failed:
+            raise EnvSaveError(written, failed) from next(iter(failed.values()))
         return written
 
     def _atomic_write(self, path, payload):
@@ -562,6 +580,8 @@ class JSONStore(DataStore):
         Hash-fallback files are recognised by their exact ``hash_<64 hex>.json``
         shape and resolved to the real id kept inside; every other ``.json`` file
         yields its filename stem. Sub-directories (e.g. ``view/``) are skipped.
+        So is a file whose id :meth:`_safe_eid` would change, since that id is
+        stored under another filename.
 
         The ``hash_<64 hex>.json`` shape is only a naming convention, not a
         guarantee: a user-chosen eid that happens to equal that exact pattern
@@ -593,9 +613,13 @@ class JSONStore(DataStore):
                 record = self._read_meta(path)
                 if not record.readable:
                     continue
-                envs.append(record.name if record.name is not None else stem)
+                eid = record.name if record.name is not None else stem
             else:
-                envs.append(stem)
+                eid = stem
+            if self._safe_eid(eid) != eid:
+                logging.warning(f"Ignoring {path}: {eid!r} is not a valid env id")
+                continue
+            envs.append(eid)
         self._prune_meta(seen)
         return sorted(envs)
 
@@ -630,13 +654,20 @@ class JSONStore(DataStore):
         return os.path.join(self.env_path, "view", LAYOUT_FILE)
 
     def save_layouts(self, layouts):
-        """Write the saved-views layout string; no-op when persistence is off."""
+        """Write the saved-views layout string; no-op when persistence is off.
+
+        The string names every environment, so it can hold characters the
+        system encoding cannot. They are written as JSON escapes, as
+        ``json.dumps`` does for the environments, which any encoding can store.
+        The write is atomic (see :meth:`_atomic_write`), so a failed save keeps
+        the views already on disk.
+        """
         if self.env_path is None:
             return
         layout_path = self._layout_path()
         ensure_dir_exists(os.path.dirname(layout_path))
-        with open(layout_path, "w") as fn:
-            fn.write(layouts)
+        escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
+        self._atomic_write(layout_path, escaped)
 
     def load_layouts(self):
         """Read the saved-views layout string; return ``""`` if none is stored."""

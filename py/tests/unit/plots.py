@@ -1237,6 +1237,40 @@ def test_histogram2d_multi_value_xy_renders(capture_send):
     assert sent["payload"]["data"][0]["type"] == "histogram2d"
 
 
+@pytest.mark.parametrize("mask_middle", [False, True])
+def test_histogram2d_accepts_matrix_vectors(capture_send, mask_middle):
+    X = np.matrix([[1], [2], [3]])
+    Y = np.matrix([[10, 20, 30]])
+    if mask_middle:
+        X = np.ma.array(X, mask=[[False], [True], [False]])
+
+    sent = capture_send(lambda v: v.histogram2d(X, Y))
+
+    data = sent["payload"]["data"][0]
+    expected = ([1, 3], [10, 30]) if mask_middle else ([1, 2, 3], [10, 20, 30])
+    assert (data["x"], data["y"]) == expected
+
+
+def test_histogram2d_omits_pairs_masked_on_either_axis(capture_send):
+    X = np.ma.array([1, 999, 3, 4], mask=[False, True, False, False])
+    Y = np.ma.array([10, 20, 888, 40], mask=[False, False, True, False])
+
+    sent = capture_send(lambda v: v.histogram2d(X, Y))
+
+    data = sent["payload"]["data"][0]
+    assert (data["x"], data["y"]) == ([1, 4], [10, 40])
+
+
+def test_histogram2d_sends_empty_coordinates_when_all_pairs_are_masked(capture_send):
+    X = np.array([1, 2])
+    Y = np.ma.array([10, 20], mask=True)
+
+    sent = capture_send(lambda v: v.histogram2d(X, Y))
+
+    data = sent["payload"]["data"][0]
+    assert (data["x"], data["y"]) == ([], [])
+
+
 # --------------------------------------------------- parallel_coordinates ----
 
 
