@@ -199,17 +199,6 @@ class JSONStore(DataStore):
         through this so they agree on the file a given ``eid`` maps to.
         """
         return escape_eid(eid.strip())
-    def _safe_filename_eid(self, eid):
-        """Return a filesystem-safe representation of ``eid``.
-
-        On Windows, colons are not valid in filenames. Encode them instead of
-        replacing them with ``_`` so distinct environment ids such as ``a:b`` and
-            ``a_b`` cannot map to the same file.
-        """
-        safe_eid = self._safe_eid(eid)
-        if os.name == "nt":
-            safe_eid = safe_eid.replace(":", "%3A")
-        return safe_eid
 
     def _primary_path(self, eid):
         """Return the canonical ``<env_path>/<eid>.json`` path for ``eid``.
@@ -228,7 +217,7 @@ class JSONStore(DataStore):
         raises on mixed drives; the prefix form is the shape both static
         analysis and a reader recognise as "compared against env_path".
         """
-        safe_eid = self._safe_filename_eid(eid)
+        safe_eid = self._safe_eid(eid)
         base = os.path.abspath(self.env_path)
         path = os.path.abspath(os.path.join(base, "{0}.json".format(safe_eid)))
         if not path.startswith(os.path.join(base, "")):
@@ -348,18 +337,7 @@ class JSONStore(DataStore):
         try:
             if primary is None:
                 raise OSError(errno.ENAMETOOLONG, "env id maps outside env_path")
-            data_to_save = payload
-            safe_eid = self._safe_eid(eid)
-            filename_eid = self._safe_filename_eid(eid)
-
-            if filename_eid != safe_eid:
-                data_to_save = copy_json_data(payload)
-                data_to_save["name"] = safe_eid
-
-            self._atomic_write(
-                primary,
-                json.dumps(data_to_save, cls=NanSafeEncoder),
-            )
+            self._atomic_write(primary, json.dumps(payload, cls=NanSafeEncoder))
         except OSError as e:
             if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) != 206:
                 raise
@@ -634,11 +612,7 @@ class JSONStore(DataStore):
                     continue
                 envs.append(record.name if record.name is not None else stem)
             else:
-                record = self._read_meta(path)
-                if record.readable and record.name is not None:
-                    envs.append(record.name)
-                else:
-                    envs.append(stem)
+                envs.append(stem)
         self._prune_meta(seen)
         return sorted(envs)
 

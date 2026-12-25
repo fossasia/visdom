@@ -12,8 +12,6 @@ and processing the web events themselves and interfacing with the server as
 necessary, but defers underlying manipulations of the server's data to
 the data_model itself.
 """
-import ntpath
-import posixpath
 import asyncio
 import getpass
 import hmac
@@ -22,6 +20,7 @@ import jsonpatch
 import logging
 import math
 import os
+import posixpath
 import uuid
 from collections import OrderedDict
 
@@ -1544,20 +1543,11 @@ class UploadEnvHandler(BaseHandler):
 
         uid = uuid.uuid4().hex[:8]
         new_eid = f"uploaded_{uid}"
-        filename_without_ext = filename[:-5] if filename.endswith(".json") else filename
-        drive, tail = ntpath.splitdrive(filename_without_ext)
-        is_windows_drive_path=(
-            len(drive)==2
-            and drive[1]==":"
-            and tail.startswith(("\\","/"))
-        )
-
-        if is_windows_drive_path:
-            suggested_name = escape_eid(ntpath.basename(filename_without_ext))
-        else:
-            suggested_name = escape_eid(posixpath.basename(filename_without_ext))
-        
-        if filename.endswith(".json") and suggested_name != "main" and suggested_name :
+        if filename.endswith(".json"):
+            suggested_name = escape_eid(
+                posixpath.basename(filename[:-5]).replace(":", "_")
+            )
+            if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
         self.state[new_eid] = {"jsons": data["jsons"], "reload": data["reload"]}

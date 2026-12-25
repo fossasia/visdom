@@ -112,16 +112,11 @@ class TestUploadEnvNaming(UploadTestCase):
     def test_a_non_json_filename_contributes_no_name(self):
         _, body = self.upload_json("resnet.txt", self.exported_env())
         self.assertEqual(len(self._uid(body["eid"], "uploaded_")), 8)
-    def test_double_slash_path_uses_posix_basename(self):
-        _, body = self.upload_json("//x/y.json", self.exported_env())
-        self.assertTrue(body["eid"].startswith("uploaded_y_"))
-    def test_colon_in_posix_filename_is_not_treated_as_a_drive(self):
-        _, body = self.upload_json("a:b.json", self.exported_env())
-        self.assertTrue(body["eid"].startswith("uploaded_a:b_"))
-    def test_drive_qualified_filename_requires_path_separator(self):
-        _, body = self.upload_json("C:foo.json", self.exported_env())
-        self.assertTrue(body["eid"].startswith("uploaded_C:foo_"))
 
+    def test_a_colon_in_the_filename_becomes_an_underscore(self):
+        _, body = self.upload_json("a:b.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
+        self.assertNotIn(":", body["eid"])
 
     def test_an_export_named_main_does_not_become_main(self):
         """``main`` is the server's own env; an upload must never land on it."""
@@ -137,10 +132,12 @@ class TestUploadEnvNaming(UploadTestCase):
         _, body = self.upload_json("a\\b.json", self.exported_env())
         self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
         self.assertNotIn("\\", body["eid"])
-    def test_drive_qualified_filename_drops_the_drive_prefix(self):
-            _, body = self.upload_json(r"C:\foo\bar.json", self.exported_env())
-            self.assertTrue(body["eid"].startswith("uploaded_bar_"))
-            self.assertNotIn(":", body["eid"])
+
+    def test_a_windows_path_keeps_every_segment(self):
+        _, body = self.upload_json("C:\\foo\\bar.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_C__foo_bar_"))
+        self.assertNotIn(":", body["eid"])
+        self.assertNotIn("\\", body["eid"])
 
     def test_two_uploads_of_one_file_do_not_overwrite_each_other(self):
         _, first = self.upload_json("run.json", self.exported_env("first"))
@@ -228,8 +225,6 @@ class TestSaveEnvTransfer(VisdomHTTPTestCase):
         self.create_text_window(eid="a_b")
         self.save(["a/b"])
         self.assertTrue(os.path.isfile(os.path.join(self.env_path, "a_b.json")))
-    
-    
 
     def test_an_unknown_env_is_skipped_rather_than_created(self):
         self.assertEqual(json.loads(self.save(["ghost"]).body), [])
@@ -299,4 +294,3 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         first = self.create_text_window()
         second = self.create_text_window()
         self.assertEqual(sorted(self.get_win_data()), sorted([first, second]))
-    
