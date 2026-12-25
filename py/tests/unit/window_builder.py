@@ -252,6 +252,88 @@ def test_new_layout_keys_are_added(plot_pane):
     assert plot_pane["content"]["layout"]["xaxis"] == {"type": "log"}
 
 
+@pytest.fixture
+def scene_pane():
+    scene = {
+        "xaxis": {"title": {"text": "x"}, "range": [0, 10]},
+        "zaxis": {"title": {"text": "depth"}},
+        "aspectmode": "cube",
+    }
+    return window(window_args(layout={"title": "3d", "scene": scene}))
+
+
+def test_scene_update_keeps_the_title_and_range_of_the_axis_it_names(scene_pane):
+    update_window(
+        scene_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    )
+    scene = scene_pane["content"]["layout"]["scene"]
+    assert scene["xaxis"] == {
+        "title": {"text": "x"},
+        "range": [0, 10],
+        "showticklabels": False,
+    }
+    assert scene["zaxis"] == {"title": {"text": "depth"}}
+    assert scene["aspectmode"] == "cube"
+
+
+def test_scene_update_drops_the_tick_count_of_the_step_it_replaces(scene_pane):
+    title = scene_pane["content"]["layout"]["scene"]["zaxis"]["title"]
+    axis = {"range": [0, 10], "dtick": 5, "nticks": 2}
+    update_window(scene_pane, {"layout": {"scene": {"zaxis": axis}}})
+    assert scene_pane["content"]["layout"]["scene"]["zaxis"]["nticks"] == 2
+
+    args = {"layout": {"scene": {"zaxis": {"range": [0, 10], "dtick": 0}}}}
+    update_window(scene_pane, args)
+    assert scene_pane["content"]["layout"]["scene"]["zaxis"] == {
+        "title": title,
+        "range": [0, 10],
+        "dtick": 0,
+    }
+
+
+def test_scene_update_is_ignored_on_a_2d_pane(plot_pane):
+    update_window(
+        plot_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    )
+    assert "scene" not in plot_pane["content"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "scene, noop",
+    [
+        ({"aspectmode": "cube"}, True),
+        ({"zaxis": {"title": {"text": "depth"}}}, True),
+        ({"xaxis": {"range": [0, 10]}}, True),
+        ({"xaxis": {"showticklabels": False}}, False),
+        # a null for a key the scene does not have still adds that key
+        ({"camera": None}, False),
+    ],
+)
+def test_noop_check_agrees_with_the_scene_merge(scene_pane, scene, noop):
+    args = {"layout": {"scene": scene}}
+    assert UpdateHandler.window_args_are_noops(scene_pane, args) is noop
+
+
+def test_scene_update_on_a_2d_pane_is_a_noop(plot_pane):
+    args = {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    assert UpdateHandler.window_args_are_noops(plot_pane, args) is True
+
+
+@pytest.fixture
+def bare_3d_pane():
+    """A 3D pane made with an empty layout, as ``plotlyplot`` allows."""
+    trace = {"type": "scatter3d", "x": [1], "y": [2], "z": [3]}
+    return window(window_args(data=[trace], layout={}))
+
+
+def test_scene_update_creates_the_scene_of_a_bare_3d_pane(bare_3d_pane):
+    args = {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    assert UpdateHandler.window_args_are_noops(bare_3d_pane, args) is False
+    update_window(bare_3d_pane, args)
+    scene = bare_3d_pane["content"]["layout"]["scene"]
+    assert scene == {"xaxis": {"showticklabels": False}}
+
+
 @pytest.mark.parametrize("args", [{"layout": {"title": None}}, {}])
 def test_layout_is_left_alone(plot_pane, args):
     update_window(plot_pane, args)
