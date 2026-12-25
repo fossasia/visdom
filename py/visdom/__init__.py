@@ -31,7 +31,7 @@ import base64
 import binascii
 import datetime
 import numpy as np  # type: ignore
-from PIL import Image  # type: ignore
+from PIL import Image, ImageDraw, ImageFont  # type: ignore
 import base64 as b64  # type: ignore
 from decimal import Decimal
 import numbers
@@ -406,6 +406,48 @@ def _finite_range(ar, *, as_float=True):
     if as_float:
         return float(ar_min), float(ar_max)
     return ar_min.item(), ar_max.item()
+
+
+# Tab10 colors for image_boxes, one per label.
+_BOX_PALETTE = (
+    (31, 119, 180),
+    (255, 127, 14),
+    (44, 160, 44),
+    (214, 39, 40),
+    (148, 103, 189),
+    (140, 86, 75),
+    (227, 119, 194),
+    (127, 127, 127),
+    (188, 189, 34),
+    (23, 190, 207),
+)
+
+
+def _float_image_to_uint8(img, normalize=False):
+    """Convert a float image to uint8 with the range rules of `image()`."""
+    finite_range = _finite_range(img, as_float=False)
+    if finite_range is not None:
+        img_min, img_max = finite_range
+    else:
+        img_min, img_max = 0.0, 0.0
+    if normalize:
+        if img_max > img_min:
+            with np.errstate(over="ignore"):
+                span = img_max - img_min
+            if span > np.finfo(img.dtype).max.item():
+                scale = max(abs(img_min), abs(img_max))
+                img = img / scale
+                img_min, img_max = img_min / scale, img_max / scale
+                span = img_max - img_min
+            img = (img - img_min) / span * 255.0
+        else:
+            img = np.zeros_like(img)
+    elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
+        img = img * 255.0
+    elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
+        img = (img + 1.0) / 2.0 * 255.0
+    img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
+    return np.uint8(np.clip(img, 0, 255))
 
 
 def _json_strings(value):
@@ -3292,29 +3334,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img, as_float=False)
-            if finite_range is not None:
-                img_min, img_max = finite_range
-            else:
-                img_min, img_max = 0.0, 0.0
-            if opts.get("normalize", False):
-                if img_max > img_min:
-                    with np.errstate(over="ignore"):
-                        span = img_max - img_min
-                    if span > np.finfo(img.dtype).max.item():
-                        scale = max(abs(img_min), abs(img_max))
-                        img = img / scale
-                        img_min, img_max = img_min / scale, img_max / scale
-                        span = img_max - img_min
-                    img = (img - img_min) / span * 255.0
-                else:
-                    img = np.zeros_like(img)
-            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
-                img = img * 255.0
-            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
-                img = (img + 1.0) / 2.0 * 255.0
-            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
-            img = np.uint8(np.clip(img, 0, 255))
+            img = _float_image_to_uint8(img, opts.get("normalize", False))
 
         # extract dimensions and process formats
         if img.ndim == 2:
@@ -3447,29 +3467,7 @@ class Visdom(object):
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
             img = img.astype(np.float64)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img, as_float=False)
-            if finite_range is not None:
-                img_min, img_max = finite_range
-            else:
-                img_min, img_max = 0.0, 0.0
-            if opts.get("normalize", False):
-                if img_max > img_min:
-                    with np.errstate(over="ignore"):
-                        span = img_max - img_min
-                    if span > np.finfo(img.dtype).max.item():
-                        scale = max(abs(img_min), abs(img_max))
-                        img = img / scale
-                        img_min, img_max = img_min / scale, img_max / scale
-                        span = img_max - img_min
-                    img = (img - img_min) / span * 255.0
-                else:
-                    img = np.zeros_like(img)
-            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
-                img = img * 255.0
-            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
-                img = (img + 1.0) / 2.0 * 255.0
-            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
-            img = np.uint8(np.clip(img, 0, 255))
+            img = _float_image_to_uint8(img, opts.get("normalize", False))
 
         if img.ndim == 2:
             H, W = img.shape
@@ -3541,6 +3539,225 @@ class Visdom(object):
         imsave_args = {}
         jpgquality = opts.get("jpgquality")
         if jpgquality is not None:
+            image_type = "jpeg"
+            imsave_args["quality"] = jpgquality
+        elif opts.get("compresslevel") is not None:
+            imsave_args["compress_level"] = int(opts["compresslevel"])
+        im.save(buf, format=image_type.upper(), **imsave_args)
+        b64encoded = b64.b64encode(buf.getvalue()).decode("utf-8")
+
+        opts["width"] = opts.get("width", W)
+        opts["height"] = opts.get("height", H)
+
+        data = [
+            {
+                "content": {
+                    "src": "data:image/" + image_type + ";base64," + b64encoded,
+                    "caption": opts.get("caption"),
+                },
+                "type": "image",
+            }
+        ]
+        return self._send(
+            {"data": data, "win": win, "eid": env, "opts": opts},
+            endpoint="events",
+        )
+
+    @pytorch_wrap
+    def image_boxes(
+        self, img, boxes, labels=None, scores=None, win=None, env=None, opts=None
+    ):
+        """
+        Draw bounding boxes on an image.
+
+        `img` is a `CxHxW` or `HxW` tensor (uint8 or float, same rules as
+        `image()`). `boxes` is an `Nx4` array of pixel coordinates,
+        `[x1, y1, x2, y2]` by default. `labels` and `scores` are optional
+        length-`N` sequences; when given they are written above each box.
+        A box reaching past the image edge shows only the sides inside the
+        image, and boxes fully outside it are skipped. The boxes are drawn in
+        Python and sent as a single image, so no frontend changes are required.
+
+        The following `opts` are supported:
+
+        - `opts.box_format`: `'xyxy'` or `'xywh'` (`string`; default = `'xyxy'`)
+        - `opts.score_threshold`: hide boxes scoring below it (`number`; needs `scores`)
+        - `opts.colors`: box colors, `3` or `Nx3` ints in [0, 255] (`np.array`; default = one color per label)
+        - `opts.line_width`: box outline width in pixels (`integer`; default = `2`)
+        - `opts.font_size`: label text size in pixels (`integer`; default = scaled to the image, at least `10`)
+        - `opts.caption`:  caption below the image (`string`; optional)
+        - `opts.jpgquality`: JPEG quality (`number` in (0, 100]; default = PNG)
+        - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
+        - `opts.normalize`: min-max scale the base image (`boolean`; default = `False`)
+        """
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+
+        img = np.asarray(img)
+        if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
+            img = img.astype(np.float64)
+        if np.issubdtype(img.dtype, np.floating):
+            img = _float_image_to_uint8(img, opts.get("normalize", False))
+        if img.ndim == 2:
+            img = img[np.newaxis]
+        if img.ndim != 3 or img.shape[0] not in (1, 3, 4):
+            raise ValueError(
+                "img must be HxW or CxHxW with C in (1, 3, 4); got shape {}".format(
+                    img.shape
+                )
+            )
+        H, W = img.shape[1], img.shape[2]
+        if H == 0 or W == 0:
+            raise ValueError("img must not be empty; got shape {}".format(img.shape))
+        if img.shape[0] == 1:
+            im = Image.fromarray(img[0]).convert("RGB")
+        else:
+            im = Image.fromarray(np.ascontiguousarray(np.transpose(img, (1, 2, 0))))
+
+        boxes = np.asarray(boxes, dtype=np.float64)
+        if boxes.size == 0:
+            boxes = boxes.reshape(0, 4)
+        if boxes.ndim != 2 or boxes.shape[1] != 4:
+            raise ValueError("boxes must be Nx4; got shape {}".format(boxes.shape))
+        if not np.all(np.isfinite(boxes)):
+            raise ValueError("boxes must only contain finite values")
+        n = boxes.shape[0]
+        box_format = opts.get("box_format", "xyxy")
+        if box_format == "xywh":
+            if np.any(boxes[:, 2:] < 0):
+                raise ValueError("box width and height must be >= 0")
+            with np.errstate(over="ignore"):
+                boxes = np.concatenate([boxes[:, :2], boxes[:, :2] + boxes[:, 2:]], 1)
+        elif box_format == "xyxy":
+            if np.any(boxes[:, 2:] < boxes[:, :2]):
+                raise ValueError("boxes must have x2 >= x1 and y2 >= y1")
+        else:
+            raise ValueError(
+                "box_format must be 'xyxy' or 'xywh'; got {!r}".format(box_format)
+            )
+
+        if labels is not None:
+            if isstr(labels) or np.ndim(labels) != 1:
+                raise ValueError("labels must be a 1D sequence")
+            labels = [
+                label.decode() if isinstance(label, bytes) else str(label)
+                for label in list(labels)
+            ]
+            if len(labels) != n:
+                raise ValueError(
+                    "labels has {} entries but there are {} boxes".format(
+                        len(labels), n
+                    )
+                )
+        if scores is not None:
+            scores = np.asarray(scores, dtype=np.float64)
+            if scores.shape != (n,):
+                raise ValueError(
+                    "scores must have shape ({},); got {}".format(n, scores.shape)
+                )
+            if not np.all(np.isfinite(scores)):
+                raise ValueError("scores must only contain finite values")
+
+        keep = np.ones(n, dtype=bool)
+        threshold = opts.get("score_threshold")
+        if threshold is not None:
+            if scores is None:
+                raise ValueError("score_threshold needs scores")
+            if not isnum(threshold) or not math.isfinite(threshold):
+                raise ValueError("score_threshold must be a finite number")
+            keep = scores >= threshold
+
+        # drawn into the pixels, so not sent as an opt
+        colors = opts.pop("colors", None)
+        if colors is None:
+            if labels is None:
+                color_idx = np.zeros(n, dtype=int)
+            else:
+                order = {}
+                color_idx = [order.setdefault(label, len(order)) for label in labels]
+            palette = np.array(_BOX_PALETTE, dtype=np.uint8)
+            colors = palette[np.asarray(color_idx, dtype=int) % len(palette)]
+        else:
+            colors = np.asarray(colors)
+            if colors.shape == (3,):
+                colors = np.tile(colors, (n, 1))
+            if colors.shape != (n, 3):
+                raise ValueError(
+                    "colors must have shape (3,) or ({}, 3); got {}".format(
+                        n, colors.shape
+                    )
+                )
+            if not np.issubdtype(colors.dtype, np.number) or np.any(
+                ~((colors >= 0) & (colors <= 255) & (colors == np.floor(colors)))
+            ):
+                raise ValueError("colors must be integers in [0, 255]")
+            colors = colors.astype(np.uint8)
+
+        line_width = opts.get("line_width", 2)
+        if (
+            not isinstance(line_width, numbers.Integral)
+            or isinstance(line_width, bool)
+            or line_width < 1
+        ):
+            raise ValueError("line_width must be a positive integer")
+        line_width = int(min(line_width, max(H, W)))
+        font_size = opts.get("font_size", max(10, round(min(H, W) / 32)))
+        if (
+            not isinstance(font_size, numbers.Integral)
+            or isinstance(font_size, bool)
+            or font_size < 1
+        ):
+            raise ValueError("font_size must be a positive integer")
+        font_size = int(min(font_size, max(H, W)))
+
+        draw = ImageDraw.Draw(im)
+        try:
+            font = ImageFont.load_default(size=font_size)
+        except (TypeError, ImportError):  # Pillow < 10.1 or no FreeType
+            font = ImageFont.load_default()
+        # one tag height for every label, from the font's cap and descender
+        _, top, _, bottom = draw.textbbox((0, 0), "Ag", font=font)
+        pad = max(1, (bottom - top) // 5)
+        th = bottom - top + 2 * pad
+        # a side past the edge is moved just off the canvas, so it isn't drawn
+        lo, hi = -line_width - 1, line_width
+        for i in np.flatnonzero(keep):
+            x1, y1, x2, y2 = boxes[i]
+            if x2 < 0 or y2 < 0 or x1 > W - 1 or y1 > H - 1:
+                continue
+            x1, x2 = (int(round(v)) for v in np.clip([x1, x2], lo, W - 1 + hi))
+            y1, y2 = (int(round(v)) for v in np.clip([y1, y2], lo, H - 1 + hi))
+            color = tuple(int(c) for c in colors[i])
+            # PIL draws the outline inwards; on a small box it would spill out
+            width = min(line_width, (x2 - x1) // 2 + 1, (y2 - y1) // 2 + 1)
+            draw.rectangle([x1, y1, x2, y2], outline=color, width=width)
+            x1, y1 = max(x1, 0), max(y1, 0)
+
+            parts = []
+            if labels is not None and labels[i]:
+                parts.append(labels[i])
+            if scores is not None:
+                parts.append("{:.2f}".format(scores[i]))
+            if not parts:
+                continue
+            text = " ".join(parts)
+            left, _, right, _ = draw.textbbox((0, 0), text, font=font)
+            tw = right - left + 2 * pad
+            ty = y1 - th if y1 >= th else y1
+            tx = max(min(x1, W - tw), 0)
+            draw.rectangle([tx, ty, tx + tw - 1, ty + th - 1], fill=color)
+            luma = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
+            text_color = (0, 0, 0) if luma > 150 else (255, 255, 255)
+            draw.text(
+                (tx + pad - left, ty + pad - top), text, fill=text_color, font=font
+            )
+
+        buf = BytesIO()
+        image_type = "png"
+        imsave_args = {}
+        jpgquality = opts.get("jpgquality")
+        if jpgquality is not None and im.mode != "RGBA":
             image_type = "jpeg"
             imsave_args["quality"] = jpgquality
         elif opts.get("compresslevel") is not None:

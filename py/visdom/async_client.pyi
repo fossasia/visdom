@@ -376,6 +376,16 @@ class AsyncVisdom:
         env: _OptStr = ...,
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
+    async def image_boxes(
+        self,
+        img: Tensor,
+        boxes: Tensor,
+        labels: Optional[Union[List[Text], Tensor]] = ...,
+        scores: Optional[Tensor] = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
     async def update_image_slider(
         self, win: Text, index: Union[int, float], env: _OptStr = ...
     ) -> _SendReturn: ...

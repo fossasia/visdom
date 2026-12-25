@@ -357,6 +357,7 @@ Requests halve exactly once the preflight is off. Throughput does not quite doub
 Visdom offers the following basic visualization functions:
 - [`vis.image`](#visimage)    : image
 - [`vis.image_heatmap`](#visimageheatmap) : image with heatmap overlay
+- [`vis.image_boxes`](#visimage_boxes) : image with bounding boxes
 - [`vis.update_image_slider`](#visupdate_image_slider) : set visible frame of an image_history pane
 - [`vis.images`](#visimages)   : list of images
 - [`vis.text`](#vistext)     : arbitrary HTML
@@ -927,6 +928,42 @@ The following `opts` are supported:
 - `normalize`: normalize the image to `[0, 1]` before blending (`boolean`; default = `False`)
 
 > **Note** `heatmap` accepts any finite float range. Values outside `[0, 1]` are rescaled automatically via min-max normalization, so methods like SHAP or Integrated Gradients that return signed or unnormalized values work without any pre-processing. NaN maps to 0; infinite values are clamped to the `[0, 1]` boundary.
+
+
+#### vis.image_boxes
+
+This function draws bounding boxes on an image, e.g. the output of an object detector. It takes a `CxHxW` or `HxW` array `img` (same rules as `vis.image`), an `Nx4` array `boxes` in pixel coordinates, and optional length-`N` `labels` and `scores`. Each label and score is written in a tag above its box. The boxes are drawn in Python and sent as one image.
+
+```python
+import numpy as np
+from visdom import Visdom
+
+viz = Visdom()
+
+img = np.random.rand(3, 240, 320)
+boxes = np.array([[20, 30, 140, 200], [160, 60, 300, 180]])  # x1, y1, x2, y2
+viz.image_boxes(
+    img,
+    boxes,
+    labels=["cat", "dog"],
+    scores=[0.92, 0.41],
+    opts=dict(title="Detections", score_threshold=0.3),
+)
+```
+
+A box reaching past the image edge shows only the sides inside the image, and boxes fully outside it are skipped. Torch tensors are accepted for `img`, `boxes` and `scores`.
+
+The following `opts` are supported:
+
+- `box_format`: `'xyxy'` for `[x1, y1, x2, y2]` or `'xywh'` for `[x, y, width, height]` (`string`; default = `'xyxy'`)
+- `score_threshold`: hide boxes whose score is below it (`number`; needs `scores`)
+- `colors`: box colors as ints in `[0, 255]`, one `3` color for all boxes or `Nx3` per box (`np.array`; default = one color per label)
+- `line_width`: box outline width in pixels (`integer`; default = `2`)
+- `font_size`: label text size in pixels (`integer`; default = scaled to the image, at least `10`)
+- `caption`: caption for the image pane
+- `jpgquality`: JPG quality (`number` 0-100). If set, the result is encoded as JPEG. Otherwise PNG.
+- `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Ignored when `jpgquality` selects JPEG.
+- `normalize`: min-max scale a float image to `[0, 255]` (`boolean`; default = `False`)
 
 
 #### vis.images
