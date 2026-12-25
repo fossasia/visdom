@@ -609,12 +609,12 @@ def update_window(p, args):
     """
     content = p["content"]
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
-    layout_update = args.get("layout", {})
+    layout_update = args.get("layout") or {}
     if has_layout:
         for layout_name, layout_val in layout_update.items():
             if layout_val is not None:
                 content["layout"][layout_name] = layout_val
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
             if opt_name == "caption":
@@ -675,13 +675,28 @@ def create_args_for_append(args):
     return dict(args, layout=layout if isinstance(layout, dict) else {})
 
 
+CONTENT_PANE_TYPES = frozenset(
+    (
+        "image_history",
+        "plot_history",
+        "image",
+        "text",
+        "properties",
+        "hparams",
+        "table",
+        "network",
+        "embeddings",
+    )
+)
+
+
 def window(args):
     """Build a window dict structure for sending to client"""
     uid = args.get("win", get_new_window_id())
     version = args.get("version", 1)
     if uid is None:
         uid = get_new_window_id()
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
 
     ptype = args["data"][0]["type"]
     is_visdom_type = "content" in args["data"][0]
@@ -739,7 +754,7 @@ def window(args):
     else:
         p["content"] = {
             "data": args["data"],
-            "layout": args["layout"],
+            "layout": args.get("layout") or {},
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
@@ -877,9 +892,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     # Every base trace was validated above, so the rename
                     # cannot stop half way and leave the pane part renamed.
                     for dataIdx, data in enumerate(destWidJson["content"]["data"]):
-                        destWidJson["content"]["data"][dataIdx][
-                            "name"
-                        ] = "{}_{}".format(eidNums[eid], data["name"])
+                        destWidJson["content"]["data"][dataIdx]["name"] = (
+                            "{}_{}".format(eidNums[eid], data["name"])
+                        )
                 else:
                     # has_compare will be set to True only if the window title is
                     # shared by at least 2 envs.
@@ -947,9 +962,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         border: 1px solid black;
     }}
     </style>
-    <table> {} </table>""".format(
-        " ".join(tableRows)
-    )
+    <table> {} </table>""".format(" ".join(tableRows))
 
     res["jsons"]["window_compare_legend"] = {
         "command": "window",

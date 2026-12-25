@@ -112,16 +112,35 @@ class TestEventsMalformedBody(VisdomHTTPTestCase):
 
         self.assertEqual(resp.code, 200)
 
-    def test_scatter_without_layout_is_a_bad_request(self):
+    def test_scatter_missing_or_null_layout_is_accepted(self):
         for payload in (
             {"data": [{"type": "scatter", "x": [1, 2], "y": [3, 4]}]},
-            {"data": [{"type": "scatter", "x": [1], "y": [2]}], "layout": "bad"},
+            {"data": [{"type": "scatter", "x": [1, 2], "y": [3, 4]}], "layout": None},
         ):
             resp = self.post_json("/events", payload)
 
-            self.assertEqual(resp.code, 400, payload)
+            self.assertEqual(resp.code, 200, payload)
+
+    def test_scatter_non_object_layout_is_a_bad_request(self):
+        for layout in ("bad", 7, [1, 2]):
+            resp = self.post_json(
+                "/events",
+                {"data": [{"type": "scatter", "x": [1], "y": [2]}], "layout": layout},
+            )
+
+            self.assertEqual(resp.code, 400, layout)
             self.assertIn("layout", resp.reason)
         self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_non_string_eid_is_a_bad_request(self):
+        for eid in (123, ["main"]):
+            resp = self.post_json(
+                "/events",
+                {"data": [{"type": "text", "content": "hello"}], "eid": eid},
+            )
+
+            self.assertEqual(resp.code, 400, eid)
+            self.assertIn("eid", resp.reason)
 
     def test_deeply_nested_json_is_a_bad_request(self):
         with mock.patch(
@@ -184,6 +203,36 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
 
         self.assertEqual(resp.code, 400)
         self.assertIn("valid JSON", resp.reason)
+
+    def test_null_layout_is_accepted(self):
+        win = self.create_window(
+            [{"type": "scatter", "x": [1], "y": [2]}], layout={}, win="w"
+        )
+
+        resp = self.post_json("/update", {"win": win, "layout": None})
+
+        self.assertEqual(resp.code, 200)
+
+    def test_string_data_and_non_object_layout_or_opts_are_bad_requests(self):
+        win = self.create_window(
+            [{"type": "scatter", "x": [1], "y": [2]}], layout={}, win="w"
+        )
+
+        for payload in (
+            {"win": win, "data": "text"},
+            {"win": win, "layout": "bad"},
+            {"win": win, "opts": [1, 2]},
+        ):
+            resp = self.post_json("/update", payload)
+
+            self.assertEqual(resp.code, 400, payload)
+
+    def test_non_string_eid_is_a_bad_request(self):
+        for eid in (123, ["main"]):
+            resp = self.post_json("/update", {"win": "w", "layout": {}, "eid": eid})
+
+            self.assertEqual(resp.code, 400, eid)
+            self.assertIn("eid", resp.reason)
 
     def test_a_valid_update_still_works(self):
         win = self.create_window([{"type": "text", "content": "a"}], win="w")
