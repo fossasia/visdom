@@ -24,6 +24,7 @@ import tornado.web  # noqa E402: gotta install ioloop first
 
 from visdom.utils.shared_utils import warn_once, ensure_dir_exists, get_visdom_path
 from visdom.utils.server_utils import (
+    AccessTrackingDict,
     LazyEnvData,
     broadcast_envs,
     delete_env_off_loop,
@@ -89,6 +90,7 @@ from visdom.server.defaults import (
     DEFAULT_MAX_PLOT_HISTORY,
     DEFAULT_MAX_TEXT_LINES,
     DEFAULT_PORT,
+    DEFAULT_ENV_IDLE_SECONDS,
     DEFAULT_SAVE_INTERVAL,
     DEFAULT_SAVE_THRESHOLD,
     WEBSOCKET_PING_INTERVAL,
@@ -180,6 +182,7 @@ class Application(tornado.web.Application):
         eager_data_loading=False,
         save_interval=DEFAULT_SAVE_INTERVAL,
         save_threshold=DEFAULT_SAVE_THRESHOLD,
+        env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
     ):
         self.eager_data_loading = eager_data_loading
         self.max_image_history = DEFAULT_MAX_IMAGE_HISTORY
@@ -234,6 +237,7 @@ class Application(tornado.web.Application):
             max_plot_history=self.max_plot_history,
             save_interval=save_interval,
             save_threshold=save_threshold,
+            env_idle_seconds=env_idle_seconds,
         )
         self.server_state.live_updates = make_live_queue(self.server_state)
 
@@ -420,6 +424,27 @@ class Application(tornado.web.Application):
             )
             self.server_state.autosave.start()
         return self.server_state.autosave
+
+    async def evict_idle_envs(self):
+        """Drop saved, idle environments from memory in every workspace."""
+        evicted = []
+        for state in self.workspace_env_manager.spaces():
+            evicted.extend(await state.evict_idle_envs())
+        return evicted
+
+    def start_env_eviction(self):
+        """Evict idle environments on a timer, across every workspace.
+
+        Started here for the same reason as :meth:`start_autosave`: the
+        callback has to walk every workspace, not only this server's own state.
+        """
+        state = self.server_state
+        if state.env_eviction is None and state.env_idle_seconds > 0:
+            state.env_eviction = tornado.ioloop.PeriodicCallback(
+                self.evict_idle_envs, state.eviction_interval_ms()
+            )
+            state.env_eviction.start()
+        return state.env_eviction
 
     def start_ownership_monitor(self):
         """Begin checking whether this instance still owns the workspaces it holds
@@ -685,7 +710,9 @@ class Application(tornado.web.Application):
         rule the base follows. If any save raises, the ``atexit`` call runs the
         whole thing again instead of returning early with a workspace's changes
         still only in memory. The lock keeps two callers from writing the same
-        files at once while the flag is still clear.
+        files at once while the flag is still clear. When ``self.readonly`` is
+        set, ``save_all`` is skipped for every workspace as well, while dirty
+        marks are still cleared and shutdown is marked complete.
         """
         with self._workspaces_shutdown_lock:
             if self._workspaces_shut_down:
@@ -697,7 +724,7 @@ class Application(tornado.web.Application):
                 failures.append(error)
             for _workspace_id, state in self.workspace_env_manager.workspace_spaces():
                 try:
-                    if state.env_path is not None:
+                    if not self.readonly and state.env_path is not None:
                         state.storage.save_all(state.state)
                 except Exception as error:
                     failures.append(error)
@@ -732,7 +759,7 @@ class Application(tornado.web.Application):
                 "env_path=None.",
                 RuntimeWarning,
             )
-            return {"main": {"jsons": {}, "reload": {}}}
+            return AccessTrackingDict({"main": {"jsons": {}, "reload": {}}})
         ensure_dir_exists(env_path)
         for eid in self.storage.list_envs():
             if self.eager_data_loading:
@@ -760,7 +787,7 @@ class Application(tornado.web.Application):
             state["main"] = {"jsons": {}, "reload": {}}
             self.storage.save_env("main", state["main"])
 
-        return state
+        return AccessTrackingDict(state)
 
     def load_user_settings(self):
         settings = {}

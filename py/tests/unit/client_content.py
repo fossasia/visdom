@@ -33,6 +33,7 @@ Two behaviours pinned here are current, not desired:
 """
 
 import json
+import math
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -122,6 +123,14 @@ def test_text_defaults_opts_to_an_empty_dict(capture_send):
     assert sent["payload"]["eid"] is None
 
 
+def test_text_leaves_the_callers_opts_untouched(capture_send):
+    """A numeric title is cast to a string; that must not rewrite the caller's dict."""
+    opts = {"title": 5}
+    sent = capture_send(lambda v: v.text("hi", opts=opts))
+    assert opts == {"title": 5}
+    assert sent["payload"]["opts"]["title"] == "5"
+
+
 def test_text_passes_an_unrecognized_opt_through(capture_send):
     """``_assert_opts`` type-checks the opts it knows; it does not gate keys."""
     sent = capture_send(lambda v: v.text("hi", opts={"not_an_opt": 1}))
@@ -132,6 +141,68 @@ def test_text_passes_an_unrecognized_opt_through(capture_send):
 def test_text_rejects_a_mistyped_known_opt(capture_send):
     with pytest.raises(AssertionError):
         capture_send(lambda v: v.text("hi", opts={"colormap": 7}))
+
+
+@pytest.mark.parametrize("wrap", [bytes, bytearray, memoryview])
+def test_text_decodes_utf8_buffers_to_a_string(capture_send, wrap):
+    """bytes, bytearray and memoryview all decode, none renders as its repr."""
+    sent = capture_send(lambda v: v.text(wrap("café".encode("utf-8"))))
+    assert block(sent) == {"content": "café", "type": "text"}
+
+
+def test_text_decodes_a_strided_byte_memoryview(capture_send):
+    """A non-contiguous one-dimensional byte view still decodes its content."""
+    view = memoryview(np.frombuffer(b"h.i.", dtype=np.uint8))[::2]
+    sent = capture_send(lambda v: v.text(view))
+    assert block(sent)["content"] == "hi"
+
+
+def test_text_decodes_a_memoryview_cast_to_bytes(capture_send):
+    view = memoryview(np.array([104, 105], dtype=np.uint8)).cast("B")
+    sent = capture_send(lambda v: v.text(view))
+    assert block(sent)["content"] == "hi"
+
+
+def test_text_decodes_a_memoryview_over_a_bytearray(capture_send):
+    sent = capture_send(lambda v: v.text(memoryview(bytearray(b"hi"))))
+    assert block(sent)["content"] == "hi"
+
+
+@pytest.mark.parametrize(
+    "make_view",
+    [
+        pytest.param(lambda: memoryview(np.arange(3)), id="int64"),
+        pytest.param(lambda: memoryview(np.array([1.5])), id="float64"),
+        pytest.param(lambda: memoryview(np.array([1, 2], dtype=np.int16)), id="int16"),
+        pytest.param(lambda: memoryview(np.zeros((2, 3), np.uint8)), id="two_d_bytes"),
+    ],
+)
+def test_text_rejects_a_memoryview_over_non_byte_data(offline_client, make_view):
+    """Decoding raw memory would print control characters, so it is refused."""
+    with pytest.raises(TypeError, match="memoryview"):
+        offline_client.text(make_view())
+
+
+def test_text_coerces_a_numpy_array_to_its_str_form(capture_send):
+    sent = capture_send(lambda v: v.text(np.array([1, 2, 3])))
+    assert block(sent)["content"] == "[1 2 3]"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        pytest.param(42, "42", id="int"),
+        pytest.param(3.5, "3.5", id="float"),
+        pytest.param(True, "True", id="bool"),
+        pytest.param(None, "None", id="none"),
+        pytest.param([1, 2, 3], "[1, 2, 3]", id="list"),
+    ],
+)
+def test_text_coerces_non_string_input_to_str(capture_send, value, expected):
+    """Values that happen to JSON-serialize still go through str() for a
+    stable content type on the wire."""
+    sent = capture_send(lambda v: v.text(value))
+    assert block(sent)["content"] == expected
 
 
 # ------------------------------------------------------------ properties ----
@@ -257,6 +328,15 @@ def test_table_rejects_rows_that_are_not_one_dimensional(capture_send):
     """Only 1-D array rows are unwrapped; a nested array is still an error."""
     with pytest.raises(AssertionError, match="1-D numpy array"):
         capture_send(lambda v: v.table([np.array([[1, 2]])], headers=["a", "b"]))
+
+
+def test_table_does_not_mutate_caller_opts(capture_send):
+    caller_opts = {"title": "leaderboard"}
+    sent = capture_send(
+        lambda v: v.table([[1, 2]], headers=["a", "b"], opts=caller_opts)
+    )
+    assert sent["payload"]["opts"]["editable"] is True
+    assert caller_opts == {"title": "leaderboard"}
 
 
 # ------------------------------------------------------------ html_table ----
@@ -393,6 +473,186 @@ def test_learning_curve_sends_one_named_update_per_metric(offline_client):
     assert all(m["win"] == "w1" for m in updates)
 
 
+@pytest.mark.parametrize("update", ["append", "replace"])
+def test_learning_curve_update_keeps_the_window_title_and_labels(
+    offline_client, update
+):
+    """The defaults are for new windows; an update must not rename the pane."""
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0], "b": [2.0]}, step=[2], win="w1", update=update
+        )
+
+    for msg in sends_to(send, "update"):
+        # Defaults may go in opts for an older server, but only as create-only
+        # keys, which a server drops when the window is already there.
+        defaults = {"title", "xlabel", "ylabel"} & set(msg["opts"])
+        assert defaults <= set(msg.get("opts_create", ()))
+        assert msg["layout"] == {}
+
+
+def test_learning_curve_append_to_a_missing_window_creates_it_with_defaults(
+    offline_client,
+):
+    exists = patch.object(offline_client, "win_exists", side_effect=[False, True])
+    with exists as win_exists:
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0], "b": [2.0]}, step=[1], win="w1", update="append"
+            )
+
+    # One check per metric, as line() does; learning_curve adds none.
+    assert win_exists.call_count == 2
+    (created,) = sends_to(send, "events")
+    assert created["win"] == "w1"
+    assert created["opts"]["title"] == "Learning Curve"
+    assert created["layout"]["xaxis"]["title"] == {"text": "step"}
+    assert created["layout"]["yaxis"]["title"] == {"text": "metric"}
+    (appended,) = sends_to(send, "update")
+    assert appended["name"] == "b"
+    assert "title" not in appended["opts"]
+
+
+def test_learning_curve_append_to_an_existing_window_sends_no_defaults(
+    offline_client,
+):
+    with patch.object(offline_client, "win_exists", return_value=True) as win_exists:
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append"
+            )
+
+    assert win_exists.call_count == 1
+    (msg,) = sends_to(send, "update")
+    assert not {"title", "xlabel", "ylabel", "_create_defaults"} & set(msg["opts"])
+    assert msg["layout"] == {}
+    # Used only if the window is closed before the append lands.
+    assert msg["opts_create"] == {
+        "title": "Learning Curve",
+        "xlabel": "step",
+        "ylabel": "metric",
+    }
+    assert msg["layout_create"]["title"] == {"text": "Learning Curve"}
+
+
+@pytest.mark.parametrize("exists", [None, True])
+def test_learning_curve_append_says_how_to_create_the_window(offline_client, exists):
+    """An unknown probe, or a window closed after it, can still be created."""
+    with patch.object(offline_client, "win_exists", return_value=exists):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append"
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["opts_create"]["title"] == "Learning Curve"
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "step"}
+    assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+    # Only a window known to exist keeps the defaults out of opts.
+    assert ("title" in msg["opts"]) == (exists is None)
+
+
+def test_line_append_after_an_unknown_probe_sends_layout_create(offline_client):
+    with patch.object(offline_client, "win_exists", return_value=None):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.line(
+                Y=[1.0], X=[1], win="w1", update="append", opts={"title": "t"}
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["layout_create"]["title"] == {"text": "t"}
+    assert "opts_create" not in msg
+
+
+def test_line_append_to_an_existing_window_is_unchanged(offline_client):
+    """Without learning-curve defaults, a confirmed append sends what dev did."""
+    with patch.object(offline_client, "win_exists", return_value=True):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.line(
+                Y=[1.0], X=[1], win="w1", update="append", opts={"title": "t"}
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert "layout_create" not in msg and "opts_create" not in msg
+
+
+def test_learning_curve_with_every_default_given_still_sends_its_layout(
+    offline_client,
+):
+    """Nothing to default, but the append may still have to create the window."""
+    opts = {"title": "Loss", "xlabel": "epoch", "ylabel": "loss"}
+    with patch.object(offline_client, "win_exists", return_value=True):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append", opts=opts
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert "opts_create" not in msg
+    assert msg["layout_create"]["title"] == {"text": "Loss"}
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "epoch"}
+
+
+def test_learning_curve_in_offline_mode_logs_the_defaults(tmp_path):
+    import visdom
+
+    log = tmp_path / "offline.log"
+    viz = visdom.Visdom(offline=True, log_to_filename=str(log))
+    with patch.object(viz, "win_exists") as win_exists:
+        viz.learning_curve({"a": [1.0]}, step=[1], win="w1")
+        viz.learning_curve({"a": [0.5]}, step=[2], win="w2", update="append")
+
+    win_exists.assert_not_called()
+    (_, created), (_, appended) = [
+        json.loads(line) for line in log.read_text().splitlines()
+    ]
+    assert created["opts"]["title"] == "Learning Curve"
+    assert created["layout"]["xaxis"]["title"] == {"text": "step"}
+    assert created["layout"]["yaxis"]["title"] == {"text": "metric"}
+    # Replaying the append to a missing window still builds the full layout.
+    assert appended["opts"]["title"] == "Learning Curve"
+    assert appended["opts_create"]["title"] == "Learning Curve"
+    assert appended["layout_create"]["title"] == {"text": "Learning Curve"}
+    assert appended["layout_create"]["xaxis"]["title"] == {"text": "step"}
+    assert appended["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
+def test_learning_curve_append_without_preflight_marks_its_defaults_create_only(
+    offline_client,
+):
+    """The server may create the window from this append; only then are they used.
+
+    They go in opts as well, so a server that doesn't read opts_create still
+    names the pane it creates.
+    """
+    offline_client.use_preflight_checks = False
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0]}, step=[1], win="w1", update="append", opts={"xlabel": "epoch"}
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert "_create_defaults" not in msg["opts"]
+    assert msg["opts"]["title"] == "Learning Curve"
+    assert msg["opts"]["xlabel"] == "epoch"
+    assert msg["opts"]["ylabel"] == "metric"
+    assert msg["opts_create"] == {"title": "Learning Curve", "ylabel": "metric"}
+    assert msg["layout"] == {}
+    assert msg["layout_create"]["title"] == {"text": "Learning Curve"}
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "epoch"}
+    assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
+def test_learning_curve_update_sends_opts_the_caller_passed(offline_client):
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0]}, step=[2], win="w1", update="append", opts={"title": "Loss"}
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["opts"]["title"] == "Loss"
+
+
 def test_learning_curve_remove_deletes_the_named_trace(offline_client):
     with patch.object(offline_client, "_send", return_value="w1") as send:
         offline_client.learning_curve({"a": [1.0]}, win="w1", update="remove")
@@ -441,6 +701,55 @@ def test_update_window_opts_sends_layout_without_content(capture_send):
     assert sent["payload"]["opts"]["title"] == "T"
     assert sent["payload"]["layout"]["title"] == {"text": "T"}
     assert sent["payload"]["layout"]["xaxis"]["title"] == {"text": "x"}
+
+
+def test_update_window_opts_sends_3d_axes_under_scene(capture_send):
+    """A 3D window keeps its axes in ``scene``, so they are sent there too."""
+    sent = capture_send(
+        lambda v: v.update_window_opts("w1", {"xtick": False, "zlabel": "depth"})
+    )
+    scene = sent["payload"]["layout"]["scene"]
+    assert scene["xaxis"]["showticklabels"] is False
+    assert scene["zaxis"]["title"] == {"text": "depth"}
+    assert "yaxis" not in scene
+
+
+def test_update_window_opts_omits_scene_without_axis_opts(capture_send):
+    """An empty scene would carry nothing, so none is sent."""
+    sent = capture_send(lambda v: v.update_window_opts("w1", {"title": "T"}))
+    assert "scene" not in sent["payload"]["layout"]
+
+
+def test_update_window_opts_accepts_a_zero_tick_step(capture_send):
+    """A zero step means automatic ticks, so it must not divide into nticks."""
+    opts = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 0}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["dtick"] == 0
+    assert layout["scene"]["xaxis"]["dtick"] == 0
+    assert "nticks" not in layout["scene"]["xaxis"]
+
+
+def test_update_window_opts_lets_layoutopts_remove_the_scene(capture_send):
+    opts = {"title": "T", "layoutopts": {"plotly": {"scene": None}}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"]["title"] == {"text": "T"}
+    assert "scene" not in sent["payload"]["layout"]
+
+
+def test_update_window_opts_accepts_date_bounds(capture_send):
+    """Date bounds are strings, so there is no span to divide into nticks."""
+    opts = {
+        "xtickmin": "2020-01-01",
+        "xtickmax": "2020-12-31",
+        "xtickstep": 86400000,
+    }
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    for axis in (layout["xaxis"], layout["scene"]["xaxis"]):
+        assert axis["range"] == ["2020-01-01", "2020-12-31"]
+        assert axis["dtick"] == 86400000
+        assert "nticks" not in axis
 
 
 def test_update_window_opts_routes_env(capture_send):
@@ -564,7 +873,14 @@ def test_register_embeddings_entity_selected_without_a_getter(offline_client):
 def test_register_embeddings_region_selected_reruns_tsne_on_the_subset(offline_client):
     offline_client.use_socket = True
     offline_client._register_embeddings(
-        FEATURES, LABELS, [], None, None, "w1", None, {}
+        FEATURES,
+        LABELS,
+        [{"group": group} for group in [0, 1, 0]],
+        None,
+        None,
+        "w1",
+        None,
+        {},
     )
     handler = offline_client.event_handlers[(None, "w1")][0]
 
@@ -709,6 +1025,24 @@ def test_get_env_list_reads_local_state_when_offline(offline_client):
     assert offline_client.get_env_list() == ["cached"]
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        False,
+        None,
+        "",
+        "<html>Login</html>",
+        json.dumps({"error": "failed"}),
+        json.dumps("main"),
+        json.dumps(["main", 123]),
+        json.dumps([None]),
+    ],
+)
+def test_get_env_list_returns_none_on_failed_or_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_list() is None
+
+
 def test_get_env_state_returns_the_parsed_env(offline_client):
     with replies(offline_client, json.dumps({"jsons": {"w1": {}}})):
         assert offline_client.get_env_state("e1") == {"jsons": {"w1": {}}}
@@ -720,9 +1054,104 @@ def test_get_env_state_returns_none_when_the_env_is_missing(offline_client, repl
         assert offline_client.get_env_state("ghost") is None
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        "",
+        "<html>Login</html>",
+        json.dumps(["main"]),
+        json.dumps(None),
+    ],
+)
+def test_get_env_state_returns_none_on_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_state("e1") is None
+
+
 def test_get_env_state_returns_none_when_offline(offline_client):
     offline_client.offline = True
     assert offline_client.get_env_state("e1") is None
+
+
+@pytest.mark.parametrize(
+    "reply, exc",
+    [
+        ("<html>Login</html>", json.JSONDecodeError),
+        (False, TypeError),
+        (json.dumps("main"), ValueError),
+    ],
+)
+def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
+    offline_client, reply, exc
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply):
+        with pytest.raises(exc):
+            offline_client.get_env_list()
+        with pytest.raises(exc):
+            offline_client.get_env_state("e1")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps({"error": "x"}),
+        json.dumps(["main", 123]),
+        json.dumps([None]),
+    ],
+)
+def test_get_env_list_raises_on_wrong_shape_when_raise_exceptions_is_true(
+    offline_client, reply
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply), pytest.raises(ValueError):
+        offline_client.get_env_list()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps(["main"]),
+        json.dumps(None),
+    ],
+)
+def test_get_env_state_raises_on_wrong_shape_when_raise_exceptions_is_true(
+    offline_client, reply
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply), pytest.raises(ValueError):
+        offline_client.get_env_state("e1")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(lambda c: c.get_env_list(), id="get_env_list"),
+        pytest.param(lambda c: c.get_env_state("e1"), id="get_env_state"),
+    ],
+)
+def test_env_queries_handle_json_recursion_error(offline_client, query):
+    with replies(offline_client, "{}"), patch(
+        "visdom.json.loads",
+        side_effect=RecursionError("maximum recursion depth exceeded"),
+    ):
+        assert query(offline_client) is None
+
+        offline_client.raise_exceptions = False
+        assert query(offline_client) is None
+
+        offline_client.raise_exceptions = True
+        with pytest.raises(RecursionError):
+            query(offline_client)
+
+
+def test_get_env_state_returns_none_for_missing_env_when_raise_exceptions_is_true(
+    offline_client,
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, json.dumps({"error": "no such env"})):
+        assert offline_client.get_env_state("ghost") is None
 
 
 def test_delete_envs_fans_out_one_call_per_env(offline_client):
@@ -737,10 +1166,29 @@ def test_delete_envs_rejects_a_non_list(offline_client, bad):
         offline_client.delete_envs(bad)
 
 
-def test_delete_envs_rejects_a_non_string_entry(offline_client):
-    with patch.object(offline_client, "delete_env"):
+@pytest.mark.parametrize("bad", [7, None, {}])
+@pytest.mark.parametrize("prefix", [["keep"], ["first", "second"]])
+def test_delete_envs_rejects_a_non_string_entry(offline_client, bad, prefix):
+    with patch.object(offline_client, "delete_env") as delete:
         with pytest.raises(TypeError):
-            offline_client.delete_envs(["ok", 7])
+            offline_client.delete_envs(prefix + [bad])
+        delete.assert_not_called()
+
+
+def test_delete_envs_uses_validated_ids_when_caller_mutates_list(offline_client):
+    ids = ["first", "second"]
+
+    def delete_and_mutate(env):
+        if env == "first":
+            ids[1] = None
+            ids.append("third")
+        return "ok"
+
+    with patch.object(
+        offline_client, "delete_env", side_effect=delete_and_mutate
+    ) as delete:
+        assert offline_client.delete_envs(ids) == ["ok", "ok"]
+    assert [call.args[0] for call in delete.call_args_list] == ["first", "second"]
 
 
 # -------------------------------------------------- experiment messages ----
@@ -804,6 +1252,194 @@ def test_experiment_methods_reject_malformed_input(offline_client, call):
         call(offline_client)
 
 
+def test_log_metrics_accepts_torch_tensors(offline_client):
+    """A loss tensor is what a PyTorch loop has at hand; send it as a number."""
+    torch = pytest.importorskip("torch")
+    weight = torch.ones(2, requires_grad=True)
+    loss = (weight * 0.25).sum()
+    with echoes(offline_client):
+        msg, _ = offline_client.log_metrics(
+            {
+                "loss": loss,
+                "correct": torch.tensor(7),
+                "lr": torch.tensor(0.5, dtype=torch.bfloat16),
+            },
+            step=torch.tensor(3),
+        )
+    assert msg["metrics"] == {"loss": 0.5, "correct": 7, "lr": 0.5}
+    assert type(msg["metrics"]["correct"]) is int
+    assert msg["step"] == 3 and type(msg["step"]) is int
+    json.dumps(msg)
+
+
+def test_log_metrics_accepts_numpy_values(offline_client):
+    with echoes(offline_client):
+        msg, _ = offline_client.log_metrics(
+            {"acc": np.array(0.75), "top1": np.array([0.5]), "n": np.int64(4)},
+            step=np.int64(2),
+        )
+    assert msg["metrics"] == {"acc": 0.75, "top1": 0.5, "n": 4}
+    assert msg["step"] == 2
+    json.dumps(msg)
+
+
+def test_log_metrics_sends_a_longdouble_as_a_float(offline_client):
+    """np.longdouble(...).item() is still a numpy scalar."""
+    with echoes(offline_client):
+        msg, _ = offline_client.log_metrics(
+            {"loss": np.longdouble(0.5), "acc": np.array([0.25], dtype=np.longdouble)}
+        )
+    assert msg["metrics"] == {"loss": 0.5, "acc": 0.25}
+    assert all(type(v) is float for v in msg["metrics"].values())
+    json.dumps(msg)
+
+
+@pytest.mark.parametrize(
+    "masked",
+    [
+        np.ma.masked_array([3.5], mask=[True]),
+        np.ma.masked_array(2.0, mask=True),
+        np.ma.masked,
+    ],
+    ids=["one_element", "zero_dim", "constant"],
+)
+def test_a_masked_value_is_sent_as_missing(offline_client, masked):
+    """Masking means no value; its hidden fill must not be logged."""
+    with echoes(offline_client):
+        msg, _ = offline_client.log_metrics({"loss": masked})
+        params, _ = offline_client.experiment(params={"lr": masked})
+    assert msg["metrics"] == {"loss": None}
+    assert params["params"] == {"lr": None}
+
+
+def test_an_unmasked_value_is_kept(offline_client):
+    with echoes(offline_client):
+        msg, _ = offline_client.log_metrics(
+            {"loss": np.ma.masked_array([3.5], mask=[False])}
+        )
+    assert msg["metrics"] == {"loss": 3.5}
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max <= np.finfo(np.float64).max,
+    reason="longdouble is no wider than float64 on this platform",
+)
+def test_a_longdouble_too_large_for_a_float_is_refused(offline_client):
+    """It would become inf and then be sent as null, losing the value."""
+    with pytest.raises(ValueError, match=r"'loss' is too large to send: 1e\+400$"):
+        offline_client.log_metrics({"loss": np.longdouble("1e400")})
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).tiny >= np.finfo(np.float64).tiny,
+    reason="longdouble is no wider than float64 on this platform",
+)
+@pytest.mark.parametrize("text", ["1e-400", "-1e-400"], ids=["positive", "negative"])
+def test_a_longdouble_too_small_for_a_float_is_refused(offline_client, text):
+    """It would become 0 and be sent as a different value."""
+    with pytest.raises(
+        ValueError, match="'loss' is too small to send: {}$".format(text)
+    ):
+        offline_client.log_metrics({"loss": np.longdouble(text)})
+
+
+def test_a_zero_or_tiny_longdouble_a_float_can_hold_is_sent(offline_client):
+    with echoes(offline_client):
+        msg, _ = offline_client.log_metrics(
+            {
+                "zero": np.longdouble(0),
+                "neg_zero": np.longdouble("-0.0"),
+                "tiny": np.longdouble("1e-310"),
+            }
+        )
+    assert msg["metrics"] == {"zero": 0.0, "neg_zero": 0.0, "tiny": 1e-310}
+    assert math.copysign(1, msg["metrics"]["neg_zero"]) == -1
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.complex128(1 + 2j),
+        np.array([1j]),
+        np.array(0j),
+        np.clongdouble(1j),
+        complex(1, 0),
+    ],
+    ids=["numpy", "one_element", "zero_dim", "clongdouble", "python"],
+)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda v, x: v.log_metrics({"loss": x}),
+        lambda v, x: v.log_metrics({"loss": 0.1}, step=x),
+        lambda v, x: v.experiment(params={"lr": x}),
+        lambda v, x: v.experiment(tags={"seed": x}),
+    ],
+    ids=["metric", "step", "param", "tag"],
+)
+def test_a_complex_value_is_refused_before_sending(offline_client, call, value):
+    """JSON has no complex numbers; say so instead of failing to encode."""
+    with replies(offline_client, "{}") as sent:
+        with pytest.raises(TypeError, match="must be a real number"):
+            call(offline_client, value)
+    sent.assert_not_called()
+
+
+def test_a_complex_tensor_is_refused(offline_client):
+    torch = pytest.importorskip("torch")
+    with pytest.raises(TypeError, match="metric 'loss' must be a real number"):
+        offline_client.log_metrics({"loss": torch.tensor(1 + 2j)})
+
+
+def test_an_infinite_longdouble_is_not_mistaken_for_an_overflow(offline_client):
+    with echoes(offline_client):
+        msg, _ = offline_client.log_metrics({"loss": np.longdouble("inf")})
+    assert msg["metrics"] == {"loss": float("inf")}
+
+
+def test_experiment_accepts_tensor_params(offline_client):
+    torch = pytest.importorskip("torch")
+    with echoes(offline_client):
+        msg, _ = offline_client.experiment(
+            params={"lr": torch.tensor(0.25), "seed": np.int64(1), "opt": "adam"}
+        )
+    assert msg["params"] == {"lr": 0.25, "seed": 1, "opt": "adam"}
+    json.dumps(msg)
+
+
+def test_experiment_accepts_tensor_and_numpy_tags(offline_client):
+    """Tags get the same scalar conversion as params."""
+    torch = pytest.importorskip("torch")
+    with echoes(offline_client):
+        msg, _ = offline_client.experiment(
+            tags={
+                "seed": torch.tensor(3),
+                "lr": np.float32(0.5),
+                "epochs": np.array(10),
+                "ds": "mnist",
+            }
+        )
+    assert msg["tags"] == {"seed": 3, "lr": 0.5, "epochs": 10, "ds": "mnist"}
+    assert type(msg["tags"]["seed"]) is int and type(msg["tags"]["lr"]) is float
+    json.dumps(msg)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda v: v.log_metrics({"loss": np.array([0.1, 0.2])}),
+        lambda v: v.log_metrics({"loss": 0.1}, step=np.arange(3)),
+        lambda v: v.experiment(params={"lr": np.zeros((2, 2))}),
+        lambda v: v.experiment(tags={"seed": np.arange(3)}),
+    ],
+    ids=["metric", "step", "param", "tag"],
+)
+def test_experiment_methods_reject_multi_value_arrays(offline_client, call):
+    """Several values are not one observation; say so instead of a JSON error."""
+    with pytest.raises(TypeError, match="must be a single value"):
+        call(offline_client)
+
+
 def test_experiment_decodes_a_json_reply(offline_client):
     with replies(offline_client, json.dumps({"name": "r1", "status": "running"})):
         assert offline_client.experiment(name="r1") == {
@@ -815,3 +1451,102 @@ def test_experiment_decodes_a_json_reply(offline_client):
 def test_experiment_passes_through_a_non_json_reply(offline_client):
     with replies(offline_client, "server exploded"):
         assert offline_client.experiment(name="r1") == "server exploded"
+
+
+@pytest.mark.parametrize(
+    "labels, groups",
+    [
+        ([1, 3, 1], [0, 1, 0]),
+        ([10**9, 1, 10**9], [1, 0, 1]),
+        ([2.5, -1.5, 2.5], [1, 0, 1]),
+        (["zebra", "ant", "zebra"], [1, 0, 1]),
+        ([1, 2, 1], [0, 1, 0]),
+        ([0, 0, 0], [0, 0, 0]),
+    ],
+)
+def test_embedding_lasso_preserves_original_groups(offline_client, labels, groups):
+    offline_client.use_socket = True
+    calls = []
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client,
+        "_send",
+        side_effect=lambda message, **kwargs: calls.append(message) or "w",
+    ):
+        offline_client.embeddings(FEATURES, labels, env="e")
+    original = calls[1]["data"][0]["content"]["data"]
+    assert [point["group"] for point in original] == groups
+    assert offline_client.win_data["w"]["points"] == original
+    handler = offline_client.event_handlers[("e", "w")][0]
+    for selection in ([2, 1], [1, 0]):
+        with patch("visdom.do_tsne", return_value=TSNE_XY[:2]) as tsne, patch.object(
+            offline_client, "_send"
+        ) as send, patch(
+            "visdom._normalize_labels", side_effect=AssertionError("mapping recomputed")
+        ):
+            handler(
+                {
+                    "target": "w",
+                    "event_type": "RegionSelected",
+                    "selectedIdxs": selection,
+                }
+            )
+        np.testing.assert_array_equal(tsne.call_args.args[0], FEATURES[selection])
+        selected = send.call_args.args[0]["data"]["points"]
+        assert [point["group"] for point in selected] == [
+            original[i]["group"] for i in selection
+        ]
+        assert [point["label"] for point in selected] == [labels[i] for i in selection]
+        assert [point["idx"] for point in selected] == selection
+        np.testing.assert_array_equal(
+            [point["position"] for point in selected], TSNE_XY[:2]
+        )
+
+
+@pytest.mark.parametrize(
+    "points", [[], None, [{"group": 9}], [{"group": 2}, {"group": 1}, {"group": 0}]]
+)
+def test_register_embeddings_lasso_groups_do_not_depend_on_points(
+    offline_client, points
+):
+    offline_client.use_socket = True
+    labels = ["zebra", "ant", "zebra"]
+    offline_client._register_embeddings(
+        FEATURES, labels, points, None, None, "w1", "e1", {}
+    )
+    assert offline_client.win_data["w1"]["points"] is points
+    handler = offline_client.event_handlers[("e1", "w1")][0]
+
+    for selection in ([2, 1], [1, 0]):
+        with patch("visdom.do_tsne", return_value=TSNE_XY[:2]) as tsne, patch.object(
+            offline_client, "_send"
+        ) as send, patch(
+            "visdom._normalize_labels", side_effect=AssertionError("mapping recomputed")
+        ):
+            handler(
+                {
+                    "target": "w1",
+                    "event_type": "RegionSelected",
+                    "selectedIdxs": selection,
+                }
+            )
+        np.testing.assert_array_equal(tsne.call_args.args[0], FEATURES[selection])
+        selected = send.call_args.args[0]["data"]["points"]
+        assert [point["group"] for point in selected] == [
+            [1, 0, 1][i] for i in selection
+        ]
+        assert [point["label"] for point in selected] == [labels[i] for i in selection]
+        assert [point["idx"] for point in selected] == selection
+
+
+@pytest.mark.parametrize(
+    "labels", [[1, 3, 1], [2.5, -1.5, 2.5], ["zebra", "ant", "zebra"]]
+)
+def test_embeddings_reuses_groups_when_registering_events(offline_client, labels):
+    from visdom import _normalize_labels
+
+    offline_client.use_socket = True
+    with patch("visdom._normalize_labels", wraps=_normalize_labels) as normalize, patch(
+        "visdom.do_tsne", return_value=TSNE_XY
+    ), patch.object(offline_client, "_send", return_value="w"):
+        offline_client.embeddings(FEATURES, labels, env="e")
+    normalize.assert_called_once_with(labels)
