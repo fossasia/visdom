@@ -60,6 +60,10 @@
   color: #6b6b6b;
 }
 
+.compare-modal-unavailable-group {
+  opacity: 0.92;
+}
+
 .compare-modal-empty {
   padding: 16px 8px;
   text-align: center;

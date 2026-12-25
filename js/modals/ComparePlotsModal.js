@@ -15,7 +15,9 @@ import ReactModal from 'react-modal';
 import ApiContext from '../api/ApiContext';
 import {
   getComparablePlots,
-  resolveSourceTrace,
+  getRawTraceName,
+  normalizeTraceName,
+  resolvePaneSource,
 } from '../panes/utils/comparePlots';
 import { MODAL_STYLE } from '../settings';
 
@@ -32,6 +34,7 @@ const COMPARE_MODAL_STYLE = {
 };
 
 const sourceKey = (win, traceIdx) => `${win}::${traceIdx}`;
+const unavailableKey = (idx) => `unavailable::${idx}`;
 
 function ComparePlotsModal({
   show,
@@ -48,26 +51,64 @@ function ComparePlotsModal({
   const [filterText, setFilterText] = useState('');
   const [selectedKeys, setSelectedKeys] = useState([]);
   const [submitError, setSubmitError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const plotGroups = useMemo(
     () => (show ? getComparablePlots(panes) : []),
     [show, panes]
   );
 
+  const unavailableSources = useMemo(() => {
+    if (!show || !editingPane || !Array.isArray(editingPane.sources)) {
+      return [];
+    }
+    const fallbackData = Array.isArray(editingPane.content?.data)
+      ? editingPane.content.data
+      : [];
+    const items = [];
+    editingPane.sources.forEach((src, idx) => {
+      if (!src || typeof src.win !== 'string') {
+        return;
+      }
+      const resolved = resolvePaneSource(panes, src);
+      if (!resolved.trace) {
+        const snapTrace = fallbackData[idx];
+        const trimmedName = normalizeTraceName(src.traceName);
+        const item = {
+          key: unavailableKey(idx),
+          win: src.win,
+          traceIdx: src.traceIdx,
+          label:
+            getRawTraceName(snapTrace) ||
+            trimmedName ||
+            `${src.win} (trace ${src.traceIdx})`,
+        };
+        if (trimmedName) {
+          item.traceName = trimmedName;
+        }
+        items.push(item);
+      }
+    });
+    return items;
+  }, [show, editingPane, panes]);
+
   useEffect(() => {
     if (!show) return;
     setFilterText('');
     setSubmitError('');
+    setSubmitting(false);
     if (editingPane) {
       setTitle(editingPane.title || '');
       const initial = Array.isArray(editingPane.sources)
         ? editingPane.sources
-            .map((src) => {
-              const srcData = panes?.[src.win]?.content?.data;
-              const resolved = resolveSourceTrace(srcData, src);
+            .map((src, idx) => {
+              if (!src || typeof src.win !== 'string') {
+                return null;
+              }
+              const resolved = resolvePaneSource(panes, src);
               return resolved.trace
                 ? sourceKey(src.win, resolved.resolvedIdx)
-                : sourceKey(src.win, src.traceIdx);
+                : unavailableKey(idx);
             })
             .filter(Boolean)
         : [];
@@ -98,8 +139,17 @@ function ComparePlotsModal({
       .filter(Boolean);
   }, [plotGroups, filterText]);
 
-  const toggleTrace = (win, traceIdx) => {
-    const key = sourceKey(win, traceIdx);
+  const filteredUnavailable = useMemo(() => {
+    const query = filterText.trim().toLowerCase();
+    if (!query) return unavailableSources;
+    return unavailableSources.filter(
+      (item) =>
+        item.label.toLowerCase().includes(query) ||
+        item.win.toLowerCase().includes(query)
+    );
+  }, [unavailableSources, filterText]);
+
+  const toggleKey = (key) => {
     setSubmitError('');
     setSelectedKeys((prev) =>
       prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
@@ -137,20 +187,27 @@ function ComparePlotsModal({
         }
       });
     });
+    unavailableSources.forEach((src) => {
+      if (selectedSet.has(src.key)) {
+        const item = { win: src.win, traceIdx: src.traceIdx };
+        if (src.traceName) {
+          item.traceName = src.traceName;
+        }
+        available.push(item);
+      }
+    });
     return available;
-  }, [plotGroups, selectedSet]);
+  }, [plotGroups, unavailableSources, selectedSet]);
 
   const exceedsLimit = orderedSelectedSources.length > MAX_COMPARE_SOURCES;
   const canSubmit =
-    canWrite && orderedSelectedSources.length >= 2 && !exceedsLimit;
+    canWrite &&
+    !submitting &&
+    orderedSelectedSources.length >= 2 &&
+    !exceedsLimit;
 
-  const handleConfirm = () => {
-    if (!canSubmit) return;
-    const sent = onSubmit({
-      win: editingPane ? editingPane.id : null,
-      title: title.trim() || null,
-      sources: orderedSelectedSources,
-    });
+  const finishSubmit = (sent) => {
+    setSubmitting(false);
     if (sent === false) {
       setSubmitError(
         'Failed to send compare request. Check your connection and try again.'
@@ -158,6 +215,22 @@ function ComparePlotsModal({
       return;
     }
     onModalClose();
+  };
+
+  const handleConfirm = () => {
+    if (!canSubmit) return;
+    setSubmitError('');
+    const sent = onSubmit({
+      win: editingPane ? editingPane.id : null,
+      title: title.trim() || null,
+      sources: orderedSelectedSources,
+    });
+    if (sent && typeof sent.then === 'function') {
+      setSubmitting(true);
+      sent.then(finishSubmit, () => finishSubmit(false));
+      return;
+    }
+    finishSubmit(sent);
   };
 
   const selectedCount = orderedSelectedSources.length;
@@ -211,50 +284,76 @@ function ComparePlotsModal({
       </div>
 
       <div className="compare-modal-list">
-        {filteredGroups.length === 0 ? (
+        {filteredGroups.length === 0 && filteredUnavailable.length === 0 ? (
           <div className="compare-modal-empty">
-            {plotGroups.length === 0
+            {plotGroups.length === 0 && unavailableSources.length === 0
               ? 'No plot panes with traces found in this environment.'
               : 'No plots match your filter.'}
           </div>
         ) : (
-          filteredGroups.map((group) => {
-            const allGroupSelected = group.traces.every((t) =>
-              selectedSet.has(sourceKey(t.win, t.traceIdx))
-            );
-            return (
-              <div key={group.win} className="compare-modal-group">
-                <div className="compare-modal-group-header">
-                  <span>{group.title}</span>
-                  {group.traces.length > 1 && (
-                    <button
-                      type="button"
-                      className="btn btn-link btn-xs"
-                      onClick={() => toggleGroup(group)}
-                    >
-                      {allGroupSelected ? 'Deselect all' : 'Select all'}
-                    </button>
-                  )}
+          <>
+            {filteredGroups.map((group) => {
+              const allGroupSelected = group.traces.every((t) =>
+                selectedSet.has(sourceKey(t.win, t.traceIdx))
+              );
+              return (
+                <div key={group.win} className="compare-modal-group">
+                  <div className="compare-modal-group-header">
+                    <span>{group.title}</span>
+                    {group.traces.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn btn-link btn-xs"
+                        onClick={() => toggleGroup(group)}
+                      >
+                        {allGroupSelected ? 'Deselect all' : 'Select all'}
+                      </button>
+                    )}
+                  </div>
+                  {group.traces.map((trace) => {
+                    const key = sourceKey(trace.win, trace.traceIdx);
+                    return (
+                      <label key={key} className="compare-modal-trace">
+                        <input
+                          type="checkbox"
+                          checked={selectedSet.has(key)}
+                          onChange={() => toggleKey(key)}
+                        />
+                        <span>{trace.name}</span>
+                        <span className="compare-modal-trace-type">
+                          ({trace.type})
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
-                {group.traces.map((trace) => {
-                  const key = sourceKey(trace.win, trace.traceIdx);
-                  return (
-                    <label key={key} className="compare-modal-trace">
-                      <input
-                        type="checkbox"
-                        checked={selectedSet.has(key)}
-                        onChange={() => toggleTrace(trace.win, trace.traceIdx)}
-                      />
-                      <span>{trace.name}</span>
-                      <span className="compare-modal-trace-type">
-                        ({trace.type})
-                      </span>
-                    </label>
-                  );
-                })}
+              );
+            })}
+            {filteredUnavailable.length > 0 && (
+              <div
+                className={
+                  'compare-modal-group compare-modal-unavailable-group'
+                }
+              >
+                <div className="compare-modal-group-header">
+                  <span>Saved Traces (Source Unavailable)</span>
+                </div>
+                {filteredUnavailable.map((src) => (
+                  <label key={src.key} className="compare-modal-trace">
+                    <input
+                      type="checkbox"
+                      checked={selectedSet.has(src.key)}
+                      onChange={() => toggleKey(src.key)}
+                    />
+                    <span>{src.label}</span>
+                    <span className="compare-modal-trace-type">
+                      (saved snapshot)
+                    </span>
+                  </label>
+                ))}
               </div>
-            );
-          })
+            )}
+          </>
         )}
       </div>
 

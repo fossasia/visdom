@@ -47,8 +47,8 @@ const ApiProvider = ({ children }) => {
     }
 
     try {
-      socket.send(msg);
-      return true;
+      const result = socket.send(msg);
+      return result && typeof result.then === 'function' ? result : true;
     } catch (e) {
       // WebSocket may be CLOSING or CLOSED state
       // eslint-disable-next-line no-console

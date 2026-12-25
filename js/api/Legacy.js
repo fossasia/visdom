@@ -79,19 +79,30 @@ class Poller {
   };
 
   send = (msg) => {
-    // Post a messge containing the desired command
-    postData(this.target, { message_type: 'send', sid: this.sid, message: msg })
-      .then((res) => res.json())
+    // Post a message containing the desired command and resolve delivery status
+    return postData(this.target, {
+      message_type: 'send',
+      sid: this.sid,
+      message: msg,
+    })
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return res.json();
+      })
       .then(
         (result) => {
-          if (!result.success) {
+          if (!result || !result.success) {
             this.close();
-          } else {
-            this.poll(); // Get a response right now if there is one
+            return false;
           }
+          this.poll(); // Get a response right now if there is one
+          return true;
         },
         () => {
           this.close();
+          return false;
         }
       );
   };

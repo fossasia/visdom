@@ -15,7 +15,7 @@ import json
 import jsonpatch
 import pytest
 
-from visdom.server.handlers.web_handlers import CloseHandler, UpdateHandler
+from visdom.server.handlers.web_handlers import CloseHandler, DataHandler, UpdateHandler
 from visdom.utils import server_utils
 from visdom.utils.server_utils import LazyEnvData, MAX_COMPARE_SOURCES
 
@@ -620,3 +620,262 @@ class TestComparePanePollingParity(VisdomHTTPTestCase):
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0]["win"], win_id)
         self.assertEqual(updates[0]["version"], 2)
+
+
+def test_update_compare_pane_retains_kept_snapshot_and_rejects_partial_resolution(env):
+    env.state["expt"]["jsons"]["w3"] = plot_pane(
+        "w3", "Metric 3", [{"type": "scatter", "name": "m3", "y": [5, 6]}], i=2
+    )
+    sub = open_sub(env)
+    sub.eid = "expt"
+
+    # Reject create when any of 3 requested sources cannot resolve.
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        sources=[
+            {"win": "w1", "traceIdx": 0},
+            {"win": "w2", "traceIdx": 0},
+            {"win": "missing", "traceIdx": 0},
+        ],
+    )
+    assert last(sub, "notification")["data"]["type"] == "warning"
+    assert not any(
+        p.get("type") == "compare_plot" for p in env.state["expt"]["jsons"].values()
+    )
+
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Three Sources",
+        sources=[
+            {"win": "w1", "traceIdx": 0, "traceName": "m1"},
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+            {"win": "w3", "traceIdx": 0, "traceName": "m3"},
+        ],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+
+    # Simulate w1 closed after comparison creation.
+    env.state["expt"]["jsons"].pop("w1")
+
+    # Renaming while keeping closed w1 retains w1's snapshot cleanly.
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=cmp_id,
+        title="Renamed Keeping Closed Snapshot",
+        sources=[
+            {"win": "w1", "traceIdx": 0, "traceName": "m1"},
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+            {"win": "w3", "traceIdx": 0, "traceName": "m3"},
+        ],
+    )
+    cmp_pane = env.state["expt"]["jsons"][cmp_id]
+    assert cmp_pane["title"] == "Renamed Keeping Closed Snapshot"
+    assert [s["win"] for s in cmp_pane["sources"]] == ["w1", "w2", "w3"]
+    assert cmp_pane["content"]["data"][0]["y"] == [1, 2]
+
+    # Requesting a non-existent trace that has no existing snapshot rejects update.
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=cmp_id,
+        title="Should Reject",
+        sources=[
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+            {"win": "w3", "traceIdx": 0, "traceName": "m3"},
+            {"win": "never_existed", "traceIdx": 0},
+        ],
+    )
+    assert last(sub, "notification")["data"]["type"] == "warning"
+    assert env.state["expt"]["jsons"][cmp_id]["title"] == (
+        "Renamed Keeping Closed Snapshot"
+    )
+
+    # Explicitly omitting closed w1 removes it as requested.
+    send(
+        sub,
+        cmd="update_compare_pane",
+        eid="expt",
+        win=cmp_id,
+        title="Explicitly Removed Closed Source",
+        sources=[
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+            {"win": "w3", "traceIdx": 0, "traceName": "m3"},
+        ],
+    )
+    assert [s["win"] for s in env.state["expt"]["jsons"][cmp_id]["sources"]] == [
+        "w2",
+        "w3",
+    ]
+
+
+def test_create_compare_pane_accepts_float_trace_name_from_browser(env):
+    env.state["expt"]["jsons"]["w_num"] = plot_pane(
+        "w_num", "Numeric", [{"type": "scatter", "name": 1.0, "y": [10, 20]}]
+    )
+    sub = open_sub(env)
+    sub.eid = "expt"
+
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Float Name",
+        sources=[
+            {"win": "w_num", "traceIdx": 0, "traceName": "1"},
+            {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+        ],
+    )
+
+    cmp_pane = next(
+        p
+        for p in env.state["expt"]["jsons"].values()
+        if p.get("type") == "compare_plot"
+    )
+    assert cmp_pane["sources"] == [
+        {"win": "w_num", "traceIdx": 0, "traceName": "1"},
+        {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+    ]
+    assert [t["name"] for t in cmp_pane["content"]["data"]] == ["Numeric (1)", "m2"]
+
+
+def test_close_all_and_undo_preserves_refreshed_compare_snapshot(env, inline_executor):
+    sub = open_sub(env)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="All Closed",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+    before_msgs = len(sent(sub))
+
+    # Append via state (simulating /update, which does not eagerly refresh cmp_pane).
+    env.state["expt"]["jsons"]["w1"]["content"]["data"][0]["y"].append(77)
+
+    # Close all panes: closing comparison refreshes its snapshot without window_update.
+    asyncio.run(CloseHandler.wrap_func(sub, {"eid": "expt", "win": None}))
+    assert env.state["expt"]["jsons"] == {}
+    close_phase_msgs = sent(sub)[before_msgs:]
+    assert not any(m.get("command") == "window_update" for m in close_phase_msgs)
+
+    # Undo restores the comparison first while sources remain closed.
+    send(sub, cmd="undo", eid="expt")
+    restored = env.state["expt"]["jsons"][cmp_id]
+    assert restored["type"] == "compare_plot"
+    assert restored["content"]["data"][0]["y"] == [1, 2, 77]
+
+
+@pytest.mark.parametrize("exc_cls", [RuntimeError, asyncio.CancelledError])
+def test_failed_undo_write_rolls_back_compare_versions_on_close(
+    env, monkeypatch, exc_cls
+):
+    sub = open_sub(env)
+    sub.eid = "expt"
+    send(
+        sub,
+        cmd="create_compare_pane",
+        eid="expt",
+        title="Rollback Check",
+        sources=[{"win": "w1", "traceIdx": 0}, {"win": "w2", "traceIdx": 0}],
+    )
+    cmp_id = next(
+        wid
+        for wid, p in env.state["expt"]["jsons"].items()
+        if p.get("type") == "compare_plot"
+    )
+    cmp_pane = env.state["expt"]["jsons"][cmp_id]
+    orig_cid = cmp_pane["contentID"]
+    orig_content = copy.deepcopy(cmp_pane["content"])
+
+    # Mutate w1 so closing w1 triggers a snapshot refresh.
+    env.state["expt"]["jsons"]["w1"]["content"]["data"][0]["y"].append(55)
+
+    async def fail_many(*_args, **_kwargs):
+        raise exc_cls("undo write failed")
+
+    async def fail_one(*_args, **_kwargs):
+        raise exc_cls("undo write failed")
+
+    monkeypatch.setattr(
+        "visdom.server.handlers.web_handlers.push_deleted_many_off_loop", fail_many
+    )
+    monkeypatch.setattr(
+        "visdom.server.handlers.web_handlers.forget_closed_panes",
+        lambda *_a, **_kw: None,
+    )
+    with pytest.raises(exc_cls):
+        asyncio.run(CloseHandler.wrap_func(sub, {"eid": "expt", "win": "w1"}))
+    assert "w1" in env.state["expt"]["jsons"]
+    assert cmp_pane["version"] == 1
+    assert cmp_pane["contentID"] == orig_cid
+    assert cmp_pane["content"] == orig_content
+
+    monkeypatch.setattr(
+        "visdom.server.handlers.socket_handlers.push_deleted_off_loop", fail_one
+    )
+    monkeypatch.setattr(
+        "visdom.server.handlers.socket_handlers.forget_closed_panes",
+        lambda *_a, **_kw: None,
+    )
+    with pytest.raises(exc_cls):
+        send(sub, cmd="close", eid="expt", data="w1")
+    assert "w1" in env.state["expt"]["jsons"]
+    assert cmp_pane["version"] == 1
+    assert cmp_pane["contentID"] == orig_cid
+    assert cmp_pane["content"] == orig_content
+
+
+def test_malformed_compare_sources_do_not_break_data_load_or_shutdown(
+    app_factory, inline_executor
+):
+    app = app_factory()
+    sub = open_sub(app)
+    payload = {
+        "w1": plot_pane("w1", "M1", [{"type": "scatter", "name": "m1", "y": [1, 2]}]),
+        "w2": plot_pane("w2", "M2", [{"type": "scatter", "name": "m2", "y": [3, 4]}]),
+        "cmp_bad": {
+            "id": "cmp_bad",
+            "type": "compare_plot",
+            "title": "Malformed",
+            "sources": [{}],
+            "content": {"data": [], "layout": {}},
+        },
+        "cmp_ok": {
+            "id": "cmp_ok",
+            "type": "compare_plot",
+            "title": "Valid",
+            "sources": [
+                {"win": "w1", "traceIdx": 0, "traceName": "m1"},
+                {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+            ],
+            "content": {
+                "data": [
+                    {"type": "scatter", "name": "m1", "y": [1]},
+                    {"type": "scatter", "name": "m2", "y": [3]},
+                ],
+                "layout": {"title": {"text": "Valid"}, "showlegend": True},
+            },
+        },
+    }
+    DataHandler.wrap_func(
+        sub, {"eid": "expt", "win": None, "data": json.dumps(payload)}
+    )
+    assert app.state["expt"]["jsons"]["cmp_ok"]["content"]["data"][0]["y"] == [1, 2]
+    app.shutdown_storage()

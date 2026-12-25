@@ -20,6 +20,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import errno
 import time
@@ -1070,13 +1071,67 @@ class CompareLimitError(ValueError):
     """Raised when a compare_plot exceeds source count or serialized size limits."""
 
 
+def _js_number_str(val):
+    """Format an int/float identically to JavaScript ``String(Number(val))``."""
+    try:
+        x = float(val)
+    except OverflowError:
+        return "-Infinity" if val < 0 else "Infinity"
+    if math.isnan(x) or math.isinf(x):
+        # NanSafeEncoder serializes non-finite floats to null, which the browser
+        # normalizes to an empty trace name.
+        return ""
+    if x == 0.0:
+        return "0"
+    sign = "-" if x < 0 else ""
+    s = repr(abs(x))
+    if "e" in s:
+        mant, exp_s = s.split("e")
+        exp = int(exp_s)
+    else:
+        mant = s
+        exp = 0
+    if "." in mant:
+        int_p, frac_p = mant.split(".")
+        digits = (int_p + frac_p).lstrip("0")
+        if int_p != "0":
+            n = len(int_p) + exp
+        else:
+            leading_zeros = len(frac_p) - len(frac_p.lstrip("0"))
+            n = -leading_zeros + exp
+        digits = digits.rstrip("0")
+    else:
+        digits = mant.lstrip("0").rstrip("0")
+        n = len(mant) + exp
+    k = len(digits)
+    if k <= n <= 21:
+        return sign + digits + "0" * (n - k)
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + "0" * (-n) + digits
+    exp_sign = "+" if (n - 1) >= 0 else "-"
+    if k == 1:
+        return f"{sign}{digits}e{exp_sign}{abs(n - 1)}"
+    return f"{sign}{digits[0]}.{digits[1:]}e{exp_sign}{abs(n - 1)}"
+
+
+def _stringify_trace_name(raw):
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    if isinstance(raw, (int, float)):
+        return _js_number_str(raw)
+    return str(raw).strip()
+
+
 def _normalized_trace_name(trace):
     if not isinstance(trace, Mapping):
         return ""
-    raw = trace.get("name")
-    if isinstance(raw, str):
-        return raw.strip()
-    return "" if raw is None else str(raw).strip()
+    return _stringify_trace_name(trace.get("name"))
 
 
 def _resolve_source_trace(src_data, trace_idx, trace_name=None):
@@ -1104,6 +1159,26 @@ def _resolve_source_trace(src_data, trace_idx, trace_name=None):
     return None, trace_idx
 
 
+def _parse_compare_source_item(item):
+    """Validate one ``{win, traceIdx, traceName?}`` entry or return ``None``."""
+    if not isinstance(item, Mapping):
+        return None
+    win = item.get("win")
+    trace_idx = item.get("traceIdx")
+    trace_name = item.get("traceName")
+    if not isinstance(win, str) or not win.strip():
+        return None
+    if not isinstance(trace_idx, int) or isinstance(trace_idx, bool) or trace_idx < 0:
+        return None
+    if trace_name is not None and not isinstance(trace_name, str):
+        return None
+    entry = {"win": win, "traceIdx": trace_idx}
+    norm_name = trace_name.strip() if isinstance(trace_name, str) else ""
+    if norm_name:
+        entry["traceName"] = norm_name
+    return entry
+
+
 def parse_compare_sources(raw_sources, exclude_win=None):
     """Validate and deduplicate ``[{win, traceIdx, traceName?}, ...]`` compare sources."""
     if not isinstance(raw_sources, Sequence) or isinstance(
@@ -1113,29 +1188,20 @@ def parse_compare_sources(raw_sources, exclude_win=None):
     normalized = []
     seen = set()
     for item in raw_sources:
-        if not isinstance(item, Mapping):
+        entry = _parse_compare_source_item(item)
+        if entry is None:
             return None
-        win = item.get("win")
-        trace_idx = item.get("traceIdx")
-        trace_name = item.get("traceName")
-        if not isinstance(win, str) or not win.strip():
-            return None
-        if (
-            not isinstance(trace_idx, int)
-            or isinstance(trace_idx, bool)
-            or trace_idx < 0
-        ):
-            return None
-        if trace_name is not None and not isinstance(trace_name, str):
-            return None
+        win = entry["win"]
         if exclude_win is not None and win == exclude_win:
             continue
-        key = (win, trace_idx)
+        norm_name = entry.get("traceName", "")
+        key = (
+            (win, entry["traceIdx"], norm_name)
+            if norm_name
+            else (win, entry["traceIdx"])
+        )
         if key not in seen:
             seen.add(key)
-            entry = {"win": win, "traceIdx": trace_idx}
-            if isinstance(trace_name, str) and trace_name.strip():
-                entry["traceName"] = trace_name.strip()
             normalized.append(entry)
     if len(normalized) > MAX_COMPARE_SOURCES:
         raise CompareLimitError(
@@ -1146,21 +1212,39 @@ def parse_compare_sources(raw_sources, exclude_win=None):
 
 def _format_compare_trace_name(pane_label, raw_name, trace_idx, duplicate_names):
     """Return a legend name that disambiguates numeric or colliding trace names."""
-    name_str = (
-        raw_name
-        if isinstance(raw_name, str)
-        else ("" if raw_name is None else str(raw_name))
-    )
-    trimmed = name_str.strip()
+    trimmed = _stringify_trace_name(raw_name)
     if not trimmed:
         return (
             f"{pane_label} (trace {trace_idx})" if pane_label else f"trace {trace_idx}"
         )
-    if trimmed.isdigit():
+    if trimmed.isascii() and trimmed.isdigit():
         return f"{pane_label} ({trimmed})" if pane_label else trimmed
     if trimmed in duplicate_names and pane_label:
         return f"{pane_label}: {trimmed}"
     return trimmed
+
+
+def find_existing_compare_snapshot_trace(old_sources, old_data, src):
+    """Return the existing snapshot trace matching ``src`` if present."""
+    if not (isinstance(old_sources, list) and isinstance(old_data, list)):
+        return None
+    win = src.get("win")
+    trace_idx = src.get("traceIdx")
+    target_name = src.get("traceName")
+    norm_name = target_name.strip() if isinstance(target_name, str) else ""
+    for idx, old_src in enumerate(old_sources):
+        if idx >= len(old_data) or not isinstance(old_src, Mapping):
+            continue
+        if old_src.get("win") != win:
+            continue
+        old_name = old_src.get("traceName")
+        norm_old = old_name.strip() if isinstance(old_name, str) else ""
+        if norm_name and norm_old:
+            if norm_name == norm_old:
+                return old_data[idx]
+        elif old_src.get("traceIdx") == trace_idx and not (norm_name or norm_old):
+            return old_data[idx]
+    return None
 
 
 _DEFAULT_MAX_BYTES = object()
@@ -1215,11 +1299,21 @@ def build_compare_plot_content(
     if not entries:
         return None, [], ""
 
+    win_raw_titles = {}
+    for win, _idx, _tname, raw_title, _trace, from_snapshot in entries:
+        if not from_snapshot and win not in win_raw_titles:
+            win_raw_titles[win] = raw_title
+    title_counts = {}
+    for raw_title in win_raw_titles.values():
+        title_counts[raw_title] = title_counts.get(raw_title, 0) + 1
+
     name_counts = {}
-    for _win, _idx, _tname, _label, trace, from_snapshot in entries:
-        if from_snapshot:
-            continue
-        trimmed = _normalized_trace_name(trace)
+    for _win, _idx, orig_name, _label, trace, from_snapshot in entries:
+        trimmed = (
+            orig_name.strip()
+            if from_snapshot and isinstance(orig_name, str)
+            else (_normalized_trace_name(trace) if not from_snapshot else "")
+        )
         if trimmed:
             name_counts[trimmed] = name_counts.get(trimmed, 0) + 1
     duplicate_names = {name for name, count in name_counts.items() if count > 1}
@@ -1228,7 +1322,12 @@ def build_compare_plot_content(
     resolved_sources = []
     unique_labels = []
     seen_labels = set()
-    for win, resolved_idx, orig_name, pane_label, trace, from_snapshot in entries:
+    for win, resolved_idx, orig_name, raw_title, trace, from_snapshot in entries:
+        pane_label = (
+            f"{raw_title} [{win}]"
+            if not from_snapshot and title_counts.get(raw_title, 0) > 1
+            else raw_title
+        )
         trace_copy = copy_json_data(dict(trace))
         # Plot all compared traces on the shared compare axes.
         trace_copy.pop("xaxis", None)
@@ -1277,22 +1376,46 @@ def build_compare_plot_content(
     return {"data": merged_traces, "layout": layout}, resolved_sources, resolved_title
 
 
-def refresh_compare_panes_in_env(env_jsons, target_wins=None, bump_version=True):
-    """Synchronize persisted ``compare_plot`` snapshots with current source plots."""
+_COMPARE_SNAPSHOT_FIELDS = ("title", "sources", "content", "version", "contentID")
+_MISSING = object()
+
+
+def _build_compare_update_patch(cmp_pane):
+    return [
+        {"op": "add", "path": "/title", "value": cmp_pane["title"]},
+        {"op": "add", "path": "/sources", "value": cmp_pane["sources"]},
+        {"op": "add", "path": "/content", "value": cmp_pane["content"]},
+        {"op": "add", "path": "/contentID", "value": cmp_pane["contentID"]},
+        {"op": "add", "path": "/version", "value": cmp_pane["version"]},
+    ]
+
+
+def _iter_compare_refresh_candidates(env_jsons, target_wins=None):
     if not isinstance(env_jsons, dict):
-        return []
-    refreshed = []
+        return
     for cmp_id, cmp_pane in list(env_jsons.items()):
         if not isinstance(cmp_pane, dict) or cmp_pane.get("type") != "compare_plot":
             continue
-        if target_wins is not None and cmp_id in target_wins:
-            continue
         sources = cmp_pane.get("sources")
-        if not isinstance(sources, list) or not sources:
+        if sources is None:
             continue
-        if target_wins is not None and not any(
-            isinstance(src, Mapping) and src.get("win") in target_wins
-            for src in sources
+        if not isinstance(sources, list):
+            logging.warning(
+                f"refresh_compare_panes_in_env: skipping {cmp_id!r} with malformed sources"
+            )
+            continue
+        if not sources:
+            continue
+        if any(_parse_compare_source_item(src) is None for src in sources):
+            logging.warning(
+                f"refresh_compare_panes_in_env: skipping {cmp_id!r} with malformed sources"
+            )
+            continue
+        is_target = target_wins is not None and cmp_id in target_wins
+        if (
+            target_wins is not None
+            and not is_target
+            and not any(src["win"] in target_wins for src in sources)
         ):
             continue
         old_content = cmp_pane.get("content")
@@ -1315,21 +1438,110 @@ def refresh_compare_panes_in_env(env_jsons, target_wins=None, bump_version=True)
             continue
         if content.get("data") == old_data and resolved_sources == sources:
             continue
+        yield cmp_id, cmp_pane, is_target, content, resolved_sources, resolved_title
+
+
+def refresh_compare_panes_in_env(env_jsons, target_wins=None, bump_version=True):
+    """Synchronize persisted ``compare_plot`` snapshots with current source plots."""
+    refreshed = []
+    for (
+        cmp_id,
+        cmp_pane,
+        is_closing,
+        content,
+        resolved_sources,
+        resolved_title,
+    ) in _iter_compare_refresh_candidates(env_jsons, target_wins=target_wins):
         cmp_pane["title"] = resolved_title
         cmp_pane["sources"] = resolved_sources
         cmp_pane["content"] = content
         if bump_version:
-            cmp_pane["version"] = cmp_pane.get("version", 1) + 1
             cmp_pane["contentID"] = get_rand_id()
-            patch = [
-                {"op": "add", "path": "/title", "value": cmp_pane["title"]},
-                {"op": "add", "path": "/sources", "value": cmp_pane["sources"]},
-                {"op": "add", "path": "/content", "value": cmp_pane["content"]},
-                {"op": "add", "path": "/contentID", "value": cmp_pane["contentID"]},
-                {"op": "add", "path": "/version", "value": cmp_pane["version"]},
-            ]
-            refreshed.append((cmp_id, cmp_pane["version"], patch))
+            if not is_closing:
+                cmp_pane["version"] = cmp_pane.get("version", 1) + 1
+                refreshed.append(
+                    (cmp_id, cmp_pane["version"], _build_compare_update_patch(cmp_pane))
+                )
     return refreshed
+
+
+def prepare_compare_panes_for_close(env_jsons, closing_wins):
+    """Refresh affected compare snapshots before closing panes are popped.
+
+    Closing compare panes update their snapshot (and ``contentID``) for undo
+    without queuing a ``window_update``. Surviving compare panes defer their
+    ``version`` and ``contentID`` bumps until the undo write succeeds.
+    """
+    pending = []
+    for (
+        cmp_id,
+        cmp_pane,
+        is_closing,
+        content,
+        resolved_sources,
+        resolved_title,
+    ) in _iter_compare_refresh_candidates(env_jsons, target_wins=closing_wins):
+        prev = {
+            field: cmp_pane.get(field, _MISSING) for field in _COMPARE_SNAPSHOT_FIELDS
+        }
+        expected_version = cmp_pane.get("version", 1)
+        cmp_pane["title"] = resolved_title
+        cmp_pane["sources"] = resolved_sources
+        cmp_pane["content"] = content
+        if is_closing:
+            cmp_pane["contentID"] = get_rand_id()
+        pending.append((cmp_id, cmp_pane, prev, expected_version, is_closing))
+    return pending
+
+
+def publish_compare_close_refreshes(handler, eid, env, pending):
+    """Bump versions and broadcast ``window_update`` for surviving compare panes."""
+    jsons = env.get("jsons") if isinstance(env, Mapping) else None
+    if not isinstance(jsons, dict):
+        return
+    for cmp_id, cmp_pane, _prev, expected_version, is_closing in pending:
+        if is_closing:
+            continue
+        if (
+            jsons.get(cmp_id) is not cmp_pane
+            or cmp_pane.get("version", 1) != expected_version
+        ):
+            continue
+        cmp_pane["version"] = expected_version + 1
+        cmp_pane["contentID"] = get_rand_id()
+        handler.mark_dirty(eid)
+        broadcast(
+            handler,
+            json.dumps(
+                {
+                    "command": "window_update",
+                    "win": cmp_id,
+                    "eid": eid,
+                    "content": _build_compare_update_patch(cmp_pane),
+                    "version": cmp_pane["version"],
+                },
+                cls=NanSafeEncoder,
+            ),
+            eid,
+        )
+
+
+def rollback_compare_close_refreshes(env, pending):
+    """Restore pre-close compare pane fields after an aborted undo write."""
+    jsons = env.get("jsons") if isinstance(env, Mapping) else None
+    if not isinstance(jsons, dict):
+        return
+    for cmp_id, cmp_pane, prev, expected_version, _is_closing in pending:
+        if (
+            jsons.get(cmp_id) is not cmp_pane
+            or cmp_pane.get("version", 1) != expected_version
+        ):
+            continue
+        for field, value in prev.items():
+            if value is _MISSING:
+                cmp_pane.pop(field, None)
+            else:
+                cmp_pane[field] = value
 
 
 def refresh_compare_panes_in_state(state):
@@ -1524,6 +1736,17 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     win_copy["content"].get("layout"), dict
                 ):
                     win_copy["content"]["layout"]["title"] = {"text": label}
+                if win_copy.get("type") == "compare_plot" and isinstance(
+                    win_copy.get("sources"), list
+                ):
+                    win_copy["sources"] = [
+                        (
+                            {**src, "win": "{}_env_{}".format(eid, src["win"])}
+                            if isinstance(src, dict) and isinstance(src.get("win"), str)
+                            else src
+                        )
+                        for src in win_copy["sources"]
+                    ]
                 win_copy["has_compare"] = True
                 res["jsons"][new_wid] = win_copy
 

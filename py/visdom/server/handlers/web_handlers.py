@@ -58,7 +58,10 @@ from visdom.utils.server_utils import (
     compare_envs,
     load_env,
     broadcast,
+    prepare_compare_panes_for_close,
+    publish_compare_close_refreshes,
     refresh_compare_panes_in_env,
+    rollback_compare_close_refreshes,
     update_window,
     hash_password_off_loop,
     push_deleted_many_off_loop,
@@ -1019,8 +1022,8 @@ class CloseHandler(BaseHandler):
         env = handler.state[eid]
         keys = list(env["jsons"].keys()) if win is None else [win]
         closing_wins = {k for k in keys if k in env["jsons"]}
-        refreshed_compares = (
-            refresh_compare_panes_in_env(env["jsons"], target_wins=closing_wins)
+        pending_compares = (
+            prepare_compare_panes_for_close(env["jsons"], closing_wins)
             if closing_wins
             else []
         )
@@ -1060,6 +1063,7 @@ class CloseHandler(BaseHandler):
                         if env["jsons"].setdefault(key, p_data) is p_data:
                             restored.append((key, p_data))
                     handler.mark_dirty(eid)
+                    rollback_compare_close_refreshes(env, pending_compares)
                 if restored:
                     # Cancelling the future above does not stop the worker: the
                     # push can still be queued, or running, and land after this
@@ -1079,21 +1083,7 @@ class CloseHandler(BaseHandler):
                 # just written, so there is nothing left to announce.
                 return
 
-        for cmp_id, cmp_version, cmp_patch in refreshed_compares:
-            broadcast(
-                handler,
-                json.dumps(
-                    {
-                        "command": "window_update",
-                        "win": cmp_id,
-                        "eid": eid,
-                        "content": cmp_patch,
-                        "version": cmp_version,
-                    },
-                    cls=NanSafeEncoder,
-                ),
-                eid,
-            )
+        publish_compare_close_refreshes(handler, eid, env, pending_compares)
 
         for key, _p_data in closed:
             if key in env["jsons"]:

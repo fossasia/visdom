@@ -71,7 +71,26 @@ viz.line(
     X=np.array([0.0, 1.0]),
     Y=np.array([5.0, 6.0]),
     win='single',
-    opts=dict(title='Single', legend=['target']),
+    opts=dict(title='Single', legend=[1.0]),
+)
+viz.save([env])
+`;
+
+const setupCollidingTitlesScript = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([1.0, 2.0]),
+    win='dup1',
+    opts=dict(title='Loss', legend=['train'], linecolor=np.array([[255, 0, 0]])),
+)
+viz.line(
+    X=np.array([0.0, 1.0]),
+    Y=np.array([3.0, 4.0]),
+    win='dup2',
+    opts=dict(title='Loss', legend=['train'], linecolor=np.array([[0, 0, 255]])),
 )
 viz.save([env])
 `;
@@ -234,7 +253,43 @@ test.describe('In-Env Plot Comparison Pane', () => {
         })
         .toEqual({ names: ['train_loss', 'val_acc'], lengths: [4, 3] });
 
-      // Edit compared plots from the pane title bar
+      // Editing after closing Metric 1 keeps unavailable snapshot visible and checked
+      await page
+        .locator('.window-compare_plot button[title="edit compared plots"]')
+        .click();
+      await expect(modal).toBeVisible();
+      const unavailableGroup = modal.locator(
+        '.compare-modal-unavailable-group'
+      );
+      await expect(unavailableGroup).toContainText('train_loss');
+      await expect(
+        unavailableGroup.locator('input[type="checkbox"]')
+      ).toBeChecked();
+      await modal
+        .locator('input[aria-label="Compare plot title"]')
+        .fill('With Closed Snapshot');
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'lr' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal.locator('button', { hasText: 'Update Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              lengths: (el.data || []).map((t) => (t.y || []).length),
+            }));
+        })
+        .toEqual({
+          names: ['val_acc', 'lr', 'train_loss'],
+          lengths: [3, 2, 4],
+        });
+
+      // Explicitly unchecking the unavailable snapshot removes it
       await page
         .locator('.window-compare_plot button[title="edit compared plots"]')
         .click();
@@ -243,9 +298,8 @@ test.describe('In-Env Plot Comparison Pane', () => {
         .locator('input[aria-label="Compare plot title"]')
         .fill('Acc vs LR');
       await modal
-        .locator('.compare-modal-trace', { hasText: 'lr' })
-        .locator('input[type="checkbox"]')
-        .check();
+        .locator('.compare-modal-unavailable-group input[type="checkbox"]')
+        .uncheck();
       await modal.locator('button', { hasText: 'Update Compare Pane' }).click();
       await expect(modal).toHaveCount(0);
 
@@ -308,7 +362,7 @@ test.describe('In-Env Plot Comparison Pane', () => {
         .locator('input[type="checkbox"]')
         .check();
       await modal
-        .locator('.compare-modal-trace', { hasText: 'target' })
+        .locator('.compare-modal-group', { hasText: 'Single' })
         .locator('input[type="checkbox"]')
         .check();
       await modal.locator('button', { hasText: 'Create Compare Pane' }).click();
@@ -320,10 +374,19 @@ test.describe('In-Env Plot Comparison Pane', () => {
             .locator('.window-compare_plot .plotly-graph-div')
             .evaluate((el) => (el.data || []).map((t) => t.name));
         })
-        .toEqual(['keep_me', 'target']);
+        .toEqual(['keep_me', 'Single (1)']);
 
       // Remove drop_me so keep_me shifts from index 1 to index 0.
       runPython(deleteFirstTraceScript, [env]);
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-plot')
+            .filter({ has: page.locator('.bar', { hasText: 'Multi' }) })
+            .locator('.plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['keep_me']);
       await expect
         .poll(async () => {
           return await page
@@ -333,7 +396,75 @@ test.describe('In-Env Plot Comparison Pane', () => {
               y0: el.data?.[0]?.y,
             }));
         })
-        .toEqual({ names: ['keep_me', 'target'], y0: [10, 20] });
+        .toEqual({ names: ['keep_me', 'Single (1)'], y0: [10, 20] });
+    } finally {
+      runPython(cleanupEnvScript, [env]);
+    }
+  });
+
+  test('does not preselect shifted trace when named trace is removed before editing', async ({
+    page,
+  }) => {
+    const env = newEnv();
+    runPython(setupReorderScript, [env]);
+
+    try {
+      await page.goto(`/env/${env}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.layout .window')).toHaveCount(2);
+
+      await page.locator(compareBtnSelector).click();
+      const modal = page.locator(modalSelector);
+      await modal
+        .locator('.compare-modal-trace', { hasText: 'drop_me' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal
+        .locator('.compare-modal-group', { hasText: 'Single' })
+        .locator('input[type="checkbox"]')
+        .check();
+      await modal.locator('button', { hasText: 'Create Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      runPython(deleteFirstTraceScript, [env]);
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-plot')
+            .filter({ has: page.locator('.bar', { hasText: 'Multi' }) })
+            .locator('.plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['keep_me']);
+      await expect
+        .poll(async () => {
+          return await page
+            .locator('.window-compare_plot .plotly-graph-div')
+            .evaluate((el) => ({
+              names: (el.data || []).map((t) => t.name),
+              y0: el.data?.[0]?.y,
+            }));
+        })
+        .toEqual({ names: ['drop_me', 'Single (1)'], y0: [1, 2] });
+
+      await page
+        .locator('.window-compare_plot button[title="edit compared plots"]')
+        .click();
+      await expect(modal).toBeVisible();
+      await expect(
+        modal
+          .locator('.compare-modal-group:not(.compare-modal-unavailable-group)')
+          .filter({ hasText: 'Multi' })
+          .locator('input[type="checkbox"]')
+      ).not.toBeChecked();
+      await expect(
+        modal.locator('.compare-modal-unavailable-group')
+      ).toContainText('drop_me');
+      await expect(
+        modal.locator('.compare-modal-unavailable-group input[type="checkbox"]')
+      ).toBeChecked();
+      await modal.locator('button', { hasText: 'Cancel' }).click();
+      await expect(modal).toHaveCount(0);
     } finally {
       runPython(cleanupEnvScript, [env]);
     }
@@ -383,6 +514,76 @@ test.describe('In-Env Plot Comparison Pane', () => {
     } finally {
       runPython(cleanupEnvScript, [envA]);
       runPython(cleanupEnvScript, [envB]);
+    }
+  });
+
+  test('disambiguates colliding window titles and isolates trace properties', async ({
+    page,
+  }) => {
+    const env = newEnv();
+    runPython(setupCollidingTitlesScript, [env]);
+
+    try {
+      await page.goto(`/env/${env}`);
+      await page.locator('text=online').first().waitFor({ state: 'visible' });
+      await expect(page.locator('.layout .window')).toHaveCount(2);
+
+      await page.locator(compareBtnSelector).click();
+      const modal = page.locator(modalSelector);
+      await expect(modal).toBeVisible();
+
+      await expect(
+        modal.locator('.compare-modal-group-header', { hasText: 'Loss [dup1]' })
+      ).toBeVisible();
+      await expect(
+        modal.locator('.compare-modal-group-header', { hasText: 'Loss [dup2]' })
+      ).toBeVisible();
+
+      const checkboxes = modal.locator(
+        '.compare-modal-trace input[type="checkbox"]'
+      );
+      await checkboxes.nth(0).check();
+      await checkboxes.nth(1).check();
+      await modal.locator('button', { hasText: 'Create Compare Pane' }).click();
+      await expect(modal).toHaveCount(0);
+
+      const comparePane = page.locator('.window-compare_plot');
+      await expect
+        .poll(async () => {
+          return await comparePane
+            .locator('.plotly-graph-div')
+            .evaluate((el) => (el.data || []).map((t) => t.name));
+        })
+        .toEqual(['Loss [dup1]: train', 'Loss [dup2]: train']);
+
+      // Editing nested line.color in ComparePane Properties does not mutate dup1
+      await comparePane.locator('button[title="properties"]').click();
+      const cmpLineColorInput = comparePane
+        .locator('tr', {
+          has: page.locator('td.table-properties-name', {
+            hasText: /^line\.color$/,
+          }),
+        })
+        .first()
+        .locator('td.table-properties-value input');
+      await expect(cmpLineColorInput).toHaveValue('#ff0000');
+      await cmpLineColorInput.fill('#00ff00');
+      await cmpLineColorInput.press('Enter');
+      await expect(cmpLineColorInput).toHaveValue('#00ff00');
+
+      const firstPlot = page.locator('.window-plot').first();
+      await firstPlot.locator('button[title="properties"]').click();
+      const srcLineColorInput = firstPlot
+        .locator('tr', {
+          has: page.locator('td.table-properties-name', {
+            hasText: /^line\.color$/,
+          }),
+        })
+        .first()
+        .locator('td.table-properties-value input');
+      await expect(srcLineColorInput).toHaveValue('#ff0000');
+    } finally {
+      runPython(cleanupEnvScript, [env]);
     }
   });
 });

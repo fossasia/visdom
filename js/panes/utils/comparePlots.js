@@ -7,27 +7,48 @@
  *
  */
 
+const isPlainObject = (val) =>
+  Boolean(val) &&
+  typeof val === 'object' &&
+  !Array.isArray(val) &&
+  !ArrayBuffer.isView(val);
+
+const cloneEditableFields = (obj, seen = new WeakMap()) => {
+  if (!isPlainObject(obj)) {
+    return obj;
+  }
+  if (seen.has(obj)) {
+    return seen.get(obj);
+  }
+  const cloned = {};
+  seen.set(obj, cloned);
+  Object.keys(obj).forEach((key) => {
+    cloned[key] = cloneEditableFields(obj[key], seen);
+  });
+  return cloned;
+};
+
 const copyTrace = (trace) => {
-  const copy = Object.assign({}, trace);
+  const copy = cloneEditableFields(trace);
   delete copy.xaxis;
   delete copy.yaxis;
-  if (copy.marker && typeof copy.marker === 'object') {
-    copy.marker = Object.assign({}, copy.marker);
-    if (copy.marker.line && typeof copy.marker.line === 'object') {
-      copy.marker.line = Object.assign({}, copy.marker.line);
-    }
-  }
   return copy;
 };
 
-const getRawTraceName = (trace) => {
-  const rawName = trace?.name;
-  return typeof rawName === 'string'
-    ? rawName.trim()
-    : rawName == null
-      ? ''
-      : String(rawName).trim();
+const normalizeTraceName = (rawName) => {
+  if (typeof rawName === 'string') {
+    return rawName.trim();
+  }
+  if (rawName == null) {
+    return '';
+  }
+  if (typeof rawName === 'number') {
+    return Number.isFinite(rawName) ? String(rawName) : '';
+  }
+  return String(rawName).trim();
 };
+
+const getRawTraceName = (trace) => normalizeTraceName(trace?.name);
 
 const getTraceDisplayName = (trace, traceIdx) =>
   getRawTraceName(trace) || `trace ${traceIdx}`;
@@ -38,12 +59,7 @@ const formatCompareTraceName = (
   traceIdx,
   duplicateNames
 ) => {
-  const trimmed =
-    typeof rawName === 'string'
-      ? rawName.trim()
-      : rawName == null
-        ? ''
-        : String(rawName).trim();
+  const trimmed = normalizeTraceName(rawName);
   if (!trimmed) {
     return paneLabel ? `${paneLabel} (trace ${traceIdx})` : `trace ${traceIdx}`;
   }
@@ -61,8 +77,7 @@ const resolveSourceTrace = (data, src) => {
     return { trace: null, resolvedIdx: src?.traceIdx ?? -1 };
   }
   const traceIdx = src.traceIdx;
-  const targetName =
-    typeof src.traceName === 'string' ? src.traceName.trim() : '';
+  const targetName = normalizeTraceName(src.traceName);
 
   if (targetName) {
     const candidate = data[traceIdx];
@@ -89,11 +104,26 @@ const resolveSourceTrace = (data, src) => {
     : { trace: null, resolvedIdx: traceIdx };
 };
 
+const resolvePaneSource = (panes, src) => {
+  const srcPane = src && typeof src.win === 'string' ? panes?.[src.win] : null;
+  if (
+    srcPane &&
+    srcPane.type === 'plot' &&
+    Array.isArray(srcPane.content?.data)
+  ) {
+    return {
+      srcPane,
+      ...resolveSourceTrace(srcPane.content.data, src),
+    };
+  }
+  return { srcPane: null, trace: null, resolvedIdx: src?.traceIdx ?? -1 };
+};
+
 const getComparablePlots = (panes) => {
   if (!panes || typeof panes !== 'object') {
     return [];
   }
-  return Object.values(panes)
+  const plotPanes = Object.values(panes)
     .filter(
       (pane) =>
         pane &&
@@ -102,24 +132,36 @@ const getComparablePlots = (panes) => {
         Array.isArray(pane.content.data) &&
         pane.content.data.length > 0
     )
-    .sort((a, b) => (a.i ?? 0) - (b.i ?? 0))
-    .map((pane) => {
-      const title =
-        typeof pane.title === 'string' && pane.title.trim()
-          ? pane.title.trim()
-          : pane.id;
-      return {
+    .sort((a, b) => (a.i ?? 0) - (b.i ?? 0));
+
+  const titleCounts = new Map();
+  plotPanes.forEach((pane) => {
+    const rawTitle =
+      typeof pane.title === 'string' && pane.title.trim()
+        ? pane.title.trim()
+        : pane.id;
+    titleCounts.set(rawTitle, (titleCounts.get(rawTitle) || 0) + 1);
+  });
+
+  return plotPanes.map((pane) => {
+    const rawTitle =
+      typeof pane.title === 'string' && pane.title.trim()
+        ? pane.title.trim()
+        : pane.id;
+    const title =
+      titleCounts.get(rawTitle) > 1 ? `${rawTitle} [${pane.id}]` : rawTitle;
+    return {
+      win: pane.id,
+      title,
+      traces: pane.content.data.map((trace, traceIdx) => ({
         win: pane.id,
-        title,
-        traces: pane.content.data.map((trace, traceIdx) => ({
-          win: pane.id,
-          traceIdx,
-          rawName: getRawTraceName(trace),
-          name: getTraceDisplayName(trace, traceIdx),
-          type: trace?.type || 'plot',
-        })),
-      };
-    });
+        traceIdx,
+        rawName: getRawTraceName(trace),
+        name: getTraceDisplayName(trace, traceIdx),
+        type: trace?.type || 'plot',
+      })),
+    };
+  });
 };
 
 const resolveComparePane = (pane, panes) => {
@@ -142,30 +184,30 @@ const resolveComparePane = (pane, panes) => {
     if (!src || typeof src.win !== 'string') {
       return;
     }
-    const srcPane = panes?.[src.win];
-    const resolved =
-      srcPane && srcPane.type === 'plot' && Array.isArray(srcPane.content?.data)
-        ? resolveSourceTrace(srcPane.content.data, src)
-        : { trace: null, resolvedIdx: src.traceIdx };
+    const { srcPane, trace, resolvedIdx } = resolvePaneSource(panes, src);
 
-    if (resolved.trace) {
-      const paneLabel =
+    if (trace) {
+      const rawTitle =
         typeof srcPane.title === 'string' && srcPane.title.trim()
           ? srcPane.title.trim()
           : src.win;
       sourceContentIDs.push(srcPane.contentID || '');
       sourceVersions.push(String(srcPane.version ?? 1));
       entries.push({
-        paneLabel,
-        traceIdx: resolved.resolvedIdx,
-        trace: resolved.trace,
+        win: src.win,
+        rawTitle,
+        origName: getRawTraceName(trace),
+        traceIdx: resolvedIdx,
+        trace,
         fromSnapshot: false,
       });
     } else if (fallbackData[idx] && typeof fallbackData[idx] === 'object') {
       sourceContentIDs.push('snapshot');
       sourceVersions.push('s');
       entries.push({
-        paneLabel: src.win,
+        win: src.win,
+        rawTitle: src.win,
+        origName: normalizeTraceName(src.traceName),
         traceIdx: src.traceIdx,
         trace: fallbackData[idx],
         fromSnapshot: true,
@@ -177,12 +219,21 @@ const resolveComparePane = (pane, panes) => {
     return pane;
   }
 
+  const winTitles = new Map();
+  entries.forEach(({ win, rawTitle, fromSnapshot }) => {
+    if (!fromSnapshot && !winTitles.has(win)) {
+      winTitles.set(win, rawTitle);
+    }
+  });
+  const titleCounts = new Map();
+  winTitles.forEach((rawTitle) => {
+    titleCounts.set(rawTitle, (titleCounts.get(rawTitle) || 0) + 1);
+  });
+
   const nameCounts = new Map();
-  entries.forEach(({ trace, fromSnapshot }) => {
-    if (fromSnapshot) return;
-    const trimmed = getRawTraceName(trace);
-    if (trimmed) {
-      nameCounts.set(trimmed, (nameCounts.get(trimmed) || 0) + 1);
+  entries.forEach(({ origName }) => {
+    if (origName) {
+      nameCounts.set(origName, (nameCounts.get(origName) || 0) + 1);
     }
   });
   const duplicateNames = new Set(
@@ -192,7 +243,11 @@ const resolveComparePane = (pane, panes) => {
   );
 
   const mergedData = entries.map(
-    ({ paneLabel, traceIdx, trace, fromSnapshot }) => {
+    ({ win, rawTitle, traceIdx, trace, fromSnapshot }) => {
+      const paneLabel =
+        !fromSnapshot && titleCounts.get(rawTitle) > 1
+          ? `${rawTitle} [${win}]`
+          : rawTitle;
       const cloned = copyTrace(trace);
       if (!fromSnapshot) {
         cloned.name = formatCompareTraceName(
@@ -227,6 +282,9 @@ const resolveComparePane = (pane, panes) => {
 export {
   formatCompareTraceName,
   getComparablePlots,
+  getRawTraceName,
+  normalizeTraceName,
   resolveComparePane,
+  resolvePaneSource,
   resolveSourceTrace,
 };

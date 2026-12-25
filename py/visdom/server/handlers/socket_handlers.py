@@ -36,14 +36,18 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     escape_eid,
+    find_existing_compare_snapshot_trace,
+    forget_closed_panes,
     hold_envs,
     parse_compare_sources,
+    prepare_compare_panes_for_close,
+    publish_compare_close_refreshes,
     push_deleted_off_loop,
     pop_deleted_off_loop,
     broadcast_undo_state,
     notify,
     fire_and_forget_save_all,
-    refresh_compare_panes_in_env,
+    rollback_compare_close_refreshes,
     save_env_off_loop,
     save_layouts_off_loop,
     snapshot_env,
@@ -173,21 +177,33 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 if env is None:
                     return
                 with hold_envs(self, [eid]):
-                    refreshed_compares = []
-                    if msg["data"] in env["jsons"]:
-                        refreshed_compares = refresh_compare_panes_in_env(
-                            env["jsons"], target_wins={msg["data"]}
-                        )
+                    pending_compares = (
+                        prepare_compare_panes_for_close(env["jsons"], {msg["data"]})
+                        if msg["data"] in env["jsons"]
+                        else []
+                    )
                     p_data = env["jsons"].pop(msg["data"], None)
-                    if p_data is not None:
-                        undo_count = await push_deleted_off_loop(
-                            self, eid, msg["data"], p_data
-                        )
-                    else:
-                        # Closing a pane that is already gone still reports the
-                        # depth, and reading it here would put the file back on the
-                        # loop the push it replaces was just taken off.
-                        undo_count = await count_deleted_off_loop(self, eid)
+                    try:
+                        if p_data is not None:
+                            undo_count = await push_deleted_off_loop(
+                                self, eid, msg["data"], p_data
+                            )
+                        else:
+                            # Closing a pane that is already gone still reports the
+                            # depth, and reading it here would put the file back on the
+                            # loop the push it replaces was just taken off.
+                            undo_count = await count_deleted_off_loop(self, eid)
+                    except BaseException:
+                        if self.state.get(eid) is env:
+                            if (
+                                p_data is not None
+                                and env["jsons"].setdefault(msg["data"], p_data)
+                                is p_data
+                            ):
+                                self.mark_dirty(eid)
+                                forget_closed_panes(self, eid, [(msg["data"], p_data)])
+                            rollback_compare_close_refreshes(env, pending_compares)
+                        raise
                 if self.state.get(eid) is not env:
                     # A delete_env landed while the undo stack was being
                     # written. The env this close belongs to is gone -- along
@@ -196,21 +212,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     return
                 if p_data is not None:
                     self.mark_dirty(eid)
-                for cmp_id, cmp_version, cmp_patch in refreshed_compares:
-                    broadcast(
-                        self,
-                        json.dumps(
-                            {
-                                "command": "window_update",
-                                "win": cmp_id,
-                                "eid": eid,
-                                "content": cmp_patch,
-                                "version": cmp_version,
-                            },
-                            cls=NanSafeEncoder,
-                        ),
-                        eid,
-                    )
+                publish_compare_close_refreshes(self, eid, env, pending_compares)
                 event = {
                     "event_type": "close",
                     "target": msg["data"],
@@ -796,6 +798,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             return
         env = environment["jsons"]
 
+        p = None
+        existing_layout = None
+        fallback_data = None
         if is_update:
             p = env.get(win)
             if not isinstance(p, dict) or p.get("type") != "compare_plot":
@@ -808,21 +813,36 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 if isinstance(p.get("content"), dict)
                 else None
             )
-            try:
-                content, resolved_sources, resolved_title = build_compare_plot_content(
-                    env, sources, title, existing_layout=existing_layout
-                )
-            except CompareLimitError as exc:
-                notify(self, str(exc), type="warning", target_subs=[self])
-                return
-            if len(resolved_sources) < 2:
-                notify(
-                    self,
-                    "Select at least two available plot traces to compare.",
-                    type="warning",
-                    target_subs=[self],
-                )
-                return
+            old_sources = p.get("sources")
+            old_data = (
+                p["content"].get("data") if isinstance(p.get("content"), dict) else None
+            )
+            fallback_data = [
+                find_existing_compare_snapshot_trace(old_sources, old_data, src)
+                for src in sources
+            ]
+
+        try:
+            content, resolved_sources, resolved_title = build_compare_plot_content(
+                env,
+                sources,
+                title,
+                existing_layout=existing_layout,
+                fallback_data=fallback_data,
+            )
+        except CompareLimitError as exc:
+            notify(self, str(exc), type="warning", target_subs=[self])
+            return
+        if len(resolved_sources) != len(sources):
+            notify(
+                self,
+                "One or more selected traces are no longer available.",
+                type="warning",
+                target_subs=[self],
+            )
+            return
+
+        if is_update:
             p["title"] = resolved_title
             p["sources"] = resolved_sources
             p["content"] = content
@@ -844,22 +864,6 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             }
             broadcast(self, json.dumps(broadcast_packet, cls=NanSafeEncoder), eid)
             self.mark_dirty(eid)
-            return
-
-        try:
-            content, resolved_sources, resolved_title = build_compare_plot_content(
-                env, sources, title
-            )
-        except CompareLimitError as exc:
-            notify(self, str(exc), type="warning", target_subs=[self])
-            return
-        if len(resolved_sources) < 2:
-            notify(
-                self,
-                "Select at least two available plot traces to compare.",
-                type="warning",
-                target_subs=[self],
-            )
             return
 
         win_id = get_new_window_id()

@@ -14,6 +14,8 @@ from visdom.utils.server_utils import (
     CompareLimitError,
     MAX_COMPARE_SOURCES,
     build_compare_plot_content,
+    compare_envs,
+    find_existing_compare_snapshot_trace,
     parse_compare_sources,
     refresh_compare_panes_in_env,
 )
@@ -311,3 +313,251 @@ def test_build_compare_plot_content_returns_empty_when_no_traces_resolve():
     assert content is None
     assert resolved == []
     assert title == ""
+
+
+def test_build_compare_plot_content_disambiguates_colliding_window_titles():
+    env_jsons = {
+        "w1": _plot_pane(
+            "w1",
+            "Loss",
+            [
+                {"type": "scatter", "name": "train", "y": [1]},
+                {"type": "scatter", "name": "1", "y": [2]},
+                {"type": "scatter", "y": [3]},
+            ],
+        ),
+        "w2": _plot_pane(
+            "w2",
+            "Loss",
+            [
+                {"type": "scatter", "name": "train", "y": [4]},
+                {"type": "scatter", "name": "1", "y": [5]},
+                {"type": "scatter", "y": [6]},
+            ],
+        ),
+    }
+
+    content, resolved, _title = build_compare_plot_content(
+        env_jsons,
+        [
+            {"win": "w1", "traceIdx": 0},
+            {"win": "w2", "traceIdx": 0},
+            {"win": "w1", "traceIdx": 1},
+            {"win": "w2", "traceIdx": 1},
+            {"win": "w1", "traceIdx": 2},
+            {"win": "w2", "traceIdx": 2},
+        ],
+    )
+
+    assert len(resolved) == 6
+    assert [t["name"] for t in content["data"]] == [
+        "Loss [w1]: train",
+        "Loss [w2]: train",
+        "Loss [w1] (1)",
+        "Loss [w2] (1)",
+        "Loss [w1] (trace 2)",
+        "Loss [w2] (trace 2)",
+    ]
+
+
+def test_parse_compare_sources_keeps_distinct_trace_names_and_snapshot_lookup():
+    parsed = parse_compare_sources(
+        [
+            {"win": "w1", "traceIdx": 0, "traceName": "old_trace"},
+            {"win": "w1", "traceIdx": 0, "traceName": "new_trace"},
+        ]
+    )
+    assert parsed == [
+        {"win": "w1", "traceIdx": 0, "traceName": "old_trace"},
+        {"win": "w1", "traceIdx": 0, "traceName": "new_trace"},
+    ]
+    old_data = [{"name": "old_trace", "y": [10]}]
+    assert (
+        find_existing_compare_snapshot_trace(parsed[:1], old_data, parsed[0])
+        == old_data[0]
+    )
+    assert find_existing_compare_snapshot_trace(parsed[:1], old_data, parsed[1]) is None
+
+
+def test_compare_envs_show_all_rewrites_compare_plot_source_window_ids():
+    class CaptureSocket:
+        def __init__(self):
+            self.messages = []
+            self.eid = None
+
+        def write_message(self, msg):
+            self.messages.append(msg)
+
+    state = {
+        "A": {
+            "jsons": {
+                "m1": _plot_pane(
+                    "m1", "Metric", [{"type": "scatter", "name": "a", "y": [1]}]
+                ),
+                "m2": _plot_pane(
+                    "m2", "Other", [{"type": "scatter", "name": "b", "y": [2]}]
+                ),
+            },
+            "reload": {},
+        },
+        "B": {
+            "jsons": {
+                "m1": _plot_pane(
+                    "m1", "Metric", [{"type": "scatter", "name": "a", "y": [9]}]
+                ),
+                "m2": _plot_pane(
+                    "m2", "Other", [{"type": "scatter", "name": "b", "y": [8]}]
+                ),
+                "cmp": {
+                    "id": "cmp",
+                    "type": "compare_plot",
+                    "title": "B Compare",
+                    "sources": [
+                        {"win": "m1", "traceIdx": 0, "traceName": "a"},
+                        {"win": "m2", "traceIdx": 0, "traceName": "b"},
+                    ],
+                    "content": {"data": [{"y": [9]}, {"y": [8]}], "layout": {}},
+                },
+            },
+            "reload": {},
+        },
+    }
+    sock = CaptureSocket()
+    compare_envs(state, ["A", "B"], sock, store=None, show_all=True)
+
+    import json
+
+    sent_objs = [json.loads(m) for m in sock.messages]
+    b_cmp = next(m for m in sent_objs if m.get("id") == "B_env_cmp")
+    assert b_cmp["sources"] == [
+        {"win": "B_env_m1", "traceIdx": 0, "traceName": "a"},
+        {"win": "B_env_m2", "traceIdx": 0, "traceName": "b"},
+    ]
+
+
+def test_build_compare_plot_content_normalizes_numeric_and_exponent_trace_names():
+    env_jsons = {
+        "w1": _plot_pane(
+            "w1",
+            "Nums",
+            [
+                {"type": "scatter", "name": 1.0, "y": [1]},
+                {"type": "scatter", "name": 1e-5, "y": [2]},
+                {"type": "scatter", "name": 1e-7, "y": [3]},
+                {"type": "scatter", "name": 1e20, "y": [4]},
+                {"type": "scatter", "name": -0.0, "y": [5]},
+                {"type": "scatter", "name": True, "y": [6]},
+            ],
+        ),
+    }
+
+    content, resolved, _title = build_compare_plot_content(
+        env_jsons,
+        [
+            {"win": "w1", "traceIdx": 0, "traceName": "1"},
+            {"win": "w1", "traceIdx": 1, "traceName": "0.00001"},
+            {"win": "w1", "traceIdx": 2, "traceName": "1e-7"},
+            {"win": "w1", "traceIdx": 3, "traceName": "100000000000000000000"},
+            {"win": "w1", "traceIdx": 4, "traceName": "0"},
+            {"win": "w1", "traceIdx": 5, "traceName": "true"},
+        ],
+    )
+
+    assert [s["traceName"] for s in resolved] == [
+        "1",
+        "0.00001",
+        "1e-7",
+        "100000000000000000000",
+        "0",
+        "true",
+    ]
+    assert [t["name"] for t in content["data"]] == [
+        "Nums (1)",
+        "0.00001",
+        "1e-7",
+        "Nums (100000000000000000000)",
+        "Nums (0)",
+        "true",
+    ]
+
+
+def test_refresh_compare_panes_refreshes_closing_compare_and_skips_malformed_sources(
+    caplog,
+):
+    env_jsons = {
+        "w1": _plot_pane("w1", "M1", [{"type": "scatter", "name": "m1", "y": [1, 2]}]),
+        "w2": _plot_pane("w2", "M2", [{"type": "scatter", "name": "m2", "y": [3, 4]}]),
+        "cmp_closing": {
+            "id": "cmp_closing",
+            "type": "compare_plot",
+            "title": "Closing",
+            "version": 1,
+            "contentID": "cid_closing",
+            "sources": [
+                {"win": "w1", "traceIdx": 0, "traceName": "m1"},
+                {"win": "w2", "traceIdx": 0, "traceName": "m2"},
+            ],
+            "content": {
+                "data": [
+                    {"type": "scatter", "name": "m1", "y": [1]},
+                    {"type": "scatter", "name": "m2", "y": [3]},
+                ],
+                "layout": {"title": {"text": "Closing"}, "showlegend": True},
+            },
+        },
+        "cmp_bad_dict": {
+            "id": "cmp_bad_dict",
+            "type": "compare_plot",
+            "title": "BadDict",
+            "sources": [{}],
+            "content": {"data": [], "layout": {}},
+        },
+        "cmp_bad_unhashable": {
+            "id": "cmp_bad_unhashable",
+            "type": "compare_plot",
+            "title": "BadUnhashable",
+            "sources": [{"win": {}, "traceIdx": 0}],
+            "content": {"data": [], "layout": {}},
+        },
+        "cmp_bad_type": {
+            "id": "cmp_bad_type",
+            "type": "compare_plot",
+            "title": "BadType",
+            "sources": "not-a-list",
+            "content": {"data": [], "layout": {}},
+        },
+    }
+
+    with caplog.at_level("WARNING"):
+        refreshed = refresh_compare_panes_in_env(
+            env_jsons, target_wins={"w1", "w2", "cmp_closing"}
+        )
+
+    assert refreshed == []
+    assert env_jsons["cmp_closing"]["content"]["data"][0]["y"] == [1, 2]
+    assert env_jsons["cmp_closing"]["contentID"] != "cid_closing"
+    assert env_jsons["cmp_closing"]["version"] == 1
+    assert "cmp_bad_dict" in caplog.text
+    assert "cmp_bad_unhashable" in caplog.text
+    assert "cmp_bad_type" in caplog.text
+
+
+def test_build_compare_plot_content_preserves_prefix_when_duplicate_source_closed():
+    env_jsons = {
+        "w1": _plot_pane("w1", "A", [{"type": "scatter", "name": "loss", "y": [1]}]),
+    }
+
+    content, resolved, _title = build_compare_plot_content(
+        env_jsons,
+        [
+            {"win": "w1", "traceIdx": 0, "traceName": "loss"},
+            {"win": "closed_w2", "traceIdx": 0, "traceName": "loss"},
+        ],
+        fallback_data=[
+            {"type": "scatter", "name": "A: loss", "y": [1]},
+            {"type": "scatter", "name": "B: loss", "y": [2]},
+        ],
+    )
+
+    assert len(resolved) == 2
+    assert [t["name"] for t in content["data"]] == ["A: loss", "B: loss"]
