@@ -360,12 +360,17 @@ class TestOptunaRejectedWrites(unittest.TestCase):
     def _metric_write_server_error(viz):
         reject_with_status(viz, "log_metrics", 503)
 
+    @staticmethod
+    def _metric_write_rate_limited(viz):
+        reject_with_status(viz, "log_metrics", 429)
+
     def test_a_transient_metric_failure_leaves_the_trial_open(self):
         """A network or server error isn't final, so the trial stays open."""
         for break_it in (
             self._unreachable_metric_write,
             self._metric_write_raises,
             self._metric_write_server_error,
+            self._metric_write_rate_limited,
         ):
             viz = recording_viz()
             break_it(viz)
@@ -375,6 +380,38 @@ class TestOptunaRejectedWrites(unittest.TestCase):
                 callback(make_study([trial]), trial)
             viz.finish_experiment.assert_not_called()
             self.assertEqual(callback._trial_envs, [])
+
+    def test_one_lost_intermediate_value_does_not_lose_the_rest(self):
+        env = "optuna_quadratic_trial_000000"
+        for status in (503, 429):
+            with self.subTest(status=status):
+                viz = recording_viz()
+                stored = viz.log_metrics.return_value
+
+                def reply(*args, **kwargs):
+                    # only the first intermediate value is lost
+                    if kwargs.get("step") == 0:
+                        viz._last_response_status = status
+                        return "<html>error</html>"
+                    return stored
+
+                viz.log_metrics.side_effect = reply
+                trial = make_trial(intermediate_values={0: 0.9, 1: 0.5})
+                callback = OptunaCallback(viz, dashboard_env="optuna_quadratic")
+                with self.assertWarnsRegex(RuntimeWarning, "status {}".format(status)):
+                    callback(make_study([trial]), trial)
+                self.assertEqual(
+                    viz.log_metrics.call_args_list,
+                    [
+                        call({"intermediate_value": 0.9}, step=0, env=env),
+                        call({"intermediate_value": 0.5}, step=1, env=env),
+                        call({"objective": 0.25}, env=env),
+                    ],
+                )
+                viz.finish_experiment.assert_called_once_with(
+                    status="finished", env=env
+                )
+                self.assertEqual(callback._trial_envs, [])
 
     def test_a_rejected_finish_is_not_sent_again(self):
         viz = recording_viz()

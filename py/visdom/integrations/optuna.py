@@ -603,8 +603,8 @@ class OptunaCallback:
 
         ``True`` is the client's offline sentinel: nothing was sent, so there is
         nothing to confirm. A 4xx reply raises ``_WriteRejected`` with a reason
-        that matches its status; no reply or a 5xx raises ``RuntimeError``,
-        since the server may still accept the write later.
+        that matches its status; no reply, a 429 or a 5xx raises
+        ``RuntimeError``, since the server may still accept the write later.
         """
         if reply is True or (isinstance(reply, Mapping) and "env_id" in reply):
             return
@@ -620,6 +620,11 @@ class OptunaCallback:
             raise RuntimeError(
                 "visdom did not record it in env {!r}: server error "
                 "(status {})".format(env, status)
+            )
+        if status == 429:
+            raise RuntimeError(
+                "visdom did not record it in env {!r}: too many requests "
+                "(status 429)".format(env)
             )
         if status == 409:
             # Trial envs come from dashboard_env when it is set, else study_name.
@@ -661,40 +666,58 @@ class OptunaCallback:
                 stacklevel=3,
             )
 
+    def _write(self, missed: list, send: Any, *args: Any, **kwargs: Any) -> bool:
+        """Send one write. A refusal raises; other failures go in ``missed``."""
+        try:
+            self._check_recorded(send(*args, **kwargs), kwargs["env"])
+        except _WriteRejected:
+            raise
+        except Exception as error:
+            missed.append(error)
+            return False
+        return True
+
     def __call__(self, study: Any, trial: Any) -> None:
         """Record the completed ``trial`` without affecting optimization by default."""
         env = None
         unfinished = False
         logged = False
+        missed = []
         try:
             payload = self._build_payload(study, trial)
             env = payload["env"]
-            self._check_recorded(
-                self.viz.experiment(
-                    name=payload["name"],
-                    params=payload["params"],
-                    tags=payload["tags"],
-                    description=payload["description"],
-                    env=env,
-                ),
-                env,
+            self._write(
+                missed,
+                self.viz.experiment,
+                name=payload["name"],
+                params=payload["params"],
+                tags=payload["tags"],
+                description=payload["description"],
+                env=env,
             )
             unfinished = True
             for step, value in self._intermediate_values(trial):
-                self._check_recorded(
-                    self.viz.log_metrics(
-                        {_INTERMEDIATE_METRIC_NAME: value}, step=step, env=env
-                    ),
-                    env,
+                self._write(
+                    missed,
+                    self.viz.log_metrics,
+                    {_INTERMEDIATE_METRIC_NAME: value},
+                    step=step,
+                    env=env,
                 )
-            if payload["metrics"]:
-                self._check_recorded(
-                    self.viz.log_metrics(payload["metrics"], env=env), env
-                )
-            unfinished = False
-            self._check_recorded(
-                self.viz.finish_experiment(status=payload["status"], env=env), env
+            # no objective yet: leave the trial open
+            objective = not payload["metrics"] or self._write(
+                missed, self.viz.log_metrics, payload["metrics"], env=env
             )
+            unfinished = False
+            if objective:
+                self._write(
+                    missed,
+                    self.viz.finish_experiment,
+                    status=payload["status"],
+                    env=env,
+                )
+            if missed:
+                raise missed[0]
             logged = True
         except Exception as error:
             if unfinished and isinstance(error, _WriteRejected):
