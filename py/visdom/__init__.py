@@ -5221,7 +5221,8 @@ class Visdom(object):
         This function draws a 2D histogram (density map) of paired data. It
         takes two `N` tensors `X` and `Y` of equal length that hold the
         coordinates of `N` points; the points are binned into a 2D grid and
-        each cell is colored by the number of points that fall in it.
+        each cell is colored by the number of points that fall in it. If
+        either coordinate is masked in a NumPy array, the pair is omitted.
 
         The following plot-specific `opts` are supported:
 
@@ -5235,10 +5236,17 @@ class Visdom(object):
                            `'probability density'`
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+        # Convert matrix-backed data to ndarrays so squeeze can remove an axis.
+        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
+        Y = np.ma.array(np.asarray(Y), mask=np.ma.getmask(Y), copy=False)
+        X = np.atleast_1d(X.squeeze())
+        Y = np.atleast_1d(Y.squeeze())
         assert X.ndim == 1 and Y.ndim == 1, "X and Y should be one-dimensional"
         assert len(X) == len(Y), "X and Y should have the same length"
+
+        if np.ma.is_masked(X) or np.ma.is_masked(Y):
+            valid = ~(np.ma.getmaskarray(X) | np.ma.getmaskarray(Y))
+            X, Y = X[valid], Y[valid]
 
         opts = {} if opts is None else opts
         opts["colormap"] = opts.get("colormap", "Viridis")
