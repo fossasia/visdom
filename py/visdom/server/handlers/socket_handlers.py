@@ -59,6 +59,19 @@ WS_POLICY_VIOLATION = 1008
 WS_TRY_AGAIN_LATER = 1013
 WS_REASON_BYTES = 123
 
+STORAGE_LIMITED_CMDS = (
+    "save",
+    "save_all",
+    "save_layouts",
+    "undo",
+    "layout_item_update",
+    "update_plot_layout",
+    "update_comment",
+    "create_compare_pane",
+    "update_compare_pane",
+)
+STORAGE_LIMITED_TABLE_OPS = ("edit_cell", "edit_header", "add_row", "add_col")
+
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
 # TODO Try to standardize the code between the client-server and
@@ -156,8 +169,10 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             return
         refusal = (
             self.storage_refusal()
-            if cmd
-            in ("save", "save_layouts", "create_compare_pane", "update_compare_pane")
+            if (
+                cmd in STORAGE_LIMITED_CMDS
+                or (cmd == "table_edit" and msg.get("op") in STORAGE_LIMITED_TABLE_OPS)
+            )
             else None
         )
         if refusal:
