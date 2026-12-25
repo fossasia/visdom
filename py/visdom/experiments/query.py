@@ -251,7 +251,7 @@ class Comparison(Node):
         self.value = value
 
     def matches(self, record: dict) -> bool:
-        actual = _lookup(record, self.key)
+        actual = lookup_field(record, self.key, _MISSING)
         if actual is _MISSING:
             return False
         return _compare(actual, self.op, self.value)
@@ -390,19 +390,25 @@ def parse_query(text: str) -> Node:
     return _Parser(tokenize(text)).parse()
 
 
-def _lookup(record: dict, key: str) -> Any:
-    """Resolve ``key`` in ``record``: exact key first, then dotted traversal."""
+def lookup_field(record: dict, key: str, default: Any = None) -> Any:
+    """Resolve ``key`` in ``record``: exact key first, then into nested dicts.
+
+    A nested param is reachable bare (``optimizer.lr``) and namespaced
+    (``param.optimizer.lr``). :func:`build_record` stores the latter's dict under
+    ``param.optimizer``, so the first two parts are also tried as one name.
+    """
     if not isinstance(record, dict):
-        return _MISSING
+        return default
     if key in record:
         return record[key]
-    cursor: Any = record
-    for part in key.split("."):
-        if isinstance(cursor, dict) and part in cursor:
-            cursor = cursor[part]
-        else:
-            return _MISSING
-    return cursor
+    parts = key.split(".")
+    for cut in (2, 1):
+        value = record.get(".".join(parts[:cut]), _MISSING)
+        for part in parts[cut:]:
+            value = value.get(part, _MISSING) if isinstance(value, dict) else _MISSING
+        if value is not _MISSING:
+            return value
+    return default
 
 
 def _to_number(value: Any) -> Optional[int | float]:
