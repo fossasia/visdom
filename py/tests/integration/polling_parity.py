@@ -219,8 +219,17 @@ class TestPollingRequestValidation(PollingTestCase):
 
     def test_malformed_json_body_returns_400(self):
         for route in self.ROUTES:
-            for raw in (b"", b"   ", b"{bad json", b"\xff\xfe"):
-                with self.subTest(route=route, raw=raw):
+            for raw in (
+                b"",
+                b"   ",
+                b"\xc2\xa0",
+                "\u200b",
+                b"\x0b{}",
+                b"{bad json",
+                b"\xff\xfe",
+                "[" * 100000,
+            ):
+                with self.subTest(route=route, raw=raw[:20]):
                     resp = self._post_raw(route, raw)
                     self.assertEqual(resp.code, 400)
                     self.assertIn("request body must be valid JSON", resp.reason)
@@ -252,7 +261,7 @@ class TestPollingRequestValidation(PollingTestCase):
             "/vis_socket_wrap": self.source_sid(),
         }
         for route, sid in sids.items():
-            for bad_msg in (123, ["x"], {"cmd": "echo"}, True):
+            for bad_msg in (None, 123, ["x"], {"cmd": "echo"}, True):
                 with self.subTest(route=route, message=bad_msg):
                     resp = self.post_json(
                         route,
@@ -263,14 +272,32 @@ class TestPollingRequestValidation(PollingTestCase):
                         "'message' must be a JSON-encoded string", resp.reason
                     )
 
+    def test_send_without_sid_does_not_mint_source_and_validates_message(self):
+        for bad_msg in (None, 123, "{bad json", "[1, 2]"):
+            with self.subTest(message=bad_msg):
+                resp = self.post_json(
+                    "/vis_socket_wrap",
+                    {"sid": None, "message_type": "send", "message": bad_msg},
+                )
+                self.assertEqual(resp.code, 400)
+
+        missing_msg = self.post_json(
+            "/vis_socket_wrap", {"sid": None, "message_type": "send"}
+        )
+        self.assertEqual(missing_msg.code, 200)
+        self.assertEqual(json.loads(missing_msg.body)["reason"], "closed")
+        self.assertEqual(self._app.sources, {})
+
     def test_malformed_or_non_object_send_message_returns_400(self):
         sids = {
             "/socket_wrap": self.sub_sid(),
             "/vis_socket_wrap": self.source_sid(),
         }
+        self.query(sids["/vis_socket_wrap"], route="/vis_socket_wrap")
         bad_payloads = (
             ("", "'message' must be valid JSON"),
             ("   ", "'message' must be valid JSON"),
+            ("\x0b{}", "'message' must be valid JSON"),
             ("{bad json", "'message' must be valid JSON"),
             ("[1, 2]", "'message' must be an object"),
             ('"hello"', "'message' must be an object"),
@@ -295,6 +322,10 @@ class TestPollingRequestValidation(PollingTestCase):
             "/vis_socket_wrap",
         )
         self.assertTrue(json.loads(ok.body)["success"])
+        self.assertEqual(
+            self.query(sids["/vis_socket_wrap"], route="/vis_socket_wrap"),
+            [{"cmd": "echo", "data": "still-alive"}],
+        )
 
     def test_non_string_message_type_returns_invalid_not_500(self):
         sids = {

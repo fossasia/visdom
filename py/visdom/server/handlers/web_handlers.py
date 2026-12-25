@@ -69,7 +69,7 @@ from visdom.utils.server_utils import (
     trim_plot_points,
 )
 from visdom.server import internal, metrics
-from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
     Experiment,
@@ -1336,43 +1336,6 @@ class CompareHandler(BaseHandler):
                     target_subs=[self.subs[sid]],
                 )
                 return
-
-
-def _decode_json_body(body, blank_body_reason=None):
-    """Return a request body decoded into a dict of arguments.
-
-    Shared by handlers whose bodies are JSON objects, so an empty body is read
-    as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
-
-    ``blank_body_reason`` names the reason a blank body -- empty, or nothing
-    but whitespace once decoded, which is wider than what byte-wise whitespace
-    covers -- is refused instead of read as an empty object. The one route that
-    needs it is ``/close``, where an empty object names the default env and
-    every pane in it. Refusing the body here, where it is decoded, is what
-    keeps what the guard refuses from ever differing from what the decoder
-    would read.
-    """
-    try:
-        text = tornado.escape.to_basestring(body).strip()
-        if not text:
-            if blank_body_reason is not None:
-                raise tornado.web.HTTPError(400, reason=blank_body_reason)
-            return {}
-        args = tornado.escape.json_decode(text)
-    except (ValueError, RecursionError) as error:
-        # A body nested past the recursion limit is as unreadable as one that
-        # is not JSON at all; without the second catch it escaped the handler
-        # and reached the client as a 500.
-        raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
-        ) from error
-    if not isinstance(args, Mapping):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    return args
 
 
 def _validated_eid(args):
