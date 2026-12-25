@@ -22,3 +22,33 @@ def table(viz, env, args):
         env=env,
         opts={"title": "Leaderboard"},
     )
+
+
+def table_csv(viz, env, args):
+    headers = ["Run", "Delta", "Note"]
+    rows = [
+        ["alpha", -0.25, "=1+1"],
+        ["beta", "+3", "-1+2"],
+        ["gamma", "-1e-3", "@sum"],
+        ["delta", "7.", "\n=1+1"],
+    ]
+    viz.table(
+        data=rows,
+        headers=headers,
+        env=env,
+        opts={"title": "CSV export"},
+    )
+
+
+def table_readonly(viz, env, args):
+    headers = ["Run", "Converged", "Early stop"]
+    rows = [
+        ["alpha", True, False],
+        ["beta", False, True],
+    ]
+    viz.table(
+        data=rows,
+        headers=headers,
+        env=env,
+        opts={"title": "Run status", "editable": False},
+    )

@@ -392,6 +392,7 @@ The following API is currently supported:
 - [`vis.contour`](#viscontour)  : contour plots
 - [`vis.roc_curve`](#visroc_curve)  : ROC curves
 - [`vis.pr_curve`](#vispr_curve)  : precision-recall curves
+- [`vis.calibration_curve`](#viscalibration_curve)  : calibration curves (reliability diagrams)
 - [`vis.quiver`](#visquiver)   : quiver plots
 - [`vis.mesh`](#vismesh)     : mesh plots
 - [`vis.sankey`](#vissankey)   : sankey (flow) diagrams
@@ -847,6 +848,9 @@ monitor.stop()
 - `env`: environment to plot in (default: the client's own env)
 - `interval`: seconds between samples (default: 5)
 - `is_main_process`: set `True` or `False` to choose which process is monitored; by default only global rank 0 of a distributed job is
+- `gpu`: set `False` to leave out the GPU plots (default: `True`)
+
+**Note:** if `nvidia-ml-py` (NVIDIA) or `amdsmi` (AMD) is installed and finds a GPU, up to two more plots, `GPU usage (%)` and `GPU memory (MB)` (windows `system_gpu_util`, `system_gpu_mem`), show one line per GPU that library can read. NVIDIA is tried first, and a metric a GPU cannot report is left out. These are whole-device numbers, not the share of this script. Without the library or a device nothing extra is plotted.
 
 **Note:** the windows have fixed ids (`system_cpu`, `system_ram`), so a second run in the same env replaces them instead of adding more.
 
@@ -1074,8 +1078,8 @@ to support the Theano codec in an OGG container (Chrome supports this).
 
 #### vis.svg
 This function draws an SVG object. It takes as input a SVG string `svgstr` or
-the name of an SVG file `svgfile`. The function does not support any specific
-`opts`.
+the name or `pathlib.Path` of an SVG file `svgfile` (`os.PathLike` and `bytes`
+paths are accepted too). The function does not support any specific `opts`.
 
 #### vis.matplot
 This function draws a Matplotlib `plot`. The function supports
@@ -1093,7 +1097,7 @@ This function draws a Plotly `Figure` object. It does not explicitly take option
 
 > **Note** You must have the `plotly` Python package installed to use this function. It can typically be installed by running `pip install plotly`.
 
-**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. Both require the optional `kaleido` package: `pip install kaleido`.
+**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. `save_path` and the `filepath` argument accept `pathlib.Path`, `os.PathLike`, and `bytes` paths, not just strings. Both methods require the optional `kaleido` package: `pip install kaleido`.
 
 ```python
 import plotly.graph_objects as go
@@ -1149,7 +1153,7 @@ The following `opts` are supported:
 - `opts.markercolor`      : color per marker. (`torch.*Tensor`; default = `nil`)
 - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
 - `opts.legend`           : `table` containing legend names
-- `opts.textlabels`       : text label for each point (`list`: default = `None`)
+- `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
 - `opts.aspectmode`       : how the three axes of a 3D plot are scaled (`string`; default = `'auto'`). One of:
   - `auto`   : proportional to the data extents (like `data`), but Plotly switches to `cube` when one axis spans more than 4x the others -- so a plot with one dominant dimension silently renders distorted.
   - `data`   : always proportional to the data extents, so 1 unit looks the same on every axis -- use this for point clouds, SLAM maps, trajectories, or anything where shape must be preserved.
@@ -1187,6 +1191,7 @@ This function draws a line plot. It takes as input an `N` or `NxM` tensor
 to plot. It also takes an optional `X` tensor that specifies the
 corresponding x-axis values; `X` can be an `N` tensor (in which case all
 lines will share the same x-axis values) or have the same size as `Y`.
+An `N x 1` column vector is accepted wherever an `N` tensor is, for `X`, `Y` and `Z`.
 
 `update` can be used to efficiently update the data of an existing plot. Use 'append' to append data, 'replace' to use new data, or 'remove' to remove the trace specified by `name`. If updating a single trace, use `name` to specify the name of the trace to be updated. Update data that is all NaN is ignored (can be used for masking update).
 
@@ -1243,6 +1248,34 @@ The following `opts` are supported:
 - `opts.layoutopts` : additional backend layout options (`dict`)
 
 
+#### vis.calibration_curve
+This function draws a calibration curve (reliability diagram) for binary
+classification from labels `y_true` and predicted probabilities `y_prob`.
+
+`y_true` and `y_prob` are 1-D, or `(n, 1)` columns, and the labels are
+numbers or strings. The probabilities are grouped into `n_bins` bins (default
+`10`, up to 1,000,000), and each bin's mean predicted probability is plotted against the fraction of positives
+in it, next to a dashed "perfectly calibrated" diagonal. `strategy` is
+`uniform` (equal-width bins, the default) or `quantile` (bins with about the
+same number of samples); empty bins are skipped. The binning is the same as
+`sklearn.calibration.calibration_curve`. Hovering a point shows how many
+samples are in its bin, and the title shows the expected calibration error
+(ECE). `pos_label` is the positive class (default 1, as in `roc_curve`);
+`None` infers it as sklearn does, for {0, 1} or {-1, 1} labels. It must be a
+value of the same kind as the labels, and one of them when both classes are
+present. If no sample is positive, a warning says so.
+
+```python
+vis.calibration_curve(y_true, y_prob, n_bins=10, strategy="uniform")
+```
+
+The following `opts` are supported:
+- `opts.title`      : plot title (`string`; default includes ECE)
+- `opts.legend`     : two legend labels for curve and diagonal (`list`)
+- `opts.xlabel`     : x-axis label (`string`; default = `Mean predicted probability`)
+- `opts.ylabel`     : y-axis label (`string`; default = `Fraction of positives`)
+- `opts.layoutopts` : additional backend layout options (`dict`)
+
 #### vis.learning_curve
 This function draws named machine-learning metrics as line plots. It accepts a mapping from metric names to scalar values or equal-length 1D series and forwards to [`vis.line`](#visline).
 
@@ -1265,6 +1298,8 @@ vis.learning_curve(
 )
 ```
 
+
+For custom labels, use a metric-name mapping such as `opts={"legend": {"train_loss": "Training loss", "val_loss": "Validation loss"}}`. Pass the same mapping on updates and removals: metric order can change, and a subset of metrics can be updated without shifting labels. Missing mapping keys keep their metric names. Labels must be unique strings, and a fallback metric name cannot reuse an explicitly mapped label, even across separate calls. List/tuple legends remain positional when creating a plot. Updates and removals with list/tuple legends target metric names, as before, and warn when the list differs from the supplied metric names. Use the mapping form to update or remove traces whose display labels differ from their metric names.
 
 #### vis.stem
 This function draws a stem plot. It takes as input an `N` or `NxM` tensor
@@ -1290,8 +1325,8 @@ The following `opts` are supported:
 - `opts.colormap`   : colormap (`string`; default = `'Viridis'`)
 - `opts.xmin`       : clip minimum value (`number`; default = `X:min()`)
 - `opts.xmax`       : clip maximum value (`number`; default = `X:max()`)
-- `opts.columnnames`: `table` containing x-axis labels
-- `opts.rownames`   : `table` containing y-axis labels
+- `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+- `opts.rownames`   : `list` or `ndarray` containing y-axis labels
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.nancolor`   : color for plotting `NaN`s. If this is `None`, `NaN`s will be plotted as transparent. (`string`; default = `None`)
 
@@ -1331,7 +1366,7 @@ that contains the corresponding x-axis values.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.rownames`: `table` containing x-axis labels
+- `opts.rownames`: `list` or `ndarray` containing x-axis labels
 - `opts.stacked`    : stack multiple columns in `X`
 - `opts.legend`     : `table` containing legend labels
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
@@ -1373,6 +1408,7 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
+Masked entries in a NumPy masked array are excluded from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1459,12 +1495,12 @@ by their index alone.
 
 The following `opts` are supported:
 
-- `opts.labels`     : list of node labels (alternative to the `labels` arg)
+- `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
 - `opts.pad`        : node padding in px (`number`; default = 15)
 - `opts.thickness`  : node thickness in px (`number`; default = 20)
 - `opts.orientation`: `'h'` (default) or `'v'`
-- `opts.nodecolor`  : node color(s) (`string` or list of strings)
-- `opts.linkcolor`  : link color(s) (`string` or list of strings)
+- `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+- `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout.
 
 #### vis.dual_axis_lines
@@ -1493,6 +1529,7 @@ The following `opts` are supported:
 - `opts.bottom` :  Set the bottom margin of the plot
 - `opts.right` :  Set the right margin of the plot
 - `opts.left` :  Set the left margin of the plot
+- `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`). Inferred automatically when `X` contains datetime (`'date'`) or string/categorical (`'category'`) values.
 
 This is the image of the output:
 <p align="center"><img align="center" src="https://user-images.githubusercontent.com/19650074/198822367-666cc42e-4354-4a7a-8dd3-d8ff143f885d.gif" width="400" /></p>
@@ -1593,7 +1630,7 @@ Optional arguments:
 
 #### vis.get_env_list
 
-This function returns a list of all of the environments on the server at the time of calling. It takes no arguments.
+This function returns a list of all of the environments on the server at the time of calling. It takes no arguments. Returns `None` if the request fails or returns an invalid reply (unless `raise_exceptions=True`).
 
 
 #### vis.get_window_data
@@ -1745,11 +1782,12 @@ Arguments:
 
 #### vis.search_experiments
 
-This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
+This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Quote a name that is not a plain identifier, such as one with a space or a slash. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
 
 ```python
 vis.search_experiments("lr < 0.01 AND acc > 0.9")
 vis.search_experiments("status = finished AND (dataset contains mnist)")
+vis.search_experiments('"Train Loss" < 0.5 AND "metric.val/loss" < 0.6')
 ```
 
 Arguments:
