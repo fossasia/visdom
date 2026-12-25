@@ -152,6 +152,91 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
     def _env_ids(self, resp):
         return [record["env_id"] for record in self._window(resp)["content"]["records"]]
 
+    def page(self, **args):
+        return self.fetch(
+            "/experiments/hparams/page",
+            method="POST",
+            body=json.dumps({"win": "hp", **args}),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def test_query_pages_reach_the_last_match_without_rewriting_the_pane(self):
+        query = "epochs > 0"
+        store = ExperimentStore(self._app.storage)
+        for index in range(5):
+            store.log_experiment(f"extra-{index}", params={"epochs": 10})
+        expected = [run.env_id for run in store.search(query=query)]
+        response = self.hparams({"win": "hp", "query": query, "limit": 3})
+        first = self._window(response)["content"]
+        assert first["page"] == {"offset": 0, "limit": 3, "total": 7}
+        assert len(first["records"]) == 3
+        seen = self._env_ids(response)
+        self._app.server_state.readonly = True
+        for offset in (3, 6, 9):
+            reply = self.page(offset=offset)
+            assert reply.code == 200
+            data = json.loads(reply.body)
+            assert data["page"] == {"offset": offset, "limit": 3, "total": 7}
+            assert len(data["records"]) == len(expected[offset : offset + 3])
+            seen.extend(row["env_id"] for row in data["records"])
+        assert seen == expected
+        assert not data["records"]
+        assert not data["param_keys"]
+        assert self._window(response)["content"] == first
+
+    def test_sorted_pages_break_ties_in_scan_order(self):
+        store = ExperimentStore(self._app.storage)
+        store.log_experiment("run-d", params={"epochs": 10})
+        self.hparams({"win": "hp", "query": "epochs > 0", "limit": 1})
+        seen = []
+        for offset in range(3):
+            response = self.page(
+                offset=offset, sort_by="param.epochs", descending=False
+            )
+            seen.append(json.loads(response.body)["records"][0]["env_id"])
+        assert seen == ["run-a", "run-d", "run-b"]
+
+    def test_named_selection_filters_and_deduplicates_before_paging(self):
+        for query, expected in (
+            (None, ["run-c", "run-b", "run-a"]),
+            ("epochs > 0", ["run-b", "run-a"]),
+        ):
+            response = self.hparams(
+                {
+                    "win": "hp",
+                    "query": query,
+                    "env_ids": ["run-c", "run-b", "run-b", "run-a"],
+                    "limit": 1,
+                }
+            )
+            assert self._env_ids(response) == expected[:1]
+            data = json.loads(self.page(offset=1, limit=2).body)
+            assert data["page"]["total"] == len(expected)
+            assert [row["env_id"] for row in data["records"]] == expected[1:]
+        response = self.hparams({"env_ids": ["run-a", "unknown"], "limit": 1})
+        assert response.code == 404
+
+    def test_small_results_keep_the_original_content_shape(self):
+        response = self.hparams({"win": "hp", "query": "epochs > 0"})
+        assert set(self._window(response)["content"]) == {
+            "records",
+            "param_keys",
+            "metric_keys",
+            "tag_keys",
+        }
+        assert self.page(win="missing").code == 404
+        for bad in (
+            {"offset": -1},
+            {"offset": True},
+            {"limit": 0},
+            {"limit": 1001},
+            {"limit": 1.5},
+        ):
+            assert self.page(**bad).code == 400
+            assert self.hparams({"query": "epochs > 0", **bad}).code == 400
+        assert self.page(sort_by=[]).code == 400
+        assert self.page(descending="false").code == 400
+
     def test_query_creates_hparams_window(self):
         """A query registers an hparams window holding the matching runs."""
         resp = self.hparams({"query": "lr < 0.01"})

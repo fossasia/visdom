@@ -1849,6 +1849,22 @@ There is no "show everything" call: with neither `query` nor `env_ids` the serve
 
 The pane then keeps itself current: logging a run (`log_experiment`, `log_metrics`, `finish_experiment`) refreshes every open pane whose selection that run could affect, and pushes the rebuilt pane to connected clients. A pane selected by `query` is re-run on any logged run, since a run that did not match before may match now; a pane selected by `env_ids` only follows the runs it names. Refreshes are batched over a short window, so a training loop logging a metric every step costs one rebuild per burst rather than one per step.
 
+For more than 100 matching runs, use **Previous** and **Next** to browse the
+table. Sorting applies to the entire selection before paging. The default
+order is newest first for a query, or the supplied ID order for `env_ids`
+and `both`. Filters, row selection, comparisons, plots and downloads apply
+only to the loaded page. Paging does not change another viewer's dashboard.
+
+The HTTP create and update endpoints accept an optional zero-based `offset`
+and a `limit` of 1–1000 (default 100). To browse without modifying the pane,
+POST `{"eid":"main","win":"runs","offset":100,"limit":100}` to
+`/experiments/hparams/page`. The server reuses the pane's saved selection.
+Pass the same `sort_by` (for example, `metric.acc`) and `descending` boolean
+on each request for a custom order. The response contains the usual records
+and column keys plus `page` with `offset`, `limit`, and the matching `total`.
+An offset beyond the last match returns an empty records list. Results are
+live: newly logged runs can shift page boundaries between requests.
+
 #### vis.update_hparams
 
 This function changes or refreshes an existing hyper-parameter pane — the dedicated write path for `hparams` windows, since the generic update route only understands plot windows. Called with a `query`/`env_ids`/`mode` selection the pane's selection is replaced, under the rules of [`vis.hparams`](#vishparams); called with only `win` the selection stored on the window is re-run, a manual refresh that picks up runs logged (or newly matching) since the pane was built. That refresh is also what a logged run triggers on its own, so calling it by hand is mainly for panes in environments the server has not loaded. The pane keeps its id and position, is rebuilt in place, and the environment is saved so the update reaches disk immediately.

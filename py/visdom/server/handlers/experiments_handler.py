@@ -43,6 +43,7 @@ import tornado.web
 
 from visdom.experiments import (
     DEFAULT_DEBOUNCE_SECONDS,
+    DEFAULT_SORT_FIELD,
     METADATA_KEY,
     ExperimentStore,
     LiveUpdateQueue,
@@ -71,6 +72,26 @@ from visdom.utils.server_utils import (
 READONLY_MESSAGE = "Experiment writes are disabled while the server is in readonly mode"
 
 VALID_MODES = ("query", "env_ids", "both")
+DEFAULT_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 1000
+
+
+def _page_spec(spec, args):
+    """Keep pagination options on the saved selection only when supplied."""
+    page = dict(spec)
+    for key in ("offset", "limit"):
+        if key in args:
+            page[key] = args[key]
+    offset = page.get("offset", 0)
+    limit = page.get("limit", DEFAULT_PAGE_SIZE)
+    if type(offset) is not int or offset < 0:
+        raise tornado.web.HTTPError(400, reason="offset must be a non-negative integer")
+    if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
+        raise tornado.web.HTTPError(
+            400, reason=f"limit must be an integer from 1 to {MAX_PAGE_SIZE}"
+        )
+    return page
+
 
 #: How many unknown ids a 404 names before it summarizes the rest.
 UNKNOWN_IDS_SHOWN = 5
@@ -154,10 +175,15 @@ def _select_hparams(store, spec, resident):
     the worker never looks at state the loop may be editing underneath it, and
     it flattens on the way out, so what crosses back is the content itself.
     """
-    experiments = ExperimentHparamsHandler._select(
+    experiments, total = ExperimentHparamsHandler._select(
         ExperimentStore(store, env_provider=resident.get), spec
     )
-    return flatten_experiments([experiment.to_dict() for experiment in experiments])
+    content = flatten_experiments([experiment.to_dict() for experiment in experiments])
+    offset = spec.get("offset", 0)
+    limit = spec.get("limit", DEFAULT_PAGE_SIZE)
+    if offset or total > limit or spec.get("page_request"):
+        content["page"] = {"offset": offset, "limit": limit, "total": total}
+    return content
 
 
 def _validated_eid(args):
@@ -337,9 +363,7 @@ class ExperimentHparamsHandler(BaseHandler):
     def _select(store, spec):
         """Fetch the experiments a resolved spec names.
 
-        Mirrors the selection the ``Visdom.hparams`` client used to do: a query
-        goes through search, an ``env_ids`` selection reads only those
-        environments, and ``both`` searches then narrows by ``env_ids``. A
+        Search the whole store or the named runs in caller order. A
         malformed query raises ``HTTPError(400)``; ids that name no experiment
         at all raise ``HTTPError(404)``. Under ``both`` that is only the ids
         with no experiment behind them — one that exists but does not match the
@@ -347,34 +371,31 @@ class ExperimentHparamsHandler(BaseHandler):
         """
         wanted = spec.get("env_ids")
 
-        if spec.get("mode") == "env_ids":
-            experiments = []
+        def named_runs():
+            # Validate even the IDs outside the requested page. A missing run
+            # is an error, not a run silently dropped by the query.
             unknown = []
-            for env_id in wanted or []:
+            for env_id in wanted:
                 experiment = store.get_experiment(env_id)
                 if experiment is None:
                     unknown.append(env_id)
                 else:
-                    experiments.append(experiment)
+                    yield experiment
             if unknown:
                 raise _unknown_env_ids(unknown)
-            return experiments
 
+        default_sort = DEFAULT_SORT_FIELD if wanted is None else None
         try:
-            experiments = store.search(query=spec.get("query"))
+            return store.search_page(
+                query=spec.get("query"),
+                experiments=named_runs() if wanted is not None else None,
+                sort_by=spec.get("sort_by", default_sort),
+                descending=spec.get("descending", True),
+                offset=spec.get("offset", 0),
+                limit=spec.get("limit", DEFAULT_PAGE_SIZE),
+            )
         except QueryParseError as e:
             raise tornado.web.HTTPError(400, reason=_reason(str(e)))
-        if wanted is not None:
-            by_id = {experiment.env_id: experiment for experiment in experiments}
-            unknown = [
-                env_id
-                for env_id in wanted
-                if env_id not in by_id and store.get_experiment(env_id) is None
-            ]
-            if unknown:
-                raise _unknown_env_ids(unknown)
-            experiments = [by_id[eid] for eid in wanted if eid in by_id]
-        return experiments
 
     @staticmethod
     async def _build_content_off_loop(handler, spec):
@@ -389,7 +410,7 @@ class ExperimentHparamsHandler(BaseHandler):
         an ``env_ids`` selection only ever asks for the ids it names, so only
         those are named in it.
         """
-        wanted = spec["env_ids"] if spec.get("mode") == "env_ids" else None
+        wanted = spec["env_ids"]
         return await run_on_storage_executor(
             handler,
             _select_hparams,
@@ -403,6 +424,7 @@ class ExperimentHparamsHandler(BaseHandler):
         spec = ExperimentHparamsHandler._resolve_spec(
             args.get("query"), args.get("env_ids"), args.get("mode")
         )
+        spec = _page_spec(spec, args)
         eid = _validated_eid(args)
         win = args.get("win")
         # The pane is filed under ``str(win)`` whatever the id arrives as, and
@@ -486,6 +508,47 @@ class ExperimentHparamsHandler(BaseHandler):
     async def post(self):
         args = _decode_json_body(self.request.body)
         await self.wrap_func(self, args)
+
+
+class ExperimentHparamsPageHandler(BaseHandler):
+    """Read a page without moving, saving or broadcasting the shared pane."""
+
+    @check_auth
+    async def post(self):
+        args = _decode_json_body(self.request.body)
+        eid = _validated_eid(args)
+        win = args.get("win")
+        if not isinstance(win, str) or not win:
+            raise tornado.web.HTTPError(400, reason="'win' is required")
+        await ensure_env_loaded(self, eid)
+        lookup = ExperimentHparamsUpdateHandler._hparams_window
+        pane = lookup(self, eid, win)
+        saved = pane.get("hparams")
+        if not isinstance(saved, dict):
+            raise tornado.web.HTTPError(400, reason="window has no stored selection")
+
+        # The browser chooses a page and ordering, never a replacement query.
+        spec = ExperimentHparamsHandler._resolve_spec(
+            saved.get("query"), saved.get("env_ids"), saved.get("mode")
+        )
+        spec["limit"] = saved.get("limit", DEFAULT_PAGE_SIZE)
+        spec = _page_spec(spec, args)
+        spec["page_request"] = True
+        if "sort_by" in args:
+            sort_by = args["sort_by"]
+            if not isinstance(sort_by, str) or not sort_by:
+                raise tornado.web.HTTPError(400, reason="sort_by must be a field name")
+            spec["sort_by"] = sort_by
+        if "descending" in args:
+            if not isinstance(args["descending"], bool):
+                raise tornado.web.HTTPError(400, reason="descending must be boolean")
+            spec["descending"] = args["descending"]
+
+        with hold_envs(self, [eid]):
+            content = await ExperimentHparamsHandler._build_content_off_loop(self, spec)
+        if lookup(self, eid, win) is not pane:
+            raise tornado.web.HTTPError(409, reason="window changed while loading page")
+        self.write(content)
 
 
 class ExperimentHparamsUpdateHandler(BaseHandler):
@@ -583,6 +646,7 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
                     "pass a query and/or env_ids".format(win),
                 )
 
+        spec = _page_spec(spec, args)
         rebuilt_from = existing.get("contentID")
         with hold_envs(handler, [eid]):
             content = await ExperimentHparamsHandler._build_content_off_loop(

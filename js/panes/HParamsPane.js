@@ -15,6 +15,7 @@ import React, {
   useState,
 } from 'react';
 
+import { fetchHParamsPage } from '../api/experimentsApi';
 import HParamsCompare from './hparams/HParamsCompare';
 import HParamsFilters from './hparams/HParamsFilters';
 import HParamsMetrics from './hparams/HParamsMetrics';
@@ -79,8 +80,72 @@ function readContent(content) {
   };
 }
 
+const DEFAULT_SORT = { by: null, dir: null };
+
+function pageLabel({ offset, total }, count) {
+  if (!count) return `No runs on this page (${total} total)`;
+  return `${offset + 1}–${offset + count} of ${total} runs`;
+}
+
+function useHParamsPage({ content, contentID, envID, id, hparams }) {
+  const page = content && content.page;
+  const limit = page && page.limit;
+  // A live refresh of the same selection should reload the current page,
+  // whereas replacing the query should immediately show its initial rows.
+  const selection = useMemo(
+    () => JSON.stringify([envID, id, hparams]),
+    [envID, id, hparams]
+  );
+  const [target, setTarget] = useState(null);
+  const [loaded, setLoaded] = useState(null);
+  const [failed, setFailed] = useState(null);
+  const current = limit && loaded && loaded.selection === selection;
+  const pending = limit && target && target.selection === selection;
+  const sort = current ? loaded.target.sort : DEFAULT_SORT;
+
+  useEffect(() => {
+    if (!pending) {
+      setTarget(null);
+      setLoaded(null);
+      setFailed(null);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    setFailed(null);
+    fetchHParamsPage(envID, id, target.offset, limit, target.sort, signal)
+      .then((result) => {
+        if (!signal.aborted) {
+          setLoaded({ selection, target, content: result, contentID });
+        }
+      })
+      .catch(() => {
+        if (!signal.aborted) setFailed(target);
+      });
+    return () => controller.abort();
+  }, [pending, target, contentID, envID, id, limit, selection]);
+
+  const error = pending && failed === target;
+  const loading =
+    pending &&
+    !error &&
+    (!current || loaded.target !== target || loaded.contentID !== contentID);
+  const load = (offset, order = sort) =>
+    setTarget({ selection, offset, sort: order });
+
+  return {
+    content: current ? loaded.content : content,
+    sort,
+    load,
+    loading,
+    error,
+    retry: () => load(target.offset, target.sort),
+  };
+}
+
 var HParamsPane = (props) => {
-  const { content } = props;
+  const { content, sort, load, loading, error, retry } = useHParamsPage(props);
+  const page = content && content.page;
   const data = useMemo(() => readContent(content), [content]);
   const [view, setView] = useState('table');
   const [tableSort, setTableSort] = useState({ by: null, dir: null });
@@ -247,8 +312,9 @@ var HParamsPane = (props) => {
         <HParamsTable
           {...viewProps}
           records={visibleRecords}
-          sort={tableSort}
-          setSort={setTableSort}
+          sort={page ? sort : tableSort}
+          setSort={page ? (next) => load(0, next(sort)) : setTableSort}
+          serverSorted={!!page}
           colorBy={tableColorBy}
           setColorBy={setTableColorBy}
           selected={tableSelected}
@@ -291,7 +357,7 @@ var HParamsPane = (props) => {
         Could not read hyper-parameter data for this window.
       </HParamsMessage>
     );
-  } else if (data.records.length === 0) {
+  } else if (data.records.length === 0 && !page) {
     body = (
       <HParamsMessage>No experiments match this selection.</HParamsMessage>
     );
@@ -299,9 +365,46 @@ var HParamsPane = (props) => {
     body = (
       <div className="hparams-body">
         <div className="hparams-summary">
-          <span className="hparams-stat">
-            <b>{data.records.length}</b> runs
-          </span>
+          {page ? (
+            <>
+              <button
+                type="button"
+                className="hparams-export-btn"
+                disabled={loading || page.offset === 0}
+                onClick={() => load(Math.max(0, page.offset - page.limit))}
+              >
+                Previous
+              </button>
+              <span role="status" className="hparams-stat">
+                {loading ? 'Loading runs…' : pageLabel(page, records.length)}
+              </span>
+              <button
+                type="button"
+                className="hparams-export-btn"
+                disabled={loading || page.offset + page.limit >= page.total}
+                onClick={() => load(page.offset + page.limit)}
+              >
+                Next
+              </button>
+              {error ? (
+                <span role="alert">
+                  Could not load runs.{' '}
+                  <button
+                    type="button"
+                    className="hparams-link-btn"
+                    onClick={retry}
+                  >
+                    Retry
+                  </button>
+                </span>
+              ) : null}
+              <span>Filters, compare and export use this page only.</span>
+            </>
+          ) : (
+            <span className="hparams-stat">
+              <b>{data.records.length}</b> runs
+            </span>
+          )}
           <span className="hparams-stat">
             <b>{data.paramKeys.length}</b> params
           </span>
@@ -424,7 +527,11 @@ var HParamsPane = (props) => {
                 totalCount={records.length}
               />
             ) : null}
-            {renderView()}
+            {page && !records.length ? (
+              <HParamsMessage>No runs on this page.</HParamsMessage>
+            ) : (
+              renderView()
+            )}
           </div>
         </div>
       </div>

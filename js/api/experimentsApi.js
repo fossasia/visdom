@@ -9,6 +9,38 @@
 
 import serverPath from './serverPath';
 
+export async function fetchHParamsPage(eid, win, offset, limit, sort, signal) {
+  const body = { eid, win, offset, limit };
+  if (sort.by) {
+    body.sort_by = sort.by === 'run:name' ? 'name' : sort.by.replace(':', '.');
+    body.descending = sort.dir === 'desc';
+  }
+  const response = await window.fetch(
+    serverPath() + 'experiments/hparams/page',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+      signal,
+    }
+  );
+  if (!response.ok) throw new Error('Could not load runs.');
+  const content = await response.json();
+  if (
+    !content ||
+    !Array.isArray(content.records) ||
+    !content.page ||
+    content.page.offset !== offset ||
+    content.page.limit !== limit ||
+    !Number.isInteger(content.page.total) ||
+    content.page.total < 0
+  ) {
+    throw new Error('Invalid page of runs.');
+  }
+  return content;
+}
+
 export function fetchExperimentComparison(envIds, signal) {
   const ids = (envIds || []).filter((id) => typeof id === 'string');
   if (ids.length === 0) {

@@ -48,6 +48,7 @@ from visdom.server.handlers.socket_handlers import (
 )
 from visdom.server.handlers.experiments_handler import (
     ExperimentHparamsHandler,
+    ExperimentHparamsPageHandler,
     ExperimentHparamsUpdateHandler,
     make_live_queue,
 )
@@ -303,6 +304,11 @@ class Application(tornado.web.Application):
             (
                 r"%s/hparams" % experiments_url,
                 ExperimentHparamsHandler,
+                server_state_args,
+            ),
+            (
+                r"%s/hparams/page" % experiments_url,
+                ExperimentHparamsPageHandler,
                 server_state_args,
             ),
             (

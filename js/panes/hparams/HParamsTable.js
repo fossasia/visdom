@@ -155,6 +155,7 @@ const HParamsTable = ({
   tagKeys,
   sort,
   setSort,
+  serverSorted,
   colorBy,
   setColorBy,
   selected,
@@ -188,11 +189,11 @@ const HParamsTable = ({
   }, [columns]);
 
   const rows = useMemo(() => {
-    if (!activeSort.by) return records;
+    if (serverSorted || !activeSort.by) return records;
     const accessor = accessorFor(activeSort.by, columns);
     if (!accessor) return records;
     return records.slice().sort(makeComparator(accessor, activeSort.dir));
-  }, [records, activeSort, columns]);
+  }, [records, activeSort, columns, serverSorted]);
 
   const extent = useMemo(() => {
     if (!activeColorBy) return null;

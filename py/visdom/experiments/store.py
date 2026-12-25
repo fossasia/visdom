@@ -411,7 +411,7 @@ class ExperimentStore:
         """Return every stored :class:`Experiment`, across all environments."""
         return list(self.iter_experiments())
 
-    def _scan(self, query, sort_by, descending=True, keep=None):
+    def _scan(self, query, sort_by, descending=True, keep=None, experiments=None):
         """Scan every experiment once; return matches and how many there were.
 
         Returns the pieces both search entry points need: ``(present, missing,
@@ -445,7 +445,9 @@ class ExperimentStore:
         present = []
         missing = []
         total = 0
-        for experiment in self.iter_experiments():
+        if experiments is None:
+            experiments = self.iter_experiments()
+        for experiment in experiments:
             record = build_record(experiment)
             if compiled is not None and not compiled.matches(record):
                 continue
@@ -500,6 +502,8 @@ class ExperimentStore:
         descending=True,
         offset=0,
         limit=None,
+        *,
+        experiments=None,
     ):
         """Return one page of matches and the unpaged total, as ``(page, total)``.
 
@@ -511,6 +515,10 @@ class ExperimentStore:
         server happens to store. ``limit=None`` keeps every match, which is
         :meth:`search` with a count.
 
+        Pass an ordered iterable of ``experiments`` to search a selection
+        rather than the whole store. Filtering still precedes pagination and
+        ties retain the input order.
+
         Experiments with no value for ``sort_by`` — absent, ``None``, NaN or
         Inf — sort last, so they are only materialised while the page can still
         reach them.
@@ -518,7 +526,9 @@ class ExperimentStore:
         if offset < 0 or (limit is not None and limit < 0):
             raise ValueError("offset and limit must not be negative")
         keep = None if limit is None else offset + limit
-        present, missing, total = self._scan(query, sort_by, descending, keep)
+        present, missing, total = self._scan(
+            query, sort_by, descending, keep, experiments
+        )
         if not sort_by:
             page = [experiment for _, _, experiment in present]
         else:
