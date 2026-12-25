@@ -339,20 +339,27 @@ def test_curve_legend_warns_when_ndarray_legend_is_too_short(legend):
         assert _curve_legend(legend, ["ROC", "Chance"]) == ["ROC", "Chance"]
 
 
-def test_curve_methods_accept_ndarray_legend(capture_send):
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda viz, opts: viz.roc_curve(y_true=[0, 1], y_score=[0.1, 0.9], opts=opts),
+        lambda viz, opts: viz.pr_curve(y_true=[0, 1], y_score=[0.1, 0.9], opts=opts),
+        lambda viz, opts: viz.calibration_curve([0, 1], [0.1, 0.9], opts=opts),
+    ],
+    ids=["roc_curve", "pr_curve", "calibration_curve"],
+)
+def test_curve_methods_accept_ndarray_legend(capture_send, call):
     """roc_curve, pr_curve and calibration_curve preserve ndarray legends."""
-    viz, sent = capture_send
     legend = np.array(["Custom", "Ref"])
+    opts = {"legend": legend}
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        viz.roc_curve(y_true=[0, 1], y_score=[0.1, 0.9], opts={"legend": legend})
-        viz.pr_curve(y_true=[0, 1], y_score=[0.1, 0.9], opts={"legend": legend})
-        viz.calibration_curve([0, 1], [0.1, 0.9], opts={"legend": legend})
+        sent = capture_send(lambda viz: call(viz, opts))
 
-    assert len(sent) == 3
-    for payload in sent:
-        assert payload["opts"]["legend"] == ["Custom", "Ref"]
-        assert [trace["name"] for trace in payload["data"]] == ["Custom", "Ref"]
+    payload = sent["payload"]
+    assert payload["opts"]["legend"] == ["Custom", "Ref"]
+    assert [trace["name"] for trace in payload["data"]] == ["Custom", "Ref"]
+    assert opts["legend"] is legend
 
 
 @pytest.mark.parametrize(
