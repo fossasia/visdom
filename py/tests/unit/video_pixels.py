@@ -37,3 +37,34 @@ def test_video_clips_pixels_before_converting_to_bytes(
     # H.264 is lossy; wrapped pixels differ by hundreds rather than a few levels.
     assert np.max(np.abs(pixels.astype(int) - expected)) <= 8
     np.testing.assert_array_equal(tensor, original)
+
+
+@pytest.mark.parametrize("height,width", [(15, 15), (16, 15), (15, 16), (1, 1)])
+def test_video_encodes_frames_with_odd_dimensions(capture_send, height, width):
+    tensor = np.zeros((2, height, width, 3), dtype=np.uint8)
+    tensor[:, -1, :, :] = 255
+    tensor[:, :, -1, :] = 255
+    sent = capture_send(lambda client: client.video(tensor=tensor))
+    html = sent["payload"]["data"][0]["content"]
+    encoded = re.search(r"data:video/mp4;base64,([^\"]+)", html).group(1)
+    with av.open(io.BytesIO(base64.b64decode(encoded))) as container:
+        pixels = next(container.decode(video=0)).to_ndarray(format="rgb24")
+    assert pixels.shape[0] == height + height % 2
+    assert pixels.shape[1] == width + width % 2
+    if height > 1 and width > 1:
+        assert np.max(pixels[: height - 1, : width - 1]) <= 32
+    assert np.min(pixels[-1, -1]) >= 223
+
+
+def test_video_pads_one_frame_at_a_time(capture_send, monkeypatch):
+    padded_shapes = []
+    real_pad = np.pad
+
+    def recording_pad(array, *args, **kwargs):
+        padded_shapes.append(np.shape(array))
+        return real_pad(array, *args, **kwargs)
+
+    monkeypatch.setattr(np, "pad", recording_pad)
+    tensor = np.zeros((3, 15, 15, 3), dtype=np.uint8)
+    capture_send(lambda client: client.video(tensor=tensor))
+    assert padded_shapes == [(15, 15, 3)] * 3
