@@ -1130,9 +1130,16 @@ def _validate_curve_range(values, name):
 
 def _curve_legend(legend, default_legend, required=None):
     """Return exactly ``required`` legend labels (defaults to the length of
-    ``default_legend``), falling back to the defaults if too few are given."""
+    ``default_legend``), falling back to the defaults if too few are given.
+
+    A ``numpy.ndarray`` is flattened and converted through :func:`_label_list`
+    so string, byte-string and scalar-typed arrays work the same way as in
+    ``bar``, ``boxplot`` and ``violin``.
+    """
     if required is None:
         required = len(default_legend)
+    if isndarray(legend):
+        legend = _label_list(legend)
     if not isinstance(legend, (tuple, list)) or len(legend) < required:
         if legend is not None:
             warnings.warn(
