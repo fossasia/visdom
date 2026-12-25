@@ -8,6 +8,7 @@
 import datetime
 import warnings
 
+from visdom.utils.server_utils import escape_eid
 from visdom.utils.shared_utils import get_rand_id
 
 try:
@@ -35,11 +36,11 @@ class VisdomCallback(TrainerCallback):
     Check these values for secrets before enabling tracking. Transformers
     masks arguments ending in ``_token``, but other credentials can remain.
 
-    Each ``train()`` opens fresh windows and saves the env on completion.
-    A tracked run finishes then, so later evaluations only plot. Subsequent
-    tracked runs use separate envs, including hyperparameter search trials.
-    If training raises, ``Trainer`` skips ``on_train_end`` and the experiment
-    stays ``running``.
+    Use a fresh env for each tracked run. If an online lookup finds a run
+    or fails, the callback warns and only plots. Subsequent tracked calls
+    to ``train()`` use separate envs, including hyperparameter search trials.
+    Finishing the experiment and saving the env are best-effort. If training
+    raises or the finish request fails, the experiment may stay running.
 
     Only the world-zero process logs. Visdom failures are warnings, never
     errors, but each send is a synchronous request on the training thread.
@@ -76,6 +77,31 @@ class VisdomCallback(TrainerCallback):
             "transformers_%Y%m%d_%H%M%S"
         )
         return f"{base}_{get_rand_id()[:8]}"
+
+    def _can_track(self):
+        """Avoid merging into another run. The server does not reserve names."""
+        if self.viz.offline:
+            return True
+        try:
+            # Match the server's stored ID and ask only for the count.
+            eid = escape_eid(self.env).replace('"', r"\"")
+            reply = self.viz.search_experiments(query=f'env_id = "{eid}"', limit=0)
+            total = reply["total"]
+            if type(total) is not int or total < 0:
+                raise ValueError("invalid experiment count")
+        except Exception:
+            warnings.warn(
+                "VisdomCallback failed to check for an existing experiment. "
+                "Skipping tracking for this run."
+            )
+            return False
+        if total:
+            warnings.warn(
+                "This environment already has an experiment. Skipping tracking "
+                "for this run. Choose a fresh env to track a new experiment."
+            )
+            return False
+        return True
 
     @staticmethod
     def _model_params(model):
@@ -155,7 +181,8 @@ class VisdomCallback(TrainerCallback):
                 # The previous experiment is terminal and rejects new writes.
                 self.env = self._new_env()
         self._trained = True
-        if self._params is None:
+        self._tracking = False
+        if self._params is None or not self._can_track():
             return
         params = {k: v for k, v in args.to_sanitized_dict().items() if v != "None"}
         params.update(self._model_params(kwargs.get("model")))

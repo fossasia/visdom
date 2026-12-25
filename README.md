@@ -666,7 +666,9 @@ To enable [experiment tracking](#vissearch_experiments), pass `params={}` or add
 
 If omitted, `viz` defaults to a new `visdom.Visdom()` client. The first run uses `env`, then falls back to the client's non-`main` environment or a timestamp with a random suffix. Each later tracked `train()` on the same callback gets a fresh environment, including each hyperparameter search trial. An explicit name becomes the prefix for later runs. Use `callback.env` to find the current one.
 
-Training completion marks the experiment `finished`. Later evaluations update only the plots. If training raises, `Trainer` skips the end hook and the experiment stays `running`. Only the main process logs. Each send is a synchronous request on the training thread.
+Use a fresh environment for tracking. If the environment already has a running or finished experiment, or the server cannot confirm it is free, the callback warns and continues plotting there without recording or finishing an experiment. The check does not reserve the name. Give concurrent jobs distinct names, including when replaying offline logs, which cannot check the server.
+
+Only the main process logs. Each request runs synchronously on the training thread. Visdom failures produce warnings. Finishing an experiment and saving the environment are best-effort. If training raises or the finish request fails, the experiment can stay `running`. Evaluations after training update only the plots.
 
 See `example/train_transformers_example.py` for a full working example.
 

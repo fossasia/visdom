@@ -43,6 +43,8 @@ pytestmark = pytest.mark.unit
 def _mock_viz():
     viz = Mock()
     viz.env = "main"
+    viz.offline = False
+    viz.search_experiments.return_value = {"total": 0}
     viz.line.side_effect = lambda **kw: kw.get("win") or "window_" + kw["opts"]["title"]
     viz.experiment.return_value = {"env_id": "run"}
     viz.log_metrics.return_value = {"env_id": "run"}
@@ -143,11 +145,62 @@ def test_default_plots_without_collecting_config():
 
     args.to_sanitized_dict.assert_not_called()
     model.config.to_dict.assert_not_called()
+    viz.search_experiments.assert_not_called()
     viz.experiment.assert_not_called()
     viz.log_metrics.assert_not_called()
     viz.finish_experiment.assert_not_called()
     viz.line.assert_called_once()
     viz.save.assert_called_once_with(["run"])
+
+
+@pytest.mark.parametrize("client_env", [False, True])
+def test_occupied_env_only_plots_and_next_trial_can_track(args, client_env):
+    viz = _mock_viz()
+    env = 'sweep/"λ"'
+    if client_env:
+        viz.env = env
+    callback = VisdomCallback(viz, env=None if client_env else env, params={})
+    viz.search_experiments.return_value = {"total": 1}
+    with pytest.warns(UserWarning, match="already has an experiment"):
+        _begin(callback, args)
+    viz.search_experiments.assert_called_once_with(
+        query=r'env_id = "sweep_\"λ\""', limit=0
+    )
+    _log(callback, args, {"loss": 1.0})
+    _end(callback, args)
+    assert callback.env == env
+    assert viz.line.call_args.kwargs["env"] == env
+    viz.experiment.assert_not_called()
+    viz.log_metrics.assert_not_called()
+    viz.finish_experiment.assert_not_called()
+
+    viz.search_experiments.return_value = {"total": 0}
+    _begin(callback, args)
+    assert callback.env != env
+    assert viz.experiment.call_args.kwargs["env"] == callback.env
+
+
+@pytest.mark.parametrize("reply", [None, "<html>error</html>", {"total": False}])
+def test_failed_lookup_skips_tracking(args, reply):
+    viz = _mock_viz()
+    viz.search_experiments.return_value = reply
+    callback = VisdomCallback(viz, env="run", params={})
+    with pytest.warns(UserWarning, match="failed to check"):
+        _begin(callback, args)
+    _log(callback, args, {"loss": 1.0})
+    _end(callback, args)
+    viz.experiment.assert_not_called()
+    viz.finish_experiment.assert_not_called()
+    viz.log_metrics.assert_not_called()
+    viz.line.assert_called_once()
+
+
+def test_offline_tracking_does_not_query_server(args):
+    viz = _mock_viz()
+    viz.offline = True
+    _begin(VisdomCallback(viz, env="offline", params={}), args)
+    viz.search_experiments.assert_not_called()
+    viz.experiment.assert_called_once()
 
 
 def test_params_must_be_a_dict():
