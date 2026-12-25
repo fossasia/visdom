@@ -2453,7 +2453,15 @@ class RetireHandler(InternalHandler):
         if payload is None:
             return
 
-        workspace_id = (str(payload.get("workspace_id") or "")).strip()
+        raw_workspace_id = payload.get("workspace_id")
+        if raw_workspace_id is None:
+            workspace_id = ""
+        elif not isinstance(raw_workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+        else:
+            workspace_id = raw_workspace_id.strip()
         if not workspace_id:
             self.set_status(400)
             self.write({"error": "workspace_id is required"})

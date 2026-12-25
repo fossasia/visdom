@@ -162,6 +162,24 @@ class TestTheInternalPort(InternalPortCase):
         self.assertEqual(allowed.code, 200)
         self.assertEqual(json.loads(allowed.body)["dry_run"], True)
 
+    def test_retiring_rejects_non_string_workspace_id(self):
+        for bad_id in (123, ["ws-a"], True, False, {"id": "ws-a"}):
+            with self.subTest(workspace_id=bad_id):
+                resp = self.signed_post(
+                    "/_retire",
+                    {"workspace_id": bad_id, "older_than_days": 7},
+                    "admin-key",
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body), {"error": "workspace_id must be a string"}
+                )
+
+        oversized = b'{"workspace_id": ' + b"9" * 5000 + b', "older_than_days": 7}'
+        resp = self.signed_post_raw("/_retire", oversized)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("error", json.loads(resp.body))
+
     def test_retiring_refuses_a_bad_request(self):
         for body in [
             {"older_than_days": 7},
