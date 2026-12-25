@@ -19,6 +19,7 @@ TODOs, and a natural future home for the data_model classes.
 import logging
 import threading
 import time
+from weakref import WeakValueDictionary
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -130,6 +131,10 @@ class StateAccessorsMixin:
     def env_delete_watches(self):
         return self.server_state.env_delete_watches
 
+    @property
+    def history_locks(self):
+        return self.server_state.history_locks
+
     def mark_dirty(self, eid):
         """Mark an environment for persistence through the shared state."""
         return self.server_state.mark_dirty(eid)
@@ -227,6 +232,7 @@ class ServerState:
         # these are told as the delete starts and keep saying so until their
         # holder is done.
         self.env_delete_watches = {}
+        self.history_locks = WeakValueDictionary()
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
         # A single worker keeps the writes serialized, so two saves of the same

@@ -20,6 +20,23 @@ pytestmark = [
 ]
 
 
+def test_trace_benchmark_checks_multiple_pages_and_the_live_tail():
+    trace = run_benchmark(
+        "trace",
+        "--points-per-trace",
+        "10001",
+        "--updates",
+        "2",
+        "--batch-size",
+        "3",
+        "--max-points",
+        "9",
+        "--archive-history",
+    )["trace"]
+    assert trace["archived_points"] == 10_007
+    assert trace["retained_points"] == 9
+
+
 def run_benchmark(*args):
     root = Path(__file__).resolve().parents[3]
     process = subprocess.Popen(

@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+"""Disk history for a single append-only scalar trace in a rolling plot."""
+
+import asyncio
+import math
+import os
+from contextlib import AsyncExitStack
+
+from tornado.web import HTTPError
+
+from visdom.server.history_store import ScalarHistoryStore
+from visdom.utils.server_utils import (
+    check_max_points,
+    create_args_for_append,
+    ensure_env_loaded,
+    hold_envs,
+    register_window,
+    run_on_storage_executor,
+    watch_env_deletes,
+    window,
+)
+from visdom.utils.shared_utils import copy_json_data, get_rand_id
+
+
+def _store(root):
+    # Resolve paths only on the storage worker. The archive root itself must
+    # stay under the current workspace, including when purging an environment.
+    if os.path.islink(os.path.join(root, "history")):
+        raise OSError("Refusing a symlinked history directory")
+    return ScalarHistoryStore(root)
+
+
+def delete_history(root, eid):
+    if root and eid:
+        _store(root).delete_env(eid)
+
+
+def detach(panes):
+    """Copies contain just the live points. Never let a copy write to the original file."""
+    if isinstance(panes, dict):
+        for pane in panes.values():
+            if isinstance(pane, dict):
+                pane.pop("history_id", None)
+                pane.pop("archive_history", None)
+
+
+async def settled_env(handler, eid, win=None):
+    """Wait for archive writes before closing, copying or editing a pane.
+
+    A close must put the published pane on the undo stack, not the one from
+    before its points reached disk. For an entire environment take the locks
+    in insertion order, including any new panes started while we waited.
+    The caller can use the result until its next await on the same event loop.
+    """
+    env = await ensure_env_loaded(handler, eid)
+    locks = getattr(handler, "history_locks", None)
+    if env is None or not locks:
+        return env
+    with hold_envs(handler, [eid]):
+        async with AsyncExitStack() as stack:
+            held = set()
+            while True:
+                pending = [
+                    lock
+                    for (other, window_id), lock in locks.items()
+                    if other == eid
+                    and (win is None or window_id == win)
+                    and lock not in held
+                ]
+                if not pending:
+                    break
+                for lock in pending:
+                    await stack.enter_async_context(lock)
+                    held.add(lock)
+    if handler.state.get(eid) is env:
+        return env
+
+
+def _trace(data):
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise HTTPError(400, reason="archive_history requires one scalar trace")
+    trace = data[0]
+    x, y = trace.get("x"), trace.get("y")
+    if (
+        trace.get("type") not in ("scatter", "scattergl")
+        or trace.get("meta") == "mesh"
+        or "content" in trace
+        or not isinstance(x, list)
+        or not isinstance(y, list)
+        or len(x) != len(y)
+        or not x
+        or any(
+            type(v) is not int and (type(v) is not float or not math.isfinite(v))
+            for axis in (x, y)
+            for v in axis
+        )
+    ):
+        raise HTTPError(400, reason="expected paired finite numeric x and y values")
+    return trace
+
+
+def _append(root, eid, key, name, trace):
+    _store(root).append(eid, key, name, trace["x"], trace["y"])
+
+
+def _pane(handler, eid, win):
+    return handler.state.get(eid, {}).get("jsons", {}).get(win)
+
+
+async def write_if_archived(handler, args, eid, *, creating):
+    """Handle an archive write, leaving ordinary plots on the synchronous path."""
+    opts = args.get("opts") or {}
+    defaults = args.get("opts_create") or {}
+    if not isinstance(opts, dict):
+        raise HTTPError(400, reason="opts must be an object")
+    win = args.get("win")
+    if isinstance(win, (dict, list)):
+        raise HTTPError(400, reason="invalid window id")
+    locks = handler.history_locks
+    key = (eid, win)
+    requested = opts.get("archive_history", False)
+    if type(requested) is not bool or "history_id" in opts:
+        raise HTTPError(400, reason="invalid archive options")
+    if not requested and key not in locks:
+        if creating:
+            return False
+        current = _pane(handler, eid, win)
+        if not (current and current.get("archive_history") is True) and not (
+            isinstance(defaults, dict) and defaults.get("archive_history")
+        ):
+            return False
+    if not creating:
+        handler.validate_request(args)
+
+    # Serialize concurrent appends to this pane across the disk await. A
+    # different pane can progress while this one waits. Weak entries expire
+    # once there is no holder or waiter.
+    with hold_envs(handler, [eid]), watch_env_deletes(handler, eid) as watch:
+        async with locks.setdefault(key, asyncio.Lock()):
+            if watch.deleted:
+                raise HTTPError(409, reason="environment was deleted")
+            old = _pane(handler, eid, win)
+            if not creating and old is None and args.get("append"):
+                args = create_args_for_append(args)
+                opts = args.get("opts") or {}
+                creating = True
+            if creating:
+                if not opts.get("archive_history"):
+                    return False
+                check_max_points(opts)
+                if (
+                    opts["archive_history"] is not True
+                    or opts.get("max_points") is None
+                    or opts.get("store_history")
+                ):
+                    raise HTTPError(400, reason="archive_history requires max_points")
+                trace = _trace(args.get("data"))
+                # window() trims its input in place. Archive the complete batch.
+                pane = window(dict(args, data=copy_json_data(args["data"])))
+                pane["archive_history"] = True
+                pane["history_id"] = get_rand_id()
+                name = trace.get("name")
+            else:
+                if (
+                    not old
+                    or not old.get("archive_history")
+                    or not old.get("history_id")
+                ):
+                    if requested:
+                        raise HTTPError(
+                            400, reason="enable archive_history at creation"
+                        )
+                    return False
+                args = handler.existing_window_args(args)
+                opts = args.get("opts") or {}
+                check_max_points(opts)
+                if (
+                    opts.get("archive_history", True) is not True
+                    or opts.get("store_history")
+                    or args.get("delete")
+                    or {"id", "type", "content", "command"} & opts.keys()
+                ):
+                    raise HTTPError(400, reason="archived traces are append-only")
+                name = old["content"]["data"][0].get("name")
+                if args.get("name") not in (None, name) or opts.get(
+                    "legend", [name]
+                ) != [name]:
+                    raise HTTPError(400, reason="archive trace name cannot change")
+                if (
+                    not args.get("data")
+                    and not args.get("append")
+                    and args.get("name") is None
+                ):
+                    return False
+                if not args.get("append"):
+                    raise HTTPError(400, reason="archived traces are append-only")
+                trace = _trace(args.get("data"))
+                # Apply to a bounded copy first. A rejected update or failed
+                # disk write must not advance the viewer's pane or its version.
+                pane, patch = handler.update_packet(
+                    copy_json_data(old),
+                    args,
+                    handler.max_text_lines,
+                    handler.max_old_content,
+                    handler.max_image_history,
+                    handler.max_plot_history,
+                )
+            if not handler.env_path or not eid:
+                raise HTTPError(
+                    400, reason="history needs persistent environment storage"
+                )
+            await run_on_storage_executor(
+                handler, _append, handler.env_path, eid, pane["history_id"], name, trace
+            )
+            if watch.deleted or _pane(handler, eid, win) is not old:
+                raise HTTPError(409, reason="window changed while archiving")
+            if creating:
+                register_window(handler, pane, eid)
+            else:
+                handler.state[eid]["jsons"][win] = pane
+                handler.publish_update(handler, args, eid, pane, patch)
+            return True
+
+
+def _read(root, eid, key, offset, limit):
+    return _store(root).read(eid, key, offset=offset, limit=limit + 1)
+
+
+async def read_page(handler, eid, win, options):
+    if not isinstance(options, dict) or not isinstance(win, str):
+        raise HTTPError(400, reason="history needs a window and page options")
+    offset, limit = options.get("offset", 0), options.get("limit", 1000)
+    if (
+        type(offset) is not int
+        or offset < 0
+        or type(limit) is not int
+        or not 1 <= limit <= 10000
+    ):
+        raise HTTPError(400, reason="invalid history page")
+    pane = _pane(handler, eid, win)
+    if (
+        not pane
+        or pane.get("archive_history") is not True
+        or not pane.get("history_id")
+        or not handler.env_path
+    ):
+        raise HTTPError(400, reason="window does not have an archive")
+    points = await run_on_storage_executor(
+        handler, _read, handler.env_path, eid, pane["history_id"], offset, limit
+    )
+    handler.write_json(
+        {"offset": offset, "points": points[:limit], "has_more": len(points) > limit}
+    )

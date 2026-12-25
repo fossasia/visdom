@@ -463,7 +463,10 @@ def purge_env(store, eid):
     Both files go in the one visit to the worker, so nothing the loop schedules
     in between can land between them.
     """
+    from visdom.server.scalar_history import delete_history
+
     clear_deleted(store, eid)
+    delete_history(getattr(store, "env_path", None), eid)
     store.delete_env(eid)
 
 

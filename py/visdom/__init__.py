@@ -2554,6 +2554,27 @@ class Visdom(object):
             create=False,
         )
 
+    def get_window_history(self, win, env=None, *, offset=0, limit=1000):
+        """Read a page from a plot created with `opts.archive_history=True`.
+
+        Returns raw JSON with `points`, `offset` and `has_more`, or None offline.
+        Points are ordered by arrival, starting at zero. Advance the offset by
+        the number of points returned to read the next page.
+        """
+        if not isstr(win) or not win:
+            raise ValueError("win must be a non-empty window id")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("limit must be an integer between 1 and 10000")
+        if self.offline:
+            return None
+        return self._send(
+            msg={"win": win, "eid": env, "history": {"offset": offset, "limit": limit}},
+            endpoint="win_data",
+            create=False,
+        )
+
     def set_window_data(self, data, win=None, env=None):
         """
         This function sets all the window data for a specified window in
@@ -4084,6 +4105,8 @@ class Visdom(object):
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
         - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
+        - `opts.archive_history`  : archive all points of one 2D trace on disk
+                                    when using `opts.max_points`
         - `opts.legend`           : `list` or `tuple` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
@@ -4091,6 +4114,12 @@ class Visdom(object):
                                     `aspectmode` is `'manual'`
         """
         _check_line_update(update)
+        if opts and opts.get("archive_history"):
+            if opts.get("store_history"):
+                raise ValueError("archive_history and store_history cannot be combined")
+            limit = opts.get("max_points")
+            if update is None and (type(limit) is not int or limit < 1):
+                raise ValueError("archive_history requires a positive max_points")
         if opts and opts.get("store_history") and update is not None:
             raise ValueError(
                 "Cannot use store_history=True together with the update parameter"
@@ -4428,6 +4457,8 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.fillarea`    : fill area below line (`boolean`; not supported for 3D)
+        - `opts.archive_history`: archive all points of a single 2D line on
+                                  disk when using `opts.max_points`
         - `opts.markers`     : show markers (`boolean`; default = `false`)
         - `opts.markersymbol`: marker symbol (`string`; default = `'dot'`)
         - `opts.markersize`  : marker size (`number` or `np.array`; default = `'10'`)
