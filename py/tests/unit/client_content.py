@@ -330,6 +330,15 @@ def test_table_rejects_rows_that_are_not_one_dimensional(capture_send):
         capture_send(lambda v: v.table([np.array([[1, 2]])], headers=["a", "b"]))
 
 
+def test_table_does_not_mutate_caller_opts(capture_send):
+    caller_opts = {"title": "leaderboard"}
+    sent = capture_send(
+        lambda v: v.table([[1, 2]], headers=["a", "b"], opts=caller_opts)
+    )
+    assert sent["payload"]["opts"]["editable"] is True
+    assert caller_opts == {"title": "leaderboard"}
+
+
 # ------------------------------------------------------------ html_table ----
 
 
@@ -464,6 +473,186 @@ def test_learning_curve_sends_one_named_update_per_metric(offline_client):
     assert all(m["win"] == "w1" for m in updates)
 
 
+@pytest.mark.parametrize("update", ["append", "replace"])
+def test_learning_curve_update_keeps_the_window_title_and_labels(
+    offline_client, update
+):
+    """The defaults are for new windows; an update must not rename the pane."""
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0], "b": [2.0]}, step=[2], win="w1", update=update
+        )
+
+    for msg in sends_to(send, "update"):
+        # Defaults may go in opts for an older server, but only as create-only
+        # keys, which a server drops when the window is already there.
+        defaults = {"title", "xlabel", "ylabel"} & set(msg["opts"])
+        assert defaults <= set(msg.get("opts_create", ()))
+        assert msg["layout"] == {}
+
+
+def test_learning_curve_append_to_a_missing_window_creates_it_with_defaults(
+    offline_client,
+):
+    exists = patch.object(offline_client, "win_exists", side_effect=[False, True])
+    with exists as win_exists:
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0], "b": [2.0]}, step=[1], win="w1", update="append"
+            )
+
+    # One check per metric, as line() does; learning_curve adds none.
+    assert win_exists.call_count == 2
+    (created,) = sends_to(send, "events")
+    assert created["win"] == "w1"
+    assert created["opts"]["title"] == "Learning Curve"
+    assert created["layout"]["xaxis"]["title"] == {"text": "step"}
+    assert created["layout"]["yaxis"]["title"] == {"text": "metric"}
+    (appended,) = sends_to(send, "update")
+    assert appended["name"] == "b"
+    assert "title" not in appended["opts"]
+
+
+def test_learning_curve_append_to_an_existing_window_sends_no_defaults(
+    offline_client,
+):
+    with patch.object(offline_client, "win_exists", return_value=True) as win_exists:
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append"
+            )
+
+    assert win_exists.call_count == 1
+    (msg,) = sends_to(send, "update")
+    assert not {"title", "xlabel", "ylabel", "_create_defaults"} & set(msg["opts"])
+    assert msg["layout"] == {}
+    # Used only if the window is closed before the append lands.
+    assert msg["opts_create"] == {
+        "title": "Learning Curve",
+        "xlabel": "step",
+        "ylabel": "metric",
+    }
+    assert msg["layout_create"]["title"] == {"text": "Learning Curve"}
+
+
+@pytest.mark.parametrize("exists", [None, True])
+def test_learning_curve_append_says_how_to_create_the_window(offline_client, exists):
+    """An unknown probe, or a window closed after it, can still be created."""
+    with patch.object(offline_client, "win_exists", return_value=exists):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append"
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["opts_create"]["title"] == "Learning Curve"
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "step"}
+    assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+    # Only a window known to exist keeps the defaults out of opts.
+    assert ("title" in msg["opts"]) == (exists is None)
+
+
+def test_line_append_after_an_unknown_probe_sends_layout_create(offline_client):
+    with patch.object(offline_client, "win_exists", return_value=None):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.line(
+                Y=[1.0], X=[1], win="w1", update="append", opts={"title": "t"}
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["layout_create"]["title"] == {"text": "t"}
+    assert "opts_create" not in msg
+
+
+def test_line_append_to_an_existing_window_is_unchanged(offline_client):
+    """Without learning-curve defaults, a confirmed append sends what dev did."""
+    with patch.object(offline_client, "win_exists", return_value=True):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.line(
+                Y=[1.0], X=[1], win="w1", update="append", opts={"title": "t"}
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert "layout_create" not in msg and "opts_create" not in msg
+
+
+def test_learning_curve_with_every_default_given_still_sends_its_layout(
+    offline_client,
+):
+    """Nothing to default, but the append may still have to create the window."""
+    opts = {"title": "Loss", "xlabel": "epoch", "ylabel": "loss"}
+    with patch.object(offline_client, "win_exists", return_value=True):
+        with patch.object(offline_client, "_send", return_value="w1") as send:
+            offline_client.learning_curve(
+                {"a": [1.0]}, step=[2], win="w1", update="append", opts=opts
+            )
+
+    (msg,) = sends_to(send, "update")
+    assert "opts_create" not in msg
+    assert msg["layout_create"]["title"] == {"text": "Loss"}
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "epoch"}
+
+
+def test_learning_curve_in_offline_mode_logs_the_defaults(tmp_path):
+    import visdom
+
+    log = tmp_path / "offline.log"
+    viz = visdom.Visdom(offline=True, log_to_filename=str(log))
+    with patch.object(viz, "win_exists") as win_exists:
+        viz.learning_curve({"a": [1.0]}, step=[1], win="w1")
+        viz.learning_curve({"a": [0.5]}, step=[2], win="w2", update="append")
+
+    win_exists.assert_not_called()
+    (_, created), (_, appended) = [
+        json.loads(line) for line in log.read_text().splitlines()
+    ]
+    assert created["opts"]["title"] == "Learning Curve"
+    assert created["layout"]["xaxis"]["title"] == {"text": "step"}
+    assert created["layout"]["yaxis"]["title"] == {"text": "metric"}
+    # Replaying the append to a missing window still builds the full layout.
+    assert appended["opts"]["title"] == "Learning Curve"
+    assert appended["opts_create"]["title"] == "Learning Curve"
+    assert appended["layout_create"]["title"] == {"text": "Learning Curve"}
+    assert appended["layout_create"]["xaxis"]["title"] == {"text": "step"}
+    assert appended["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
+def test_learning_curve_append_without_preflight_marks_its_defaults_create_only(
+    offline_client,
+):
+    """The server may create the window from this append; only then are they used.
+
+    They go in opts as well, so a server that doesn't read opts_create still
+    names the pane it creates.
+    """
+    offline_client.use_preflight_checks = False
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0]}, step=[1], win="w1", update="append", opts={"xlabel": "epoch"}
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert "_create_defaults" not in msg["opts"]
+    assert msg["opts"]["title"] == "Learning Curve"
+    assert msg["opts"]["xlabel"] == "epoch"
+    assert msg["opts"]["ylabel"] == "metric"
+    assert msg["opts_create"] == {"title": "Learning Curve", "ylabel": "metric"}
+    assert msg["layout"] == {}
+    assert msg["layout_create"]["title"] == {"text": "Learning Curve"}
+    assert msg["layout_create"]["xaxis"]["title"] == {"text": "epoch"}
+    assert msg["layout_create"]["yaxis"]["title"] == {"text": "metric"}
+
+
+def test_learning_curve_update_sends_opts_the_caller_passed(offline_client):
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"a": [1.0]}, step=[2], win="w1", update="append", opts={"title": "Loss"}
+        )
+
+    (msg,) = sends_to(send, "update")
+    assert msg["opts"]["title"] == "Loss"
+
+
 def test_learning_curve_remove_deletes_the_named_trace(offline_client):
     with patch.object(offline_client, "_send", return_value="w1") as send:
         offline_client.learning_curve({"a": [1.0]}, win="w1", update="remove")
@@ -512,6 +701,55 @@ def test_update_window_opts_sends_layout_without_content(capture_send):
     assert sent["payload"]["opts"]["title"] == "T"
     assert sent["payload"]["layout"]["title"] == {"text": "T"}
     assert sent["payload"]["layout"]["xaxis"]["title"] == {"text": "x"}
+
+
+def test_update_window_opts_sends_3d_axes_under_scene(capture_send):
+    """A 3D window keeps its axes in ``scene``, so they are sent there too."""
+    sent = capture_send(
+        lambda v: v.update_window_opts("w1", {"xtick": False, "zlabel": "depth"})
+    )
+    scene = sent["payload"]["layout"]["scene"]
+    assert scene["xaxis"]["showticklabels"] is False
+    assert scene["zaxis"]["title"] == {"text": "depth"}
+    assert "yaxis" not in scene
+
+
+def test_update_window_opts_omits_scene_without_axis_opts(capture_send):
+    """An empty scene would carry nothing, so none is sent."""
+    sent = capture_send(lambda v: v.update_window_opts("w1", {"title": "T"}))
+    assert "scene" not in sent["payload"]["layout"]
+
+
+def test_update_window_opts_accepts_a_zero_tick_step(capture_send):
+    """A zero step means automatic ticks, so it must not divide into nticks."""
+    opts = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 0}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["dtick"] == 0
+    assert layout["scene"]["xaxis"]["dtick"] == 0
+    assert "nticks" not in layout["scene"]["xaxis"]
+
+
+def test_update_window_opts_lets_layoutopts_remove_the_scene(capture_send):
+    opts = {"title": "T", "layoutopts": {"plotly": {"scene": None}}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"]["title"] == {"text": "T"}
+    assert "scene" not in sent["payload"]["layout"]
+
+
+def test_update_window_opts_accepts_date_bounds(capture_send):
+    """Date bounds are strings, so there is no span to divide into nticks."""
+    opts = {
+        "xtickmin": "2020-01-01",
+        "xtickmax": "2020-12-31",
+        "xtickstep": 86400000,
+    }
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    layout = sent["payload"]["layout"]
+    for axis in (layout["xaxis"], layout["scene"]["xaxis"]):
+        assert axis["range"] == ["2020-01-01", "2020-12-31"]
+        assert axis["dtick"] == 86400000
+        assert "nticks" not in axis
 
 
 def test_update_window_opts_routes_env(capture_send):
@@ -787,6 +1025,24 @@ def test_get_env_list_reads_local_state_when_offline(offline_client):
     assert offline_client.get_env_list() == ["cached"]
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        False,
+        None,
+        "",
+        "<html>Login</html>",
+        json.dumps({"error": "failed"}),
+        json.dumps("main"),
+        json.dumps(["main", 123]),
+        json.dumps([None]),
+    ],
+)
+def test_get_env_list_returns_none_on_failed_or_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_list() is None
+
+
 def test_get_env_state_returns_the_parsed_env(offline_client):
     with replies(offline_client, json.dumps({"jsons": {"w1": {}}})):
         assert offline_client.get_env_state("e1") == {"jsons": {"w1": {}}}
@@ -798,9 +1054,104 @@ def test_get_env_state_returns_none_when_the_env_is_missing(offline_client, repl
         assert offline_client.get_env_state("ghost") is None
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        "",
+        "<html>Login</html>",
+        json.dumps(["main"]),
+        json.dumps(None),
+    ],
+)
+def test_get_env_state_returns_none_on_invalid_reply(offline_client, reply):
+    with replies(offline_client, reply):
+        assert offline_client.get_env_state("e1") is None
+
+
 def test_get_env_state_returns_none_when_offline(offline_client):
     offline_client.offline = True
     assert offline_client.get_env_state("e1") is None
+
+
+@pytest.mark.parametrize(
+    "reply, exc",
+    [
+        ("<html>Login</html>", json.JSONDecodeError),
+        (False, TypeError),
+        (json.dumps("main"), ValueError),
+    ],
+)
+def test_env_queries_raise_on_invalid_reply_when_raise_exceptions_is_true(
+    offline_client, reply, exc
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply):
+        with pytest.raises(exc):
+            offline_client.get_env_list()
+        with pytest.raises(exc):
+            offline_client.get_env_state("e1")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps({"error": "x"}),
+        json.dumps(["main", 123]),
+        json.dumps([None]),
+    ],
+)
+def test_get_env_list_raises_on_wrong_shape_when_raise_exceptions_is_true(
+    offline_client, reply
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply), pytest.raises(ValueError):
+        offline_client.get_env_list()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps(["main"]),
+        json.dumps(None),
+    ],
+)
+def test_get_env_state_raises_on_wrong_shape_when_raise_exceptions_is_true(
+    offline_client, reply
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, reply), pytest.raises(ValueError):
+        offline_client.get_env_state("e1")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(lambda c: c.get_env_list(), id="get_env_list"),
+        pytest.param(lambda c: c.get_env_state("e1"), id="get_env_state"),
+    ],
+)
+def test_env_queries_handle_json_recursion_error(offline_client, query):
+    with replies(offline_client, "{}"), patch(
+        "visdom.json.loads",
+        side_effect=RecursionError("maximum recursion depth exceeded"),
+    ):
+        assert query(offline_client) is None
+
+        offline_client.raise_exceptions = False
+        assert query(offline_client) is None
+
+        offline_client.raise_exceptions = True
+        with pytest.raises(RecursionError):
+            query(offline_client)
+
+
+def test_get_env_state_returns_none_for_missing_env_when_raise_exceptions_is_true(
+    offline_client,
+):
+    offline_client.raise_exceptions = True
+    with replies(offline_client, json.dumps({"error": "no such env"})):
+        assert offline_client.get_env_state("ghost") is None
 
 
 def test_delete_envs_fans_out_one_call_per_env(offline_client):

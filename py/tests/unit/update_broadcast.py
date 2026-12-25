@@ -1329,6 +1329,13 @@ def test_lowering_limit_trims_each_scatter_trace_and_point_attributes():
     assert pane["content"]["data"][1:] == before["content"]["data"][1:]
 
 
+def test_rolling_limit_leaves_a_2d_mesh_whole():
+    mesh = dict(plot_data(x=[0, 1, None], y=[0, 1, None]), meta="mesh")
+    pane = window(window_args(data=[mesh], opts={"max_points": 1}))
+    assert pane["content"]["data"][0]["x"] == [0, 1, None]
+    assert pane["content"]["data"][0]["y"] == [0, 1, None]
+
+
 def test_oversized_rolling_batch_then_empty_batch():
     pane = window(window_args(data=[plot_data(x=[0], y=[0])], opts={"max_points": 2}))
     for batch in ([1, 2, 3, 4, 5], []):
