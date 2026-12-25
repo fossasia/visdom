@@ -1231,6 +1231,12 @@ def _json_legend_label(label):
 
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
+    # Boolean addition acts like OR, and float16 can round adjacent heights
+    # before they are averaged. Widen only the affected integration inputs.
+    if np.asarray(y).dtype.type in (np.bool_, np.float16):
+        y = np.asarray(y, dtype=np.float64)
+    if np.asarray(x).dtype.type in (np.bool_, np.float16):
+        x = np.asarray(x, dtype=np.float64)
     trapezoid = getattr(np, "trapezoid", None)
     if trapezoid is not None:
         return float(trapezoid(y, x))
@@ -2229,6 +2235,8 @@ class Visdom(object):
 
         A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`,
         `tag.owner`) when it is ambiguous; metrics compare on their latest value.
+        Quote a name that is not a plain identifier, such as one with a space or
+        a slash: `"Train Loss" < 0.5`, `"metric.val/loss" < 0.5`.
         `query=None` returns everything. Results are sorted by `sort_by` (any of
         those same names, newest-created first by default) and paged with
         `limit`/`offset`.
@@ -2512,36 +2520,67 @@ class Visdom(object):
             quiet=True,
         )
 
+    def _parse_json_reply(self, response, expected_type, item_type=None):
+        """Parse and validate JSON; return None on bad replies unless raise_exceptions."""
+        if not self.raise_exceptions and not isinstance(
+            response, (str, bytes, bytearray)
+        ):
+            return None
+        try:
+            parsed = json.loads(response)
+        except (ValueError, RecursionError):
+            if self.raise_exceptions:
+                raise
+            return None
+
+        if not isinstance(parsed, expected_type):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} response, got {}".format(
+                        expected_type.__name__, type(parsed).__name__
+                    )
+                )
+            return None
+        if item_type is not None and not all(
+            isinstance(item, item_type) for item in parsed
+        ):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} of {} items".format(
+                        expected_type.__name__, item_type.__name__
+                    )
+                )
+            return None
+        return parsed
+
     def get_env_list(self):
         """
         This function returns a list of all of the env names that are currently
-        in the server.
+        in the server, or None if the request fails or returns an invalid reply
+        (when raise_exceptions is not True).
         """
         if self.offline:
             return list(self.env_list)
-        else:
-            # `default_eid=False` matters here: `/env_state` answers with one
-            # env's windows when it is given an `eid`, and with the env list
-            # only when it is not.
-            return json.loads(
-                self._send({}, endpoint="env_state", quiet=True, default_eid=False)
-            )
+        # `default_eid=False` matters here: `/env_state` answers with one
+        # env's windows when it is given an `eid`, and with the env list
+        # only when it is not.
+        response = self._send({}, endpoint="env_state", quiet=True, default_eid=False)
+        return self._parse_json_reply(response, list, item_type=str)
 
     def get_env_state(self, env):
         """
         This function returns the state of a specific environment,
         containing all window data as a dict of {window_id: window_json}.
 
-        Returns None if the environment does not exist.
+        Returns None if the environment does not exist, or if the request fails
+        or returns an invalid reply (when raise_exceptions is not True).
         """
         assert isinstance(env, str), "env should be a string"
         if self.offline:
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
-        if response is False:
-            return None
-        parsed = json.loads(response)
-        if isinstance(parsed, dict) and "error" in parsed:
+        parsed = self._parse_json_reply(response, dict)
+        if parsed is None or "error" in parsed:
             return None
         return parsed
 
@@ -2935,16 +2974,15 @@ class Visdom(object):
             # If opts title is not added, the title is not added to the top right of the window.
             # We add the paramater to opts manually if it exists.
             opts = dict()
-            if "title" in figure_dict["layout"]:
-                title_prop = figure_dict["layout"]["title"]
-
-                # The title is now officially under a 'text' subproperty. Previously, the property
-                # itself could also directly reference the title.
-                # Although this latter behavior is now deprecated, we support both possibilities.
-                # Docs reference: https://plot.ly/python/reference/#layout-title-text
-                opts["title"] = (
-                    title_prop["text"] if "text" in title_prop else title_prop
-                )
+            # _normalize_title_strings has already turned a bare string title
+            # into {"text": ...}. Only that text names the pane; a title that
+            # just sets styling (title_x, title_font, ...), or anything else,
+            # leaves the pane title unset.
+            # Docs reference: https://plot.ly/python/reference/#layout-title-text
+            title_prop = figure_dict["layout"].get("title")
+            if isinstance(title_prop, dict) and title_prop.get("text") is not None:
+                opts["title"] = title_prop["text"]
+                _title2str(opts)
             if "width" in figure_dict["layout"]:
                 opts["width"] = figure_dict["layout"]["width"]
             if "height" in figure_dict["layout"]:
