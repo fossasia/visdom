@@ -229,6 +229,15 @@ def test_line_masked_x_and_z_are_sent_as_gaps(capture_send, axis):
     assert sent["payload"]["data"][0][axis.lower()] == [3.0, None, 5.0]
 
 
+@pytest.mark.parametrize("axis", ["X", "Z"])
+def test_line_masked_x_or_z_shared_by_all_lines(capture_send, axis):
+    """A masked 1D X or Z is repeated for every line with its mask."""
+    Y = np.arange(6.0).reshape(3, 2)
+    sent = capture_send(lambda v: v.line(Y, **{axis: MASKED_LINE}))
+    traces = sent["payload"]["data"]
+    assert [t[axis.lower()] for t in traces] == [[3.0, None, 5.0]] * 2
+
+
 def test_line_fully_masked_y_is_all_gaps(capture_send):
     """A line with every value masked is sent as gaps only."""
     sent = capture_send(lambda v: v.line(np.ma.masked_all(3)))
