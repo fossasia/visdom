@@ -162,6 +162,7 @@ vis.stem(
 |--------|---------|-------------|
 | `opts.colormap` | `'Viridis'` | Colormap (`string`) |
 | `opts.legend` | — | Table containing legend names |
+| `opts.multi_series` | `false` | Treat row-vector `X` (shape `1xM`) as `M` separate series (`boolean`; automatically enabled when a single-timestamp `Y` is provided) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 
 ## vis.heatmap

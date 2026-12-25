@@ -4949,13 +4949,6 @@ class Visdom(object):
             assert isinstance(
                 multi_series_val, (bool, np.bool_)
             ), "multi_series should be a boolean"
-        multiseries_val = opts.pop("multiseries", None)
-        if multiseries_val is not None:
-            assert isinstance(
-                multiseries_val, (bool, np.bool_)
-            ), "multiseries should be a boolean"
-
-        val = multi_series_val if multi_series_val is not None else multiseries_val
 
         X = np.asarray(X)
         if X.ndim > 2:
@@ -4963,14 +4956,15 @@ class Visdom(object):
         assert (
             X.ndim == 0 or X.ndim == 1 or X.ndim == 2
         ), "X should be one or two-dimensional"
+        assert X.size > 0, "X should have at least one point"
 
         # Determine multi-series handling for row-vector X inputs (e.g. shape (1, M) with M > 1):
-        # 1. If explicitly specified via opts.multi_series / multiseries, honor that boolean.
+        # 1. If explicitly specified via opts.multi_series, honor that boolean.
         # 2. Otherwise (default), treat as multi-series when Y provides a single timestamp.
         # 3. Otherwise, preserve legacy behavior and treat as a 1D sequence of M points.
         is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
-        if val is not None:
-            multi_series = bool(val)
+        if multi_series_val is not None:
+            multi_series = bool(multi_series_val)
         elif is_row_matrix:
             multi_series = Y is not None and np.asarray(Y).size == 1
         else:
@@ -4999,7 +4993,11 @@ class Visdom(object):
             if multi_series and X.shape[0] == 1:
                 if Y.size == 1:
                     Y = np.atleast_2d(Y)
-                elif Y.size == X.shape[1]:
+                elif Y.shape in (
+                    (X.shape[1],),
+                    (1, X.shape[1]),
+                    (X.shape[1], 1),
+                ):
                     Y = Y.reshape((1, X.shape[1]))
             else:
                 if (

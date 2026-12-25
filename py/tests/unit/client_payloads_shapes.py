@@ -266,7 +266,6 @@ def test_stem_handles_single_timestamp_multi_series_matrix(capture_send):
     )
     assert caller_opts == {"multi_series": True}
     assert "multi_series" not in sent["payload"]["opts"]
-    assert "multiseries" not in sent["payload"]["opts"]
     assert len(sent["payload"]["data"]) == 2
     traces = sent["payload"]["data"]
     assert traces[0]["name"] == "1"
@@ -325,7 +324,7 @@ def test_stem_does_not_infer_multi_series_from_legend_length(capture_send):
 
 
 def test_stem_handles_numpy_bool_multi_series_opt(capture_send):
-    """NumPy boolean scalars (np.bool_ / np.bool) are accepted for multi_series and multiseries."""
+    """NumPy boolean scalars (np.bool_ / np.bool) are accepted for multi_series."""
     sent_true = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
@@ -336,16 +335,6 @@ def test_stem_handles_numpy_bool_multi_series_opt(capture_send):
     assert len(sent_true["payload"]["data"]) == 2
     assert "multi_series" not in sent_true["payload"]["opts"]
 
-    sent_alias = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            Y=np.array([100.0]),
-            opts={"multiseries": np.bool_(True)},
-        )
-    )
-    assert len(sent_alias["payload"]["data"]) == 2
-    assert "multiseries" not in sent_alias["payload"]["opts"]
-
     sent_false = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
@@ -353,6 +342,32 @@ def test_stem_handles_numpy_bool_multi_series_opt(capture_send):
         )
     )
     assert len(sent_false["payload"]["data"]) == 1
+
+
+@pytest.mark.parametrize(
+    "y",
+    [
+        np.array([1.0, 2.0, 3.0, 4.0]),
+        np.array([[1.0, 2.0, 3.0, 4.0]]),
+        np.array([[1.0], [2.0], [3.0], [4.0]]),
+    ],
+)
+def test_stem_multi_series_reshapes_matching_1d_and_vector_y(capture_send, y):
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0, 30.0, 40.0]]),
+            Y=y,
+            opts={"multi_series": True},
+        )
+    )
+    traces = sent["payload"]["data"]
+    assert len(traces) == 4
+    assert [segments(t["x"]) for t in traces] == [
+        [[1.0, 1.0]],
+        [[2.0, 2.0]],
+        [[3.0, 3.0]],
+        [[4.0, 4.0]],
+    ]
 
 
 def test_stem_does_not_mutate_caller_opts(capture_send):
@@ -563,16 +578,16 @@ def test_stem_squeezes_multidimensional_inputs_with_singleton_dims(capture_send)
             "multi_series should be a boolean",
         ),
         (
-            dict(X=np.ones((2, 2)), opts=dict(multiseries=123)),
-            "multiseries should be a boolean",
-        ),
-        (
             dict(X=np.ones((2, 2)), opts=dict(multi_series=np.int64(1))),
             "multi_series should be a boolean",
         ),
         (
-            dict(X=np.ones((2, 2)), opts=dict(multiseries=np.int64(0))),
-            "multiseries should be a boolean",
+            dict(X=np.ones((1, 4)), Y=np.ones((2, 2)), opts=dict(multi_series=True)),
+            "number of rows in X and Y must match",
+        ),
+        (
+            dict(X=np.empty((1, 0))),
+            "X should have at least one point",
         ),
     ],
 )
