@@ -628,10 +628,9 @@ class TestUnreadableModels(unittest.TestCase):
             best_score=None,
         )
 
-    def test_an_unconfigured_booster_raises_on_its_rounds(self):
-        with self.assertRaises(xgb.core.XGBoostError):
-            xgb.Booster().num_boosted_rounds()
-        self.assertIsNone(VisdomXGBLogger._rounds(xgb.Booster()))
+    def test_an_unconfigured_booster_is_read_without_raising(self):
+        # xgboost < 3.5 raises on its rounds, 3.5 reports 0.
+        self.assertIn(VisdomXGBLogger._rounds(xgb.Booster()), (None, 0))
         self.assertIsNone(VisdomXGBLogger._model_id(xgb.Booster()))
 
     def run_epochs(self, models, start):
