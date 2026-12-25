@@ -710,7 +710,9 @@ class Application(tornado.web.Application):
         rule the base follows. If any save raises, the ``atexit`` call runs the
         whole thing again instead of returning early with a workspace's changes
         still only in memory. The lock keeps two callers from writing the same
-        files at once while the flag is still clear.
+        files at once while the flag is still clear. When ``self.readonly`` is
+        set, ``save_all`` is skipped for every workspace as well, while dirty
+        marks are still cleared and shutdown is marked complete.
         """
         with self._workspaces_shutdown_lock:
             if self._workspaces_shut_down:
@@ -722,7 +724,7 @@ class Application(tornado.web.Application):
                 failures.append(error)
             for _workspace_id, state in self.workspace_env_manager.workspace_spaces():
                 try:
-                    if state.env_path is not None:
+                    if not self.readonly and state.env_path is not None:
                         state.storage.save_all(state.state)
                 except Exception as error:
                     failures.append(error)
