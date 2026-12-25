@@ -390,25 +390,34 @@ def parse_query(text: str) -> Node:
     return _Parser(tokenize(text)).parse()
 
 
+def _walk(value: Any, path: str) -> Any:
+    """Follow the dotted ``path`` into nested dicts, or return ``_MISSING``."""
+    for part in path.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return _MISSING
+        value = value[part]
+    return value
+
+
 def lookup_field(record: dict, key: str, default: Any = None) -> Any:
     """Resolve ``key`` in ``record``: exact key first, then into nested dicts.
 
-    A nested param is reachable bare (``optimizer.lr``) and namespaced
-    (``param.optimizer.lr``). :func:`build_record` stores the latter's dict under
-    ``param.optimizer``, so the first two parts are also tried as one name.
+    A name in the record can have dots itself, as ``param.optimizer`` does, so
+    if walking ``key`` part by part finds nothing, the names it starts with are
+    tried, longest first.
     """
     if not isinstance(record, dict):
         return default
     if key in record:
         return record[key]
-    parts = key.split(".")
-    for cut in (2, 1):
-        value = record.get(".".join(parts[:cut]), _MISSING)
-        for part in parts[cut:]:
-            value = value.get(part, _MISSING) if isinstance(value, dict) else _MISSING
-        if value is not _MISSING:
-            return value
-    return default
+    value = _walk(record, key)
+    if value is _MISSING:
+        names = [name for name in record if key.startswith(name + ".")]
+        for name in sorted(names, key=len, reverse=True):
+            value = _walk(record[name], key[len(name) + 1 :])
+            if value is not _MISSING:
+                break
+    return default if value is _MISSING else value
 
 
 def _to_number(value: Any) -> Optional[int | float]:
