@@ -175,15 +175,16 @@ which Black 23.1.0 uses to format Python files. Visdom itself still
 requires Python 3.12 or newer.
 
 From the repository root on macOS or Linux, choose an **unused directory**.
-If `.venv` already exists, set `hook_env` to a different path, such as
-`"$HOME/.visdom-hooks"`. The `mkdir` check stops the setup from reusing
-an existing environment's Python links.
+The default is `.venv`. If it already exists, run
+`hook_env="$HOME/.visdom-hooks"` before the setup below, choosing a path
+that does not exist. The `mkdir` check prevents reuse of an existing
+environment's Python links.
 
 For Python 3.13, use `python3.13 -m venv "$hook_env"` in place of the
 Python 3.12 command below.
 
 ```sh
-hook_env="$PWD/.venv"
+hook_env="${hook_env:-$PWD/.venv}"
 mkdir "$hook_env" &&
 python3.12 -m venv "$hook_env" &&
 . "$hook_env/bin/activate" &&
@@ -193,11 +194,15 @@ pre-commit run black --files py/visdom/__init__.py
 ```
 
 If the hook still reports an `ast.Str` error, pre-commit may have reused a
-cached Python 3.14 environment. Give this checkout its own hook cache and
-repeat the `export` in each new shell before committing.
+cached Python 3.14 environment. Give this checkout its own hook cache.
+In each new shell, run the following from the repository root before
+committing. If you chose an alternate path, set `hook_env` to that same
+path first.
 
 ```sh
-export PRE_COMMIT_HOME="$VIRTUAL_ENV/pre-commit-cache"
+hook_env="${hook_env:-$PWD/.venv}"
+. "$hook_env/bin/activate" &&
+export PRE_COMMIT_HOME="$VIRTUAL_ENV/pre-commit-cache" &&
 pre-commit run black --files py/visdom/__init__.py
 ```
 
