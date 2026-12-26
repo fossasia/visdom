@@ -322,7 +322,12 @@ class _Parser:
         """
         token = self._peek()
         if token is not None and token.kind == "STRING":
-            return self._advance().value
+            token = self._advance()
+            if not token.value.strip():
+                raise QueryParseError(
+                    "field name must not be empty at position {0}".format(token.pos)
+                )
+            return token.value
         return self._expect("IDENT", what="a field name").value
 
     def _parse_value(self) -> Any:

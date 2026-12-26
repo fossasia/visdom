@@ -338,6 +338,11 @@ class TestQuotedFieldNames(unittest.TestCase):
         with self.assertRaises(QueryParseError):
             parse_query("3 < 5")
 
+    def test_empty_or_whitespace_quoted_field_name_is_rejected(self):
+        for text in ('"" = 1', "'' = 1", '"   " < 5', r'"\t\n" = 1'):
+            with self.subTest(text=text), self.assertRaises(QueryParseError):
+                parse_query(text)
+
 
 class TestParseLimits(unittest.TestCase):
     """Oversized queries are rejected at the boundary, not parsed into work."""
