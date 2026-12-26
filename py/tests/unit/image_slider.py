@@ -130,6 +130,31 @@ def test_client_payload_coerces_numpy_array_scalar(capture_send):
     assert isinstance(block["selected"], int)
 
 
+def test_client_payload_coerces_torch_scalar_tensors(capture_send):
+    torch = pytest.importorskip("torch")
+    for tensor in (
+        torch.tensor(2, dtype=torch.int64),
+        torch.tensor([2], dtype=torch.int64),
+        torch.tensor(2.0, dtype=torch.float32),
+    ):
+        sent = capture_send(lambda v: v.update_image_slider("win_a", tensor))
+        block = sent["payload"]["data"][0]
+        assert block["selected"] == 2
+        assert type(block["selected"]) is int
+
+
+def test_client_payload_rejects_invalid_torch_tensors(offline_client):
+    torch = pytest.importorskip("torch")
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", torch.tensor([1, 2]))
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", torch.tensor(True))
+    with pytest.raises(ValueError):
+        offline_client.update_image_slider("win_a", torch.tensor(2.5))
+    with pytest.raises(ValueError):
+        offline_client.update_image_slider("win_a", torch.tensor(float("nan")))
+
+
 # ------------------------------------------------------------- wrap_func ----
 
 
