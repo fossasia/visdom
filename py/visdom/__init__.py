@@ -3494,7 +3494,8 @@ class Visdom(object):
         `img` is a `CxHxW` or `HxW` tensor (uint8 or float, same rules as
         `image()`). `heatmap` is an `HxW` float array. Values are expected in
         [0, 1] but any finite range is accepted — values outside [0, 1] are
-        rescaled via min-max normalization before blending. NaN maps to 0;
+        rescaled via min-max normalization before blending, except for
+        nonconstant maps within rounding error of 1. NaN maps to 0;
         infinite values are clamped to the [0, 1] boundary. The two are
         blended in Python and sent as a single image, so no frontend changes
         are required.
@@ -3561,7 +3562,10 @@ class Visdom(object):
                 "img must be 2D (H,W) or 3D (C,H,W); got {}D".format(img.ndim)
             )
 
-        heatmap = np.asarray(heatmap, dtype=np.float32)
+        # Keep wider floats until rescaling so nearby activations stay distinct.
+        heatmap = np.asarray(heatmap)
+        if heatmap.dtype.kind != "f" or heatmap.dtype.itemsize < 4:
+            heatmap = heatmap.astype(np.float32)
         if heatmap.shape != (H, W):
             raise ValueError(
                 "heatmap shape {} does not match image ({},{})".format(
@@ -3569,14 +3573,29 @@ class Visdom(object):
                 )
             )
         finite = np.isfinite(heatmap)
-        h_min = float(np.min(heatmap, where=finite, initial=np.inf))
-        h_max = float(np.max(heatmap, where=finite, initial=-np.inf))
-        if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0):
+        h_min = np.min(heatmap, where=finite, initial=np.inf)
+        h_max = np.max(heatmap, where=finite, initial=-np.inf)
+        # A sum of probabilities can round a couple of steps past one.
+        # An absolute tolerance around zero would erase small signed ranges.
+        tol = min(np.finfo(np.float32).eps, 2 * np.finfo(heatmap.dtype).eps)
+        # Constant out-of-range maps still have zero overlay strength.
+        near_one = 1.0 - tol <= h_min < h_max <= 1.0 + tol
+        if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0) and not near_one:
             if h_max > h_min:
-                heatmap = (heatmap - h_min) / (h_max - h_min)
+                with np.errstate(over="ignore"):
+                    span = h_max - h_min
+                if not np.isfinite(span):
+                    # Opposite finite extremes can overflow when subtracted.
+                    scale = max(abs(h_min), abs(h_max))
+                    heatmap = heatmap / scale
+                    h_min = h_min / scale
+                    span = h_max / scale - h_min
+                heatmap = (heatmap - h_min) / span
             else:
                 heatmap = np.where(finite, 0.0, heatmap)
+        heatmap = heatmap.astype(np.float32, copy=False)
         heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
+        np.clip(heatmap, 0.0, 1.0, out=heatmap)
 
         colormap = opts.get("colormap", "jet")
         try:

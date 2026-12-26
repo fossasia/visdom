@@ -14,6 +14,13 @@ from PIL import Image
 
 pytestmark = pytest.mark.unit
 
+EPS = np.finfo(np.float32).eps
+
+
+def _extreme_overlay(dtype):
+    limit = np.finfo(dtype).max
+    return np.array([-limit, 0, limit, np.nan, np.inf, -np.inf], dtype=dtype)
+
 
 @pytest.mark.parametrize(
     "raw,normalized",
@@ -24,6 +31,18 @@ pytestmark = pytest.mark.unit
         ([2.0, 2.0, np.nan, np.inf, -np.inf], [0.0, 0.0, 0.0, 1.0, 0.0]),
         ([0.2, 0.8, np.nan, np.inf, -np.inf], [0.2, 0.8, 0.0, 1.0, 0.0]),
         ([np.nan, np.inf, -np.inf], [0.0, 1.0, 0.0]),
+        (np.array([1.0, 1.0 + 2**-52, 1.0 + 2**-51]), [1.0, 1.0, 1.0]),
+        ([-EPS, 0.0, EPS, np.inf], [0.0, 0.5, 1.0, 1.0]),
+        (np.array([-1e-8, 0.0, 1e-8]), [0.0, 0.5, 1.0]),
+        (np.array([1.0, 1.0 + 1e-8]), [0.0, 1.0]),
+        ([0.5, 1.0 + EPS], [0.0, 1.0]),
+        ([1.0, 1.0 + EPS], [1.0, 1.0]),
+        ([1.0 + EPS, 1.0 + EPS, np.inf], [0.0, 0.0, 1.0]),
+        ([1.0, 1.0], [1.0, 1.0]),
+        ([1.0, 1.0 + 2 * EPS], [0.0, 1.0]),
+        (np.array([1e8, 1e8 + 1, 1e8 + 2]), [0.0, 0.5, 1.0]),
+        (_extreme_overlay(np.float32), [0.0, 0.5, 1.0, 0.0, 1.0, 0.0]),
+        (_extreme_overlay(np.float64), [0.0, 0.5, 1.0, 0.0, 1.0, 0.0]),
     ],
 )
 @pytest.mark.parametrize("strided", [False, True])
@@ -32,7 +51,7 @@ def test_overlay_rescaling_preserves_missing_and_infinite_values(
     capture_send, raw, normalized, strided, matplotlib
 ):
     image = np.full((1, len(raw)), 100, dtype=np.uint8)
-    heatmap = np.array([raw], dtype=np.float32)
+    heatmap = np.asarray(raw, dtype=getattr(raw, "dtype", np.float32))[None, :]
     if strided:
         heatmap = np.repeat(heatmap, 2, axis=1)[:, ::2]
     original = heatmap.copy()
@@ -45,10 +64,16 @@ def test_overlay_rescaling_preserves_missing_and_infinite_values(
             return np.asarray(png).copy()
 
     if matplotlib:
-        pytest.importorskip("matplotlib.cm")
+        cm = pytest.importorskip("matplotlib.cm")
     with nullcontext() if matplotlib else patch.dict(sys.modules, {"matplotlib": None}):
-        actual = render(heatmap)
+        with np.errstate(over="raise", invalid="raise"):
+            actual = render(heatmap)
         expected = render(np.array([normalized], dtype=np.float32))
+    # Every reference includes a full-strength sample. At the default alpha
+    # its pixel is halfway between the gray base and the colormap endpoint.
+    endpoint = cm.jet(1.0)[:3] if matplotlib else (1.0, 0.0, 0.0)
+    pixel = [(100 + int(channel * 255)) // 2 for channel in endpoint]
+    np.testing.assert_array_equal(expected[0, normalized.index(1.0)], pixel)
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(heatmap, original)
     np.testing.assert_array_equal(image, 100)
