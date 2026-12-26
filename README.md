@@ -1178,7 +1178,7 @@ The following `opts` are supported:
 
 #### vis.sunburst
 This function draws a sunburst chart. It takes two input arrays: `labels` and `parents`.
-Values from the `labels` array define the sector's label or name. Values from the `parents` array define the hierarchical structure, indicating which parent sector a sector belongs to -- note that at least one entry in `parents` must be an empty string `""`, marking the root of the hierarchy. Keep in mind that the `labels` and `parents` arrays must be of equal length. There is an optional third array called `values`, which is used to display a numerical value when hovering over a sector. If provided, the `values` array must be the same length as `labels` and `parents`.
+Values from the `labels` array define the sector's label or name. Values from the `parents` array define the hierarchical structure, indicating which parent sector a sector belongs to -- note that at least one entry in `parents` must be an empty string `""`, marking the root of the hierarchy. Keep in mind that the `labels` and `parents` arrays must be of equal length. There is an optional third array called `values`, which is used to display a numerical value when hovering over a sector. If provided, the `values` array must be the same length as `labels` and `parents`, and must contain only finite, non-negative numbers.
 
 Examples: `vis.sunburst(labels, parents, opts)` or `vis.sunburst(labels, parents, values, opts)`
 
@@ -1496,7 +1496,7 @@ equal-length arrays:
 
 - `source`: source node index of each link (`N` array of ints)
 - `target`: target node index of each link (`N` array of ints)
-- `value` : magnitude of each link (`N` array of non-negative numbers)
+- `value` : magnitude of each link (`N` array of finite, non-negative numbers)
 
 `labels` is an optional list of node names. If omitted, nodes are referenced
 by their index alone.
