@@ -392,6 +392,7 @@ The following API is currently supported:
 - [`vis.contour`](#viscontour)  : contour plots
 - [`vis.roc_curve`](#visroc_curve)  : ROC curves
 - [`vis.pr_curve`](#vispr_curve)  : precision-recall curves
+- [`vis.calibration_curve`](#viscalibration_curve)  : calibration curves (reliability diagrams)
 - [`vis.quiver`](#visquiver)   : quiver plots
 - [`vis.mesh`](#vismesh)     : mesh plots
 - [`vis.sankey`](#vissankey)   : sankey (flow) diagrams
@@ -572,6 +573,8 @@ See `example/train_lightning_example.py` for a full working example.
 
 **Note:** panes are keyed on the estimator instance, so refitting the same estimator updates the panes it already owns instead of opening new ones. Two different estimator objects always get their own panes, even of the same class.
 
+**Note:** the per-fold fits made inside `GridSearchCV`/`RandomizedSearchCV` and inside the cross-validation helpers (`cross_val_score`, `cross_validate`, `cross_val_predict`, `learning_curve`, `validation_curve`, `permutation_test_score`) do not get panes of their own. The same goes for the fits a meta-estimator such as `VotingClassifier` makes of its sub-estimators, including when joblib's threading backend runs them on other threads.
+
 **Note:** one logger is active at a time. Calling `autolog()` again switches the active env **silently** — no warning is raised, and the previous env stops receiving updates.
 
 ```python
@@ -693,11 +696,13 @@ viz.search_experiments("status = finished")
 
 Hyper-parameters are recorded when training begins, each epoch's metrics as they are plotted, and the run is marked `finished` when `fit()` returns. Only epoch metrics are recorded — per-batch values from `log_every` stay visualization-only so a run's metric history keeps the granularity the search and compare views read it at.
 
-**Note:** a finished experiment rejects further writes, so an env records one tracked run. Give every run its own env, including a repeat run of the same script. Keras reports no exception to `on_train_end`, so a tracked run is always recorded as `finished`. Call `viz.finish_experiment(status="failed", env=...)` directly to record a run that did not.
+Each environment holds one tracked run. With the default client, create a new logger for each run and omit `env`. When tracking is enabled (even with `params={}`), the logger adds a UUID to the timestamp so runs started in the same second stay separate. If you name the environment yourself, choose a distinct name for each tracked run.
+
+Keras reports no exception to `on_train_end`, so a tracked run is always recorded as `finished`. Call `viz.finish_experiment(status="failed", env=...)` directly to record a run that did not.
 
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
-- `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
+- `env`: overrides the client environment. If omitted, the logger uses a non-default `viz.env` or generates a name when the client uses `main`.
 - `log_every`: also plot metrics at batch granularity, one send every N batches (default: `None`, disabled)
 - `params`: hyper-parameters to record, opting the run into experiment tracking (default: `None`, disabled)
 
@@ -847,6 +852,9 @@ monitor.stop()
 - `env`: environment to plot in (default: the client's own env)
 - `interval`: seconds between samples (default: 5)
 - `is_main_process`: set `True` or `False` to choose which process is monitored; by default only global rank 0 of a distributed job is
+- `gpu`: set `False` to leave out the GPU plots (default: `True`)
+
+**Note:** if `nvidia-ml-py` (NVIDIA) or `amdsmi` (AMD) is installed and finds a GPU, up to two more plots, `GPU usage (%)` and `GPU memory (MB)` (windows `system_gpu_util`, `system_gpu_mem`), show one line per GPU that library can read. NVIDIA is tried first, and a metric a GPU cannot report is left out. These are whole-device numbers, not the share of this script. Without the library or a device nothing extra is plotted.
 
 **Note:** the windows have fixed ids (`system_cpu`, `system_ram`), so a second run in the same env replaces them instead of adding more.
 
@@ -866,7 +874,9 @@ This function draws an `img`. It takes as input an `CxHxW` tensor `img` that con
 Most Python image libraries (e.g. OpenCV, PIL, matplotlib) return images in `HxWxC` format.
 Passing images in that format will raise errors or lead to incorrect rendering.
 
-`img` can hold `uint8` values, which are drawn as they are, or any other integer type, `bool`, or float. Those are converted: an image within `[0, 1]` is scaled to `[0, 255]` (so a 0/1 or boolean mask is drawn black and white), one within `[-1, 1]` is mapped onto `[0, 255]`, and anything else is clipped to `[0, 255]`, with a `UserWarning` when that clip changes an integer image. Pass `opts.normalize=True` to stretch the image's own range onto `[0, 255]` instead, e.g. for a 16-bit depth map.
+`vis.image` displays `uint8` pixels unchanged. Other integer and boolean arrays are converted to `float64` and follow the same rules as float images. Images in `[0, 1]` scale to `[0, 255]`, so binary masks appear black and white. Images in `[-1, 1]` with negative values scale from that range to `[0, 255]`. Otherwise, values are clipped to `[0, 255]`, with a warning if clipping changes integer pixels.
+
+To display the full range of a 16-bit depth map, pass `opts=dict(normalize=True)`. This scales the image's finite range to `[0, 255]`. If the range is empty or constant, the whole image appears black.
 
 For example:
 
@@ -931,8 +941,6 @@ The following `opts` are supported:
 
 This function draws a list of `images`. It takes an input `B x C x H x W` tensor or a `list of images` all of the same size. It makes a grid of images of size (B / nrow, nrow).
 
-Non-`uint8` integer and boolean batches keep their dtype while the grid is built and use the same conversion as `vis.image`, including clipping warnings and `opts.normalize`. `uint8` batches keep their existing scaling behavior. Padding and `opts.normalize` apply to the whole grid, so a tile can render differently than it would on its own.
-
 The following arguments and `opts` are supported:
 
 - `nrow`: Number of images in a row
@@ -940,7 +948,7 @@ The following arguments and `opts` are supported:
 - `opts.jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
 - `opts.compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `opts.caption`: Caption for the image
-- `opts.normalize`: Stretch the grid's own range onto `[0, 255]` (`boolean`; default = `False`). Applies to the whole grid, including padding.
+- `opts.normalize`: Scale the entire batch to `[0, 255]` before adding white padding (`boolean`, default `False`).
 
 #### vis.text
 This function prints text in a  box. You can use this to embed arbitrary HTML.
@@ -979,19 +987,19 @@ This function renders structured data as a styled, static HTML
 table (read-only — use `vis.table` if you need an editable pane).
 
 Arguments:
-- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple` or 1-D
-  numpy array), a 2D numpy array, or a `list` of `dict`s (in which
-  case `headers` is derived from the first dict's keys unless
-  explicitly given). In case of an empty list, a table with only the
-  header row is rendered.
-- `headers`: a `list`/`tuple`/1D numpy array of column names.
-  Required unless `data` is a list of dicts.
+- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple`, 1-D
+  numpy array, or 1-D PyTorch tensor), a 2D numpy array or PyTorch
+  tensor, or a `list` of `dict`s (in which case `headers` is derived
+  from the first dict's keys unless explicitly given). In case of an
+  empty list, a table with only the header row is rendered.
+- `headers`: a `list`/`tuple`/1D numpy array/1D PyTorch tensor of
+  column names. Required unless `data` is a list of dicts.
 
 `vis.html_table` accepts the exact same `data`/`headers` input
-shapes as `vis.table` (including numpy arrays and lists of dicts),
-so the two functions are interchangeable in how you call them —
-only the rendered pane differs (editable native table vs. static
-HTML).
+shapes as `vis.table` (including numpy arrays, PyTorch tensors, and
+lists of dicts), so the two functions are interchangeable in how you
+call them — only the rendered pane differs (editable native table vs.
+static HTML).
 
 The following `opts` are supported:
 - `opts.title`: title for the window (`string`; optional)
@@ -1011,14 +1019,15 @@ resized by dragging -- purely a client-side visual convenience, not
 persisted server-side.
 
 It takes as input `data`, either:
- - a 2D list of rows (lists, tuples or 1-D numpy arrays, e.g. `list(arr)`),
-   with `headers` required, or
+ - a 2D list of rows (lists, tuples, 1-D numpy arrays, or 1-D PyTorch
+   tensors, e.g. `list(arr)`), with `headers` required, or
  - a list of dicts, in which case `headers` is derived from the first
    dict's keys unless explicitly given (and can be used to reorder or
    select a subset of columns)
 
-`data`/`headers` may also be passed as numpy arrays (e.g. `df.values` /
-`df.columns.values`); they are converted to plain lists internally.
+`data`/`headers` may also be passed as numpy arrays or PyTorch tensors
+(e.g. `df.values` / `df.columns.values`); they are converted to plain
+lists internally.
 
 ```python
 vis.table(
@@ -1154,7 +1163,7 @@ The following `opts` are supported:
 - `opts.markercolor`      : color per marker. (`torch.*Tensor`; default = `nil`)
 - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
 - `opts.legend`           : `table` containing legend names
-- `opts.textlabels`       : text label for each point (`list`: default = `None`)
+- `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
 - `opts.aspectmode`       : how the three axes of a 3D plot are scaled (`string`; default = `'auto'`). One of:
   - `auto`   : proportional to the data extents (like `data`), but Plotly switches to `cube` when one axis spans more than 4x the others -- so a plot with one dominant dimension silently renders distorted.
   - `data`   : always proportional to the data extents, so 1 unit looks the same on every axis -- use this for point clouds, SLAM maps, trajectories, or anything where shape must be preserved.
@@ -1249,6 +1258,34 @@ The following `opts` are supported:
 - `opts.layoutopts` : additional backend layout options (`dict`)
 
 
+#### vis.calibration_curve
+This function draws a calibration curve (reliability diagram) for binary
+classification from labels `y_true` and predicted probabilities `y_prob`.
+
+`y_true` and `y_prob` are 1-D, or `(n, 1)` columns, and the labels are
+numbers or strings. The probabilities are grouped into `n_bins` bins (default
+`10`, up to 1,000,000), and each bin's mean predicted probability is plotted against the fraction of positives
+in it, next to a dashed "perfectly calibrated" diagonal. `strategy` is
+`uniform` (equal-width bins, the default) or `quantile` (bins with about the
+same number of samples); empty bins are skipped. The binning is the same as
+`sklearn.calibration.calibration_curve`. Hovering a point shows how many
+samples are in its bin, and the title shows the expected calibration error
+(ECE). `pos_label` is the positive class (default 1, as in `roc_curve`);
+`None` infers it as sklearn does, for {0, 1} or {-1, 1} labels. It must be a
+value of the same kind as the labels, and one of them when both classes are
+present. If no sample is positive, a warning says so.
+
+```python
+vis.calibration_curve(y_true, y_prob, n_bins=10, strategy="uniform")
+```
+
+The following `opts` are supported:
+- `opts.title`      : plot title (`string`; default includes ECE)
+- `opts.legend`     : two legend labels for curve and diagonal (`list`)
+- `opts.xlabel`     : x-axis label (`string`; default = `Mean predicted probability`)
+- `opts.ylabel`     : y-axis label (`string`; default = `Fraction of positives`)
+- `opts.layoutopts` : additional backend layout options (`dict`)
+
 #### vis.learning_curve
 This function draws named machine-learning metrics as line plots. It accepts a mapping from metric names to scalar values or equal-length 1D series and forwards to [`vis.line`](#visline).
 
@@ -1298,8 +1335,8 @@ The following `opts` are supported:
 - `opts.colormap`   : colormap (`string`; default = `'Viridis'`)
 - `opts.xmin`       : clip minimum value (`number`; default = `X:min()`)
 - `opts.xmax`       : clip maximum value (`number`; default = `X:max()`)
-- `opts.columnnames`: `table` containing x-axis labels
-- `opts.rownames`   : `table` containing y-axis labels
+- `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+- `opts.rownames`   : `list` or `ndarray` containing y-axis labels
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.nancolor`   : color for plotting `NaN`s. If this is `None`, `NaN`s will be plotted as transparent. (`string`; default = `None`)
 
@@ -1339,7 +1376,7 @@ that contains the corresponding x-axis values.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.rownames`: `table` containing x-axis labels
+- `opts.rownames`: `list` or `ndarray` containing x-axis labels
 - `opts.stacked`    : stack multiple columns in `X`
 - `opts.legend`     : `table` containing legend labels
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
@@ -1351,14 +1388,16 @@ histogram.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.numbins`: number of bins (`number`; default = 30)
+- `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
+  sample, up to 30 bins. Empty input defaults to one bin.
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 
 #### vis.histogram2d
 This function draws a 2D histogram (density map) of paired data. It takes as
 input two `N` tensors `X` and `Y` of equal length that hold the coordinates of
 `N` points; the points are binned into a 2D grid and each cell is colored by
-the number of points that fall in it.
+the number of points that fall in it. If either coordinate is masked in a
+NumPy array, the pair is omitted.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1381,6 +1420,7 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
+Masked entries in a NumPy masked array are excluded from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1444,7 +1484,8 @@ The following `opts` are supported:
 #### vis.mesh
 This function draws a mesh plot from a set of vertices defined in an
 `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or
-`Mx3` matrix `Y`.
+`Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two vertices;
+without `Y`, the vertices outline one filled polygon.
 
 The following `opts` are supported:
 
@@ -1501,6 +1542,7 @@ The following `opts` are supported:
 - `opts.bottom` :  Set the bottom margin of the plot
 - `opts.right` :  Set the right margin of the plot
 - `opts.left` :  Set the left margin of the plot
+- `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`). Inferred automatically when `X` contains datetime (`'date'`) or string/categorical (`'category'`) values.
 
 This is the image of the output:
 <p align="center"><img align="center" src="https://user-images.githubusercontent.com/19650074/198822367-666cc42e-4354-4a7a-8dd3-d8ff143f885d.gif" width="400" /></p>
@@ -1601,7 +1643,7 @@ Optional arguments:
 
 #### vis.get_env_list
 
-This function returns a list of all of the environments on the server at the time of calling. It takes no arguments.
+This function returns a list of all of the environments on the server at the time of calling. It takes no arguments. Returns `None` if the request fails or returns an invalid reply (unless `raise_exceptions=True`).
 
 
 #### vis.get_window_data
@@ -1753,11 +1795,12 @@ Arguments:
 
 #### vis.search_experiments
 
-This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
+This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Quote a name that is not a plain identifier, such as one with a space or a slash. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
 
 ```python
 vis.search_experiments("lr < 0.01 AND acc > 0.9")
 vis.search_experiments("status = finished AND (dataset contains mnist)")
+vis.search_experiments('"Train Loss" < 0.5 AND "metric.val/loss" < 0.6')
 ```
 
 Arguments:

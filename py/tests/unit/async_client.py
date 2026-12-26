@@ -27,11 +27,9 @@ import json
 import ssl
 import threading
 import time
-import warnings
 from contextlib import asynccontextmanager
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 import requests
 import tornado.testing
@@ -671,28 +669,6 @@ class TestAsyncVisdomProxying(tornado.testing.AsyncTestCase):
         assert client.env_list == client.client.env_list
         assert client.win_data is client.client.win_data
         assert client.offline is False
-
-
-class TestAsyncVisdomWarnings(tornado.testing.AsyncTestCase):
-    @gen_test
-    async def test_a_clipped_image_warns_at_each_calling_line(self):
-        """The call runs on a worker thread, whose stack has no caller in it:
-        every clip was reported against ``concurrent/futures/thread.py``, so
-        only the first one in the process was ever shown."""
-        client, _ = await make_client()
-        img = np.array([[0, 999]])
-        try:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("default")
-                for _ in range(3):
-                    await client.image(img)
-                await asyncio.gather(client.image(img), client.images([img[None]] * 2))
-                await asyncio.create_task(client.image_heatmap(img, np.zeros((1, 2))))
-        finally:
-            await client.shutdown()
-        clips = [w for w in caught if "are clipped" in str(w.message)]
-        assert {w.filename for w in clips} == {__file__}
-        assert len({w.lineno for w in clips}) == len(clips) == 3
 
 
 class TestAsyncVisdomConcurrency(tornado.testing.AsyncTestCase):

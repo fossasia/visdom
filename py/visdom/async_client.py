@@ -58,7 +58,6 @@ import inspect
 import json
 import logging
 import ssl
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,7 +69,6 @@ from tornado.simple_httpclient import HTTPTimeoutError
 from tornado.websocket import websocket_connect
 
 from visdom import Visdom, _is_loopback
-from visdom.utils.image_utils import from_call_site
 
 logger = logging.getLogger(__name__)
 
@@ -925,6 +923,7 @@ _PROXIED = frozenset(
         "audio",
         "bar",
         "boxplot",
+        "calibration_curve",
         "check_connection",
         "close",
         "compare_experiments",
@@ -1180,9 +1179,6 @@ class AsyncVisdom(object):
                 "{0!r} object has no attribute {1!r}".format(type(self).__name__, name)
             )
         bound = getattr(self._inner, name)
-        # Taken here, not in ``proxy``: under ``gather`` or ``create_task`` the
-        # coroutine is started by the loop, with the caller no longer above it.
-        located = from_call_site(bound, sys._getframe(1))
 
         @functools.wraps(bound)
         async def proxy(*args, **kwargs):
@@ -1195,7 +1191,7 @@ class AsyncVisdom(object):
             call = _Call()
             future = loop.run_in_executor(
                 self._executor,
-                functools.partial(self._inner.run_call, call, located, args, kwargs),
+                functools.partial(self._inner.run_call, call, bound, args, kwargs),
             )
             self._pending.add(future)
             future.add_done_callback(self._pending.discard)

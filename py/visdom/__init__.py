@@ -10,10 +10,9 @@ from visdom.utils.shared_utils import (
     get_new_window_id,
     get_rand_id,
     _coerce_image_slider_index,
-    _finite_range,
     _normalize_table_data,
+    _resolve_torch_types,
 )
-from visdom.utils.image_utils import image_to_uint8
 from visdom import server
 import os
 import os.path
@@ -26,13 +25,16 @@ import json
 import hashlib
 import ipaddress
 
+import datetime
 import math
 import re
 import base64
 import binascii
+import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
+from decimal import Decimal
 import numbers
 import operator
 from urllib.parse import quote, urlparse, urlunparse
@@ -279,6 +281,91 @@ def loadfile(filename):
         return fileobj.read()
 
 
+# The markup _extract_svg() looks at: a comment, a CDATA section, a processing
+# instruction, a declaration such as <!DOCTYPE>, an <svg> start tag or an
+# </svg> end tag. The tag name may be followed by any whitespace (Inkscape puts
+# each attribute on its own line), by "/" or by ">".
+_SVG_MARKUP = re.compile(r"<(?:!--|!\[CDATA\[|\?|!|svg(?=[\s/>])|/svg\s*>)")
+# The rest of an <svg> start tag; quoted attribute values may contain ">".
+_SVG_START_TAG_REST = re.compile(r"[^>\"']*(?:(?:\"[^\"]*\"|'[^']*')[^>\"']*)*>")
+_SVG_SECTION_ENDS = {"<!--": "-->", "<![CDATA[": "]]>", "<?": "?>"}
+
+
+def _skip_declaration(svgstr, pos):
+    """Return the index just past the declaration (such as ``<!DOCTYPE``)
+    whose body starts at ``pos``, or -1 if it is not terminated.
+
+    The quoted strings, comments, processing instructions and ``[...]``
+    internal subset of a DOCTYPE may contain ">", so they are stepped over.
+    """
+    depth = 0
+    while pos < len(svgstr):
+        char = svgstr[pos]
+        if char in "\"'":
+            close = svgstr.find(char, pos + 1)
+            if close < 0:
+                return -1
+            pos = close + 1
+        elif svgstr.startswith(("<!--", "<?"), pos):
+            # Search past the whole opener, as "<!-->" does not close itself.
+            opener = "<!--" if svgstr.startswith("<!--", pos) else "<?"
+            end = _SVG_SECTION_ENDS[opener]
+            close = svgstr.find(end, pos + len(opener))
+            if close < 0:
+                return -1
+            pos = close + len(end)
+        elif char == ">" and depth <= 0:
+            return pos + 1
+        else:
+            depth += {"[": 1, "]": -1}.get(char, 0)
+            pos += 1
+    return -1
+
+
+def _extract_svg(svgstr):
+    """Return the root ``<svg>`` element of ``svgstr``, or None if it has none.
+
+    Comments, CDATA sections, processing instructions and declarations are
+    skipped, so ``<svg>`` text inside them is neither taken for the root nor
+    for its end. A self-closing root is returned as it is; otherwise the
+    element runs to the last ``</svg>``. The input is read in a single pass,
+    so malformed markup cannot make it slow.
+    """
+    start = end = None
+    pos = 0
+    while True:
+        match = _SVG_MARKUP.search(svgstr, pos)
+        if match is None:
+            break
+        token = match.group(0)
+        pos = match.end()
+        if token == "<svg":
+            if start is not None:
+                continue
+            tag = _SVG_START_TAG_REST.match(svgstr, pos)
+            if tag is None:
+                return None
+            if svgstr[tag.end() - 2] == "/":
+                return svgstr[match.start() : tag.end()]
+            start, pos = match.start(), tag.end()
+        elif token.startswith("</"):
+            if start is not None:
+                end = pos
+        else:
+            if token in _SVG_SECTION_ENDS:
+                close = svgstr.find(_SVG_SECTION_ENDS[token], pos)
+                if close >= 0:
+                    close += len(_SVG_SECTION_ENDS[token])
+            else:
+                close = _skip_declaration(svgstr, pos)
+            if close < 0:
+                break
+            pos = close
+    if start is None or end is None:
+        return None
+    return svgstr[start:end]
+
+
 # Anything not 'append' replaces the data, so a typo such as 'apend' would
 # silently wipe the plot. 'insert' and 'new' are kept because the examples
 # use them to add a trace.
@@ -293,6 +380,68 @@ def _check_line_update(update):
         raise ValueError(
             "update must be one of {}, got {!r}".format(LINE_UPDATES, update)
         )
+
+
+def _finite_range(ar, *, as_float=True):
+    """Smallest and largest finite value in `ar`, or `None` if it has none.
+
+    This is `ar[np.isfinite(ar)].min()/.max()`, except that the mask does not
+    materialise: the fancy index builds a compacted copy of every finite
+    element just to read two numbers off it, which on an image-sized array is
+    a second full array per call. `fmin`/`fmax` skip NaN the same way and
+    reduce in place, so only an infinity -- which they propagate rather than
+    skip -- needs the mask at all. Set `as_float=False` to retain extended
+    floating-point extrema for image normalization.
+    """
+    if ar.size == 0:
+        return None
+    ar_min = np.fmin.reduce(ar, axis=None)
+    ar_max = np.fmax.reduce(ar, axis=None)
+    if np.isnan(ar_min):  # fmin only returns NaN when every value is NaN
+        return None
+    if np.isneginf(ar_min) or np.isposinf(ar_max):
+        finite = ar[np.isfinite(ar)]
+        if finite.size == 0:
+            return None
+        ar_min, ar_max = finite.min(), finite.max()
+    if as_float:
+        return float(ar_min), float(ar_max)
+    return ar_min.item(), ar_max.item()
+
+
+def _float_image_to_uint8(img, normalize, source_dtype):
+    """Scale and clip floating-point pixels before encoding."""
+    finite_range = _finite_range(img, as_float=False)
+    if finite_range is not None:
+        img_min, img_max = finite_range
+    else:
+        img_min, img_max = 0.0, 0.0
+    if normalize:
+        if img_max > img_min:
+            with np.errstate(over="ignore"):
+                span = img_max - img_min
+            if span > np.finfo(img.dtype).max.item():
+                scale = max(abs(img_min), abs(img_max))
+                img = img / scale
+                img_min, img_max = img_min / scale, img_max / scale
+                span = img_max - img_min
+            img = (img - img_min) / span * 255.0
+        else:
+            img = np.zeros_like(img)
+    elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
+        img = img * 255.0
+    elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
+        img = (img + 1.0) / 2.0 * 255.0
+    elif source_dtype.kind in "iu" and (img_min < 0 or img_max > 255):
+        warnings.warn(
+            f"{source_dtype} image values outside [0, 255] are clipped. "
+            "Pass opts.normalize=True to scale the image to its own range.",
+            skip_file_prefixes=(os.path.dirname(__file__),),
+        )
+    img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
+    img = np.uint8(np.clip(img, 0, 255))
+
+    return img
 
 
 def _json_strings(value):
@@ -376,7 +525,17 @@ def _axisformat3d(xyz, opts):
             opts.get(xyz + "tickmin") is not None
             and opts.get(xyz + "tickmax") is not None
         )
-        has_step = has_ticks and opts.get(xyz + "tickstep") is not None
+        # A zero step means automatic ticks to Plotly, so it gets no nticks.
+        # Nor do date bounds, which Plotly takes as strings: there is no
+        # dividing their span, and the step reaches Plotly as dtick anyway.
+        has_step = (
+            has_ticks
+            and bool(opts.get(xyz + "tickstep"))
+            and all(
+                isinstance(opts.get(xyz + i), numbers.Real)
+                for i in ("tickmin", "tickmax", "tickstep")
+            )
+        )
         label = opts.get(xyz + "label")
         return {
             "type": opts.get(xyz + "type"),
@@ -397,6 +556,7 @@ def _axisformat3d(xyz, opts):
                 else None
             ),
             "dtick": opts.get(xyz + "tickstep"),
+            "showticklabels": opts.get(xyz + "tick"),
             "tickfont": opts.get(xyz + "tickfont"),
         }
 
@@ -697,37 +857,6 @@ def _assert_sunburst_opts(opts):
 torch_types = []
 
 
-def _resolve_torch_types():
-    """Return the torch tensor types to unwrap, without importing torch.
-
-    ``import torch`` at module scope cost every ``import visdom`` well over a
-    second, to build an isinstance tuple. It is not needed: a caller cannot be
-    holding a tensor unless they imported torch themselves, so torch being
-    absent from ``sys.modules`` is proof there is nothing here to unwrap. When
-    it is present this is three attribute reads, not an import.
-
-    The types are read fresh every call rather than cached. A cache would have
-    to be invalidated whenever torch rebinds them -- a reload keeps the same
-    module object, and a torch caught mid-import has no ``nn`` yet but grows
-    one moments later -- and a stale entry there is silent: tensors would stop
-    being converted and reach the server as unserialisable objects. Rereading
-    costs a dict lookup per plotted argument, which is what the old
-    module-scope list cost to iterate.
-
-    Each type is resolved on its own. A partially initialised torch -- an
-    ``import visdom`` from inside torch's own import, or a stub standing in
-    for it -- can have ``Tensor`` without ``nn`` yet, and dropping the type it
-    does have would pass a real tensor through unconverted, to reach the
-    server as an object it cannot serialise.
-    """
-    torch = sys.modules.get("torch")
-    if torch is None:
-        return ()
-    nn = getattr(torch, "nn", None)
-    kinds = (getattr(torch, "Tensor", None), getattr(nn, "Parameter", None))
-    return tuple(kind for kind in kinds if isinstance(kind, type))
-
-
 def _to_numpy(a):
     if isinstance(a, list):
         return np.array(a)
@@ -844,6 +973,216 @@ def _compute_pr_curve(y_true, y_score, pos_label=1):
     return precision, recall
 
 
+def _squeeze_vector(x):
+    """Turn an (n, 1) column into 1-D; other shapes are left as they are.
+
+    A (1, k) row is not flattened: it may be one sample's class scores.
+    """
+    x = np.asarray(x)
+    if x.ndim == 2 and x.shape[1] == 1:
+        x = x.reshape(-1)
+    return x
+
+
+def _is_missing(value):
+    if value is None:
+        return True
+    try:
+        return bool(value != value)  # NaN and NaT
+    except (TypeError, ValueError):
+        return True  # pandas NA can't be compared
+
+
+_LABEL_KINDS = "y_true should hold only numbers or only strings, with no missing values"
+
+
+def _label_vector(y_true):
+    """Return labels as a typed 1-D array, refusing missing or mixed values.
+
+    Checked value by value first: numpy would turn ``["yes", nan]`` into
+    ``["yes", "nan"]`` and ``[0, "1"]`` into ``["0", "1"]``. Labels that a
+    typed array would merge, such as ``2**63 - 1`` and ``2**63`` as floats,
+    are kept as objects.
+    """
+    if isinstance(y_true, (list, tuple)):
+        y_true = np.array(y_true, dtype=object)
+    y_true = _squeeze_vector(y_true)
+    if y_true.dtype.kind not in "biufUSO":
+        raise ValueError(_LABEL_KINDS)  # complex, datetime (NaT), ...
+    if y_true.dtype != object or y_true.ndim != 1:
+        return y_true
+    values = y_true.tolist()
+    if any(isinstance(value, (list, tuple)) for value in values):
+        raise ValueError("y_true and y_prob should have 1 dim")
+    kinds = {
+        str if isinstance(value, str) else bytes if isinstance(value, bytes) else None
+        for value in values
+    }
+    if len(kinds) > 1 or any(_is_missing(v) for v in values):
+        raise ValueError(_LABEL_KINDS)
+    values = [_plain_label(value) for value in values]
+    if not all(isinstance(v, (str, bytes, numbers.Real)) for v in values):
+        raise ValueError(_LABEL_KINDS)
+    if any(isinstance(v, float) and not math.isfinite(v) for v in values):
+        raise ValueError("y_true should only contain finite values")
+    typed = np.array(values)
+    if typed.dtype.kind in "biufUS" and typed.tolist() != values:
+        typed = np.array(values, dtype=object)
+    return typed
+
+
+def _could_be_label(labels, pos_label):
+    """Whether ``pos_label`` is a value of the same kind as ``labels``."""
+    if _is_missing(pos_label):
+        return False
+    kind = labels.dtype.kind
+    if kind == "O" and isinstance(labels[0], (str, bytes)):
+        return isinstance(pos_label, str if isinstance(labels[0], str) else bytes)
+    if kind in "biuf" or kind == "O" and isinstance(labels[0], numbers.Real):
+        return isinstance(pos_label, numbers.Integral) or (
+            isinstance(pos_label, numbers.Real) and math.isfinite(pos_label)
+        )
+    if kind == "U":
+        return isinstance(pos_label, str)
+    if kind == "S":
+        return isinstance(pos_label, bytes)
+    return False
+
+
+def _plain_label(value):
+    """A numpy number as a Python one, which compares exactly with any other."""
+    return value.item() if isinstance(value, (np.number, np.bool_)) else value
+
+
+def _same_label(a, b):
+    return bool(_plain_label(a) == _plain_label(b))
+
+
+def _equal_to(values, labels, label):
+    """``values == label``, given the distinct ``labels`` in ``values``.
+
+    Only those are compared with it, since numpy would cast the values first:
+    an int array against a float compares ``2**53`` and ``2**53 + 1`` as equal.
+    """
+    if values.dtype == object:
+        return np.array([_same_label(value, label) for value in values])
+    mask = np.zeros(values.shape, dtype=bool)
+    for value in labels:
+        if _same_label(value, label):
+            mask |= values == value
+    return mask
+
+
+def _calibration_pos_label(labels, pos_label):
+    """Return the positive class, following sklearn.
+
+    With ``pos_label=None`` the labels must be {0, 1} or {-1, 1} (or one of
+    them), and 1 is positive. A given ``pos_label`` must be a value of the
+    same kind as the labels, and one of them when both classes are present.
+    A single class can't show what the other class is, so there it may be
+    absent: those samples are all negatives.
+    """
+    if pos_label is None:
+        values = set(labels.tolist())
+        if labels.dtype.kind not in "biuf" or not (
+            values <= {0, 1} or values <= {-1, 1}
+        ):
+            raise ValueError(
+                "y_true takes values {} and pos_label is not specified: make "
+                "y_true take values in {{0, 1}} or {{-1, 1}}, or pass "
+                "pos_label".format(labels.tolist())
+            )
+        return 1
+    if not _could_be_label(labels, pos_label):
+        raise ValueError(
+            "pos_label={!r} can't be a label of y_true, which holds {}".format(
+                pos_label, labels.tolist()
+            )
+        )
+    if len(labels) == 2 and not any(_same_label(v, pos_label) for v in labels):
+        raise ValueError(
+            "pos_label={!r} is not one of the labels {}".format(
+                pos_label, labels.tolist()
+            )
+        )
+    return pos_label
+
+
+# Each bin costs a few arrays of n_bins floats, so a huge count would only
+# exhaust memory; no reliability diagram needs more bins than this.
+_MAX_CALIBRATION_BINS = 10**6
+
+
+def _compute_calibration_curve(
+    y_true, y_prob, n_bins=10, strategy="uniform", pos_label=1
+):
+    """Bin predicted probabilities and compare them with observed frequencies.
+
+    Returns ``(prob_true, prob_pred, counts, ece)`` for the non-empty bins:
+    the fraction of positives, the mean predicted probability, the number of
+    samples in each bin, and the expected calibration error. The binning and
+    the ``pos_label`` rules are the same as
+    ``sklearn.calibration.calibration_curve``.
+    """
+    y_true = _label_vector(y_true)
+    y_prob = _squeeze_vector(y_prob)
+    if y_prob.dtype == object and y_prob.ndim == 1:
+        y_prob = np.array(y_prob.tolist())
+    if np.iscomplexobj(y_prob):
+        raise ValueError("y_prob should only contain real values")
+    if y_prob.dtype.kind not in "biuf":
+        raise ValueError("y_prob should be numeric probabilities")
+    y_prob = y_prob.astype(float)
+    if y_true.ndim != 1 or y_prob.ndim != 1:
+        raise ValueError("y_true and y_prob should have 1 dim")
+    if y_true.shape[0] != y_prob.shape[0]:
+        raise ValueError("y_true and y_prob should match")
+    if y_true.shape[0] == 0:
+        raise ValueError("y_true and y_prob should be non-empty")
+    if not np.all(np.isfinite(y_prob)):
+        raise ValueError("y_prob should only contain finite values")
+    if y_prob.min() < 0 or y_prob.max() > 1:
+        raise ValueError("y_prob should be probabilities in [0, 1]")
+    if y_true.dtype.kind == "f" and not np.all(np.isfinite(y_true)):
+        raise ValueError("y_true should only contain finite values")
+    labels = np.unique(y_true)
+    if len(labels) > 2:
+        raise ValueError("calibration_curve supports binary labels only")
+    pos_label = _calibration_pos_label(labels, pos_label)
+    if isinstance(n_bins, bool) or not isinstance(n_bins, (int, np.integer)):
+        raise ValueError("n_bins should be a positive integer")
+    if not 1 <= n_bins <= _MAX_CALIBRATION_BINS:
+        raise ValueError(
+            "n_bins should be a positive integer up to {}".format(_MAX_CALIBRATION_BINS)
+        )
+
+    if strategy == "uniform":
+        bins = np.linspace(0.0, 1.0, n_bins + 1)
+    elif strategy == "quantile":
+        bins = np.percentile(y_prob, np.linspace(0, 1, n_bins + 1) * 100)
+    else:
+        raise ValueError("strategy should be 'uniform' or 'quantile'")
+
+    positive = _equal_to(y_true, labels, pos_label).astype(float)
+    if not positive.any():
+        warnings.warn(
+            "y_true has no samples of pos_label={!r}, so every bin's fraction "
+            "of positives is 0".format(pos_label),
+            stacklevel=3,
+        )
+    binids = np.searchsorted(bins[1:-1], y_prob)
+    bin_sums = np.bincount(binids, weights=y_prob, minlength=n_bins)
+    bin_true = np.bincount(binids, weights=positive, minlength=n_bins)
+    bin_total = np.bincount(binids, minlength=n_bins)
+
+    nonzero = bin_total != 0
+    counts = bin_total[nonzero]
+    prob_true = bin_true[nonzero] / counts
+    prob_pred = bin_sums[nonzero] / counts
+    ece = float(np.sum(counts * np.abs(prob_true - prob_pred)) / y_prob.shape[0])
+    return prob_true, prob_pred, counts, ece
+
+
 def _coerce_curve_xy(x, y, x_name, y_name, y_tiebreak_descending=False):
     """Validate and sort precomputed curve arrays by x, breaking ties in y.
 
@@ -925,9 +1264,34 @@ def _column_legend_opts(opts):
         return {}
     legend = opts.get("legend")
     if isndarray(legend):
-        legend = [_json_legend_label(label) for label in legend.tolist()]
-        opts = dict(opts, legend=legend)
+        opts = dict(opts, legend=_label_list(legend))
     return opts
+
+
+def _list_name_opts(opts):
+    """Return ``opts`` with ndarray ``rownames`` and ``columnnames`` as lists.
+
+    The caller's dict is copied, not changed, when something is converted.
+    Names are one per row or column, so an array of any shape is read flat.
+    """
+    if opts is None:
+        return {}
+    names = {
+        key: _label_list(opts[key])
+        for key in ("rownames", "columnnames")
+        if isndarray(opts.get(key))
+    }
+    return dict(opts, **names) if names else opts
+
+
+def _label_list(labels):
+    """Return an ndarray of labels as a flat list of values JSON can carry.
+
+    The elements are read one by one rather than through ``tolist()``, which
+    turns a nanosecond ``datetime64`` into a bare integer. ``flat`` is used as
+    ``ravel()`` leaves an ``np.matrix`` two-dimensional.
+    """
+    return [_json_legend_label(label) for label in labels.flat]
 
 
 def _json_legend_label(label):
@@ -935,8 +1299,21 @@ def _json_legend_label(label):
 
     ``item()`` hands back a NumPy scalar for extended precision types, so
     those go through ``float``/``complex`` instead. One too large for a
-    double is kept as its text rather than collapsing to infinity.
+    double is kept as its text rather than collapsing to infinity. Dates and
+    times become ISO 8601 text, which Plotly reads as dates. A masked entry
+    is missing, so it is sent as ``null``, as ``tolist()`` would give it. A
+    record of a structured masked array goes through its own ``tolist()``,
+    which gives its masked fields as ``null`` too, where ``item()`` would give
+    their hidden values.
     """
+    if label is np.ma.masked:
+        return None
+    if isinstance(label, np.ma.mvoid):
+        return label.tolist()
+    if isinstance(label, (np.datetime64, np.timedelta64, datetime.timedelta)):
+        return str(label)
+    if isinstance(label, (datetime.date, datetime.time)):
+        return label.isoformat()
     if isinstance(label, bytes):
         return label.decode("utf-8", errors="replace")
     if isinstance(label, np.generic):
@@ -955,6 +1332,12 @@ def _json_legend_label(label):
 
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
+    # Boolean addition acts like OR, and float16 can round adjacent heights
+    # before they are averaged. Widen only the affected integration inputs.
+    if np.asarray(y).dtype.type in (np.bool_, np.float16):
+        y = np.asarray(y, dtype=np.float64)
+    if np.asarray(x).dtype.type in (np.bool_, np.float16):
+        x = np.asarray(x, dtype=np.float64)
     trapezoid = getattr(np, "trapezoid", None)
     if trapezoid is not None:
         return float(trapezoid(y, x))
@@ -1953,6 +2336,8 @@ class Visdom(object):
 
         A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`,
         `tag.owner`) when it is ambiguous; metrics compare on their latest value.
+        Quote a name that is not a plain identifier, such as one with a space or
+        a slash: `"Train Loss" < 0.5`, `"metric.val/loss" < 0.5`.
         `query=None` returns everything. Results are sorted by `sort_by` (any of
         those same names, newest-created first by default) and paged with
         `limit`/`offset`.
@@ -2236,36 +2621,67 @@ class Visdom(object):
             quiet=True,
         )
 
+    def _parse_json_reply(self, response, expected_type, item_type=None):
+        """Parse and validate JSON; return None on bad replies unless raise_exceptions."""
+        if not self.raise_exceptions and not isinstance(
+            response, (str, bytes, bytearray)
+        ):
+            return None
+        try:
+            parsed = json.loads(response)
+        except (ValueError, RecursionError):
+            if self.raise_exceptions:
+                raise
+            return None
+
+        if not isinstance(parsed, expected_type):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} response, got {}".format(
+                        expected_type.__name__, type(parsed).__name__
+                    )
+                )
+            return None
+        if item_type is not None and not all(
+            isinstance(item, item_type) for item in parsed
+        ):
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Expected {} of {} items".format(
+                        expected_type.__name__, item_type.__name__
+                    )
+                )
+            return None
+        return parsed
+
     def get_env_list(self):
         """
         This function returns a list of all of the env names that are currently
-        in the server.
+        in the server, or None if the request fails or returns an invalid reply
+        (when raise_exceptions is not True).
         """
         if self.offline:
             return list(self.env_list)
-        else:
-            # `default_eid=False` matters here: `/env_state` answers with one
-            # env's windows when it is given an `eid`, and with the env list
-            # only when it is not.
-            return json.loads(
-                self._send({}, endpoint="env_state", quiet=True, default_eid=False)
-            )
+        # `default_eid=False` matters here: `/env_state` answers with one
+        # env's windows when it is given an `eid`, and with the env list
+        # only when it is not.
+        response = self._send({}, endpoint="env_state", quiet=True, default_eid=False)
+        return self._parse_json_reply(response, list, item_type=str)
 
     def get_env_state(self, env):
         """
         This function returns the state of a specific environment,
         containing all window data as a dict of {window_id: window_json}.
 
-        Returns None if the environment does not exist.
+        Returns None if the environment does not exist, or if the request fails
+        or returns an invalid reply (when raise_exceptions is not True).
         """
         assert isinstance(env, str), "env should be a string"
         if self.offline:
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
-        if response is False:
-            return None
-        parsed = json.loads(response)
-        if isinstance(parsed, dict) and "error" in parsed:
+        parsed = self._parse_json_reply(response, dict)
+        if parsed is None or "error" in parsed:
             return None
         return parsed
 
@@ -2523,9 +2939,9 @@ class Visdom(object):
             svgstr = loadfile(svgfile).decode("utf-8")
 
         assert svgstr is not None, "should specify SVG string or filename"
-        svg = re.search("<svg .+</svg>", svgstr, re.DOTALL)
+        svg = _extract_svg(svgstr)
         assert svg is not None, "could not parse SVG string"
-        return self.text(text=svg.group(0), win=win, env=env, opts=opts)
+        return self.text(text=svg, win=win, env=env, opts=opts)
 
     def matplot(self, plot, opts=None, env=None, win=None):
         """
@@ -2659,16 +3075,15 @@ class Visdom(object):
             # If opts title is not added, the title is not added to the top right of the window.
             # We add the paramater to opts manually if it exists.
             opts = dict()
-            if "title" in figure_dict["layout"]:
-                title_prop = figure_dict["layout"]["title"]
-
-                # The title is now officially under a 'text' subproperty. Previously, the property
-                # itself could also directly reference the title.
-                # Although this latter behavior is now deprecated, we support both possibilities.
-                # Docs reference: https://plot.ly/python/reference/#layout-title-text
-                opts["title"] = (
-                    title_prop["text"] if "text" in title_prop else title_prop
-                )
+            # _normalize_title_strings has already turned a bare string title
+            # into {"text": ...}. Only that text names the pane; a title that
+            # just sets styling (title_x, title_font, ...), or anything else,
+            # leaves the pane title unset.
+            # Docs reference: https://plot.ly/python/reference/#layout-title-text
+            title_prop = figure_dict["layout"].get("title")
+            if isinstance(title_prop, dict) and title_prop.get("text") is not None:
+                opts["title"] = title_prop["text"]
+                _title2str(opts)
             if "width" in figure_dict["layout"]:
                 opts["width"] = figure_dict["layout"]["width"]
             if "height" in figure_dict["layout"]:
@@ -2861,22 +3276,17 @@ class Visdom(object):
     @pytorch_wrap
     def image(self, img, win=None, env=None, opts=None):
         """
-        This function draws an img. It takes as input a `CxHxW` (where C is 1, 3, or 4)
-        or `HxW` tensor `img` that contains the image. The array values can be uint8,
-        any other integer type, bool, or float. uint8 values are drawn as they
-        are; every other type is converted as follows: images whose full range
-        is within [0, 1] are scaled to [0, 255] (so a 0/1 or bool mask is drawn
-        black and white); images whose full range is within [-1, 1] but
-        includes negative values are mapped from [-1, 1] to [0, 255]; all other
-        values are clipped to [0, 255], with a `UserWarning` when that clip
-        changes an integer image. Pass `opts.normalize=True` to min-max scale
-        the image to fill [0, 255] instead.
+        Draw a `CxHxW` (C = 1, 3, or 4) or `HxW` image. uint8 pixels are
+        displayed unchanged. Other integers and booleans are converted to
+        float64 and follow the same rules as floating-point images.
 
-        In float images, NaN and -inf become 0 and +inf becomes 255. This is
-        true with or without `opts.normalize`. The ranges above ignore NaN and
-        infinite values. With `opts.normalize`, if all finite values are the
-        same (or there are none), the finite pixels become 0, and NaN and
-        infinite pixels still follow the rule above.
+        Values in [0, 1] are scaled to [0, 255], so binary masks appear
+        black and white. Images in [-1, 1] with negative values are mapped
+        from [-1, 1] to [0, 255]. Other values are clipped to [0, 255],
+        with a warning if clipping changes integer pixels.
+
+        With `opts.normalize=True`, the finite range is scaled to [0, 255].
+        If that range is empty or constant, the entire image is black.
 
         The following `opts` are supported:
 
@@ -2889,7 +3299,11 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
-        img = image_to_uint8(img, opts.get("normalize", False))
+        source_dtype = img.dtype
+        if source_dtype.kind in "biu" and source_dtype != np.uint8:
+            img = img.astype(np.float64)
+        if np.issubdtype(img.dtype, np.floating):
+            img = _float_image_to_uint8(img, opts.get("normalize", False), source_dtype)
 
         # extract dimensions and process formats
         if img.ndim == 2:
@@ -2997,9 +3411,8 @@ class Visdom(object):
         """
         Overlay a heatmap on an image.
 
-        `img` is a `CxHxW` or `HxW` tensor (uint8, any other integer type, bool
-        or float, same rules as `image()`). As in `image()`, NaN and -inf in
-        `img` become 0 and +inf becomes 255, even with `opts.normalize`.
+        `img` is a `CxHxW` or `HxW` tensor (integer, bool or float).
+        The base image follows the same conversion rules as `image()`.
         `heatmap` is an `HxW` float array.
         Values are expected in [0, 1] but any finite range is accepted —
         values outside [0, 1] are rescaled via min-max normalization before
@@ -3020,7 +3433,12 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
-        img = image_to_uint8(img, opts.get("normalize", False))
+        img = np.asarray(img)
+        source_dtype = img.dtype
+        if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
+            img = img.astype(np.float64)
+        if np.issubdtype(img.dtype, np.floating):
+            img = _float_image_to_uint8(img, opts.get("normalize", False), source_dtype)
 
         if img.ndim == 2:
             H, W = img.shape
@@ -3147,9 +3565,7 @@ class Visdom(object):
         or a list of images all of the same size,
         makes a grid of images of size (B / nrow, nrow).
 
-        Non-uint8 integer and bool batches use the same conversion and warnings
-        as a single image and keep their dtype while the grid is built. Padding
-        and ``opts.normalize`` apply to the whole grid.
+        ``opts.normalize`` scales the entire batch before adding white padding.
 
         This is a modified from `make_grid()`
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
@@ -3202,26 +3618,15 @@ class Visdom(object):
         height = int(tensor.shape[2] + 2 * padding)
         width = int(tensor.shape[3] + 2 * padding)
 
-        # The tile has always been inset one extra pixel into its cell, which
-        # leaves one pixel less padding below and to the right of it. That
-        # extra pixel only fits while `padding` is at least 1; with padding=0
-        # the last row and column ran off the end of the grid and the copy
-        # raised, so drop the offset in that case.
-        offset = padding + 1 if padding > 0 else 0
-
-        # `image()` draws uint8 bytes unchanged, so a uint8 batch that needs
-        # [0, 1] scaling or `normalize` keeps the float grid. Every other
-        # integer and bool batch keeps its dtype so `image_to_uint8()` sees the
-        # values and can warn, normalize exactly, and avoid a float64 copy.
+        offset = padding
         normalize = opts is not None and opts.get("normalize", False)
-        grid_shape = [tensor.shape[1], height * ymaps, width * xmaps]
-        if tensor.dtype == np.uint8:
-            grid_dtype = np.uint8 if tensor.max() > 1 and not normalize else np.float64
-        elif tensor.dtype.kind in "biu":
-            grid_dtype = tensor.dtype
-        else:
-            grid_dtype = np.float64
-        grid = np.ones(grid_shape, dtype=grid_dtype)
+        if tensor.dtype != np.uint8 or normalize:
+            tensor = _float_image_to_uint8(
+                tensor.astype(np.float64), normalize, tensor.dtype
+            )
+        grid = np.full(
+            [tensor.shape[1], height * ymaps, width * xmaps], 255, dtype=np.uint8
+        )
 
         # One strided write per row of cells instead of one per tile: the grid
         # viewed as (ymaps, xmaps, C, cell height, cell width) addresses every
@@ -3276,6 +3681,7 @@ class Visdom(object):
             assert tensor.ndim == 1 or (
                 tensor.ndim == 2 and tensor.shape[1] == 2
             ), "tensor should be 1D vector or 2D matrix with 2 columns (or 2 rows)"
+            assert tensor.size > 0, "audio tensor must not be empty"
             # Checked after the shape, so the channel count is the real one.
             channels = tensor.shape[1] if tensor.ndim == 2 else 1
             opts["sample_frequency"] = _audio_sample_rate(
@@ -3416,6 +3822,7 @@ class Visdom(object):
                 raise ValueError(
                     "video tensor's channel dim should be 1 (grayscale) or 3 (bgr)"
                 )
+            assert tensor.size > 0, "video tensor must not be empty"
             bytestr, mimetype = self._encode(tensor, opts["fps"])
 
         flags = " ".join([k for k in ("autoplay", "loop") if opts[k]])
@@ -3440,10 +3847,18 @@ class Visdom(object):
         This function allows pushing new options to an existing plot window
         without updating the content
         """
+        layout = _opts2layout(opts)
+        # The window may be 3D, where the axes live under ``scene``. Only the
+        # axes the opts name are sent; the server merges them into a 3D
+        # window's scene and ignores them on a 2D one.
+        # ``layoutopts`` can take the scene out with a ``None``.
+        scene = _opts2layout(opts, is3d=True).get("scene")
+        if scene:
+            layout["scene"] = scene
         data_to_send = {
             "win": win,
             "eid": env,
-            "layout": _opts2layout(opts),
+            "layout": layout,
             "opts": opts,
         }
         return self._send(data_to_send, endpoint="update")
@@ -3520,9 +3935,11 @@ class Visdom(object):
             )
 
         opts = {} if opts is None else dict(opts)
-        opts.setdefault("title", "Learning Curve")
-        opts.setdefault("xlabel", "step")
-        opts.setdefault("ylabel", "metric")
+        defaults = {"title": "Learning Curve", "xlabel": "step", "ylabel": "metric"}
+        create_defaults = {k: v for k, v in defaults.items() if k not in opts}
+        if update is None:
+            # Only a new window gets the defaults; an update would rename it.
+            opts.update(create_defaults)
         if opts.get("legend") is None:
             legend = names
             opts["legend"] = legend
@@ -3567,6 +3984,9 @@ class Visdom(object):
                 if update != "remove":
                     metric_opts = dict(opts)
                     metric_opts["legend"] = [name]
+                    if update == "append":
+                        # Used only if this append ends up creating the window.
+                        metric_opts["_create_defaults"] = create_defaults
                 result = self.line(
                     X=X,
                     Y=values,
@@ -3616,7 +4036,7 @@ class Visdom(object):
         - `opts.markercolor`      : marker color (`np.array`; default = `None`)
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
-        - `opts.textlabels`       : text label for each point (`list`: default = `None`)
+        - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
         - `opts.legend`           : `list` or `tuple` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
@@ -3630,6 +4050,13 @@ class Visdom(object):
             )
 
         send_layout_create = False
+        # Set by learning_curve on an append: the defaults it would create
+        # the window with, which it leaves out of opts so as not to rename it.
+        create_defaults = None
+        known_to_exist = False
+        if opts and "_create_defaults" in opts:
+            opts = dict(opts)
+            create_defaults = opts.pop("_create_defaults")
         named_update = update is not None and name is not None
 
         if update == "remove":
@@ -3651,12 +4078,18 @@ class Visdom(object):
                 raise ValueError("Must define a window to update")
 
             if update == "append":
-                if not self.use_preflight_checks:
+                if not self.use_preflight_checks or self.offline:
                     send_layout_create = True
-                elif not self.offline:
+                else:
                     exists = self.win_exists(win, env)
                     if exists is False:
                         update = None
+                        opts = dict(create_defaults or {}, **(opts or {}))
+                    elif exists is None or create_defaults is not None:
+                        # The probe failed, or the window may be closed before
+                        # the append lands: say how to create it, just in case.
+                        send_layout_create = True
+                        known_to_exist = exists is True
             # case when X is 1 dimensional and corresponding values on y-axis
             # are passed in parameter Y
             if name:
@@ -3719,7 +4152,16 @@ class Visdom(object):
 
         L = opts.get("textlabels")
         if L is not None:
-            L = np.ravel(L)
+            if isndarray(L):
+                # ``opts`` is sent along with the traces, so it needs a list too.
+                opts["textlabels"] = _label_list(L)
+                # An object array keeps each label as it is. ``np.ravel`` would
+                # settle on one dtype, making text of the 1 in ``[1, "a"]`` and
+                # rounding large ``uint64`` values.
+                L = np.empty(len(opts["textlabels"]), dtype=object)
+                L[:] = opts["textlabels"]
+            else:
+                L = np.ravel(L)
             assert len(L) == X.shape[0], "textlabels and X should have same shape"
 
         _title2str(opts)
@@ -3886,7 +4328,15 @@ class Visdom(object):
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
             if send_layout_create:
-                data_to_send["layout_create"] = _opts2layout(opts, is3d)
+                create_opts = dict(create_defaults or {}, **opts)
+                data_to_send["layout_create"] = _opts2layout(create_opts, is3d)
+                if create_defaults:
+                    # The pane title too, as if the window were created first.
+                    data_to_send["opts_create"] = create_defaults
+                    if not known_to_exist:
+                        # For a server that ignores opts_create. One that reads
+                        # it drops these keys if the window is already there.
+                        data_to_send["opts"] = dict(create_defaults, **sent_opts)
             endpoint = "update"
 
         return self._send(data_to_send, endpoint=endpoint)
@@ -4236,6 +4686,96 @@ class Visdom(object):
             }
         )
 
+    def calibration_curve(
+        self,
+        y_true,
+        y_prob,
+        n_bins=10,
+        strategy="uniform",
+        pos_label=1,
+        win=None,
+        env=None,
+        opts=None,
+    ):
+        """
+        Draw a calibration curve (reliability diagram) for binary
+        classification.
+
+        Predicted probabilities `y_prob` are grouped into `n_bins` bins, and
+        each bin's mean predicted probability is plotted against the fraction
+        of positives in it. `strategy` is `uniform` (equal-width bins) or
+        `quantile` (bins with about the same number of samples). Empty bins
+        are skipped, and `n_bins` can be up to 1,000,000. The title shows the
+        expected calibration error (ECE).
+
+        `y_true` and `y_prob` are 1-D, or `(n, 1)` columns. Labels are numbers
+        or strings. `pos_label` is the positive class (default 1, as in
+        `roc_curve`). `None` infers it as sklearn does, for {0, 1} or {-1, 1}
+        labels. It must be a value of the same kind as the labels, and one of
+        them when both classes are present. If no sample is positive, a
+        warning says so.
+
+        The following `opts` are supported:
+
+        - `opts.title`      : plot title (`string`; default includes ECE)
+        - `opts.legend`     : two legend labels for curve and diagonal (`list`)
+        - `opts.xlabel`     : x-axis label (`string`; default = `Mean predicted probability`)
+        - `opts.ylabel`     : y-axis label (`string`; default = `Fraction of positives`)
+        - `opts.layoutopts` : additional backend layout options (`dict`)
+        """
+        # Lists are not converted up front, so missing labels can be seen.
+        if not isinstance(y_true, (list, tuple)):
+            y_true = _to_numpy(y_true)
+        y_prob = _to_numpy(y_prob)
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+
+        prob_true, prob_pred, counts, ece = _compute_calibration_curve(
+            y_true=y_true,
+            y_prob=y_prob,
+            n_bins=n_bins,
+            strategy=strategy,
+            pos_label=pos_label,
+        )
+
+        opts = dict(opts)
+        opts["xlabel"] = opts.get("xlabel", "Mean predicted probability")
+        opts["ylabel"] = opts.get("ylabel", "Fraction of positives")
+        opts["legend"] = _curve_legend(
+            opts.get("legend"), ["Model", "Perfectly calibrated"]
+        )
+        opts["title"] = opts.get("title", "Calibration Curve (ECE={:.4f})".format(ece))
+
+        data = [
+            {
+                "x": prob_pred.tolist(),
+                "y": prob_true.tolist(),
+                "text": ["n={}".format(int(c)) for c in counts],
+                "name": opts["legend"][0],
+                "type": "scatter",
+                "mode": "lines+markers",
+            },
+            {
+                "x": [0.0, 1.0],
+                "y": [0.0, 1.0],
+                "name": opts["legend"][1],
+                "type": "scatter",
+                "mode": "lines",
+                "line": {"dash": "dash"},
+            },
+        ]
+
+        return self._send(
+            {
+                "data": data,
+                "win": win,
+                "eid": env,
+                "layout": _opts2layout(opts),
+                "opts": opts,
+            }
+        )
+
     @pytorch_wrap
     def heatmap(self, X, win=None, env=None, update=None, opts=None):
         """
@@ -4256,8 +4796,8 @@ class Visdom(object):
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
-        - `opts.columnnames`: `list` containing x-axis labels
-        - `opts.rownames`: `list` containing y-axis labels
+        - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+        - `opts.rownames`: `list` or `ndarray` containing y-axis labels
         - `opts.nancolor`: if not None, color for plotting nan
                            (`string`; default = `None`)
         """
@@ -4288,7 +4828,7 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = {} if opts is None else opts
+        opts = _list_name_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -4542,11 +5082,11 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
 
-            - `opts.rownames`: `list` containing x-axis labels
+            - `opts.rownames`: `list` or `ndarray` containing x-axis labels
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = _column_legend_opts(opts)
+        opts = _list_name_opts(_column_legend_opts(opts))
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
@@ -4635,7 +5175,8 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
 
-        - `opts.numbins`: number of bins (`number`; default = 30)
+        - `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
+          sample, up to 30 bins. Empty input defaults to one bin.
         """
         X = np.atleast_1d(np.squeeze(np.asarray(X)))
         assert X.ndim == 1, "X should be one-dimensional"
@@ -4661,7 +5202,8 @@ class Visdom(object):
         This function draws a 2D histogram (density map) of paired data. It
         takes two `N` tensors `X` and `Y` of equal length that hold the
         coordinates of `N` points; the points are binned into a 2D grid and
-        each cell is colored by the number of points that fall in it.
+        each cell is colored by the number of points that fall in it. If
+        either coordinate is masked in a NumPy array, the pair is omitted.
 
         The following plot-specific `opts` are supported:
 
@@ -4675,10 +5217,17 @@ class Visdom(object):
                            `'probability density'`
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+        # Convert matrix-backed data to ndarrays so squeeze can remove an axis.
+        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
+        Y = np.ma.array(np.asarray(Y), mask=np.ma.getmask(Y), copy=False)
+        X = np.atleast_1d(X.squeeze())
+        Y = np.atleast_1d(Y.squeeze())
         assert X.ndim == 1 and Y.ndim == 1, "X and Y should be one-dimensional"
         assert len(X) == len(Y), "X and Y should have the same length"
+
+        if np.ma.is_masked(X) or np.ma.is_masked(Y):
+            valid = ~(np.ma.getmaskarray(X) | np.ma.getmaskarray(Y))
+            X, Y = X[valid], Y[valid]
 
         opts = {} if opts is None else opts
         opts["colormap"] = opts.get("colormap", "Viridis")
@@ -4967,8 +5516,8 @@ class Visdom(object):
             # compute tip points:
             alpha = 0.33  # size of arrow head relative to vector length
             beta = 0.33  # width of the base of the arrow head
-            Xbeta = (X + 1e-5) * beta
-            Ybeta = (Y + 1e-5) * beta
+            Xbeta = X * beta
+            Ybeta = Y * beta
             lX = np.add(-alpha * np.add(X, Ybeta), tipX)
             rX = np.add(-alpha * np.add(X, -Ybeta), tipX)
             lY = np.add(-alpha * np.add(Y, -Xbeta), tipY)
@@ -5029,7 +5578,7 @@ class Visdom(object):
         labels = np.arange(1, X.shape[1] + 1)[None, :]
         labels = np.tile(labels, (X.shape[0], 1)).flatten()
 
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         opts["mode"] = "lines"
         _title2str(opts)
         _assert_opts(opts)
@@ -5203,7 +5752,8 @@ class Visdom(object):
         """
         This function draws a mesh plot from a set of vertices defined in an
         `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or
-        `Mx3` matrix `Y`.
+        `Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two
+        vertices; without `Y`, the vertices outline one filled polygon.
 
         The following `opts` are supported:
 
@@ -5228,19 +5778,46 @@ class Visdom(object):
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
 
-        data = [
-            {
+        if is3d:
+            trace = {
                 "x": X[:, 0].tolist(),
                 "y": X[:, 1].tolist(),
-                "z": X[:, 2].tolist() if is3d else None,
+                "z": X[:, 2].tolist(),
                 "i": Y[:, 0].tolist() if ispoly else None,
                 "j": Y[:, 1].tolist() if ispoly else None,
-                "k": Y[:, 2].tolist() if is3d and ispoly else None,
+                "k": Y[:, 2].tolist() if ispoly else None,
                 "color": opts.get("color"),
-                "opacity": opts.get("opacity"),
-                "type": "mesh3d" if is3d else "mesh",
+                "type": "mesh3d",
             }
-        ]
+        elif ispoly:
+            # Plotly has no 2D mesh trace, so each row of Y is drawn as an edge.
+            with np.errstate(invalid="ignore"):
+                edges = Y.astype(int)
+            assert np.all(edges == Y), "Y must hold whole vertex indices"
+            assert np.all((edges >= 0) & (edges < len(X))), "Y indexes a missing vertex"
+            points = X.tolist()
+            x, y = [], []
+            for a, b in edges.tolist():
+                x += [points[a][0], points[b][0], None]
+                y += [points[a][1], points[b][1], None]
+            trace = {"x": x, "y": y, "type": "scatter", "mode": "lines"}
+        else:
+            trace = {
+                "x": X[:, 0].tolist() + X[:1, 0].tolist(),
+                "y": X[:, 1].tolist() + X[:1, 1].tolist(),
+                "type": "scatter",
+                "mode": "lines",
+                "fill": "toself",
+            }
+        if not is3d:
+            # Marks a shape: it is neither smoothed nor trimmed to max_points.
+            trace["meta"] = "mesh"
+            if opts.get("color") is not None:
+                trace["line"] = {"color": opts["color"]}
+                if not ispoly:
+                    trace["fillcolor"] = opts["color"]
+        trace["opacity"] = opts.get("opacity")
+        data = [trace]
         return self._send(
             {
                 "data": data,
@@ -5358,7 +5935,6 @@ class Visdom(object):
             }
         )
 
-    @pytorch_wrap
     def dual_axis_lines(self, X=None, Y1=None, Y2=None, opts=None, win=None, env=None):
         """
         This function will create a line plot using plotly with different Y-Axis.
@@ -5386,13 +5962,32 @@ class Visdom(object):
         - `opts.bottom` :  Set the bottom margin of the plot
         - `opts.right` :  Set the right margin of the plot
         - `opts.left` :  Set the left margin of the plot
+        - `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`)
         """
         assert X is not None, "X Cannot be None"
         assert Y1 is not None, "Y1 Cannot be None"
         assert Y2 is not None, "Y2 Cannot be None"
-        X = np.asarray(X)
-        Y1 = np.asarray(Y1)
-        Y2 = np.asarray(Y2)
+
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+        if opts.get("xtype") is not None:
+            xtype = opts.get("xtype")
+            assert isstr(xtype), "xtype should be a string"
+            assert xtype in (
+                "linear",
+                "log",
+                "date",
+                "category",
+            ), "xtype should be one of 'linear', 'log', 'date', 'category'"
+
+        # Convert after preserving the raw sequence so mixed inputs like
+        # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
+        raw_X = X
+        X = np.asarray(_to_numpy(X))
+        Y1 = np.asarray(_to_numpy(Y1))
+        Y2 = np.asarray(_to_numpy(Y2))
+
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
         if X.ndim == 2 and X.shape[1] == 1:
@@ -5402,11 +5997,58 @@ class Visdom(object):
             # assertion below.
             X, Y1, Y2 = X.reshape(-1), Y1.reshape(-1), Y2.reshape(-1)
         assert X.ndim == 1, "values of X should be one-dimensional"
-        if opts is None:
-            opts = {}
-            opts["height"] = 300
-            opts["width"] = 500
-        X = X.astype(float).tolist()
+
+        if isinstance(raw_X, (list, tuple)) and any(
+            isinstance(
+                row[0] if isinstance(row, (list, tuple)) else row,
+                (bool, np.bool_),
+            )
+            for row in raw_X
+        ):
+            raise TypeError(
+                "values of X must be numeric, datetime, or string categories"
+            )
+
+        inferred_xtype = None
+        if hasattr(X, "dtype") and np.issubdtype(X.dtype, np.number):
+            X = X.astype(float).tolist()
+        elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.datetime64):
+            X = X.astype(str).tolist()
+            inferred_xtype = "date"
+        elif hasattr(X, "dtype") and np.issubdtype(X.dtype, np.character):
+            X = X.astype(str).tolist()
+            inferred_xtype = "category"
+        elif len(X) == 0:
+            X = []
+        elif all(
+            isinstance(val, (datetime.date, datetime.datetime, np.datetime64))
+            for val in X
+        ):
+            X = [
+                val.isoformat() if hasattr(val, "isoformat") else str(val) for val in X
+            ]
+            inferred_xtype = "date"
+        elif all(isinstance(val, str) for val in X):
+            X = [str(val) for val in X]
+            inferred_xtype = "category"
+        elif all(
+            isinstance(val, (numbers.Real, np.number, Decimal))
+            and not isinstance(val, (bool, np.bool_))
+            for val in X
+        ):
+            X = [float(val) for val in X]
+        elif all(
+            isinstance(val, (str, numbers.Real, np.number, Decimal))
+            and not isinstance(val, (bool, np.bool_))
+            for val in X
+        ) and any(isinstance(val, str) for val in X):
+            X = [str(val) for val in X]
+            inferred_xtype = "category"
+        else:
+            raise TypeError(
+                "values of X must be numeric, datetime, or string categories"
+            )
+
         Y1 = Y1.astype(float).tolist()
         Y2 = Y2.astype(float).tolist()
         trace1 = {
@@ -5452,6 +6094,11 @@ class Visdom(object):
                 "l": opts.get("left", 60),
             },
         }
+        if opts.get("xtype") is not None:
+            layout["xaxis"] = {"type": opts["xtype"]}
+        elif inferred_xtype is not None:
+            layout["xaxis"] = {"type": inferred_xtype}
+
         if "height" not in opts:
             opts["height"] = 300
         if "width" not in opts:
@@ -5728,6 +6375,7 @@ class Visdom(object):
         This function draws violin plots of the specified data. It takes
         input `N` or `NxM` tensor `X` that specifies the `N` data values
         of which to construct the `M` violin plots.
+        Masked entries in a NumPy masked array are excluded from each violin.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5750,7 +6398,8 @@ class Visdom(object):
                                   or `negative`
         """
 
-        X = np.asarray(X)
+        # Strip matrix semantics so each column yields a flat sample list.
+        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
@@ -5798,7 +6447,7 @@ class Visdom(object):
 
         data = []
         for k in range(X.shape[1]):
-            col_data = X.take(k, 1).tolist()
+            col_data = X[:, k].compressed().tolist()
             label = (
                 opts["legend"][k]
                 if opts.get("legend") is not None
@@ -5845,13 +6494,14 @@ class Visdom(object):
         This function renders structured data as a styled HTML table.
 
         - `data`: a 2D `list`/`tuple` of row data (each row a `list`,
-           `tuple` or 1-D numpy array), a 2D numpy array, or
-           a list of `dict`s (in which case `headers` is derived from
-           the first dict's keys unless explicitly given). In case of
-           an empty list, a table with only headers will be rendered.
-        - `headers`: a `list`/`tuple`/1D numpy array of column header
-           names (`string` or any type convertible to `string`).
-           Required unless `data` is a list of dicts.
+           `tuple`, 1-D numpy array, or 1-D torch tensor), a 2D numpy
+           array or torch tensor, or a list of `dict`s (in which case
+           `headers` is derived from the first dict's keys unless
+           explicitly given). In case of an empty list, a table with
+           only headers will be rendered.
+        - `headers`: a `list`/`tuple`/1D numpy array/1D torch tensor of
+           column header names (`string` or any type convertible to
+           `string`). Required unless `data` is a list of dicts.
 
         The following `opts` are supported:
 
@@ -5912,13 +6562,14 @@ class Visdom(object):
         """
         Renders a native, structured, editable table pane.
 
-        - `data`: a 2D list of rows (list of lists, tuples or 1-D numpy
-           arrays), a 2D numpy array, OR a list of
-           dicts (in which case `headers` is derived from the first
-           dict's keys unless explicitly given).
-        - `headers`: list of column names. Required if `data` rows are
-           plain lists/tuples; optional (and used to reorder/filter
-           columns) if `data` is a list of dicts.
+        - `data`: a 2D list of rows (list of lists, tuples, 1-D numpy
+           arrays, or 1-D torch tensors), a 2D numpy array or torch
+           tensor, OR a list of dicts (in which case `headers` is
+           derived from the first dict's keys unless explicitly given).
+        - `headers`: list, tuple, 1-D numpy array, or 1-D torch tensor
+           of column names. Required if `data` rows are plain
+           lists/tuples; optional (and used to reorder/filter columns)
+           if `data` is a list of dicts.
 
         The following `opts` are supported:
 
@@ -5928,7 +6579,7 @@ class Visdom(object):
            `False` for a read-only display table (e.g. a live
            leaderboard).
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
         opts.setdefault("editable", True)

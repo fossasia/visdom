@@ -280,7 +280,7 @@ class TestOrderingHelpers(unittest.TestCase):
 
     def test_order_key_survives_an_int_wider_than_a_float(self):
         """JSON caps no integer, so ordering one must not raise out of a request."""
-        self.assertEqual(_order_key(10**400), (1, 0.0, str(10**400)))
+        self.assertEqual(_order_key(10**400), (0, 10**400, ""))
         self.assertFalse(_is_absent(10**400))
 
     def test_order_key_stays_comparable_for_a_non_finite_value(self):

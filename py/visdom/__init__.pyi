@@ -220,7 +220,7 @@ class Visdom:
     def delete_env(self, env: Text) -> _SendReturn: ...
     def delete_envs(self, env_list: _EnvIds) -> _SendReturn: ...
     def fork_env(self, prev_eid: Text, eid: Text) -> _SendReturn: ...
-    def get_env_list(self) -> List[Text]: ...
+    def get_env_list(self) -> Optional[List[Text]]: ...
     def get_env_state(self, env: Text) -> Optional[Mapping[Text, Any]]: ...
     def win_exists(self, win: Text, env: _OptStr = ...) -> Optional[bool]: ...
     def check_connection(self, timeout_seconds: Union[int, float] = ...) -> bool: ...
@@ -395,6 +395,17 @@ class Visdom:
         env: _OptStr = ...,
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
+    def calibration_curve(
+        self,
+        y_true: Tensor,
+        y_prob: Tensor,
+        n_bins: int = ...,
+        strategy: Text = ...,
+        pos_label: Optional[Union[int, float, str, bytes]] = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
     def confusion_matrix(
         self,
         y_true: Optional[Tensor] = ...,
@@ -485,8 +496,8 @@ class Visdom:
     ) -> _SendReturn: ...
     def html_table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -521,8 +532,8 @@ class Visdom:
     ) -> _SendReturn: ...
     def table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
