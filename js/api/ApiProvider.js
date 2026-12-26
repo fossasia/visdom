@@ -11,6 +11,7 @@ const ApiProvider = ({ children }) => {
   const [sessionInfo, setSessionInfo] = useState({ id: null, readonly: false });
   const _socket = useRef(null);
   const apiHandlers = useRef(null);
+  const pendingTagSync = useRef(null);
 
   // ---------------- //
   // helper functions //
@@ -68,6 +69,7 @@ const ApiProvider = ({ children }) => {
     };
     const _onDisconnect = () => {
       // Silent cleanup - logging handled by event handlers
+      pendingTagSync.current = null;
       apiHandlers.current.onDisconnect(_socket);
       setConnected(false);
     };
@@ -123,6 +125,7 @@ const ApiProvider = ({ children }) => {
 
   // Close the server connection and reset the _socket ref
   const disconnect = () => {
+    pendingTagSync.current = null;
     if (_socket.current) {
       _socket.current.close();
       _socket.current = null;
@@ -137,6 +140,8 @@ const ApiProvider = ({ children }) => {
   // implicitly defining event handlers for
   // different types of server-commands
   const syncTags = () => {
+    const updates = new Map();
+    pendingTagSync.current = updates;
     $.ajax({
       url: correctPathname() + 'experiments/tags',
       method: 'GET',
@@ -144,10 +149,22 @@ const ApiProvider = ({ children }) => {
       global: false,
     })
       .done((tags) => {
+        if (pendingTagSync.current !== updates) {
+          return;
+        }
         apiHandlers.current.onTagsSync(tags);
+        // Replay complete per-environment updates, including empty-map deletes.
+        updates.forEach((update) => apiHandlers.current.onTagsUpdate(update));
       })
       .fail(() => {
-        showToast('Unable to load environment tags.', 'error');
+        if (pendingTagSync.current === updates) {
+          showToast('Unable to load environment tags.', 'error');
+        }
+      })
+      .always(() => {
+        if (pendingTagSync.current === updates) {
+          pendingTagSync.current = null;
+        }
       });
   };
 
@@ -189,9 +206,14 @@ const ApiProvider = ({ children }) => {
       case 'env_update':
         apiHandlers.current.onEnvUpdate(cmd.data);
         break;
-      case 'tags_update':
+      case 'tags_update': {
+        const { eid, tags } = cmd.data;
+        if (pendingTagSync.current && eid && tags && typeof tags === 'object') {
+          pendingTagSync.current.set(eid, cmd.data);
+        }
         apiHandlers.current.onTagsUpdate(cmd.data);
         break;
+      }
       case 'undo_state':
         apiHandlers.current.onUndoState(cmd);
         break;
