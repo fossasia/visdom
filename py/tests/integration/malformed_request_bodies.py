@@ -227,6 +227,22 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
 
             self.assertEqual(resp.code, 400, payload)
 
+    def test_object_data_is_accepted_for_embeddings_update(self):
+        win = self.create_window(
+            [{"type": "embeddings", "content": {"data": [], "labels": []}}],
+            win="emb",
+        )
+
+        resp = self.post_json(
+            "/update",
+            {
+                "win": win,
+                "data": {"update_type": "RegionSelected", "selected": [0]},
+            },
+        )
+
+        self.assertEqual(resp.code, 200)
+
     def test_non_string_eid_is_a_bad_request(self):
         for eid in (123, ["main"]):
             resp = self.post_json("/update", {"win": "w", "layout": {}, "eid": eid})
