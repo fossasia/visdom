@@ -214,6 +214,8 @@ const App = () => {
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
+  const prevLayoutItemRef = useRef({});
+  const pendingEnvSaveRef = useRef(null);
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
@@ -676,11 +678,12 @@ const App = () => {
 
     sendEnvSave(env, selection.envIDs[0], payload);
 
-    let newEnvList = storeMeta.envList;
-    if (newEnvList.indexOf(env) === -1) {
+    let newEnvList = [...storeMeta.envList];
+    const addedEnv = newEnvList.indexOf(env) === -1;
+    if (addedEnv) {
       newEnvList.push(env);
     }
-    let layoutLists = storeMeta.layoutLists;
+    let layoutLists = new Map(storeMeta.layoutLists);
 
     for (var envIdx in newEnvList) {
       if (!layoutLists.has(newEnvList[envIdx])) {
@@ -690,6 +693,11 @@ const App = () => {
         );
       }
     }
+    pendingEnvSaveRef.current = {
+      eid: env,
+      prevEid: selection.envIDs[0],
+      addedEnv,
+    };
     setStoreMeta((prev) => ({
       ...prev,
       envList: newEnvList,
@@ -714,6 +722,11 @@ const App = () => {
   };
 
   const resizePane = (layout, oldLayoutItem, layoutItem) => {
+    const envID = latestRef.current.selection.envIDs[0];
+    prevLayoutItemRef.current[layoutItem.i] = {
+      eid: envID,
+      item: { ...oldLayoutItem },
+    };
     // update layout according to user interaction
     setSelection((prev) => ({
       ...prev,
@@ -721,7 +734,7 @@ const App = () => {
     }));
     focusPane(layoutItem.i);
     updateLayout(layout);
-    sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], layoutItem);
+    sendPaneLayoutUpdate(envID, layoutItem);
   };
 
   const handlePaneDoubleClick = (e, panelayout) => {
@@ -730,22 +743,32 @@ const App = () => {
       typeof e.target.className === 'string' &&
       e.target.className.includes('react-resizable-handle')
     ) {
+      const envID = latestRef.current.selection.envIDs[0];
       let pane = storeData.panes[panelayout.i];
+      prevLayoutItemRef.current[panelayout.i] = {
+        eid: envID,
+        item: { ...panelayout },
+      };
 
+      const nextItem = { ...panelayout };
       // resets to default layout (same as during pane creation)
-      panelayout.w = pane.width ? p2w(pane.width) : PANE_SIZE[pane.type][0];
-      panelayout.h = pane.height
+      nextItem.w = pane.width ? p2w(pane.width) : PANE_SIZE[pane.type][0];
+      nextItem.h = pane.height
         ? Math.ceil(p2h(pane.height + PANE_TITLE_BAR_HEIGHT))
         : PANE_SIZE[pane.type][1];
-      if (pane.content && pane.content.caption) panelayout.h += 1;
+      if (pane.content && pane.content.caption) nextItem.h += 1;
 
       setSelection((prev) => ({
         ...prev,
         layoutID: DEFAULT_LAYOUT,
       }));
-      focusPane(panelayout.i);
-      updateLayout(storeData.layout);
-      sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], panelayout);
+      focusPane(nextItem.i);
+      updateLayout(
+        storeData.layout.map((item) =>
+          item.i === nextItem.i ? nextItem : item
+        )
+      );
+      sendPaneLayoutUpdate(envID, nextItem);
     }
   };
 
@@ -911,9 +934,9 @@ const App = () => {
       }
       layoutLists.set(envName, layoutList);
     }
-    let currList = getCurrLayoutList();
+    let currList = layoutLists.get(selection.envIDs[0]);
     let layoutID = selection.layoutID;
-    if (!currList.has(selection.layoutID)) {
+    if (!currList || !currList.has(selection.layoutID)) {
       // If the current view was deleted by someone else (eek)
       layoutID = DEFAULT_LAYOUT;
     }
@@ -940,8 +963,10 @@ const App = () => {
       let currLayout = getLayoutItem(storeData.layout, pane.id);
       layoutMap.set(sorted[idx].i, [idx, currLayout.h, currLayout.w]);
     }
-    let layoutLists = storeMeta.layoutLists;
-    layoutLists.get(selection.envIDs[0]).set(layoutName, layoutMap);
+    let layoutLists = new Map(storeMeta.layoutLists);
+    let envLayouts = new Map(layoutLists.get(selection.envIDs[0]) || []);
+    envLayouts.set(layoutName, layoutMap);
+    layoutLists.set(selection.envIDs[0], envLayouts);
     sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({
       ...prev,
@@ -955,9 +980,11 @@ const App = () => {
 
   const onLayoutDelete = (layoutName) => {
     // Deletes the selected view, pushes to server
-    let layoutLists = storeMeta.layoutLists;
-    let layoutKeys = Array.from(layoutLists.get(selection.envIDs[0]).keys());
-    layoutLists.get(selection.envIDs[0]).delete(layoutName);
+    let layoutLists = new Map(storeMeta.layoutLists);
+    let envLayouts = new Map(layoutLists.get(selection.envIDs[0]) || []);
+    let layoutKeys = Array.from(envLayouts.keys());
+    envLayouts.delete(layoutName);
+    layoutLists.set(selection.envIDs[0], envLayouts);
     sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({
       ...prev,
@@ -1261,6 +1288,89 @@ const App = () => {
     }
   };
 
+  const onStorageRefused = (data) => {
+    if (!data || typeof data !== 'object') return;
+    const { cmd, eid, win, item, prev_eid: prevEid } = data;
+    const activeSelection = latestRef.current.selection;
+
+    if (cmd === 'save') {
+      const pending = pendingEnvSaveRef.current;
+      pendingEnvSaveRef.current = null;
+      if (pending && pending.eid === eid && pending.addedEnv) {
+        setStoreMeta((prev) => {
+          const layoutLists = new Map(prev.layoutLists);
+          layoutLists.delete(eid);
+          return {
+            ...prev,
+            envList: prev.envList.filter((name) => name !== eid),
+            layoutLists,
+          };
+        });
+      }
+      const fallbackEid =
+        prevEid || (pending && pending.eid === eid ? pending.prevEid : null);
+      if (
+        fallbackEid &&
+        activeSelection.envIDs.length === 1 &&
+        activeSelection.envIDs[0] === eid
+      ) {
+        setSelection((prev) => ({
+          ...prev,
+          envIDs: [fallbackEid],
+          layoutID: DEFAULT_LAYOUT,
+        }));
+      }
+      return;
+    }
+
+    if (
+      activeSelection.envIDs.length === 1 &&
+      eid !== undefined &&
+      eid !== activeSelection.envIDs[0]
+    ) {
+      return;
+    }
+
+    if (cmd === 'layout_item_update' && win !== undefined) {
+      const saved = prevLayoutItemRef.current[win];
+      delete prevLayoutItemRef.current[win];
+      const restore =
+        item && typeof item === 'object'
+          ? item
+          : saved && saved.eid === eid
+            ? saved.item
+            : null;
+      if (restore) {
+        setStoreData((prev) => ({
+          ...prev,
+          layout: prev.layout.map((entry) =>
+            entry.i === win ? { ...entry, ...restore } : entry
+          ),
+        }));
+      }
+      return;
+    }
+
+    if (
+      (cmd === 'table_edit' ||
+        cmd === 'update_comment' ||
+        cmd === 'update_plot_layout') &&
+      win !== undefined
+    ) {
+      setStoreData((prev) => {
+        const pane = prev.panes[win];
+        if (!pane) return prev;
+        return {
+          ...prev,
+          panes: {
+            ...prev.panes,
+            [win]: { ...pane, _resetKey: (pane._resetKey || 0) + 1 },
+          },
+        };
+      });
+    }
+  };
+
   const onCloseMessage = closePane;
   apiHandlers.current = {
     onWindowMessage,
@@ -1271,6 +1381,7 @@ const App = () => {
     onTagsSync,
     onCloseMessage,
     onUndoState,
+    onStorageRefused,
     onDisconnect,
   };
 

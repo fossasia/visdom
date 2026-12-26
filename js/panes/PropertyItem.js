@@ -22,7 +22,13 @@ const NUMBER_PARTIAL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]*)?([eE][-+]?[0-9]*)?$/;
 const NUMBER_FULL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?$/;
 
 function EditablePropertyText(props) {
-  const { value, validateHandler, submitHandler, blurStopPropagation } = props;
+  const {
+    value,
+    validateHandler,
+    submitHandler,
+    blurStopPropagation,
+    resetKey,
+  } = props;
 
   // state varibles
   // --------------
@@ -84,6 +90,12 @@ function EditablePropertyText(props) {
   }, [value]);
 
   useEffect(() => {
+    if (!resetKey) return;
+    setIsEdited(false);
+    setActualValue(value);
+  }, [resetKey]);
+
+  useEffect(() => {
     if (isEdited) textInput.current?.focus();
   }, [isEdited]);
 
@@ -131,7 +143,7 @@ function EditablePropertyText(props) {
 // this component abstracts several types of inputs
 // (text, number, button, checkbox, select) to a common API
 function PropertyItem(props) {
-  const { propId, type, value, values, blurStopPropagation } = props;
+  const { propId, type, value, values, blurStopPropagation, resetKey } = props;
 
   // by default, this item has no real function & needs to be replaced when used
   const updateValue = props.updateValue || (() => {});
@@ -145,6 +157,7 @@ function PropertyItem(props) {
           value={value}
           submitHandler={(value) => updateValue(propId, value)}
           blurStopPropagation={blurStopPropagation}
+          resetKey={resetKey}
         />
       );
     case 'number':
@@ -160,6 +173,7 @@ function PropertyItem(props) {
           }}
           validateHandler={(value) => NUMBER_PARTIAL.test(value)}
           blurStopPropagation={blurStopPropagation}
+          resetKey={resetKey}
         />
       );
     case 'button':

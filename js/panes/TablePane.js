@@ -247,6 +247,7 @@ var TablePane = function (props) {
                         propId={c}
                         updateValue={(_, value) => editHeader(c, value)}
                         blurStopPropagation={true}
+                        resetKey={props._resetKey}
                       />
                     ) : (
                       <span className="table-header-text">{formatCell(h)}</span>
@@ -311,6 +312,7 @@ var TablePane = function (props) {
                             propId={c}
                             updateValue={(_, value) => editCell(r, c, value)}
                             blurStopPropagation={true}
+                            resetKey={props._resetKey}
                           />
                           {isFirst && (
                             <button
@@ -366,6 +368,7 @@ TablePane = React.memo(TablePane, (props, nextProps) => {
   )
     return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props._resetKey !== nextProps._resetKey) return false;
   return true;
 });
 

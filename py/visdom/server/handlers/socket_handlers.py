@@ -167,6 +167,36 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         )
         if refusal:
             notify(self, refusal, type="error", target_subs=[self])
+            refused_data = {
+                "cmd": cmd,
+                "eid": msg.get("eid"),
+                "win": msg.get("win"),
+                "op": msg.get("op"),
+            }
+            if cmd == "save":
+                refused_data["prev_eid"] = msg.get("prev_eid")
+            elif cmd == "layout_item_update":
+                raw_eid = msg.get("eid")
+                raw_win = msg.get("win")
+                escaped_eid = (
+                    escape_eid(raw_eid) if isinstance(raw_eid, str) else raw_eid
+                )
+                if (
+                    isinstance(escaped_eid, str)
+                    and isinstance(raw_win, (str, int, float))
+                    and not isinstance(raw_win, bool)
+                ):
+                    env_state = self.state.get(escaped_eid)
+                    if env_state is not None and raw_win in env_state["reload"]:
+                        refused_data["item"] = env_state["reload"][raw_win]
+            self.write_message(
+                json.dumps(
+                    {"command": "storage_refused", "data": refused_data},
+                    cls=NanSafeEncoder,
+                )
+            )
+            if cmd == "save_layouts":
+                self.broadcast_layouts(target_subs=[self])
             return
 
         elif cmd == "close":

@@ -110,6 +110,7 @@ TextPane = React.memo(TextPane, (props, nextProps) => {
   )
     return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props._resetKey !== nextProps._resetKey) return false;
   return true;
 });
 
