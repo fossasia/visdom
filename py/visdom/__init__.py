@@ -1420,11 +1420,16 @@ def _normalize_title_strings(layout):
     list of dicts such as layout['annotations'] -- so handing it a trace makes
     one call per plotted coordinate, and a list of numbers can hold no title to
     find. Normalize whatever a caller merges into a trace, not the trace.
+
+    ``meta`` and ``customdata`` contain arbitrary user data, so their keys are
+    not Plotly attributes and must not be normalized.
     """
     if isinstance(layout, dict):
         fixed = {}
         for key, value in layout.items():
-            if key == "title" and isinstance(value, str):
+            if key in ("meta", "customdata"):
+                fixed[key] = value
+            elif key == "title" and isinstance(value, str):
                 fixed[key] = {"text": value}
             else:
                 fixed[key] = _normalize_title_strings(value)
