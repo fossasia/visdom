@@ -37,17 +37,6 @@ _REJECTION_PHRASES = (
 )
 
 
-_TRANSIENT_PHRASES = (
-    "unavailable",
-    "try again",
-    "timed out",
-    "timeout",
-    "bad gateway",
-    "gateway timeout",
-    "temporarily",
-)
-
-
 def _extract_http_status(text):
     """Extract an HTTP status code from a status line or HTML error page."""
     for match in _STATUS_MARKER_RE.finditer(text):
@@ -85,9 +74,6 @@ def _is_rejected_reply(reply, status=None):
             code = _extract_http_status(detail)
             if code is not None:
                 return _is_rejection_status(code)
-            lowered_detail = detail.lower()
-            if any(phrase in lowered_detail for phrase in _TRANSIENT_PHRASES):
-                return False
         return True
     if not isinstance(reply, str):
         return False
@@ -167,6 +153,7 @@ class VisdomLogger:
         if self.log_every < 1:
             raise ValueError("log_every must be >= 1, got {}".format(log_every))
         self._params = params
+        self._in_context = False
         self._tracking = params is not None
         self._metric_tracking = params is not None
         self._wins = {}
@@ -203,21 +190,30 @@ class VisdomLogger:
         return True
 
     def __enter__(self):
-        self._tracking = self._params is not None and self._is_main
-        self._metric_tracking = self._tracking
-        if self._tracking:
+        self._in_context = True
+        can_track = self._params is not None and self._is_main
+        self._tracking = can_track
+        self._metric_tracking = can_track
+        if can_track:
             try:
                 reply = self.viz.experiment(params=self._params, env=self.env)
-                self._tracking = self._check_experiment_reply(
-                    reply, "start experiment tracking"
-                )
-                self._metric_tracking = self._tracking
+                status = getattr(self.viz, "_last_response_status", None)
+                if _is_rejected_reply(reply, status=status):
+                    self._tracking = False
+                    self._metric_tracking = False
+                    warnings.warn(
+                        "VisdomLogger failed to start experiment tracking: {}; "
+                        "metric tracking has stopped".format(reply)
+                    )
+                else:
+                    self._tracking = self._check_experiment_reply(
+                        reply, "start experiment tracking"
+                    )
             except Exception as e:
                 warnings.warn(
                     "VisdomLogger failed to start experiment tracking: {}".format(e)
                 )
                 self._tracking = False
-                self._metric_tracking = False
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -236,6 +232,7 @@ class VisdomLogger:
                 )
             self._tracking = False
             self._metric_tracking = False
+        self._in_context = False
         return False
 
     def _plot(self, name, x_val, value, xlabel):
@@ -263,15 +260,18 @@ class VisdomLogger:
         if self._metric_tracking:
             try:
                 reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
-                status = getattr(self.viz, "_last_http_status", None)
+                status = getattr(self.viz, "_last_response_status", None)
                 if _is_rejected_reply(reply, status=status):
                     self._metric_tracking = False
                     warnings.warn(
                         "VisdomLogger failed to log metric {!r}: {}; "
                         "metric tracking has stopped".format(name, reply)
                     )
-                else:
-                    self._check_experiment_reply(reply, "log metric {!r}".format(name))
+                elif self._check_experiment_reply(
+                    reply, "log metric {!r}".format(name)
+                ):
+                    if self._in_context:
+                        self._tracking = True
             except Exception as e:
                 warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
         return bool(win)

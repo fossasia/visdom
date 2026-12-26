@@ -85,7 +85,12 @@ class TestLogValidation(unittest.TestCase):
         self.assertEqual(self.logger.viz.line.call_args.kwargs["Y"], [1])
 
     def test_bool_value_raises_type_error(self):
-        for value in (True, False):
+        for value in (
+            True,
+            False,
+            SimpleNamespace(item=lambda: True),
+            SimpleNamespace(item=lambda: False),
+        ):
             with self.subTest(value=value):
                 with self.assertRaises(TypeError):
                     self.logger.log("flag", value)
@@ -518,7 +523,7 @@ class TestExperimentTracking(unittest.TestCase):
             False,
             "503 Service Unavailable",
             '<html><title>Visdom - Error 503</title><body><span class="status-badge">503</span></body></html>',
-            {"error": "Workspace sign-in is unavailable right now. Try again shortly."},
+            {"status": 503, "error": "Service Unavailable"},
             ConnectionError("dropped connection"),
         ]
         for failure in transient:
@@ -665,6 +670,71 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertTrue(
             any("metric tracking has stopped" in str(w.message) for w in caught_403)
         )
+
+    def test_transient_start_failure_keeps_metric_forwarding_and_finishes_after_recovery(
+        self,
+    ):
+        ok = {"env_id": "test_env"}
+        viz = _real_client_with_responses(
+            [
+                _StubResponse(
+                    503, {"error": "temporarily unavailable"}
+                ),  # experiment()
+                _StubResponse(200, "win_1"),  # line(0.5)
+                _StubResponse(200, ok),  # log_metrics(0.5) recovers + creates exp
+                _StubResponse(200, ok),  # finish_experiment()
+            ]
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with VisdomLogger(viz, env="test_env", params={"lr": 0.1}) as tracker:
+                tracker.log("loss", 0.5)
+
+        self.assertEqual(viz._session.post.call_count, 4)
+        self.assertEqual(len(caught), 1)
+        self.assertNotIn("stopped", str(caught[0].message).lower())
+        actions = [
+            json.loads(c.kwargs["data"]).get("action")
+            for c in viz._session.post.call_args_list
+            if c.args[0].endswith("/experiments/log")
+        ]
+        self.assertEqual(actions, ["log", "metrics", "finish"])
+
+    def test_transient_start_exception_keeps_metric_forwarding_active(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.side_effect = ConnectionError("dropped connection")
+        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with logger as tracker:
+                tracker.log("loss", 0.5)
+
+        logger.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.5}, step=1, env="test_env"
+        )
+        logger.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="test_env"
+        )
+        self.assertEqual(len(caught), 1)
+        self.assertNotIn("stopped", str(caught[0].message).lower())
+
+    def test_rejected_start_disables_metric_forwarding_and_finish(self):
+        viz = _real_client_with_responses(
+            [
+                _StubResponse(403, {"error": "readonly workspace"}),  # experiment()
+                _StubResponse(200, "win_1"),  # line(0.5)
+            ]
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with VisdomLogger(viz, env="test_env", params={"lr": 0.1}) as tracker:
+                tracker.log("loss", 0.5)
+
+        self.assertEqual(viz._session.post.call_count, 2)
+        self.assertEqual(len(caught), 1)
+        self.assertIn("metric tracking has stopped", str(caught[0].message))
 
 
 if __name__ == "__main__":
