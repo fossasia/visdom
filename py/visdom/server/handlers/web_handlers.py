@@ -1232,7 +1232,7 @@ class EnvHandler(BaseHandler):
     def get(self, eid):
         eid = escape_eid(eid)
         if eid not in self.state:
-            raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
+            raise _env_not_found(eid)
         self.render(
             "index.html",
             wrap_socket=self.wrap_socket,
@@ -1287,9 +1287,7 @@ class CompareHandler(BaseHandler):
         for raw_eid in eids.split("+"):
             eid = escape_eid(raw_eid)
             if eid not in self.state:
-                raise tornado.web.HTTPError(
-                    404, reason=f"Environment '{eid}' not found"
-                )
+                raise _env_not_found(eid)
         self.render(
             "index.html",
             wrap_socket=self.wrap_socket,
@@ -1349,6 +1347,22 @@ class CompareHandler(BaseHandler):
                     target_subs=[self.subs[sid]],
                 )
                 return
+
+
+def _reason(text):
+    """Return ``text`` as a reason phrase that is safe to put on the status line.
+
+    Reason phrases are latin-1 encoded by Tornado and cannot span lines, so
+    anything built from the request body — an env id, a query — is escaped to
+    ASCII and flattened onto one line first. A run named with an emoji should
+    come back as the 404 it is rather than a 500 from the error path itself.
+    """
+    return " ".join(text.split()).encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _env_not_found(eid):
+    """Return a 404 for a missing ``eid`` with an ASCII-safe reason phrase."""
+    return tornado.web.HTTPError(404, reason=_reason(f"Environment '{eid}' not found"))
 
 
 def _decode_json_body(body, blank_body_reason=None):

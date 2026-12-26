@@ -51,7 +51,7 @@ from visdom.experiments import (
     resolve_targets,
 )
 from visdom.server.handlers.base_handlers import BaseHandler
-from visdom.server.handlers.web_handlers import _decode_json_body
+from visdom.server.handlers.web_handlers import _decode_json_body, _reason
 from visdom.utils.server_utils import (
     LazyEnvData,
     check_auth,
@@ -74,17 +74,6 @@ VALID_MODES = ("query", "env_ids", "both")
 
 #: How many unknown ids a 404 names before it summarizes the rest.
 UNKNOWN_IDS_SHOWN = 5
-
-
-def _reason(text):
-    """Return ``text`` as a reason phrase that is safe to put on the status line.
-
-    Reason phrases are latin-1 encoded by Tornado and cannot span lines, so
-    anything built from the request body — an env id, a query — is escaped to
-    ASCII and flattened onto one line first. A run named with an emoji should
-    come back as the 404 it is rather than a 500 from the error path itself.
-    """
-    return " ".join(text.split()).encode("ascii", "backslashreplace").decode("ascii")
 
 
 def _unknown_env_ids(unknown):
