@@ -87,7 +87,7 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual(response.code, 200)
         rules = json.loads(response.body)
         self.assertEqual(len(rules), 1)
-        self.assertEqual(rules[0]["key"], "loss")
+        self.assertEqual(rules[0]["metric"], "loss")
         self.assertEqual(rules[0]["condition"], ">")
         self.assertEqual(rules[0]["threshold"], 2.0)
         self.assertEqual(rules[0]["for_steps"], 3)
@@ -128,6 +128,42 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0]["threshold"], 9.0)
 
+    def test_a_rule_read_back_can_be_set_again(self):
+        self.set_alert(condition="> 9007199254740993", for_steps=3, message="high")
+        self.set_alert(condition="nan")
+        self.set_alert(metric="acc", condition="stalled", patience=4, goal="max")
+        rules = json.loads(self.fetch("/experiments/alerts?eid=main").body)
+
+        for rule in rules:
+            response = self.post_json(
+                "/experiments/alerts", {"action": "set", "eid": "copy", "alert": rule}
+            )
+            self.assertEqual(response.code, 200, response.body)
+
+        def without_time(rule):
+            return {k: v for k, v in rule.items() if k != "created_at"}
+
+        copied = json.loads(response.body)
+        self.assertEqual(
+            [without_time(rule) for rule in copied],
+            [without_time(rule) for rule in rules],
+        )
+
+    def test_a_threshold_beside_the_condition_has_to_fit_it(self):
+        for condition, threshold, code in (
+            (">", 2, 200),
+            ("> 2.0", 2, 200),
+            ("> 2.0", 3, 400),
+            (">", None, 400),
+            (">", "2", 400),
+            (">", True, 400),
+            ("nan", 2, 400),
+            ("stalled", 2, 400),
+        ):
+            with self.subTest(condition=condition, threshold=threshold):
+                response = self.set_alert(condition=condition, threshold=threshold)
+                self.assertEqual(response.code, code, response.body)
+
     def test_one_metric_may_carry_two_conditions(self):
         self.set_alert(condition="> 2.0")
         rules = json.loads(self.set_alert(condition="nan").body)
@@ -141,7 +177,7 @@ class TestAlertsEndpoint(AlertsTestCase):
 
         rules = json.loads(self.clear_alert("loss").body)
 
-        self.assertEqual([rule["key"] for rule in rules], ["acc"])
+        self.assertEqual([rule["metric"] for rule in rules], ["acc"])
         self.assertEqual(len(self.stored_alerts()), 1)
 
     def test_clearing_one_condition_leaves_the_other(self):
@@ -376,6 +412,21 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
         self.assertEqual(read[0]["url"], "https://hooks.example.com")
         self.assertNotIn("SECRET", json.dumps(read))
         self.assertEqual(self.stored_alerts()[0]["url"], secret)
+
+    def test_a_webhook_rule_set_again_from_a_read_keeps_its_full_url(self):
+        secret = "https://hooks.example.com/services/T000/B000/secret"
+        self.set_alert(action="webhook", url=secret)
+        rule = json.loads(self.fetch("/experiments/alerts?eid=main").body)[0]
+        self.assertNotIn("secret", json.dumps(rule))
+
+        rule["message"] = "edited"
+        body = {"action": "set", "eid": "main", "alert": rule}
+        response = self.post_json("/experiments/alerts", body)
+
+        self.assertEqual(response.code, 200, response.body)
+        self.assertNotIn(b"secret", response.body)
+        [stored] = self.stored_alerts()
+        self.assertEqual((stored["url"], stored["message"]), (secret, "edited"))
 
     def test_log_search_and_compare_never_return_the_path_of_a_webhook_url(self):
         secret = "https://hooks.example.com/services/T0/B0/SECRET?token=abc"
@@ -914,7 +965,7 @@ class TestAWriteThatFails(AlertsTestCase):
 
     def live_alerts(self, eid="main"):
         """The rules on the environment the server is serving, not on disk."""
-        return [rule["key"] for rule in json.loads(self.fetch_rules(eid).body)]
+        return [rule["metric"] for rule in json.loads(self.fetch_rules(eid).body)]
 
     def fetch_rules(self, eid="main"):
         return self.fetch("/experiments/alerts?eid={0}".format(eid))
@@ -993,7 +1044,7 @@ class TestAWriteThatFails(AlertsTestCase):
 
         self.assertEqual(failed.code, 500)
         self.assertEqual(self.live_alerts(), ["loss"])
-        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
+        self.assertEqual([r["metric"] for r in self.stored_alerts()], ["loss"])
 
     def race_a_held_save(self, first, second, *later, **options):
         """As :meth:`race_a_failing_save`, but ``first``'s save then succeeds."""
@@ -1088,7 +1139,7 @@ class TestAWriteThatFails(AlertsTestCase):
         )
 
         self.assertEqual(failed.code, 500)
-        self.assertEqual([r["key"] for r in json.loads(read_back.body)], ["loss"])
+        self.assertEqual([r["metric"] for r in json.loads(read_back.body)], ["loss"])
 
     def test_a_fork_over_a_pending_rule_keeps_the_forked_rules(self):
         # A set on main is still waiting on its save when a fork puts a copy
@@ -1105,7 +1156,7 @@ class TestAWriteThatFails(AlertsTestCase):
 
         self.assertEqual(set_on_main.code, 200)
         self.assertEqual(forked.code, 200)
-        self.assertEqual([r["key"] for r in self.stored_alerts("main")], ["loss"])
+        self.assertEqual([r["metric"] for r in self.stored_alerts("main")], ["loss"])
 
     def test_a_fork_of_a_pending_rule_waits_for_the_rule_to_be_saved(self):
         fork = ("/fork_env", {"prev_eid": "main", "eid": "copy"})
@@ -1119,7 +1170,9 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(refused.code, 500)
         self.assertEqual(forked.code, 200)
         self.assertEqual(self.live_alerts("copy"), ["accuracy"])
-        self.assertEqual([r["key"] for r in self.stored_alerts("copy")], ["accuracy"])
+        self.assertEqual(
+            [r["metric"] for r in self.stored_alerts("copy")], ["accuracy"]
+        )
 
         answered, forked = self.race_a_held_save(
             self.alert_request("loss", "> 2.0"), fork
@@ -1129,7 +1182,7 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(answered.code, 200)
         self.assertEqual(forked.code, 200)
         self.assertEqual(
-            [r["key"] for r in self.stored_alerts("copy")], ["accuracy", "loss"]
+            [r["metric"] for r in self.stored_alerts("copy")], ["accuracy", "loss"]
         )
 
     def test_a_socket_clone_of_a_pending_rule_waits_for_it_too(self):
@@ -1147,7 +1200,9 @@ class TestAWriteThatFails(AlertsTestCase):
 
         self.assertEqual(refused.code, 500)
         self.assertEqual(self.live_alerts("copy"), ["accuracy"])
-        self.assertEqual([r["key"] for r in self.stored_alerts("copy")], ["accuracy"])
+        self.assertEqual(
+            [r["metric"] for r in self.stored_alerts("copy")], ["accuracy"]
+        )
 
     @staticmethod
     def alert_request(metric, condition):
@@ -1178,7 +1233,9 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(failed.code, 500)
         self.assertEqual(answered.code, 200)
         self.assertEqual(self.live_alerts(), ["loss", "accuracy"])
-        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss", "accuracy"])
+        self.assertEqual(
+            [r["metric"] for r in self.stored_alerts()], ["loss", "accuracy"]
+        )
         self.assertEqual(json.loads(self.fetch_rules().body)[0]["streak"], 0)
         self.assertEqual(self.notifications(sub), [])
 
@@ -1234,7 +1291,9 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(cleared.code, 200)
         self.assertEqual(set_again.code, 200)
         self.assertEqual(self.live_alerts(), ["accuracy", "loss"])
-        self.assertEqual([r["key"] for r in self.stored_alerts()], ["accuracy", "loss"])
+        self.assertEqual(
+            [r["metric"] for r in self.stored_alerts()], ["accuracy", "loss"]
+        )
 
     def test_two_firing_metrics_with_the_first_save_failing_notify_once(self):
         sub = self.subscribe()
@@ -1293,7 +1352,7 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(answered.code, 200)
         self.assertEqual(saved.code, 200)
         self.assertEqual(self.live_alerts(), ["loss"])
-        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss"])
+        self.assertEqual([r["metric"] for r in self.stored_alerts()], ["loss"])
 
     def env_file_exists(self, eid="main"):
         """Whether ``eid`` has a file on disk, once the worker has caught up."""
@@ -1364,7 +1423,9 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(answered.code, 200)
         self.assertEqual(saved.code, 500)
         self.assertEqual(self.live_alerts(), ["accuracy", "loss"])
-        self.assertEqual([r["key"] for r in self.stored_alerts()], ["accuracy", "loss"])
+        self.assertEqual(
+            [r["metric"] for r in self.stored_alerts()], ["accuracy", "loss"]
+        )
 
     def test_a_firing_overlapped_by_manual_saves_needs_one_write_of_its_own(self):
         sub = self.subscribe()
@@ -1399,4 +1460,4 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(failed.code, 500)
         self.assertEqual(answered.code, 200)
         self.assertEqual(self.live_alerts(), ["loss", "lr"])
-        self.assertEqual([r["key"] for r in self.stored_alerts()], ["loss", "lr"])
+        self.assertEqual([r["metric"] for r in self.stored_alerts()], ["loss", "lr"])

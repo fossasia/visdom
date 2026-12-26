@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import tornado.ioloop
 
+from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
 from visdom.server.webhooks import WebhookPolicy
 from visdom.utils.server_utils import (
@@ -359,6 +360,8 @@ class ServerState:
             return
         try:
             future.result()
+        except EnvSaveError as error:
+            logging.error("%s; will retry", error)
         except Exception:
             logging.exception("Automatic environment save failed; will retry")
             return
@@ -376,11 +379,14 @@ class ServerState:
 
         def settle(done):
             written = set()
-            if not done.cancelled() and done.exception() is None:
+            error = None if done.cancelled() else done.exception()
+            if not done.cancelled() and error is None:
                 result = done.result()
                 # save_env reports success for its one ID with a boolean.
                 # save_envs and save_all return the IDs actually written.
                 written = covered if result is True else set(result or ())
+            elif isinstance(error, EnvSaveError):
+                written = set(error.written)
             for eid in covered:
                 pending = self._pending_save_counts[eid]
                 count = pending.pop(token)
@@ -553,6 +559,8 @@ class ServerState:
         Draining next stops an already-queued write from landing after the
         final save and putting a stale env back on disk. The final save covers
         whatever was still marked dirty, so the marks are cleared with it.
+        When ``self.readonly`` is set, the final ``save_all`` is skipped while
+        still marking shutdown complete and clearing the dirty marks.
 
         Idempotent: the graceful shutdown calls this, and the ``atexit`` hook
         that covers a teardown which never reaches it calls it again. A second
@@ -581,7 +589,8 @@ class ServerState:
             self.stop_autosave()
             self.stop_env_eviction()
             self.storage_executor.shutdown(wait=True)
-            self.storage.save_all(self.state)
+            if not self.readonly:
+                self.storage.save_all(self.state)
             self._storage_shut_down = True
             self.dirty_envs.clear()
             self.saving_envs.clear()
