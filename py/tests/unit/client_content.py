@@ -1555,6 +1555,8 @@ def _answering(client, *answers):
 
 
 NOT_FOUND = '{"error": "env \'gone\' not found"}'
+# nested past the recursion limit, so json.loads raises RecursionError
+TOO_DEEP = "[" * 100000 + "]" * 100000
 SUGGEST_STUB = '{"status": "not_implemented", "detail": "later", "suggestion": null}'
 
 
@@ -1745,7 +1747,9 @@ def test_get_env_state_of_a_missing_env_is_none(offline_client, raise_exceptions
 
 
 @pytest.mark.parametrize(
-    "status, text", [(404, "<html>no such route</html>"), (500, NOT_FOUND)]
+    "status, text",
+    [(404, "<html>no such route</html>"), (404, TOO_DEEP), (500, NOT_FOUND)],
+    ids=["html", "too_deep", "500"],
 )
 def test_get_env_state_raises_for_other_errors(offline_client, status, text):
     offline_client.raise_exceptions = True
@@ -1774,6 +1778,7 @@ def test_suggest_experiment_still_returns_the_stub(offline_client, raise_excepti
         '"not_implemented"',
         "<html>not_implemented</html>",
         "",
+        TOO_DEEP,
     ],
     ids=[
         "no_status",
@@ -1786,6 +1791,7 @@ def test_suggest_experiment_still_returns_the_stub(offline_client, raise_excepti
         "string",
         "html",
         "empty",
+        "too_deep",
     ],
 )
 def test_suggest_experiment_raises_for_a_501_that_is_not_the_stub(offline_client, body):

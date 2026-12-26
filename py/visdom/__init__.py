@@ -258,7 +258,7 @@ def _json_object(text):
     """``text`` decoded as a JSON object, or None if it isn't one."""
     try:
         parsed = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
