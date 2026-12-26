@@ -18,6 +18,7 @@ import logging
 import time
 import types
 from collections import deque
+from collections.abc import Mapping
 from enum import Enum
 
 import tornado.ioloop
@@ -247,6 +248,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             # save localStorage window metadata
             if "data" in msg and "eid" in msg:
                 msg["eid"] = escape_eid(msg["eid"])
+                if not isinstance(msg["data"], Mapping):
+                    # Saved as the env's ``reload``, which every reader of the
+                    # env assumes is an object.
+                    logging.warning(
+                        f"save: layout for env {msg['eid']!r} is not an object,"
+                        " dropping save"
+                    )
+                    notify(
+                        self,
+                        f"Environment '{msg['eid']}' was not saved: its layout"
+                        " is not an object.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
                 prev_eid = escape_eid(msg["prev_eid"]) if msg.get("prev_eid") else None
                 if prev_eid not in self.state:
                     return

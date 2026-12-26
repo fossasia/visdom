@@ -54,6 +54,7 @@ from visdom.utils.server_utils import (
     register_window,
     broadcast_envs,
     broadcast_tags,
+    env_is_valid,
     escape_eid,
     compare_envs,
     load_env,
@@ -1658,7 +1659,7 @@ class UploadEnvHandler(BaseHandler):
             self.write({"success": False, "error": "Invalid JSON file"})
             return
 
-        if not (isinstance(data, dict) and "jsons" in data and "reload" in data):
+        if not env_is_valid(data):
             self.set_status(400)
             self.write({"success": False, "error": "This is not a valid Visdom JSON"})
             return

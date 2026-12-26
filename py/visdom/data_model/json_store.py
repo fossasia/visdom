@@ -23,7 +23,7 @@ from visdom.data_model.base import (
     UNREADABLE_JSON,
 )
 from visdom.server.defaults import LAYOUT_FILE, UNDO_DIRNAME
-from visdom.utils.server_utils import escape_eid, LazyEnvData
+from visdom.utils.server_utils import env_is_valid, escape_eid, LazyEnvData
 from visdom.utils.shared_utils import copy_json_data, ensure_dir_exists, NanSafeEncoder
 
 HASHED_ENV_RE = re.compile(r"^hash_[a-f0-9]{64}\.json$", re.IGNORECASE)
@@ -356,6 +356,10 @@ class JSONStore(DataStore):
     def load_env(self, eid):
         """Read one environment by ``eid``; return ``{}`` if it is absent.
 
+        A file that cannot be parsed, or that is not shaped like an environment
+        (see :func:`~visdom.utils.server_utils.env_is_valid`), reads as ``{}``
+        too, and ``LazyEnvData`` reports that as a malformed env.
+
         Only the canonical env fields are returned: ``jsons`` and ``reload``,
         plus the ``experiment`` metadata blob when present. Internal bookkeeping
         such as the ``name`` field written for hashed long-id files is dropped.
@@ -371,7 +375,8 @@ class JSONStore(DataStore):
         if path is None:
             return {}
         data = read_json_file(path, default=None)
-        if not (isinstance(data, dict) and "jsons" in data and "reload" in data):
+        if not env_is_valid(data):
+            logging.warning("Environment file %s is not a valid environment", path)
             return {}
         env = {"jsons": data.get("jsons", {}), "reload": data.get("reload", {})}
         if "experiment" in data:

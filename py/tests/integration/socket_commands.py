@@ -354,6 +354,19 @@ def test_save_repoints_the_socket_at_the_new_environment(env):
     assert sub.eid == "copy"
 
 
+@pytest.mark.parametrize("layout", [[], None, "wide"], ids=["list", "null", "string"])
+def test_save_with_a_layout_that_is_not_an_object_is_refused(env, layout):
+    sub = open_sub(env)
+
+    send(sub, cmd="save", eid="copy", prev_eid="expt", data=layout)
+
+    assert "copy" not in env.state
+    assert not env.storage.env_exists("copy")
+    note = last(sub, "notification")
+    assert note["data"]["type"] == "error"
+    assert "layout" in note["data"]["message"]
+
+
 def test_save_without_a_known_source_is_a_noop(env):
     sub = open_sub(env)
 

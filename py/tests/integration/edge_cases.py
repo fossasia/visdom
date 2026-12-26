@@ -15,11 +15,14 @@ missing envs and windows, twenty creations in a row, empty and enormous and
 markup-bearing content, and the pages that render straight from state.
 """
 
+import json
 import logging
 import os
 import unittest
 
 import pytest
+
+from visdom.utils.server_utils import LazyEnvData
 
 from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
@@ -288,6 +291,44 @@ class TestCompareEndpoint(VisdomHTTPTestCase):
         self.assertEqual(resp.body, b"")
         self.assertEqual(subscriber.eid, ["main", "main"])
         self.assertEqual(subscriber.commands(), ["reload", "window", "layout"])
+
+
+class TestMalformedEnvFile(VisdomHTTPTestCase):
+    """An env file that is not shaped like an env is reported, not served."""
+
+    payload = {"jsons": [], "reload": {}}
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.env_path, "broken.json")
+        with open(self.path, "w") as fn:
+            json.dump(self.payload, fn)
+        self._app.state["broken"] = LazyEnvData(self._app.storage, "broken")
+        self.subscriber = FakeSocket(sid="valid-session-id")
+        self._app.subs[self.subscriber.sid] = self.subscriber
+
+    def assert_reported(self, resp, message):
+        self.assertEqual(resp.code, 200)
+        notes = [m for m in self.subscriber.sent if m.get("command") == "notification"]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["data"]["type"], "error")
+        self.assertEqual(notes[0]["data"]["message"], message)
+        with open(self.path) as fn:
+            self.assertEqual(json.load(fn), self.payload)
+
+    def test_opening_it_reports_an_invalid_env(self):
+        resp = self.post_json("/env/broken", {"sid": "valid-session-id"})
+        self.assert_reported(
+            resp, "Could not load environment: invalid environment JSON format"
+        )
+
+    def test_comparing_it_reports_an_invalid_env(self):
+        resp = self.post_json(
+            "/compare/main+broken", {"sid": "valid-session-id", "show_all": False}
+        )
+        self.assert_reported(
+            resp, "Could not compare environments: invalid environment JSON format"
+        )
 
 
 if __name__ == "__main__":
