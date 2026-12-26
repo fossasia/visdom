@@ -314,7 +314,7 @@ const clampEditor = (editor, pendingPoint) => {
 // the marker button, the hint bar and the floating editor.
 const useAnnotations = ({
   plotlyRef,
-  trackOperation,
+  trackOperation = () => {},
   content,
   envID,
   paneID,
