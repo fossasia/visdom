@@ -73,6 +73,7 @@ NON_GRAPH_METHODS = frozenset(
         "get_env_list",
         "get_env_state",
         "get_window_data",
+        "get_window_history",
         "register_event_handler",
         "replay_log",
         "restore_run",

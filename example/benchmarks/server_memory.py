@@ -139,6 +139,47 @@ def timed_requests(call, route, payloads, expected_window=None):
     return durations
 
 
+def verify_rolling_trace(call, create, live, args, total):
+    """Check the live suffix and, when enabled, the entire archive one page at a time."""
+    initial = create["data"][0]
+
+    def check(index, x, y):
+        if index < args.points_per_trace:
+            expected_y = initial["y"][index]
+        else:
+            expected_y = 1 + (index - args.points_per_trace) // args.batch_size
+        if x != index or y != expected_y:
+            raise RuntimeError(f"Unexpected trace point at {index}: {(x, y)}")
+
+    start = max(0, total - args.max_points)
+    if len(live["x"]) != total - start or len(live["y"]) != total - start:
+        raise RuntimeError(f"Expected {total - start} retained points")
+    for index, (x, y) in enumerate(zip(live["x"], live["y"]), start):
+        check(index, x, y)
+
+    if not args.archive_history:
+        return
+
+    limit = 10_000
+    for offset in range(0, total, limit):
+        payload = {
+            "eid": create["eid"],
+            "win": create["win"],
+            "history": {"offset": offset, "limit": limit},
+        }
+        page = call("win_data", payload).json()
+        if (
+            page["offset"] != offset
+            or len(page["points"]) != min(limit, total - offset)
+            or page["has_more"] is not (offset + limit < total)
+        ):
+            raise RuntimeError(f"Unexpected archive page at offset {offset}")
+        for index, point in enumerate(page["points"], offset):
+            if point["trace"] != initial["name"]:
+                raise RuntimeError(f"Unexpected trace name at {index}")
+            check(index, point["x"], point["y"])
+
+
 def poll(call, sid):
     result = call("socket_wrap", {"sid": sid, "message_type": "query"}).json()
     if not result["success"]:
@@ -180,6 +221,10 @@ def trace_workload(env_dir, args, stalled):
     limit = args.max_poll_queue_bytes if stalled else 0
 
     create, _ = harness.line_payloads(args.points_per_trace, win=win, env=eid)
+    if not stalled and args.max_points is not None:
+        create["opts"]["max_points"] = args.max_points
+        if args.archive_history:
+            create["opts"]["archive_history"] = True
     with server(env_dir, args.env_idle_seconds, limit) as (pid, call, log):
         call("events", create)
         if stalled:
@@ -224,7 +269,13 @@ def trace_workload(env_dir, args, stalled):
         expected = args.points_per_trace + (
             0 if stalled else args.updates * args.batch_size
         )
-        if retained != expected:
+        if not stalled and args.max_points is not None:
+            verify_rolling_trace(
+                call, create, pane["content"]["data"][0], args, expected
+            )
+            if args.archive_history:
+                metrics["archived_points"] = expected
+        elif retained != expected:
             raise RuntimeError(f"Expected {expected} retained points, got {retained}")
         return dict(metrics, retained_points=retained)
 
@@ -273,6 +324,16 @@ def main():
     parser.add_argument("--points-per-trace", type=harness.positive_int, default=5_000)
     parser.add_argument("--updates", type=harness.positive_int, default=200)
     parser.add_argument("--batch-size", type=harness.positive_int, default=100)
+    parser.add_argument(
+        "--max-points",
+        type=harness.positive_int,
+        help="Keep the newest N points in the trace workload",
+    )
+    parser.add_argument(
+        "--archive-history",
+        action="store_true",
+        help="Archive and verify the full trace on disk (requires --max-points)",
+    )
     parser.add_argument("--dashboards", type=harness.positive_int, default=12)
     parser.add_argument("--sample-interval-ms", type=harness.positive_int, default=100)
     parser.add_argument("--settle-seconds", type=harness.non_negative_int, default=0)
@@ -288,6 +349,10 @@ def main():
         parser.error("--max-poll-queue-bytes requires the polling workload")
     if 0 < args.env_idle_seconds < 10:
         parser.error("--env-idle-seconds must be 0 (off) or at least 10")
+    if args.archive_history and args.max_points is None:
+        parser.error("--archive-history requires --max-points")
+    if args.max_points is not None and args.scenario not in ("trace", "all"):
+        parser.error("--max-points requires the trace workload")
     workloads = {
         "trace": lambda directory: trace_workload(directory, args, stalled=False),
         "dashboards": lambda directory: dashboard_workload(directory, args),

@@ -218,7 +218,9 @@ paths:
         When `data` is absent, retrieves the raw JSON data for a specific
         window (if `win` is provided) or all windows in an environment (if
         `win` is null). When `data` is present, sets (overwrites) the
-        window or environment data.
+        window or environment data. With `history` and a specific `win`,
+        reads a page of archived scalar points in arrival order. This
+        requires a plot created with `archive_history` and `max_points`.
       requestBody:
         required: true
         content:
@@ -231,23 +233,22 @@ paths:
         "200":
           description: >
             For GET operations: returns JSON data of the window or all
-            windows. For SET operations: no body, but broadcasts an
-            environment update.
+            windows, or a page of points for a history request. For SET
+            operations, broadcasts an environment update with no response body.
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/WindowObject"
+                  - $ref: "#/components/schemas/WindowHistoryPage"
                   - type: object
                     additionalProperties:
                       $ref: "#/components/schemas/WindowObject"
                     description: Map of window IDs to window objects (when win is null).
         "400":
-          description: Authentication required but not provided (when login is enabled).
-        "500":
-          description: >
-            Server error. Occurs if the requested window does not exist
-            (unhandled assertion error).
+          description: Invalid request, missing window or unavailable archive.
+        "404":
+          description: The requested environment does not exist.
 
   /save:
     post:
@@ -1696,6 +1697,15 @@ components:
 
     GetWindowDataRequest:
       type: object
+      required: [win]
+      not:
+        required: [data]
+      if:
+        required: [history]
+      then:
+        properties:
+          win:
+            type: string
       description: Request to retrieve window or environment data.
       properties:
         eid:
@@ -1710,10 +1720,49 @@ components:
             - "null"
           description: >
             Window ID. If null, returns all windows in the environment.
+        history:
+          type: object
+          description: Read one page from the window's scalar archive.
+          properties:
+            offset:
+              type: integer
+              minimum: 0
+              default: 0
+            limit:
+              type: integer
+              minimum: 1
+              maximum: 10000
+              default: 1000
+
+    WindowHistoryPage:
+      type: object
+      required: [points, offset, has_more]
+      properties:
+        points:
+          type: array
+          maxItems: 10000
+          items:
+            type: object
+            required: [trace, x, y]
+            properties:
+              trace:
+                type: string
+              x:
+                type: number
+              y:
+                type: number
+        offset:
+          type: integer
+          minimum: 0
+        has_more:
+          type: boolean
+          description: Advance offset by the number of points returned to read the next page.
 
     SetWindowDataRequest:
       type: object
-      required: [data]
+      required: [win, data]
+      not:
+        required: [history]
       description: Request to overwrite window or environment data.
       properties:
         eid:
@@ -2137,6 +2186,17 @@ components:
           description: >
             JPEG quality (0-100). If set, images are sent as JPEG
             instead of PNG.
+        max_points:
+          type: integer
+          minimum: 1
+          description: Retain the newest N points per trace in a rolling plot.
+        archive_history:
+          type: boolean
+          default: false
+          description: >
+            Archive all initial and appended finite x/y points of one 2D
+            scatter or scattergl trace. Requires max_points at creation.
+            Cannot be combined with store_history.
         store_history:
           type: boolean
           description: >

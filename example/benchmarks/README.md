@@ -151,6 +151,11 @@ assets.
 
 - `trace` appends batches to one live line without viewers. Check
   `retained_points` alongside RSS as you vary `--updates` or `--batch-size`.
+  Use `--max-points N` to retain and check the newest N points. Add
+  `--archive-history` to save the full run on disk and report `archived_points`.
+  After the last RSS sample the benchmark reads the archive in pages of up
+  to 10,000 points, checking every coordinate and trace name in order.
+  Both options affect only `trace` when running all three workloads.
 - `dashboards` seeds saved environments, restarts the server, then visits each
   dashboard and drains its messages before moving on. Vary `--dashboards` and
   `--points-per-trace`. Try `--env-idle-seconds 10 --settle-seconds 25` to measure
@@ -170,6 +175,15 @@ assets.
   messages only when the server logged an overflow and the session is closed.
   A stale viewer, failed handshake or incomplete backlog fails the run.
   Keep the stall below the 15-second idle timeout when comparing runs.
+
+To compare the same 25,000-point run with unlimited retention, a rolling
+window, and a rolling window with full history on disk, run
+
+```sh
+python example/benchmarks/server_memory.py trace
+python example/benchmarks/server_memory.py trace --max-points 1000
+python example/benchmarks/server_memory.py trace --max-points 1000 --archive-history
+```
 
 Pass one workload name as the positional argument to run it alone. JSON output
 includes settings, RSS before and after the requests, RSS after the optional
