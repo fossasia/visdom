@@ -107,8 +107,8 @@ paths:
         embeddings selections, adding/removing traces, and modifying plot
         options or layout properties. If `append` is true and the window does
         not exist, a new window is created -- laid out with `layout_create`
-        when the request carries it, since an append itself sends an empty
-        `layout` by design.
+        and named with `opts_create` when the request carries them, since an
+        append itself sends an empty `layout` by design.
       requestBody:
         required: true
         content:
@@ -493,8 +493,9 @@ paths:
         Returns the experiments matching `query`, sorted and paged. The query is
         a small readable syntax of comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`,
         `contains`) combined with `AND`/`OR` and parentheses, for example
-        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Omitting `query`
-        matches every experiment.
+        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Quote a name that is
+        not a plain identifier, for example `"Train Loss" < 0.5`. Omitting
+        `query` matches every experiment.
 
 
         Comparison names are the experiment's built-in fields (`name`,
@@ -904,7 +905,15 @@ paths:
                         leading zeros, or with digit separators, past the
                         interpreter's conversion limit -- is refused rather
                         than rounded onto the float path. `>=` and `<=` are
-                        not accepted.
+                        not accepted. The number can also be sent as
+                        `threshold` beside a bare `">"`, `"<"` or `"=="`.
+                    threshold:
+                      type: [number, "null"]
+                      description: >
+                        The number to compare against, when `condition` is a
+                        bare operator. It must match when `condition` carries
+                        the number too, and is refused for `nan` and
+                        `stalled`.
                     for_steps:
                       type: integer
                       minimum: 1
@@ -1751,26 +1760,19 @@ components:
         fold state that decides. Both alert operations answer with the whole
         of an environment's list.
 
-        This is the stored shape and not the `alert` object a `set` request
-        carries: the watched metric is `key` here and `metric` there, and
-        `condition` here is the bare operator with its operand split out into
-        `threshold`. Sending one of these objects straight back as `alert` is
-        refused for both reasons. To re-state a rule that was read from here,
-        send `metric` as its `key` and `condition` as `"<condition>
-        <threshold>"` -- just `condition` for `nan` and `stalled`, which have
-        no operand -- together with whichever of `for_steps`, `patience`,
-        `goal`, `action` and `message` are to be kept. The fold state is not
-        sent and could not be: re-stating a rule starts it over.
+        One of these objects can be sent straight back as the `alert` of a
+        `set` request. The fold state and `created_at` are ignored there:
+        re-stating a rule starts it over.
 
         An integer `threshold` keeps every digit it was set with, which can be
         more than a JSON decoder that reads every number as a double can hold:
         JavaScript's `JSON.parse` reads `9007199254740993` as
-        `9007199254740992`, and a condition re-stated from that would silently
+        `9007199254740992`, and a rule re-stated from that would silently
         watch the neighbouring integer. Re-state such a threshold from the
         condition string it was originally set with, or decode the reply with
         a JSON decoder that preserves integers exactly.
       properties:
-        key:
+        metric:
           type: string
           description: >-
             The metric watched, exactly as the rule was set with it. Matched
@@ -1962,6 +1964,16 @@ components:
             lets a client append and create in one call instead of asking
             `/win_exists` first. Ignored when the window already exists, and
             ignored when a non-empty `layout` is also present.
+        opts_create:
+          allOf:
+            - $ref: "#/components/schemas/WindowOptions"
+          description: >
+            Options to use only if this request has to create the window, as
+            `layout_create` is for the layout: defaults such as a pane title,
+            which must never rename a window that is already there. Keys in
+            `opts` win over them. When the window already exists, these keys
+            are dropped from `opts` as well, so a client can also send them in
+            `opts` for servers that don't read `opts_create`.
 
     GetWindowDataRequest:
       type: object

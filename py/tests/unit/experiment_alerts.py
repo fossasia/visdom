@@ -401,12 +401,12 @@ class TestAlertValidation:
         # 'best' is an observation the record kept, and the stall watch
         # compares the next one against it.
         restored = Alert.from_dict(
-            {"key": "count", "condition": "stalled", "best": 9007199254740993}
+            {"metric": "count", "condition": "stalled", "best": 9007199254740993}
         )
         assert restored.best == 9007199254740993
 
     def test_an_old_record_without_the_new_fields_still_loads(self):
-        restored = Alert.from_dict({"key": "loss", "condition": "nan"})
+        restored = Alert.from_dict({"metric": "loss", "condition": "nan"})
         assert restored.for_steps == 1
         assert restored.fire_count == 0
 
@@ -437,9 +437,9 @@ class TestAlertValidation:
         # An environment is a JSON file somebody can edit, and the state is
         # the half of a rule that comes back from it.
         with pytest.raises(ValueError):
-            Alert.from_dict({"key": "loss", "condition": "nan", "streak": "3"})
+            Alert.from_dict({"metric": "loss", "condition": "nan", "streak": "3"})
         with pytest.raises(ValueError):
-            Alert.from_dict({"key": "loss", "condition": "nan", "best": "low"})
+            Alert.from_dict({"metric": "loss", "condition": "nan", "best": "low"})
 
 
 # --------------------------------------------------------------------- fold --
@@ -951,7 +951,7 @@ class TestDuplicateRulesAreRefused:
 class TestStoredRecordIsRefusedAsAValueError:
     @pytest.mark.parametrize(
         "data",
-        [{"condition": "nan"}, {"key": "loss"}, {}, ["loss", "nan"], None],
+        [{"condition": "nan"}, {"metric": "loss"}, {}, ["loss", "nan"], None],
     )
     def test_a_missing_or_malformed_record_is_a_value_error(self, data):
         with pytest.raises(ValueError):

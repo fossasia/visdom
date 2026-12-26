@@ -34,7 +34,7 @@ from unittest import mock
 import pytest
 import tornado.web
 
-from visdom.data_model.base import DataStore
+from visdom.data_model.base import DataStore, EnvSaveError
 from visdom.data_model.json_store import JSONStore
 from visdom.server.defaults import DEFAULT_MAX_UNDO_HISTORY
 from visdom.server.handlers.socket_handlers import AnySocketHandlerOrWrapper
@@ -106,6 +106,17 @@ def test_save_routes_through_storage(app, spy_store):
     assert "main" in handler.json_body()
 
 
+def test_save_reports_an_env_it_could_not_write(app, spy_store):
+    bad = "bad\x00name"
+    app.state[bad] = {"jsons": {}, "reload": {}}
+    handler = FakeHandler(state=app.state, storage=spy_store)
+
+    with pytest.raises(EnvSaveError):
+        asyncio.run(SaveHandler.wrap_func(handler, {"data": ["main", bad]}))
+
+    assert spy_store.env_exists("main")
+
+
 # -- load_state ---------------------------------------------------------------
 
 
@@ -138,6 +149,19 @@ def test_eager_loads_plain_dicts(store, app_factory):
 
     assert isinstance(app.state["expt"], dict)
     assert app.state["expt"] == env_payload()
+
+
+def test_unescaped_filename_does_not_overwrite_an_env(store, env_path, app_factory):
+    """``exp .json`` is not loaded as a second env that also saves to ``exp.json``."""
+    store.save_env("exp", env_payload("w1"))
+    with open(os.path.join(env_path, "exp .json"), "w") as fn:
+        json.dump(env_payload("w1"), fn)
+    app = app_factory(eager_data_loading=True)
+
+    app.state["exp"]["jsons"]["w2"] = {"id": "w2"}
+    app.shutdown_storage()
+
+    assert set(store.load_env("exp")["jsons"]) == {"w1", "w2"}
 
 
 def test_eager_preserves_extra_env_keys(store, app_factory):
