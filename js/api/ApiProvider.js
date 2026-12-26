@@ -1,7 +1,11 @@
 import $ from 'jquery';
 import React, { useEffect, useRef, useState } from 'react';
 
-import { RECONNECT_DELAY_MAX, RECONNECT_DELAY_MIN } from '../settings';
+import {
+  RECONNECT_DELAY_MAX,
+  RECONNECT_DELAY_MIN,
+  RECONNECT_JITTER,
+} from '../settings';
 import { showToast } from '../toasts/toastEvents';
 import ApiContext from './ApiContext';
 import Poller from './Legacy';
@@ -12,7 +16,7 @@ const ApiProvider = ({ children }) => {
   const [sessionInfo, setSessionInfo] = useState({ id: null, readonly: false });
   const _socket = useRef(null);
   const apiHandlers = useRef(null);
-  // False only while the user has switched the connection off.
+  // Manual disconnects and policy refusals require a click to reconnect.
   const wantConnected = useRef(true);
   const reconnectTimer = useRef(null);
   const reconnectAttempts = useRef(0);
@@ -69,7 +73,6 @@ const ApiProvider = ({ children }) => {
     }
 
     const _onConnect = () => {
-      reconnectAttempts.current = 0;
       setConnected(true);
     };
     const _onDisconnect = () => {
@@ -122,6 +125,9 @@ const ApiProvider = ({ children }) => {
           `Reason: ${event.reason || '(no reason provided)'}`
         );
       }
+      if (event.code === 1008) {
+        wantConnected.current = false;
+      }
       // Only call _onDisconnect from onclose to avoid duplicate handling
       _onDisconnect();
     };
@@ -138,7 +144,8 @@ const ApiProvider = ({ children }) => {
       RECONNECT_DELAY_MAX
     );
     reconnectAttempts.current += 1;
-    reconnectTimer.current = setTimeout(reconnectNow, delay);
+    const jitter = Math.random() * RECONNECT_JITTER;
+    reconnectTimer.current = setTimeout(reconnectNow, delay + jitter);
   };
 
   const reconnectNow = () => {
@@ -189,6 +196,7 @@ const ApiProvider = ({ children }) => {
     var cmd = JSON.parse(evt.data);
     switch (cmd.command) {
       case 'register':
+        reconnectAttempts.current = 0;
         setSessionInfo((prev) => ({
           ...prev,
           id: cmd.data,
