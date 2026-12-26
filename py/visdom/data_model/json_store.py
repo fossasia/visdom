@@ -27,6 +27,7 @@ from visdom.utils.server_utils import escape_eid, LazyEnvData
 from visdom.utils.shared_utils import copy_json_data, ensure_dir_exists, NanSafeEncoder
 
 HASHED_ENV_RE = re.compile(r"^hash_[a-f0-9]{64}\.json$", re.IGNORECASE)
+NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 
 #: The small facts an env file holds outside its windows: the experiment
 #: metadata blob and, for a ``hash_<sha256>.json`` fallback, the real env id.
@@ -653,13 +654,20 @@ class JSONStore(DataStore):
         return os.path.join(self.env_path, "view", LAYOUT_FILE)
 
     def save_layouts(self, layouts):
-        """Write the saved-views layout string; no-op when persistence is off."""
+        """Write the saved-views layout string; no-op when persistence is off.
+
+        The string names every environment, so it can hold characters the
+        system encoding cannot. They are written as JSON escapes, as
+        ``json.dumps`` does for the environments, which any encoding can store.
+        The write is atomic (see :meth:`_atomic_write`), so a failed save keeps
+        the views already on disk.
+        """
         if self.env_path is None:
             return
         layout_path = self._layout_path()
         ensure_dir_exists(os.path.dirname(layout_path))
-        with open(layout_path, "w") as fn:
-            fn.write(layouts)
+        escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
+        self._atomic_write(layout_path, escaped)
 
     def load_layouts(self):
         """Read the saved-views layout string; return ``""`` if none is stored."""
