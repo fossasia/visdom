@@ -488,14 +488,9 @@ var PlotPane = (props) => {
         d.opacity = 1.0;
       });
 
-    // required for Plotly.react to register the update; a window drawn again
-    // starts over at version 1, so the version alone can miss a change
+    // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
-    content.layout.datarevision = [
-      contentID,
-      props.version,
-      actualSelected,
-    ].join('_');
+    content.layout.datarevision = props.version + '_' + actualSelected;
 
     // Adjust top margin and title position
     layout.margin = layout.margin || {};
