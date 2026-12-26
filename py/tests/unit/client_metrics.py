@@ -28,6 +28,7 @@ Two conventions worth knowing before editing this file:
 import datetime
 import warnings
 from decimal import Decimal
+from fractions import Fraction
 from unittest.mock import patch
 
 import numpy as np
@@ -121,6 +122,145 @@ def test_binary_clf_curve_accepts_string_labels_via_pos_label():
     )
     np.testing.assert_array_equal(tps, [1.0, 1.0, 2.0])
     np.testing.assert_array_equal(fps, [0.0, 1.0, 1.0])
+
+
+@pytest.mark.parametrize(
+    "y_true",
+    [
+        np.array([0.0, 1.0, np.nan]),
+        np.array([0.0, 1.0, np.inf]),
+        np.array([0.0, 1.0, -np.inf]),
+        np.array([0.0, 1.0, complex(1.0, float("inf"))]),
+        np.array([0.0, 1.0, complex(1.0, float("nan"))]),
+        np.array(
+            [np.timedelta64(1, "s"), np.timedelta64(2, "s"), np.timedelta64("NaT", "s")]
+        ),
+        np.array([0, 1, None], dtype=object),
+        np.array([0, 1, np.longdouble("inf")], dtype=object),
+        np.array([Fraction(0), 1, np.longdouble("inf")], dtype=object),
+        np.array([Decimal("0"), Decimal("1"), Decimal("Infinity")], dtype=object),
+        np.array([Decimal("0"), Decimal("1"), Decimal("-Infinity")], dtype=object),
+        np.array([Decimal("0"), Decimal("1"), Decimal("NaN")], dtype=object),
+        np.array(["spam", "ham", None], dtype=object),
+        np.array(["spam", "ham", np.nan], dtype=object),
+        ["spam", "ham", np.nan],
+        ("spam", "ham", None),
+    ],
+)
+def test_binary_clf_curve_rejects_missing_or_non_finite_y_true(y_true):
+    """Non-finite or missing labels in y_true must raise rather than act as negatives."""
+    scores = np.array([0.1, 0.9, 0.8])
+    pattern = r"y_true should (only contain finite values|hold only numbers or only strings, with no missing values)"
+    with pytest.raises(ValueError, match=pattern):
+        _binary_clf_curve(y_true, scores)
+    with pytest.raises(ValueError, match=pattern):
+        _compute_roc_curve(y_true, scores)
+    with pytest.raises(ValueError, match=pattern):
+        _compute_pr_curve(y_true, scores)
+
+
+def test_binary_clf_curve_accepts_finite_longdouble_in_object_array():
+    """Finite numpy floating scalars in object arrays stay valid without double narrowing."""
+    y_true = np.array([np.longdouble(0), np.longdouble(1)], dtype=object)
+    fps, tps = _binary_clf_curve(y_true, np.array([0.1, 0.9]))
+    np.testing.assert_array_equal(tps, [1.0, 1.0])
+    np.testing.assert_array_equal(fps, [0.0, 1.0])
+
+
+def test_pr_curve_and_roc_curve_preserve_masks_and_exclude_masked_baseline(tmp_path):
+    """Visdom.pr_curve baseline and Visdom.roc_curve exclude masked observations."""
+    from visdom import Visdom
+
+    sent = []
+    v = Visdom(offline=True, log_to_filename=str(tmp_path / "vis.log"))
+    v._on_send = lambda msg, _ep: sent.append(msg)
+
+    # Masked score at index 2 must exclude that sample from BOTH the curve and the baseline (1/2, not 2/3).
+    v.pr_curve(
+        y_true=np.array([0, 1, 1]),
+        y_score=np.ma.masked_array([0.1, 0.9, 0.2], mask=[False, False, True]),
+    )
+    pr_traces = sent[-1]["data"]
+    assert pr_traces[0]["x"] == [0.0, 1.0, 1.0]
+    assert pr_traces[0]["y"] == [1.0, 1.0, 0.5]
+    assert pr_traces[1]["y"] == [0.5, 0.5]
+
+    # Masked label at index 2 must be preserved through _ravel_preserving_mask in roc_curve.
+    v.roc_curve(
+        y_true=np.ma.masked_array([0, 1, 1], mask=[False, False, True]),
+        y_score=np.array([0.1, 0.9, 0.2]),
+    )
+    roc_trace = sent[-1]["data"][0]
+    assert roc_trace["x"] == [0.0, 0.0, 1.0]
+    assert roc_trace["y"] == [0.0, 1.0, 1.0]
+
+
+def test_public_roc_and_pr_curve_reject_nan_with_strings_but_keep_literal_nan(tmp_path):
+    """Public roc_curve/pr_curve reject NaN mixed with strings while keeping 'nan' strings."""
+    from visdom import Visdom
+
+    sent = []
+    v = Visdom(offline=True, log_to_filename=str(tmp_path / "vis_str.log"))
+    v._on_send = lambda msg, _ep: sent.append(msg)
+
+    scores = [0.9, 0.4, 0.2]
+    msg = "y_true should hold only numbers or only strings, with no missing values"
+    for bad_labels in (["spam", "ham", np.nan], ("spam", "ham", np.nan)):
+        with pytest.raises(ValueError, match=msg):
+            v.roc_curve(y_true=bad_labels, y_score=scores, pos_label="spam")
+        with pytest.raises(ValueError, match=msg):
+            v.pr_curve(y_true=bad_labels, y_score=scores, pos_label="spam")
+
+    # Literal "nan" string label remains valid.
+    v.roc_curve(y_true=["spam", "ham", "nan"], y_score=scores, pos_label="spam")
+    assert sent[-1]["data"][0]["y"] == [0.0, 1.0, 1.0, 1.0]
+
+    # Finite Decimal, complex, and large-int object labels remain valid with exact comparisons.
+    v.roc_curve(
+        y_true=np.array([Decimal("0"), Decimal("1")], dtype=object),
+        y_score=[0.1, 0.9],
+    )
+    assert sent[-1]["data"][0]["y"] == [0.0, 1.0, 1.0]
+
+    fps, tps = _binary_clf_curve(
+        np.array([1 + 0j, 0 + 0j]),
+        np.array([0.9, 0.1]),
+        pos_label=1 + 0j,
+    )
+    np.testing.assert_array_equal(tps, [1.0, 1.0])
+    np.testing.assert_array_equal(fps, [0.0, 1.0])
+
+    fpr, tpr = _compute_roc_curve(
+        np.array([2**53, 2**53 + 1], dtype=object),
+        np.array([0.9, 0.1]),
+        pos_label=float(2**53),
+    )
+    np.testing.assert_array_equal(fpr, [0.0, 0.0, 1.0])
+    np.testing.assert_array_equal(tpr, [0.0, 1.0, 1.0])
+
+
+def test_binary_clf_curve_omits_masked_entries():
+    """Masked elements in y_true or y_score are excluded before curve computation."""
+    y_true = np.ma.masked_array([0.0, 1.0, np.nan], mask=[False, False, True])
+    y_score = np.ma.masked_array([0.1, 0.9, 0.5], mask=[False, False, False])
+    fpr, tpr = _compute_roc_curve(y_true, y_score)
+    np.testing.assert_array_equal(fpr, [0.0, 0.0, 1.0])
+    np.testing.assert_array_equal(tpr, [0.0, 1.0, 1.0])
+
+    precision, recall = _compute_pr_curve(
+        np.array([0, 1, 1]),
+        np.ma.masked_array([0.1, 0.9, 0.2], mask=[False, False, True]),
+    )
+    np.testing.assert_array_equal(precision, [1.0, 1.0, 0.5])
+    np.testing.assert_array_equal(recall, [0.0, 1.0, 1.0])
+
+
+def test_binary_clf_curve_rejects_all_masked_inputs():
+    """When every sample is masked, the curve raises the empty-input ValueError."""
+    y_true = np.ma.masked_array([0, 1], mask=[True, True])
+    y_score = np.array([0.2, 0.8])
+    with pytest.raises(ValueError, match="y_true and y_score should be non-empty"):
+        _binary_clf_curve(y_true, y_score)
 
 
 def test_roc_curve_starts_at_origin_and_ends_at_one():
@@ -1528,3 +1668,72 @@ def test_curves_accept_extreme_finite_scores(capture_send, method, dtype):
         assert curve["y"] == [1.0, 1.0, 0.5]
     assert "AUC=1.0000" in payload["opts"]["title"]
     np.testing.assert_array_equal(scores, original)
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_curves_accept_datetime_date_and_enum_labels(capture_send, method):
+    import enum
+
+    class Label(enum.Enum):
+        NEG = 0
+        POS = 1
+
+    cases = [
+        (
+            np.array(["2026-01-01", "2026-01-02"], dtype="datetime64"),
+            np.datetime64("2026-01-02"),
+        ),
+        (
+            [datetime.date(2026, 1, 1), datetime.date(2026, 1, 2)],
+            datetime.date(2026, 1, 2),
+        ),
+        ([Label.NEG, Label.POS], Label.POS),
+    ]
+    for y_true, pos_label in cases:
+        payload = capture_send(
+            lambda client, y=y_true, p=pos_label: getattr(client, method)(
+                y_true=y, y_score=[0.1, 0.9], pos_label=p
+            )
+        )["payload"]
+        assert "AUC=1.0000" in payload["opts"]["title"]
+
+
+def test_curves_reject_nat_datetime_labels():
+    y_true = np.array(["2026-01-01", "NaT"], dtype="datetime64")
+    with pytest.raises(ValueError, match="y_true should only contain finite values"):
+        _binary_clf_curve(y_true, [0.1, 0.9], pos_label=np.datetime64("2026-01-01"))
+
+
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_curves_accept_tensor_list_and_tensor_pos_label(
+    capture_send, monkeypatch, method
+):
+    import visdom as visdom_mod
+
+    class _FakeTensor:
+        def __init__(self, value):
+            self._arr = np.array(value)
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    monkeypatch.setattr(visdom_mod, "torch_types", (_FakeTensor,))
+
+    y_list = [_FakeTensor(0), _FakeTensor(1)]
+    y_tuple = (_FakeTensor(0), _FakeTensor(1))
+    scores = _FakeTensor([0.1, 0.9])
+    pos = _FakeTensor(1)
+
+    for labels in (y_list, y_tuple):
+        payload = capture_send(
+            lambda client, y=labels: getattr(client, method)(
+                y_true=y, y_score=scores, pos_label=pos
+            )
+        )["payload"]
+        assert "AUC=1.0000" in payload["opts"]["title"]
