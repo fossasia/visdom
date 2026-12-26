@@ -69,6 +69,28 @@ test.describe('Test Setup', () => {
     await expect(button).toBeDisabled();
   });
 
+  test('environment downloads keep the base and workspace path', async ({
+    page,
+  }) => {
+    const button = page.getByRole('button', {
+      name: 'Download Environment JSON',
+    });
+    await expect(button).toBeEnabled();
+    // Simulate a prefixed deployment without moving the running test server.
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/foo/w/team/env/main');
+    });
+    await page.route('**/download_env?*', (route) =>
+      route.fulfill({ json: {} })
+    );
+    const pending = page.waitForEvent('download');
+    await button.click();
+    const download = await pending;
+    expect(download.url()).toBe(
+      new URL('/foo/w/team/download_env?eid=main', page.url()).href
+    );
+  });
+
   test('env selection works', async ({ page }) => {
     const mainTitle = page.locator('.rc-tree-select [title="main"]').first();
     await expect(mainTitle).toBeVisible();

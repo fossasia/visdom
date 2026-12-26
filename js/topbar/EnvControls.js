@@ -23,6 +23,7 @@ import TreeSelect, { SHOW_CHILD } from 'rc-tree-select';
 import React, { useContext, useState } from 'react';
 
 import ApiContext from '../api/ApiContext';
+import serverPath from '../api/serverPath';
 
 const isGroupNode = (nodeProps) =>
   typeof nodeProps.eventKey === 'string' &&
@@ -107,9 +108,9 @@ function EnvControls(props) {
   const currentIdx = envIDs.length > 0 ? slist.indexOf(envIDs[0]) : -1;
   const hasSingleSelectedEnv = envIDs.length === 1 && currentIdx !== -1;
   const onDownloadEnv = () => {
-    const base = window.location.origin + (window.base_url || '');
+    const eid = encodeURIComponent(envIDs[0]);
     const link = document.createElement('a');
-    link.href = `${base}/download_env?eid=${encodeURIComponent(envIDs[0])}`;
+    link.href = `${serverPath()}download_env?eid=${eid}`;
     link.download = '';
     link.click();
   };
