@@ -2010,7 +2010,7 @@ class Visdom(object):
         ws = None
         try:
             ws = websocket.create_connection(
-                sock_addr, header=header, redirect_limit=0, **connect_kwargs
+                sock_addr, header=header, redirect_limit=0, timeout=20, **connect_kwargs
             )
             if ws.getstatus() != 101:
                 location = (ws.getheaders() or {}).get("location")
@@ -2018,8 +2018,13 @@ class Visdom(object):
                     "Refused to follow the socket to {}, which would hand it "
                     "the API key".format(location)
                 )
+            ws.settimeout(1)
             while self.use_socket:
-                message = ws.recv()
+                try:
+                    message = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    # An idle connection is healthy. Recheck the stop flag.
+                    continue
                 if not message:
                     break
                 on_message(ws, message)
@@ -2031,7 +2036,11 @@ class Visdom(object):
             on_error(ws, error)
         finally:
             if ws is not None:
-                ws.close()
+                if self.use_socket:
+                    ws.close()
+                else:
+                    # Send the close frame without waiting for an idle peer to reply.
+                    ws.close(timeout=0)
             on_close(ws)
 
     def setup_polling(self):
