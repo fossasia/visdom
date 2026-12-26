@@ -109,7 +109,7 @@ def webhook(vis, env, url):
 def clear(vis, env):
     """Stop watching, and read back what is left."""
     for rule in vis.list_alerts(env=env):
-        vis.clear_alert(rule["key"], env=env)
+        vis.clear_alert(rule["metric"], env=env)
     print("rules left:", vis.list_alerts(env=env))
 
 

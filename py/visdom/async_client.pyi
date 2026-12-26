@@ -288,6 +288,7 @@ class AsyncVisdom:
         self,
         metric: Text,
         condition: Text,
+        threshold: Optional[float] = ...,
         for_steps: int = ...,
         patience: Optional[int] = ...,
         goal: _OptStr = ...,
@@ -339,7 +340,7 @@ class AsyncVisdom:
     async def delete_env(self, env: Text) -> _SendReturn: ...
     async def delete_envs(self, env_list: _EnvIds) -> _SendReturn: ...
     async def fork_env(self, prev_eid: Text, eid: Text) -> _SendReturn: ...
-    async def get_env_list(self) -> List[Text]: ...
+    async def get_env_list(self) -> Optional[List[Text]]: ...
     async def get_env_state(self, env: Text) -> Optional[Mapping[Text, Any]]: ...
     async def win_exists(self, win: Text, env: _OptStr = ...) -> Optional[bool]: ...
     async def check_connection(
@@ -609,8 +610,8 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def html_table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -645,8 +646,8 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,

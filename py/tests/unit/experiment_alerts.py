@@ -400,12 +400,12 @@ class TestAlertValidation:
         # 'best' is an observation the record kept, and the stall watch
         # compares the next one against it.
         restored = Alert.from_dict(
-            {"key": "count", "condition": "stalled", "best": 9007199254740993}
+            {"metric": "count", "condition": "stalled", "best": 9007199254740993}
         )
         assert restored.best == 9007199254740993
 
     def test_an_old_record_without_the_new_fields_still_loads(self):
-        restored = Alert.from_dict({"key": "loss", "condition": "nan"})
+        restored = Alert.from_dict({"metric": "loss", "condition": "nan"})
         assert restored.for_steps == 1
         assert restored.fire_count == 0
 
@@ -436,9 +436,9 @@ class TestAlertValidation:
         # An environment is a JSON file somebody can edit, and the state is
         # the half of a rule that comes back from it.
         with pytest.raises(ValueError):
-            Alert.from_dict({"key": "loss", "condition": "nan", "streak": "3"})
+            Alert.from_dict({"metric": "loss", "condition": "nan", "streak": "3"})
         with pytest.raises(ValueError):
-            Alert.from_dict({"key": "loss", "condition": "nan", "best": "low"})
+            Alert.from_dict({"metric": "loss", "condition": "nan", "best": "low"})
 
     def test_a_blank_metric_name_is_still_refused(self):
         with pytest.raises(ValueError):
@@ -538,7 +538,7 @@ class TestWebhookRules:
         assert restored.url == "https://hooks.example.com/t"
 
     def test_a_record_written_before_webhooks_loads_with_no_url(self):
-        assert Alert.from_dict({"key": "loss", "condition": "nan"}).url == ""
+        assert Alert.from_dict({"metric": "loss", "condition": "nan"}).url == ""
 
     def test_a_stored_webhook_rule_with_a_bad_url_is_refused_on_load(self):
         # Validation on the way in as well as on the way out: a record edited
@@ -547,7 +547,7 @@ class TestWebhookRules:
         with pytest.raises(ValueError):
             Alert.from_dict(
                 {
-                    "key": "loss",
+                    "metric": "loss",
                     "condition": "nan",
                     "action": "webhook",
                     "url": "file:///etc/passwd",
@@ -1079,7 +1079,7 @@ class TestDuplicateRulesAreRefused:
 class TestStoredRecordIsRefusedAsAValueError:
     @pytest.mark.parametrize(
         "data",
-        [{"condition": "nan"}, {"key": "loss"}, {}, ["loss", "nan"], None],
+        [{"condition": "nan"}, {"metric": "loss"}, {}, ["loss", "nan"], None],
     )
     def test_a_missing_or_malformed_record_is_a_value_error(self, data):
         with pytest.raises(ValueError):
@@ -1513,7 +1513,7 @@ class TestPublicWebhookUrl:
             def to_dict(self):
                 return {
                     "env_id": "run",
-                    "alerts": [{"key": "loss", "url": "https://h.example.com/s"}],
+                    "alerts": [{"metric": "loss", "url": "https://h.example.com/s"}],
                 }
 
         comparison = build_comparison([Plain()])

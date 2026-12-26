@@ -58,26 +58,16 @@ def retarget_experiment(env, env_id):
 
 
 def _is_number(value):
-    """Return ``True`` for a value :func:`_order_key` can order numerically.
+    """Return whether a value can be ranked numerically.
 
-    A ``bool`` is excluded so that ``True`` does not order as ``1``, matching
-    :mod:`~visdom.experiments.query`. A non-finite float is excluded because it
-    has no usable position: NaN compares ``False`` against everything including
-    itself, so admitting one makes the comparison used to sort non-transitive.
-    ``bool`` is not a ``float`` subclass, so :func:`_is_absent` needs no such
-    exclusion — only this one has to name it.
-
-    An ``int`` too wide to become a ``float`` is excluded as well, so it orders
-    by text rather than raising: JSON has no bound on integer length, so a param
-    can hold one, and both the test here and :func:`_order_key`'s conversion
-    would otherwise raise ``OverflowError`` out of a request.
+    Booleans and non-finite floats are excluded. Integers remain exact,
+    even when they are too large to convert to a float.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def _is_absent(value):
@@ -113,7 +103,7 @@ def _order_key(value):
     keeps the key itself safe to compare, whatever reaches it.
     """
     if _is_number(value):
-        return (0, float(value), "")
+        return (0, value, "")
     return (1, 0.0, str(value))
 
 
@@ -687,5 +677,8 @@ class ExperimentStore:
         if experiment is None:
             return False
         del env[METADATA_KEY]
-        self.datastore.save_env(env_id, env)
+        if self.persist is None:
+            self.datastore.save_env(env_id, env)
+        else:
+            self.persist(env_id, env)
         return True

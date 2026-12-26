@@ -253,6 +253,10 @@ class WebhookPolicy:
             host = None
         if not host:
             return "{0!r} names no host to post to".format(url)
+        if "%" in host:
+            # An IPv6 zone id: "[::ffff:1.2.3.4%.allowed.com]" ends like an
+            # allowed name but connects to the address in front of it.
+            return "{0!r} is not a webhook host: it holds a '%'".format(host)
         if not self.allow_local and _is_local_address(host):
             return (
                 "{0!r} is not a destination on the network; start the server "

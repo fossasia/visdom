@@ -58,4 +58,78 @@ test.describe('Manage Alerts in the Env Modal', () => {
       .click();
     await expect(rule).toHaveCount(0);
   });
+
+  test('asks before replacing a webhook rule', async ({ page }) => {
+    const webhook = {
+      metric: 'loss',
+      condition: '>',
+      threshold: 2,
+      for_steps: 1,
+      action: 'webhook',
+      url: 'https://hooks.example.com',
+      fire_count: 0,
+      streak: 0,
+    };
+    const sent = [];
+    await page.route('**/experiments/alerts*', (route) => {
+      if (route.request().method() === 'POST') {
+        sent.push(route.request().postDataJSON().alert);
+      }
+      return route.fulfill({ json: [webhook] });
+    });
+    const modal = page.locator(envmodal);
+    await page.locator(envbutton).click();
+    await expect(modal.locator('.alerts-rule')).toContainText(
+      'webhook https://hooks.example.com'
+    );
+
+    const answers = [false, true];
+    const questions = [];
+    page.on('dialog', (dialog) => {
+      questions.push(dialog.message());
+      return answers.shift() ? dialog.accept() : dialog.dismiss();
+    });
+    const add = async (metric) => {
+      await modal.getByLabel('Alert metric').fill(metric);
+      await modal.getByLabel('Alert threshold').fill('5');
+      await modal.getByRole('button', { name: 'Add Alert' }).click();
+    };
+    await add('loss');
+    expect(questions).toHaveLength(1);
+    expect(sent).toEqual([]);
+
+    await add('loss');
+    await expect.poll(() => sent.length).toBe(1);
+    expect(questions).toHaveLength(2);
+
+    // a rule on another metric replaces nothing
+    await add('accuracy');
+    await expect.poll(() => sent.length).toBe(2);
+    expect(questions).toHaveLength(2);
+  });
+
+  test('leaves an environment that was deleted', async ({ page, request }) => {
+    const eid = 'alertgone' + Math.floor(Math.random() * 1e6);
+    const created = await request.post('/events', {
+      data: { eid, data: [{ type: 'text', content: 'x' }], opts: {} },
+    });
+    expect(created.ok()).toBeTruthy();
+    const modal = page.locator(envmodal);
+    await page.reload();
+    await page.locator(envbutton).click();
+    const picker = modal.getByLabel('Alert environment');
+    await picker.selectOption(eid);
+    await expect(picker).toHaveValue(eid);
+
+    await request.post('/delete_env', { data: { eid } });
+    await expect(picker.locator(`option[value="${eid}"]`)).toHaveCount(0);
+    await expect(picker).toHaveValue('main');
+    await modal.getByLabel('Alert metric').fill('gone_' + eid);
+    await modal.getByLabel('Alert threshold').fill('5');
+    const write = page.waitForRequest(
+      (req) => req.method() === 'POST' && /experiments.alerts/.test(req.url())
+    );
+    await modal.getByRole('button', { name: 'Add Alert' }).click();
+    expect((await write).postDataJSON().eid).toBe('main');
+  });
 });

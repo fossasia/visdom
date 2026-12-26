@@ -65,6 +65,14 @@ function AlertsSection({ activeEnv, canWrite, envList, show }) {
     setEid(activeEnv || envList[0] || 'main');
   }, [activeEnv, show]);
 
+  // The environment picked here can be deleted in this same dialog, and a rule
+  // sent to it would create it again.
+  useEffect(() => {
+    if (eid !== activeEnv && !envList.includes(eid)) {
+      setEid(activeEnv || envList[0] || 'main');
+    }
+  }, [envList]);
+
   // Reload the rules when the modal opens or the environment changes.
   useEffect(() => {
     if (!show) return undefined;
@@ -104,6 +112,19 @@ function AlertsSection({ activeEnv, canWrite, envList, show }) {
     ev.preventDefault();
     const built = buildRule(form);
     if (built.error) return setError(built.error);
+    const replaced = rules.find(
+      (rule) => rule.metric === form.metric && rule.condition === form.condition
+    );
+    if (
+      replaced &&
+      replaced.action === 'webhook' &&
+      !window.confirm(
+        `"${replaced.metric} ${describeRule(replaced)}" posts to a webhook ` +
+          `(${replaced.url}). Replace it with a pop-up? Its URL will be lost.`
+      )
+    ) {
+      return;
+    }
     send({ action: 'set', alert: built.alert });
   };
 
@@ -141,19 +162,23 @@ function AlertsSection({ activeEnv, canWrite, envList, show }) {
       {rules && rules.length > 0 && (
         <ul className="alerts-list">
           {rules.map((rule) => (
-            <li className="alerts-rule" key={`${rule.key}|${rule.condition}`}>
-              <code>{rule.key}</code> {describeRule(rule)}
+            <li
+              className="alerts-rule"
+              key={`${rule.metric}|${rule.condition}`}
+            >
+              <code>{rule.metric}</code> {describeRule(rule)}
               <span className="alerts-note">
+                {rule.action === 'webhook' && `webhook ${rule.url}, `}
                 fired {rule.fire_count}x, streak {rule.streak}/{rule.for_steps}
               </span>
               <button
-                aria-label={`Remove alert ${rule.key} ${rule.condition}`}
+                aria-label={`Remove alert ${rule.metric} ${rule.condition}`}
                 className="btn btn-default"
                 disabled={!writable}
                 onClick={() =>
                   send({
                     action: 'clear',
-                    metric: rule.key,
+                    metric: rule.metric,
                     condition: rule.condition,
                   })
                 }
@@ -193,7 +218,11 @@ function AlertsSection({ activeEnv, canWrite, envList, show }) {
             {...field('threshold')}
           />
         )}
-        <button className="btn btn-primary" disabled={!writable} type="submit">
+        <button
+          className="btn btn-primary"
+          disabled={!writable || rules === null}
+          type="submit"
+        >
           Add Alert
         </button>
       </form>
