@@ -26,7 +26,7 @@ from visdom.experiments.models import (
     ExperimentFinishedError,
     STATUS_FINISHED,
 )
-from visdom.experiments.query import Query, build_record
+from visdom.experiments.query import Query, build_record, lookup_field
 from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
 
 METADATA_KEY = "experiment"
@@ -454,7 +454,7 @@ class ExperimentStore:
                 if keep is None or len(present) < keep:
                     present.append((total, None, experiment))
                 continue
-            value = record.get(sort_by, _MISSING)
+            value = lookup_field(record, sort_by, _MISSING)
             if _is_absent(value):
                 if keep is None or len(missing) < keep:
                     missing.append(experiment)
