@@ -151,6 +151,26 @@ const mergeAxisZoom = (
     : oldAxis;
 };
 
+function disposePlot(plotElement) {
+  // Purge removes the canvases. Keep their contexts so rapid closes can
+  // release the WebGL slots without waiting for garbage collection.
+  const contexts = Array.from(
+    plotElement.querySelectorAll('canvas'),
+    (canvas) => {
+      // An unused canvas accepts a 2D context. Avoid allocating a WebGL slot
+      // during cleanup, which could evict another pane's context.
+      if (canvas.getContext('2d')) return null;
+      return canvas.getContext('webgl2') || canvas.getContext('webgl');
+    }
+  );
+  Plotly.purge(plotElement);
+  for (const context of contexts) {
+    if (context && !context.isContextLost()) {
+      context.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+  }
+}
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -169,6 +189,15 @@ var PlotPane = (props) => {
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
   const redrawn = useRef(Promise.resolve(true));
+  const pendingOperations = useRef(new Set());
+  const plotGeneration = useRef(0);
+
+  const trackOperation = (operation) => {
+    const pending = pendingOperations.current;
+    pending.add(operation);
+    const done = () => pending.delete(operation);
+    operation.then(done, done);
+  };
 
   const content = isHistory
     ? props.content[Math.min(actualSelected, props.content.length - 1)]
@@ -184,6 +213,7 @@ var PlotPane = (props) => {
 
   const annotations = useAnnotations({
     plotlyRef,
+    trackOperation,
     content,
     envID: props.envID,
     paneID: props.id,
@@ -319,21 +349,32 @@ var PlotPane = (props) => {
   useEffect(() => {
     const plotElement = plotlyRef.current;
     if (!plotElement) return;
+    const generation = ++plotGeneration.current;
 
     const resizeObserver = new ResizeObserver(() => {
       redrawn.current.then((redrawSucceeded) => {
         if (
+          generation === plotGeneration.current &&
+          plotlyRef.current === plotElement &&
           redrawSucceeded &&
           plotElement._fullLayout &&
           isDisplayed(plotElement)
         ) {
-          Plotly.Plots.resize(plotElement);
+          trackOperation(Plotly.Plots.resize(plotElement));
         }
       });
     });
 
     resizeObserver.observe(plotElement);
-    return () => resizeObserver.disconnect();
+    return () => {
+      resizeObserver.disconnect();
+      // Redraws, resizes and annotation edits can finish out of order.
+      // Use the captured element since React clears the ref on unmount.
+      Promise.allSettled([...pendingOperations.current]).then(() => {
+        // A replayed mount effect must keep its live plot intact.
+        if (generation === plotGeneration.current) disposePlot(plotElement);
+      });
+    };
   }, []);
   useEffect(() => {
     if (previousContent && content) {
@@ -537,6 +578,7 @@ var PlotPane = (props) => {
         return false;
       }
     );
+    trackOperation(redrawn.current);
   };
 
   // check if data can be smoothed

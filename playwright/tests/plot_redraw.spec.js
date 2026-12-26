@@ -251,6 +251,60 @@ test('a 2D mesh keeps its opacity and offers no smoothing', async ({
   await expect(page.locator('button[title="smooth lines"]')).toHaveCount(0);
 });
 
+test('closing a 3D pane waits for its redraw and purges only that plot', async ({
+  page,
+  request,
+}) => {
+  const eid = 'plot-close-' + Date.now();
+  const plot = async (win) => {
+    const data = [{ type: 'scatter3d', name: win, x: [1], y: [2], z: [3] }];
+    const response = await request.post('/events', {
+      data: { eid, win, data, layout: {}, opts: { title: win } },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const pane = (win) => page.locator('.window').filter({ hasText: win });
+  const context = (win) =>
+    pane(win)
+      .locator('canvas')
+      .first()
+      .evaluateHandle(
+        (canvas) => canvas.getContext('webgl2') || canvas.getContext('webgl')
+      );
+  await plot('survivor');
+  await page.goto('/env/' + eid);
+  const survivor = await context('survivor');
+  await page.evaluate(() => {
+    window.purged = [];
+    const { purge, react } = Plotly;
+    Plotly.purge = (graph) => {
+      window.purged.push(graph.data[0].name);
+      return purge(graph);
+    };
+    Plotly.react = async (...args) => {
+      const graph = await react(...args);
+      if (graph.data[0].name === 'temporary') {
+        const redraw = Promise.withResolvers();
+        window.finishRedraw = redraw.resolve;
+        await redraw.promise;
+      }
+      return graph;
+    };
+  });
+  await plot('temporary');
+  await page.waitForFunction(() => Boolean(window.finishRedraw));
+  const closed = await context('temporary');
+  await pane('temporary').getByTitle('close', { exact: true }).click();
+  await expect(pane('temporary')).toHaveCount(0);
+  expect(await page.evaluate(() => window.purged)).toEqual([]);
+  await page.evaluate(() => window.finishRedraw());
+  await expect
+    .poll(() => page.evaluate(() => window.purged))
+    .toEqual(['temporary']);
+  expect(await closed.evaluate((gl) => gl.isContextLost())).toBe(true);
+  expect(await survivor.evaluate((gl) => gl.isContextLost())).toBe(false);
+});
+
 test('a live rolling trace keeps its newest samples', async ({
   page,
   request,
@@ -317,9 +371,7 @@ test('zoomed date or category plot resets x-axis type and range on numeric updat
       'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   await post(
     [{ type: 'scatter', name: 'y1', x: [10, 20, 30], y: [4, 5, 6] }],
@@ -350,9 +402,7 @@ test('zoomed date or category plot resets x-axis type and range on numeric updat
       'xaxis.range': [0.2, 1.5],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   await post(
     [{ type: 'scatter', name: 'y1', x: [100, 200, 300], y: [4, 5, 6] }],
@@ -413,9 +463,7 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
       'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   // Bar charts sent by vis.bar(..., opts={'rownames': [...]}) omit layout.xaxis
   await post(
@@ -444,9 +492,7 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
       'xaxis.range': [0.2, 1.5],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   await post(
     [{ type: 'bar', x: ['train', 'val', 'test'], y: [12, 18, 22] }],
