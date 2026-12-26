@@ -1193,7 +1193,30 @@ def test_register_embeddings_region_selected_reruns_tsne_on_the_subset(offline_c
     assert tsne.call_args[0][0].shape == (2, 2)
     points = send.call_args[0][0]["data"]["points"]
     assert [p["idx"] for p in points] == [0, 2]
+    
+def test_register_embeddings_region_selected_ignores_single_point(offline_client):
+    offline_client.use_socket = True
+    offline_client._register_embeddings(
+        FEATURES,
+        LABELS,
+        [{"group": group} for group in [0, 1, 0]],
+        None,
+        None,
+        "w1",
+        None,
+        {},
+    )
+    handler = offline_client.event_handlers[(None, "w1")][0]
 
+    with patch("visdom.do_tsne") as tsne, patch.object(
+        offline_client, "_send"
+    ) as send:
+        handler(
+            {"target": "w1", "event_type": "RegionSelected", "selectedIdxs": [0]}
+        )
+
+    tsne.assert_not_called()
+    send.assert_not_called()
 
 def test_register_embeddings_ignores_an_unsupported_event(offline_client):
     offline_client.use_socket = True

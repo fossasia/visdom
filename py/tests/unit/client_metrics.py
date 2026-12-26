@@ -67,6 +67,52 @@ def test_binary_clf_curve_rejects_bad_input(y_true, y_score, message):
         _binary_clf_curve(np.asarray(y_true), np.asarray(y_score))
 
 
+@pytest.mark.parametrize(
+    "y_true",
+    [
+        np.array([0.0, np.nan, 1.0]),
+        np.array([0.0, np.inf, 1.0]),
+        np.array([0.0, -np.inf, 1.0]),
+        np.array([0, None, 1], dtype=object),
+    ],
+)
+def test_binary_clf_curve_rejects_missing_or_non_finite_y_true(y_true):
+    """Missing and non-finite true labels must not silently become negatives."""
+    with pytest.raises(ValueError, match="y_true"):
+        _binary_clf_curve(y_true, np.array([0.1, 0.2, 0.3]))
+
+
+def test_binary_clf_curve_ignores_masked_y_true():
+    """Masked labels and their corresponding scores are excluded."""
+    y_true = np.ma.array([0, 1, 1, 0], mask=[False, True, False, False])
+    y_score = np.array([0.1, 0.9, 0.8, 0.2])
+
+    fps, tps = _binary_clf_curve(y_true, y_score)
+
+    np.testing.assert_array_equal(fps, [0.0, 1.0, 2.0])
+    np.testing.assert_array_equal(tps, [1.0, 1.0, 1.0])
+
+
+def test_binary_clf_curve_ignores_masked_y_score():
+    """A masked score excludes the corresponding label too."""
+    y_true = np.array([0, 1, 1, 0])
+    y_score = np.ma.array([0.1, 0.9, 0.8, 0.2], mask=[False, True, False, False])
+
+    fps, tps = _binary_clf_curve(y_true, y_score)
+
+    np.testing.assert_array_equal(fps, [0.0, 1.0, 2.0])
+    np.testing.assert_array_equal(tps, [1.0, 1.0, 1.0])
+
+
+def test_binary_clf_curve_rejects_when_all_samples_are_masked():
+    """At least one unmasked observation must remain."""
+    y_true = np.ma.array([0, 1], mask=[True, True])
+    y_score = np.array([0.1, 0.9])
+
+    with pytest.raises(ValueError, match="unmasked|non-empty"):
+        _binary_clf_curve(y_true, y_score)
+
+
 def test_binary_clf_curve_counts_at_each_threshold():
     """Scores descend, and each entry is the running count at that threshold."""
     fps, tps = _binary_clf_curve(
