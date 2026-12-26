@@ -31,10 +31,17 @@ def test_bar_positions_match_counted_bin_intervals(capture_send, values, numbins
     np.testing.assert_array_equal(x, values)
 
 
-def test_float16_bin_center_keeps_the_midpoint(capture_send):
-    values = np.array([32768, 32800], dtype=np.float16)
+@pytest.mark.parametrize(
+    "dtype,endpoints,midpoint",
+    [
+        (np.float16, [32768, 32800], 32784),
+        (np.float32, [33554432, 33554436], 33554434),
+    ],
+)
+def test_bin_center_keeps_the_midpoint(capture_send, dtype, endpoints, midpoint):
+    values = np.array(endpoints, dtype=dtype)
     sent = capture_send(lambda client: client.histogram(values, opts={"numbins": 1}))
     trace = sent["payload"]["data"][0]
 
-    assert trace["x"] == [32784]
+    assert trace["x"] == [midpoint]
     assert trace["y"] == [2]

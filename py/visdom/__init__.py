@@ -5238,8 +5238,7 @@ class Visdom(object):
         else:
             minx, maxx = 0.0, 1.0
         bins, edges = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))
-        if edges.dtype == np.float16:
-            edges = edges.astype(np.float32)
+        edges = edges.astype(np.float64)
         centers = edges[:-1] + np.diff(edges) / 2
 
         return self.bar(X=bins, Y=centers, opts=opts, win=win, env=env)
