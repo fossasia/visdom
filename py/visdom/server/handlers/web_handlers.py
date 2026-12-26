@@ -1627,6 +1627,16 @@ class ErrorHandler(BaseHandler):
         raise tornado.web.HTTPError(status_code)
 
 
+#: Maximum serialized size (100 MiB) shared by ``/download_env`` and ``/upload_env``.
+MAX_ENV_JSON_BYTES = 100 * 1024 * 1024
+
+
+def _format_env_size_limit(max_bytes):
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)}MB"
+    return f"{max_bytes} bytes"
+
+
 class DownloadEnvHandler(BaseHandler):
     @check_auth
     async def get(self):
@@ -1646,6 +1656,21 @@ class DownloadEnvHandler(BaseHandler):
         body = await asyncio.to_thread(
             json.dumps, payload, cls=NanSafeEncoder, separators=(",", ":")
         )
+        max_bytes = MAX_ENV_JSON_BYTES
+        if len(body.encode("utf-8")) > max_bytes:
+            self.set_status(413)
+            self.set_header("Content-Type", "application/json; charset=UTF-8")
+            self.set_header("Cache-Control", "no-store")
+            self.write(
+                {
+                    "success": False,
+                    "error": (
+                        "Environment JSON is too large to restore via upload. "
+                        f"Max {_format_env_size_limit(max_bytes)}"
+                    ),
+                }
+            )
+            return
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", eid)[:200]
         self.set_header("Content-Type", "application/json; charset=UTF-8")
         self.set_header(
@@ -1659,8 +1684,7 @@ class UploadEnvHandler(BaseHandler):
     @check_auth
     @check_readonly_message("Uploads are disabled while the server is in readonly mode")
     async def post(self):
-        # 100mb file size limit
-        MAX_SIZE = 100 * 1024 * 1024
+        max_bytes = MAX_ENV_JSON_BYTES
 
         if "file" not in self.request.files:
             self.set_status(400)
@@ -1671,12 +1695,14 @@ class UploadEnvHandler(BaseHandler):
         filename = file_info["filename"]
         body = file_info["body"]
 
-        if len(body) > MAX_SIZE:
+        if len(body) > max_bytes:
             self.set_status(413)
             self.write(
                 {
                     "success": False,
-                    "error": f"File is too large. Max {MAX_SIZE//(1024*1024)}MB",
+                    "error": (
+                        f"File is too large. Max {_format_env_size_limit(max_bytes)}"
+                    ),
                 }
             )
             return

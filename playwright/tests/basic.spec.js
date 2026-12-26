@@ -80,15 +80,46 @@ test.describe('Test Setup', () => {
     await page.evaluate(() => {
       window.history.replaceState(null, '', '/foo/w/team/env/main');
     });
-    await page.route('**/download_env?*', (route) =>
-      route.fulfill({ json: {} })
-    );
+    let requestedUrl = null;
+    await page.route('**/download_env?*', (route) => {
+      requestedUrl = route.request().url();
+      return route.fulfill({ json: {} });
+    });
     const pending = page.waitForEvent('download');
     await button.click();
     const download = await pending;
-    expect(download.url()).toBe(
+    expect(requestedUrl).toBe(
       new URL('/foo/w/team/download_env?eid=main', page.url()).href
     );
+    expect(download.suggestedFilename()).toBe('visdom-main.json');
+  });
+
+  test('warns the user when an environment download exceeds the size limit', async ({
+    page,
+  }) => {
+    const button = page.getByRole('button', {
+      name: 'Download Environment JSON',
+    });
+    await expect(button).toBeEnabled();
+    await page.route('**/download_env?*', (route) =>
+      route.fulfill({
+        status: 413,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: false,
+          error: 'Environment JSON is too large to restore via upload. Max 100MB',
+        }),
+      })
+    );
+    let downloaded = false;
+    page.on('download', () => {
+      downloaded = true;
+    });
+    await button.click();
+    await expect(
+      page.getByText('Environment JSON is too large to restore via upload. Max 100MB')
+    ).toBeVisible();
+    expect(downloaded).toBe(false);
   });
 
   test('env selection works', async ({ page }) => {

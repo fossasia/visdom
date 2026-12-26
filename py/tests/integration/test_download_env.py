@@ -13,6 +13,7 @@ import pytest
 from tornado.testing import AsyncHTTPTestCase
 
 from visdom.server.app import Application
+from visdom.server.handlers import web_handlers
 from visdom.server.handlers.base_handlers import BaseHandler
 
 pytestmark = pytest.mark.integration
@@ -96,3 +97,41 @@ class TestDownloadEnv(AsyncHTTPTestCase):
         response = self.download("run_1")
         assert response.code == 200
         assert json.loads(response.body) == self.dashboard
+
+    def test_shared_size_limit_boundary(self):
+        serialized = json.dumps(self.dashboard, separators=(",", ":")).encode("utf-8")
+        exact_limit = len(serialized)
+
+        def upload_bytes(payload_bytes):
+            body = (
+                b"--dashboard\r\n"
+                b'Content-Disposition: form-data; name="file"; '
+                b'filename="visdom-run_1.json"\r\n'
+                b"Content-Type: application/json\r\n\r\n"
+                + payload_bytes
+                + b"\r\n--dashboard--\r\n"
+            )
+            return self.fetch(
+                "/vis/upload_env",
+                method="POST",
+                headers={"Content-Type": "multipart/form-data; boundary=dashboard"},
+                body=body,
+            )
+
+        with patch.object(web_handlers, "MAX_ENV_JSON_BYTES", exact_limit):
+            ok_download = self.download("run_1")
+            assert ok_download.code == 200
+            assert "Content-Disposition" in ok_download.headers
+            ok_upload = upload_bytes(ok_download.body)
+            assert ok_upload.code == 200
+
+        with patch.object(web_handlers, "MAX_ENV_JSON_BYTES", exact_limit - 1):
+            oversized_download = self.download("run_1")
+            assert oversized_download.code == 413
+            assert "Content-Disposition" not in oversized_download.headers
+            err_body = json.loads(oversized_download.body)
+            assert err_body["success"] is False
+            assert "too large" in err_body["error"].lower()
+
+            oversized_upload = upload_bytes(serialized)
+            assert oversized_upload.code == 413
