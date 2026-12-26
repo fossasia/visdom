@@ -12,7 +12,8 @@
 Polling replaces the socket with two routes: ``/socket_wrap`` for subscribers
 and ``/vis_socket_wrap`` for sources. A client asks for a sid, then POSTs
 ``message_type: "send"`` to push a command and ``message_type: "query"`` to
-drain whatever the server has queued for it. Server-side each sid owns a
+drain whatever the server has queued for it. A ``message_type: "heartbeat"``
+renews its lease without draining that queue. Server-side each sid owns a
 ``SocketWrapper`` whose ``write_message`` appends to a deque instead of writing
 to a connection, so the same ``on_message`` dispatch runs either way.
 
@@ -73,6 +74,27 @@ class PollingTestCase(VisdomHTTPTestCase):
 
 
 class TestSubscriberHandshake(PollingTestCase):
+    def test_retry_replays_only_the_unacknowledged_batch(self):
+        sid = self.sub_sid()
+        connection = self._app.subs[sid]
+        self.query(sid)
+
+        def read(batch):
+            body = {"sid": sid, "message_type": "query", "batch": batch}
+            return json.loads(self.post_json("/socket_wrap", body).body)
+
+        connection.write_message("first")
+        self.assertEqual(read(1)["messages"], ["first"])
+        connection.write_message("second")
+        self.assertEqual(read(1)["messages"], ["first"])
+        self.assertFalse(read(3)["success"])
+        self.assertEqual(read(2)["messages"], ["second"])
+        connection.write_message("third")
+        self.assertFalse(read(1)["success"])
+        self.assertEqual(read(2)["messages"], ["second"])
+        self.assertEqual(read(3)["messages"], ["third"])
+        self.assertEqual(read(4)["messages"], [])
+
     def test_get_mints_a_sid(self):
         resp = json.loads(self.fetch("/socket_wrap").body)
 
@@ -151,6 +173,61 @@ class TestSourceHandshake(PollingTestCase):
         self.source_sid()
 
         self.assertEqual(len(self._app.sources), 2)
+
+
+# -- Lease renewal without draining a batch ----------------------------------
+
+
+class TestPollingHeartbeat(PollingTestCase):
+    def _check_lease(self, route, sid, registry):
+        connection = registry[sid]
+        self.query(sid, route)
+        connection.write_message(json.dumps({"content": "still queued"}))
+        queued = list(connection.messages)
+        start = time.time()
+        connection.last_read_time = start
+        # The message batch stays queued for longer than the idle limit.
+        for elapsed in range(5, 31, 5):
+            with mock.patch(
+                "visdom.server.handlers.socket_handlers.time.time",
+                return_value=start + elapsed,
+            ):
+                response = self.poll(route, sid, "heartbeat")
+                self.assertEqual(json.loads(response.body), {"success": True})
+                self._app.server_state.reap_stale_connections()
+                self.assertIn(sid, registry)
+                self.assertEqual(connection.last_read_time, start + elapsed)
+                self.assertEqual(list(connection.messages), queued)
+        self.assertEqual(self.query(sid, route), [{"content": "still queued"}])
+        # The heartbeat does not disable expiry once the browser goes away.
+        connection.last_read_time = time.time() - MAX_SOCKET_WAIT - 1
+        self._app.server_state.reap_stale_connections()
+        self.assertNotIn(sid, registry)
+
+    def test_subscriber_heartbeat_renews_without_draining(self):
+        self._check_lease("/socket_wrap", self.sub_sid(), self._app.subs)
+
+    def test_source_heartbeat_renews_without_draining(self):
+        self._check_lease("/vis_socket_wrap", self.source_sid(), self._app.sources)
+
+    def test_heartbeat_does_not_revive_a_closed_session(self):
+        sid = self.sub_sid()
+        self._app.subs[sid].close()
+        response = self.poll("/socket_wrap", sid, "heartbeat")
+        self.assertFalse(json.loads(response.body)["success"])
+        self.assertNotIn(sid, self._app.subs)
+
+    def test_heartbeat_cannot_use_a_sid_from_the_other_route(self):
+        sid = self.sub_sid()
+        connection = self._app.subs[sid]
+        previous = connection.last_read_time
+        response = self.poll("/vis_socket_wrap", sid, "heartbeat")
+        self.assertFalse(json.loads(response.body)["success"])
+        self.assertEqual(connection.last_read_time, previous)
+
+
+class TestReadonlyPollingHeartbeat(TestPollingHeartbeat):
+    app_kwargs = {"use_frontend_client_polling": True, "readonly": True}
 
 
 # -- Protocol errors ---------------------------------------------------------

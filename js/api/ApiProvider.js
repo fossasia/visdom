@@ -74,12 +74,18 @@ const ApiProvider = ({ children }) => {
 
     // eslint-disable-next-line no-undef
     if (USE_POLLING) {
-      _socket.current = new Poller(
+      const poller = new Poller(
         correctPathname,
         handleMessage,
         _onConnect,
-        _onDisconnect
+        () => {
+          // Setup can fail before the dashboard receives its registration.
+          if (_socket.current !== poller) return;
+          _socket.current = null;
+          setConnected(false);
+        }
       );
+      _socket.current = poller;
       return;
     }
 
