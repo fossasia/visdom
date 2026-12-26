@@ -151,6 +151,119 @@ class UpdateHandler(BaseHandler):
         return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
+    def _heatmap_background_index(traces):
+        """Return the background index only for a two-layer heatmap."""
+        if len(traces) != 2 or any(t.get("type") != "heatmap" for t in traces):
+            return None
+        hidden = [i for i, t in enumerate(traces) if t.get("showscale") is False]
+        if len(hidden) == 1:
+            return hidden[0]
+        if len(hidden) == 2:
+            # A data heatmap can hide its own scale as well. The nancolor
+            # layer has a constant two-stop colorscale.
+            flat = []
+            for i in hidden:
+                scale = traces[i].get("colorscale")
+                if (
+                    isinstance(scale, list)
+                    and len(scale) == 2
+                    and all(isinstance(stop, list) and len(stop) == 2 for stop in scale)
+                    and scale[0][1] == scale[1][1]
+                ):
+                    flat.append(i)
+            if len(flat) == 1:
+                return flat[0]
+        return None
+
+    @staticmethod
+    def _validate_heatmap_update(plot, new_data, updateDir):
+        """Check one heatmap trace's update is consistent with its plot.
+
+        Returns ``(True, updateNames)`` if the update may proceed --
+        ``updateNames`` says whether the axis labels should be carried over
+        -- or ``(False, None)`` after logging why it was rejected.
+        """
+        if updateDir == "replace":
+            return True, False
+
+        dz = new_data["z"]
+        if updateDir in ("appendRow", "prependRow"):
+            checkdir = "y"
+            if len(plot["z"][0]) != len(dz[0]):
+                logging.error(
+                    "ERROR: There is a mismatch between the number of columns in existing plot ('%i') and new data ('%i')."
+                    % (len(plot["z"][0]), len(dz[0]))
+                )
+                return False, None
+        else:
+            checkdir = "x"
+            if len(plot["z"]) != len(dz):
+                logging.error(
+                    "ERROR: There is a mismatch between the number of rows in existing plot ('%i') and new data ('%i')."
+                    % (len(plot["z"]), len(dz))
+                )
+                return False, None
+
+        if plot[checkdir] is not None and new_data[checkdir] is not None:
+            if any(label in plot[checkdir] for label in new_data[checkdir]):
+                logging.error(
+                    "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
+                )
+                return False, None
+            return True, True
+        elif plot[checkdir] is not None:
+            logging.error(
+                "ERROR: The column names have been specified in plot, however the requested update does not specify column names."
+            )
+            return False, None
+        elif new_data[checkdir] is not None:
+            logging.error(
+                "ERROR: The column names have been specified for update, however the plot to update does not specify column names."
+            )
+            return False, None
+        return True, False
+
+    @staticmethod
+    def _apply_heatmap_update(plot, new_data, updateDir, updateNames, append):
+        """Apply one already-validated heatmap trace update in place."""
+        dz = new_data["z"]
+        if updateDir != "replace":
+            del new_data["z"]
+
+            if updateDir == "appendRow":
+                plot["z"] += dz
+                if updateNames:
+                    plot["y"] += new_data["y"]
+
+            elif updateDir == "prependRow":
+                plot["z"] = dz + plot["z"]
+                if updateNames:
+                    plot["y"] = new_data["y"] + plot["y"]
+
+            elif updateDir == "appendColumn":
+                for i, dzi in enumerate(dz):
+                    plot["z"][i] += dzi
+                if updateNames:
+                    plot["x"] += new_data["x"]
+
+            elif updateDir == "prependColumn":
+                for i, dzi in enumerate(dz):
+                    plot["z"][i] = dzi + plot["z"][i]
+                if updateNames:
+                    plot["x"] = new_data["x"] + plot["x"]
+
+        # update opts
+        # note: if we are appending, we do not want to modify the labels, as they have already been altered above
+        if append:
+            if "x" in new_data:
+                del new_data["x"]
+            if "y" in new_data:
+                del new_data["y"]
+        for k in new_data:
+            if new_data[k] is not None or not append:
+                plot[k] = new_data[k]
+
+    @staticmethod
     def window_args_are_noops(p, args):
         """Whether ``update_window`` would leave the pane exactly as it is.
 
@@ -562,9 +675,21 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
+        if not delete and new_data:
+            selected = UpdateHandler.resolve_trace_idxs(pdata, name)
+            if (
+                (pdata and all(t.get("type") == "heatmap" for t in pdata))
+                or (
+                    selected
+                    and all(pdata[i].get("type") == "heatmap" for i in selected)
+                )
+            ) and any(t.get("type") != "heatmap" for t in new_data):
+                raise tornado.web.HTTPError(
+                    400, reason="cannot update a heatmap with non-heatmap data"
+                )
+        p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the
         # deletion. Ask about the delete flag first. ``not new_data`` also covers
@@ -573,7 +698,12 @@ class UpdateHandler(BaseHandler):
             return p  # we only updated the opts or layout
         append = args.get("append")
 
-        if name is not None and not delete and len(new_data) != 1:
+        if (
+            name is not None
+            and not delete
+            and len(new_data) != 1
+            and UpdateHandler._heatmap_background_index(new_data) is None
+        ):
             raise tornado.web.HTTPError(
                 400, reason="a named trace update takes exactly one data entry"
             )
@@ -585,101 +715,110 @@ class UpdateHandler(BaseHandler):
             p["content"]["data"] = [e for i, e in enumerate(pdata) if i not in idxs_set]
             return p
 
-        # add new heatmap data if plot has been deleted previously
-        if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            trace = dict(new_data[0])
-            if name is not None:
-                trace["name"] = name
-            pdata.append(trace)
+        # Restore both layers after a delete, or add them under a new name.
+        if not idxs and new_data[0]["type"] == "heatmap":
+            for entry in new_data:
+                trace = dict(entry)
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
-        # update heatmap
-        if len(idxs) == 1 and pdata[idxs[0]]["type"] == "heatmap":
-            plot = pdata[idxs[0]]
-            new_data = new_data[0]
-            dz = new_data["z"]
+        # Match the data and optional nancolor background by role.
+        if idxs and all(pdata[i]["type"] == "heatmap" for i in idxs):
+            plot_traces = [pdata[i] for i in idxs]
+            old_background = UpdateHandler._heatmap_background_index(plot_traces)
+            new_background = UpdateHandler._heatmap_background_index(new_data)
+            if (len(idxs) != 1 and old_background is None) or (
+                len(new_data) != 1 and new_background is None
+            ):
+                raise tornado.web.HTTPError(
+                    400,
+                    reason="heatmap update requires a data trace and optional background",
+                )
+
+            data_plot_idx = (
+                idxs[0] if old_background is None else idxs[1 - old_background]
+            )
+            background_plot_idx = (
+                None if old_background is None else idxs[old_background]
+            )
+            data_new = new_data[0 if new_background is None else 1 - new_background]
+            background_new = (
+                None if new_background is None else new_data[new_background]
+            )
             updateDir = args["updateDir"]
 
-            # first check if operation is valid
-            if updateDir != "replace":
-                del new_data["z"]
+            # Keep the existing background for directional updates, but remove
+            # it when a replacement no longer requests nancolor.
+            remove_background = (
+                background_plot_idx is not None
+                and background_new is None
+                and updateDir == "replace"
+            )
+            background_to_add = None
+            if background_plot_idx is not None and background_new is None:
+                if not remove_background:
+                    # Copy labels so the two layers never share mutable axes.
+                    background_new = {
+                        "z": [[0] * len(row) for row in data_new["z"]],
+                        "x": (
+                            list(data_new["x"])
+                            if data_new.get("x") is not None
+                            else None
+                        ),
+                        "y": (
+                            list(data_new["y"])
+                            if data_new.get("y") is not None
+                            else None
+                        ),
+                    }
+            elif background_plot_idx is None and background_new is not None:
+                # Initialize a new background from the current data shape.
+                existing = pdata[data_plot_idx]
+                background_to_add = {
+                    "type": "heatmap",
+                    "showscale": False,
+                    "colorscale": background_new.get("colorscale"),
+                    "z": [[0] * len(row) for row in existing["z"]],
+                    "x": (
+                        list(existing["x"]) if existing.get("x") is not None else None
+                    ),
+                    "y": (
+                        list(existing["y"]) if existing.get("y") is not None else None
+                    ),
+                }
 
-                if updateDir in ["appendRow", "prependRow"]:
-                    checkdir = "y"
-                    if len(plot["z"][0]) != len(dz[0]):
-                        logging.error(
-                            "ERROR: There is a mismatch between the number of columns in existing plot ('%i') and new data ('%i')."
-                            % (len(plot["z"][0]), len(dz[0]))
-                        )
-                        return p
-                else:
-                    checkdir = "x"
-                    if len(plot["z"]) != len(dz):
-                        logging.error(
-                            "ERROR: There is a mismatch between the number of rows in existing plot ('%i') and new data ('%i')."
-                            % (len(plot["z"]), len(dz))
-                        )
-                        return p
-                updateNames = False
-                if plot[checkdir] is not None and new_data[checkdir] is not None:
-                    updateNames = True
-                    if plot[checkdir] is not None and any(
-                        label in plot[checkdir] for label in new_data[checkdir]
-                    ):
-                        logging.error(
-                            "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
-                        )
-                        return p
-                elif plot[checkdir] is not None:
-                    logging.error(
-                        "ERROR: The column names have been specified in plot, however the requested update does not specify column names."
-                    )
+            data_plot = pdata[data_plot_idx]
+            pairs = [(data_plot, data_new)]
+            if background_plot_idx is not None and background_new is not None:
+                pairs.append((pdata[background_plot_idx], background_new))
+            elif background_to_add is not None:
+                pairs.append((background_to_add, background_new))
+
+            # Validate both layers before changing either one.
+            validations = []
+            for plot, new_trace in pairs:
+                ok, updateNames = UpdateHandler._validate_heatmap_update(
+                    plot, new_trace, updateDir
+                )
+                if not ok:
                     return p
-                elif new_data[checkdir] is not None:
-                    logging.error(
-                        "ERROR: The column names have been specified for update, however the plot to update does not specify column names."
-                    )
-                    return p
+                validations.append(updateNames)
 
-            # append according to direction
-            if updateDir == "appendRow":
-                plot["z"] += dz
-                if updateNames:
-                    plot["y"] += new_data["y"]
+            for (plot, new_trace), updateNames in zip(pairs, validations):
+                UpdateHandler._apply_heatmap_update(
+                    plot, new_trace, updateDir, updateNames, append
+                )
+                # The explicit request name takes precedence over payload names.
+                if name is not None:
+                    plot["name"] = name
 
-            elif updateDir == "prependRow":
-                plot["z"] = dz + plot["z"]
-                if updateNames:
-                    plot["y"] = new_data["y"] + plot["y"]
-
-            elif updateDir == "appendColumn":
-                for i, dzi in enumerate(dz):
-                    plot["z"][i] += dzi
-                if updateNames:
-                    plot["x"] += new_data["x"]
-
-            elif updateDir == "prependColumn":
-                for i, dzi in enumerate(dz):
-                    plot["z"][i] = dzi + plot["z"][i]
-                if updateNames:
-                    plot["x"] = new_data["x"] + plot["x"]
-
-            # update opts
-            # note: if we are appending, we do not want to modify the labels, as they have already been altered above
-            if append:
-                if "x" in new_data:
-                    del new_data["x"]
-                if "y" in new_data:
-                    del new_data["y"]
-            for k in new_data:
-                if new_data[k] is not None or not append:
-                    plot[k] = new_data[k]
-            # The loop above copies the payload's own "name" too, which would
-            # drop the requested name and make the next named update add a
-            # duplicate heatmap. Keep the trace under the name it was asked by.
-            if name is not None:
-                plot["name"] = name
-
+            if remove_background:
+                del pdata[background_plot_idx]
+            elif background_to_add is not None:
+                # Draw the background underneath, and keep it in the same named group.
+                pdata.insert(data_plot_idx, background_to_add)
             return p
 
         # Inject a new trace. This used to clone ``pdata[0]`` before overwriting
@@ -878,7 +1017,21 @@ class UpdateHandler(BaseHandler):
             # that window
             append = args.get("append")
             if append:
-                p = window(create_args_for_append(args))
+                created = create_args_for_append(args)
+                name = args.get("name")
+                traces = created.get("data")
+                if (
+                    name is not None
+                    and traces
+                    and all(t.get("type") == "heatmap" for t in traces)
+                    and (
+                        len(traces) == 1
+                        or UpdateHandler._heatmap_background_index(traces) is not None
+                    )
+                ):
+                    # A subsequent named update must find the created layers too.
+                    created["data"] = [dict(trace, name=name) for trace in traces]
+                p = window(created)
                 register_window(handler, p, eid)
             else:
                 handler.write("win does not exist")
