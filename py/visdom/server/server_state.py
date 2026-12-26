@@ -26,8 +26,10 @@ import tornado.ioloop
 
 from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
+from visdom.server.webhooks import WebhookPolicy
 from visdom.utils.server_utils import (
     LazyEnvData,
+    rewind_provisional,
     run_on_storage_executor,
     snapshot_env,
 )
@@ -80,6 +82,14 @@ class StateAccessorsMixin:
         return self.server_state.readonly
 
     @property
+    def webhook_policy(self):
+        return self.server_state.webhook_policy
+
+    @property
+    def pending_webhooks(self):
+        return self.server_state.pending_webhooks
+
+    @property
     def wrap_socket(self):
         return self.server_state.wrap_socket
 
@@ -130,6 +140,10 @@ class StateAccessorsMixin:
     def env_delete_watches(self):
         return self.server_state.env_delete_watches
 
+    @property
+    def provisional_metadata(self):
+        return self.server_state.provisional_metadata
+
     def mark_dirty(self, eid):
         """Mark an environment for persistence through the shared state."""
         return self.server_state.mark_dirty(eid)
@@ -161,6 +175,8 @@ class ServerState:
         max_plot_history,
         save_interval,
         save_threshold,
+        webhook_policy=None,
+        pending_webhooks=None,
         env_idle_seconds=0,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
@@ -184,6 +200,17 @@ class ServerState:
         self.max_plot_history = max_plot_history
         self.save_interval = save_interval
         self.save_threshold = save_threshold
+        # Defaulted rather than required so that a server built without one
+        # refuses webhooks instead of failing to start: the policy that says
+        # no to everything is the one an operator who set no flags asked for.
+        self.webhook_policy = (
+            WebhookPolicy() if webhook_policy is None else webhook_policy
+        )
+        # Webhook deliveries in flight. Nothing waits on these, but a task
+        # with no reference held to it can be garbage-collected mid-flight. On
+        # the state rather than the module so each application drains its own;
+        # a workspace is handed its server's set, so one drain covers them all.
+        self.pending_webhooks = set() if pending_webhooks is None else pending_webhooks
         if env_idle_seconds < 0 or 0 < env_idle_seconds < MIN_ENV_IDLE_SECONDS:
             raise ValueError(
                 "env_idle_seconds must be 0 (off) or at least %d seconds"
@@ -220,6 +247,11 @@ class ServerState:
         # these are told as the delete starts and keep saying so until their
         # holder is done.
         self.env_delete_watches = {}
+        # Metadata writes still waiting on their own save, keyed by env id,
+        # each with the rewind that takes its change back out of a copy. Every
+        # other save of that env applies it, so a change that may yet be rolled
+        # back never reaches disk through somebody else's write.
+        self.provisional_metadata = {}
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
         # A single worker keeps the writes serialized, so two saves of the same
@@ -316,6 +348,7 @@ class ServerState:
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
+            rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             pending[eid] = marked
             snapshots[eid] = snapshot
 
