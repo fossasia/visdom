@@ -1084,7 +1084,9 @@ class CloseHandler(BaseHandler):
                     "event_type": "close",
                     "target": key,
                     "eid": eid,
-                    "pane_data": p_data,
+                    # A script can close a whole env, and encoding every pane
+                    # here would block the loop.
+                    "pane_data": None,
                 }
                 send_to_sources(handler, event)
             if key in env["jsons"]:

@@ -836,7 +836,7 @@ def test_http_close_of_a_whole_env_can_be_undone_pane_by_pane(spy_store, env_pat
     assert pop_deleted(spy_store, "expt")[0] == "win_0"
 
 
-def test_http_close_reports_the_undo_count_and_the_closed_panes(spy_store, env_path):
+def test_http_close_reports_the_undo_count_and_the_closed_ids(spy_store, env_path):
     """Browsers are not relied on to report a close back to the server."""
     env = env_with("win_0", "win_1")
     handler = close_handler(spy_store, env_path, {"expt": env})
@@ -850,7 +850,7 @@ def test_http_close_reports_the_undo_count_and_the_closed_panes(spy_store, env_p
     events = source.sent
     assert [event["event_type"] for event in events] == ["close", "close"]
     assert [event["target"] for event in events] == ["win_0", "win_1"]
-    assert [event["pane_data"]["id"] for event in events] == ["win_0", "win_1"]
+    assert [event["pane_data"] for event in events] == [None, None]
 
 
 def test_http_close_of_a_pane_that_is_already_gone_writes_nothing(spy_store, env_path):
@@ -1335,7 +1335,7 @@ def race_close_with_rewrite(handler, store, eid, rewritten, **args):
 def test_http_close_tells_sources_about_a_pane_written_again_behind_it(
     spy_store, env_path, storage_worker
 ):
-    """The first pane still closed, so callbacks get its event and its data."""
+    """The first pane still closed, so callbacks get its event."""
     handler = close_handler(spy_store, env_path, {"expt": env_with("win_0")})
     handler.storage_executor = storage_worker
     source = handler.sources["py"] = FakeSocket()
@@ -1343,7 +1343,7 @@ def test_http_close_tells_sources_about_a_pane_written_again_behind_it(
     race_close_with_rewrite(handler, spy_store, "expt", "win_0", win="win_0")
 
     assert [event["event_type"] for event in source.sent] == ["close"]
-    assert source.last()["pane_data"] == {"id": "win_0"}
+    assert source.last()["target"] == "win_0"
     assert "win_0" in handler.state["expt"]["jsons"]
 
 
