@@ -528,3 +528,101 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
     })
     .toBe(true);
 });
+
+test.describe('the view a user picked', () => {
+  let eid;
+  const post = async (request, data, layout) => {
+    const response = await request.post('/events', {
+      data: { eid, win: 'plot', data, layout },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+
+  async function drag(page, locator) {
+    const box = await locator.boundingBox();
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 60, y + 40, { steps: 8 });
+    await page.mouse.up();
+  }
+
+  test.beforeEach(() => {
+    eid = 'keep-view-' + Date.now();
+  });
+
+  test('stays when a 3D plot is redrawn', async ({ page, request }) => {
+    // Plotly happens to keep the view of a plain slope, so draw waves
+    const row = [...Array(8).keys()];
+    const surface = (step) => [
+      {
+        type: 'surface',
+        name: `step ${step}`,
+        z: row.map((x) => row.map((y) => Math.sin(x * step + y))),
+      },
+    ];
+    const graph = page.locator(plotSelector);
+    const eye = () =>
+      graph.evaluate((el) => el._fullLayout?.scene?._scene?.getCamera().eye);
+    const step = () => graph.evaluate((el) => el.data?.[0].name);
+
+    await post(request, surface(2), { scene: {} });
+    await page.goto('/env/' + eid);
+    await expect.poll(async () => (await eye())?.x).toBeCloseTo(1.25);
+
+    await drag(page, graph.locator('.gl-container canvas').first());
+    await expect
+      .poll(() => graph.evaluate((el) => el.layout.scene.camera))
+      .toBeTruthy();
+    const rotated = await eye();
+    expect(rotated.x).not.toBeCloseTo(1.25, 1);
+
+    for (const next of [3, 4]) {
+      await post(request, surface(next), { scene: {} });
+      await expect.poll(step).toBe(`step ${next}`);
+      await page.waitForTimeout(500); // the camera is set after the data
+      const kept = await eye();
+      for (const axis of ['x', 'y', 'z']) {
+        expect(kept[axis]).toBeCloseTo(rotated[axis], 2);
+      }
+    }
+
+    // a camera set by the script is used
+    const camera = { eye: { x: 0, y: 0, z: 2.5 } };
+    await post(request, surface(5), { scene: { camera } });
+    await expect.poll(async () => (await eye()).z).toBeCloseTo(2.5, 2);
+  });
+
+  test('stays on both y axes', async ({ page, request }) => {
+    const lines = (last) => [
+      { type: 'scatter', mode: 'lines', x: [0, 1, 2, 3], y: [1, 3, 2, last] },
+      {
+        type: 'scatter',
+        mode: 'lines',
+        x: [0, 1, 2, 3],
+        y: [10, 80, 40, last * 10],
+        yaxis: 'y2',
+      },
+    ];
+    const layout = { yaxis2: { overlaying: 'y', side: 'right' } };
+    const graph = page.locator(plotSelector);
+    const ranges = () =>
+      graph.evaluate((el) =>
+        ['xaxis', 'yaxis', 'yaxis2'].map((axis) => el._fullLayout[axis].range)
+      );
+
+    await post(request, lines(4), layout);
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    const initial = await ranges();
+    await drag(page, graph.locator('.nsewdrag').first());
+    await expect.poll(ranges).not.toEqual(initial);
+    const zoomed = await ranges();
+    expect(zoomed[2]).not.toEqual(initial[2]);
+
+    await post(request, lines(9), layout);
+    await expect.poll(() => graph.evaluate((el) => el.data[0].y[3])).toBe(9);
+    expect(await ranges()).toEqual(zoomed);
+  });
+});

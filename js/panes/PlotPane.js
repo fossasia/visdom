@@ -71,14 +71,15 @@ const isNumericValue = (val) =>
     val.trim() !== '' &&
     Number.isFinite(Number(val)));
 
-const inferDataAxisType = (plotContent, axisCoord) => {
+// axisID is Plotly's short name for an axis, like 'x', 'y' or 'y2'
+const inferDataAxisType = (plotContent, axisID) => {
+  const axisCoord = axisID[0];
   const axisAttr = AXIS_ATTR[axisCoord];
   const traces = Array.isArray(plotContent?.data) ? plotContent.data : [];
   const values = [];
   for (const trace of traces) {
     if (!trace) continue;
-    const traceAxis = trace[axisAttr];
-    if (traceAxis && traceAxis !== axisCoord) continue;
+    if ((trace[axisAttr] || axisCoord) !== axisID) continue;
     const seq = trace[axisCoord];
     if (
       ArrayBuffer.isView(seq) &&
@@ -113,10 +114,10 @@ const inferDataAxisType = (plotContent, axisCoord) => {
   return 'category';
 };
 
-const resolveAxisType = (axis, plotContent, axisCoord, renderedType) => {
+const resolveAxisType = (axis, plotContent, axisID, renderedType) => {
   if (axis?.type && axis.type !== '-') return axis.type;
   if (renderedType && renderedType !== '-') return renderedType;
-  return inferDataAxisType(plotContent, axisCoord);
+  return inferDataAxisType(plotContent, axisID);
 };
 
 const mergeAxisZoom = (
@@ -124,20 +125,15 @@ const mergeAxisZoom = (
   newAxis,
   oldContent,
   newContent,
-  axisCoord,
+  axisID,
   renderedOldType
 ) => {
   const newRangeSet = newAxis !== undefined && newAxis.autorange === false;
   if (oldAxis === undefined || oldAxis.autorange !== false || newRangeSet) {
     return newAxis;
   }
-  const oldType = resolveAxisType(
-    oldAxis,
-    oldContent,
-    axisCoord,
-    renderedOldType
-  );
-  const newType = resolveAxisType(newAxis, newContent, axisCoord);
+  const oldType = resolveAxisType(oldAxis, oldContent, axisID, renderedOldType);
+  const newType = resolveAxisType(newAxis, newContent, axisID);
   if (oldType !== newType) {
     return newAxis;
   }
@@ -170,6 +166,18 @@ function disposePlot(plotElement) {
     }
   }
 }
+
+// Plotly only writes the camera to the layout after a drag, not after a scroll,
+// so take it from the scene itself. A camera set by the new plot is left alone.
+const keepCameras = (fullLayout, newLayout) => {
+  for (const key in fullLayout) {
+    const scene = /^scene\d*$/.test(key) && fullLayout[key]._scene;
+    // there is no camera when WebGL is not available
+    if (scene?.camera && !newLayout[key]?.camera) {
+      newLayout[key] = { ...newLayout[key], camera: scene.getCamera() };
+    }
+  }
+};
 
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
@@ -394,28 +402,23 @@ var PlotPane = (props) => {
       const prevLayout = previousContent.layout || {};
       const nextLayout = content.layout || (content.layout = {});
       const fullLayout = plotlyRef.current?._fullLayout;
-      const mergedX = mergeAxisZoom(
-        prevLayout.xaxis,
-        nextLayout.xaxis,
-        previousContent,
-        content,
-        'x',
-        fullLayout?.xaxis?.type
+      const axes = Object.keys(nextLayout).filter((key) =>
+        /^[xy]axis\d+$/.test(key)
       );
-      if (mergedX !== nextLayout.xaxis) {
-        nextLayout.xaxis = mergedX;
+      for (const axis of ['xaxis', 'yaxis', ...axes]) {
+        const merged = mergeAxisZoom(
+          prevLayout[axis],
+          nextLayout[axis],
+          previousContent,
+          content,
+          axis.replace('axis', ''),
+          fullLayout?.[axis]?.type
+        );
+        if (merged !== nextLayout[axis]) {
+          nextLayout[axis] = merged;
+        }
       }
-      const mergedY = mergeAxisZoom(
-        prevLayout.yaxis,
-        nextLayout.yaxis,
-        previousContent,
-        content,
-        'y',
-        fullLayout?.yaxis?.type
-      );
-      if (mergedY !== nextLayout.yaxis) {
-        nextLayout.yaxis = mergedY;
-      }
+      keepCameras(fullLayout, nextLayout);
     }
 
     newPlot();
