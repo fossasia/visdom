@@ -5349,7 +5349,9 @@ class Visdom(object):
         is supplied. A missing explicit limit then defaults to the data bound.
         """
 
-        X = np.asarray(X)
+        # np.asanyarray keeps a masked array's mask, which np.asarray drops, so
+        # masked values are sent as gaps.
+        X = np.asanyarray(X)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 2, (
@@ -5360,8 +5362,15 @@ class Visdom(object):
         opts = {} if opts is None else opts.copy()
         explicit_bounds = "xmin" in opts or "xmax" in opts
         if stype == "surface" or explicit_bounds:
-            opts["xmin"] = float(opts["xmin"] if "xmin" in opts else np.nanmin(X))
-            opts["xmax"] = float(opts["xmax"] if "xmax" in opts else np.nanmax(X))
+            # Only visible numbers set the limits; a masked X may have none.
+            visible = X
+            if np.ma.isMaskedArray(X):
+                visible = X.compressed()
+                visible = visible[visible == visible]  # NaN != NaN
+            for key, limit in (("xmin", np.nanmin), ("xmax", np.nanmax)):
+                if key not in opts:
+                    opts[key] = limit(visible) if visible.size else np.nan
+                opts[key] = float(opts[key])
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
