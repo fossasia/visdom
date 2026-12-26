@@ -58,6 +58,7 @@ from visdom.utils.server_utils import (
     compare_envs,
     load_env,
     broadcast,
+    is_legend,
     label_trace_name,
     labelled_update,
     legend_names,
@@ -182,7 +183,7 @@ class UpdateHandler(BaseHandler):
         if labels is None:
             return [(i, entry, None, None) for i, entry in zip(idxs, new_data)]
         legend = (args.get("opts") or {}).get("legend")
-        sent_legend = isinstance(legend, (list, tuple))
+        sent_legend = is_legend(legend)
         if not sent_legend:
             legend = p.get("legend")
         entries = [
@@ -247,6 +248,8 @@ class UpdateHandler(BaseHandler):
         for key, val in (args.get("opts") or {}).items():
             if val is None:
                 continue
+            if key == "legend" and not is_legend(val):
+                continue
             if key == "caption":
                 if not isinstance(content, dict) or content.get("caption") != val:
                     return False
@@ -279,6 +282,8 @@ class UpdateHandler(BaseHandler):
         if not isinstance(pdata, list):
             return True
         legend = args["opts"]["legend"]
+        if not is_legend(legend):
+            return True
         name = args.get("name")
         if name is not None:
             if not legend:
@@ -1687,7 +1692,18 @@ class IndexHandler(BaseHandler):
         )
 
         if username_ok and password_ok:
-            self.set_secure_cookie("user_password", username + password)
+            # Secure only over https; a direct TLS connection ignores the header.
+            scheme = self.request.protocol
+            if scheme != "https":
+                forwarded = self.request.headers.get("X-Forwarded-Proto", "")
+                scheme = forwarded.split(",")[0].strip().lower() or scheme
+            self.set_secure_cookie(
+                "user_password",
+                self.application.session_token,
+                httponly=True,
+                samesite="Lax",
+                secure=scheme == "https",
+            )
         else:
             self.set_status(400)
 
