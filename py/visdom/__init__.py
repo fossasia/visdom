@@ -409,6 +409,35 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _float_image_to_uint8(img, normalize):
+    """Scale and clip floating-point pixels before encoding."""
+    finite_range = _finite_range(img, as_float=False)
+    if finite_range is not None:
+        img_min, img_max = finite_range
+    else:
+        img_min, img_max = 0.0, 0.0
+    if normalize:
+        if img_max > img_min:
+            with np.errstate(over="ignore"):
+                span = img_max - img_min
+            if span > np.finfo(img.dtype).max.item():
+                scale = max(abs(img_min), abs(img_max))
+                img = img / scale
+                img_min, img_max = img_min / scale, img_max / scale
+                span = img_max - img_min
+            img = (img - img_min) / span * 255.0
+        else:
+            img = np.zeros_like(img)
+    elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
+        img = img * 255.0
+    elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
+        img = (img + 1.0) / 2.0 * 255.0
+    img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
+    img = np.uint8(np.clip(img, 0, 255))
+
+    return img
+
+
 def _json_strings(value):
     """``value`` with an ndarray turned into a list and bytes decoded to text."""
     if isndarray(value):
@@ -669,13 +698,22 @@ def _markerSizeCheck(ms, X, Y):
 
 def _lineColorCheck(lc, K):
     assert isndarray(lc), "lc should be a numpy ndarray"
+    assert (
+        lc.ndim == 2 and lc.shape[1] == 3
+    ), "lc should be a 2-D Kx3 ndarray, but got shape: %s" % "x".join(
+        map(str, lc.shape)
+    )
     assert lc.shape[0] == K, "lc should be same shape as K"
 
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
+    
+    # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
+    lc = np.uint8(lc)
+    
 
-    return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc]
+    return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
 
 def _dashCheck(dash, K):
@@ -1981,6 +2019,20 @@ class Visdom(object):
                         + "\n"
                     )
 
+    @property
+    def _last_response_status(self):
+        """HTTP status of this thread's last request, or None."""
+        local = self.__dict__.get("_response_local")
+        return getattr(local, "status", None)
+
+    @_last_response_status.setter
+    def _last_response_status(self, status):
+        # Per thread, so callbacks sharing one client can't read each other's.
+        local = self.__dict__.get("_response_local")
+        if local is None:
+            local = self.__dict__.setdefault("_response_local", threading.local())
+        local.status = status
+
     def _note_refusal(self, status, body):
         """Say so when the server turns a request down.
 
@@ -1996,6 +2048,7 @@ class Visdom(object):
         does not raise on a 4xx. Each distinct reason is logged once, so a
         training loop is not flooded.
         """
+        self._last_response_status = status
         if status not in REFUSED_STATUSES:
             return
         message = "The visdom server refused this request ({0}): {1}".format(
@@ -2156,8 +2209,10 @@ class Visdom(object):
         """POST to an experiment `endpoint` and decode the JSON reply.
 
         Returns the decoded reply when the server replies with JSON, otherwise
-        the raw response (e.g. an error string).
+        the raw response (e.g. an error string). ``_last_response_status`` then
+        holds this request's HTTP status (None when nothing was sent).
         """
+        self._last_response_status = None
         response = self._send(msg, endpoint=endpoint, quiet=True)
         if not isstr(response):
             return response
@@ -3262,29 +3317,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img, as_float=False)
-            if finite_range is not None:
-                img_min, img_max = finite_range
-            else:
-                img_min, img_max = 0.0, 0.0
-            if opts.get("normalize", False):
-                if img_max > img_min:
-                    with np.errstate(over="ignore"):
-                        span = img_max - img_min
-                    if span > np.finfo(img.dtype).max.item():
-                        scale = max(abs(img_min), abs(img_max))
-                        img = img / scale
-                        img_min, img_max = img_min / scale, img_max / scale
-                        span = img_max - img_min
-                    img = (img - img_min) / span * 255.0
-                else:
-                    img = np.zeros_like(img)
-            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
-                img = img * 255.0
-            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
-                img = (img + 1.0) / 2.0 * 255.0
-            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
-            img = np.uint8(np.clip(img, 0, 255))
+            img = _float_image_to_uint8(img, opts.get("normalize", False))
 
         # extract dimensions and process formats
         if img.ndim == 2:
@@ -3621,32 +3654,13 @@ class Visdom(object):
         height = int(tensor.shape[2] + 2 * padding)
         width = int(tensor.shape[3] + 2 * padding)
 
-        # The tile has always been inset one extra pixel into its cell, which
-        # leaves one pixel less padding below and to the right of it. That
-        # extra pixel only fits while `padding` is at least 1; with padding=0
-        # the last row and column ran off the end of the grid and the copy
-        # raised, so drop the offset in that case.
-        offset = padding + 1 if padding > 0 else 0
-
-        # The grid has always been float64, which `image()` then takes through
-        # its float branch: eight bytes a pixel for what is usually a uint8
-        # batch, plus that branch's full-size temporaries. Staying in uint8 is
-        # only *identical* while that branch does no scaling, and it has two
-        # ways to scale. It rescales whenever the whole grid fits in [0, 1] --
-        # which includes the fill value of 1 itself -- so a uint8 batch holding
-        # nothing above 1 keeps the float grid, and with it the stretch pinned
-        # by `test_images_padding_colour_follows_the_input_dtype`. And
-        # `opts.normalize` asks for the min-max stretch explicitly, which the
-        # branch is the only thing that implements: a uint8 grid never reaches
-        # it, so the option would silently do nothing. Deciding this costs one
-        # C-speed pass over the batch and saves a copy of it at eight times the
-        # width.
+        offset = padding
         normalize = opts is not None and opts.get("normalize", False)
-        grid_shape = [tensor.shape[1], height * ymaps, width * xmaps]
-        if tensor.dtype == np.uint8 and tensor.max() > 1 and not normalize:
-            grid = np.ones(grid_shape, dtype=np.uint8)
-        else:
-            grid = np.ones(grid_shape)
+        if tensor.dtype != np.uint8 or normalize:
+            tensor = _float_image_to_uint8(tensor.astype(np.float64), normalize)
+        grid = np.full(
+            [tensor.shape[1], height * ymaps, width * xmaps], 255, dtype=np.uint8
+        )
 
         # One strided write per row of cells instead of one per tile: the grid
         # viewed as (ymaps, xmaps, C, cell height, cell width) addresses every
@@ -3714,12 +3728,21 @@ class Visdom(object):
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
             tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
-            max_val = np.max(np.abs(tensor))
+            # Widen only integer inputs: np.abs(-32768) overflows in int16
+            # and stays negative, which would scale clipped samples to the
+            # opposite sign. Float64 represents every int32 sample exactly.
+            # Floating inputs keep their dtype so extended-precision samples
+            # that float64 would underflow or overflow stay intact.
+            if np.issubdtype(tensor.dtype, np.integer):
+                work = tensor.astype(np.float64)
+            else:
+                work = tensor
+            max_val = np.max(np.abs(work))
             if max_val == 0:
                 # When all zero tensor, skip normalisation to avoid division by zero
                 tensor = np.zeros_like(tensor, dtype=np.int16)
             else:
-                tensor = np.int16(tensor / max_val * 32767)
+                tensor = np.int16(work / max_val * 32767)
             with BytesIO() as buffer:
                 scipy.io.wavfile.write(buffer, opts.get("sample_frequency"), tensor)
                 bytestr = buffer.getvalue()
@@ -6287,8 +6310,14 @@ class Visdom(object):
         max_exp = opts.get("max_experiments")
         if max_exp is not None:
             assert Y is not None, "opts.max_experiments requires Y to be provided"
+            assert (
+                not isinstance(max_exp, bool)
+                and isinstance(max_exp, (int, np.integer))
+                and max_exp >= 1
+            ), "opts.max_experiments must be a positive integer"
             if N > max_exp:
-                top_idx = np.argsort(Y)[::-1][:max_exp]
+                # Negate Y so argsort places NaN scores last instead of first.
+                top_idx = np.argsort(-Y, kind="stable")[:max_exp]
                 X = X[top_idx]
                 Y = Y[top_idx]
                 N = len(Y)
