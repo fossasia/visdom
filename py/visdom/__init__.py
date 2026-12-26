@@ -11,6 +11,7 @@ from visdom.utils.shared_utils import (
     get_rand_id,
     _coerce_image_slider_index,
     _normalize_table_data,
+    _resolve_torch_types,
 )
 from visdom import server
 import os
@@ -406,6 +407,35 @@ def _finite_range(ar, *, as_float=True):
     if as_float:
         return float(ar_min), float(ar_max)
     return ar_min.item(), ar_max.item()
+
+
+def _float_image_to_uint8(img, normalize):
+    """Scale and clip floating-point pixels before encoding."""
+    finite_range = _finite_range(img, as_float=False)
+    if finite_range is not None:
+        img_min, img_max = finite_range
+    else:
+        img_min, img_max = 0.0, 0.0
+    if normalize:
+        if img_max > img_min:
+            with np.errstate(over="ignore"):
+                span = img_max - img_min
+            if span > np.finfo(img.dtype).max.item():
+                scale = max(abs(img_min), abs(img_max))
+                img = img / scale
+                img_min, img_max = img_min / scale, img_max / scale
+                span = img_max - img_min
+            img = (img - img_min) / span * 255.0
+        else:
+            img = np.zeros_like(img)
+    elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
+        img = img * 255.0
+    elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
+        img = (img + 1.0) / 2.0 * 255.0
+    img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
+    img = np.uint8(np.clip(img, 0, 255))
+
+    return img
 
 
 def _json_strings(value):
@@ -819,37 +849,6 @@ def _assert_sunburst_opts(opts):
 #: Extra types ``_to_numpy`` should unwrap, beyond the torch ones it finds on
 #: its own. Left here as the extension point the module-scope list used to be.
 torch_types = []
-
-
-def _resolve_torch_types():
-    """Return the torch tensor types to unwrap, without importing torch.
-
-    ``import torch`` at module scope cost every ``import visdom`` well over a
-    second, to build an isinstance tuple. It is not needed: a caller cannot be
-    holding a tensor unless they imported torch themselves, so torch being
-    absent from ``sys.modules`` is proof there is nothing here to unwrap. When
-    it is present this is three attribute reads, not an import.
-
-    The types are read fresh every call rather than cached. A cache would have
-    to be invalidated whenever torch rebinds them -- a reload keeps the same
-    module object, and a torch caught mid-import has no ``nn`` yet but grows
-    one moments later -- and a stale entry there is silent: tensors would stop
-    being converted and reach the server as unserialisable objects. Rereading
-    costs a dict lookup per plotted argument, which is what the old
-    module-scope list cost to iterate.
-
-    Each type is resolved on its own. A partially initialised torch -- an
-    ``import visdom`` from inside torch's own import, or a stub standing in
-    for it -- can have ``Tensor`` without ``nn`` yet, and dropping the type it
-    does have would pass a real tensor through unconverted, to reach the
-    server as an object it cannot serialise.
-    """
-    torch = sys.modules.get("torch")
-    if torch is None:
-        return ()
-    nn = getattr(torch, "nn", None)
-    kinds = (getattr(torch, "Tensor", None), getattr(nn, "Parameter", None))
-    return tuple(kind for kind in kinds if isinstance(kind, type))
 
 
 def _to_numpy(a):
@@ -3292,29 +3291,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img, as_float=False)
-            if finite_range is not None:
-                img_min, img_max = finite_range
-            else:
-                img_min, img_max = 0.0, 0.0
-            if opts.get("normalize", False):
-                if img_max > img_min:
-                    with np.errstate(over="ignore"):
-                        span = img_max - img_min
-                    if span > np.finfo(img.dtype).max.item():
-                        scale = max(abs(img_min), abs(img_max))
-                        img = img / scale
-                        img_min, img_max = img_min / scale, img_max / scale
-                        span = img_max - img_min
-                    img = (img - img_min) / span * 255.0
-                else:
-                    img = np.zeros_like(img)
-            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
-                img = img * 255.0
-            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
-                img = (img + 1.0) / 2.0 * 255.0
-            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
-            img = np.uint8(np.clip(img, 0, 255))
+            img = _float_image_to_uint8(img, opts.get("normalize", False))
 
         # extract dimensions and process formats
         if img.ndim == 2:
@@ -3648,32 +3625,13 @@ class Visdom(object):
         height = int(tensor.shape[2] + 2 * padding)
         width = int(tensor.shape[3] + 2 * padding)
 
-        # The tile has always been inset one extra pixel into its cell, which
-        # leaves one pixel less padding below and to the right of it. That
-        # extra pixel only fits while `padding` is at least 1; with padding=0
-        # the last row and column ran off the end of the grid and the copy
-        # raised, so drop the offset in that case.
-        offset = padding + 1 if padding > 0 else 0
-
-        # The grid has always been float64, which `image()` then takes through
-        # its float branch: eight bytes a pixel for what is usually a uint8
-        # batch, plus that branch's full-size temporaries. Staying in uint8 is
-        # only *identical* while that branch does no scaling, and it has two
-        # ways to scale. It rescales whenever the whole grid fits in [0, 1] --
-        # which includes the fill value of 1 itself -- so a uint8 batch holding
-        # nothing above 1 keeps the float grid, and with it the stretch pinned
-        # by `test_images_padding_colour_follows_the_input_dtype`. And
-        # `opts.normalize` asks for the min-max stretch explicitly, which the
-        # branch is the only thing that implements: a uint8 grid never reaches
-        # it, so the option would silently do nothing. Deciding this costs one
-        # C-speed pass over the batch and saves a copy of it at eight times the
-        # width.
+        offset = padding
         normalize = opts is not None and opts.get("normalize", False)
-        grid_shape = [tensor.shape[1], height * ymaps, width * xmaps]
-        if tensor.dtype == np.uint8 and tensor.max() > 1 and not normalize:
-            grid = np.ones(grid_shape, dtype=np.uint8)
-        else:
-            grid = np.ones(grid_shape)
+        if tensor.dtype != np.uint8 or normalize:
+            tensor = _float_image_to_uint8(tensor.astype(np.float64), normalize)
+        grid = np.full(
+            [tensor.shape[1], height * ymaps, width * xmaps], 255, dtype=np.uint8
+        )
 
         # One strided write per row of cells instead of one per tile: the grid
         # viewed as (ymaps, xmaps, C, cell height, cell width) addresses every
@@ -5222,7 +5180,8 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
 
-        - `opts.numbins`: number of bins (`number`; default = 30)
+        - `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
+          sample, up to 30 bins. Empty input defaults to one bin.
         """
         X = np.atleast_1d(np.squeeze(np.asarray(X)))
         assert X.ndim == 1, "X should be one-dimensional"
@@ -5624,7 +5583,7 @@ class Visdom(object):
         labels = np.arange(1, X.shape[1] + 1)[None, :]
         labels = np.tile(labels, (X.shape[0], 1)).flatten()
 
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         opts["mode"] = "lines"
         _title2str(opts)
         _assert_opts(opts)
@@ -5798,7 +5757,8 @@ class Visdom(object):
         """
         This function draws a mesh plot from a set of vertices defined in an
         `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or
-        `Mx3` matrix `Y`.
+        `Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two
+        vertices; without `Y`, the vertices outline one filled polygon.
 
         The following `opts` are supported:
 
@@ -5823,19 +5783,46 @@ class Visdom(object):
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
 
-        data = [
-            {
+        if is3d:
+            trace = {
                 "x": X[:, 0].tolist(),
                 "y": X[:, 1].tolist(),
-                "z": X[:, 2].tolist() if is3d else None,
+                "z": X[:, 2].tolist(),
                 "i": Y[:, 0].tolist() if ispoly else None,
                 "j": Y[:, 1].tolist() if ispoly else None,
-                "k": Y[:, 2].tolist() if is3d and ispoly else None,
+                "k": Y[:, 2].tolist() if ispoly else None,
                 "color": opts.get("color"),
-                "opacity": opts.get("opacity"),
-                "type": "mesh3d" if is3d else "mesh",
+                "type": "mesh3d",
             }
-        ]
+        elif ispoly:
+            # Plotly has no 2D mesh trace, so each row of Y is drawn as an edge.
+            with np.errstate(invalid="ignore"):
+                edges = Y.astype(int)
+            assert np.all(edges == Y), "Y must hold whole vertex indices"
+            assert np.all((edges >= 0) & (edges < len(X))), "Y indexes a missing vertex"
+            points = X.tolist()
+            x, y = [], []
+            for a, b in edges.tolist():
+                x += [points[a][0], points[b][0], None]
+                y += [points[a][1], points[b][1], None]
+            trace = {"x": x, "y": y, "type": "scatter", "mode": "lines"}
+        else:
+            trace = {
+                "x": X[:, 0].tolist() + X[:1, 0].tolist(),
+                "y": X[:, 1].tolist() + X[:1, 1].tolist(),
+                "type": "scatter",
+                "mode": "lines",
+                "fill": "toself",
+            }
+        if not is3d:
+            # Marks a shape: it is neither smoothed nor trimmed to max_points.
+            trace["meta"] = "mesh"
+            if opts.get("color") is not None:
+                trace["line"] = {"color": opts["color"]}
+                if not ispoly:
+                    trace["fillcolor"] = opts["color"]
+        trace["opacity"] = opts.get("opacity")
+        data = [trace]
         return self._send(
             {
                 "data": data,
@@ -6512,13 +6499,14 @@ class Visdom(object):
         This function renders structured data as a styled HTML table.
 
         - `data`: a 2D `list`/`tuple` of row data (each row a `list`,
-           `tuple` or 1-D numpy array), a 2D numpy array, or
-           a list of `dict`s (in which case `headers` is derived from
-           the first dict's keys unless explicitly given). In case of
-           an empty list, a table with only headers will be rendered.
-        - `headers`: a `list`/`tuple`/1D numpy array of column header
-           names (`string` or any type convertible to `string`).
-           Required unless `data` is a list of dicts.
+           `tuple`, 1-D numpy array, or 1-D torch tensor), a 2D numpy
+           array or torch tensor, or a list of `dict`s (in which case
+           `headers` is derived from the first dict's keys unless
+           explicitly given). In case of an empty list, a table with
+           only headers will be rendered.
+        - `headers`: a `list`/`tuple`/1D numpy array/1D torch tensor of
+           column header names (`string` or any type convertible to
+           `string`). Required unless `data` is a list of dicts.
 
         The following `opts` are supported:
 
@@ -6579,13 +6567,14 @@ class Visdom(object):
         """
         Renders a native, structured, editable table pane.
 
-        - `data`: a 2D list of rows (list of lists, tuples or 1-D numpy
-           arrays), a 2D numpy array, OR a list of
-           dicts (in which case `headers` is derived from the first
-           dict's keys unless explicitly given).
-        - `headers`: list of column names. Required if `data` rows are
-           plain lists/tuples; optional (and used to reorder/filter
-           columns) if `data` is a list of dicts.
+        - `data`: a 2D list of rows (list of lists, tuples, 1-D numpy
+           arrays, or 1-D torch tensors), a 2D numpy array or torch
+           tensor, OR a list of dicts (in which case `headers` is
+           derived from the first dict's keys unless explicitly given).
+        - `headers`: list, tuple, 1-D numpy array, or 1-D torch tensor
+           of column names. Required if `data` rows are plain
+           lists/tuples; optional (and used to reorder/filter columns)
+           if `data` is a list of dicts.
 
         The following `opts` are supported:
 
@@ -6595,7 +6584,7 @@ class Visdom(object):
            `False` for a read-only display table (e.g. a live
            leaderboard).
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
         opts.setdefault("editable", True)

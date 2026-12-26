@@ -260,6 +260,13 @@ def test_stem_is_sent_as_a_line_mode_scatter(capture_send):
     assert sent["payload"]["opts"]["mode"] == "lines"
 
 
+def test_stem_does_not_mutate_caller_opts(capture_send):
+    caller_opts = {"title": "my stem"}
+    sent = capture_send(lambda v: v.stem(X=np.array([1.0, 2.0]), opts=caller_opts))
+    assert sent["payload"]["opts"]["mode"] == "lines"
+    assert caller_opts == {"title": "my stem"}
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "kwargs, message",
@@ -357,14 +364,14 @@ def test_pie_rejects_a_legend_that_does_not_fit_the_slices(offline_client, legen
 # ------------------------------------------------------------------ mesh ----
 
 
-def test_mesh_two_column_vertices_stay_two_dimensional(capture_send):
-    """Without a z column the trace is a flat mesh and z/i/j/k are empty."""
+def test_mesh_two_column_vertices_draw_a_closed_filled_polygon(capture_send):
+    """Plotly has no 2D mesh trace, so the outline is a filled scatter."""
     sent = capture_send(lambda v: v.mesh(X=np.array([[0, 0], [1, 0], [1, 1]])))
-    assert trace(sent)["type"] == "mesh"
-    assert trace(sent)["x"] == [0, 1, 1]
-    assert trace(sent)["y"] == [0, 0, 1]
-    assert trace(sent)["z"] is None
-    assert trace(sent)["i"] is None
+    assert trace(sent)["type"] == "scatter"
+    assert trace(sent)["fill"] == "toself"
+    assert trace(sent)["x"] == [0, 1, 1, 0]
+    assert trace(sent)["y"] == [0, 0, 1, 0]
+    assert "z" not in trace(sent) and "i" not in trace(sent)
 
 
 def test_mesh_three_column_vertices_become_mesh3d(capture_send):
@@ -382,20 +389,42 @@ def test_mesh_polygons_populate_the_vertex_indices(capture_send):
     assert (trace(sent)["i"], trace(sent)["j"], trace(sent)["k"]) == ([0], [1], [2])
 
 
-def test_mesh_two_dimensional_polygons_have_no_third_index(capture_send):
-    """k only exists on a 3D mesh, even when polygons are given."""
+def test_mesh_two_dimensional_rows_of_y_are_drawn_as_edges(capture_send):
     sent = capture_send(
-        lambda v: v.mesh(X=np.array([[0, 0], [1, 0], [1, 1]]), Y=np.array([[0, 1]]))
+        lambda v: v.mesh(
+            X=np.array([[0, 0], [1, 0], [1, 1]]), Y=np.array([[0, 1], [1.0, 2.0]])
+        )
     )
-    assert trace(sent)["i"] == [0]
-    assert trace(sent)["j"] == [1]
-    assert trace(sent)["k"] is None
+    assert trace(sent)["type"] == "scatter"
+    assert trace(sent)["mode"] == "lines"
+    assert "fill" not in trace(sent)
+    assert trace(sent)["x"] == [0, 1, None, 1, 1, None]
+    assert trace(sent)["y"] == [0, 0, None, 0, 1, None]
+
+
+def test_mesh_edges_accept_object_dtype_vertices(capture_send):
+    X = np.array([[0, 0], [1, 2.5]], dtype=object)
+    sent = capture_send(lambda v: v.mesh(X=X, Y=np.array([[0, 1]])))
+    assert trace(sent)["x"] == [0, 1, None]
+    assert trace(sent)["y"] == [0, 2.5, None]
 
 
 def test_mesh_reads_color_and_opacity_from_opts(capture_send):
     sent = capture_send(
         lambda v: v.mesh(
             X=np.array([[0, 0], [1, 0]]), opts=dict(color="red", opacity=0.25)
+        )
+    )
+    assert trace(sent)["line"] == {"color": "red"}
+    assert trace(sent)["fillcolor"] == "red"
+    assert trace(sent)["opacity"] == 0.25
+
+
+def test_mesh_3d_reads_color_and_opacity_from_opts(capture_send):
+    sent = capture_send(
+        lambda v: v.mesh(
+            X=np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0]]),
+            opts=dict(color="red", opacity=0.25),
         )
     )
     assert trace(sent)["color"] == "red"
@@ -413,6 +442,10 @@ def test_mesh_reads_color_and_opacity_from_opts(capture_send):
             dict(X=np.ones((3, 2)), Y=np.ones((1, 3))),
             "X and Y must have same number of columns",
         ),
+        (dict(X=np.ones((3, 2)), Y=np.array([[0, 3]])), "Y indexes a missing vertex"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[-1, 0]])), "Y indexes a missing vertex"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[-0.5, 1.9]])), "whole vertex indices"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[0, np.nan]])), "whole vertex indices"),
     ],
 )
 def test_mesh_rejects_malformed_input(offline_client, kwargs, message):
