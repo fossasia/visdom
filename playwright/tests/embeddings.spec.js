@@ -230,7 +230,13 @@ test('embedding pane handles global key events only while focused', async ({
           type: 'embeddings',
           content: {
             data: [
-              { position: [0, 0], group: 0, name: 'Entity 0', label: 0, idx: 0 },
+              {
+                position: [0, 0],
+                group: 0,
+                name: 'Entity 0',
+                label: 0,
+                idx: 0,
+              },
             ],
           },
         },
