@@ -1683,6 +1683,16 @@ components:
             lets a client append and create in one call instead of asking
             `/win_exists` first. Ignored when the window already exists, and
             ignored when a non-empty `layout` is also present.
+        explicit_opts:
+          type: array
+          items:
+            type: string
+            enum: [mode, markersize]
+          description: >
+            Which of the trace's `mode` and marker `size` the caller chose,
+            as opposed to a default the client filled in. Only these replace
+            what an existing trace already has. When omitted, the existing
+            values are kept.
         opts_create:
           allOf:
             - $ref: "#/components/schemas/WindowOptions"

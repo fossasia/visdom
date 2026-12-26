@@ -557,6 +557,37 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
                         np.concatenate(pieces, axis=axis).tolist(),
                     )
 
+    def test_scatter_updates_apply_new_labels_and_an_explicit_size(self):
+        vis = self.client(use_preflight_checks=False)
+        points = np.array([[1.0, 2.0], [3.0, 4.0]])
+        for update, text, size in (
+            ("append", ["", "", "a", "b"], [5, 10, 30, 30]),
+            ("replace", ["a", "b"], 30),
+        ):
+            with self.subTest(update=update):
+                vis.scatter(points, win=update, opts=dict(markersize=np.array([5, 10])))
+                vis.scatter(
+                    points,
+                    win=update,
+                    update=update,
+                    opts=dict(textlabels=["a", "b"], markersize=30),
+                )
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["mode"], "markers+text")
+                self.assertEqual(trace["text"], text)
+                self.assertEqual(trace["marker"]["size"], size)
+
+    def test_line_update_without_opts_keeps_the_markers_and_sizes(self):
+        vis = self.client(use_preflight_checks=False)
+        opts = dict(markers=True, markersize=np.array([5, 10]))
+        for update in ("append", "replace"):
+            with self.subTest(update=update):
+                vis.line([1, 2], [0, 1], win=update, opts=opts)
+                vis.line([3, 4], [2, 3], win=update, update=update)
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["mode"], "lines+markers")
+                self.assertEqual(trace["marker"]["size"][:2], [5, 10])
+
 
 class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
     client = TestClientCreatesWithoutPreflight.client

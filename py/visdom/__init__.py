@@ -1324,6 +1324,10 @@ def _json_legend_label(label):
     return label
 
 
+class _LineMode(str):
+    """The display mode ``line`` fills in for ``scatter``, not one a caller chose."""
+
+
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
     # Boolean addition acts like OR, and float16 can round adjacent heights
@@ -4133,6 +4137,13 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         opts = {} if opts is None else dict(opts)
+        explicit_opts = [
+            opt
+            for opt in ("mode", "markersize")
+            if opts.get(opt) is not None
+            # ``line`` always fills in a mode, which the caller did not choose.
+            and not isinstance(opts[opt], _LineMode)
+        ]
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
         else:
@@ -4332,6 +4343,9 @@ class Visdom(object):
         if update:
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
+            if explicit_opts:
+                # The trace also carries defaults, which must not restyle a plot.
+                data_to_send["explicit_opts"] = explicit_opts
             if send_layout_create:
                 create_opts = dict(create_defaults or {}, **opts)
                 data_to_send["layout_create"] = _opts2layout(create_opts, is3d)
@@ -4464,7 +4478,7 @@ class Visdom(object):
                 stacklevel=2,
             )
             opts["fillarea"] = False
-        opts["mode"] = "lines+markers" if opts.get("markers") else "lines"
+        opts["mode"] = _LineMode("lines+markers" if opts.get("markers") else "lines")
 
         _title2str(opts)
         _assert_opts(opts)

@@ -482,3 +482,49 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
     })
     .toBe(true);
 });
+
+for (const append of [true, false]) {
+  test(`labels first given to a ${
+    append ? 'append' : 'replace'
+  } are drawn`, async ({ page, request }) => {
+    const eid = 'labels-' + append + '-' + Date.now();
+    const win = 'points';
+    const trace = (extra) => ({
+      type: 'scatter',
+      name: '1',
+      mode: 'markers',
+      x: [1, 2],
+      y: [1, 2],
+      marker: { size: 10 },
+      ...extra,
+    });
+    const post = async (route, data) => {
+      const response = await request.post(route, {
+        data: { eid, win, ...data },
+      });
+      expect(response.ok()).toBeTruthy();
+    };
+    await post('/events', { opts: {}, layout: {}, data: [trace()] });
+    await page.goto('/env/' + eid);
+    const graph = page.locator(plotSelector);
+    await expect(graph.locator('.scatterlayer .point')).toHaveCount(2);
+    await expect(graph.locator('.scatterlayer .textpoint')).toHaveCount(0);
+
+    await post('/update', {
+      append,
+      explicit_opts: ['markersize'],
+      data: [
+        trace({
+          mode: 'markers+text',
+          text: ['first', 'second'],
+          marker: { size: 30 },
+        }),
+      ],
+    });
+    await expect(graph.locator('.scatterlayer .textpoint')).toContainText(
+      append ? ['', '', 'first', 'second'] : ['first', 'second']
+    );
+    const sizes = await graph.evaluate((el) => el.data[0].marker.size);
+    expect(sizes).toEqual(append ? [10, 10, 30, 30] : 30);
+  });
+}
