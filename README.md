@@ -885,6 +885,10 @@ This function draws an `img`. It takes as input an `CxHxW` tensor `img` that con
 Most Python image libraries (e.g. OpenCV, PIL, matplotlib) return images in `HxWxC` format.
 Passing images in that format will raise errors or lead to incorrect rendering.
 
+`vis.image` displays `uint8` pixels unchanged. Other integer and boolean arrays are converted to `float64` and follow the same rules as float images. Images in `[0, 1]` scale to `[0, 255]`, so binary masks appear black and white. Images in `[-1, 1]` with negative values scale from that range to `[0, 255]`. Otherwise, values are clipped to `[0, 255]`, with a warning if clipping changes integer pixels.
+
+To display the full range of a 16-bit depth map, pass `opts=dict(normalize=True)`. This scales the image's finite range to `[0, 255]`. If the range is empty or constant, the whole image appears black.
+
 For example:
 
 ```python
@@ -917,7 +921,7 @@ The `index` is 0-based and is clamped to the valid range by the server. NumPy in
 
 #### vis.image_heatmap
 
-This function overlays a saliency or attention heatmap on top of an image. It takes a `CxHxW` or `HxW` array `img` (uint8 or float) and an `HxW` float array `heatmap` with values in `[0, 1]`. The blending is per-pixel — pixels where the heatmap is near zero stay close to the original image, so a zero-gradient background does not get tinted by the colormap.
+This function overlays a saliency or attention heatmap on top of an image. It takes a `CxHxW` or `HxW` array `img` (uint8, any other integer type, bool, or float, converted as in [`vis.image`](#visimage)) and an `HxW` float array `heatmap` with values in `[0, 1]`. The blending is per-pixel — pixels where the heatmap is near zero stay close to the original image, so a zero-gradient background does not get tinted by the colormap.
 
 ```python
 import numpy as np
@@ -925,7 +929,7 @@ from visdom import Visdom
 
 viz = Visdom()
 
-# img: CxHxW uint8 or float in [0, 1]
+# img: CxHxW uint8, any other integer type, bool, or float in [0, 1]
 # heatmap: HxW float in [0, 1] — e.g. from a saliency method or attention map
 viz.image_heatmap(img, heatmap, opts=dict(title="Saliency", alpha=0.6, colormap="jet"))
 ```
@@ -955,6 +959,7 @@ The following arguments and `opts` are supported:
 - `opts.jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
 - `opts.compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `opts.caption`: Caption for the image
+- `opts.normalize`: Scale the entire batch to `[0, 255]` before adding white padding (`boolean`, default `False`).
 
 #### vis.text
 This function prints text in a  box. You can use this to embed arbitrary HTML.

@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import types
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -173,6 +174,76 @@ def test_image_normalize_of_a_flat_image_is_black(capture_send):
     )
     _, pixels = decode(sent)
     assert set(np.unique(pixels)) == {0}
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.int16, np.int32, np.int64, np.uint16, np.uint32, np.uint64]
+)
+@pytest.mark.parametrize("shape", [(2, 2), (3, 2, 2)])
+def test_image_draws_integer_pixels_like_uint8(capture_send, dtype, shape):
+    img = np.broadcast_to([[0, 128], [200, 255]], shape).astype(dtype)
+    _, expected = decode(capture_send(lambda v: v.image(img.astype(np.uint8))))
+    _, pixels = decode(capture_send(lambda v: v.image(img)))
+    np.testing.assert_array_equal(pixels, expected)
+
+
+@pytest.mark.parametrize("dtype", [bool, np.int64])
+def test_images_draws_a_single_binary_mask_black_and_white(capture_send, dtype):
+    mask = np.array([[1, 0], [0, 1]], dtype=dtype)
+    _, pixels = decode(capture_send(lambda v: v.images(mask)))
+    np.testing.assert_array_equal(pixels, np.repeat((mask * 255)[..., None], 3, axis=2))
+
+
+def test_one_bit_pillow_mask_with_and_without_heatmap(capture_send):
+    # Pillow can store True as 255 in the underlying boolean array.
+    mask = Image.new("1", (8, 8), 1)
+    mask.putpixel((0, 0), 0)
+    img = np.asarray(mask)
+    _, pixels = decode(capture_send(lambda v: v.image(img)))
+    _, overlay = decode(
+        capture_send(lambda v: v.image_heatmap(img, np.zeros(img.shape)))
+    )
+    expected = np.asarray(mask.convert("L"))
+    np.testing.assert_array_equal(pixels, expected)
+    np.testing.assert_array_equal(overlay, np.repeat(expected[..., None], 3, axis=2))
+
+
+def test_normalize_flat_finite_range_with_infinity_is_black(capture_send):
+    img = np.array([[5.0, 5.0, np.inf]])
+    opts = dict(normalize=True)
+    _, pixels = decode(capture_send(lambda v: v.image(img, opts=opts)))
+    _, overlay = decode(
+        capture_send(lambda v: v.image_heatmap(img, np.zeros(img.shape), opts=opts))
+    )
+    assert not pixels.any()
+    assert not overlay.any()
+
+
+def test_image_clips_integers_outside_the_byte_range(capture_send):
+    img = np.array([[-5, 300], [0, 255]], dtype=np.int16)
+    with pytest.warns(UserWarning, match="int16 image values outside"):
+        _, pixels = decode(capture_send(lambda v: v.image(img)))
+    assert pixels.tolist() == [[0, 255], [0, 255]]
+
+
+def test_image_warns_once_for_a_stream_of_clipped_frames(capture_send):
+    """Each depth frame spans its own range; the warning still shows only once,
+    and against the line that called ``image``, not one inside visdom."""
+    frames = [np.array([[0, 1000 * i]], dtype=np.uint16) for i in range(1, 4)]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        for frame in frames:
+            capture_send(lambda v: v.image(frame))
+    assert [str(w.message).split()[0] for w in caught] == ["uint16"]
+    assert caught[0].filename == __file__
+
+
+def test_image_normalize_stretches_an_integer_image(capture_send):
+    """A 16-bit depth map spans its own range; normalize fills the bytes with it."""
+    img = np.array([[1000, 2000], [2000, 3000]], dtype=np.uint16)
+    sent = capture_send(lambda v: v.image(img, opts=dict(normalize=True)))
+    _, pixels = decode(sent)
+    assert pixels.tolist() == [[0, 127], [127, 255]]
 
 
 def test_image_encodes_as_jpeg_when_a_quality_is_given(capture_send):
@@ -772,6 +843,22 @@ def test_images_normalize_still_stretches_a_uint8_batch(capture_send):
     plain = decode(capture_send(lambda v: v.images(batch)))[1]
     assert (stretched.min(), stretched.max()) == (0, 255)
     assert (plain.min(), plain.max()) == (40, 255)
+
+
+def test_images_warns_only_when_clipping_uint16_tiles(capture_send):
+    batch = np.array([[[[100, 1000]]]], dtype=np.uint16)
+    with pytest.warns(UserWarning, match="uint16 image values outside"):
+        _, pixels = decode(capture_send(lambda v: v.images(batch, padding=0)))
+    assert pixels[0, :, 0].tolist() == [100, 255]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        _, scaled = decode(
+            capture_send(
+                lambda v: v.images(batch, padding=0, opts=dict(normalize=True))
+            )
+        )
+    assert scaled[0, :, 0].tolist() == [0, 255]
 
 
 def test_images_forwards_the_compress_level(capture_send):

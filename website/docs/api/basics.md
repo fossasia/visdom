@@ -16,6 +16,10 @@ vis.image(img, win=None, env=None, opts=None)
 
 This function draws an `img`. It takes as input an `CxHxW` tensor `img` that contains the image. Most Python image libraries (e.g. OpenCV, PIL, matplotlib) return images in `HxWxC` format. Passing images in that format will raise errors or lead to incorrect rendering.
 
+`vis.image` displays `uint8` pixels unchanged. Other integer and boolean arrays are converted to `float64` and follow the same rules as float images. Images in `[0, 1]` scale to `[0, 255]`, so binary masks appear black and white. Images in `[-1, 1]` with negative values scale from that range to `[0, 255]`. Otherwise, values are clipped to `[0, 255]`, with a warning if clipping changes integer pixels.
+
+To display the full range of a 16-bit depth map, pass `opts=dict(normalize=True)`. This scales the image's finite range to `[0, 255]`. If the range is empty or constant, the whole image appears black.
+
 ```python
 import numpy as np
 
@@ -60,6 +64,7 @@ vis.images(np.random.rand(16, 3, 64, 64), nrow=4, opts=dict(title='Image Grid'))
 | `padding` | Padding around the image, equal padding around all 4 sides |
 | `opts.jpgquality` | JPG quality (`number` 0-100) |
 | `opts.caption` | Caption for the image |
+| `opts.normalize` | Scale the entire batch to `[0, 255]` before adding white padding (`boolean`, default `False`). |
 
 ## vis.text
 
