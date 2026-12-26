@@ -1219,7 +1219,7 @@ def _curve_legend(legend, default_legend, required=None):
 def _column_legend_opts(opts):
     """Return ``opts`` with an ndarray ``legend`` converted to a list.
 
-        Plot methods such as ``scatter``, ``line``, ``bar``, ``boxplot`` and
+    Plot methods such as ``scatter``, ``line``, ``bar``, ``boxplot`` and
     ``violin`` read trace names from ``opts.legend``. An ndarray there cannot
     be tested for truth and is not JSON serializable, so it is replaced by a
     flat list in a copy of ``opts``; the caller's dict is left as it was.
@@ -1277,7 +1277,7 @@ def _json_legend_label(label):
     if label is np.ma.masked:
         return None
     if isinstance(label, np.ma.mvoid):
-        return tuple(_json_legend_label(item) for item in label.tolist())
+        return label.tolist()
     if isinstance(label, (np.datetime64, np.timedelta64, datetime.timedelta)):
         return str(label)
     if isinstance(label, (datetime.date, datetime.time)):
@@ -1286,8 +1286,6 @@ def _json_legend_label(label):
         return label.decode("utf-8", errors="replace")
     if isinstance(label, np.generic):
         label = label.item()
-        if isinstance(label, tuple):
-            return tuple(_json_legend_label(item) for item in label)
         if isinstance(label, np.complexfloating):
             label = str(label)
         elif isinstance(label, np.floating):
@@ -4624,7 +4622,7 @@ class Visdom(object):
 
         - `opts.title`      : plot title (`string`; default includes PR-AUC)
         - `opts.legend`     : two legend labels for curve and baseline
-        (`list`, `tuple`, or `ndarray`); only one label is needed when no baseline is drawn
+          (`list`, `tuple`, or `ndarray`); only one label is needed when no baseline is drawn
         - `opts.xlabel`     : x-axis label (`string`; default = `Recall`)
         - `opts.ylabel`     : y-axis label (`string`; default = `Precision`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
