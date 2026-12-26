@@ -107,8 +107,8 @@ paths:
         embeddings selections, adding/removing traces, and modifying plot
         options or layout properties. If `append` is true and the window does
         not exist, a new window is created -- laid out with `layout_create`
-        when the request carries it, since an append itself sends an empty
-        `layout` by design.
+        and named with `opts_create` when the request carries them, since an
+        append itself sends an empty `layout` by design.
       requestBody:
         required: true
         content:
@@ -491,8 +491,9 @@ paths:
         Returns the experiments matching `query`, sorted and paged. The query is
         a small readable syntax of comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`,
         `contains`) combined with `AND`/`OR` and parentheses, for example
-        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Omitting `query`
-        matches every experiment.
+        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Quote a name that is
+        not a plain identifier, for example `"Train Loss" < 0.5`. Omitting
+        `query` matches every experiment.
 
 
         Comparison names are the experiment's built-in fields (`name`,
@@ -1682,6 +1683,16 @@ components:
             lets a client append and create in one call instead of asking
             `/win_exists` first. Ignored when the window already exists, and
             ignored when a non-empty `layout` is also present.
+        opts_create:
+          allOf:
+            - $ref: "#/components/schemas/WindowOptions"
+          description: >
+            Options to use only if this request has to create the window, as
+            `layout_create` is for the layout: defaults such as a pane title,
+            which must never rename a window that is already there. Keys in
+            `opts` win over them. When the window already exists, these keys
+            are dropped from `opts` as well, so a client can also send them in
+            `opts` for servers that don't read `opts_create`.
 
     GetWindowDataRequest:
       type: object
