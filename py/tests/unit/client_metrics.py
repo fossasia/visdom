@@ -325,6 +325,43 @@ def test_curve_legend_drops_labels_beyond_the_required_count():
     assert _curve_legend(["a", "b"], ["PR", "Baseline"], required=1) == ["a"]
 
 
+def test_curve_legend_accepts_ndarray_labels():
+    """NumPy arrays should be converted cleanly, including byte strings."""
+    assert _curve_legend(np.array(["a", "b"]), ["ROC", "Chance"]) == ["a", "b"]
+    assert _curve_legend(np.array([b"a", b"b"]), ["PR", "Baseline"]) == ["a", "b"]
+    assert _curve_legend(np.array(["a", "b", "c"]), ["ROC", "Chance"]) == ["a", "b"]
+
+
+@pytest.mark.parametrize("legend", [np.array([]), np.array(["only"])])
+def test_curve_legend_warns_when_ndarray_legend_is_too_short(legend):
+    """A too-short ndarray legend still warns and falls back to defaults."""
+    with pytest.warns(UserWarning, match="at least 2 elements"):
+        assert _curve_legend(legend, ["ROC", "Chance"]) == ["ROC", "Chance"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda viz, opts: viz.roc_curve(y_true=[0, 1], y_score=[0.1, 0.9], opts=opts),
+        lambda viz, opts: viz.pr_curve(y_true=[0, 1], y_score=[0.1, 0.9], opts=opts),
+        lambda viz, opts: viz.calibration_curve([0, 1], [0.1, 0.9], opts=opts),
+    ],
+    ids=["roc_curve", "pr_curve", "calibration_curve"],
+)
+def test_curve_methods_accept_ndarray_legend(capture_send, call):
+    """roc_curve, pr_curve and calibration_curve preserve ndarray legends."""
+    legend = np.array(["Custom", "Ref"])
+    opts = {"legend": legend}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sent = capture_send(lambda viz: call(viz, opts))
+
+    payload = sent["payload"]
+    assert payload["opts"]["legend"] == ["Custom", "Ref"]
+    assert [trace["name"] for trace in payload["data"]] == ["Custom", "Ref"]
+    assert opts["legend"] is legend
+
+
 @pytest.mark.parametrize(
     "y, x, expected",
     [
