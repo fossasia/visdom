@@ -175,6 +175,18 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             }
             if cmd == "save":
                 refused_data["prev_eid"] = msg.get("prev_eid")
+            elif cmd == "table_edit":
+                payload = msg.get("data")
+                if isinstance(payload, dict):
+                    for field in ("row", "col"):
+                        val = payload.get(field)
+                        if isinstance(val, int) and not isinstance(val, bool):
+                            refused_data[field] = val
+                        elif isinstance(val, str):
+                            try:
+                                refused_data[field] = int(val)
+                            except ValueError:
+                                pass
             elif cmd == "layout_item_update":
                 raw_eid = msg.get("eid")
                 raw_win = msg.get("win")

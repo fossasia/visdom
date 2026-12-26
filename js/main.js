@@ -950,8 +950,11 @@ const App = () => {
       layoutLists.set(envName, layoutList);
     }
     let currList = layoutLists.get(selection.envIDs[0]);
-    const restoreId = restoreLayoutIdRef.current;
+    const restore = restoreLayoutIdRef.current;
     restoreLayoutIdRef.current = null;
+    const currentEnvKey = selection.envIDs.join('\0');
+    const restoreId =
+      restore && restore.envKey === currentEnvKey ? restore.layoutID : null;
     let layoutID =
       restoreId && currList && currList.has(restoreId)
         ? restoreId
@@ -987,7 +990,10 @@ const App = () => {
     let envLayouts = new Map(layoutLists.get(selection.envIDs[0]) || []);
     envLayouts.set(layoutName, layoutMap);
     layoutLists.set(selection.envIDs[0], envLayouts);
-    pendingLayoutIdRef.current = selection.layoutID;
+    pendingLayoutIdRef.current = {
+      envKey: selection.envIDs.join('\0'),
+      layoutID: selection.layoutID,
+    };
     sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({
       ...prev,
@@ -1006,7 +1012,10 @@ const App = () => {
     let layoutKeys = Array.from(envLayouts.keys());
     envLayouts.delete(layoutName);
     layoutLists.set(selection.envIDs[0], envLayouts);
-    pendingLayoutIdRef.current = selection.layoutID;
+    pendingLayoutIdRef.current = {
+      envKey: selection.envIDs.join('\0'),
+      layoutID: selection.layoutID,
+    };
     sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({
       ...prev,
@@ -1312,7 +1321,7 @@ const App = () => {
 
   const onStorageRefused = (data) => {
     if (!data || typeof data !== 'object') return;
-    const { cmd, eid, win, item, prev_eid: prevEid } = data;
+    const { cmd, eid, win, op, row, col, item, prev_eid: prevEid } = data;
     const activeSelection = latestRef.current.selection;
 
     if (cmd === 'save') {
@@ -1431,11 +1440,34 @@ const App = () => {
       setStoreData((prev) => {
         const pane = prev.panes[win];
         if (!pane) return prev;
+        const nextPane = {
+          ...pane,
+          [resetField]: (pane[resetField] || 0) + 1,
+        };
+        if (cmd === 'table_edit') {
+          let cellKey = null;
+          if (op === 'edit_header' && typeof col === 'number') {
+            cellKey = `header:${col}`;
+          } else if (
+            op === 'edit_cell' &&
+            typeof row === 'number' &&
+            typeof col === 'number'
+          ) {
+            cellKey = `cell:${row}:${col}`;
+          }
+          if (cellKey) {
+            const prevKeys = pane._tableResetKeys || {};
+            nextPane._tableResetKeys = {
+              ...prevKeys,
+              [cellKey]: (prevKeys[cellKey] || 0) + 1,
+            };
+          }
+        }
         return {
           ...prev,
           panes: {
             ...prev.panes,
-            [win]: { ...pane, [resetField]: (pane[resetField] || 0) + 1 },
+            [win]: nextPane,
           },
         };
       });

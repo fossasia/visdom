@@ -247,7 +247,7 @@ var TablePane = function (props) {
                         propId={c}
                         updateValue={(_, value) => editHeader(c, value)}
                         blurStopPropagation={true}
-                        resetKey={props._tableResetKey}
+                        resetKey={props._tableResetKeys?.[`header:${c}`]}
                       />
                     ) : (
                       <span className="table-header-text">{formatCell(h)}</span>
@@ -312,7 +312,9 @@ var TablePane = function (props) {
                             propId={c}
                             updateValue={(_, value) => editCell(r, c, value)}
                             blurStopPropagation={true}
-                            resetKey={props._tableResetKey}
+                            resetKey={
+                              props._tableResetKeys?.[`cell:${r}:${c}`]
+                            }
                           />
                           {isFirst && (
                             <button

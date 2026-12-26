@@ -10,6 +10,16 @@
 const { test, expect } = require('@playwright/test');
 
 function buildRefusalFrames(msg, savedLayouts) {
+  const data = {
+    cmd: msg.cmd,
+    eid: msg.eid !== undefined ? msg.eid : null,
+    win: msg.win !== undefined ? msg.win : null,
+    op: msg.op !== undefined ? msg.op : null,
+  };
+  if (msg.cmd === 'table_edit' && msg.data && typeof msg.data === 'object') {
+    if ('row' in msg.data) data.row = msg.data.row;
+    if ('col' in msg.data) data.col = msg.data.col;
+  }
   const frames = [
     JSON.stringify({
       command: 'notification',
@@ -17,12 +27,7 @@ function buildRefusalFrames(msg, savedLayouts) {
     }),
     JSON.stringify({
       command: 'storage_refused',
-      data: {
-        cmd: msg.cmd,
-        eid: msg.eid !== undefined ? msg.eid : null,
-        win: msg.win !== undefined ? msg.win : null,
-        op: msg.op !== undefined ? msg.op : null,
-      },
+      data,
     }),
   ];
   if (msg.cmd === 'save_layouts' && savedLayouts !== null) {
@@ -337,6 +342,14 @@ test.describe('Storage refusal UI rollback', () => {
 
     await expect(page.getByText('out of storage').first()).toBeVisible();
     await expect(page.locator('#viewDropdown')).toContainText('current');
+    await page
+      .locator('.ReactModal__Overlay')
+      .click({ position: { x: 5, y: 5 } });
+    await expect(modal).toBeHidden();
+    await page.locator('#viewDropdown').click();
+    await expect(
+      page.locator('.dropdown-menu li', { hasText: 'unsaved-view' })
+    ).toHaveCount(0);
     expect(refused).toHaveLength(1);
   });
 });

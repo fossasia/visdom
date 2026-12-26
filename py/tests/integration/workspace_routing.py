@@ -652,14 +652,18 @@ def test_a_full_workspace_refuses_socket_data_writes(gated_app, inline_executor,
     ]
     assert told == ["out of storage"]
     refused = [json.loads(m)["data"] for m in sub.messages if "storage_refused" in m]
-    assert refused == [
-        {
-            "cmd": msg["cmd"],
-            "eid": msg.get("eid"),
-            "win": msg.get("win"),
-            "op": msg.get("op"),
-        }
-    ]
+    expected_refused = {
+        "cmd": msg["cmd"],
+        "eid": msg.get("eid"),
+        "win": msg.get("win"),
+        "op": msg.get("op"),
+    }
+    if msg["cmd"] == "table_edit" and isinstance(msg.get("data"), dict):
+        if "row" in msg["data"]:
+            expected_refused["row"] = msg["data"]["row"]
+        if "col" in msg["data"]:
+            expected_refused["col"] = msg["data"]["col"]
+    assert refused == [expected_refused]
     assert space.state["main"]["reload"] == {}
     assert space.state["main"]["jsons"]["w"]["comment"] == "orig"
     assert space.state["main"]["jsons"]["p"]["content"]["layout"]["title"] == "old"
