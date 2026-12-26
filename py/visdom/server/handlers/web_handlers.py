@@ -2591,9 +2591,9 @@ class AlertsHandler(BaseHandler):
       unnamed environment is ``main``, as it is everywhere else; there is no
       read of every environment's rules, because a rule is something you set
       on the run you are watching rather than something you browse.
-    * ``"set"`` -- define one rule, given as the ``alert`` object. A repeat of
-      the same metric and condition replaces that rule rather than adding a
-      second one.
+    * ``"set"`` -- define one rule, given as the ``alert`` object. A rule from
+      ``"get"`` can be sent back as it is. A repeat of the same metric and
+      condition replaces that rule rather than adding a second one.
     * ``"clear"`` -- drop the rules watching ``metric``, or only the one whose
       ``condition`` is named.
 
@@ -2695,6 +2695,7 @@ class AlertsHandler(BaseHandler):
                 alert_rules.build_alert(
                     key=spec.get("metric"),
                     condition=spec.get("condition"),
+                    threshold=spec.get("threshold"),
                     for_steps=spec.get("for_steps"),
                     patience=spec.get("patience"),
                     goal=spec.get("goal"),

@@ -905,7 +905,15 @@ paths:
                         leading zeros, or with digit separators, past the
                         interpreter's conversion limit -- is refused rather
                         than rounded onto the float path. `>=` and `<=` are
-                        not accepted.
+                        not accepted. The number can also be sent as
+                        `threshold` beside a bare `">"`, `"<"` or `"=="`.
+                    threshold:
+                      type: [number, "null"]
+                      description: >
+                        The number to compare against, when `condition` is a
+                        bare operator. It must match when `condition` carries
+                        the number too, and is refused for `nan` and
+                        `stalled`.
                     for_steps:
                       type: integer
                       minimum: 1
@@ -1752,26 +1760,19 @@ components:
         fold state that decides. Both alert operations answer with the whole
         of an environment's list.
 
-        This is the stored shape and not the `alert` object a `set` request
-        carries: the watched metric is `key` here and `metric` there, and
-        `condition` here is the bare operator with its operand split out into
-        `threshold`. Sending one of these objects straight back as `alert` is
-        refused for both reasons. To re-state a rule that was read from here,
-        send `metric` as its `key` and `condition` as `"<condition>
-        <threshold>"` -- just `condition` for `nan` and `stalled`, which have
-        no operand -- together with whichever of `for_steps`, `patience`,
-        `goal`, `action` and `message` are to be kept. The fold state is not
-        sent and could not be: re-stating a rule starts it over.
+        One of these objects can be sent straight back as the `alert` of a
+        `set` request. The fold state and `created_at` are ignored there:
+        re-stating a rule starts it over.
 
         An integer `threshold` keeps every digit it was set with, which can be
         more than a JSON decoder that reads every number as a double can hold:
         JavaScript's `JSON.parse` reads `9007199254740993` as
-        `9007199254740992`, and a condition re-stated from that would silently
+        `9007199254740992`, and a rule re-stated from that would silently
         watch the neighbouring integer. Re-state such a threshold from the
         condition string it was originally set with, or decode the reply with
         a JSON decoder that preserves integers exactly.
       properties:
-        key:
+        metric:
           type: string
           description: >-
             The metric watched, exactly as the rule was set with it. Matched

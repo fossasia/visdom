@@ -254,7 +254,7 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
 
                 self.assertEqual(response.code, 200)
                 self.assertEqual(
-                    [rule["key"] for rule in json.loads(response.body)], [key]
+                    [rule["metric"] for rule in json.loads(response.body)], [key]
                 )
 
     def test_an_unreadable_alert_body_is_not_taken_for_a_read(self):
@@ -303,7 +303,7 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         )
 
         self.assertEqual(read.code, 200)
-        self.assertEqual([rule["key"] for rule in json.loads(read.body)], [key])
+        self.assertEqual([rule["metric"] for rule in json.loads(read.body)], [key])
         self.assertEqual(cleared.code, 200)
         self.assertEqual(json.loads(cleared.body), [])
 
