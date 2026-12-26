@@ -32,8 +32,9 @@ var ImagePane = function (props) {
 
   // A stored image_history pane may omit `selected`, point past the end of
   // a truncated history, or hold no frames at all. Clamp the index into
-  // range (defaulting to the first frame) so rendering never indexes
-  // outside the history, mirroring PlotPane.
+  // range (defaulting to the last frame, matching the server's
+  // selection after an append) so rendering never indexes outside
+  // the history.
   const historyContent =
     type === 'image_history' && Array.isArray(content) ? content : null;
   const clampSelected = (index) => {
@@ -41,10 +42,12 @@ var ImagePane = function (props) {
     // Only numbers and numeric strings are valid selections. Converting
     // anything else with Number() can throw (Symbol, throwing valueOf)
     // or silently coerce (true -> 1, [1] -> 1), so fall back to the
-    // first frame instead.
-    if (typeof index !== 'number' && typeof index !== 'string') return 0;
+    // last frame instead.
+    if (typeof index !== 'number' && typeof index !== 'string') {
+      return historyContent.length - 1;
+    }
     const parsed = Number(index);
-    if (!Number.isFinite(parsed)) return 0;
+    if (!Number.isFinite(parsed)) return historyContent.length - 1;
     return Math.min(Math.max(Math.trunc(parsed), 0), historyContent.length - 1);
   };
 

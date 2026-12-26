@@ -327,7 +327,7 @@ test.describe('Image Pane', () => {
       ...extra,
     });
     const panes = [
-      // No `selected` at all: defaults to the first frame.
+      // No `selected` at all: defaults to the last frame.
       pane('missing-selected', 'Missing selected', [
         frame('Missing frame 0'),
         frame('Missing frame 1'),
@@ -339,7 +339,7 @@ test.describe('Image Pane', () => {
         [frame('Clamped frame 0'), frame('Clamped frame 1')],
         { selected: 99 }
       ),
-      // Malformed `selected` values: default to the first frame instead
+      // Malformed `selected` values: default to the last frame instead
       // of throwing or coercing (true -> 1, [1] -> 1).
       pane(
         'object-selected',
@@ -380,13 +380,13 @@ test.describe('Image Pane', () => {
 
       await page.goto(`/env/${env}`);
 
-      // All six panes render; malformed selections show the first frame.
+      // All six panes render; malformed selections show the last frame.
       await expect(page.locator(WIN_SEL)).toHaveCount(6);
-      await expect(page.getByText('Missing frame 0')).toBeVisible();
+      await expect(page.getByText('Missing frame 1')).toBeVisible();
       await expect(page.getByText('Clamped frame 1')).toBeVisible();
-      await expect(page.getByText('Object frame 0')).toBeVisible();
-      await expect(page.getByText('Array frame 0')).toBeVisible();
-      await expect(page.getByText('Boolean frame 0')).toBeVisible();
+      await expect(page.getByText('Object frame 1')).toBeVisible();
+      await expect(page.getByText('Array frame 1')).toBeVisible();
+      await expect(page.getByText('Boolean frame 1')).toBeVisible();
       await expect(page.locator(`${WIN_SEL} img.content-image`)).toHaveCount(6);
 
       // Sliders only for the five non-empty histories, clamped in range.
@@ -395,7 +395,7 @@ test.describe('Image Pane', () => {
       const sliderValues = await sliders.evaluateAll((inputs) =>
         inputs.map((input) => input.value).sort()
       );
-      expect(sliderValues).toEqual(['0', '0', '0', '0', '1']);
+      expect(sliderValues).toEqual(['1', '1', '1', '1', '1']);
 
       expect(pageErrors).toEqual([]);
     } finally {
