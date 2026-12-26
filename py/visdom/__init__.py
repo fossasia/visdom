@@ -1237,6 +1237,8 @@ def _curve_legend(legend, default_legend, required=None):
     ``default_legend``), falling back to the defaults if too few are given."""
     if required is None:
         required = len(default_legend)
+    if isndarray(legend):
+        legend = _label_list(legend)
     if not isinstance(legend, (tuple, list)) or len(legend) < required:
         if legend is not None:
             warnings.warn(
@@ -1255,13 +1257,14 @@ def _curve_legend(legend, default_legend, required=None):
 def _column_legend_opts(opts):
     """Return ``opts`` with an ndarray ``legend`` converted to a list.
 
-    ``bar``, ``boxplot`` and ``violin`` name one series per column from
-    ``opts.legend``. An ndarray there cannot be tested for truth and is not
-    JSON serializable, so it is replaced by its ``tolist()`` in a copy of
-    ``opts``; the caller's dict is left as it was. Byte-string labels, as in
-    ``np.array([b"a", b"b"])``, are decoded to text since JSON has no bytes.
-    NumPy scalars that ``tolist()`` keeps, such as ``longdouble`` entries of
-    an object array, are turned into plain Python values.
+    Plot methods such as ``scatter``, ``line``, ``bar``, ``boxplot`` and
+    ``violin`` read trace names from ``opts.legend``. An ndarray there cannot
+    be tested for truth and is not JSON serializable, so it is replaced by a
+    flat list in a copy of ``opts``; the caller's dict is left as it was.
+    Byte-string labels, as in ``np.array([b"a", b"b"])``, are decoded to text
+    since JSON has no bytes. NumPy scalars that ``tolist()`` keeps, such as
+    ``longdouble`` entries of an object array, are turned into plain Python
+    values.
     """
     if opts is None:
         return {}
@@ -4001,6 +4004,9 @@ class Visdom(object):
             opts["legend"] = legend
         else:
             legend = opts["legend"]
+            if isndarray(legend):
+                legend = _label_list(legend)
+                opts["legend"] = legend
             assert isinstance(legend, (tuple, list)), "legend should be a list or tuple"
             if update is None:
                 assert len(legend) >= len(
@@ -4077,7 +4083,7 @@ class Visdom(object):
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
         - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
-        - `opts.legend`           : `list` or `tuple` containing legend names
+        - `opts.legend`           : `list`, `tuple` or `ndarray` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
         - `opts.aspectratio`      : `{'x', 'y', 'z'}` scale dict, applied when
@@ -4149,10 +4155,12 @@ class Visdom(object):
         assert X.shape[1] == 2 or X.shape[1] == 3, "X should have 2 or 3 cols"
         assert X.shape[0] > 0, "X should have at least one point"
 
+        opts = dict(_column_legend_opts(opts))
+
         if Y is not None:
             Y = np.ravel(Y)
             assert X.shape[0] == Y.shape[0], "sizes of X and Y should match"
-            legend = opts.get("legend") if opts else None
+            legend = opts.get("legend")
             max_label = len(legend) if isinstance(legend, (list, tuple)) else None
             Y, label_values, K = _normalize_labels(Y, max_label=max_label)
             labels = np.unique(Y)
@@ -4167,7 +4175,6 @@ class Visdom(object):
 
         is3d = X.shape[1] == 3
 
-        opts = {} if opts is None else dict(opts)
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
         else:
@@ -4426,7 +4433,7 @@ class Visdom(object):
         - `opts.markersize`  : marker size (`number` or `np.array`; default = `'10'`)
         - `opts.linecolor`   : line colors (`np.array`; default = None)
         - `opts.dash`        : line dash type (`np.array`; default = None)
-        - `opts.legend`      : `list` or `tuple` containing legend names
+        - `opts.legend`      : `list`, `tuple` or `ndarray` containing legend names
         - `opts.aspectmode`  : 3D axis scaling: `'auto'`, `'cube'`, `'data'` or
                                `'manual'` (`string`; default = `'auto'`)
         - `opts.aspectratio` : `{'x', 'y', 'z'}` scale dict for `'manual'` mode
@@ -4545,7 +4552,7 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.title`      : plot title (`string`; default includes ROC-AUC)
-        - `opts.legend`     : two legend labels for curve and baseline (`list`)
+        - `opts.legend`     : two legend labels for curve and baseline (`list`, `tuple`, or `ndarray`)
         - `opts.xlabel`     : x-axis label (`string`; default = `False Positive Rate`)
         - `opts.ylabel`     : y-axis label (`string`; default = `True Positive Rate`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
@@ -4638,7 +4645,7 @@ class Visdom(object):
 
         - `opts.title`      : plot title (`string`; default includes PR-AUC)
         - `opts.legend`     : two legend labels for curve and baseline
-          (`list`); only one label is needed when no baseline is drawn
+          (`list`, `tuple`, or `ndarray`); only one label is needed when no baseline is drawn
         - `opts.xlabel`     : x-axis label (`string`; default = `Recall`)
         - `opts.ylabel`     : y-axis label (`string`; default = `Precision`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
@@ -4758,7 +4765,7 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.title`      : plot title (`string`; default includes ECE)
-        - `opts.legend`     : two legend labels for curve and diagonal (`list`)
+        - `opts.legend`     : two legend labels for curve and diagonal (`list`, `tuple`, or `ndarray`)
         - `opts.xlabel`     : x-axis label (`string`; default = `Mean predicted probability`)
         - `opts.ylabel`     : y-axis label (`string`; default = `Fraction of positives`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
@@ -5587,7 +5594,7 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
-        - `opts.legend`  : `list` containing legend names
+        - `opts.legend`  : `list`, `tuple` or `ndarray` containing legend names
         """
 
         X = np.atleast_1d(np.squeeze(np.asarray(X)))
