@@ -113,6 +113,11 @@ class TestUploadEnvNaming(UploadTestCase):
         _, body = self.upload_json("resnet.txt", self.exported_env())
         self.assertEqual(len(self._uid(body["eid"], "uploaded_")), 8)
 
+    def test_a_colon_in_the_filename_becomes_an_underscore(self):
+        _, body = self.upload_json("a:b.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
+        self.assertNotIn(":", body["eid"])
+
     def test_an_export_named_main_does_not_become_main(self):
         """``main`` is the server's own env; an upload must never land on it."""
         _, body = self.upload_json("main.json", self.exported_env())
@@ -126,6 +131,12 @@ class TestUploadEnvNaming(UploadTestCase):
     def test_separators_in_the_name_are_escaped(self):
         _, body = self.upload_json("a\\b.json", self.exported_env())
         self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
+        self.assertNotIn("\\", body["eid"])
+
+    def test_a_windows_path_keeps_every_segment(self):
+        _, body = self.upload_json("C:\\foo\\bar.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_C__foo_bar_"))
+        self.assertNotIn(":", body["eid"])
         self.assertNotIn("\\", body["eid"])
 
     def test_two_uploads_of_one_file_do_not_overwrite_each_other(self):
