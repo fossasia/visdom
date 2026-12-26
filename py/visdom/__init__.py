@@ -5594,24 +5594,7 @@ class Visdom(object):
 
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
         - `opts.legend`  : `list` containing legend names
-        - `opts.multi_series`: treat row-vector `X` (shape `1xM`) as `M` separate series (`bool`; default = `False`, automatically enabled when a single-timestamp `Y` is provided)
         """
-
-        opts = {} if opts is None else opts.copy()
-        opts["mode"] = "lines"
-        _title2str(opts)
-        _assert_opts(opts)
-
-        if opts.get("legend") is not None:
-            assert isinstance(
-                opts.get("legend"), (list, tuple)
-            ), "legend should be a list or tuple"
-
-        multi_series_val = opts.pop("multi_series", None)
-        if multi_series_val is not None:
-            assert isinstance(
-                multi_series_val, (bool, np.bool_)
-            ), "multi_series should be a boolean"
 
         X = np.asarray(X)
         if X.ndim > 2:
@@ -5621,19 +5604,14 @@ class Visdom(object):
         ), "X should be one or two-dimensional"
         assert X.size > 0, "X should have at least one point"
 
-        # Determine multi-series handling for row-vector X inputs (e.g. shape (1, M) with M > 1):
-        # 1. If explicitly specified via opts.multi_series, honor that boolean.
-        # 2. Otherwise (default), treat as multi-series when Y provides a single timestamp.
-        # 3. Otherwise, preserve legacy behavior and treat as a 1D sequence of M points.
+        # A (1, M) row matrix (M > 1) with a single-value Y specifies one
+        # timestamp across M series (#2051). Otherwise preserve legacy behavior
+        # and treat it as a 1D sequence of M points.
         is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
-        if multi_series_val is not None:
-            multi_series = bool(multi_series_val)
-        elif is_row_matrix:
-            multi_series = Y is not None and np.asarray(Y).size == 1
-        else:
-            multi_series = False
-
-        if is_row_matrix and not multi_series:
+        single_ts_multi_series = (
+            is_row_matrix and Y is not None and np.asarray(Y).size == 1
+        )
+        if is_row_matrix and not single_ts_multi_series:
             X = np.squeeze(X)
 
         is_1d_x = X.ndim <= 1
@@ -5641,10 +5619,7 @@ class Visdom(object):
             X = np.atleast_1d(X)[:, None]
 
         if Y is None:
-            if multi_series and X.shape[0] == 1:
-                Y = np.ones((1, X.shape[1]))
-            else:
-                Y = np.arange(1, X.shape[0] + 1)[:, None]
+            Y = np.arange(1, X.shape[0] + 1)[:, None]
         else:
             Y = np.asarray(Y)
             if Y.ndim > 2:
@@ -5653,15 +5628,8 @@ class Visdom(object):
                 Y.ndim == 0 or Y.ndim == 1 or Y.ndim == 2
             ), "Y should be one or two-dimensional"
 
-            if multi_series and X.shape[0] == 1:
-                if Y.size == 1:
-                    Y = np.atleast_2d(Y)
-                elif Y.shape in (
-                    (X.shape[1],),
-                    (1, X.shape[1]),
-                    (X.shape[1], 1),
-                ):
-                    Y = Y.reshape((1, X.shape[1]))
+            if single_ts_multi_series:
+                Y = np.atleast_2d(Y)
             else:
                 if (
                     Y.ndim == 2
@@ -5688,6 +5656,11 @@ class Visdom(object):
         data = np.column_stack((Y.flatten(), X.flatten()))
         labels = np.arange(1, X.shape[1] + 1)[None, :]
         labels = np.tile(labels, (X.shape[0], 1)).flatten()
+
+        opts = {} if opts is None else dict(opts)
+        opts["mode"] = "lines"
+        _title2str(opts)
+        _assert_opts(opts)
 
         return self.scatter(X=data, Y=labels, opts=opts, win=win, env=env)
 

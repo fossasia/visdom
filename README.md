@@ -1316,7 +1316,6 @@ The following `opts` are supported:
 
 - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
 - `opts.legend`  : `table` containing legend names
-- `opts.multi_series`: treat row-vector `X` (shape `1xM`) as `M` separate series (`bool`; default = `False`, automatically enabled when a single-timestamp `Y` is provided)
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 
 #### vis.heatmap

@@ -261,31 +261,7 @@ def test_stem_is_sent_as_a_line_mode_scatter(capture_send):
 
 
 def test_stem_handles_single_timestamp_multi_series_matrix(capture_send):
-    """A (1, M) matrix with opts.multi_series=True specifies 1 timestamp across M series."""
-    caller_opts = {"multi_series": True}
-    sent = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            Y=np.array([100.0]),
-            opts=caller_opts,
-        )
-    )
-    assert caller_opts == {"multi_series": True}
-    assert "multi_series" not in sent["payload"]["opts"]
-    assert len(sent["payload"]["data"]) == 2
-    traces = sent["payload"]["data"]
-    assert traces[0]["name"] == "1"
-    assert traces[1]["name"] == "2"
-    assert segments(traces[0]["x"]) == [[100.0, 100.0]]
-    assert segments(traces[1]["x"]) == [[100.0, 100.0]]
-    assert segments(traces[0]["y"]) == [[0.0, 10.0]]
-    assert segments(traces[1]["y"]) == [[0.0, 20.0]]
-
-
-def test_stem_handles_single_timestamp_multi_series_matrix_default_without_opt(
-    capture_send,
-):
-    """A (1, M) matrix with timestamps in Y defaults to 1 timestamp across M series (#2051 reproducer)."""
+    """A (1, M) matrix with a single-value Y plots M series at that timestamp (#2051)."""
     sent = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
@@ -304,92 +280,30 @@ def test_stem_handles_single_timestamp_multi_series_matrix_default_without_opt(
 
 
 def test_stem_does_not_infer_multi_series_from_legend_length(capture_send):
-    """Legend length alone preserves legacy single-series behavior without opts.multi_series."""
-    sent_default = capture_send(
+    """Legend length alone preserves legacy single-series behavior for row-vector X."""
+    sent = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
             opts={"legend": ["Alpha", "Beta"]},
         )
     )
-    assert len(sent_default["payload"]["data"]) == 1
-    assert sent_default["payload"]["data"][0]["name"] == "Alpha"
-    assert segments(trace(sent_default)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
-
-    sent_explicit = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            opts={"legend": ["Alpha", "Beta"], "multi_series": True},
-        )
-    )
-    assert len(sent_explicit["payload"]["data"]) == 2
-    traces = sent_explicit["payload"]["data"]
-    assert traces[0]["name"] == "Alpha"
-    assert traces[1]["name"] == "Beta"
-    assert segments(traces[0]["y"]) == [[0.0, 10.0]]
-    assert segments(traces[1]["y"]) == [[0.0, 20.0]]
-
-
-def test_stem_handles_numpy_bool_multi_series_opt(capture_send):
-    """NumPy boolean scalars (np.bool_ / np.bool) are accepted for multi_series."""
-    sent_true = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            Y=np.array([100.0]),
-            opts={"multi_series": np.bool_(True)},
-        )
-    )
-    assert len(sent_true["payload"]["data"]) == 2
-    assert "multi_series" not in sent_true["payload"]["opts"]
-
-    sent_false = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            opts={"multi_series": np.bool_(False)},
-        )
-    )
-    assert len(sent_false["payload"]["data"]) == 1
-
-
-@pytest.mark.parametrize(
-    "y",
-    [
-        np.array([1.0, 2.0, 3.0, 4.0]),
-        np.array([[1.0, 2.0, 3.0, 4.0]]),
-        np.array([[1.0], [2.0], [3.0], [4.0]]),
-    ],
-)
-def test_stem_multi_series_reshapes_matching_1d_and_vector_y(capture_send, y):
-    sent = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0, 30.0, 40.0]]),
-            Y=y,
-            opts={"multi_series": True},
-        )
-    )
-    traces = sent["payload"]["data"]
-    assert len(traces) == 4
-    assert [segments(t["x"]) for t in traces] == [
-        [[1.0, 1.0]],
-        [[2.0, 2.0]],
-        [[3.0, 3.0]],
-        [[4.0, 4.0]],
-    ]
+    assert len(sent["payload"]["data"]) == 1
+    assert sent["payload"]["data"][0]["name"] == "Alpha"
+    assert segments(trace(sent)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
 
 
 def test_stem_does_not_mutate_caller_opts(capture_send):
     opts = {"title": "Custom Stem Plot"}
     capture_send(lambda v: v.stem(X=np.array([1.0, 2.0]), opts=opts))
-    assert "mode" not in opts
+    assert opts == {"title": "Custom Stem Plot"}
 
 
 def test_stem_handles_single_row_2d_y_input(capture_send):
-    """Single-row 2D Y input (1, 1) and (1, M) correctly supply timestamps without shape errors."""
-    # (1, 1) single-row 2D timestamp array shared across all series when opted into multi_series
+    """Single-value 2D Y (1, 1) plots M series; (1, M) preserves 1D point sequence."""
     sent1 = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
             Y=np.array([[100.0]]),
-            opts={"multi_series": True},
         )
     )
     assert len(sent1["payload"]["data"]) == 2
@@ -398,7 +312,6 @@ def test_stem_handles_single_row_2d_y_input(capture_send):
     assert segments(sent1["payload"]["data"][0]["y"]) == [[0.0, 10.0]]
     assert segments(sent1["payload"]["data"][1]["y"]) == [[0.0, 20.0]]
 
-    # (1, M) single-row 2D timestamp array without multi_series preserves legacy 1D point sequence
     sent2 = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
@@ -409,64 +322,19 @@ def test_stem_handles_single_row_2d_y_input(capture_send):
     assert segments(trace(sent2)["x"]) == [[100.0, 100.0], [200.0, 200.0]]
     assert segments(trace(sent2)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
 
-    # (1, M) single-row 2D timestamp array matching M series with multi_series opted in
-    sent3 = capture_send(
+    # 0D scalar Y with (1, M) X also plots M series at that timestamp
+    sent_scalar = capture_send(
         lambda v: v.stem(
             X=np.array([[10.0, 20.0]]),
-            Y=np.array([[100.0, 200.0]]),
-            opts={"legend": ["Series A", "Series B"], "multi_series": True},
+            Y=100.0,
+            opts={"legend": ("Series A", "Series B")},
         )
     )
-    assert len(sent3["payload"]["data"]) == 2
-    assert sent3["payload"]["data"][0]["name"] == "Series A"
-    assert sent3["payload"]["data"][1]["name"] == "Series B"
-    assert segments(sent3["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
-    assert segments(sent3["payload"]["data"][1]["x"]) == [[200.0, 200.0]]
-    assert segments(sent3["payload"]["data"][0]["y"]) == [[0.0, 10.0]]
-    assert segments(sent3["payload"]["data"][1]["y"]) == [[0.0, 20.0]]
-
-    # 1D Y timestamp array matching M series with multi_series opted in
-    sent4 = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            Y=np.array([100.0, 200.0]),
-            opts={"legend": ["Series A", "Series B"], "multi_series": True},
-        )
-    )
-    assert len(sent4["payload"]["data"]) == 2
-    assert sent4["payload"]["data"][0]["name"] == "Series A"
-    assert sent4["payload"]["data"][1]["name"] == "Series B"
-    assert segments(sent4["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
-    assert segments(sent4["payload"]["data"][1]["x"]) == [[200.0, 200.0]]
-    assert segments(sent4["payload"]["data"][0]["y"]) == [[0.0, 10.0]]
-    assert segments(sent4["payload"]["data"][1]["y"]) == [[0.0, 20.0]]
-
-    # Column-vector Y (M, 1) matching M series with multi_series opted in
-    sent5 = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            Y=np.array([[100.0], [200.0]]),
-            opts={"legend": ["Series A", "Series B"], "multi_series": True},
-        )
-    )
-    assert len(sent5["payload"]["data"]) == 2
-    assert sent5["payload"]["data"][0]["name"] == "Series A"
-    assert sent5["payload"]["data"][1]["name"] == "Series B"
-    assert segments(sent5["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
-    assert segments(sent5["payload"]["data"][1]["x"]) == [[200.0, 200.0]]
-    assert segments(sent5["payload"]["data"][0]["y"]) == [[0.0, 10.0]]
-    assert segments(sent5["payload"]["data"][1]["y"]) == [[0.0, 20.0]]
-
-    # Tuple legend is supported with multi_series
-    sent_tuple = capture_send(
-        lambda v: v.stem(
-            X=np.array([[10.0, 20.0]]),
-            opts={"legend": ("Series A", "Series B"), "multi_series": True},
-        )
-    )
-    assert len(sent_tuple["payload"]["data"]) == 2
-    assert sent_tuple["payload"]["data"][0]["name"] == "Series A"
-    assert sent_tuple["payload"]["data"][1]["name"] == "Series B"
+    assert len(sent_scalar["payload"]["data"]) == 2
+    assert sent_scalar["payload"]["data"][0]["name"] == "Series A"
+    assert sent_scalar["payload"]["data"][1]["name"] == "Series B"
+    assert segments(sent_scalar["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
+    assert segments(sent_scalar["payload"]["data"][1]["x"]) == [[100.0, 100.0]]
 
 
 def test_stem_handles_row_vector_x_inputs(capture_send):
@@ -573,22 +441,14 @@ def test_stem_squeezes_multidimensional_inputs_with_singleton_dims(capture_send)
         ),
         (
             dict(X=np.ones((2, 2)), opts=dict(legend="string_legend")),
-            "legend should be a list or tuple",
+            "opts.legend must be a list or tuple",
         ),
         (
             dict(X=np.ones((2, 2)), opts=dict(legend=123)),
-            "legend should be a list or tuple",
+            "opts.legend must be a list or tuple",
         ),
         (
-            dict(X=np.ones((2, 2)), opts=dict(multi_series="invalid")),
-            "multi_series should be a boolean",
-        ),
-        (
-            dict(X=np.ones((2, 2)), opts=dict(multi_series=np.int64(1))),
-            "multi_series should be a boolean",
-        ),
-        (
-            dict(X=np.ones((1, 4)), Y=np.ones((2, 2)), opts=dict(multi_series=True)),
+            dict(X=np.ones((1, 4)), Y=np.ones((2, 2))),
             "number of rows in X and Y must match",
         ),
         (
