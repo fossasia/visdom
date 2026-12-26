@@ -25,7 +25,32 @@ const MIN_ROW_HEIGHT = 18;
 // `false` cell would show up blank. Spell it out the way the editable
 // input and the CSV export already do.
 const formatCell = (value) =>
-  typeof value === 'boolean' ? String(value) : value;
+  value === null
+    ? 'null'
+    : typeof value === 'boolean'
+    ? String(value)
+    : value;
+
+const SCALAR_TEXT =
+  /^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$/;
+
+const formatEditableCell = (value) => {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean' || typeof value === 'number') {
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (
+      SCALAR_TEXT.test(trimmed) ||
+      (value.startsWith("'") &&
+        (value.startsWith("''") || SCALAR_TEXT.test(value.slice(1).trim())))
+    ) {
+      return `'${value}`;
+    }
+  }
+  return value ?? '';
+};
 
 // A cell starting with one of these is read as a formula by spreadsheets,
 // so the CSV export prefixes it with a quote. A plain number such as -0.5
@@ -80,8 +105,10 @@ var TablePane = function (props) {
   // private events
   // --------------
 
-  const editCell = (r, c, value) =>
+  const editCell = (r, c, value, previousDisplay) => {
+    if (value === previousDisplay) return;
     sendTableEdit(envID, id, 'edit_cell', { row: r, col: c, value });
+  };
   const editHeader = (c, value) =>
     sendTableEdit(envID, id, 'edit_header', { col: c, value });
   const addRow = () =>
@@ -297,6 +324,7 @@ var TablePane = function (props) {
                         </td>
                       );
                     }
+                    const editableValue = formatEditableCell(cell);
                     return (
                       <td
                         key={c}
@@ -307,9 +335,11 @@ var TablePane = function (props) {
                         <div className="table-cell-inner">
                           <PropertyItem
                             type="text"
-                            value={cell}
+                            value={editableValue}
                             propId={c}
-                            updateValue={(_, value) => editCell(r, c, value)}
+                            updateValue={(_, value) =>
+                              editCell(r, c, value, editableValue)
+                            }
                             blurStopPropagation={true}
                           />
                           {isFirst && (

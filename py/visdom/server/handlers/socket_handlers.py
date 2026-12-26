@@ -24,7 +24,12 @@ import tornado.ioloop
 import tornado.escape
 from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandler
 from visdom.server.workspace_manager import WorkspaceAuthError
-from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
+from visdom.utils.shared_utils import (
+    get_new_window_id,
+    get_rand_id,
+    NanSafeEncoder,
+    parse_table_cell_value,
+)
 from visdom.utils.server_utils import (
     check_auth,
     broadcast_envs,
@@ -558,7 +563,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
             if op == "edit_cell":
                 r, c = _as_int(payload.get("row")), _as_int(payload.get("col"))
-                value = payload.get("value")
+                value = parse_table_cell_value(payload.get("value"))
                 if (
                     r is None
                     or c is None

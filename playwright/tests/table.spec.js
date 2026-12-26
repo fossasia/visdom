@@ -58,4 +58,60 @@ test.describe('Table Pane', () => {
       ].join('\n')
     );
   });
+
+  test('editing cells preserves scalar types and escaped strings across reload', async ({
+    page,
+    request,
+  }) => {
+    const eid = `table_types_${Date.now()}`;
+    await page.goto(`/env/${eid}`);
+    await expect(page.locator('text=online').first()).toBeVisible();
+
+    const createRes = await request.post('/events', {
+      data: {
+        eid,
+        win: 't_types',
+        data: [
+          {
+            type: 'table',
+            content: {
+              headers: ['A', 'B', 'C', 'D', 'E', 'F', 'G'],
+              rows: [['x', 'x', 'x', 'x', 'x', 'x', 'x']],
+            },
+          },
+        ],
+        opts: { editable: true },
+      },
+    });
+    expect(createRes.ok()).toBe(true);
+
+    const inputs = page.locator('.layout .react-grid-item tbody input[type="text"]');
+    await expect(inputs).toHaveCount(7);
+
+    const values = ['42', '3.5', 'true', 'false', 'null', "'42", '007'];
+    for (let i = 0; i < values.length; i += 1) {
+      await inputs.nth(i).fill(values[i]);
+      await inputs.nth(i).press('Enter');
+    }
+
+    await expect
+      .poll(async () => {
+        const stateRes = await request.post('/env_state', {
+          data: { eid },
+        });
+        const body = await stateRes.json();
+        return body?.env?.jsons?.t_types?.content?.rows?.[0];
+      })
+      .toEqual([42, 3.5, true, false, null, '42', '007']);
+
+    await page.reload();
+    await expect(inputs).toHaveCount(7);
+    await expect(inputs.nth(0)).toHaveValue('42');
+    await expect(inputs.nth(1)).toHaveValue('3.5');
+    await expect(inputs.nth(2)).toHaveValue('true');
+    await expect(inputs.nth(3)).toHaveValue('false');
+    await expect(inputs.nth(4)).toHaveValue('null');
+    await expect(inputs.nth(5)).toHaveValue("'42");
+    await expect(inputs.nth(6)).toHaveValue('007');
+  });
 });

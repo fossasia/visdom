@@ -17,6 +17,7 @@ import importlib
 import json
 import math
 import numbers
+import re
 import threading
 import uuid
 import warnings
@@ -243,6 +244,58 @@ def _table_cell_to_native(cell):
     if cell is None or isinstance(cell, (str, int, float, bool)):
         return cell
     return str(cell)
+
+
+_TABLE_NUMBER_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
+
+
+def _parse_unquoted_table_scalar(text):
+    """Parse a trimmed string into int, float, bool, or None if it is a scalar."""
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    if text == "null":
+        return None
+    if _TABLE_NUMBER_RE.match(text):
+        if "." in text or "e" in text.lower():
+            num = float(text)
+            return num if math.isfinite(num) else text
+        return int(text)
+    return text
+
+
+def parse_table_cell_value(value):
+    """Convert an edited table cell value into a JSON-native scalar or string.
+
+    - ``None``, ``bool``, ``int``, and finite ``float`` values pass through.
+    - A string starting with ``'`` followed by a scalar literal or another ``'``
+      strips one leading ``'`` and returns the remainder as a literal string.
+    - Otherwise, trimmed ``true``, ``false``, ``null``, and JSON-format numbers
+      (without leading zeros like ``007``) convert to ``bool``, ``None``,
+      ``int``, or ``float``; ordinary text, quoted text, empty strings, and
+      leading-zero identifiers remain strings.
+    """
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if not isinstance(value, str):
+        return _table_cell_to_native(value)
+
+    if value.startswith("'"):
+        rest = value[1:]
+        if rest.startswith("'") or (
+            _parse_unquoted_table_scalar(rest.strip()) != rest.strip()
+        ):
+            return rest
+        return value
+
+    stripped = value.strip()
+    if not stripped:
+        return value
+    parsed = _parse_unquoted_table_scalar(stripped)
+    return value if parsed == stripped and isinstance(parsed, str) else parsed
 
 
 def _normalize_table_data(data, headers):

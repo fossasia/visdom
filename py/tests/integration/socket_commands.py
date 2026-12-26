@@ -1033,6 +1033,79 @@ def test_table_edit_marks_the_environment_dirty(app):
     assert app.dirty_envs["expt"] == 1
 
 
+def test_table_edit_preserves_cell_types_and_persists_across_reload(app, tmp_path):
+    from visdom.data_model.json_store import JSONStore
+    from visdom.utils.server_utils import snapshot_env
+
+    store = JSONStore(str(tmp_path))
+    edits = [
+        ("42", 42, int),
+        ("3.5", 3.5, float),
+        ("true", True, bool),
+        ("false", False, bool),
+        ("null", None, type(None)),
+        ("'42", "42", str),
+        ("007", "007", str),
+        ('"hello"', '"hello"', str),
+        ("", "", str),
+        ("hello", "hello", str),
+    ]
+
+    def _open_polling(application):
+        ws = open_sub(application)
+        return socket_handlers._spawn_socket(
+            socket_handlers.SocketWrapper,
+            application.server_state,
+            ws.request,
+            application,
+        )
+
+    rows_by_transport = {}
+    for transport_name, open_client in (("ws", open_sub), ("polling", _open_polling)):
+        eid = f"table_{transport_name}"
+        app.state[eid] = {
+            "jsons": {
+                "win_0": pane(
+                    ptype="table",
+                    content={
+                        "headers": [f"c{i}" for i in range(len(edits))],
+                        "rows": [["" for _ in edits]],
+                    },
+                )
+            },
+            "reload": {},
+        }
+        client = open_client(app)
+        for col, (raw, _, _) in enumerate(edits):
+            send(
+                client,
+                cmd="table_edit",
+                eid=eid,
+                win="win_0",
+                op="edit_cell",
+                data={"row": 0, "col": col, "value": raw},
+            )
+
+        stored_row = app.state[eid]["jsons"]["win_0"]["content"]["rows"][0]
+        for col, (_, expected, expected_type) in enumerate(edits):
+            assert stored_row[col] == expected
+            assert type(stored_row[col]) is expected_type
+
+        store.save_env(eid, snapshot_env(app.state[eid]))
+        app.state.pop(eid)
+        reloaded = store.load_env(eid)
+        reloaded_row = reloaded["jsons"]["win_0"]["content"]["rows"][0]
+        for col, (_, expected, expected_type) in enumerate(edits):
+            assert reloaded_row[col] == expected
+            assert type(reloaded_row[col]) is expected_type
+        rows_by_transport[transport_name] = reloaded_row
+
+    assert rows_by_transport["ws"] == rows_by_transport["polling"]
+    assert [type(v) for v in rows_by_transport["ws"]] == [
+        type(v) for v in rows_by_transport["polling"]
+    ]
+
+
 def test_a_dropped_command_leaves_the_environment_clean(env):
     """Nothing changed, so nothing is owed to disk."""
     sub = open_sub(env)
