@@ -49,7 +49,7 @@ test.beforeEach(async ({ page }) => {
       const request = options?.body
         ? JSON.parse(options.body)
         : { message_type: 'setup' };
-      const query = { signal: options.signal };
+      const query = { signal: options.signal, batch: request.batch };
       const body = new Promise((resolve, reject) => {
         query.resolve = resolve;
         query.reject = reject;
@@ -263,7 +263,7 @@ test('slow heartbeat bodies do not postpone the next heartbeat', async ({
 });
 
 for (const stage of ['headers', 'body']) {
-  test(`times out ${stage}; reconnect ignores late replies`, async ({
+  test(`a stalled ${stage} retries the same batch and a 70s replay arrives in order`, async ({
     page,
   }) => {
     await page.evaluate((stage) => {
@@ -271,45 +271,34 @@ for (const stage of ['headers', 'body']) {
       window.ignoreAbort = true;
     }, stage);
     await page.clock.runFor(500);
-    // 120 more interval ticks cannot create concurrent draining queries.
-    await page.evaluate(() => window.poller.send('command'));
     await page.clock.runFor(60000);
-    expect(await page.evaluate(() => window.queries.length)).toBe(1);
-    expect(await page.evaluate(() => window.online)).toBe(false);
-    expect(await page.evaluate(() => window.queries[0].signal?.aborted)).toBe(
+    expect(
+      await page.evaluate(() => window.queries.map((q) => q.batch))
+    ).toEqual([1, 1]);
+    expect(await page.evaluate(() => window.queries[0].signal.aborted)).toBe(
       true
     );
-    expect(await page.evaluate(() => window.online)).toBe(false);
-    expect(await page.evaluate(() => window.disconnects)).toBe(1);
-    await page.evaluate(async () => {
-      window.stallFetch = false;
-      await window.connect();
-      window.poller.send('new command');
-    });
-    await expect.poll(() => page.evaluate(() => window.queries.length)).toBe(2);
     await page.evaluate(() => {
-      window.queries[1].resolve({
-        success: true,
-        messages: [JSON.stringify({ content: 'new session' })],
-      });
-    });
-    await expect
-      .poll(() => page.evaluate(() => window.messages))
-      .toEqual([{ content: 'new session' }]);
-    await page.evaluate(async () => {
+      window.queries[1].resolveHeaders();
       window.queries[0].resolveHeaders();
-      window.queries[0].resolve({
-        success: true,
-        messages: [JSON.stringify({ content: 'late old session' })],
-      });
-      // Allow both parsing and cleanup of the old request to settle.
-      await new Promise((resolve) => queueMicrotask(resolve));
+      window.queries[0].resolve({ success: true, messages: ['"old"'] });
     });
-    expect(await page.evaluate(() => window.messages)).toEqual([
-      { content: 'new session' },
-    ]);
+    await page.clock.runFor(70000);
+    expect(await page.evaluate(() => window.messages)).toEqual([]);
+    await page.evaluate(() => {
+      window.stallFetch = false;
+      window.queries[1].resolve({ success: true, messages: ['"old"'] });
+    });
+    await page.clock.runFor(500);
+    expect(
+      await page.evaluate(() => window.queries.map((q) => q.batch))
+    ).toEqual([1, 1, 2]);
+    await page.evaluate(() =>
+      window.queries[2].resolve({ success: true, messages: ['"new"'] })
+    );
+    expect(await page.evaluate(() => window.messages)).toEqual(['old', 'new']);
     expect(await page.evaluate(() => window.online)).toBe(true);
-    expect(await page.evaluate(() => window.disconnects)).toBe(1);
+    expect(await page.evaluate(() => window.disconnects)).toBe(0);
   });
 }
 
@@ -321,6 +310,12 @@ for (const stage of ['headers', 'body']) {
       if (request.method === 'GET') {
         response.setHeader('Content-Type', 'application/json');
         response.end(JSON.stringify({ sid: 'native-session' }));
+        return;
+      }
+      if (received) {
+        response.end(
+          JSON.stringify({ success: true, messages: ['"replayed"'] })
+        );
         return;
       }
       response.on('close', () => {
@@ -361,10 +356,12 @@ for (const stage of ['headers', 'body']) {
       });
       await expect.poll(() => received).toBe(true);
       await page.clock.runFor(60000);
-      await expect.poll(() => page.evaluate(() => window.online)).toBe(false);
+      await expect
+        .poll(() => page.evaluate(() => window.messages))
+        .toEqual(['replayed']);
       await expect.poll(() => connectionClosed).toBe(true);
-      expect(await page.evaluate(() => window.disconnects)).toBe(1);
-      expect(await page.evaluate(() => window.messages)).toEqual([]);
+      expect(await page.evaluate(() => window.disconnects)).toBe(0);
+      expect(await page.evaluate(() => window.online)).toBe(true);
     } finally {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));

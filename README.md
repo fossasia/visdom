@@ -220,10 +220,11 @@ Requires `-enable_login`.
 
 Frontend polling reads one message batch at a time to preserve update order.
 While a batch is pending, a heartbeat every 5 seconds keeps the session alive
-without consuming queued messages. A query has a 60-second deadline covering
-both response headers and body; a heartbeat has a 10-second deadline. If either
-deadline expires, the browser aborts pending reads and shows the connection as
-offline. Use the connection control to reconnect. A successful send queues an
+without consuming queued messages. The server retains the current numbered batch
+until the browser asks for the next one. If a query exceeds 60 seconds, the
+browser aborts that request and retries the same batch on the same session,
+doubling the deadline on each retry to allow slow transfers to finish.
+A heartbeat has a 10-second deadline. A successful send queues an
 immediate follow-up query if a batch is already being read. Initial setup has a
 30-second deadline, and send requests have a 60-second deadline, also covering
 headers and body. Timed-out sends are never retried automatically: the server

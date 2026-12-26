@@ -64,6 +64,8 @@ class Poller {
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
     this.queryPending = false;
+    this.batch = 1;
+    this.queryTimeout = QUERY_TIMEOUT;
     this.queryAgain = false;
     this.heartbeatsPending = 0;
     this.closed = false;
@@ -107,22 +109,32 @@ class Poller {
   request = (messageType, timeout, message) => {
     const controller = new AbortController();
     // The deadline includes both receiving headers and reading the JSON body.
-    const timer = window.setTimeout(() => this.close(), timeout);
-    this.requests.set(controller, timer);
+    const deadline = new Promise((_, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new DOMException('Polling request timed out', 'TimeoutError'));
+        controller.abort();
+      }, timeout);
+      this.requests.set(controller, timer);
+    });
     const response =
       messageType === 'setup'
         ? fetch(this.target, { signal: controller.signal })
         : postData(
             this.target,
-            { message_type: messageType, sid: this.sid, message },
+            {
+              message_type: messageType,
+              sid: this.sid,
+              message,
+              batch: messageType === 'query' ? this.batch : undefined,
+            },
             controller.signal
           );
-    return response
-      .then((res) => res.json())
-      .finally(() => {
-        window.clearTimeout(timer);
+    return Promise.race([response.then((res) => res.json()), deadline]).finally(
+      () => {
+        window.clearTimeout(this.requests.get(controller));
         this.requests.delete(controller);
-      });
+      }
+    );
   };
 
   keepAlive = () => {
@@ -177,7 +189,7 @@ class Poller {
     this.queryPending = true;
     this.lastHeartbeat = performance.now();
     // Post message to query possible socket messages
-    this.request('query', QUERY_TIMEOUT)
+    this.request('query', this.queryTimeout)
       .then(
         (result) => {
           if (this.closed) return;
@@ -185,10 +197,19 @@ class Poller {
             this.close();
           } else {
             dispatchMessages(result.messages, this.onmessage);
+            this.batch++;
+            this.queryTimeout = QUERY_TIMEOUT;
           }
         },
-        () => {
-          this.close();
+        (error) => {
+          if (error.name === 'TimeoutError') {
+            // Retry the same batch. Allow a slow transfer longer on replay.
+            // The largest timeout supported by browser timers is 2^31 - 1 ms.
+            this.queryTimeout = Math.min(this.queryTimeout * 2, 0x7fffffff);
+            this.queryAgain = true;
+          } else {
+            this.close();
+          }
         }
       )
       .finally(() => {

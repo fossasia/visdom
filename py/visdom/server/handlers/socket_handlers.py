@@ -847,7 +847,21 @@ class SocketWrapper(SocketHandlerOrWrapper, AnySocketWrapper):
     # this ignores tornados initialization
     def __init__(self):
         self.polling = True
-        pass
+        self.batch = 0
+        self.batch_messages = []
+
+    def read_batch(self, batch):
+        # The next number acknowledges dispatch of the previous batch. A
+        # timed-out query can repeat its number without draining newer events.
+        if type(batch) is not int or batch < 1:
+            return None
+        if batch == self.batch + 1:
+            self.batch_messages = self.get_messages()
+            self.batch = batch
+        if batch != self.batch:
+            return None
+        self.last_read_time = time.time()
+        return self.batch_messages
 
 
 class SocketFailureReason(Enum):
@@ -946,7 +960,13 @@ def WrapSocketWrapper(BaseWrapper):
                 return
 
             if msg_type == "query":
-                messages = socket_wrap.get_messages()
+                if BaseWrapper == SocketWrapper and "batch" in args:
+                    messages = socket_wrap.read_batch(args["batch"])
+                    if messages is None:
+                        self.write({"success": False, "reason": "invalid batch"})
+                        return
+                else:
+                    messages = socket_wrap.get_messages()
                 self.write(json.dumps({"success": True, "messages": messages}))
             elif msg_type == "heartbeat":
                 # A browser can still be reading the previous query's body.

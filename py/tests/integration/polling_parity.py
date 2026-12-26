@@ -74,6 +74,27 @@ class PollingTestCase(VisdomHTTPTestCase):
 
 
 class TestSubscriberHandshake(PollingTestCase):
+    def test_retry_replays_only_the_unacknowledged_batch(self):
+        sid = self.sub_sid()
+        connection = self._app.subs[sid]
+        self.query(sid)
+
+        def read(batch):
+            body = {"sid": sid, "message_type": "query", "batch": batch}
+            return json.loads(self.post_json("/socket_wrap", body).body)
+
+        connection.write_message("first")
+        self.assertEqual(read(1)["messages"], ["first"])
+        connection.write_message("second")
+        self.assertEqual(read(1)["messages"], ["first"])
+        self.assertFalse(read(3)["success"])
+        self.assertEqual(read(2)["messages"], ["second"])
+        connection.write_message("third")
+        self.assertFalse(read(1)["success"])
+        self.assertEqual(read(2)["messages"], ["second"])
+        self.assertEqual(read(3)["messages"], ["third"])
+        self.assertEqual(read(4)["messages"], [])
+
     def test_get_mints_a_sid(self):
         resp = json.loads(self.fetch("/socket_wrap").body)
 
