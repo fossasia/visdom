@@ -147,7 +147,7 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -582,7 +582,10 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.append(new_data[0])
+            trace = dict(new_data[0])
+            if name is not None:
+                trace["name"] = name
+            pdata.append(trace)
             return p
 
         # update heatmap
@@ -666,6 +669,11 @@ class UpdateHandler(BaseHandler):
             for k in new_data:
                 if new_data[k] is not None or not append:
                     plot[k] = new_data[k]
+            # The loop above copies the payload's own "name" too, which would
+            # drop the requested name and make the next named update add a
+            # duplicate heatmap. Keep the trace under the name it was asked by.
+            if name is not None:
+                plot["name"] = name
 
             return p
 
