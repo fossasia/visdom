@@ -13,18 +13,12 @@ decode the payload back into an array and check the pixels the browser would
 receive. That is the only way to catch the failure mode this family actually
 has: a wrong scaling branch produces a valid payload holding a black image.
 
-Three behaviours pinned here are current, not desired:
+One behaviour pinned here is current, not desired:
 
 * A float image whose maximum is just over 1.0 (1.0001 from a denormalization
   round trip, say) matches neither the [0, 1] nor the [-1, 1] branch, so it is
   truncated to uint8 and arrives **black**. ``opts.normalize=True`` is the
   workaround. See ``test_image_float_just_over_one_arrives_black``.
-* ``images`` fills the gaps between tiles with 1.0, which the float branch
-  scales to white but the uint8 branch leaves as near-black, so the padding
-  colour depends on the input dtype.
-* ``images`` insets each tile one pixel past its ``padding``, so the gap below
-  and to the right of a tile is a pixel thinner than the gap above and to its
-  left. See ``test_images_insets_each_tile_by_an_extra_pixel``.
 
 Everything runs against an ``offline_client`` through the
 ``capture_send`` fixture — no server, no sockets. ``update_image_slider``'s
@@ -280,6 +274,8 @@ def test_image_store_history_without_a_window_id_stays_an_event(capture_send):
         ("P", "RGB"),
         ("1", "L"),
         ("LA", "RGBA"),
+        ("CMYK", "RGB"),
+        ("YCbCr", "RGB"),
     ],
 )
 def test_image_accepts_a_pil_image(capture_send, mode, shown_as):
@@ -288,6 +284,86 @@ def test_image_accepts_a_pil_image(capture_send, mode, shown_as):
     img = Image.fromarray(pixels).convert(mode)
     shown = decode(capture_send(lambda v: v.image(img)))[1]
     np.testing.assert_array_equal(shown, np.asarray(img.convert(shown_as)))
+
+
+def _outcome(capture_send, call):
+    """The pixels a call sends, or the error it raises."""
+    try:
+        return decode(capture_send(call))[1]
+    except Exception as error:  # noqa: BLE001
+        return type(error), str(error)
+
+
+def _same(a, b):
+    if isinstance(a, tuple) or isinstance(b, tuple):
+        assert a == b
+    else:
+        np.testing.assert_array_equal(a, b)
+
+
+def _chw(values):
+    return values[None] if values.ndim == 2 else values.transpose(2, 0, 1)
+
+
+_RNG = np.random.RandomState(7)
+_PIXELS = {
+    "uint16": _RNG.randint(0, 65536, (6, 9)).astype(np.uint16),
+    "int32": _RNG.randint(-50, 100000, (6, 9)).astype(np.int32),
+    "int32_bytes": _RNG.randint(0, 256, (6, 9)).astype(np.int32),
+    "float32": _RNG.rand(6, 9).astype(np.float32),
+    "float32_wide": (_RNG.rand(6, 9) * 1000).astype(np.float32),
+    "gray": _RNG.randint(0, 256, (6, 9)).astype(np.uint8),
+    "rgb": _RNG.randint(0, 256, (6, 9, 3)).astype(np.uint8),
+    "rgba": _RNG.randint(0, 256, (6, 9, 4)).astype(np.uint8),
+}
+
+
+@pytest.mark.parametrize("normalize", [False, True], ids=["plain", "normalize"])
+@pytest.mark.parametrize("kind", sorted(_PIXELS))
+def test_a_pil_image_is_drawn_as_the_array_it_holds(capture_send, kind, normalize):
+    """Same pixels or same error, for image(), image_heatmap() and images()."""
+    values = _PIXELS[kind]
+    img, array = Image.fromarray(values), _chw(values)
+    opts = {"normalize": normalize}
+    heat = np.linspace(0, 1, 54).reshape(6, 9)
+    for call in (
+        lambda v, x: v.image(x, opts=opts),
+        lambda v, x: v.image_heatmap(x, heat, opts=opts),
+        lambda v, x: v.images(x, opts=opts),
+        lambda v, x: v.images([x, x], padding=1, opts=opts),
+    ):
+        _same(
+            _outcome(capture_send, lambda v: call(v, img)),
+            _outcome(capture_send, lambda v: call(v, array)),
+        )
+
+
+def test_a_16_bit_png_is_drawn_as_its_array(capture_send, tmp_path):
+    """Not scaled to 65535: a uint16 array isn't, so neither is its PNG.
+
+    Recent Pillow refuses uint16 as mode L, older Pillow truncates it; either
+    way the PIL image ends the same as the array.
+    """
+    depth = np.linspace(0, 65535, 54).reshape(6, 9).astype(np.uint16)
+    path = tmp_path / "depth.png"
+    Image.fromarray(depth).save(path)
+    img = Image.open(path)
+    assert img.mode == "I;16"
+    _same(
+        _outcome(capture_send, lambda v: v.image(img)),
+        _outcome(capture_send, lambda v: v.image(depth)),
+    )
+
+
+@pytest.mark.parametrize("mode", ["I;16", "I;16L", "I;16B"])
+def test_the_16_bit_byte_orders_give_the_native_array(capture_send, mode):
+    values = np.linspace(0, 60000, 54).reshape(6, 9).astype(np.uint16)
+    order = ">" if mode == "I;16B" else "<"
+    img = Image.frombytes(mode, (9, 6), values.astype(order + "u2").tobytes())
+    _same(
+        _outcome(capture_send, lambda v: v.images([img, img])),
+        _outcome(capture_send, lambda v: v.images([values[None], values[None]])),
+    )
 
 
 def test_images_accepts_a_list_of_pil_images(capture_send):
@@ -315,107 +391,6 @@ def test_images_accepts_pil_images_mixed_with_arrays(capture_send, order):
     np.testing.assert_array_equal(shown, np.concatenate(as_hwc, axis=1))
 
 
-@pytest.mark.parametrize(
-    "float_tile, shown_value",
-    [(0.5, 127), (-0.5, 63), (200.0, 200)],
-    ids=["unit_range", "minus_one_to_one", "byte_range"],
-)
-def test_images_scales_a_float_tile_next_to_a_pil_tile(
-    capture_send, float_tile, shown_value
-):
-    """Each tile keeps its own range; a [0, 1] tile isn't read as 0..255."""
-    pil = Image.fromarray(np.full((6, 9, 3), 200, np.uint8))
-    tile = np.full((3, 6, 9), float_tile, np.float32)
-    shown = decode(capture_send(lambda v: v.images([pil, tile], padding=0)))[1]
-    assert (shown[:, :9] == 200).all()
-    assert (shown[:, 9:] == shown_value).all()
-
-
-def test_images_normalizes_a_list_of_16_bit_pngs_together(capture_send, tmp_path):
-    """16-bit tiles share one scale, so opts.normalize spans the whole grid."""
-    path = tmp_path / "depth.png"
-    Image.fromarray(np.linspace(500, 60000, 54).reshape(6, 9).astype(np.uint16)).save(
-        path
-    )
-    tiles = [Image.open(path), Image.open(path)]
-    shown = decode(
-        capture_send(lambda v: v.images(tiles, padding=0, opts={"normalize": True}))
-    )[1]
-    assert shown.min() == 0 and shown.max() == 255
-    np.testing.assert_array_equal(shown[:, :9], shown[:, 9:])
-
-
-def _grid_tiles(grid, count, size, padding):
-    """The image tiles of a one-row grid, without the padding between them."""
-    offset = padding + 1 if padding > 0 else 0
-    cell = size + 2 * padding
-    return np.stack(
-        [
-            grid[offset : offset + size, k * cell + offset : k * cell + offset + size]
-            for k in range(count)
-        ]
-    )
-
-
-def test_images_normalizes_padded_16_bit_pngs_to_full_range(capture_send, tmp_path):
-    """The reported case: 16-bit PNGs in a grid with the default padding."""
-    paths = []
-    for k, top in enumerate((2000, 4095)):
-        paths.append(tmp_path / "depth{}.png".format(k))
-        depth = np.linspace(0, top, 36).reshape(6, 6).astype(np.uint16)
-        Image.fromarray(depth).save(paths[-1])
-    tiles = [Image.open(path) for path in paths]
-    grid = _shown(capture_send, lambda v: v.images(tiles, opts={"normalize": True}))
-    shown = _grid_tiles(grid, 2, 6, 2)
-    assert shown.min() == 0 and shown.max() == 255
-    assert shown[0].max() == np.uint8(2000 / 4095 * 255)  # one scale for the grid
-
-
-def test_images_scales_a_16_bit_tile_next_to_an_8_bit_one(capture_send, tmp_path):
-    """The 16-bit tile is shown at its full scale, not clipped to white."""
-    path = tmp_path / "depth.png"
-    depth = np.linspace(500, 60000, 54).reshape(6, 9).astype(np.uint16)
-    Image.fromarray(depth).save(path)
-    rgb = Image.fromarray(np.full((6, 9, 3), 120, np.uint8))
-    shown = decode(
-        capture_send(lambda v: v.images([rgb, Image.open(path)], padding=0))
-    )[1]
-    assert (shown[:, :9] == 120).all()
-    expected = np.uint8(np.clip(depth / 65535.0 * 255.0, 0, 255))
-    for channel in range(3):
-        np.testing.assert_array_equal(shown[:, 9:, channel], expected)
-
-
-@pytest.mark.parametrize(
-    "tile, expected",
-    [
-        (np.full((3, 6, 9), 90, np.int64), 90),
-        (np.full((3, 6, 9), True), 255),
-    ],
-    ids=["int_in_byte_range", "bool_mask"],
-)
-def test_images_keeps_byte_valued_tiles_next_to_pil(capture_send, tile, expected):
-    pil = Image.fromarray(np.full((6, 9, 3), 30, np.uint8))
-    shown = decode(capture_send(lambda v: v.images([pil, tile], padding=0)))[1]
-    assert (shown[:, :9] == 30).all() and (shown[:, 9:] == expected).all()
-
-
-def test_images_gives_an_rgb_tile_opaque_alpha_next_to_rgba(capture_send):
-    rgb = Image.fromarray(np.full((6, 9, 3), 80, np.uint8))
-    rgba = Image.fromarray(np.full((6, 9, 4), 160, np.uint8), "RGBA")
-    shown = decode(capture_send(lambda v: v.images([rgb, rgba], padding=0)))[1]
-    assert shown.shape == (6, 18, 4)
-    assert (shown[:, :9, :3] == 80).all() and (shown[:, :9, 3] == 255).all()
-    assert (shown[:, 9:] == 160).all()
-
-
-def test_images_shows_a_grayscale_pil_tile_next_to_rgb(capture_send):
-    gray = Image.fromarray(np.full((6, 9), 70, np.uint8))
-    rgb = Image.fromarray(np.full((6, 9, 3), 200, np.uint8))
-    shown = decode(capture_send(lambda v: v.images([gray, rgb], padding=0)))[1]
-    assert (shown[:, :9] == 70).all() and (shown[:, 9:] == 200).all()
-
-
 def test_images_accepts_a_pil_image_next_to_a_torch_tensor(capture_send):
     torch = pytest.importorskip("torch")
     rng = np.random.RandomState(0)
@@ -425,16 +400,6 @@ def test_images_accepts_a_pil_image_next_to_a_torch_tensor(capture_send):
     np.testing.assert_array_equal(shown, np.concatenate([np.asarray(pil)] * 2, axis=1))
 
 
-def test_images_accepts_grayscale_pil_next_to_a_2d_array(capture_send):
-    rng = np.random.RandomState(0)
-    gray = rng.randint(0, 256, (6, 9), dtype=np.uint8)
-    shown = decode(
-        capture_send(lambda v: v.images([Image.fromarray(gray), gray], padding=0))
-    )[1]
-    expected = np.repeat(np.concatenate([gray, gray], axis=1)[:, :, None], 3, axis=2)
-    np.testing.assert_array_equal(shown, expected)
-
-
 def test_images_accepts_a_list_of_grayscale_pil_images(capture_send):
     rng = np.random.RandomState(0)
     gray = [rng.randint(0, 256, (6, 9), dtype=np.uint8) for _ in range(3)]
@@ -442,6 +407,18 @@ def test_images_accepts_a_list_of_grayscale_pil_images(capture_send):
     shown = decode(capture_send(lambda v: v.images(tiles, padding=0)))[1]
     expected = np.repeat(np.concatenate(gray, axis=1)[:, :, None], 3, axis=2)
     np.testing.assert_array_equal(shown, expected)
+
+
+def test_images_mixing_pil_channel_counts_fails_as_arrays_do(capture_send):
+    gray = Image.new("L", (9, 6), 70)
+    rgb = Image.new("RGB", (9, 6), (200, 200, 200))
+    with pytest.raises(ValueError) as from_array:
+        capture_send(
+            lambda v: v.images([_chw(np.asarray(gray)), _chw(np.asarray(rgb))])
+        )
+    with pytest.raises(ValueError) as from_pil:
+        capture_send(lambda v: v.images([gray, rgb]))
+    assert str(from_pil.value) == str(from_array.value)
 
 
 def test_image_heatmap_accepts_a_pil_image(capture_send):
@@ -465,35 +442,6 @@ def test_image_keeps_a_float_pil_image_as_floats(capture_send):
     expected = decode(capture_send(lambda v: v.image(values)))[1]
     np.testing.assert_array_equal(shown, expected)
     assert shown.max() > 200
-
-
-def _shown_normalized(capture_send, img):
-    """The decoded pixels for a PIL image and for its values as a float array."""
-    expected = np.asarray(img, dtype=float)
-    shown = capture_send(lambda v: v.image(img, opts={"normalize": True}))
-    reference = capture_send(lambda v: v.image(expected, opts={"normalize": True}))
-    return decode(shown)[1], decode(reference)[1]
-
-
-def test_image_normalizes_a_16_bit_png(capture_send, tmp_path):
-    """A 16-bit PNG (mode I;16) used to be clipped to plain white, even with normalize."""
-    depth = np.linspace(500, 60000, 6 * 9).reshape(6, 9).astype(np.uint16)
-    path = tmp_path / "depth.png"
-    Image.fromarray(depth).save(path)
-    img = Image.open(path)
-    assert img.mode == "I;16"
-    shown, expected = _shown_normalized(capture_send, img)
-    np.testing.assert_array_equal(shown, expected)
-    assert shown.min() == 0 and shown.max() == 255
-
-
-def test_image_normalizes_a_32_bit_integer_pil_image(capture_send):
-    """Mode I is built in memory: recent Pillow can't write it as PNG."""
-    img = Image.fromarray(np.linspace(0, 100000, 6 * 9).reshape(6, 9).astype(np.int32))
-    assert img.mode == "I"
-    shown, expected = _shown_normalized(capture_send, img)
-    np.testing.assert_array_equal(shown, expected)
-    assert shown.min() == 0 and shown.max() == 255
 
 
 def _half_transparent_rgba():
@@ -545,124 +493,6 @@ def _shown(capture_send, call):
     return decode(capture_send(call))[1]
 
 
-def test_image_shows_a_16_bit_png_at_full_scale(capture_send, tmp_path):
-    """65535 is white, as an image viewer shows the file; it was all white."""
-    depth = np.linspace(0, 65535, 54).reshape(6, 9).astype(np.uint16)
-    path = tmp_path / "depth.png"
-    Image.fromarray(depth).save(path)
-    shown = _shown(capture_send, lambda v: v.image(Image.open(path)))
-    expected = np.uint8(np.clip(depth / 65535.0 * 255.0, 0, 255))
-    np.testing.assert_array_equal(shown, expected)
-
-
-def _integer_mode_image(mode):
-    values = np.linspace(0, 60000, 54).reshape(6, 9)
-    if mode == "I":
-        return Image.fromarray(values.astype(np.int32))
-    if mode == "F":
-        return Image.fromarray(values.astype(np.float32) / 60000)
-    order = {"I;16": "<", "I;16L": "<", "I;16B": ">"}[mode]
-    raw = values.astype(order + "u2").tobytes()
-    return Image.frombytes(mode, (9, 6), raw)
-
-
-def test_the_16_bit_byte_orders_look_the_same(capture_send):
-    shown = [
-        _shown(capture_send, lambda v: v.image(_integer_mode_image(mode)))
-        for mode in ("I;16", "I;16L", "I;16B")
-    ]
-    np.testing.assert_array_equal(shown[0], shown[1])
-    np.testing.assert_array_equal(shown[0], shown[2])
-    assert shown[0].max() > 200
-
-
-def _mode_i_image(top):
-    values = np.linspace(0, top, 6 * 9).reshape(6, 9).astype(np.int32)
-    img = Image.fromarray(values)
-    assert img.mode == "I"
-    return img, values
-
-
-def test_image_scales_a_32_bit_pil_image_to_fit(capture_send):
-    """Mode I has no fixed white point; clipping at 255 left it nearly all white."""
-    img, values = _mode_i_image(100000)
-    shown = _shown(capture_send, lambda v: v.image(img))
-    np.testing.assert_array_equal(shown, np.uint8(values / 100000 * 255))
-
-
-def test_image_reads_a_mode_i_image_that_fits_bytes_by_value(capture_send):
-    img, values = _mode_i_image(200)
-    np.testing.assert_array_equal(_shown(capture_send, lambda v: v.image(img)), values)
-
-
-@pytest.mark.parametrize("count", [1, 3])
-def test_images_scales_32_bit_pil_images_to_fit(capture_send, count):
-    img, values = _mode_i_image(100000)
-    grid = _shown(capture_send, lambda v: v.images([img] * count, padding=0))
-    tile = np.uint8(values / 100000 * 255)
-    for k in range(count):
-        np.testing.assert_array_equal(grid[:, 9 * k : 9 * (k + 1), 0], tile)
-
-
-@pytest.mark.parametrize(
-    "value, shade",
-    [(-1, 0), (-1000, 0), (-(2**31), 0), (0, 0), (128, 128), (300, 255)],
-)
-def test_a_flat_mode_i_image_is_read_by_value(capture_send, value, shade):
-    """A flat image has no range to scale, so values past a byte clip."""
-    img = Image.fromarray(np.full((6, 9), value, dtype=np.int32))
-    assert img.mode == "I"
-    for opts in ({}, {"normalize": False}):
-        shown = _shown(capture_send, lambda v: v.image(img, opts=opts))
-        assert np.all(shown == shade)
-    grid = _shown(capture_send, lambda v: v.images([img, img], padding=0))
-    assert np.all(grid == shade)
-
-
-_RNG = np.random.RandomState(7)
-_TILES = {
-    "pil_rgb": Image.fromarray(_RNG.randint(0, 256, (6, 9, 3), dtype=np.uint8)),
-    "pil_gray": Image.fromarray(_RNG.randint(0, 256, (6, 9), dtype=np.uint8)),
-    "pil_rgba": Image.fromarray(
-        _RNG.randint(0, 256, (6, 9, 4), dtype=np.uint8), "RGBA"
-    ),
-    "pil_16": Image.fromarray(_RNG.randint(0, 65536, (6, 9)).astype(np.uint16)),
-    "pil_I": Image.fromarray(_RNG.randint(-50, 400, (6, 9)).astype(np.int32)),
-    "pil_F": Image.fromarray(_RNG.rand(6, 9).astype(np.float32)),
-    "float_unit": _RNG.rand(3, 6, 9).astype(np.float32),
-    "float_wide": _RNG.rand(3, 6, 9) * 1000,
-}
-
-
-@pytest.mark.parametrize("normalize", [False, True], ids=["plain", "normalize"])
-@pytest.mark.parametrize(
-    "first, second",
-    [
-        ("pil_rgb", "pil_16"),
-        ("pil_rgb", "float_unit"),
-        ("pil_gray", "float_wide"),
-        ("pil_16", "pil_F"),
-        ("pil_16", "pil_I"),
-        ("float_wide", "pil_rgba"),
-    ],
-)
-def test_images_shows_each_tile_of_a_mixed_list_as_image_would(
-    capture_send, first, second, normalize
-):
-    """Mixed kinds share no scale, so each tile looks as it does on its own."""
-    opts = {"normalize": normalize}
-    tiles = [_TILES[first], _TILES[second]]
-    grid = _shown(capture_send, lambda v: v.images(tiles, padding=0, opts=opts))
-    for k, tile in enumerate(tiles):
-        alone = _shown(capture_send, lambda v: v.image(tile, opts=opts))
-        part = grid[:, 9 * k : 9 * (k + 1)]
-        if alone.ndim == 2:
-            alone = np.repeat(alone[..., None], 3, axis=2)
-        np.testing.assert_array_equal(part[..., : alone.shape[2]], alone)
-        if part.shape[2] > alone.shape[2]:
-            assert (part[..., 3] == 255).all()
-
-
 @pytest.mark.parametrize("value", [0, 1, 2, 255])
 @pytest.mark.parametrize("mode", ["L", "RGB", "RGBA"])
 @pytest.mark.parametrize("count", [1, 3])
@@ -699,40 +529,6 @@ def test_image_heatmap_still_reads_an_integer_array_by_value(capture_send, dtype
         lambda v: v.image_heatmap(img, np.zeros((1, 3)), opts={"alpha": 0.0})
     )
     assert decode(sent)[1][0, :, 0].tolist() == [0, 128, 255]
-
-
-def test_images_still_stretches_a_low_valued_uint8_array(capture_send):
-    batch = np.ones((2, 3, 6, 9), dtype=np.uint8)
-    assert (_shown(capture_send, lambda v: v.images(batch, padding=0)) == 255).all()
-
-
-@pytest.mark.parametrize("first", ["pil", "array"])
-def test_images_reads_a_uint16_array_next_to_a_pil_image_by_value(capture_send, first):
-    pil = Image.new("RGB", (9, 6), (30, 30, 30))
-    array = np.full((3, 6, 9), 200, np.uint16)
-    tiles = [pil, array] if first == "pil" else [array, pil]
-    shown = _shown(capture_send, lambda v: v.images(tiles, padding=0))
-    left, right = (30, 200) if first == "pil" else (200, 30)
-    assert (shown[:, :9] == left).all() and (shown[:, 9:] == right).all()
-
-
-@pytest.mark.parametrize(
-    "tiles, message",
-    [
-        (
-            [np.zeros((3, 6, 9), np.uint8), Image.new("RGB", (10, 6))],
-            "images of one size, got 6x9 and 6x10",
-        ),
-        (
-            [np.zeros((2, 6, 9)), Image.new("RGB", (9, 6))],
-            "Unsupported number of image channels: 2",
-        ),
-    ],
-    ids=["sizes", "channels"],
-)
-def test_images_explains_a_list_it_cannot_tile(offline_client, tiles, message):
-    with pytest.raises(ValueError, match=message):
-        offline_client.images(tiles)
 
 
 def test_to_numpy_does_not_walk_a_list_looking_for_images():
@@ -1046,37 +842,73 @@ def test_images_tiles_without_padding(capture_send):
     assert pixels.shape == (4, 8, 3)
 
 
-def test_images_insets_each_tile_by_an_extra_pixel(capture_send):
-    """Pinned quirk: the tile sits one pixel low and right inside its cell.
-
-    ``padding`` is added on all four sides of the cell but the tile starts
-    ``padding + 1`` into it, so the gap below and to the right of each tile is
-    one pixel thinner than the gap above and to its left.
-    """
+@pytest.mark.parametrize("padding", [0, 1, 2])
+def test_images_centers_tiles_with_symmetric_padding(capture_send, padding):
     sent = capture_send(
-        lambda v: v.images(np.zeros((2, 3, 4, 4), dtype=np.float32), nrow=2, padding=1)
+        lambda v: v.images(
+            np.zeros((2, 3, 4, 4), dtype=np.float32), nrow=2, padding=padding
+        )
     )
     _, pixels = decode(sent)
-    assert pixels.shape == (4 + 2, (4 + 2) * 2, 3)
-    assert (pixels[:2] == 255).all()  # two rows above, none below
-    assert (pixels[2:, 2:6] == 0).all()
-    assert (pixels[2:, 8:12] == 0).all()
+    cell_size = 4 + 2 * padding
+    expected = np.full((cell_size, cell_size * 2, 3), 255, dtype=np.uint8)
+    for column in range(2):
+        left = column * cell_size + padding
+        expected[padding : padding + 4, left : left + 4] = 0
+    np.testing.assert_array_equal(pixels, expected)
 
 
-def test_images_padding_colour_follows_the_input_dtype(capture_send):
-    """Pinned quirk: the gaps are filled with 1.0 before the scaling branch runs.
-
-    A float batch is scaled up so the fill becomes white; a uint8 batch takes
-    the clipping branch instead, so the same fill stays at 1 — near black.
-    """
-    float_grid = capture_send(
-        lambda v: v.images(np.full((2, 3, 2, 2), 0.8, dtype=np.float32), nrow=2)
+@pytest.mark.parametrize("value", [0, 1, 200])
+def test_images_preserves_uint8_pixels_and_white_padding(capture_send, value):
+    sent = capture_send(
+        lambda v: v.images(
+            np.full((2, 3, 2, 2), value, dtype=np.uint8), nrow=2, padding=1
+        )
     )
-    uint8_grid = capture_send(
-        lambda v: v.images(np.full((2, 3, 2, 2), 200, dtype=np.uint8), nrow=2)
+    _, pixels = decode(sent)
+    expected = np.full((4, 8, 3), 255, dtype=np.uint8)
+    expected[1:3, 1:3] = value
+    expected[1:3, 5:7] = value
+    np.testing.assert_array_equal(pixels, expected)
+
+
+@pytest.mark.parametrize("padding", [0, 2])
+@pytest.mark.parametrize(
+    "dtype,normalize,tile_values",
+    [
+        (np.uint8, True, [0, 255]),
+        (np.float32, True, [0, 255]),
+        (np.float32, False, [20, 100]),
+    ],
+)
+def test_images_converts_tiles_before_adding_white_padding(
+    capture_send, padding, dtype, normalize, tile_values
+):
+    tensor = np.full((2, 3, 2, 2), 20, dtype=dtype)
+    tensor[1] = 100
+    sent = capture_send(
+        lambda v: v.images(
+            tensor, nrow=2, padding=padding, opts=dict(normalize=normalize)
+        )
     )
-    assert decode(float_grid)[1][0, 0].tolist() == [255, 255, 255]
-    assert decode(uint8_grid)[1][0, 0].tolist() == [1, 1, 1]
+    _, pixels = decode(sent)
+    cell_size = 2 + 2 * padding
+    expected = np.full((cell_size, 2 * cell_size, 3), 255, dtype=np.uint8)
+    for column, value in enumerate(tile_values):
+        left = column * cell_size + padding
+        expected[padding : padding + 2, left : left + 2] = value
+    np.testing.assert_array_equal(pixels, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.bool_, np.int16, np.int32])
+def test_images_encodes_non_uint8_integer_and_bool_batches(capture_send, dtype):
+    tensor = np.zeros((2, 3, 2, 2), dtype=dtype)
+    tensor[1] = 1
+    sent = capture_send(lambda v: v.images(tensor, nrow=2, padding=1))
+    _, pixels = decode(sent)
+    expected = np.full((4, 8, 3), 255, dtype=np.uint8)
+    expected[1:3, 1:3] = 0
+    np.testing.assert_array_equal(pixels, expected)
 
 
 def test_images_expands_a_single_channel_batch_to_rgb(capture_send):
@@ -1127,8 +959,7 @@ def test_images_grid_is_byte_identical_across_shapes_and_dtypes(capture_send):
     The grid is built by writing one strided block per row of cells rather
     than one block per tile, which is only valid if the slots it addresses are
     exactly the old ``h_start:h_end``/``w_start:w_end`` windows. A partial last
-    row, ``padding=0`` (where the extra inset pixel is dropped) and a batch
-    smaller than ``nrow`` are the three ways that arithmetic can drift, so each
+    row, ``padding=0`` and a batch smaller than ``nrow`` are the three ways that arithmetic can drift, so each
     is checked against the pixels the reference loop produces.
     """
 
@@ -1138,15 +969,19 @@ def test_images_grid_is_byte_identical_across_shapes_and_dtypes(capture_send):
         ymaps = int(np.ceil(nmaps / xmaps))
         height = tensor.shape[2] + 2 * padding
         width = tensor.shape[3] + 2 * padding
-        offset = padding + 1 if padding > 0 else 0
-        grid = np.ones([tensor.shape[1], height * ymaps, width * xmaps])
+        is_uint8 = tensor.dtype == np.uint8
+        grid = np.full(
+            [tensor.shape[1], height * ymaps, width * xmaps],
+            255 if is_uint8 else 1,
+            dtype=np.uint8 if is_uint8 else np.float64,
+        )
         k = 0
         for y in range(ymaps):
             for x in range(xmaps):
                 if k >= nmaps:
                     break
-                h_start = y * height + offset
-                w_start = x * width + offset
+                h_start = y * height + padding
+                w_start = x * width + padding
                 grid[
                     :,
                     h_start : h_start + tensor.shape[2],
@@ -1160,7 +995,7 @@ def test_images_grid_is_byte_identical_across_shapes_and_dtypes(capture_send):
         rng.integers(0, 256, (4, 3, 6, 6), dtype=np.uint8),  # exactly one row
         rng.integers(0, 256, (10, 3, 5, 5), dtype=np.uint8),  # partial last row
         rng.integers(0, 256, (3, 3, 4, 4), dtype=np.uint8),  # fewer than nrow
-        rng.integers(0, 2, (6, 3, 4, 4), dtype=np.uint8),  # uint8 that still scales
+        rng.integers(0, 2, (6, 3, 4, 4), dtype=np.uint8),  # low-valued uint8
         rng.random((5, 3, 4, 4)),  # float keeps the float grid
     ]
     for tensor in batches:
@@ -1192,29 +1027,16 @@ def test_images_keeps_a_uint8_batch_in_uint8(offline_client):
     assert _grid_dtype(offline_client, batch) == np.uint8
 
 
-def test_images_keeps_the_float_grid_for_a_low_valued_uint8_batch(offline_client):
-    """The dtype shortcut is only taken where it cannot change a pixel.
-
-    ``image()`` stretches anything whose whole range fits in [0, 1] -- and the
-    grid's fill value of 1 means a uint8 batch holding only 0s and 1s is such a
-    grid. Keeping that case in float64 preserves the stretch pinned by
-    ``test_images_padding_colour_follows_the_input_dtype``.
-    """
+def test_images_keeps_a_low_valued_uint8_batch_in_uint8(offline_client):
+    """Keeping values 0 and 1 in uint8 prevents implicit float scaling."""
     batch = np.ones((2, 3, 2, 2), dtype=np.uint8)
-    assert _grid_dtype(offline_client, batch) == np.float64
+    assert _grid_dtype(offline_client, batch) == np.uint8
 
 
-def test_images_keeps_the_float_grid_when_normalize_is_requested(offline_client):
-    """``opts.normalize`` is implemented only inside ``image()``'s float branch.
-
-    A uint8 grid never reaches that branch, so taking the dtype shortcut under
-    ``normalize=True`` would accept the option and silently do nothing. The
-    batch here is uint8 with a maximum above 1, which is exactly what the
-    shortcut is for -- so the float grid can only be coming from the option.
-    """
+def test_images_uses_a_uint8_grid_after_normalizing(offline_client):
+    """Normalization happens before the batch is copied into the grid."""
     batch = np.full((4, 3, 4, 4), 200, dtype=np.uint8)
-    assert _grid_dtype(offline_client, batch, opts={"normalize": True}) == np.float64
-    assert _grid_dtype(offline_client, batch, opts={"normalize": False}) == np.uint8
+    assert _grid_dtype(offline_client, batch, opts={"normalize": True}) == np.uint8
 
 
 def test_images_normalize_still_stretches_a_uint8_batch(capture_send):
@@ -1222,7 +1044,7 @@ def test_images_normalize_still_stretches_a_uint8_batch(capture_send):
 
     A batch spanning only part of [0, 255] is min-max scaled onto the whole
     range, so the decoded grid has to reach both ends; without the option it
-    keeps the input's own, narrower range.
+    keeps the input pixels and adds white padding.
     """
     batch = np.full((4, 3, 4, 4), 200, dtype=np.uint8)
     batch[:, :, 0, 0] = 40
@@ -1231,7 +1053,7 @@ def test_images_normalize_still_stretches_a_uint8_batch(capture_send):
     )[1]
     plain = decode(capture_send(lambda v: v.images(batch)))[1]
     assert (stretched.min(), stretched.max()) == (0, 255)
-    assert (plain.min(), plain.max()) == (1, 200)
+    assert (plain.min(), plain.max()) == (40, 255)
 
 
 def test_images_forwards_the_compress_level(capture_send):
@@ -1890,6 +1712,13 @@ def test_video_rejects_an_unknown_file_type(offline_client, tmp_path):
             dict(tensor=np.zeros((2, 2, 2, 3)), dim="XYZ"),
             "dimension argument should be LxHxWxC or LxCxHxW",
         ),
+        (dict(tensor=np.zeros((0, 16, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 0, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 16, 0, 3))), "video tensor must not be empty"),
+        (
+            dict(tensor=np.zeros((4, 3, 0, 16)), dim="LxCxHxW"),
+            "video tensor must not be empty",
+        ),
     ],
 )
 def test_video_rejects_malformed_input(offline_client, kwargs, message):
@@ -1914,6 +1743,107 @@ def test_svg_extracts_the_markup_from_its_surroundings(capture_send):
         lambda v: v.svg(svgstr="<?xml version='1.0'?><svg a='1'><g/></svg>\n")
     )
     assert content(sent) == "<svg a='1'><g/></svg>"
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<svg\n   width='1'\n   height='1'>\n  <rect/>\n</svg>",
+        "<svg\twidth='1'><rect/></svg>",
+        "<svg><rect/></svg>",
+        "<svg width='1'/>",
+        "<svg width='1' />",
+        "<svg/>",
+        "<svg width='1'><rect/></svg >",
+        "<svg data-x='a>b'><rect/></svg>",
+    ],
+    ids=[
+        "newline",
+        "tab",
+        "no-attributes",
+        "self-closing",
+        "self-closing-space",
+        "bare-self-closing",
+        "end-tag-space",
+        "gt-in-attribute",
+    ],
+)
+def test_svg_accepts_any_valid_root_tag(capture_send, markup):
+    """The tag name need not be followed by a single space, as Inkscape shows."""
+    sent = capture_send(lambda v: v.svg(svgstr="<?xml version='1.0'?>\n" + markup))
+    assert content(sent) == markup
+
+
+def test_svg_skips_a_commented_out_root(capture_send):
+    markup = "<svg width='2'><!-- <svg width='3'/> --><rect/></svg>"
+    sent = capture_send(
+        lambda v: v.svg(svgstr="<!-- <svg width='1'><g/></svg> -->\n" + markup)
+    )
+    assert content(sent) == markup
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        '<!DOCTYPE svg [<!ENTITY example "<svg/>">]>',
+        "<?example <svg/> ?>",
+        "<![CDATA[ <svg/> ]]>",
+        "<!DOCTYPE svg [<?pi [ ?>]>",
+        "<!DOCTYPE svg [<!--> ]><svg/> -->]>",
+    ],
+    ids=[
+        "doctype-entity",
+        "processing-instruction",
+        "cdata",
+        "doctype-pi",
+        "doctype-comment-starting-with-gt",
+    ],
+)
+def test_svg_skips_svg_text_in_markup_before_the_root(capture_send, prefix):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=prefix + markup))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_a_trailing_comment(capture_send):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup + "<!-- </svg > -->"))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_cdata(capture_send):
+    markup = "<svg width='1'><style><![CDATA[ </svg> ]]></style><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup))
+    assert content(sent) == markup
+
+
+@pytest.mark.parametrize(
+    "svgstr",
+    ["<svg " * 100000, "<!--" * 100000, "<!" * 100000, "<svg a='" * 100000],
+    ids=["start-tags", "comments", "declarations", "quotes"],
+)
+@requires_assertions
+def test_svg_rejects_large_malformed_input_in_one_pass(offline_client, svgstr):
+    """Each of these took quadratic time when the scanner retried every '<'."""
+    with pytest.raises(AssertionError, match="could not parse SVG string"):
+        offline_client.svg(svgstr=svgstr)
+
+
+def test_svg_does_not_match_a_longer_tag_name(capture_send):
+    sent = capture_send(
+        lambda v: v.svg(svgstr="<svgfoo a='1'></svgfoo><svg a='2'><g/></svg>")
+    )
+    assert content(sent) == "<svg a='2'><g/></svg>"
+
+
+def test_svg_reads_an_inkscape_style_file(capture_send, tmp_path):
+    markup = (
+        '<svg\n   width="2"\n   xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg>'
+    )
+    path = tmp_path / "drawing.svg"
+    path.write_text('<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup)
+    sent = capture_send(lambda v: v.svg(svgfile=str(path)))
+    assert content(sent) == markup
 
 
 def test_svg_reads_a_file(capture_send, tmp_path):
@@ -1969,6 +1899,9 @@ def test_svg_passes_opts_through(capture_send):
     [
         ({}, "should specify SVG string or filename"),
         (dict(svgstr="no markup here"), "could not parse SVG string"),
+        (dict(svgstr="<svg width='1'><rect/>"), "could not parse SVG string"),
+        (dict(svgstr="<!-- <svg><g/></svg> -->"), "could not parse SVG string"),
+        (dict(svgstr="<!-- <svg a='1'><g/></svg>"), "could not parse SVG string"),
     ],
 )
 def test_svg_rejects_malformed_input(offline_client, kwargs, message):
@@ -2052,3 +1985,34 @@ def test_plotlyplot_forwards_a_pathlike_save_path(
             )
         )
     assert recorded == {"filepath": save_path, "kwargs": {"width": 320}}
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [
+        ("loss", "loss"),
+        ({"text": "loss", "x": 0.5}, "loss"),
+        ({"x": 0.5, "font": {"size": 18}}, None),
+        ({"text": None, "x": 0.5}, None),
+        ({"text": 2024}, "2024"),
+    ],
+    ids=["string", "dict-with-text", "styling-only", "text-none", "numeric-text"],
+)
+def test_plotlyplot_pane_title_is_the_title_text(capture_send, title, expected):
+    """Only the title's text names the pane, always as a string. A title
+    that only sets styling gives no pane title instead of the styling dict."""
+    with _fake_plotly():
+        sent = capture_send(
+            lambda v: v.plotlyplot({"data": [], "layout": {"title": title}})
+        )
+    opts = sent["payload"]["opts"]
+    if expected is None:
+        assert "title" not in opts
+    else:
+        assert opts["title"] == expected
+
+
+def test_plotlyplot_without_a_title_sends_no_pane_title(capture_send):
+    with _fake_plotly():
+        sent = capture_send(lambda v: v.plotlyplot({"data": [], "layout": {}}))
+    assert "title" not in sent["payload"]["opts"]
