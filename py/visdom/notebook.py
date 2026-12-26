@@ -18,6 +18,7 @@ this module, so ``import visdom`` costs what it always did.
 """
 
 import argparse
+import re
 import shlex
 import warnings
 from urllib.parse import urlparse, urlunparse
@@ -34,6 +35,16 @@ MAX_PORT = 65535
 # requests' (connect, read) for this client's POSTs, in seconds.
 CONNECT_TIMEOUT = 20
 READ_TIMEOUT = 20
+
+# A CSS length with its unit, such as "100%" or "40vh", a calc(), min(), max() or
+# clamp() of such lengths, or a sizing keyword.
+_CSS_SIZE = re.compile(
+    r"(?:\d+(?:\.\d*)?|\.\d+)"
+    r"(?:px|%|r?em|ex|ch|[sld]?v(?:h|w|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc)"
+    r"|(?:calc|min|max|clamp|fit-content)\([\w%.+\-*/, ()]*\)"
+    r"|auto|(?:min|max|fit)-content",
+    re.IGNORECASE,
+)
 
 # (server, port, base_url, env) -> client, reused because a Visdom's session reaper
 # lives as long as the process and holds its client.
@@ -94,7 +105,7 @@ def _dimension(value):
     Any number, not only a whole one: read as CSS, ``600.5`` reaches the
     browser as a length with no unit and is dropped rather than refused.
 
-    Checked here, at parse time, by ``show()``'s own ``_embed_size``: the
+    Checked here, at parse time, and not left to ``show()``: the
     environment is registered between parsing and the embed, so a dimension
     only the embed refuses would create one on its way to the error.
     """
@@ -105,6 +116,11 @@ def _dimension(value):
         _embed_size(dimension)
     except ValueError as error:
         raise argparse.ArgumentTypeError(str(error)) from None
+    if number is None and not _CSS_SIZE.fullmatch(text):
+        # The browser would drop it and draw the frame at its default size.
+        raise argparse.ArgumentTypeError(
+            "iframe dimensions must be a CSS length, got {0!r}".format(value)
+        )
     return dimension
 
 

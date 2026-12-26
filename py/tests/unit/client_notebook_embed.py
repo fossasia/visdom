@@ -101,10 +101,11 @@ class TestShow:
 
     def test_a_dimension_cannot_break_out_of_the_attribute(self):
         # Dimensions are interpolated into markup, so a string one is untrusted
-        # input even though it is the caller's own. It is no CSS length, so it
-        # never reaches the markup.
-        with pytest.raises(ValueError, match="CSS length"):
-            _client().show(width='100%" onload="alert(1)')
+        # input even though it is the caller's own.
+        html = _client().show(width='100%" onload="alert(1)')._repr_html_()
+
+        assert 'onload="alert(1)"' not in html
+        assert "&quot;" in html
 
     def test_a_second_css_declaration_is_refused(self):
         # A dimension is a length. Anything past a semicolon would be styling
@@ -112,24 +113,15 @@ class TestShow:
         with pytest.raises(ValueError):
             _client().show(height="600px;position:fixed;top:0")
 
-    @pytest.mark.parametrize(
-        "value", ["nonsense", "600", "-5px", "auto", "1e3px"], ids=str
-    )
-    def test_a_dimension_that_is_no_css_length_is_refused(self, value):
-        # The browser drops a value it cannot read as a length and draws the
-        # frame at its default size, which is not what was asked for.
-        with pytest.raises(ValueError, match="CSS length"):
-            _client().show(height=value)
-
     @pytest.mark.parametrize("value", [True, False], ids=str)
     def test_a_bool_dimension_is_refused(self, value):
         with pytest.raises(ValueError, match="number or a CSS length"):
             _client().show(width=value)
 
     @pytest.mark.parametrize(
-        "value", ["600px", "40VH", "12.5em", ".5in", "100%", "calc(100vh - 200px)"]
+        "value", ["600px", "40VH", "calc(100vh - 200px)", "auto", "fit-content"]
     )
-    def test_a_css_length_is_kept_as_given(self, value):
+    def test_a_css_size_is_kept_as_given(self, value):
         html = _client().show(height=value)._repr_html_()
 
         assert "height:{0};".format(value) in html

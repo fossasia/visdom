@@ -140,6 +140,17 @@ class TestParsing:
         assert embed.height == "600.5px"
         assert "height:600.5px" in embed._repr_html_()
 
+    @pytest.mark.parametrize("value", ["nonsense", "-5px", "1e3px", "10px;top:0"])
+    def test_a_dimension_the_browser_would_drop_is_a_usage_error(self, value):
+        with pytest.raises(ValueError, match="CSS length"):
+            _parse("--height=" + value)
+
+    @pytest.mark.parametrize(
+        "value", ["40VH", "12.5em", ".5in", "calc(100vh-200px)", "auto", "fit-content"]
+    )
+    def test_a_css_size_is_kept_as_given(self, value):
+        assert _parse("--height=" + value).height == value
+
     @pytest.mark.parametrize(
         "line", ["--height 0", "--height -1", "--height=-400", "--height -600.5"]
     )
@@ -580,6 +591,25 @@ class TestTheRealClient:
         monkeypatch.setattr(visdom.Visdom, "session", property(lambda self: _Session()))
 
         assert self._build()._env_registered is False
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_a_refused_env_is_not_a_connection_error(self, monkeypatch, status):
+        """A read-only or login-enabled server is reachable, so the client is
+        built as usual; only the magic cares that the env is missing."""
+
+        class _Reply:
+            status_code = status
+            text = "readonly"
+
+        class _Session:
+            def post(self, url, data=None, timeout=None):
+                return _Reply()
+
+        monkeypatch.setattr(visdom.Visdom, "session", property(lambda self: _Session()))
+        client = visdom.Visdom(raise_exceptions=True, use_incoming_socket=False)
+        client._stop_session_reaper()
+
+        assert client._env_registered is False
 
     def test_an_error_answer_is_asked_again_and_every_reuse_rechecks(self, monkeypatch):
         # The 503 run leaves the env uncreated and the next run creates it.

@@ -1470,16 +1470,6 @@ def _url_eid(eid):
     )
 
 
-# A CSS length with its unit, such as "100%", "40vh" or "600px", or a calc(),
-# min(), max() or clamp() of such lengths.
-_CSS_LENGTH = re.compile(
-    r"(?:\d+(?:\.\d*)?|\.\d+)"
-    r"(?:px|%|r?em|ex|ch|[sld]?v(?:h|w|min|max)|cq(?:w|h|i|b|min|max)|cm|mm|q|in|pt|pc)"
-    r"|(?:calc|min|max|clamp)\([\w%.+\-*/, ()]*\)",
-    re.IGNORECASE,
-)
-
-
 def _embed_size(value):
     """An iframe dimension as a CSS length.
 
@@ -1487,9 +1477,7 @@ def _embed_size(value):
     finite and positive; a string is the CSS the caller wants, such as
     ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these
     end up in a ``style`` attribute, and a second declaration smuggled in after
-    a semicolon would be styling the notebook rather than sizing the frame. A
-    word that is no length, or a bool, which is a number only to Python, would
-    leave the browser to drop it and draw the frame at its default size.
+    a semicolon would be styling the notebook rather than sizing the frame.
     """
     if isinstance(value, bool):
         raise ValueError(
@@ -1499,7 +1487,7 @@ def _embed_size(value):
         )
     if not isinstance(value, numbers.Number):
         text = str(value).strip()
-        if not _CSS_LENGTH.fullmatch(text):
+        if not text or ";" in text:
             raise ValueError(
                 "iframe dimensions must be a CSS length, got {0!r}".format(value)
             )
@@ -2066,22 +2054,23 @@ class Visdom(object):
         logger.warning(message)
 
     def _register_env(self, env):
-        """Create ``env`` on the server. ``True`` when the server took it.
+        """Create ``env`` on the server. ``False`` when no server answered.
 
         A method rather than a line in ``__init__`` so that a caller holding a
         client built while the server was down -- whose frame would show the
         ``404`` -- can ask again instead of carrying the failure for the life
         of the process.
 
-        An answer is not an agreement: a server that is up but cannot take the
-        env yet answers with an error status and a body, and ``_send`` hands
-        a body back like any other, so the status has to agree too.
+        An answer is not an agreement: a read-only server, or one that wants a
+        login, is reachable but refuses the env. That is no connection error,
+        so only ``_env_registered`` records it.
         """
         self._last_post_status = None
         result = self._send({"eid": env}, endpoint="env/" + env)
         status = self._last_post_status
-        self._env_registered = result is not False and (status is None or status < 400)
-        return self._env_registered
+        reached = result is not False
+        self._env_registered = reached and (status is None or status < 400)
+        return reached
 
     def _handle_post(self, url, data=None):
         """
