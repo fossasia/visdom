@@ -22,11 +22,16 @@ on an ``offline_client`` — no server, no I/O, no sockets.
 import datetime
 import json
 import math
+import os
+import subprocess
+import sys
 from decimal import Decimal
 from fractions import Fraction
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+import visdom
 
 from visdom.utils.shared_utils import NanSafeEncoder
 
@@ -297,6 +302,68 @@ def test_pie_sends_values_and_legend_labels(capture_send):
     assert trace(sent)["type"] == "pie"
     assert trace(sent)["values"] == [1, 2, 3]
     assert trace(sent)["labels"] == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
+def test_pie_rejects_infinite_slice_value(offline_client, dtype):
+    with pytest.raises(AssertionError, match="X must contain finite values"):
+        offline_client.pie(np.array([1, np.inf], dtype=dtype))
+
+
+def test_pie_accepts_zero_and_finite_object_values(capture_send):
+    sent = capture_send(lambda v: v.pie(np.array([0, 1.5], dtype=object)))
+    assert trace(sent)["values"] == [0, 1.5]
+
+
+def test_pie_preserves_existing_masked_values(capture_send):
+    weights = np.ma.array([1.0, np.inf], mask=[False, True])
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [1.0, None]
+
+
+def test_pie_sends_validated_slice_snapshot(capture_send):
+    weights = np.array([1.0, 2.0])
+    assert_opts = visdom._assert_opts
+
+    def mutate_after_validation(opts):
+        weights[1] = np.inf
+        return assert_opts(opts)
+
+    with patch.object(visdom, "_assert_opts", side_effect=mutate_after_validation):
+        sent = capture_send(lambda v: v.pie(weights))
+    assert weights[1] == np.inf
+    assert trace(sent)["values"] == [1.0, 2.0]
+
+
+def test_pie_rejects_infinite_slice_with_python_optimization():
+    script = """
+from unittest.mock import patch
+from visdom import Visdom
+
+with patch.object(Visdom, '_handle_post', return_value=True):
+    with patch.object(Visdom, '_start_session_reaper'):
+        client = Visdom(use_incoming_socket=False)
+    try:
+        client.pie([1, float('inf')])
+    except AssertionError as error:
+        if 'X must contain finite values' not in str(error):
+            raise
+    else:
+        raise RuntimeError('infinite pie weight reached the transport')
+"""
+    env = dict(os.environ)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_pie_sends_an_ndarray_legend_as_a_list(capture_send):
