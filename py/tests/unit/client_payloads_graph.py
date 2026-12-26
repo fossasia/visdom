@@ -391,10 +391,57 @@ def test_violin_sends_one_trace_per_column(capture_send):
     assert trace(sent, 1)["y"] == [2.0, 4.0]
 
 
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize("masked", [False, True])
+def test_violin_matrix_columns_are_flat(capture_send, masked):
+    values = np.matrix([[1.0, 2.0], [3.0, 4.0]])
+    if masked:
+        values = np.ma.array(values, mask=[[False, True], [True, False]])
+    legend = np.array(["train", "val"])
+    sent = capture_send(lambda v: v.violin(values, opts={"legend": legend}))
+
+    traces = sent["payload"]["data"]
+    assert [t["name"] for t in traces] == ["train", "val"]
+    expected = [[1.0], [4.0]] if masked else [[1.0, 3.0], [2.0, 4.0]]
+    assert [t["y"] for t in traces] == expected
+
+
 def test_violin_treats_a_vector_as_a_single_violin(capture_send):
     sent = capture_send(lambda v: v.violin(X=np.array([1.0, 2.0, 3.0])))
     assert len(sent["payload"]["data"]) == 1
     assert trace(sent)["y"] == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize("orientation,axis", [("v", "y"), ("h", "x")])
+@pytest.mark.parametrize("shape", [(3,), (3, 1), (1, 3, 1)])
+def test_violin_excludes_masked_observations(capture_send, orientation, axis, shape):
+    values = np.ma.array([1.0, 999.0, 3.0], mask=[False, True, False]).reshape(shape)
+    original_data = values.data.copy()
+    original_mask = values.mask.copy()
+
+    sent = capture_send(lambda v: v.violin(values, opts={"orientation": orientation}))
+
+    assert trace(sent)[axis] == [1.0, 3.0]
+    np.testing.assert_array_equal(values.data, original_data)
+    np.testing.assert_array_equal(values.mask, original_mask)
+
+
+@pytest.mark.parametrize("orientation,axis", [("v", "y"), ("h", "x")])
+def test_violin_preserves_columns_with_independent_masks(
+    capture_send, orientation, axis
+):
+    values = np.ma.array(
+        [[1.0, 10.0, 100.0], [2.0, 20.0, 200.0], [3.0, 30.0, 300.0]],
+        mask=[[False, True, True], [True, False, True], [False, False, True]],
+    )
+    sent = capture_send(
+        lambda v: v.violin(
+            values, opts={"orientation": orientation, "legend": ["a", "b", "empty"]}
+        )
+    )
+
+    assert [t[axis] for t in sent["payload"]["data"]] == [[1.0, 3.0], [20.0, 30.0], []]
+    assert [t["name"] for t in sent["payload"]["data"]] == ["a", "b", "empty"]
 
 
 def test_violin_squeezes_higher_dimensional_input(capture_send):
@@ -592,6 +639,19 @@ def test_parallel_coordinates_keeps_the_top_experiments_by_y(capture_send):
     assert trace(sent)["line"]["color"] == [0.9, 0.5]
 
 
+def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
+    """Missing (NaN) scores must not displace measured runs when capping."""
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+            Y=np.array([np.nan, 0.9, 0.8, 0.1]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0, 5.0]
+    assert trace(sent)["line"]["color"] == [0.9, 0.8]
+
+
 def test_parallel_coordinates_leaves_a_short_matrix_alone(capture_send):
     """A cap above the row count must not reorder the experiments."""
     sent = capture_send(
@@ -728,6 +788,38 @@ def test_parallel_coordinates_reuses_opts_without_stale_dimensions_or_size(
                 opts=dict(tickvals={0: [1]}, ticktext={0: ["a", "b"]}),
             ),
             "must have the same length",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=0),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=-1),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=True),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=1.5),
+            ),
+            "must be a positive integer",
         ),
     ],
 )
