@@ -418,6 +418,17 @@ class Visdom:
         env: _OptStr = ...,
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
+    def feature_importance(
+        self,
+        names: Sequence[Any],
+        scores: Tensor,
+        errors: Optional[Tensor] = ...,
+        top_k: Optional[int] = ...,
+        sort_by: Text = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
     def surf(
         self, X: Tensor, win: _OptStr = ..., env: _OptStr = ..., opts: _OptOps = ...
     ) -> _SendReturn: ...

@@ -934,6 +934,7 @@ _PROXIED = frozenset(
         "dual_axis_lines",
         "embeddings",
         "experiment",
+        "feature_importance",
         "finish_experiment",
         "fork_env",
         "get_env_list",

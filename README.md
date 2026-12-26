@@ -382,6 +382,7 @@ The following API is currently supported:
 - [`vis.stem`](#visstem)     : stem plots
 - [`vis.heatmap`](#visheatmap)  : heatmap plots
 - [`vis.confusion_matrix`](#visconfusion_matrix)  : confusion matrix plots
+- [`vis.feature_importance`](#visfeature_importance)  : sorted feature importance bar chart
 - [`vis.bar`](#visbar)  : bar graphs
 - [`vis.histogram`](#vishistogram) : histograms
 - [`vis.histogram2d`](#vishistogram2d) : 2D histograms (density maps)
@@ -1371,6 +1372,25 @@ The following `opts` are supported:
 - `opts.showCounts`  : show raw counts in cells (`bool`; default = `True`)
 - `opts.showPercent` : show percentages in cells (`bool`; default = `True` when normalized, `False` otherwise)
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout.
+
+#### vis.feature_importance
+This function draws a sorted horizontal bar chart of model feature importances (optionally with error bars and signed positive/negative coloring).
+
+Parameters:
+- `names`: 1D sequence of feature names (length `N`)
+- `scores`: 1D sequence or array of finite numeric importance scores (length `N`)
+- `errors`: optional 1D sequence of finite non-negative error-bar half-widths (e.g., std across CV folds)
+- `top_k`: optional positive integer limiting display to the top `top_k` features after sorting
+- `sort_by`: `'abs'` (default, descending by `|score|`), `'value'` (descending by signed score), or `'none'` (preserve input order)
+
+The following `opts` are supported:
+- `opts.title`: plot title (`string`; default = `'Feature Importance'`)
+- `opts.xlabel`: x-axis label (`string`; default = `'Importance'`)
+- `opts.ylabel`: y-axis label (`string`; default = `''`)
+- `opts.color`: bar color when all displayed scores are non-negative (`string`; default = `'#1f77b4'`)
+- `opts.positive_color`: positive bar color when negative scores are present (`string`; default = `'#1f77b4'`)
+- `opts.negative_color`: negative bar color when negative scores are present (`string`; default = `'#d62728'`)
+- `opts.layoutopts`: `dict` of additional Plotly layout options
 
 #### vis.bar
 This function draws a regular, stacked, or grouped bar plot. It takes as
