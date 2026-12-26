@@ -14,6 +14,23 @@ import Pane from './Pane';
 import { copyLatexToClipboard } from './utils/LatexExport';
 import { typesetMathJax } from './utils/mathjaxHelpers';
 
+// A Map, so a subtype like "constructor" is not read off Object.prototype.
+const IMAGE_EXTENSIONS = new Map([
+  ['jpeg', 'jpg'],
+  ['svg+xml', 'svg'],
+  ['x-icon', 'ico'],
+  ['vnd.microsoft.icon', 'ico'],
+  ['x-ms-bmp', 'bmp'],
+]);
+
+// The suffix for a data URI's format; any other URL's format is unknown.
+const imageSuffix = (src) => {
+  const match = /^data:image\/([a-z0-9.+-]+)[;,]/i.exec(src || '');
+  if (!match) return '';
+  const subtype = match[1].toLowerCase();
+  return `.${IMAGE_EXTENSIONS.get(subtype) || subtype}`;
+};
+
 var ImageComparePane = function (props) {
   const { content, title, id, contentID } = props;
   const containerRef = useRef();
@@ -37,7 +54,7 @@ var ImageComparePane = function (props) {
         let link = document.createElement('a');
 
         let filenameSuffix = content.length > 1 ? `_${index + 1}` : '';
-        link.download = `${title || 'visdom_compare'}${filenameSuffix}.jpg`;
+        link.download = `${title || 'visdom_compare'}${filenameSuffix}${imageSuffix(img.src)}`;
 
         link.href = img.src;
         document.body.appendChild(link);
