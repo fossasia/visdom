@@ -151,6 +151,26 @@ const mergeAxisZoom = (
     : oldAxis;
 };
 
+function disposePlot(plotElement) {
+  // Purge removes the canvases. Keep their contexts so rapid closes can
+  // release the WebGL slots without waiting for garbage collection.
+  const contexts = Array.from(
+    plotElement.querySelectorAll('canvas'),
+    (canvas) => {
+      // An unused canvas accepts a 2D context. Avoid allocating a WebGL slot
+      // during cleanup, which could evict another pane's context.
+      if (canvas.getContext('2d')) return null;
+      return canvas.getContext('webgl2') || canvas.getContext('webgl');
+    }
+  );
+  Plotly.purge(plotElement);
+  for (const context of contexts) {
+    if (context && !context.isContextLost()) {
+      context.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+  }
+}
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -352,7 +372,7 @@ var PlotPane = (props) => {
       // Use the captured element since React clears the ref on unmount.
       Promise.allSettled([...pendingOperations.current]).then(() => {
         // A replayed mount effect must keep its live plot intact.
-        if (generation === plotGeneration.current) Plotly.purge(plotElement);
+        if (generation === plotGeneration.current) disposePlot(plotElement);
       });
     };
   }, []);
