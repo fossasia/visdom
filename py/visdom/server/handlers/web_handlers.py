@@ -2598,7 +2598,7 @@ class RetireHandler(InternalHandler):
         older_than_days = payload.get("older_than_days")
         try:
             older_than_days = float(older_than_days)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.set_status(400)
             self.write({"error": "older_than_days must be a number"})
             return
@@ -2646,6 +2646,12 @@ class DropHandler(InternalHandler):
         if payload is None:
             return
 
+        workspace_id = payload.get("workspace_id")
+        if workspace_id is not None and not isinstance(workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+
         drop = getattr(self._app, "drop_workspace", None)
         if drop is None:
             self.set_status(503)
@@ -2653,7 +2659,7 @@ class DropHandler(InternalHandler):
             return
 
         try:
-            answer, pending = drop(payload.get("workspace_id"))
+            answer, pending = drop(workspace_id)
         except ValueError:
             self.set_status(400)
             self.write({"error": "workspace_id is not a workspace id"})
