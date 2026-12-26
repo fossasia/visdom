@@ -31,24 +31,29 @@ var ImagePane = function (props) {
   var { isFocused, content } = props;
 
   // A stored image_history pane may omit `selected`, point past the end of
-  // a truncated history, or hold no frames at all. Clamp the index into
-  // range (defaulting to the last frame, matching the server's
-  // selection after an append) so rendering never indexes outside
-  // the history.
+  // a truncated history, or hold no frames at all. The raw selection is
+  // stored unclamped and only resolved against the current history at
+  // render time: clamping it into state would lose an out-of-range index
+  // (e.g. selected=2 with two frames stored as 1), and when a third frame
+  // later arrives with selected still 2, no effect would run to restore
+  // it. Missing or malformed selections fall back to the last frame,
+  // matching the server's selection after an append.
   const historyContent =
     type === 'image_history' && Array.isArray(content) ? content : null;
-  const clampSelected = (index) => {
+  const resolveSelected = (index) => {
     if (!historyContent || historyContent.length === 0) return 0;
+    const lastFrame = historyContent.length - 1;
     // Only numbers and numeric strings are valid selections. Converting
     // anything else with Number() can throw (Symbol, throwing valueOf)
-    // or silently coerce (true -> 1, [1] -> 1), so fall back to the
-    // last frame instead.
+    // or silently coerce (true -> 1, [1] -> 1, '' -> 0, ' ' -> 0), so
+    // fall back to the last frame instead.
     if (typeof index !== 'number' && typeof index !== 'string') {
-      return historyContent.length - 1;
+      return lastFrame;
     }
+    if (typeof index === 'string' && index.trim() === '') return lastFrame;
     const parsed = Number(index);
-    if (!Number.isFinite(parsed)) return historyContent.length - 1;
-    return Math.min(Math.max(Math.trunc(parsed), 0), historyContent.length - 1);
+    if (!Number.isFinite(parsed)) return lastFrame;
+    return Math.min(Math.max(Math.trunc(parsed), 0), lastFrame);
   };
 
   // state variables
@@ -59,9 +64,8 @@ var ImagePane = function (props) {
   const mouseLocationRef = useRef({ x: null, y: null });
   const [view, setView] = useState({ scale: 1, tx: 0, ty: 0 });
   const [imgDim, setImgDim] = useState({ width: null, height: 0 });
-  const [actualSelected, setActualSelected] = useState(() =>
-    clampSelected(selected)
-  );
+  // Store the raw selection; resolveSelected clamps it at render time.
+  const [actualSelected, setActualSelected] = useState(selected);
   const [mouseLocation, setMouseLocation] = useState({
     x: 0,
     y: 0,
@@ -265,10 +269,12 @@ var ImagePane = function (props) {
   // reset image selection upon property change
   useEffect(() => {
     if (selected !== undefined) {
-      setActualSelected(clampSelected(selected));
+      // Keep the raw value: an out-of-range index must survive until
+      // enough frames arrive for it to become valid. Re-running on
+      // content changes would override a manual slider selection, so
+      // only a changed `selected` prop resets it.
+      setActualSelected(selected);
     }
-    // clampSelected reads the current history; re-running on content
-    // changes would override a slider selection made in the meantime.
   }, [selected]);
 
   useEffect(() => {
@@ -395,7 +401,7 @@ var ImagePane = function (props) {
 
   // add image slider as widget
   if (type === 'image_history') {
-    const selectedIndex = clampSelected(actualSelected);
+    const selectedIndex = resolveSelected(actualSelected);
     if (props.show_slider && historyContent && historyContent.length > 0) {
       widgets.push(
         <div className="widget" key="image_slider">

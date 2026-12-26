@@ -100,11 +100,13 @@ function renderContent(id, pane, pc) {
   if (t === 'image_history') {
     let src = c && c.src;
     if (!src && Array.isArray(c) && c.length) {
-      // Match ImagePane: a missing or malformed selection shows the
-      // last frame, matching the server's selection after an append.
-      const parsed = (typeof pane.selected === 'number' ||
-        typeof pane.selected === 'string')
-        ? Number(pane.selected) : NaN;
+      // Match ImagePane: a missing or malformed selection (including a
+      // blank string, which Number() would coerce to 0) shows the last
+      // frame, matching the server's selection after an append.
+      const raw = pane.selected;
+      const parsed = (typeof raw === 'number' ||
+        (typeof raw === 'string' && raw.trim() !== ''))
+        ? Number(raw) : NaN;
       const idx = Number.isFinite(parsed) ? Math.trunc(parsed) : c.length - 1;
       const item = c[Math.min(c.length - 1, Math.max(0, idx))];
       src = item && (item.src || (typeof item === 'string' ? item : null));

@@ -341,7 +341,7 @@ test.describe('Image Pane', () => {
         { selected: 99 }
       ),
       // Malformed `selected` values: default to the last frame instead
-      // of throwing or coercing (true -> 1, [1] -> 1).
+      // of throwing or coercing (true -> 1, [1] -> 1, '' -> 0).
       pane(
         'object-selected',
         'Object selected',
@@ -359,6 +359,18 @@ test.describe('Image Pane', () => {
         'Boolean selected',
         [frame('Boolean frame 0'), frame('Boolean frame 1')],
         { selected: true }
+      ),
+      pane(
+        'blank-selected',
+        'Blank selected',
+        [frame('Blank frame 0'), frame('Blank frame 1')],
+        { selected: '' }
+      ),
+      pane(
+        'space-selected',
+        'Space selected',
+        [frame('Space frame 0'), frame('Space frame 1')],
+        { selected: ' ' }
       ),
       // No frames: renders an empty pane, no slider, no crash.
       pane('empty-history', 'Empty history', [], { selected: 0 }),
@@ -381,24 +393,110 @@ test.describe('Image Pane', () => {
 
       await page.goto(`/env/${env}`);
 
-      // All six panes render; malformed selections show the last frame.
-      await expect(page.locator(WIN_SEL)).toHaveCount(6);
+      // All eight panes render; missing/malformed selections (blank
+      // strings included) show the last frame.
+      await expect(page.locator(WIN_SEL)).toHaveCount(8);
       await expect(page.getByText('Missing frame 1')).toBeVisible();
       await expect(page.getByText('Clamped frame 1')).toBeVisible();
       await expect(page.getByText('Object frame 1')).toBeVisible();
       await expect(page.getByText('Array frame 1')).toBeVisible();
       await expect(page.getByText('Boolean frame 1')).toBeVisible();
-      await expect(page.locator(`${WIN_SEL} img.content-image`)).toHaveCount(6);
+      await expect(page.getByText('Blank frame 1')).toBeVisible();
+      await expect(page.getByText('Space frame 1')).toBeVisible();
+      await expect(page.locator(`${WIN_SEL} img.content-image`)).toHaveCount(8);
 
-      // Sliders only for the five non-empty histories, clamped in range.
+      // Sliders only for the seven non-empty histories, clamped in range.
       const sliders = page.locator(`${WIN_SEL} .widget input[type="range"]`);
-      await expect(sliders).toHaveCount(5);
+      await expect(sliders).toHaveCount(7);
       const sliderValues = await sliders.evaluateAll((inputs) =>
         inputs.map((input) => input.value).sort()
       );
-      expect(sliderValues).toEqual(['1', '1', '1', '1', '1']);
+      expect(sliderValues).toEqual(['1', '1', '1', '1', '1', '1', '1']);
 
       expect(pageErrors).toEqual([]);
+    } finally {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  });
+
+  test('image_history appends to an initially out-of-range selection', async ({
+    page,
+    request,
+  }) => {
+    // Regression test: with two frames and selected=2 the pane shows
+    // frame 1, but the raw index must be kept. Appending a third frame
+    // sets selected to 2 again (unchanged), so a selection clamped into
+    // state early would stay stuck on frame 1.
+    const env = `image_history_append_${Math.floor(Math.random() * 1e6)}`;
+    const frame = (caption) => ({
+      src:
+        'data:image/png;base64,' +
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk' +
+        '+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      caption,
+    });
+    const stored = {
+      command: 'window',
+      version: 1,
+      id: 'append-selected',
+      contentID: 'append-selected-content',
+      title: 'Append selected',
+      type: 'image_history',
+      content: [frame('Append frame 0'), frame('Append frame 1')],
+      selected: 2,
+      show_slider: true,
+      width: 300,
+      height: 400,
+    };
+
+    try {
+      const seeded = await request.post('/win_data', {
+        data: { eid: env, win: stored.id, data: JSON.stringify(stored) },
+      });
+      expect(seeded.ok()).toBe(true);
+
+      await page.goto(`/env/${env}`);
+      const slider = page.locator(`${WIN_SEL} .widget input[type="range"]`);
+      await expect(page.getByText('Append frame 1')).toBeVisible();
+      await expect(slider).toHaveValue('1');
+
+      // Append frame 2; the server sets selected to 2, the same value
+      // the pane already had, so only render-time clamping can move it.
+      const appended = await request.post('/update', {
+        data: {
+          eid: env,
+          win: stored.id,
+          data: [{ type: 'image_history', content: frame('Append frame 2') }],
+        },
+      });
+      expect(appended.ok()).toBe(true);
+      await expect(page.getByText('Append frame 2')).toBeVisible();
+      await expect(slider).toHaveValue('2');
+
+      // A manual slider selection survives an unrelated rerender (here
+      // an opts-only title update with selected unchanged).
+      await slider.evaluate((range) => {
+        const nativeSet = Object.getOwnPropertyDescriptor(
+          window.HTMLInputElement.prototype,
+          'value'
+        ).set;
+        nativeSet.call(range, 0);
+        range.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await expect(page.getByText('Append frame 0')).toBeVisible();
+      await expect(slider).toHaveValue('0');
+
+      const retitled = await request.post('/update', {
+        data: {
+          eid: env,
+          win: stored.id,
+          opts: { title: 'Append selected renamed' },
+        },
+      });
+      expect(retitled.ok()).toBe(true);
+      await expect(page.getByText('Append selected renamed')).toBeVisible();
+      await expect(page.getByText('Append frame 0')).toBeVisible();
+      await expect(slider).toHaveValue('0');
     } finally {
       await request.post('/delete_env', { data: { eid: env } });
     }
