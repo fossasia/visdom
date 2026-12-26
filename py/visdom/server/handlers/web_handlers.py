@@ -1925,6 +1925,8 @@ class ExperimentLogHandler(BaseHandler):
         handler.mark_dirty(eid)
         if is_new_env:
             broadcast_envs(handler)
+        if action == "log" and tags is not None:
+            broadcast_tags(handler, eid, tags_to_mapping(experiment.tags))
 
         live_updates = getattr(handler, "live_updates", None)
         if live_updates is not None:

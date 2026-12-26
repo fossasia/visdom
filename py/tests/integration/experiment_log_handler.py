@@ -26,14 +26,18 @@ from unittest import mock
 import pytest
 
 from visdom.data_model import JSONStore
-from visdom.experiments import ExperimentStore
+from visdom.experiments import ExperimentStore, tags_to_mapping
+from visdom.server.app import Application
 
+from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
 
 pytestmark = pytest.mark.integration
 
 
 class TestExperimentLogEndpoint(VisdomHTTPTestCase):
+    _app: Application
+
     def read_experiment(self, eid):
         """Read the persisted experiment straight from disk via a fresh store."""
         return ExperimentStore(JSONStore(self.env_path)).get_experiment(eid)
@@ -60,6 +64,106 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         self.assertEqual(exp.get_param("epochs").value, 10)
         self.assertEqual(exp.get_param("epochs").dtype, "int")
         self.assertEqual(exp.tags[0].value, "mnist")
+
+    def test_log_tags_broadcasts_the_complete_merged_mapping(self):
+        seeded = self.post_json(
+            "/experiments/log",
+            {"eid": "main", "tags": {"dataset": "mnist", "stage": "training"}},
+        )
+        self.assertEqual(seeded.code, 200)
+        subscribers = [FakeSocket("first"), FakeSocket("second")]
+        self._app.subs.update({socket.sid: socket for socket in subscribers})
+
+        response = self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"stage": "evaluation"}}
+        )
+
+        self.assertEqual(response.code, 200)
+        stored = tags_to_mapping(self.read_experiment("main").tags)
+        self.assertEqual(stored, {"dataset": "mnist", "stage": "evaluation"})
+        expected = {"command": "tags_update", "data": {"eid": "main", "tags": stored}}
+        for socket in subscribers:
+            self.assertEqual(
+                [
+                    message
+                    for message in socket.sent
+                    if message.get("command") == "tags_update"
+                ],
+                [expected],
+            )
+
+    def test_log_broadcasts_tags_when_creating_an_environment(self):
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+
+        response = self.post_json(
+            "/experiments/log", {"eid": "run-a", "tags": {"dataset": "mnist"}}
+        )
+
+        self.assertEqual(response.code, 200)
+        self.assertEqual(
+            socket.last("tags_update"),
+            {
+                "command": "tags_update",
+                "data": {"eid": "run-a", "tags": {"dataset": "mnist"}},
+            },
+        )
+
+    def test_log_empty_tags_broadcasts_the_existing_mapping(self):
+        self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"dataset": "mnist"}}
+        )
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+
+        response = self.post_json("/experiments/log", {"eid": "main", "tags": {}})
+
+        self.assertEqual(response.code, 200)
+        self.assertEqual(
+            socket.last("tags_update"),
+            {
+                "command": "tags_update",
+                "data": {"eid": "main", "tags": {"dataset": "mnist"}},
+            },
+        )
+
+    def test_writes_without_tag_updates_do_not_broadcast_tags(self):
+        self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"dataset": "mnist"}}
+        )
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        requests = [
+            {"eid": "main", "params": {"lr": 0.01}},
+            {"eid": "main", "tags": None},
+            {"eid": "main", "action": "metrics", "metrics": {"loss": 0.1}},
+            {"eid": "main", "action": "finish"},
+        ]
+
+        for payload in requests:
+            with self.subTest(payload=payload):
+                socket.messages.clear()
+                response = self.post_json("/experiments/log", payload)
+                self.assertEqual(response.code, 200)
+                self.assertNotIn("tags_update", socket.commands())
+
+    def test_rejected_tag_update_does_not_broadcast(self):
+        self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"stage": "training"}}
+        )
+        self.post_json("/experiments/log", {"eid": "main", "action": "finish"})
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+
+        response = self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"stage": "evaluation"}}
+        )
+
+        self.assertEqual(response.code, 409)
+        self.assertNotIn("tags_update", socket.commands())
+        self.assertEqual(
+            tags_to_mapping(self.read_experiment("main").tags), {"stage": "training"}
+        )
 
     def test_action_defaults_to_log(self):
         resp = self.post_json(

@@ -1,0 +1,165 @@
+/**
+ * Copyright 2017-present, The Visdom Authors
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ *
+ */
+
+const { test, expect } = require('@playwright/test');
+
+const scenarios = [
+  {
+    name: 'live experiment tags survive a delayed initial snapshot',
+    updates: [{ tags: { stage: 'second' } }],
+  },
+  {
+    name: 'the latest live tag update wins over the initial snapshot',
+    updates: [{ tags: { stage: 'second' } }, { tags: { stage: 'third' } }],
+  },
+  {
+    name: 'a delayed snapshot does not restore replaced tag keys',
+    initial: { stage: 'first', obsolete: 'old' },
+    updates: [{ tags: { stage: 'second' }, replace: true }],
+  },
+  {
+    name: 'a delayed snapshot does not restore cleared tags',
+    updates: [{ tags: { stage: 'second' } }, { tags: {}, replace: true }],
+  },
+  {
+    name: 'reconnecting invalidates an older pending tag snapshot',
+    updates: [{ tags: { stage: 'second' } }],
+    reconnect: true,
+  },
+  {
+    name: 'a failed tag snapshot keeps live updates and permits a fresh sync',
+    updates: [{ tags: { stage: 'second' } }],
+    reject: true,
+  },
+];
+
+for (const scenario of scenarios) {
+  test(scenario.name, async ({ page, request }) => {
+    const suffix = Date.now();
+    const env = `tagsync-${suffix}`;
+    const untouched = `tagkeep-${suffix}`;
+    const initial = scenario.initial || { stage: 'first' };
+    let releaseSnapshot;
+    let captureSnapshot;
+    const release = new Promise((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    const captured = new Promise((resolve) => {
+      captureSnapshot = resolve;
+    });
+    const tree = page.locator(
+      '.rc-tree-select-dropdown:not(.rc-tree-select-dropdown-hidden)'
+    );
+    const tagLabel = (tags) => {
+      const entries = Object.entries(tags).map(
+        ([key, value]) => `${key}=${value}`
+      );
+      return tree.getByText(
+        entries.length ? `${env} [${entries.join(', ')}]` : env,
+        { exact: true }
+      );
+    };
+    const untouchedLabel = tree.getByText(`${untouched} [marker=snapshot]`, {
+      exact: true,
+    });
+    const reconnect = async () => {
+      await page.locator('text=online').first().click();
+      await expect(page.locator('text=offline').first()).toBeVisible();
+      await page.locator('text=offline').first().click();
+      await expect(page.locator('text=online').first()).toBeVisible();
+      await page.locator('.navbar-form .rc-tree-select').first().click();
+      await expect(untouchedLabel).toBeVisible();
+    };
+
+    try {
+      expect(
+        (
+          await request.post('/experiments/log', {
+            data: { eid: env, tags: initial },
+          })
+        ).ok()
+      ).toBe(true);
+      expect(
+        (
+          await request.post('/experiments/log', {
+            data: { eid: untouched, tags: { marker: 'snapshot' } },
+          })
+        ).ok()
+      ).toBe(true);
+      await page.route(
+        '**/experiments/tags',
+        async (route) => {
+          const response = await route.fetch();
+          captureSnapshot(await response.json());
+          await release;
+          if (scenario.reject) {
+            await route.fulfill({
+              status: 503,
+              json: { error: 'unavailable' },
+            });
+          } else {
+            await route.fulfill({ response });
+          }
+        },
+        { times: 1 }
+      );
+      await page.goto('/', { waitUntil: 'domcontentloaded' });
+      expect((await captured)[env]).toEqual(initial);
+      await expect(page.locator('text=online').first()).toBeVisible();
+      await page.locator('.navbar-form .rc-tree-select').first().click();
+      await expect(untouchedLabel).toHaveCount(0);
+
+      for (const update of scenario.updates) {
+        const endpoint = update.replace
+          ? '/experiments/tags'
+          : '/experiments/log';
+        const data = { eid: env, tags: update.tags };
+        if (update.replace)
+          Object.assign(data, { action: 'set', append: false });
+        expect((await request.post(endpoint, { data })).ok()).toBe(true);
+        await expect(tagLabel(update.tags)).toBeVisible();
+      }
+      const latest = tagLabel(
+        scenario.updates[scenario.updates.length - 1].tags
+      );
+      if (scenario.reconnect) await reconnect();
+
+      const completed = page.waitForResponse((response) =>
+        response.url().endsWith('/experiments/tags')
+      );
+      releaseSnapshot();
+      await (await completed).finished();
+      if (scenario.reject) {
+        await expect(
+          page.getByText('Unable to load environment tags.', { exact: true })
+        ).toBeVisible();
+        await expect(latest).toBeVisible();
+        await reconnect();
+      } else if (scenario.reconnect) {
+        // Drain rendering after the obsolete response; the fresh sync's marker
+        // was already visible before the old response was released.
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve))
+            )
+        );
+      } else {
+        // Prove React applied the snapshot before checking retained live tags.
+        await expect(untouchedLabel).toBeVisible();
+      }
+      await expect(latest).toBeVisible();
+    } finally {
+      releaseSnapshot();
+      await page.unrouteAll({ behavior: 'wait' });
+      await request.post('/delete_env', { data: { eid: env } });
+      await request.post('/delete_env', { data: { eid: untouched } });
+    }
+  });
+}
