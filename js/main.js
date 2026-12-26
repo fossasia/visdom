@@ -215,6 +215,7 @@ const App = () => {
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
   const localStorageTimer = useRef(null);
+  const skipRelayout = useRef(false);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
   const latestRef = useRef({});
@@ -476,21 +477,38 @@ const App = () => {
   };
 
   const onReloadMessage = ({ data, eid }) => {
+    let changed = false;
     for (const paneID in data) {
       const layoutKey = keyLS(paneID, eid);
       // Moves only reach the server on save, so a saved layout that did not
       // change must not replace the one in this browser.
-      if (
-        markLayoutSynced(eid, paneID, data[paneID]) ||
-        localStorage.getItem(layoutKey) === null
-      ) {
+      const isNew = markLayoutSynced(eid, paneID, data[paneID]);
+      if (isNew || localStorage.getItem(layoutKey) === null) {
         localStorage.setItem(layoutKey, JSON.stringify(data[paneID]));
       }
+      changed = changed || isNew;
     }
+
+    const { selection, filterString } = latestRef.current;
+    if (!changed || eid !== selection.envIDs[0]) return;
+
+    // After a reconnect the panes are already open and would be stored again
+    // with their old layout.
+    setStoreData((prev) => ({
+      ...prev,
+      layout: prev.layout.map(
+        (item) =>
+          safeJsonParse(localStorage.getItem(keyLS(item.i, eid))) || item
+      ),
+    }));
+    // repacking would move the panes away from where they were saved
+    skipRelayout.current =
+      selection.layoutID === DEFAULT_LAYOUT && !filterString;
   };
 
   const onLayoutMessage = ({ data, update }) => {
     if (update) parseLayoutsFromServer(data);
+    else if (skipRelayout.current) skipRelayout.current = false;
     else relayout();
   };
 

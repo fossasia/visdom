@@ -120,6 +120,22 @@ test.describe('Saved pane layout', () => {
     expect(await paneBoxes(otherPage)).toEqual(await paneBoxes(page));
   });
 
+  test('is applied to an open tab that reconnects', async ({ page }) => {
+    const saved = await paneBoxes(page);
+    expect(await paneBoxes(otherPage)).not.toEqual(saved);
+
+    await otherPage.getByRole('button', { name: 'online' }).click();
+    await otherPage.getByRole('button', { name: 'offline' }).click();
+    await expect.poll(() => paneBoxes(otherPage)).toEqual(saved);
+
+    // the next change must not store the old layout again
+    await dragMouse(otherPage, resizeHandle(otherPage, 'one'), 60, 45);
+    const { two, three } = await paneBoxes(otherPage);
+    await openPanes(otherPage, env);
+    expect(await paneBoxes(otherPage)).toMatchObject({ two, three });
+    expect(two.slice(2)).toEqual(saved.two.slice(2));
+  });
+
   test('does not undo later unsaved moves', async ({ page }) => {
     const saved = await paneBoxes(page);
     await dragMouse(page, resizeHandle(page, 'three'), 40, 30);
