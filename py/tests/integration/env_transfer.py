@@ -23,8 +23,10 @@ through the in-process server for one assertion.
 import json
 import os
 import uuid
+from unittest import mock
 
 import pytest
+import tornado.escape
 
 from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
@@ -302,16 +304,19 @@ class TestEnvPostValidation(VisdomHTTPTestCase):
         self.assertEqual(resp.code, 400)
         self.assertNotIn("layout", socket.commands())
 
-    def test_deeply_nested_json_is_a_bad_request_with_no_side_effects(self):
+    def test_a_decoder_recursion_error_is_a_bad_request_with_no_side_effects(self):
+        # How deep JSON must nest before the decoder gives up depends on the
+        # Python version, so raise the RecursionError directly instead.
         socket = self.subscribe()
-        depth = 100_000  # far past the interpreter's recursion limit
-        body = (
-            '{"sid": "sub_0", "eid": "fresh", "x": ' + "[" * depth + "]" * depth + "}"
-        )
-        resp = self.post_raw(body)
+        with mock.patch.object(
+            tornado.escape, "json_decode", side_effect=RecursionError
+        ) as decode:
+            resp = self.post_raw('{"sid": "sub_0", "eid": "fresh"}')
+        self.assertTrue(decode.called)
         self.assertEqual(resp.code, 400)
         self.assertIn("valid JSON", resp.reason)
         self.assertEqual(sorted(self._app.state), ["main"])
+        self.assertNotIn("layout", socket.commands())
         self.assertEqual(socket.messages, [])
 
     def test_an_empty_body_changes_nothing(self):
