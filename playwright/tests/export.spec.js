@@ -210,7 +210,12 @@ test.describe('Test Export All Plots', () => {
     const downloadedStems = downloads.map((d) =>
       d.filename.replace(/\.svg$/, '')
     );
-    expect(downloadedStems).toEqual(['_line_plot_a_', '_line_plot_b_']);
+    // In polling mode the two panes can land in a different layout order, so
+    // compare the exported names without depending on creation order.
+    expect([...downloadedStems].sort()).toEqual([
+      '_line_plot_a_',
+      '_line_plot_b_',
+    ]);
     expect(downloadedStems).not.toContain('scatter_plot');
     expect(downloadedStems).not.toContain(hiddenGraphIds[0]);
   });
