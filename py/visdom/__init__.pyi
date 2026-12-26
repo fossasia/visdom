@@ -496,8 +496,8 @@ class Visdom:
     ) -> _SendReturn: ...
     def html_table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -532,8 +532,8 @@ class Visdom:
     ) -> _SendReturn: ...
     def table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
