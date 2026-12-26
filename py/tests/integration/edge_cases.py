@@ -46,6 +46,10 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
     def test_forward_slash_becomes_underscore(self):
         self._assert_escaped_to("a/b", "a_b")
 
+    def test_env_page_escapes_environment_ids(self):
+        self._assert_escaped_to("a/b", "a_b")
+        self.assertEqual(self.fetch("/env/a%2Fb").code, 200)
+
     def test_backslash_becomes_underscore(self):
         self._assert_escaped_to("a\\b", "a_b")
 
@@ -347,13 +351,13 @@ class TestDeleteEnvEndpoint(VisdomHTTPTestCase):
         """A delete_env request with boolean 'eid' returns HTTP 400."""
         resp = self.post_json("/delete_env", {"eid": True})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'eid' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: eid", resp.reason)
 
     def test_structured_eid_returns_400(self):
         """A delete_env request with structured 'eid' returns HTTP 400."""
         resp = self.post_json("/delete_env", {"eid": [1, 2]})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'eid' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: eid", resp.reason)
 
     def test_empty_string_or_whitespace_eid_deletes_empty_env(self):
         """A delete_env request with empty or whitespace-only 'eid' deletes an empty env."""
@@ -436,13 +440,13 @@ class TestEnvStateEndpoint(VisdomHTTPTestCase):
         """An env_state request with boolean 'eid' returns HTTP 400."""
         resp = self.post_json("/env_state", {"eid": True})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'eid' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: eid", resp.reason)
 
     def test_structured_eid_returns_400(self):
         """An env_state request with structured 'eid' returns HTTP 400."""
         resp = self.post_json("/env_state", {"eid": [1, 2]})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'eid' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: eid", resp.reason)
 
     def test_empty_body_returns_all_envs(self):
         """An env_state request with an empty body or empty object returns all environment IDs."""
@@ -542,33 +546,33 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         """A win_exists request with boolean 'eid' returns HTTP 400."""
         resp = self.post_json("/win_exists", {"win": "w1", "eid": True})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'eid' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: eid", resp.reason)
 
     def test_structured_eid_returns_400(self):
         """A win_exists request with structured 'eid' returns HTTP 400."""
         resp = self.post_json("/win_exists", {"win": "w1", "eid": [1, 2]})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'eid' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: eid", resp.reason)
 
     def test_structured_win_returns_400(self):
         """A win_exists request with structured 'win' returns HTTP 400."""
         resp = self.post_json("/win_exists", {"win": [1, 2], "eid": "main"})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'win' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: win", resp.reason)
 
         resp2 = self.post_json("/win_exists", {"win": {"a": 1}, "eid": "main"})
         self.assertEqual(resp2.code, 400)
-        self.assertIn("'win' must be a string or number", resp2.reason)
+        self.assertIn("invalid required field: win", resp2.reason)
 
     def test_null_or_boolean_win_returns_400(self):
         """A win_exists request with null or boolean 'win' returns HTTP 400."""
         resp = self.post_json("/win_exists", {"win": None, "eid": "main"})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'win' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: win", resp.reason)
 
         resp2 = self.post_json("/win_exists", {"win": True, "eid": "main"})
         self.assertEqual(resp2.code, 400)
-        self.assertIn("'win' must be a string or number", resp2.reason)
+        self.assertIn("invalid required field: win", resp2.reason)
 
     def test_numeric_win_matches_string_key(self):
         """A win_exists request with numeric win matches window with string key."""
@@ -591,50 +595,57 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         for invalid_win in ([1, 2], {"a": 1}, True):
             resp_data = self.post_json("/win_data", {"win": invalid_win, "eid": "main"})
             self.assertEqual(resp_data.code, 400)
-            self.assertIn("'win' must be a string or number", resp_data.reason)
+            self.assertIn("invalid required field: win", resp_data.reason)
 
             resp_close = self.post_json("/close", {"win": invalid_win, "eid": "main"})
             self.assertEqual(resp_close.code, 400)
-            self.assertIn("'win' must be a string or number", resp_close.reason)
+            self.assertIn("invalid required field: win", resp_close.reason)
 
             resp_update = self.post_json(
                 "/update",
                 {"win": invalid_win, "eid": "main", "opts": {"title": "t"}},
             )
             self.assertEqual(resp_update.code, 400)
-            self.assertIn("'win' must be a string or number", resp_update.reason)
+            self.assertIn("invalid required field: win", resp_update.reason)
 
     def test_empty_or_whitespace_win_returns_400(self):
-        """Empty string or whitespace-only win is rejected with HTTP 400."""
-        for empty_win in ("", "   ", "\t\n"):
+        """Empty string stays valid for /win_exists (v0.3.1 check_connection); whitespace and other win endpoints reject."""
+        resp_empty_exists = self.post_json("/win_exists", {"win": "", "eid": "main"})
+        self.assertEqual(resp_empty_exists.code, 200)
+        self.assertEqual(resp_empty_exists.body.decode(), "false")
+
+        for empty_win in ("   ", "\t\n"):
             resp_exists = self.post_json(
                 "/win_exists", {"win": empty_win, "eid": "main"}
             )
             self.assertEqual(resp_exists.code, 400)
-            self.assertIn("'win' must be a string or number", resp_exists.reason)
+            self.assertIn("invalid required field: win", resp_exists.reason)
 
+        for empty_win in ("", "   ", "\t\n"):
             resp_data = self.post_json("/win_data", {"win": empty_win, "eid": "main"})
             self.assertEqual(resp_data.code, 400)
-            self.assertIn("'win' must be a string or number", resp_data.reason)
+            self.assertIn("invalid required field: win", resp_data.reason)
 
             resp_close = self.post_json("/close", {"win": empty_win, "eid": "main"})
             self.assertEqual(resp_close.code, 400)
-            self.assertIn("'win' must be a string or number", resp_close.reason)
+            self.assertIn("invalid required field: win", resp_close.reason)
 
-    def test_float_string_win_matches_integer_key(self):
-        """A float-string win like '42.0' resolves to integer string key '42'."""
+    def test_string_win_ids_match_verbatim(self):
+        """Numeric-looking string IDs must not alias a different pane ID."""
         self.create_text_window(eid="main", content="content for 42", win="42")
-        resp_exists = self.post_json("/win_exists", {"win": "42.0", "eid": "main"})
-        self.assertEqual(resp_exists.code, 200)
-        self.assertEqual(resp_exists.body.decode(), "true")
+        for other_id in ("042", " 42", "4.2e1", "42.0"):
+            resp_exists = self.post_json(
+                "/win_exists", {"win": other_id, "eid": "main"}
+            )
+            self.assertEqual(resp_exists.code, 200)
+            self.assertEqual(resp_exists.body.decode(), "false")
 
-        resp_data = self.post_json("/win_data", {"win": "42.0", "eid": "main"})
-        self.assertEqual(resp_data.code, 200)
-        data = json.loads(resp_data.body.decode())
-        self.assertEqual(data.get("id"), "42")
+            resp_close = self.post_json("/close", {"win": other_id, "eid": "main"})
+            self.assertEqual(resp_close.code, 200)
+            self.assertIn("42", self.panes("main"))
 
-    def test_data_endpoint_omitted_or_null_win_dumps_all(self):
-        """A win_data request without 'win' or with null 'win' dumps the whole env."""
+    def test_data_endpoint_null_win_dumps_all_and_omitted_win_returns_400(self):
+        """A win_data request with null 'win' dumps the whole env; omitting 'win' returns 400."""
         self.create_text_window(eid="main", content="first", win="w1")
         self.create_text_window(eid="main", content="second", win="w2")
 
@@ -645,20 +656,18 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertIn("w2", data_none)
 
         resp_omitted = self.post_json("/win_data", {"eid": "main"})
-        self.assertEqual(resp_omitted.code, 200)
-        data_omitted = json.loads(resp_omitted.body.decode())
-        self.assertIn("w1", data_omitted)
-        self.assertIn("w2", data_omitted)
+        self.assertEqual(resp_omitted.code, 400)
+        self.assertIn("missing required field: win", resp_omitted.reason)
 
     def test_close_endpoint_validates_win_even_if_eid_missing(self):
         """A close request with invalid win returns 400 even if env does not exist."""
         resp = self.post_json("/close", {"eid": "nonexistent_env", "win": [1, 2]})
         self.assertEqual(resp.code, 400)
-        self.assertIn("'win' must be a string or number", resp.reason)
+        self.assertIn("invalid required field: win", resp.reason)
 
         resp2 = self.post_json("/close", {"eid": "nonexistent_env", "win": ""})
         self.assertEqual(resp2.code, 400)
-        self.assertIn("'win' must be a string or number", resp2.reason)
+        self.assertIn("invalid required field: win", resp2.reason)
 
     def test_client_check_connection_succeeds_against_validated_server(self):
         """Visdom.check_connection() succeeds against /win_exists validation."""
@@ -746,7 +755,7 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
                 "/win_data", {"eid": "nonexistent_env", "win": invalid_win}
             )
             self.assertEqual(resp.code, 400)
-            self.assertIn("'win' must be a string or number", resp.reason)
+            self.assertIn("invalid required field: win", resp.reason)
 
         resp_missing = self.post_json(
             "/win_data", {"eid": "nonexistent_env", "win": "w1"}

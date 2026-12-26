@@ -145,7 +145,7 @@ def test_extract_eid_rejects_non_string_or_number(invalid_eid):
     with pytest.raises(tornado.web.HTTPError) as exc_info:
         extract_eid({"eid": invalid_eid})
     assert exc_info.value.status_code == 400
-    assert "'eid' must be a string or number" in exc_info.value.reason
+    assert "invalid required field: eid" in exc_info.value.reason
 
 
 # ----------------------------------------------------------- hash_password ----
@@ -199,6 +199,23 @@ def test_layout_create_only_fills_in_the_empty_layout_an_append_sends():
     assert create_args_for_append(both)["layout"] == {"title": "explicit"}
 
     assert create_args_for_append({"data": []})["layout"] == {}
+
+
+def test_append_takes_opts_create_under_the_opts_it_sends():
+    args = {"data": [], "opts": {"xlabel": "epoch"}, "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(args)["opts"] == {"xlabel": "epoch", "title": "Loss"}
+
+    empty = {"data": [], "opts": {"title": ""}, "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(empty)["opts"]["title"] == ""
+
+    no_opts = {"data": [], "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(no_opts)["opts"] == {"title": "Loss"}
+
+
+def test_append_doesnt_name_the_pane_after_the_layout():
+    """As on a create: the layout's title isn't the pane's, which comes from opts."""
+    args = {"data": [], "opts": {}, "layout_create": {"title": {"text": "Inner"}}}
+    assert create_args_for_append(args)["opts"] == {}
 
 
 # --------------------------------------------------------------- stringify ----
@@ -537,15 +554,10 @@ def test_send_to_sources_with_no_sources_does_not_encode():
         0,
         -1,
         10**400,
-        *(
-            [np.int64(42), np.int32(10), np.float64(3.14), np.float32(2.5)]
-            if np is not None
-            else []
-        ),
     ],
 )
 def test_validate_win_accepts_valid_identifiers(valid_win):
-    """String and finite real numbers (including NumPy scalars) pass validation."""
+    """Strings and safe finite int/float numbers pass validation."""
     _validate_win(valid_win)
 
 
@@ -564,19 +576,21 @@ def test_validate_win_accepts_valid_identifiers(valid_win):
         [1, 2],
         {"a": 1},
         1 + 2j,
-        *(
-            [np.bool_(True), np.bool_(False), np.nan, np.inf, -np.inf]
-            if np is not None
-            else []
-        ),
     ],
 )
 def test_validate_win_rejects_invalid_identifiers(invalid_win):
-    """Non-strings, non-real numbers, booleans, empty strings, and NaN/Inf raise 400."""
+    """Non-strings, booleans, empty/whitespace strings, and NaN/Inf raise 400."""
     with pytest.raises(tornado.web.HTTPError) as exc_info:
         _validate_win(invalid_win)
     assert exc_info.value.status_code == 400
-    assert "'win' must be a string or number" in exc_info.value.reason
+    assert "invalid required field: win" in exc_info.value.reason
+
+
+def test_validate_win_allows_empty_only_when_requested():
+    _validate_win("", allow_empty=True)
+    with pytest.raises(tornado.web.HTTPError) as exc_info:
+        _validate_win("   ", allow_empty=True)
+    assert exc_info.value.status_code == 400
 
 
 # ---------------------------------------------------------- _resolve_win_key ----
@@ -588,23 +602,19 @@ def test_resolve_win_key_direct_and_none():
     assert _resolve_win_key({"w1": {}}, "w2") == "w2"
 
 
-def test_resolve_win_key_symmetric_numeric_matching():
+def test_resolve_win_key_maps_only_numeric_wins_not_strings():
     env_jsons = {"42": "string_key", 100: "int_key"}
     assert _resolve_win_key(env_jsons, 42) == "42"
     assert _resolve_win_key(env_jsons, 42.0) == "42"
-    assert _resolve_win_key(env_jsons, "42.0") == "42"
     assert _resolve_win_key(env_jsons, 100) == 100
-    assert _resolve_win_key(env_jsons, "100") == 100
-    assert _resolve_win_key(env_jsons, "100.0") == 100
     assert _resolve_win_key(env_jsons, 100.0) == 100
-    if np is not None:
-        assert _resolve_win_key(env_jsons, np.int64(42)) == "42"
-        assert _resolve_win_key(env_jsons, np.float64(42.0)) == "42"
+    for alias in ("042", " 42", "4.2e1", "42.0", "100", "100.0"):
+        assert _resolve_win_key(env_jsons, alias) == alias
 
 
 def test_resolve_win_key_avoids_float_precision_aliasing():
     env_jsons = {"9007199254740992": "even_pane", 9007199254740993: "odd_int_pane"}
     assert _resolve_win_key(env_jsons, 9007199254740993) == 9007199254740993
-    assert _resolve_win_key(env_jsons, "9007199254740993") == 9007199254740993
-    assert _resolve_win_key(env_jsons, "9007199254740993.0") == 9007199254740993
+    assert _resolve_win_key(env_jsons, "9007199254740993") == "9007199254740993"
+    assert _resolve_win_key(env_jsons, "9007199254740993.0") == "9007199254740993.0"
     assert _resolve_win_key(env_jsons, "1e10000000") == "1e10000000"

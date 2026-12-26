@@ -20,18 +20,12 @@ import json
 import jsonpatch
 import logging
 import math
-import numbers
 import os
 import uuid
 from collections import OrderedDict
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from collections.abc import Mapping, Sequence
-
-try:
-    import numpy as np
-except ImportError:
-    np = None
 
 import tornado.escape
 from visdom.utils.shared_utils import (
@@ -66,6 +60,7 @@ from visdom.utils.server_utils import (
     load_env,
     broadcast,
     update_window,
+    scene_update_is_noop,
     hash_password_off_loop,
     push_deleted_many_off_loop,
     forget_closed_panes,
@@ -98,79 +93,50 @@ def _reject_json_constant(value):
 _MAX_SAFE_FLOAT_INT = 1 << 53
 
 
-def _validate_win(win):
-    """Validate that win is a non-empty string or safe finite number (not a bool)."""
+def _validate_win(win, allow_empty=False):
+    """Validate that win is a string or safe finite int/float (not a bool)."""
     if (
         win is None
-        or isinstance(win, (bool, getattr(np, "bool_", bool)))
-        or not (isinstance(win, str) or isinstance(win, numbers.Real))
+        or isinstance(win, bool)
+        or not isinstance(win, (str, int, float))
         or (
-            isinstance(win, numbers.Real)
-            and not isinstance(win, numbers.Integral)
-            and (
-                math.isnan(win)
-                or math.isinf(win)
-                or abs(float(win)) > _MAX_SAFE_FLOAT_INT
-            )
+            isinstance(win, float)
+            and (math.isnan(win) or math.isinf(win) or abs(win) > _MAX_SAFE_FLOAT_INT)
         )
-        or (isinstance(win, str) and not win.strip())
+        or (
+            isinstance(win, str) and not win.strip() and not (allow_empty and win == "")
+        )
     ):
-        raise tornado.web.HTTPError(400, reason="'win' must be a string or number")
+        raise tornado.web.HTTPError(400, reason="invalid required field: win")
 
 
-def _resolve_win_key(env_jsons, win):
-    """Return the key in env_jsons matching win (string or numeric), or win itself."""
+def _resolve_win_key(env_jsons, win, allow_empty=False):
+    """Return the key in env_jsons matching win, or win itself.
+
+    String IDs match verbatim so distinct panes like ``"42"`` and ``"042"``
+    never alias each other. Only numeric ``int``/``float`` IDs are mapped to
+    their string equivalents.
+    """
     if win is None:
         return None
-    _validate_win(win)
+    _validate_win(win, allow_empty=allow_empty)
     if win in env_jsons:
         return win
-    win_str = str(win)
-    if win_str in env_jsons:
-        return win_str
+    if isinstance(win, str):
+        return win
 
-    if isinstance(win, numbers.Integral) and not isinstance(win, bool):
-        int_val = int(win)
-        int_str = str(int_val)
+    if isinstance(win, int):
+        int_str = str(win)
         if int_str in env_jsons:
             return int_str
-        if int_val in env_jsons:
-            return int_val
-    elif isinstance(win, numbers.Real) and not isinstance(win, bool):
-        try:
-            f = float(win)
-            if math.isfinite(f) and f.is_integer() and abs(f) <= _MAX_SAFE_FLOAT_INT:
-                int_val = int(f)
-                int_str = str(int_val)
-                if int_str in env_jsons:
-                    return int_str
-                if int_val in env_jsons:
-                    return int_val
-        except (ValueError, OverflowError):
-            pass
-
-    if isinstance(win, str):
-        try:
-            d = Decimal(win.strip())
-            if d.is_finite() and (d == 0 or abs(d.adjusted()) <= 1000):
-                if d == d.to_integral_value():
-                    int_val = int(d)
-                    int_str = str(int_val)
-                    if int_str in env_jsons:
-                        return int_str
-                    if int_val in env_jsons:
-                        return int_val
-                else:
-                    f = float(d)
-                    if (
-                        math.isfinite(f)
-                        and abs(d) <= _MAX_SAFE_FLOAT_INT
-                        and not f.is_integer()
-                        and f in env_jsons
-                    ):
-                        return f
-        except (InvalidOperation, ValueError, OverflowError):
-            pass
+    elif isinstance(win, float):
+        if math.isfinite(win) and win.is_integer() and abs(win) <= _MAX_SAFE_FLOAT_INT:
+            int_val = int(win)
+            int_str = str(int_val)
+            if int_str in env_jsons:
+                return int_str
+            if int_val in env_jsons:
+                return int_val
 
     return win
 
@@ -263,11 +229,11 @@ class ExistsHandler(BaseHandler):
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
         win = args["win"]
-        _validate_win(win)
+        _validate_win(win, allow_empty=True)
         eid = extract_eid(args)
         if eid in handler.state:
             env_jsons = handler.state[eid]["jsons"]
-            if _resolve_win_key(env_jsons, win) in env_jsons:
+            if _resolve_win_key(env_jsons, win, allow_empty=True) in env_jsons:
                 handler.write("true")
                 return
         handler.write("false")
@@ -276,7 +242,7 @@ class ExistsHandler(BaseHandler):
     async def post(self):
         """Handle POST request to check window existence."""
         args = _decode_json_body(self.request.body)
-        await ensure_env_loaded(self, extract_eid(args))
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
@@ -301,7 +267,7 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -319,7 +285,12 @@ class UpdateHandler(BaseHandler):
         if isinstance(content, dict) and isinstance(content.get("layout"), dict):
             current = content["layout"]
             for key, val in (args.get("layout") or {}).items():
-                if val is not None and current.get(key) != val:
+                if val is None:
+                    continue
+                if key == "scene":
+                    if not scene_update_is_noop(content, val):
+                        return False
+                elif current.get(key) != val:
                     return False
         for key, val in (args.get("opts") or {}).items():
             if val is None:
@@ -414,6 +385,19 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
                 return False
+            for key in ("error_x", "error_y", "error_z"):
+                incoming = new_trace.get(key)
+                if not isinstance(incoming, dict):
+                    continue
+                existing = target.get(key)
+                for prop in ("array", "arrayminus"):
+                    if isinstance(incoming.get(prop), list) and (
+                        not isinstance(existing, dict)
+                        or not isinstance(existing.get(prop), list)
+                    ):
+                        # Creating error containers/arrays needs parent add ops
+                        # from the general path, as with new marker properties.
+                        return False
         return True
 
     @staticmethod
@@ -718,7 +702,10 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.append(new_data[0])
+            trace = dict(new_data[0])
+            if name is not None:
+                trace["name"] = name
+            pdata.append(trace)
             return p
 
         # update heatmap
@@ -802,6 +789,11 @@ class UpdateHandler(BaseHandler):
             for k in new_data:
                 if new_data[k] is not None or not append:
                     plot[k] = new_data[k]
+            # The loop above copies the payload's own "name" too, which would
+            # drop the requested name and make the next named update add a
+            # duplicate heatmap. Keep the trace under the name it was asked by.
+            if name is not None:
+                plot["name"] = name
 
             return p
 
@@ -821,6 +813,7 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -846,6 +839,39 @@ class UpdateHandler(BaseHandler):
                 # extends a list in place, and still rebinds anything else
                 # exactly as the concatenation did.
                 series += new_trace[axis]
+
+            if append:
+                for key in ("error_x", "error_y", "error_z"):
+                    incoming = new_trace.get(key)
+                    if not isinstance(incoming, dict):
+                        continue
+                    for prop in ("array", "arrayminus"):
+                        values = incoming.get(prop)
+                        if not isinstance(values, list):
+                            continue
+                        errors = pdata[idx].get(key)
+                        if not isinstance(errors, dict):
+                            errors = pdata[idx][key] = {
+                                k: v
+                                for k, v in incoming.items()
+                                if k not in ("array", "arrayminus")
+                            }
+                        if not isinstance(errors.get(prop), list):
+                            errors[prop] = []
+                        series = errors[prop]
+                        # Missing earlier errors must not shift this batch's
+                        # values onto points from before the append. Ignore
+                        # excess values so they cannot shift a later batch.
+                        additions = [None] * max(
+                            0, previous_points - len(series)
+                        ) + values[: len(new_trace["x"])]
+                        if record_ops is not None:
+                            path = f"/content/data/{idx}/{key}/{prop}"
+                            record_ops.extend(
+                                {"op": "add", "path": f"{path}/{at}", "value": value}
+                                for at, value in enumerate(additions, len(series))
+                            )
+                        series.extend(additions)
 
             # handle marker properties
             if "marker" not in new_trace:
@@ -957,6 +983,8 @@ class UpdateHandler(BaseHandler):
             )
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
+        if not isinstance(args.get("opts_create", {}), dict):
+            raise tornado.web.HTTPError(400, reason="opts_create must be an object")
         win = args["win"]
         _validate_win(win)
         eid = extract_eid(args)
@@ -979,6 +1007,12 @@ class UpdateHandler(BaseHandler):
             return
 
         p = handler.state[eid]["jsons"][win_key]
+        create_only = args.get("opts_create")
+        if create_only and isinstance(args.get("opts"), dict):
+            # Defaults for creating the window; it exists, so they must not
+            # rename it. A client also sends them in opts for older servers.
+            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
+            args = dict(args, opts=opts)
         data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
@@ -1194,12 +1228,15 @@ class CloseHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        # Refuse empty or whitespace-only bodies on /close: decoded as {},
-        # eid defaults to "main" and win defaults to None ("close all panes").
+        # A blank body is not a close. Decoded as an empty object it would
+        # name the default env and no window, which every close reads as
+        # "every pane", and the request would take them all with it. The
+        # refusal is made where the body is decoded, so nothing can differ
+        # between the bodies the guard refuses and the ones the decoder reads.
         args = _decode_json_body(
             self.request.body, blank_body_reason="request body must be valid JSON"
         )
-        await ensure_env_loaded(self, extract_eid(args))
+        await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
 
@@ -1324,6 +1361,7 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     @check_auth
     def get(self, eid):
+        eid = escape_eid(eid)
         if eid not in self.state:
             raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
         self.render(
@@ -1364,6 +1402,11 @@ class EnvHandler(BaseHandler):
             if eid not in self.state:
                 if self.readonly:
                     reject_readonly(self)
+                    return
+                refusal = self.storage_refusal()
+                if refusal:
+                    self.set_status(402)
+                    self.finish({"error": refusal})
                     return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
@@ -1439,6 +1482,21 @@ class CompareHandler(BaseHandler):
                 return
 
 
+def _validated_eid(args):
+    """Return the eid a request names, or ``main`` when it names none.
+
+    ``extract_eid`` hands whatever it finds to ``escape_eid``, which is written
+    for strings; an ``eid`` of any other type used to surface as an
+    ``AttributeError`` and a 500 rather than a request the client could read.
+    ``None`` stays the default env: the Python client sends it whenever the
+    caller did not name one.
+    """
+    eid = args.get("eid")
+    if eid is not None and not isinstance(eid, str):
+        raise tornado.web.HTTPError(400, reason="invalid required field: eid")
+    return extract_eid(args)
+
+
 class SaveHandler(BaseHandler):
     @staticmethod
     async def wrap_func(handler, args):
@@ -1470,6 +1528,8 @@ class DataHandler(BaseHandler):
         if not isinstance(args, Mapping):
             raise tornado.web.HTTPError(400, reason="request body must be an object")
         eid = extract_eid(args)
+        if "win" not in args:
+            raise tornado.web.HTTPError(400, reason="missing required field: win")
         win = args.get("win")
 
         if "data" in args:
@@ -1479,35 +1539,43 @@ class DataHandler(BaseHandler):
                 reject_readonly(handler)
                 return
 
-            if "win" not in args:
-                raise tornado.web.HTTPError(400, reason="missing required field: win")
             if win is not None:
                 _validate_win(win)
 
+            refusal = handler.storage_refusal()
+            if refusal:
+                handler.set_status(402)
+                handler.finish({"error": refusal})
+                return
+
+            # The pane arrives as a JSON-encoded string. Everything that can be
+            # wrong with it is wrong before anything is written, so the env
+            # below is never created by a request that fails here.
             try:
                 data = json.loads(args["data"])
             except (TypeError, ValueError, RecursionError) as error:
                 raise tornado.web.HTTPError(
-                    400, reason="data must be valid JSON"
+                    400, reason="invalid required field: data"
                 ) from error
 
+            # A pane is a mapping of its fields, and a whole-env write is a
+            # mapping of panes. Anything else decodes fine but corrupts
+            # ``jsons``, where every reader -- update, close, the frontend
+            # reload -- assumes each pane is a dict.
             if win is None:
-                if not isinstance(data, Mapping) or not all(
+                pane_shape = isinstance(data, Mapping) and all(
                     isinstance(pane, Mapping) for pane in data.values()
-                ):
-                    raise tornado.web.HTTPError(
-                        400, reason="environment data must be a mapping of pane objects"
-                    )
-                if eid not in handler.state:
-                    handler.state[eid] = {"jsons": {}, "reload": {}}
+                )
+            else:
+                pane_shape = isinstance(data, Mapping)
+            if not pane_shape:
+                raise tornado.web.HTTPError(400, reason="invalid required field: data")
+
+            if eid not in handler.state:
+                handler.state[eid] = {"jsons": {}, "reload": {}}
+            if win is None:
                 handler.state[eid]["jsons"] = data
             else:
-                if not isinstance(data, Mapping):
-                    raise tornado.web.HTTPError(
-                        400, reason="window data must be an object"
-                    )
-                if eid not in handler.state:
-                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
                 handler.state[eid]["jsons"][win_key] = data
 
@@ -1544,7 +1612,7 @@ class DataHandler(BaseHandler):
     @check_auth
     async def post(self):
         args = _decode_json_body(self.request.body)
-        await ensure_env_loaded(self, extract_eid(args))
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
@@ -2327,6 +2395,12 @@ class TagsHandler(BaseHandler):
             )
             return
 
+        refusal = handler.storage_refusal()
+        if refusal:
+            handler.set_status(402)
+            handler.finish({"error": refusal})
+            return
+
         if "tags" not in args:
             raise tornado.web.HTTPError(400, reason="'tags' is required for set action")
 
@@ -2376,6 +2450,20 @@ class InternalHandler(BaseHandler):
         if not self.allowed():
             self.set_status(401)
             self.finish({"error": "This endpoint needs a signed request."})
+
+    def _decode_json_object(self):
+        """Decode request body as a JSON object; write 400 and return None on error."""
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except (ValueError, RecursionError):
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return None
+        if not isinstance(payload, Mapping):
+            self.set_status(400)
+            self.write({"error": "body must be a JSON object"})
+            return None
+        return payload
 
 
 class ActivityHandler(InternalHandler):
@@ -2500,20 +2588,33 @@ class EvictHandler(InternalHandler):
         self._app = app
 
     def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        slug = (payload.get("workspace_slug") or "").strip()
+        raw_slug = payload.get("workspace_slug")
+        if raw_slug is None:
+            slug = ""
+        elif not isinstance(raw_slug, str):
+            self.set_status(400)
+            self.write({"error": "workspace_slug must be a string"})
+            return
+        else:
+            slug = raw_slug.strip()
         if not slug:
             self.set_status(400)
             self.write({"error": "workspace_slug is required"})
             return
 
-        reason = (payload.get("reason") or "").strip() or None
+        raw_reason = payload.get("reason")
+        if raw_reason is None:
+            reason = None
+        elif not isinstance(raw_reason, str):
+            self.set_status(400)
+            self.write({"error": "reason must be a string"})
+            return
+        else:
+            reason = raw_reason.strip() or None
         evict = getattr(self._app, "evict_workspace", None)
         if evict is None:
             self.set_status(503)
@@ -2544,14 +2645,19 @@ class RetireHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        workspace_id = (str(payload.get("workspace_id") or "")).strip()
+        raw_workspace_id = payload.get("workspace_id")
+        if raw_workspace_id is None:
+            workspace_id = ""
+        elif not isinstance(raw_workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+        else:
+            workspace_id = raw_workspace_id.strip()
         if not workspace_id:
             self.set_status(400)
             self.write({"error": "workspace_id is required"})
@@ -2604,11 +2710,8 @@ class DropHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
         drop = getattr(self._app, "drop_workspace", None)
