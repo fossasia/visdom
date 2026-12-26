@@ -169,46 +169,17 @@ After each push, review the new diff and update the same comment.
 
 ## Pre-commit hooks
 
-Run pre-commit with Python 3.12 or 3.13, the versions tested in
-[CI](.github/workflows/python-tests.yml). Python 3.14 removed `ast.Str`,
-which Black 23.1.0 uses to format Python files. Visdom itself still
-requires Python 3.12 or newer.
-
-When switching checkouts in the same shell, deactivate the previous
-environment and run `unset hook_env`. If you used the cache override
-below, also run `unset PRE_COMMIT_HOME`.
-
-From the repository root on macOS or Linux, choose an **unused directory**.
-The default is `.venv`. If it already exists, run
-`hook_env="$HOME/.visdom-hooks"` before the setup below, choosing a path
-that does not exist. The `mkdir` check prevents reuse of an existing
-environment's Python links.
-
-For Python 3.13, use `python3.13 -m venv "$hook_env"` in place of the
-Python 3.12 command below.
+Use Python 3.12 or 3.13 for the pinned Black 23.1.0 hook. Python 3.14
+removed `ast.Str`, which this version of Black uses. From the repository
+root, run the following with a fresh `.venv` (substitute `python3.13` if needed).
 
 ```sh
-hook_env="${hook_env:-$PWD/.venv}"
-mkdir "$hook_env" &&
-python3.12 -m venv "$hook_env" &&
-. "$hook_env/bin/activate" &&
-python -m pip install pre-commit &&
-pre-commit install &&
-pre-commit run black --files py/visdom/__init__.py
+python3.12 -m venv .venv && . .venv/bin/activate &&
+python -m pip install pre-commit && pre-commit install
 ```
 
-If the hook still reports an `ast.Str` error, pre-commit may have reused a
-cached Python 3.14 environment. Give this checkout its own hook cache.
-In each new shell, run the following from the repository root before
-committing. If you chose an alternate path, set `hook_env` to that same
-path first.
-
-```sh
-hook_env="${hook_env:-$PWD/.venv}"
-. "$hook_env/bin/activate" &&
-export PRE_COMMIT_HOME="$VIRTUAL_ENV/pre-commit-cache" &&
-pre-commit run black --files py/visdom/__init__.py
-```
+If pre-commit cached the hook under Python 3.14, run `pre-commit clean`
+once with the new environment active. The next run rebuilds the hooks.
 
 
 ## Python Tests
