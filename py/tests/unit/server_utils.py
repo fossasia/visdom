@@ -27,6 +27,7 @@ from visdom.utils.server_utils import (
     send_to_sources,
     snapshot_env,
     snapshot_state,
+    split_nan_background,
     stringify,
     recursive_order,
 )
@@ -154,6 +155,39 @@ def test_layout_create_only_fills_in_the_empty_layout_an_append_sends():
     assert create_args_for_append(both)["layout"] == {"title": "explicit"}
 
     assert create_args_for_append({"data": []})["layout"] == {}
+
+
+def test_a_created_heatmap_gets_the_default_for_a_null_colorscale_only():
+    traces = [
+        {"type": "heatmap", "colorscale": None},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    args = {"data": traces}
+    assert create_args_for_append(args)["data"] == [
+        {"type": "heatmap", "colorscale": "Viridis"},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    assert traces[0]["colorscale"] is None, "the request itself is left alone"
+
+
+def test_the_nan_background_is_found_by_its_mark():
+    background = {
+        "type": "heatmap",
+        "z": [[0]],
+        "meta": shared_utils.NAN_BACKGROUND_META,
+    }
+    single_color = {
+        "type": "heatmap",
+        "z": [[0]],
+        "colorscale": [[0, "red"], [1, "red"]],
+    }
+    plot = {"type": "heatmap", "z": [[5]]}
+    assert split_nan_background([background, plot]) == (background, [plot])
+    assert split_nan_background([single_color, plot]) == (None, [single_color, plot])
 
 
 def test_append_takes_opts_create_under_the_opts_it_sends():

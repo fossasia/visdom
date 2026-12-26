@@ -20,6 +20,7 @@ import unittest
 import pytest
 
 from testutils.http import VisdomHTTPTestCase
+from visdom.utils.shared_utils import NAN_BACKGROUND_META
 
 pytestmark = pytest.mark.integration
 
@@ -338,6 +339,39 @@ class TestNamedUpdateWithUnnamedTraces(PlotUpdateTestCase):
         names = [t.get("name") for t in traces]
         self.assertEqual(names, [None, "b"])
         self.assertEqual(traces[1]["z"], [[2, 2], [2, 2]])
+
+    def test_a_named_heatmap_recreated_by_an_append_keeps_its_name(self):
+        """Every trace was removed, so the append draws the heatmap again. A
+        second append under the name has to find it, with its background."""
+        values = {"type": "heatmap", "x": None, "y": None, "colorscale": None}
+        background = {
+            "type": "heatmap",
+            "x": None,
+            "y": None,
+            "colorscale": [[0, "red"], [1, "red"]],
+            "meta": NAN_BACKGROUND_META,
+        }
+        for layers in (1, 2):
+            with self.subTest(layers=layers):
+                win = self.create_heatmap()
+                self.update(win, [], delete=True)
+                self.assertEqual(self.traces(win), [])
+                for z in ([[1, 2]], [[3, 4]]):
+                    data = [dict(background, z=[[0, 0]]), dict(values, z=z)]
+                    resp = self.update(
+                        win,
+                        data[-layers:],
+                        name="b",
+                        updateDir="appendRow",
+                        append=True,
+                    )
+                    self.assertEqual(resp.code, 200)
+                traces = self.traces(win)
+                self.assertEqual([t["name"] for t in traces], ["b"] * layers)
+                self.assertEqual(traces[-1]["z"], [[1, 2], [3, 4]])
+                self.assertEqual(traces[-1]["colorscale"], "Viridis")
+                if layers == 2:
+                    self.assertEqual(traces[0]["z"], [[0, 0], [0, 0]])
 
     def test_a_named_append_without_opts_takes_the_fast_path(self):
         """With no ``opts`` the append is checked by ``appendable`` first."""

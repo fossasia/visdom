@@ -7,6 +7,8 @@
 # LICENSE file in the root directory of this source tree.
 
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
+    NAN_BACKGROUND_META,
     get_new_window_id,
     get_rand_id,
     _coerce_image_slider_index,
@@ -4798,7 +4800,8 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
+        - `opts.colormap`: colormap (`string`; default = `'Viridis'`, or the
+                           existing colormap when appending or prepending)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
         - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
@@ -4833,8 +4836,13 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = _list_name_opts(opts)
-        opts["colormap"] = opts.get("colormap", "Viridis")
+        # Copied so a filled-in default cannot reach a later append that reuses
+        # the caller's dict, where it would pass for a colormap they chose.
+        opts = dict(_list_name_opts(opts))
+        if not is_appending:
+            # An append leaves the colormap out unless it was asked for: the
+            # server ignores a missing one, so the plot keeps its own.
+            opts["colormap"] = opts.get("colormap", DEFAULT_HEATMAP_COLORMAP)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -4871,6 +4879,8 @@ class Visdom(object):
                 "type": "heatmap",
                 "showscale": False,
                 "colorscale": [[0, nancolor], [1, nancolor]],
+                # Tells the server which trace is the background.
+                "meta": NAN_BACKGROUND_META,
             }
             data.insert(0, nantrace)
 

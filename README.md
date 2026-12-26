@@ -1327,7 +1327,7 @@ specifies the value at each location in the heatmap.
 
 The following `opts` are supported:
 
-- `opts.colormap`   : colormap (`string`; default = `'Viridis'`)
+- `opts.colormap`   : colormap (`string`; default = `'Viridis'`, or the existing colormap when appending or prepending)
 - `opts.xmin`       : clip minimum value (`number`; default = `X:min()`)
 - `opts.xmax`       : clip maximum value (`number`; default = `X:max()`)
 - `opts.columnnames`: `list` or `ndarray` containing x-axis labels

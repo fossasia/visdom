@@ -37,6 +37,7 @@ from visdom.utils.shared_utils import (
 from visdom.utils.server_utils import (
     check_auth,
     check_readonly,
+    cover_heatmap,
     create_args_for_append,
     delete_env_off_loop,
     ensure_env_loaded,
@@ -68,6 +69,8 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     check_max_points,
     trim_plot_points,
+    split_nan_background,
+    with_default_colorscale,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
@@ -573,7 +576,12 @@ class UpdateHandler(BaseHandler):
             return p  # we only updated the opts or layout
         append = args.get("append")
 
-        if name is not None and not delete and len(new_data) != 1:
+        # A heatmap's nan background counts as part of its one entry.
+        if (
+            name is not None
+            and not delete
+            and len(split_nan_background(new_data)[1]) != 1
+        ):
             raise tornado.web.HTTPError(
                 400, reason="a named trace update takes exactly one data entry"
             )
@@ -587,15 +595,19 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            trace = dict(new_data[0])
-            if name is not None:
-                trace["name"] = name
-            pdata.append(trace)
+            # ``opts.nancolor`` sends a background trace ahead of the values.
+            for trace in new_data:
+                trace = dict(with_default_colorscale(trace))
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
         # update heatmap
-        if len(idxs) == 1 and pdata[idxs[0]]["type"] == "heatmap":
-            plot = pdata[idxs[0]]
+        background, plots = split_nan_background([pdata[i] for i in idxs])
+        if len(plots) == 1 and plots[0]["type"] == "heatmap":
+            plot = plots[0]
+            new_background, new_data = split_nan_background(new_data)
             new_data = new_data[0]
             dz = new_data["z"]
             updateDir = args["updateDir"]
@@ -680,6 +692,34 @@ class UpdateHandler(BaseHandler):
             if name is not None:
                 plot["name"] = name
 
+            # Redraw the nan background to cover the merged values. An append
+            # that names no ``nancolor`` keeps the plot's, like the colormap.
+            if background is not None or new_background is not None:
+                if new_background is None and append:
+                    new_background = background
+                cover = None
+                if new_background is not None:
+                    cover = cover_heatmap(new_background, plot)
+                    if name is not None:
+                        cover["name"] = name
+                # Only the traces the update named change, each in its own
+                # slot, so a trace between the two keeps its place. A new
+                # background goes right under the values.
+                plot_slot = idxs[-1]
+                background_slot = idxs[0] if background is not None else None
+                data = []
+                for i, trace in enumerate(pdata):
+                    if i == background_slot:
+                        if cover is not None:
+                            data.append(cover)
+                    elif i == plot_slot:
+                        if cover is not None and background_slot is None:
+                            data.append(cover)
+                        data.append(plot)
+                    else:
+                        data.append(trace)
+                p["content"]["data"] = data
+
             return p
 
         # Inject a new trace. This used to clone ``pdata[0]`` before overwriting
@@ -690,6 +730,15 @@ class UpdateHandler(BaseHandler):
             trace = dict(new_data[0])
             trace["name"] = name
             pdata.append(trace)
+            return p
+
+        # Heatmaps are merged above, one at a time. An update that reaches more
+        # than one, and not as a background and its values, cannot say which
+        # it means, and the trace loop below would fail on their null ``x``.
+        if any(pdata[i]["type"] == "heatmap" for i in idxs):
+            logging.error(
+                "ERROR: The update matches more than one heatmap trace. Please pass the name of the trace to update."
+            )
             return p
 
         # Update traces. An unnamed update may carry fewer entries than the plot

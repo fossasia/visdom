@@ -647,6 +647,22 @@ def test_heatmap_append_sends_creation_only_layout(capture_send, update):
     assert appended["payload"]["layout_create"] == normal["payload"]["layout"]
 
 
+@pytest.mark.parametrize(
+    "update", ["appendRow", "appendColumn", "prependRow", "prependColumn"]
+)
+def test_heatmap_append_only_sends_a_colormap_that_was_given(capture_send, update):
+    default = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
+    assert default["payload"]["data"][0]["colorscale"] is None
+    assert "colormap" not in default["payload"]["opts"]
+
+    explicit = capture_send(
+        lambda v: v.heatmap(
+            np.ones((2, 2)), win="w", update=update, opts=dict(colormap="Hot")
+        )
+    )
+    assert explicit["payload"]["data"][0]["colorscale"] == "Hot"
+
+
 @pytest.mark.parametrize("update", [None, "replace", "remove"])
 def test_heatmap_non_append_does_not_send_creation_layout(capture_send, update):
     sent = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
