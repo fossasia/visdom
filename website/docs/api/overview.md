@@ -54,7 +54,7 @@ The python Visdom client takes the following options:
 | `base_url` | `/` | The base visdom server url |
 | `env` | `'main'` | Default environment to plot to when no `env` is provided |
 | `raise_exceptions` | `True` (soon) | Raise exceptions upon failure rather than printing them |
-| `log_to_filename` | `None` | If not none, log all plotting and updating events to the given file (append mode) so that they can be replayed later using `replay_log` |
+| `log_to_filename` | `None` | If not none, log all plotting and updating events, and experiment writes (`experiment`, `log_metrics`, `finish_experiment`, `set_tags`, `hparams` and `update_hparams`), to the given file (append mode) so that they can be replayed later using `replay_log`. Reads such as `get_tags` or `search_experiments` are not logged |
 | `use_incoming_socket` | `True` | Enable use of the socket for receiving events from the web client, allowing user to register callbacks |
 | `username` | `None` | Username for authentication, if server started with `-enable_login` |
 | `password` | `None` | Password for authentication, if server started with `-enable_login` |

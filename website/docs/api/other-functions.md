@@ -140,11 +140,13 @@ vis.replay_log(log_filename)
 
 This function takes the contents of a visdom log and replays them to the current server to restore a state or handle any missing entries.
 
+Experiment calls are replayed too. Metrics are appended, not replaced, so replaying the same log twice records its metrics twice. If a run's logged `experiment`, `log_metrics` or `set_tags` call fails to replay, its logged `finish_experiment` is held back with a warning and the experiment stays running, so a run missing some of its data never looks complete. A failed `hparams` or `update_hparams` call is only warned about.
+
 ```python
 # Replay a previously saved log
 vis.replay_log('visdom_log.json')
 ```
 
 :::tip
-Use `log_to_filename` when creating the Visdom client to record all operations, then replay them later with `replay_log` to restore state or migrate between servers.
+Use `log_to_filename` when creating the Visdom client to record plots and experiment writes, then replay them later with `replay_log` to restore state or migrate between servers.
 :::
