@@ -158,6 +158,24 @@ class TestContains(unittest.TestCase):
     def test_numeric_substring(self):
         self.assertTrue(match("name contains 50", {"name": "resnet50"}))
 
+    def test_text_is_searched_for_a_number_as_it_was_typed(self):
+        """``1e-4`` looks for those characters, not for ``0.0001``."""
+        self.assertTrue(match("name contains 1e-4", {"name": "bert-lr1e-4"}))
+        self.assertFalse(match("name contains 1e-4", {"name": "bert-lr0.0001"}))
+        self.assertTrue(match("name contains 007", {"name": "run-007"}))
+        self.assertFalse(match("name contains 007", {"name": "run-1750"}))
+        self.assertTrue(match("name contains 0.10", {"name": "drop-0.10"}))
+
+    def test_text_is_searched_for_a_bool_as_it_was_typed(self):
+        self.assertTrue(match("name contains true", {"name": "true-baseline"}))
+        self.assertTrue(match("name contains False", {"name": "False-start"}))
+
+    def test_other_values_are_still_searched_for_the_parsed_literal(self):
+        """A stored number has no spelling, so ``1e-4`` still finds ``0.0001``."""
+        self.assertTrue(match("lr contains 1e-4", {"lr": 0.0001}))
+        self.assertTrue(match("amp contains true", {"amp": True}))
+        self.assertTrue(match("sizes contains 1e1", {"sizes": [10.0, 20.0]}))
+
 
 class TestLogicAndPrecedence(unittest.TestCase):
     """AND binds tighter than OR; parentheses override precedence."""

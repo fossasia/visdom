@@ -34,6 +34,8 @@ The grammar (lowest-to-highest precedence)::
 ``AND``/``OR``/``contains`` are case-insensitive keywords; ``true``/``false``
 (unquoted) parse as booleans. Anything else on the value side is a string —
 quote it (``"..."`` or ``'...'``) if it contains spaces or a reserved word.
+``contains`` searches text for the value as it was typed, so
+``name contains 1e-4`` looks for those characters rather than ``0.0001``.
 
 A field name is quoted the same way when it is not a plain identifier, so a
 metric logged as ``Train Loss`` or ``val/loss`` is reached with
@@ -117,11 +119,15 @@ class QueryParseError(ValueError):
 
 
 class Token(NamedTuple):
-    """A single lexical token: its kind, parsed value, and source position."""
+    """A single lexical token: its kind, parsed value, and source position.
+
+    ``text`` is the source spelling, set only where parsing loses it.
+    """
 
     kind: str
     value: Any
     pos: int
+    text: Optional[str] = None
 
 
 _TOKEN_RE = re.compile(
@@ -185,7 +191,7 @@ def tokenize(text: str) -> List[Token]:
         if kind == "WS":
             continue
         if kind == "NUMBER":
-            tokens.append(Token("NUMBER", _number(raw), match.start()))
+            tokens.append(Token("NUMBER", _number(raw), match.start(), raw))
         elif kind == "STRING":
             tokens.append(Token("STRING", _unescape(raw), match.start()))
         elif kind == "OP":
@@ -241,19 +247,27 @@ class Or(Node):
 
 
 class Comparison(Node):
-    """A single ``key OP value`` leaf, evaluated against a record dict."""
+    """A single ``key OP value`` leaf, evaluated against a record dict.
 
-    def __init__(self, key: str, op: str, value: Any):
+    ``text`` is the value as the query spelled it. ``contains`` searches a
+    stored string for that, because ``value`` may have been parsed into a number
+    or bool that prints differently.
+    """
+
+    def __init__(self, key: str, op: str, value: Any, text: Optional[str] = None):
         if op not in _COMPARISON_OPS:
             raise QueryParseError("unknown operator {0!r}".format(op))
         self.key = key
         self.op = op
         self.value = value
+        self.text = str(value) if text is None else text
 
     def matches(self, record: dict) -> bool:
         actual = _lookup(record, self.key)
         if actual is _MISSING:
             return False
+        if self.op == "contains" and isinstance(actual, str):
+            return self.text in actual
         return _compare(actual, self.op, self.value)
 
     def __repr__(self) -> str:
@@ -311,8 +325,10 @@ class _Parser:
     def _parse_comparison(self) -> Node:
         key = self._parse_field()
         op_token = self._expect("OP", what="a comparison operator")
+        token = self._peek()
         value = self._parse_value()
-        return Comparison(key, op_token.value, value)
+        text = token.value if token.text is None else token.text
+        return Comparison(key, op_token.value, value, text)
 
     def _parse_field(self) -> str:
         """Read a field name: bare, or quoted when it is not an identifier.
