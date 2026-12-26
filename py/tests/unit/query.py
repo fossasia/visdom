@@ -650,3 +650,18 @@ class TestBuildRecordIsDecoupledFromModels(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize(
+    "query, value, expected",
+    [
+        ("flags contains true", [1], False),
+        ("flags contains 1", [True], False),
+        ("flags contains true", [True], True),
+        ("flags contains 1", [1], True),
+        ("flags contains 1", ["1"], True),
+        ('flags contains "cat"', "catfish", True),
+    ],
+)
+def test_contains_uses_type_aware_comparisons(query, value, expected):
+    assert match(query, {"flags": value}) is expected
