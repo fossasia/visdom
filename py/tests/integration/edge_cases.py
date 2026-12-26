@@ -292,24 +292,43 @@ class TestCompareEndpoint(VisdomHTTPTestCase):
         self.assertEqual(subscriber.eid, ["main", "main"])
         self.assertEqual(subscriber.commands(), ["reload", "window", "layout"])
 
-    def test_compare_leaves_out_an_env_whose_file_cannot_be_read(self):
-        """One unreadable env file does not stop the others being compared."""
-        with open(os.path.join(self.env_path, "broken.json"), "w") as fn:
-            json.dump({"jsons": [], "reload": {}}, fn)
-        self._app.state["broken"] = LazyEnvData(self._app.storage, "broken")
-        subscriber = FakeSocket(sid="valid-session-id")
-        self._app.subs[subscriber.sid] = subscriber
 
+class TestMalformedEnvFile(VisdomHTTPTestCase):
+    """An env file that is not shaped like an env is reported, not served."""
+
+    payload = {"jsons": [], "reload": {}}
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.env_path, "broken.json")
+        with open(self.path, "w") as fn:
+            json.dump(self.payload, fn)
+        self._app.state["broken"] = LazyEnvData(self._app.storage, "broken")
+        self.subscriber = FakeSocket(sid="valid-session-id")
+        self._app.subs[self.subscriber.sid] = self.subscriber
+
+    def assert_reported(self, resp, message):
+        self.assertEqual(resp.code, 200)
+        notes = [m for m in self.subscriber.sent if m.get("command") == "notification"]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["data"]["type"], "error")
+        self.assertEqual(notes[0]["data"]["message"], message)
+        with open(self.path) as fn:
+            self.assertEqual(json.load(fn), self.payload)
+
+    def test_opening_it_reports_an_invalid_env(self):
+        resp = self.post_json("/env/broken", {"sid": "valid-session-id"})
+        self.assert_reported(
+            resp, "Could not load environment: invalid environment JSON format"
+        )
+
+    def test_comparing_it_reports_an_invalid_env(self):
         resp = self.post_json(
             "/compare/main+broken", {"sid": "valid-session-id", "show_all": False}
         )
-
-        self.assertEqual(resp.code, 200)
-        self.assertIn("layout", subscriber.commands())
-        notes = [m for m in subscriber.sent if m.get("command") == "notification"]
-        self.assertEqual(len(notes), 1)
-        self.assertEqual(notes[0]["data"]["type"], "warning")
-        self.assertIn("'broken'", notes[0]["data"]["message"])
+        self.assert_reported(
+            resp, "Could not compare environments: invalid environment JSON format"
+        )
 
 
 if __name__ == "__main__":

@@ -258,6 +258,19 @@ class TestPollingCommandParity(PollingTestCase):
         self.assertTrue(json.loads(resp.body)["success"])
         self.assertTrue(self._app.storage.env_exists("copy"))
 
+    def test_save_with_a_layout_that_is_not_an_object_is_refused(self):
+        self.create_text_window(eid="expt", content="polled")
+        sid = self.sub_sid()
+        self.query(sid)  # drain the handshake
+
+        self.send(
+            sid, {"cmd": "save", "eid": "copy", "prev_eid": "expt", "data": "wide"}
+        )
+
+        self.assertNotIn("copy", self._app.state)
+        notes = [m for m in self.query(sid) if m.get("command") == "notification"]
+        self.assertEqual([n["data"]["type"] for n in notes], ["error"])
+
     def test_delete_env_removes_the_environment(self):
         self.create_text_window(eid="expt", content="polled")
         sid = self.sub_sid()

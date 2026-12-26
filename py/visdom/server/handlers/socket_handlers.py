@@ -248,6 +248,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             # save localStorage window metadata
             if "data" in msg and "eid" in msg:
                 msg["eid"] = escape_eid(msg["eid"])
+                if not isinstance(msg["data"], Mapping):
+                    # Saved as the env's ``reload``, which every reader of the
+                    # env assumes is an object.
+                    logging.warning(
+                        f"save: layout for env {msg['eid']!r} is not an object,"
+                        " dropping save"
+                    )
+                    notify(
+                        self,
+                        f"Environment '{msg['eid']}' was not saved: its layout"
+                        " is not an object.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
                 prev_eid = escape_eid(msg["prev_eid"]) if msg.get("prev_eid") else None
                 if prev_eid not in self.state:
                     return
@@ -265,24 +280,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 self.state[msg["eid"]] = retarget_experiment(
                     snapshot_env(source), msg["eid"]
                 )
-                layout = msg["data"]
-                if not isinstance(layout, Mapping):
-                    # The layout is sent back to every client that opens the
-                    # env, and the client walks it key by key, so keep the
-                    # panes and save the env without a layout instead.
-                    logging.warning(
-                        "save: layout for env %r is not an object; saving it empty",
-                        msg["eid"],
-                    )
-                    notify(
-                        self,
-                        f"Environment '{msg['eid']}' was saved without its layout:"
-                        " the layout sent could not be read.",
-                        type="warning",
-                        target_subs=[self],
-                    )
-                    layout = {}
-                self.state[msg["eid"]]["reload"] = layout
+                self.state[msg["eid"]]["reload"] = msg["data"]
                 self.eid = msg["eid"]
                 await save_env_off_loop(self, self.eid)
 
@@ -369,10 +367,6 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             environment = await ensure_env_loaded(self, eid)
             if environment is None:
                 return
-            if not isinstance(environment.get("reload"), Mapping):
-                # nothing readable to update; start the layout afresh rather
-                # than fail every later move of a pane in this env.
-                environment["reload"] = {}
             environment["reload"][win] = msg.get("data")
             self.mark_dirty(eid)
 

@@ -54,6 +54,7 @@ from visdom.utils.server_utils import (
     register_window,
     broadcast_envs,
     broadcast_tags,
+    env_is_valid,
     escape_eid,
     compare_envs,
     load_env,
@@ -62,9 +63,6 @@ from visdom.utils.server_utils import (
     update_window,
     scene_update_is_noop,
     hash_password_off_loop,
-    env_is_readable,
-    readable_panes,
-    reload_is_readable,
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
@@ -1335,15 +1333,7 @@ class CompareHandler(BaseHandler):
                 # read costs a worker thread rather than the loop.
                 with hold_envs(self, eids):
                     for eid in eids:
-                        try:
-                            await ensure_env_present(self, eid)
-                        except ValueError:
-                            # left cold; compare_envs leaves it out and says
-                            # so, so the envs that can be read are still
-                            # compared.
-                            logging.warning(
-                                "compare: environment %r cannot be read", eid
-                            )
+                        await ensure_env_present(self, eid)
                     compare_envs(
                         self.state,
                         eids,
@@ -1669,25 +1659,10 @@ class UploadEnvHandler(BaseHandler):
             self.write({"success": False, "error": "Invalid JSON file"})
             return
 
-        if not env_is_readable(data):
+        if not env_is_valid(data):
             self.set_status(400)
             self.write({"success": False, "error": "This is not a valid Visdom JSON"})
             return
-        panes, unreadable = readable_panes(data)
-        reload_unreadable = not reload_is_readable(data)
-        if unreadable or reload_unreadable:
-            logging.warning(
-                "upload_env: %s holds parts that cannot be read (%s); loading the rest",
-                filename,
-                ", ".join(
-                    part
-                    for part in (
-                        "{} pane(s)".format(len(unreadable)) if unreadable else "",
-                        "the saved layout" if reload_unreadable else "",
-                    )
-                    if part
-                ),
-            )
 
         uid = uuid.uuid4().hex[:8]
         new_eid = f"uploaded_{uid}"
@@ -1696,30 +1671,17 @@ class UploadEnvHandler(BaseHandler):
             if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
-        self.state[new_eid] = {
-            "jsons": panes,
-            "reload": {} if reload_unreadable else data["reload"],
-        }
+        self.state[new_eid] = {"jsons": data["jsons"], "reload": data["reload"]}
 
         await save_env_off_loop(self, new_eid)
 
         broadcast_envs(self)
 
-        not_shown = []
-        if unreadable:
-            not_shown.append(f"{len(unreadable)} pane(s)")
-        if reload_unreadable:
-            not_shown.append("the saved layout")
-        message = f"Dashboard loaded successfully as '{new_eid}'"
-        if not_shown:
-            message += ", but " + " and ".join(not_shown) + " could not be read"
         self.write(
             {
                 "success": True,
                 "eid": new_eid,
-                "message": message,
-                "unreadable_panes": unreadable,
-                "unreadable_reload": reload_unreadable,
+                "message": f"Dashboard loaded successfully as '{new_eid}'",
             }
         )
 
