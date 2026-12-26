@@ -635,7 +635,7 @@ class Alert:
 
     def to_dict(self) -> dict:
         return {
-            "key": self.key,
+            "metric": self.key,
             "condition": self.condition,
             "threshold": self.threshold,
             "for_steps": self.for_steps,
@@ -673,11 +673,11 @@ class Alert:
         """
         if not isinstance(data, dict):
             raise ValueError("a stored alert must be an object, got {0!r}".format(data))
-        for name in ("key", "condition"):
+        for name in ("metric", "condition"):
             if name not in data:
                 raise ValueError("a stored alert has no {0!r}".format(name))
         return cls(
-            key=data["key"],
+            key=data["metric"],
             condition=data["condition"],
             threshold=data.get("threshold"),
             for_steps=data.get("for_steps", DEFAULT_FOR_STEPS),
@@ -762,6 +762,24 @@ class AlertEvent:
             object.__setattr__(self, "fired_at", self.alert.last_fired_at)
 
 
+def _read_condition(condition: Any, threshold: Any) -> tuple:
+    """``(condition, threshold)`` from either way a rule spells them.
+
+    The number is written in the condition (``"> 2.0"``) or beside a bare one
+    (``">"`` and ``2.0``), which is how a stored rule reads back.
+    """
+    if threshold is None:
+        return parse_condition(condition)
+    name = condition_name(condition)
+    if name in THRESHOLD_CONDITIONS and " ".join(condition.split()) != name:
+        if parse_condition(condition)[1] != threshold:
+            raise ValueError(
+                "condition {0!r} and threshold {1!r} name different "
+                "numbers".format(condition, threshold)
+            )
+    return name, threshold
+
+
 def build_alert(
     key: Any,
     condition: Any,
@@ -771,6 +789,7 @@ def build_alert(
     action: Any = ACTION_TOAST,
     message: Any = None,
     url: Any = None,
+    threshold: Any = None,
 ) -> Alert:
     """An :class:`Alert` from the written form a caller sends.
 
@@ -778,7 +797,7 @@ def build_alert(
     operand out of ``condition`` and lets :class:`Alert` refuse everything
     else, so a caller gets one kind of error however the rule is wrong.
     """
-    parsed, threshold = parse_condition(condition)
+    parsed, threshold = _read_condition(condition, threshold)
     return Alert(
         key=key,
         condition=parsed,

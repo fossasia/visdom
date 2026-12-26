@@ -71,6 +71,19 @@ class TestAllowlist:
         assert policy.refusal("https://deep.hooks.example.com/t") is None
         assert policy.refusal("https://example.com/t") is None
 
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "[::ffff:93.184.216.34%.hooks.test]",
+            "[2606:4700::1%25.hooks.test]",
+            "a%.hooks.test",
+        ],
+    )
+    @pytest.mark.parametrize("allow_local", [False, True])
+    def test_a_zone_id_cannot_pass_for_an_allowed_domain(self, host, allow_local):
+        policy = allowing(hosts=".hooks.test", allow_local=allow_local)
+        assert "'%'" in policy.refusal("http://{0}/x".format(host))
+
     def test_a_dotted_entry_does_not_match_a_lookalike(self):
         # notexample.com must not match .example.com, which a bare suffix
         # comparison without the dot would let through.
