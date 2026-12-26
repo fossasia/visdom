@@ -236,6 +236,55 @@ test.describe('plot redraws', () => {
   });
 });
 
+test('smoothed lines are hidden and shown with their line', async ({
+  page,
+  request,
+}) => {
+  const eid = 'smooth-legend-' + Date.now();
+  const x = [...Array(20).keys()];
+  const line = (name, x, y) => ({ type: 'scatter', mode: 'lines', name, x, y });
+  const post = async (route, data) => {
+    const response = await request.post(route, {
+      data: { eid, win: 'loss', ...data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const train = x.map((v) => v % 3);
+  const val = x.map((v) => 5 + (v % 4));
+  await post('/events', {
+    layout: { showlegend: true },
+    data: [line('train', x, train), line('val', x, val)],
+  });
+  await page.goto('/env/' + eid);
+  await waitForPlotRender(page);
+  await openSmoothing(page, '5');
+
+  // every line is there twice, the original and its smoothed copy
+  const graph = page.locator(plotSelector);
+  const visible = () =>
+    graph.evaluate((el) =>
+      el._fullData
+        .filter((trace) => trace.x?.length && trace.visible === true)
+        .map((trace) => trace.name)
+    );
+  const legend = graph.locator('.legendtoggle');
+  await expect.poll(visible).toEqual(['train', 'val', 'train', 'val']);
+
+  await legend.nth(1).click();
+  await expect.poll(visible).toEqual(['train', 'train']);
+
+  // still in step after a live update
+  await post('/update', { append: true, data: [line('train', [20], [1])] });
+  await expect.poll(() => graph.evaluate((el) => el.data[0].x.length)).toBe(21);
+  expect(await visible()).toEqual(['train', 'train']);
+  await legend.nth(1).click();
+  await expect.poll(visible).toEqual(['train', 'val', 'train', 'val']);
+
+  await page.waitForTimeout(600); // not a double click with the last one
+  await legend.nth(0).dblclick();
+  await expect.poll(visible).toEqual(['train', 'train']);
+});
+
 test('a 2D mesh keeps its opacity and offers no smoothing', async ({
   page,
 }) => {
