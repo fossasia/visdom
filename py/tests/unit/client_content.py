@@ -35,6 +35,7 @@ Two behaviours pinned here are current, not desired:
 import json
 import math
 from contextlib import contextmanager
+from types import MappingProxyType
 from unittest.mock import patch
 
 import numpy as np
@@ -1238,9 +1239,66 @@ def test_management_routes(capture_send, call, endpoint, expected):
 
 
 def test_set_window_data_carries_the_payload(capture_send):
-    sent = capture_send(lambda v: v.set_window_data({"jsons": {}}, win="w1", env="e1"))
+    payload = {"content": "edited", "id": "w1"}
+    sent = capture_send(lambda v: v.set_window_data(payload, win="w1", env="e1"))
     assert sent["endpoint"] == "win_data"
-    assert sent["payload"]["data"] == {"jsons": {}}
+    assert isinstance(sent["payload"]["data"], str)
+    assert json.loads(sent["payload"]["data"]) == payload
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"content": "raw"}',
+        b'{"content": "bytes"}',
+        bytearray(b'{"content": "bytearray"}'),
+    ],
+    ids=["str", "bytes", "bytearray"],
+)
+def test_set_window_data_passes_json_text_through_without_double_encoding(
+    capture_send, raw
+):
+    sent = capture_send(lambda v: v.set_window_data(raw, win="w1", env="e1"))
+    assert isinstance(sent["payload"]["data"], str)
+    assert json.loads(sent["payload"]["data"]) == json.loads(
+        raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    )
+
+
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        (MappingProxyType({"content": "proxy"}), {"content": "proxy"}),
+        ([1, 2, 3], [1, 2, 3]),
+        (5, 5),
+        (None, None),
+    ],
+    ids=["mapping_proxy", "list", "int", "none"],
+)
+def test_set_window_data_encodes_python_values_to_json(capture_send, data, expected):
+    sent = capture_send(lambda v: v.set_window_data(data, win="w1", env="e1"))
+    assert isinstance(sent["payload"]["data"], str)
+    assert json.loads(sent["payload"]["data"]) == expected
+
+
+def test_set_window_data_sanitizes_non_finite_and_numpy_values_without_mutating(
+    capture_send,
+):
+    pane = {"count": np.int64(3), "score": float("nan"), "limit": float("inf")}
+    sent = capture_send(lambda v: v.set_window_data(pane, win="w1", env="e1"))
+    assert json.loads(sent["payload"]["data"]) == {
+        "count": 3,
+        "score": None,
+        "limit": None,
+    }
+    assert math.isnan(pane["score"])
+    assert math.isinf(pane["limit"])
+
+
+def test_set_window_data_rejects_unserializable_data_before_sending(offline_client):
+    with patch.object(offline_client, "_send") as send, pytest.raises(TypeError):
+        offline_client.set_window_data(object(), win="w1", env="e1")
+    send.assert_not_called()
 
 
 def test_save_accepts_an_empty_list(capture_send):
