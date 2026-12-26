@@ -418,6 +418,17 @@ class Visdom:
         env: _OptStr = ...,
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
+    def classification_report(
+        self,
+        y_true: Tensor,
+        y_pred: Tensor,
+        labels: Optional[Tensor] = ...,
+        target_names: Optional[Tensor] = ...,
+        digits: int = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
     def surf(
         self, X: Tensor, win: _OptStr = ..., env: _OptStr = ..., opts: _OptOps = ...
     ) -> _SendReturn: ...

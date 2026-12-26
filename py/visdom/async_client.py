@@ -925,6 +925,7 @@ _PROXIED = frozenset(
         "boxplot",
         "calibration_curve",
         "check_connection",
+        "classification_report",
         "close",
         "compare_experiments",
         "confusion_matrix",
