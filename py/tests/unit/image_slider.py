@@ -130,6 +130,18 @@ def test_client_payload_coerces_numpy_array_scalar(capture_send):
     assert isinstance(block["selected"], int)
 
 
+def test_client_payload_coerces_single_element_lists(capture_send, offline_client):
+    for value, expected in (([2], 2), ([[3]], 3)):
+        sent = capture_send(lambda v: v.update_image_slider("win_a", value))
+        block = sent["payload"]["data"][0]
+        assert block["selected"] == expected
+        assert type(block["selected"]) is int
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", [1, 2])
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", [])
+
+
 def test_client_payload_coerces_torch_scalar_tensors(capture_send):
     torch = pytest.importorskip("torch")
     cases = [

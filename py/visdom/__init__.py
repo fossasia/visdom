@@ -3550,6 +3550,8 @@ class Visdom(object):
             env (str, optional): Environment ID. Defaults to ``self.env``.
         """
         assert win is not None, "update_image_slider requires a window id"
+        if isinstance(index, list):
+            index = np.array(index)
         index = _coerce_image_slider_index(index)
         return self._send(
             {
