@@ -1162,6 +1162,9 @@ def test_audio_rejects_an_unknown_file_type(offline_client, tmp_path):
         ({}, "should specify audio tensor or file"),
         (dict(tensor=np.zeros((3, 3))), "tensor should be 1D vector or 2D matrix"),
         (dict(tensor=np.zeros((6, 100))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.array([])), "audio tensor must not be empty"),
+        (dict(tensor=np.zeros((0, 2))), "audio tensor must not be empty"),
+        (dict(tensor=np.zeros((2, 0))), "audio tensor must not be empty"),
     ],
 )
 def test_audio_rejects_malformed_input(offline_client, kwargs, message):
@@ -1407,6 +1410,13 @@ def test_video_rejects_an_unknown_file_type(offline_client, tmp_path):
             dict(tensor=np.zeros((2, 2, 2, 3)), dim="XYZ"),
             "dimension argument should be LxHxWxC or LxCxHxW",
         ),
+        (dict(tensor=np.zeros((0, 16, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 0, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 16, 0, 3))), "video tensor must not be empty"),
+        (
+            dict(tensor=np.zeros((4, 3, 0, 16)), dim="LxCxHxW"),
+            "video tensor must not be empty",
+        ),
     ],
 )
 def test_video_rejects_malformed_input(offline_client, kwargs, message):
@@ -1431,6 +1441,107 @@ def test_svg_extracts_the_markup_from_its_surroundings(capture_send):
         lambda v: v.svg(svgstr="<?xml version='1.0'?><svg a='1'><g/></svg>\n")
     )
     assert content(sent) == "<svg a='1'><g/></svg>"
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<svg\n   width='1'\n   height='1'>\n  <rect/>\n</svg>",
+        "<svg\twidth='1'><rect/></svg>",
+        "<svg><rect/></svg>",
+        "<svg width='1'/>",
+        "<svg width='1' />",
+        "<svg/>",
+        "<svg width='1'><rect/></svg >",
+        "<svg data-x='a>b'><rect/></svg>",
+    ],
+    ids=[
+        "newline",
+        "tab",
+        "no-attributes",
+        "self-closing",
+        "self-closing-space",
+        "bare-self-closing",
+        "end-tag-space",
+        "gt-in-attribute",
+    ],
+)
+def test_svg_accepts_any_valid_root_tag(capture_send, markup):
+    """The tag name need not be followed by a single space, as Inkscape shows."""
+    sent = capture_send(lambda v: v.svg(svgstr="<?xml version='1.0'?>\n" + markup))
+    assert content(sent) == markup
+
+
+def test_svg_skips_a_commented_out_root(capture_send):
+    markup = "<svg width='2'><!-- <svg width='3'/> --><rect/></svg>"
+    sent = capture_send(
+        lambda v: v.svg(svgstr="<!-- <svg width='1'><g/></svg> -->\n" + markup)
+    )
+    assert content(sent) == markup
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        '<!DOCTYPE svg [<!ENTITY example "<svg/>">]>',
+        "<?example <svg/> ?>",
+        "<![CDATA[ <svg/> ]]>",
+        "<!DOCTYPE svg [<?pi [ ?>]>",
+        "<!DOCTYPE svg [<!--> ]><svg/> -->]>",
+    ],
+    ids=[
+        "doctype-entity",
+        "processing-instruction",
+        "cdata",
+        "doctype-pi",
+        "doctype-comment-starting-with-gt",
+    ],
+)
+def test_svg_skips_svg_text_in_markup_before_the_root(capture_send, prefix):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=prefix + markup))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_a_trailing_comment(capture_send):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup + "<!-- </svg > -->"))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_cdata(capture_send):
+    markup = "<svg width='1'><style><![CDATA[ </svg> ]]></style><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup))
+    assert content(sent) == markup
+
+
+@pytest.mark.parametrize(
+    "svgstr",
+    ["<svg " * 100000, "<!--" * 100000, "<!" * 100000, "<svg a='" * 100000],
+    ids=["start-tags", "comments", "declarations", "quotes"],
+)
+@requires_assertions
+def test_svg_rejects_large_malformed_input_in_one_pass(offline_client, svgstr):
+    """Each of these took quadratic time when the scanner retried every '<'."""
+    with pytest.raises(AssertionError, match="could not parse SVG string"):
+        offline_client.svg(svgstr=svgstr)
+
+
+def test_svg_does_not_match_a_longer_tag_name(capture_send):
+    sent = capture_send(
+        lambda v: v.svg(svgstr="<svgfoo a='1'></svgfoo><svg a='2'><g/></svg>")
+    )
+    assert content(sent) == "<svg a='2'><g/></svg>"
+
+
+def test_svg_reads_an_inkscape_style_file(capture_send, tmp_path):
+    markup = (
+        '<svg\n   width="2"\n   xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg>'
+    )
+    path = tmp_path / "drawing.svg"
+    path.write_text('<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup)
+    sent = capture_send(lambda v: v.svg(svgfile=str(path)))
+    assert content(sent) == markup
 
 
 def test_svg_reads_a_file(capture_send, tmp_path):
@@ -1486,6 +1597,9 @@ def test_svg_passes_opts_through(capture_send):
     [
         ({}, "should specify SVG string or filename"),
         (dict(svgstr="no markup here"), "could not parse SVG string"),
+        (dict(svgstr="<svg width='1'><rect/>"), "could not parse SVG string"),
+        (dict(svgstr="<!-- <svg><g/></svg> -->"), "could not parse SVG string"),
+        (dict(svgstr="<!-- <svg a='1'><g/></svg>"), "could not parse SVG string"),
     ],
 )
 def test_svg_rejects_malformed_input(offline_client, kwargs, message):
@@ -1569,3 +1683,34 @@ def test_plotlyplot_forwards_a_pathlike_save_path(
             )
         )
     assert recorded == {"filepath": save_path, "kwargs": {"width": 320}}
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [
+        ("loss", "loss"),
+        ({"text": "loss", "x": 0.5}, "loss"),
+        ({"x": 0.5, "font": {"size": 18}}, None),
+        ({"text": None, "x": 0.5}, None),
+        ({"text": 2024}, "2024"),
+    ],
+    ids=["string", "dict-with-text", "styling-only", "text-none", "numeric-text"],
+)
+def test_plotlyplot_pane_title_is_the_title_text(capture_send, title, expected):
+    """Only the title's text names the pane, always as a string. A title
+    that only sets styling gives no pane title instead of the styling dict."""
+    with _fake_plotly():
+        sent = capture_send(
+            lambda v: v.plotlyplot({"data": [], "layout": {"title": title}})
+        )
+    opts = sent["payload"]["opts"]
+    if expected is None:
+        assert "title" not in opts
+    else:
+        assert opts["title"] == expected
+
+
+def test_plotlyplot_without_a_title_sends_no_pane_title(capture_send):
+    with _fake_plotly():
+        sent = capture_send(lambda v: v.plotlyplot({"data": [], "layout": {}}))
+    assert "title" not in sent["payload"]["opts"]
