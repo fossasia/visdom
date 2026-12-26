@@ -2131,8 +2131,10 @@ class Visdom(object):
         if not from_log:
             self._log(msg, endpoint)
 
-        if self._on_send is not None:
-            self._on_send(msg, endpoint)
+        # A tracked plot in another thread can restore the hook during a send.
+        on_send = self._on_send
+        if on_send is not None:
+            on_send(msg, endpoint)
 
         if self.offline:
             # If offline, don't even try to post
