@@ -88,19 +88,30 @@ def test_sunburst_rejects_infinite_sector_value(offline_client):
 def test_sunburst_sends_validated_weight_snapshot(capture_send):
     weights = np.array([1.0, 2.0])
     real_any = np.any
+    # Sunburst may check for a root first (assertions can be disabled), then
+    # checks for NaN and positive infinity. Mutate after the final weight check.
+    expected_checks = ["NaN", "infinity"]
+    root_checked = False
 
     def mutate_after_finite_check(values, *args, **kwargs):
+        nonlocal root_checked
+        if values.tolist() == [True, False]:
+            assert not root_checked and expected_checks == ["NaN", "infinity"]
+            root_checked = True
+            return real_any(values, *args, **kwargs)
+        assert expected_checks, "unexpected call to np.any"
+        check = expected_checks.pop(0)
+        assert values.tolist() == [False, False], check
         result = real_any(values, *args, **kwargs)
-        if mutate_after_finite_check.calls == (2 if __debug__ else 1):
+        if check == "infinity":
             weights[1] = np.inf
-        mutate_after_finite_check.calls += 1
         return result
 
-    mutate_after_finite_check.calls = 0
     with patch.object(np, "any", side_effect=mutate_after_finite_check):
         sent = capture_send(
             lambda v: v.sunburst(["root", "child"], ["", "root"], weights)
         )
+    assert not expected_checks, "a validation check was skipped"
     assert weights[1] == np.inf
     assert trace(sent)["values"] == [1.0, 2.0]
 
