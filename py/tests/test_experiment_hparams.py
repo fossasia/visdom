@@ -18,6 +18,7 @@ seeded through a real ``ExperimentStore`` over a temporary directory.
 """
 
 import asyncio
+import copy
 import json
 import os
 import shutil
@@ -38,6 +39,7 @@ from visdom.server.handlers.experiments_handler import (
     _resident_experiments,
     _select_hparams,
 )
+from visdom.server.handlers.web_handlers import ExperimentSearchHandler
 from visdom.utils.server_utils import LazyEnvData
 
 from testutils.fakes import FakeHandler, SpyStore
@@ -167,7 +169,7 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
             store.log_experiment(f"extra-{index}", params={"epochs": 10})
         expected = [run.env_id for run in store.search(query=query)]
         response = self.hparams({"win": "hp", "query": query, "limit": 3})
-        first = self._window(response)["content"]
+        first = copy.deepcopy(self._window(response)["content"])
         assert first["page"] == {"offset": 0, "limit": 3, "total": 7}
         assert len(first["records"]) == 3
         seen = self._env_ids(response)
@@ -183,6 +185,33 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
         assert not data["records"]
         assert not data["param_keys"]
         assert self._window(response)["content"] == first
+
+    def test_page_window_is_bounded_before_scanning(self):
+        limit = 100
+        edge = ExperimentSearchHandler.MAX_WINDOW - limit
+        selection = {"query": "epochs > 0", "win": "hp", "limit": limit}
+        assert self.hparams(selection).code == 200
+        assert self.page(offset=edge).code == 200
+        with mock.patch.object(ExperimentStore, "_scan") as scan:
+            assert self.page(offset=edge + 1).code == 400
+            assert self.hparams({**selection, "offset": 10**12}).code == 400
+            update = self.fetch(
+                "/experiments/hparams/update",
+                method="POST",
+                body=json.dumps({"win": "hp", "offset": edge + 1}),
+            )
+            assert update.code == 400
+            scan.assert_not_called()
+
+    def test_page_encodes_nonfinite_resident_metrics_as_null(self):
+        assert self.hparams({"win": "hp", "env_ids": ["run-a", "run-b"]}).code == 200
+        self._app.state["run-b"] = self._app.storage.load_env("run-b")
+        store = ExperimentStore(self._app.storage, env_provider=self._app.state.get)
+        store.log_metrics("run-b", {"loss": float("nan"), "error": float("inf")})
+        reply = self.page(offset=1, limit=1)
+        assert reply.code == 200
+        metrics = json.loads(reply.body)["records"][0]["metrics"]
+        assert metrics == {"acc": 0.95, "loss": None, "error": None}
 
     def test_sorted_pages_break_ties_in_scan_order(self):
         store = ExperimentStore(self._app.storage)

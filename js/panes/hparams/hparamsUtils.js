@@ -95,8 +95,12 @@ export function makeComparator(accessor, direction) {
     if (ma && mb) return 0;
     if (ma) return 1;
     if (mb) return -1;
-    const cmp = compareOrderKeys(orderKey(va), orderKey(vb));
-    return descending ? -cmp : cmp;
+    const a = orderKey(va);
+    const b = orderKey(vb);
+    // As in the store, reverse values but keep numbers ahead of text.
+    return descending && a[0] === b[0]
+      ? compareOrderKeys(b, a)
+      : compareOrderKeys(a, b);
   };
 }
 

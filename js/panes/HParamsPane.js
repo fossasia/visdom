@@ -81,6 +81,8 @@ function readContent(content) {
 }
 
 const DEFAULT_SORT = { by: null, dir: null };
+// Match ExperimentSearchHandler.MAX_WINDOW, including a partial last page.
+const MAX_WINDOW = 10000;
 
 function pageLabel({ offset, total }, count) {
   if (!count) return `No runs on this page (${total} total)`;
@@ -113,7 +115,8 @@ function useHParamsPage({ content, contentID, envID, id, hparams }) {
     const controller = new AbortController();
     const { signal } = controller;
     setFailed(null);
-    fetchHParamsPage(envID, id, target.offset, limit, target.sort, signal)
+    const size = Math.min(limit, MAX_WINDOW - target.offset);
+    fetchHParamsPage(envID, id, target.offset, size, target.sort, signal)
       .then((result) => {
         if (!signal.aborted) {
           setLoaded({ selection, target, content: result, contentID });
@@ -146,6 +149,8 @@ function useHParamsPage({ content, contentID, envID, id, hparams }) {
 var HParamsPane = (props) => {
   const { content, sort, load, loading, error, retry } = useHParamsPage(props);
   const page = content && content.page;
+  const nextOffset = page && page.offset + page.limit;
+  const atWindowEnd = nextOffset >= MAX_WINDOW;
   const data = useMemo(() => readContent(content), [content]);
   const [view, setView] = useState('table');
   const [tableSort, setTableSort] = useState({ by: null, dir: null });
@@ -315,6 +320,7 @@ var HParamsPane = (props) => {
           sort={page ? sort : tableSort}
           setSort={page ? (next) => load(0, next(sort)) : setTableSort}
           serverSorted={!!page}
+          newestFirst={props.hparams?.mode === 'query'}
           colorBy={tableColorBy}
           setColorBy={setTableColorBy}
           selected={tableSelected}
@@ -371,7 +377,9 @@ var HParamsPane = (props) => {
                 type="button"
                 className="hparams-export-btn"
                 disabled={loading || page.offset === 0}
-                onClick={() => load(Math.max(0, page.offset - page.limit))}
+                onClick={() =>
+                  load(Math.max(0, page.offset - props.content.page.limit))
+                }
               >
                 Previous
               </button>
@@ -381,11 +389,14 @@ var HParamsPane = (props) => {
               <button
                 type="button"
                 className="hparams-export-btn"
-                disabled={loading || page.offset + page.limit >= page.total}
-                onClick={() => load(page.offset + page.limit)}
+                disabled={loading || atWindowEnd || nextOffset >= page.total}
+                onClick={() => load(nextOffset)}
               >
                 Next
               </button>
+              {atWindowEnd && nextOffset < page.total ? (
+                <span>Narrow the selection to see more runs.</span>
+              ) : null}
               {error ? (
                 <span role="alert">
                   Could not load runs.{' '}

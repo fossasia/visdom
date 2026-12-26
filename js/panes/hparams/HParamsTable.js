@@ -156,6 +156,7 @@ const HParamsTable = ({
   sort,
   setSort,
   serverSorted,
+  newestFirst,
   colorBy,
   setColorBy,
   selected,
@@ -169,9 +170,9 @@ const HParamsTable = ({
   );
 
   const activeSort = useMemo(() => {
-    if (!sort.by || sort.by === RUN_COLUMN_ID) return sort;
+    if (serverSorted || !sort.by || sort.by === RUN_COLUMN_ID) return sort;
     return columns.some((c) => c.id === sort.by) ? sort : NO_SORT;
-  }, [sort, columns]);
+  }, [sort, columns, serverSorted]);
 
   const activeColorBy = useMemo(
     () => (colorBy && colorCols.some((c) => c.id === colorBy) ? colorBy : null),
@@ -295,7 +296,7 @@ const HParamsTable = ({
           sort by:
           <ColumnSelect
             value={activeSort.by}
-            placeholder="none"
+            placeholder={newestFirst ? 'Newest first' : 'none'}
             treeData={sortTreeData}
             onChange={handleSortSelect}
             label="Sort runs by"

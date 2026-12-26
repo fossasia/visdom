@@ -1855,8 +1855,10 @@ order is newest first for a query, or the supplied ID order for `env_ids`
 and `both`. Filters, row selection, comparisons, plots and downloads apply
 only to the loaded page. Paging does not change another viewer's dashboard.
 
-The HTTP create and update endpoints accept an optional zero-based `offset`
-and a `limit` of 1–1000 (default 100). To browse without modifying the pane,
+The HTTP create, update and page endpoints accept an optional zero-based
+`offset` and a `limit` of 1–1000 (default 100). As with experiment search,
+`offset + limit` must not exceed 10,000. Narrow the selection to browse
+deeper results. To browse without modifying the pane,
 POST `{"eid":"main","win":"runs","offset":100,"limit":100}` to
 `/experiments/hparams/page`. The server reuses the pane's saved selection.
 Pass the same `sort_by` (for example, `metric.acc`) and `descending` boolean

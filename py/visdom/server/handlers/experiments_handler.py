@@ -52,7 +52,10 @@ from visdom.experiments import (
     resolve_targets,
 )
 from visdom.server.handlers.base_handlers import BaseHandler
-from visdom.server.handlers.web_handlers import _decode_json_body
+from visdom.server.handlers.web_handlers import (
+    ExperimentSearchHandler,
+    _decode_json_body,
+)
 from visdom.utils.server_utils import (
     LazyEnvData,
     check_auth,
@@ -90,6 +93,7 @@ def _page_spec(spec, args):
         raise tornado.web.HTTPError(
             400, reason=f"limit must be an integer from 1 to {MAX_PAGE_SIZE}"
         )
+    ExperimentSearchHandler._require_window(offset, limit)
     return page
 
 
@@ -548,7 +552,7 @@ class ExperimentHparamsPageHandler(BaseHandler):
             content = await ExperimentHparamsHandler._build_content_off_loop(self, spec)
         if lookup(self, eid, win) is not pane:
             raise tornado.web.HTTPError(409, reason="window changed while loading page")
-        self.write(content)
+        self.write_json(content)
 
 
 class ExperimentHparamsUpdateHandler(BaseHandler):
