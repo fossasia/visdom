@@ -174,44 +174,37 @@ def test_a_created_heatmap_gets_the_default_for_a_null_colorscale_only():
     assert traces[0]["colorscale"] is None, "the request itself is left alone"
 
 
-def _heatmap(z, **extra):
-    return dict(type="heatmap", z=z, **extra)
+def test_the_nan_background_is_found_by_its_mark():
+    background = {
+        "type": "heatmap",
+        "z": [[0]],
+        "meta": shared_utils.NAN_BACKGROUND_META,
+    }
+    single_color = {
+        "type": "heatmap",
+        "z": [[0]],
+        "colorscale": [[0, "red"], [1, "red"]],
+    }
+    plot = {"type": "heatmap", "z": [[5]]}
+    assert split_nan_background([background, plot]) == (background, [plot])
+    assert split_nan_background([single_color, plot]) == (None, [single_color, plot])
 
 
-RED = [[0, "red"], [1, "red"]]
+def test_append_takes_opts_create_under_the_opts_it_sends():
+    args = {"data": [], "opts": {"xlabel": "epoch"}, "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(args)["opts"] == {"xlabel": "epoch", "title": "Loss"}
+
+    empty = {"data": [], "opts": {"title": ""}, "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(empty)["opts"]["title"] == ""
+
+    no_opts = {"data": [], "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(no_opts)["opts"] == {"title": "Loss"}
 
 
-def _legacy_background(z, **extra):
-    """The background the client sent before it marked it."""
-    return dict(_heatmap(z, x=None, y=None, showscale=False, colorscale=RED), **extra)
-
-
-@pytest.mark.parametrize(
-    "background, found",
-    [
-        # marked by the client
-        (_heatmap([[0, 0]], meta=shared_utils.NAN_BACKGROUND_META), True),
-        # sent before the mark: zeros in a single color, without a scale
-        (_legacy_background([[0.0, 0.0]]), True),
-        # ... and for a boolean X, where np.zeros_like gives False
-        (_legacy_background([[False, False]]), True),
-        # a real heatmap drawn in a single color keeps its values
-        (_legacy_background([[1, 2]]), False),
-        (_legacy_background([[0, 0, 0]]), False),
-        (_legacy_background([[0, 0]], showscale=True), False),
-        # a real all-zero heatmap, such as one from plotlyplot(), has keys or
-        # labels the old background never had
-        (_legacy_background([[0, 0]], name="zeros"), False),
-        (_legacy_background([[0, 0]], zmin=0, zmax=1), False),
-        (_legacy_background([[0, 0]], x=["a", "b"]), False),
-        (_legacy_background([[0, 0]], colorscale=[[0, "red"], [0.5, "red"]]), False),
-    ],
-)
-def test_the_nan_background_is_told_apart_from_a_real_heatmap(background, found):
-    plot = _heatmap([[5, 6]], x=None, y=None)
-    assert split_nan_background([background, plot]) == (
-        (background, [plot]) if found else (None, [background, plot])
-    )
+def test_append_doesnt_name_the_pane_after_the_layout():
+    """As on a create: the layout's title isn't the pane's, which comes from opts."""
+    args = {"data": [], "opts": {}, "layout_create": {"title": {"text": "Inner"}}}
+    assert create_args_for_append(args)["opts"] == {}
 
 
 # --------------------------------------------------------------- stringify ----

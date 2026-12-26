@@ -20,6 +20,7 @@ import unittest
 import pytest
 
 from testutils.http import VisdomHTTPTestCase
+from visdom.utils.shared_utils import NAN_BACKGROUND_META
 
 pytestmark = pytest.mark.integration
 
@@ -232,6 +233,154 @@ class TestTraceUpdates(PlotUpdateTestCase):
             name="t1",
         )
         self.assertEqual(resp.code, 400)
+
+
+class TestNamedUpdateWithUnnamedTraces(PlotUpdateTestCase):
+    """A pane may hold traces with no ``name`` -- ``plotlyplot`` stores Plotly
+    traces as they are, and Plotly omits ``name`` unless it is set. A named
+    update never matches such a trace, and must not fail on it either (#2349).
+    """
+
+    def create_mixed(self):
+        """One trace named ``a`` and one without a name."""
+        return self.create_window(
+            [
+                {"type": "scatter", "x": [1], "y": [1], "name": "a"},
+                {"type": "scatter", "x": [1, 2], "y": [1, 2]},
+            ],
+            layout={"title": "mixed"},
+        )
+
+    def test_a_named_append_adds_a_new_trace(self):
+        win = self.create_mixed()
+        resp = self.update(
+            win,
+            [{"type": "scatter", "x": [3], "y": [3]}],
+            name="b",
+            append=True,
+            opts={"markers": False},
+        )
+        self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual([t.get("name") for t in traces], ["a", None, "b"])
+        self.assertEqual(traces[1]["x"], [1, 2])
+        self.assertEqual(traces[2]["x"], [3])
+
+    def test_a_named_append_updates_only_the_trace_it_names(self):
+        win = self.create_mixed()
+        resp = self.update(
+            win,
+            [{"type": "scatter", "x": [3], "y": [3]}],
+            name="a",
+            append=True,
+            opts={"markers": False},
+        )
+        self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual(traces[0]["x"], [1, 3])
+        self.assertEqual(traces[1]["x"], [1, 2])
+
+    def test_removing_a_missing_name_is_a_no_op(self):
+        win = self.create_mixed()
+        before = self.get_win_data(win)
+        resp = self.update(win, [], name="b", delete=True)
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.body.decode(), win)
+        after = self.get_win_data(win)
+        self.assertEqual(after["version"], before["version"])
+        self.assertEqual(after["content"]["data"], before["content"]["data"])
+
+    def test_a_named_heatmap_update_adds_one_trace_with_that_name(self):
+        """The heatmap added for a new name carries it, so the next update with
+        that name finds the trace instead of adding another one.
+        """
+        win = self.create_heatmap()
+        for z in ([[5, 6], [7, 8]], [[9, 9], [9, 9]]):
+            resp = self.update(
+                win,
+                [{"type": "heatmap", "z": z, "x": None, "y": None}],
+                name="b",
+                updateDir="replace",
+                append=False,
+            )
+            self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual([t.get("name") for t in traces], [None, "b"])
+        self.assertEqual(traces[1]["z"], [[9, 9], [9, 9]])
+
+        resp = self.update(win, [], name="b", delete=True)
+        self.assertEqual(resp.code, 200)
+        self.assertEqual([t.get("name") for t in self.traces(win)], [None])
+
+    def test_a_named_heatmap_replace_keeps_the_requested_name(self):
+        """A replace copies every payload key onto the trace. A payload with
+        ``"name": None`` must not unname the trace, or the next update with
+        that name finds nothing and adds a duplicate heatmap.
+        """
+        win = self.create_heatmap()
+
+        def replace_b(z, **extra):
+            resp = self.update(
+                win,
+                [{"type": "heatmap", "z": z, "x": None, "y": None, **extra}],
+                name="b",
+                updateDir="replace",
+                append=False,
+            )
+            self.assertEqual(resp.code, 200)
+
+        replace_b([[5, 6], [7, 8]])
+        replace_b([[1, 1], [1, 1]], name=None)
+        names = [t.get("name") for t in self.traces(win)]
+        self.assertEqual(names.count("b"), 1, names)
+
+        replace_b([[2, 2], [2, 2]])
+        traces = self.traces(win)
+        names = [t.get("name") for t in traces]
+        self.assertEqual(names, [None, "b"])
+        self.assertEqual(traces[1]["z"], [[2, 2], [2, 2]])
+
+    def test_a_named_heatmap_recreated_by_an_append_keeps_its_name(self):
+        """Every trace was removed, so the append draws the heatmap again. A
+        second append under the name has to find it, with its background."""
+        values = {"type": "heatmap", "x": None, "y": None, "colorscale": None}
+        background = {
+            "type": "heatmap",
+            "x": None,
+            "y": None,
+            "colorscale": [[0, "red"], [1, "red"]],
+            "meta": NAN_BACKGROUND_META,
+        }
+        for layers in (1, 2):
+            with self.subTest(layers=layers):
+                win = self.create_heatmap()
+                self.update(win, [], delete=True)
+                self.assertEqual(self.traces(win), [])
+                for z in ([[1, 2]], [[3, 4]]):
+                    data = [dict(background, z=[[0, 0]]), dict(values, z=z)]
+                    resp = self.update(
+                        win,
+                        data[-layers:],
+                        name="b",
+                        updateDir="appendRow",
+                        append=True,
+                    )
+                    self.assertEqual(resp.code, 200)
+                traces = self.traces(win)
+                self.assertEqual([t["name"] for t in traces], ["b"] * layers)
+                self.assertEqual(traces[-1]["z"], [[1, 2], [3, 4]])
+                self.assertEqual(traces[-1]["colorscale"], "Viridis")
+                if layers == 2:
+                    self.assertEqual(traces[0]["z"], [[0, 0], [0, 0]])
+
+    def test_a_named_append_without_opts_takes_the_fast_path(self):
+        """With no ``opts`` the append is checked by ``appendable`` first."""
+        win = self.create_mixed()
+        resp = self.update(
+            win, [{"type": "scatter", "x": [3], "y": [3]}], name="a", append=True
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.traces(win)[0]["x"], [1, 3])
 
 
 class TestMarkerUpdates(PlotUpdateTestCase):
