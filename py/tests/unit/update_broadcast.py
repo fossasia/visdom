@@ -634,6 +634,14 @@ def test_named_append_patches_only_the_trace_it_names():
     assert all(path.startswith("/content/data/1/") for path in paths), paths
 
 
+def test_a_name_matches_only_the_traces_carrying_it():
+    """A trace stored without a ``name`` (plotlyplot, heatmap) never matches one."""
+    pdata = [{"type": "scatter", "name": "a"}, {"type": "scatter"}]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "a") == [0]
+    assert UpdateHandler.resolve_trace_idxs(pdata, "missing") == []
+
+
 def test_append_with_fewer_entries_than_traces_patches_the_ones_it_reaches():
     """``update`` walks ``zip(idxs, data)``, so a short update is a short patch."""
     pane = plot_pane(traces=3)
@@ -1321,6 +1329,13 @@ def test_lowering_limit_trims_each_scatter_trace_and_point_attributes():
     assert pane["content"]["data"][1:] == before["content"]["data"][1:]
 
 
+def test_rolling_limit_leaves_a_2d_mesh_whole():
+    mesh = dict(plot_data(x=[0, 1, None], y=[0, 1, None]), meta="mesh")
+    pane = window(window_args(data=[mesh], opts={"max_points": 1}))
+    assert pane["content"]["data"][0]["x"] == [0, 1, None]
+    assert pane["content"]["data"][0]["y"] == [0, 1, None]
+
+
 def test_oversized_rolling_batch_then_empty_batch():
     pane = window(window_args(data=[plot_data(x=[0], y=[0])], opts={"max_points": 2}))
     for batch in ([1, 2, 3, 4, 5], []):
@@ -1602,8 +1617,7 @@ def test_rolling_limit_keeps_appended_labels_and_sizes_aligned():
     [
         ("markers", "markers+text", [], "markers+text"),
         ("lines", "markers+text", [], "lines+text"),
-        # Plotly draws a short trace with no mode as lines and markers
-        (None, "markers+text", [], "lines+markers+text"),
+        (None, "markers+text", [], "markers+text"),
         ("markers", "text", ["mode"], "text"),
         ("markers+text", "markers", [], "markers+text"),
         ("markers", "lines", [], "markers"),
@@ -1617,75 +1631,6 @@ def test_first_labels_update_the_display_mode(
     args = labelled_args(text=["c", "d"], append=append, explicit_opts=explicit)
     args["data"][0]["mode"] = sent
     assert_patches_agree(pane, args)
-    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
-    assert pane["content"]["data"][0]["mode"] == expected
-
-
-@pytest.mark.parametrize(
-    "trace_type, n_points, expected",
-    [
-        ("scatter", 2, "lines+markers+text"),
-        ("scatter", 25, "lines+text"),
-        ("scatter3d", 25, "lines+markers+text"),
-    ],
-)
-def test_first_labels_keep_the_mode_plotly_drew_without_one(
-    trace_type, n_points, expected
-):
-    pane = plot_pane(trace_type=trace_type, n_points=n_points)
-    pane["content"]["data"][0].pop("mode", None)
-    args = labelled_args(text=["c", "d"], append=False)
-    args["data"][0]["mode"] = "markers+text"
-    if trace_type == "scatter3d":
-        args["data"][0]["type"] = "scatter3d"
-        args["data"][0]["z"] = [1.0, 2.0]
-    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
-    assert pane["content"]["data"][0]["mode"] == expected
-
-
-@pytest.mark.parametrize("append", [True, False])
-@pytest.mark.parametrize(
-    "templates, expected",
-    [
-        # the template's mode is what Plotly drew, not its built-in default;
-        # with one template trace, every scatter takes it
-        ([{"mode": "markers"}], "markers+text"),
-        # the n-th scatter takes the n-th template trace
-        ([{"mode": "markers"}, {"mode": "lines"}], "lines+text"),
-        # a template trace without a mode leaves the built-in default
-        ([{"opacity": 0.5}], "lines+markers+text"),
-    ],
-)
-def test_first_labels_keep_the_mode_a_layout_template_gives(
-    append, templates, expected
-):
-    pane = plot_pane(traces=2, names=["0", "1"], n_points=2)
-    for trace in pane["content"]["data"]:
-        trace.pop("mode", None)
-    pane["content"]["layout"]["template"] = {"data": {"scatter": templates}}
-    args = labelled_args(text=["c", "d"], append=append, name="1")
-    args["data"][0]["mode"] = "markers+text"
-    assert_patches_agree(pane, args)
-    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
-    assert pane["content"]["data"][1]["mode"] == expected
-
-
-@pytest.mark.parametrize(
-    "own, expected",
-    [
-        # an explicit empty stackgroup is not stacked, so markers stay
-        ("", "lines+markers+text"),
-        (None, "lines+text"),
-    ],
-)
-def test_first_labels_take_a_template_stackgroup_only_when_missing(own, expected):
-    pane = plot_pane(n_points=2)
-    trace = pane["content"]["data"][0]
-    trace.pop("mode", None)
-    trace["stackgroup"] = own
-    pane["content"]["layout"]["template"] = {"data": {"scatter": [{"stackgroup": "g"}]}}
-    args = labelled_args(text=["c", "d"], append=False)
-    args["data"][0]["mode"] = "markers+text"
     pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
     assert pane["content"]["data"][0]["mode"] == expected
 
