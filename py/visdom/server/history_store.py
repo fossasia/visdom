@@ -60,12 +60,7 @@ class ScalarHistoryStore:
             raise ValueError("eid must be a non-empty string")
         env_dir = os.path.join(self.root_dir, _hash_key(eid))
         _check_not_symlink(env_dir, f"environment {eid!r}")
-        norm_dir = os.path.normpath(env_dir)
-        if os.path.commonpath([self.root_dir, norm_dir]) != self.root_dir:
-            raise ValueError(f"Invalid environment id: {eid!r}")
-        if norm_dir == self.root_dir:
-            raise ValueError(f"Invalid environment id: {eid!r}")
-        return norm_dir
+        return env_dir
 
     def _window_path(self, eid, win_id):
         if not isinstance(win_id, str) or not win_id:
@@ -73,10 +68,7 @@ class ScalarHistoryStore:
         env_dir = self._env_dir(eid)
         path = os.path.join(env_dir, f"{_hash_key(win_id)}.jsonl")
         _check_not_symlink(path, f"window {win_id!r}")
-        norm_path = os.path.normpath(path)
-        if os.path.commonpath([env_dir, norm_path]) != env_dir:
-            raise ValueError(f"Invalid window id: {win_id!r}")
-        return norm_path
+        return path
 
     @staticmethod
     def _is_valid_record(record):
@@ -105,62 +97,6 @@ class ScalarHistoryStore:
         if not ScalarHistoryStore._is_valid_record(record):
             raise ValueError("Invalid record in history file")
         return record
-
-    @staticmethod
-    def _truncate_incomplete_tail(path, chunk_size=65536):
-        """Repair a partial write or reject a malformed newline-terminated tail."""
-        if not os.path.exists(path):
-            return
-        with open(path, "r+b") as handle:
-            handle.seek(0, os.SEEK_END)
-            end = handle.tell()
-            if end == 0:
-                return
-
-            handle.seek(end - 1)
-            ends_with_newline = handle.read(1) == b"\n"
-
-            def last_line(pos, *, skip_blanks=False):
-                """Return the start and contents of the last line before pos."""
-                parts = []
-                while pos > 0:
-                    size = min(pos, chunk_size)
-                    pos -= size
-                    handle.seek(pos)
-                    chunk = handle.read(size)
-                    if skip_blanks and not parts:
-                        chunk = chunk.rstrip()
-                        if not chunk:
-                            continue
-                    idx = chunk.rfind(b"\n")
-                    parts.append(chunk[idx + 1 :])
-                    if idx != -1:
-                        pos += idx + 1
-                        break
-                return pos, b"".join(reversed(parts)).strip()
-
-            if not ends_with_newline:
-                # Preserve a valid final point even if its newline was lost.
-                line_start, stripped = last_line(end)
-                if stripped:
-                    try:
-                        ScalarHistoryStore._decode_record(stripped)
-                    except ValueError:
-                        pass
-                    else:
-                        handle.seek(0, os.SEEK_END)
-                        handle.write(b"\n")
-                        return
-                # Validate the preceding record before removing a partial
-                # write or whitespace. A rejected append must change no bytes.
-                end = line_start
-
-            # Skip whole chunks of trailing whitespace in a single scan.
-            _, stripped = last_line(end, skip_blanks=True)
-            if stripped:
-                ScalarHistoryStore._decode_record(stripped)
-            if not ends_with_newline:
-                handle.truncate(end)
 
     @staticmethod
     def _iter_records(path):
@@ -199,10 +135,15 @@ class ScalarHistoryStore:
         with self._lock:
             path = self._window_path(eid, win_id)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            self._truncate_incomplete_tail(path)
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
-                handle.flush()
+            # Keep damaged bytes intact. A missing newline must never join
+            # the next batch to a torn write or to a valid final record.
+            with open(path, "a+b") as handle:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell():
+                    handle.seek(-1, os.SEEK_END)
+                    if handle.read(1) != b"\n":
+                        handle.write(b"\n")
+                handle.write((os.linesep.join(lines) + os.linesep).encode("utf-8"))
         return len(lines)
 
     def read(self, eid, win_id, trace_name=None, offset=0, limit=None):
