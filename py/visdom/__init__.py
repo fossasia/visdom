@@ -3431,7 +3431,7 @@ class Visdom(object):
             _to_numpy(arg) for arg in (nrow, padding, win, env, opts)
         )
         # If list of images, convert to a 4D tensor
-        if isinstance(tensor, list):
+        if isinstance(tensor, list) and tensor:
             items = [np.asarray(_to_numpy(t)) for t in tensor]
             tensor = np.stack([t[None] if np.ndim(t) == 2 else t for t in items], 0)
         else:

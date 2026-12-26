@@ -569,6 +569,11 @@ def test_images_tiles_a_list_of_grayscale_images(capture_send, count):
     assert np.array_equal(grid, expected)
 
 
+def test_images_rejects_an_empty_list_with_a_clear_message(capture_send):
+    with pytest.raises(ValueError, match="needs at least one image"):
+        capture_send(lambda v: v.images([]))
+
+
 @pytest.mark.parametrize("count", [1, 2, 3])
 def test_images_tiles_a_list_of_grayscale_pillow_images(capture_send, count):
     values = [0, 100, 200][:count]
