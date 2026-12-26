@@ -27,6 +27,8 @@ expense.
 
 import inspect
 import json
+import os
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -664,6 +666,43 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
             opts=dict(legend=["train", "val"]),
         )
         self.assertEqual([name for name, _ in self.traces("s")], ["val"])
+
+
+class TestOfflineReplay(VisdomHTTPTestCase):
+    client = TestClientCreatesWithoutPreflight.client
+
+    def test_a_replayed_offline_run_keeps_every_history_frame(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        log = os.path.join(directory.name, "run.log")
+        with mock.patch.object(visdom.Visdom, "_start_session_reaper"):
+            offline = visdom.Visdom(
+                offline=True, log_to_filename=log, use_incoming_socket=False
+            )
+        for epoch in range(3):
+            offline.image(
+                np.full((3, 4, 4), 60 * epoch, dtype=np.uint8),
+                win="samples",
+                opts=dict(store_history=True),
+            )
+            offline.line(
+                X=np.arange(3),
+                Y=np.arange(3) * (epoch + 1.0),
+                win="curve",
+                opts=dict(store_history=True),
+            )
+
+        self.client(True).replay_log(log)
+
+        samples = self.get_win_data("samples")
+        self.assertEqual(samples["type"], "image_history")
+        self.assertEqual(len(samples["content"]), 3)
+        curve = self.get_win_data("curve")
+        self.assertEqual(curve["type"], "plot_history")
+        self.assertEqual(
+            [frame["data"][0]["y"] for frame in curve["content"]],
+            [[0.0, 1.0, 2.0], [0.0, 2.0, 4.0], [0.0, 3.0, 6.0]],
+        )
 
 
 class TestWindowOrdering(VisdomHTTPTestCase):

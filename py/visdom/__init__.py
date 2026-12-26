@@ -3364,7 +3364,7 @@ class Visdom(object):
         }
         endpoint = "events"
         if opts.get("store_history") and win is not None:
-            if self.use_preflight_checks:
+            if self.use_preflight_checks and not self.offline:
                 if self.win_exists(win, env):
                     endpoint = "update"
             else:
@@ -4307,7 +4307,7 @@ class Visdom(object):
             }
             endpoint = "events"
             if win is not None:
-                if self.use_preflight_checks:
+                if self.use_preflight_checks and not self.offline:
                     if self.win_exists(win, env):
                         endpoint = "update"
                 else:
