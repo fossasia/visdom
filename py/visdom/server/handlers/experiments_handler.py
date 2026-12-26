@@ -52,10 +52,7 @@ from visdom.experiments import (
     resolve_targets,
 )
 from visdom.server.handlers.base_handlers import BaseHandler
-from visdom.server.handlers.web_handlers import (
-    ExperimentSearchHandler,
-    _decode_json_body,
-)
+from visdom.server.handlers.web_handlers import _decode_json_body
 from visdom.utils.server_utils import (
     LazyEnvData,
     check_auth,
@@ -77,6 +74,7 @@ READONLY_MESSAGE = "Experiment writes are disabled while the server is in readon
 VALID_MODES = ("query", "env_ids", "both")
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGE_SIZE = 1000
+MAX_PAGE_OFFSET = 2**31 - 1
 
 
 def _page_spec(spec, args):
@@ -87,13 +85,14 @@ def _page_spec(spec, args):
             page[key] = args[key]
     offset = page.get("offset", 0)
     limit = page.get("limit", DEFAULT_PAGE_SIZE)
-    if type(offset) is not int or offset < 0:
-        raise tornado.web.HTTPError(400, reason="offset must be a non-negative integer")
+    if type(offset) is not int or not 0 <= offset <= MAX_PAGE_OFFSET:
+        raise tornado.web.HTTPError(
+            400, reason=f"offset must be an integer from 0 to {MAX_PAGE_OFFSET}"
+        )
     if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
         raise tornado.web.HTTPError(
             400, reason=f"limit must be an integer from 1 to {MAX_PAGE_SIZE}"
         )
-    ExperimentSearchHandler._require_window(offset, limit)
     return page
 
 
@@ -392,7 +391,7 @@ class ExperimentHparamsHandler(BaseHandler):
         try:
             return store.search_page(
                 query=spec.get("query"),
-                experiments=named_runs() if wanted is not None else None,
+                source=named_runs if wanted is not None else None,
                 sort_by=spec.get("sort_by", default_sort),
                 descending=spec.get("descending", True),
                 offset=spec.get("offset", 0),

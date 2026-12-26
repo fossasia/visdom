@@ -25,7 +25,7 @@ import unittest
 import pytest
 
 from visdom.data_model import JSONStore
-from visdom.experiments import ExperimentStore
+from visdom.experiments import Experiment, ExperimentStore
 from visdom.experiments.store import _MIN_TRIM_AT, _is_absent, _order_key
 
 pytestmark = pytest.mark.unit
@@ -312,6 +312,31 @@ class TestBoundedRetention(PagingCase):
         self.assertEqual(total, 12)
         self.assertEqual(len(present), 10)
         self.assertEqual(len(missing), 2)
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_deep_pages_preserve_ties_types_and_missing_values(
+    tmp_path, monkeypatch, descending
+):
+    store = ExperimentStore(JSONStore(str(tmp_path)))
+    values = [None, 2, "b", 2, "a", 3, None, "b", 2, 3, None, 2, None, 2]
+
+    def runs():
+        for index, value in enumerate(values):
+            run = Experiment(env_id=str(index))
+            if value is not None:
+                run.set_param("score", value)
+            yield run
+
+    order = dict(sort_by="score", descending=descending, source=runs)
+    expected, _ = store.search_page(**order)
+    monkeypatch.setattr("visdom.experiments.store._RANK_WINDOW", 4)
+    seen = []
+    for offset in range(0, len(values), 3):
+        page, total = store.search_page(**order, offset=offset, limit=3)
+        assert total == len(values)
+        seen.extend(ids(page))
+    assert seen == ids(expected)
 
 
 if __name__ == "__main__":

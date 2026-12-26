@@ -31,15 +31,20 @@ import tornado.testing
 import tornado.web
 
 from visdom.data_model import JSONStore
-from visdom.experiments import METADATA_KEY, ExperimentStore, flatten_experiments
+from visdom.experiments import (
+    METADATA_KEY,
+    Experiment,
+    ExperimentStore,
+    flatten_experiments,
+)
 from visdom.server.app import Application
 from visdom.server.handlers import experiments_handler
 from visdom.server.handlers.experiments_handler import (
+    MAX_PAGE_OFFSET,
     ExperimentHparamsHandler,
     _resident_experiments,
     _select_hparams,
 )
-from visdom.server.handlers.web_handlers import ExperimentSearchHandler
 from visdom.utils.server_utils import LazyEnvData
 
 from testutils.fakes import FakeHandler, SpyStore
@@ -186,22 +191,36 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
         assert not data["param_keys"]
         assert self._window(response)["content"] == first
 
-    def test_page_window_is_bounded_before_scanning(self):
-        limit = 100
-        edge = ExperimentSearchHandler.MAX_WINDOW - limit
-        selection = {"query": "epochs > 0", "win": "hp", "limit": limit}
+    def test_page_offset_is_bounded_before_scanning(self):
+        selection = {"query": "epochs > 0", "win": "hp"}
         assert self.hparams(selection).code == 200
-        assert self.page(offset=edge).code == 200
-        with mock.patch.object(ExperimentStore, "_scan") as scan:
-            assert self.page(offset=edge + 1).code == 400
+        assert self.page(offset=MAX_PAGE_OFFSET).code == 200
+        with mock.patch.object(ExperimentStore, "search_page") as scan:
+            assert self.page(offset=MAX_PAGE_OFFSET + 1).code == 400
             assert self.hparams({**selection, "offset": 10**12}).code == 400
             update = self.fetch(
                 "/experiments/hparams/update",
                 method="POST",
-                body=json.dumps({"win": "hp", "offset": edge + 1}),
+                body=json.dumps({"win": "hp", "offset": MAX_PAGE_OFFSET + 1}),
             )
             assert update.code == 400
             scan.assert_not_called()
+
+    def test_query_can_page_through_the_search_window_to_the_last_run(self):
+        def runs():
+            for index in range(10_004):
+                yield Experiment(env_id=f"run-{index}", created_at=index)
+
+        with mock.patch.object(ExperimentStore, "iter_experiments", side_effect=runs):
+            response = self.hparams(
+                {"win": "hp", "query": "created_at > 0", "offset": 9998, "limit": 3}
+            )
+            assert response.code == 200
+            assert self._env_ids(response) == ["run-5", "run-4", "run-3"]
+            last = json.loads(self.page(offset=10001).body)
+            assert last["page"] == {"offset": 10001, "limit": 3, "total": 10003}
+            assert [row["env_id"] for row in last["records"]] == ["run-2", "run-1"]
+            assert not json.loads(self.page(offset=10004).body)["records"]
 
     def test_page_encodes_nonfinite_resident_metrics_as_null(self):
         assert self.hparams({"win": "hp", "env_ids": ["run-a", "run-b"]}).code == 200

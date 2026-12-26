@@ -37,6 +37,9 @@ _MISSING = object()
 
 _MIN_TRIM_AT = 64
 
+# A deep page advances in bounded batches, never an offset-sized heap.
+_RANK_WINDOW = 10_000
+
 
 def retarget_experiment(env, env_id):
     """Point ``env``'s experiment metadata, if it has any, at ``env_id``.
@@ -121,7 +124,8 @@ def _rank_key(entry, descending):
     above the run holding the highest number.
     """
     seq, value, _ = entry
-    kind, number, text = _order_key(value)
+    # Deep pages rank the missing tail together with the other groups.
+    kind, number, text = (2, 0, "") if _is_absent(value) else _order_key(value)
     if descending:
         return (-kind, number, text, -seq)
     return (kind, number, text, seq)
@@ -411,7 +415,21 @@ class ExperimentStore:
         """Return every stored :class:`Experiment`, across all environments."""
         return list(self.iter_experiments())
 
-    def _scan(self, query, sort_by, descending=True, keep=None, experiments=None):
+    def _matches(self, query, sort_by, source):
+        """Yield the value and run for each match, preserving scan order."""
+        if query is not None and not isinstance(query, str):
+            raise TypeError(
+                "query must be a string or None, got {0}".format(type(query).__name__)
+            )
+        compiled = Query(query) if query is not None and query.strip() else None
+        if source is None:
+            source = self.iter_experiments
+        for experiment in source():
+            record = build_record(experiment)
+            if compiled is None or compiled.matches(record):
+                yield record.get(sort_by, _MISSING), experiment
+
+    def _scan(self, query, sort_by, descending=True, keep=None, source=None, skip=0):
         """Scan every experiment once; return matches and how many there were.
 
         Returns the pieces both search entry points need: ``(present, missing,
@@ -436,27 +454,16 @@ class ExperimentStore:
         stops growing there too. ``total`` still counts every match, since a
         counter costs nothing. Without ``keep`` every match is retained.
         """
-        if query is not None and not isinstance(query, str):
-            raise TypeError(
-                "query must be a string or None, got {0}".format(type(query).__name__)
-            )
-        compiled = Query(query) if query is not None and query.strip() else None
         trim_at = None if keep is None else max(2 * keep, _MIN_TRIM_AT)
         present = []
         missing = []
         total = 0
-        if experiments is None:
-            experiments = self.iter_experiments()
-        for experiment in experiments:
-            record = build_record(experiment)
-            if compiled is not None and not compiled.matches(record):
-                continue
+        for value, experiment in self._matches(query, sort_by, source):
             total += 1
             if not sort_by:
-                if keep is None or len(present) < keep:
+                if total > skip and (keep is None or len(present) < keep):
                     present.append((total, None, experiment))
                 continue
-            value = record.get(sort_by, _MISSING)
             if _is_absent(value):
                 if keep is None or len(missing) < keep:
                     missing.append(experiment)
@@ -465,6 +472,40 @@ class ExperimentStore:
                 if trim_at is not None and len(present) >= trim_at:
                     present = _rank(present, descending, keep)
         return present, missing, total
+
+    def _deep_page(self, query, sort_by, descending, offset, limit, source):
+        """Seek past ranked batches using the last key, including its tie-breaker.
+
+        Only the boundary key survives between scans. Count the entire selection
+        on each pass, so even an offset far past the end costs just one scan.
+        """
+        select = heapq.nlargest if descending else heapq.nsmallest
+        window = max(_RANK_WINDOW, limit)
+        boundary = None
+        total = 0
+
+        def candidates():
+            nonlocal total
+            total = 0
+            for value, experiment in self._matches(query, sort_by, source):
+                total += 1
+                key = _rank_key((total, value, experiment), descending)
+                if boundary is None or (
+                    key < boundary if descending else key > boundary
+                ):
+                    yield key, experiment
+
+        while offset + limit > window:
+            count = min(offset, window)
+            # Discard skipped runs immediately; only their sort keys matter.
+            batch = select(count, (key for key, _ in candidates()))
+            if offset >= total or len(batch) < count:
+                return [], total
+            boundary = batch[-1]
+            del batch
+            offset -= count
+        page = select(offset + limit, candidates())
+        return [experiment for _, experiment in page[offset:]], total
 
     def search(self, query=None, sort_by=DEFAULT_SORT_FIELD, descending=True):
         """Return the experiments matching ``query``, sorted by ``sort_by``.
@@ -503,39 +544,36 @@ class ExperimentStore:
         offset=0,
         limit=None,
         *,
-        experiments=None,
+        source=None,
     ):
         """Return one page of matches and the unpaged total, as ``(page, total)``.
 
         The paged form of :meth:`search`, for callers answering a request. The
         scan is the same — every environment must be read to know whether it
-        matches, and ``total`` counts all of them — but only the first
-        ``offset + limit`` matches are ever ranked and held, so the memory a
-        request costs is set by the page asked for rather than by how much the
-        server happens to store. ``limit=None`` keeps every match, which is
-        :meth:`search` with a count.
+        matches, and ``total`` counts all of them. Deep sorted pages seek in
+        fixed-size batches rather than retaining all preceding matches.
+        ``limit=None`` keeps every match, which is :meth:`search` with a count.
 
-        Pass an ordered iterable of ``experiments`` to search a selection
-        rather than the whole store. Filtering still precedes pagination and
-        ties retain the input order.
+        Pass a ``source`` returning a fresh ordered iterable on each scan to
+        search a selection rather than the whole store. Filtering precedes
+        pagination and ties retain the input order.
 
         Experiments with no value for ``sort_by`` — absent, ``None``, NaN or
-        Inf — sort last, so they are only materialised while the page can still
-        reach them.
+        Inf — sort last in scan order.
         """
         if offset < 0 or (limit is not None and limit < 0):
             raise ValueError("offset and limit must not be negative")
+        if not sort_by or limit == 0:
+            present, _, total = self._scan(
+                query, None, descending, limit, source, skip=offset
+            )
+            return [experiment for _, _, experiment in present], total
         keep = None if limit is None else offset + limit
-        present, missing, total = self._scan(
-            query, sort_by, descending, keep, experiments
-        )
-        if not sort_by:
-            page = [experiment for _, _, experiment in present]
-        else:
-            ordered = _rank(present, descending, keep)
-            page = [experiment for _, _, experiment in ordered] + missing
-        end = keep
-        return page[offset:end], total
+        if keep is not None and keep > _RANK_WINDOW:
+            return self._deep_page(query, sort_by, descending, offset, limit, source)
+        present, missing, total = self._scan(query, sort_by, descending, keep, source)
+        page = [experiment for _, _, experiment in _rank(present, descending, keep)]
+        return (page + missing)[offset:keep], total
 
     def _load_named(self, env_ids):
         """Return the experiments for ``env_ids``, in the order asked for.
