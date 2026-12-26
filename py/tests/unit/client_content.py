@@ -668,9 +668,7 @@ def test_register_embeddings_region_selected_skips_tsne_for_small_selection(
     )
     handler = offline_client.event_handlers[(None, "w1")][0]
 
-    with patch("visdom.do_tsne") as tsne, patch.object(
-        offline_client, "_send"
-    ) as send:
+    with patch("visdom.do_tsne") as tsne, patch.object(offline_client, "_send") as send:
         handler(
             {
                 "target": "w1",
