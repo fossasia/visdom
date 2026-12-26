@@ -20,6 +20,7 @@ import requests
 import ssl
 import traceback
 import threading
+import weakref
 import websocket  # type: ignore
 import json
 import hashlib
@@ -45,7 +46,8 @@ import errno
 from collections import OrderedDict
 from collections.abc import Mapping
 from io import BytesIO, StringIO
-from functools import wraps
+from functools import partial, wraps
+from types import MethodType
 import html
 
 try:
@@ -207,6 +209,16 @@ SESSION_IDLE_TIMEOUT = 600
 SESSION_IDLE_CHECK_INTERVAL = 60
 
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
+
+# A registered callback can be the only reason a synchronous client is alive.
+_clients_with_handlers = set()
+
+
+def _weak_method(method):
+    """Run a client method without keeping its owner alive during blocking I/O."""
+    if isinstance(method, MethodType):
+        return partial(method.__func__, weakref.proxy(method.__self__))
+    return method
 
 
 def _is_loopback(host):
@@ -1625,6 +1637,7 @@ class Visdom(object):
         )
         self.env_list = {self.env}  # default env
         self.event_handlers = {}  # Haven't registered any events
+        self._handler_lock = threading.Lock()
         self.socket_alive = False
         self.socket_connection_achieved = False
         self.use_socket = use_incoming_socket or use_polling
@@ -1764,17 +1777,25 @@ class Visdom(object):
             return sess
 
     def _start_session_reaper(self):
+        client_ref = weakref.ref(self)
+
         def run_reaper():
-            while True:
-                time.sleep(self.session_idle_check_interval)
-                idle_for = time.time() - self._last_post_time
-                if idle_for <= self.session_idle_timeout:
+            while (client := client_ref()) is not None:
+                interval = client.session_idle_check_interval
+                del client
+                time.sleep(interval)
+                client = client_ref()
+                if client is None:
+                    return
+                idle_for = time.time() - client._last_post_time
+                if idle_for <= client.session_idle_timeout:
+                    del client
                     continue
-                with self._session_lock:
+                with client._session_lock:
                     if (
-                        self._session is not None
-                        and time.time() - self._last_post_time
-                        > self.session_idle_timeout
+                        client._session is not None
+                        and time.time() - client._last_post_time
+                        > client.session_idle_timeout
                     ):
                         logger.info(
                             "Closing idle visdom HTTP session after %ds of "
@@ -1782,10 +1803,11 @@ class Visdom(object):
                             int(idle_for),
                         )
                         try:
-                            self._session.close()
+                            client._session.close()
                         except Exception:
                             pass
-                        self._session = None
+                        client._session = None
+                del client
 
         self.session_reaper_thread = threading.Thread(
             target=run_reaper, name="Visdom-Session-Reaper", daemon=True
@@ -1799,12 +1821,16 @@ class Visdom(object):
         ), "Must be using the incoming socket to register events to web actions"
 
         key = (env, target)
-        if key not in self.event_handlers:
-            self.event_handlers[key] = []
-        self.event_handlers[key].append(handler)
+        with self._handler_lock:
+            self.event_handlers.setdefault(key, []).append(handler)
+            if hasattr(self, "socket_thread"):
+                _clients_with_handlers.add(self)
 
     def clear_event_handlers(self, target, env=None):
-        self.event_handlers.pop((env, target), None)
+        with self._handler_lock:
+            self.event_handlers.pop((env, target), None)
+            if not self.event_handlers:
+                _clients_with_handlers.discard(self)
 
     def _handle_incoming_message(self, raw_message):
         try:
@@ -1852,9 +1878,10 @@ class Visdom(object):
                     traceback.print_exc()
 
     def _run_polling(self):
+        post = _weak_method(self._handle_post)
         while self.use_socket:
             try:
-                resp_json = self._handle_post(
+                resp_json = post(
                     "{0}:{1}{2}/vis_socket_wrap".format(
                         self.server, self.port, self.base_url
                     ),
@@ -1863,7 +1890,7 @@ class Visdom(object):
                 resp = json.loads(resp_json)
                 self.vis_sid = resp["sid"]
                 while self.use_socket:
-                    resp_json = self._handle_post(
+                    resp_json = post(
                         "{0}:{1}{2}/vis_socket_wrap".format(
                             self.server, self.port, self.base_url
                         ),
@@ -1881,6 +1908,15 @@ class Visdom(object):
                 time.sleep(3)
 
     def _run_websocket(self):
+        cleanup = None
+
+        def on_open(ws):
+            nonlocal cleanup
+            try:
+                cleanup = self._finalize_socket(ws.sock)
+            except ReferenceError:
+                ws.close()  # The owner disappeared during the handshake.
+
         def on_message(ws, message):
             self._handle_incoming_message(message)
 
@@ -1938,7 +1974,7 @@ class Visdom(object):
                 if self.api_key:
                     ws_header["X-API-KEY"] = self.api_key
                     ws_header["X-Visdom-Workspace"] = self.workspace
-                    self._run_keyed_websocket(
+                    _weak_method(self._run_keyed_websocket)(
                         sock_addr,
                         ws_header,
                         connect_kwargs,
@@ -1950,21 +1986,33 @@ class Visdom(object):
                     ws = websocket.WebSocketApp(
                         sock_addr,
                         on_message=on_message,
+                        on_open=on_open,
                         on_error=on_error,
                         on_close=on_close,
                         header=ws_header,
                     )
-                    ws.run_forever(ping_timeout=100.0, **connect_kwargs)
-                    ws.close()
+                    try:
+                        ws.run_forever(ping_timeout=100.0, **connect_kwargs)
+                    finally:
+                        ws.close()
+                        if cleanup is not None:
+                            cleanup.detach()
             except Exception as e:
                 logger.error("Socket had error {}, attempting restart".format(e))
             if self.use_socket:
                 time.sleep(3)
 
+    def _finalize_socket(self, connection):
+        # Wake the blocking reader. The socket worker owns the graceful close.
+        cleanup = weakref.finalize(self, connection.abort)
+        cleanup.atexit = False
+        return cleanup
+
     def _run_keyed_websocket(
         self, sock_addr, header, connect_kwargs, on_message, on_error, on_close
     ):
         ws = None
+        cleanup = None
         try:
             ws = websocket.create_connection(
                 sock_addr, header=header, redirect_limit=0, **connect_kwargs
@@ -1975,6 +2023,7 @@ class Visdom(object):
                     "Refused to follow the socket to {}, which would hand it "
                     "the API key".format(location)
                 )
+            cleanup = self._finalize_socket(ws)
             while self.use_socket:
                 message = ws.recv()
                 if not message:
@@ -1989,15 +2038,26 @@ class Visdom(object):
         finally:
             if ws is not None:
                 ws.close()
+            if cleanup is not None:
+                cleanup.detach()
             on_close(ws)
 
     def setup_polling(self):
         self.setup_socket(polling=True)
 
     def setup_socket(self, polling=False):
-        run_socket = self._run_polling if polling else self._run_websocket
+        run_socket = _weak_method(self._run_polling if polling else self._run_websocket)
+        owner = weakref.ref(self)
+
+        def run():
+            try:
+                run_socket()
+            except ReferenceError:
+                if owner() is not None:
+                    raise
+
         self.socket_thread = threading.Thread(
-            target=run_socket,
+            target=run,
             name="Visdom-Socket-Thread",
             daemon=True,
         )
