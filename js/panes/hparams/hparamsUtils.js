@@ -152,6 +152,12 @@ export function groupColumnTree(columns, groups) {
     .filter(Boolean);
 }
 
+function valueText(value) {
+  return value !== null && typeof value === 'object'
+    ? JSON.stringify(value)
+    : String(value);
+}
+
 export function formatValue(value) {
   if (isMissing(value)) return '—';
   if (typeof value === 'number') {
@@ -168,7 +174,7 @@ export function formatValue(value) {
     }
     return String(rounded);
   }
-  return String(value);
+  return valueText(value);
 }
 
 export function filterRecords(records, query, columns) {
@@ -179,7 +185,7 @@ export function filterRecords(records, query, columns) {
     if (label.indexOf(q) !== -1) return true;
     for (let i = 0; i < columns.length; i++) {
       const v = columns[i].accessor(record);
-      if (!isMissing(v) && String(v).toLowerCase().indexOf(q) !== -1) {
+      if (!isMissing(v) && valueText(v).toLowerCase().indexOf(q) !== -1) {
         return true;
       }
     }
@@ -377,6 +383,21 @@ const MAX_CATEGORIES = 12;
 
 export const STATUS_ORDER = ['running', 'finished', 'failed'];
 
+// Identifies a value by its content, so equal lists and dicts share a key.
+function valueKey(value) {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (value === null || typeof value !== 'object') return String(value);
+  if (Array.isArray(value)) return '[' + value.map(valueKey).join(',') + ']';
+  const fields = Object.keys(value)
+    .sort()
+    .map((key) => JSON.stringify(key) + ':' + valueKey(value[key]));
+  return '{' + fields.join(',') + '}';
+}
+
+export function sameValue(a, b) {
+  return a === b || valueKey(a) === valueKey(b);
+}
+
 function distinctValues(records, accessor) {
   const seen = new Map();
   let missing = 0;
@@ -386,7 +407,7 @@ function distinctValues(records, accessor) {
       missing += 1;
       return;
     }
-    const key = typeof value + ':' + String(value);
+    const key = valueKey(value);
     if (!seen.has(key)) seen.set(key, value);
   });
   return { values: Array.from(seen.values()), missing };
@@ -459,7 +480,7 @@ function passesSpec(record, spec, entry, accessor) {
     return value >= entry.lo && value <= entry.hi;
   }
   if (!entry.values || entry.values.length === 0) return true;
-  return entry.values.indexOf(value) !== -1;
+  return entry.values.some((picked) => sameValue(picked, value));
 }
 
 export function applyFilters(records, specs, filters) {
@@ -500,30 +521,23 @@ export function countActiveFilters(filters, specs) {
   return count;
 }
 
-export function sameValue(a, b) {
-  if (typeof a === 'boolean' || typeof b === 'boolean') return a === b;
-  if (typeof a === 'number' && typeof b === 'number') {
-    if (Number.isNaN(a) && Number.isNaN(b)) return true;
-    return a === b;
-  }
-  return a === b;
-}
-
 export function buildComparison(records, columns) {
   const runs = records || [];
   const sections = { param: [], metric: [], tag: [] };
   (columns || []).forEach((col) => {
     const cells = runs.map((record) => col.accessor(record));
     let present = 0;
-    const groups = [];
+    const byKey = new Map();
     cells.forEach((value) => {
       if (isMissing(value)) return;
       present += 1;
-      const group = groups.find((g) => sameValue(g.value, value));
+      const key = valueKey(value);
+      const group = byKey.get(key);
       if (group) group.count += 1;
-      else groups.push({ value, count: 1 });
+      else byKey.set(key, { value, count: 1 });
     });
     if (present === 0) return;
+    const groups = Array.from(byKey.values());
     const shared = present === runs.length && groups.length === 1;
     if (!sections[col.group]) return;
     sections[col.group].push({
@@ -681,10 +695,7 @@ const NUMERIC = /^[-+]?(\d+(?:\.\d*)?|\.\d+)([eE][-+]?\d+)?$/;
 
 function csvCell(value) {
   if (isMissing(value)) return '';
-  const raw =
-    value !== null && typeof value === 'object'
-      ? JSON.stringify(value)
-      : String(value);
+  const raw = valueText(value);
   if (FORMULA_START.test(raw) && !NUMERIC.test(raw)) {
     return '"\'' + raw.replace(/"/g, '""') + '"';
   }
