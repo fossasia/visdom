@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 from typing import Any, Generator, Iterable, Optional, Protocol, Sequence
 
+from visdom.experiments.alerts import public_rule
 from visdom.experiments.query import ExperimentLike, latest_metric_values
 
 
@@ -215,6 +216,19 @@ def _compare_section(per_env: dict) -> dict:
     }
 
 
+def _public_record(experiment: ComparableExperiment) -> dict:
+    """``experiment.to_dict()`` with every webhook URL cut for a response.
+
+    Called without arguments so anything meeting the protocol still compares;
+    the rules are redacted in the copy rather than by the serializer.
+    """
+    record = experiment.to_dict()
+    alerts = record.get("alerts")
+    if isinstance(alerts, list):
+        record = dict(record, alerts=[public_rule(rule) for rule in alerts])
+    return record
+
+
 def build_comparison(experiments: Iterable[ComparableExperiment]) -> dict:
     """Compare ``experiments`` field by field and return the result as a dict.
 
@@ -256,7 +270,7 @@ def build_comparison(experiments: Iterable[ComparableExperiment]) -> dict:
     ordered: Sequence[ComparableExperiment] = list(experiments)
     comparison = {
         "env_ids": [experiment.env_id for experiment in ordered],
-        "experiments": [experiment.to_dict() for experiment in ordered],
+        "experiments": [_public_record(experiment) for experiment in ordered],
     }
     for section, read in _SECTION_READERS.items():
         comparison[section] = _compare_section(
