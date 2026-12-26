@@ -319,11 +319,12 @@ def _spectrogram_waveform(tensor):
     return waveform
 
 
-def _stft_magnitude(waveform, n_fft, hop, max_columns):
+def _stft_magnitude(waveform, n_fft, hop, max_columns, mel=None):
     """STFT magnitude, matching ``scipy.signal.stft`` with a Hann window.
 
-    Frames are max-pooled down to ``max_columns`` and computed in blocks to
-    keep memory low. Returns the magnitudes and the frame index of each column.
+    Frames are max-pooled down to ``max_columns``, a few MB of frames at a
+    time. With ``mel`` filters each frame's power is put into mel bands
+    first. Returns the columns and the frame index of each column.
     """
     window = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n_fft) / n_fft)
     edge = n_fft // 2
@@ -332,16 +333,119 @@ def _stft_magnitude(waveform, n_fft, hop, max_columns):
     frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop]
     n_frames = len(frames)
     group = -(-n_frames // max_columns)
-    block = group * max(1, 2048 // group)  # a whole number of groups
-    columns = []
-    for start in range(0, n_frames, block):
-        magnitude = np.abs(np.fft.rfft(frames[start : start + block] * window, axis=1))
-        columns.append(
-            np.maximum.reduceat(magnitude, np.arange(0, len(magnitude), group), axis=0)
+    rows = max(1, 2**21 // n_fft)
+    out = None
+    for start in range(0, n_frames, rows):
+        chunk = np.abs(np.fft.rfft(frames[start : start + rows] * window, axis=1))
+        if mel is not None:
+            chunk = (chunk / window.sum()) ** 2 @ mel
+        # a column's frames can span two chunks, so keep a running max
+        ids = np.arange(start, start + len(chunk)) // group
+        cuts = np.flatnonzero(np.r_[True, ids[1:] != ids[:-1]])
+        if out is None:
+            out = np.zeros((-(-n_frames // group), chunk.shape[1]))
+        out[ids[cuts]] = np.maximum(
+            out[ids[cuts]], np.maximum.reduceat(chunk, cuts, axis=0)
         )
     starts = np.arange(0, n_frames, group)
     ends = np.minimum(starts + group, n_frames)
-    return np.concatenate(columns).T / window.sum(), (starts + ends - 1) / 2
+    out = out.T if mel is not None else out.T / window.sum()
+    return out, (starts + ends - 1) / 2
+
+
+def _mel_points(n_mels, fmax):
+    """Edges of ``n_mels`` HTK mel bands from 0 Hz to ``fmax``, in Hz."""
+    mels = np.linspace(0, 2595 * np.log10(1 + fmax / 700), n_mels + 2)
+    return 700 * (10 ** (mels / 2595) - 1)
+
+
+def _mel_filters(n_freqs, rate, points):
+    """Triangular mel filters, as torchaudio's ``melscale_fbanks`` (HTK, no norm)."""
+    freqs = np.linspace(0, rate / 2, n_freqs)
+    widths = np.diff(points)
+    slopes = points[None, :] - freqs[:, None]
+    down = -slopes[:, :-2] / widths[:-1]
+    up = slopes[:, 2:] / widths[1:]
+    filters = np.maximum(0, np.minimum(down, up))
+    if not filters.any(axis=0).all():
+        warnings.warn(
+            "some mel bands get no frequency bin; use a larger n_fft or fewer n_mels"
+        )
+    return filters
+
+
+def _band_labels(centres):
+    """Band centres in Hz as distinct strings, with as few decimals as needed."""
+    for decimals in range(4):
+        labels = ["{:.{}f}".format(c, decimals) for c in centres]
+        if len(set(labels)) == len(labels):
+            return labels
+    return ["{:g}".format(c) for c in centres]
+
+
+def _spectrogram_given(tensor):
+    """Return a precomputed spectrogram as a ``bins x frames`` float matrix."""
+    if tensor is None:
+        raise ValueError("spectrogram needs a spectrogram")
+    z = np.asarray(tensor)
+    if not np.issubdtype(z.dtype, np.number) or np.iscomplexobj(z):
+        raise ValueError("the spectrogram should hold real numbers")
+    if z.ndim == 3 and z.shape[0] == 1:
+        z = z[0]
+    if z.ndim != 2 or 0 in z.shape:
+        raise ValueError(
+            "the spectrogram should be a 2D (frequency x time) matrix, got "
+            "shape {}".format(np.shape(tensor))
+        )
+    z = z.astype(float)
+    if not np.all(np.isfinite(z)):
+        raise ValueError("the spectrogram should only hold finite values")
+    return z
+
+
+def _spectrogram_pane(clip, given, rate, n_fft, hop, scale, fmax, max_columns, n_mels):
+    """One spectrogram: its values, times, frequency rows and the rows kept.
+
+    dB values aren't floored yet, so panes drawn together can share a floor.
+    """
+    if given:
+        z = _spectrogram_given(clip)
+        if n_mels is not None and len(z) != n_mels:
+            raise ValueError(
+                "n_mels is {} but the spectrogram has {} rows".format(n_mels, len(z))
+            )
+        group = -(-z.shape[1] // max_columns)
+        starts = np.arange(0, z.shape[1], group)
+        ends = np.minimum(starts + group, z.shape[1])
+        z = np.maximum.reduceat(z, starts, axis=1)
+        top = rate / 2 if fmax is None else fmax
+        if n_mels is not None:
+            freqs = _band_labels(_mel_points(n_mels, top)[1:-1])
+        else:
+            freqs = np.linspace(0, top, len(z)).tolist()
+        return z, (starts + ends - 1) / 2 * hop / rate, freqs, None
+
+    waveform = _spectrogram_waveform(clip)
+    if len(waveform) < n_fft:
+        # pad short clips to one frame
+        waveform = np.pad(waveform, (0, n_fft - len(waveform)))
+    freqs = np.arange(n_fft // 2 + 1) * rate / n_fft
+    if n_mels is not None:
+        top = rate / 2 if fmax is None else fmax
+        points = _mel_points(n_mels, top)
+        filters = _mel_filters(len(freqs), rate, points)
+        z, frames = _stft_magnitude(waveform, n_fft, hop, max_columns, filters)
+        if scale == "db":
+            z = 10 * np.log10(np.maximum(z, 1e-10))
+        return z, frames * hop / rate, _band_labels(points[1:-1]), None
+    z, frames = _stft_magnitude(waveform, n_fft, hop, max_columns)
+    if scale == "db":
+        z = 20 * np.log10(np.maximum(z, 1e-10))
+    keep = None
+    if fmax is not None:
+        keep = freqs <= fmax
+        keep[0] = True  # at least the 0 Hz row
+    return z, frames * hop / rate, freqs, keep
 
 
 def isndarray(n):
@@ -3865,18 +3969,31 @@ class Visdom(object):
         `audio`: an `N` tensor, an `Nx2` matrix, or a `1xN`/`2xN` tensor.
         Stereo is averaged to mono.
 
+        A dict such as `{"target": target, "predicted": predicted}` draws one
+        spectrogram per entry, stacked in one pane with the keys as titles and
+        a shared time axis and colour scale, so they can be compared.
+
         The following `opts` are supported:
 
         - `opts.sample_frequency`: sample frequency (`number` > 0; default = 44100)
         - `opts.n_fft`: samples per frame (`integer` >= 2; default = 1024)
         - `opts.hop_length`: samples between frames (`integer` from 1 to
-          `n_fft`; default = `n_fft // 4`)
+          `n_fft`; default = `n_fft // 4`, at least 1)
         - `opts.scale`: `'db'` for the magnitude in dB, `'linear'` for the
           magnitude itself (`string`; default = `'db'`)
         - `opts.top_db`: in dB, how far below the loudest value the colours
           reach (`number` > 0; default = 80)
-        - `opts.fmax`: highest frequency shown, in Hz (`number` > 0;
-          default = half the sample frequency)
+        - `opts.n_mels`: draw this many mel bands instead of linear frequency
+          bins, from the power spectrum, like torchaudio's `MelSpectrogram`
+          (HTK mel scale, no norm); dB is then `10 * log10` of the power
+          (`integer` >= 1; default = None)
+        - `opts.fmax`: highest frequency shown, in Hz; with `n_mels` the top of
+          the mel bands (`number` > 0; default = half the sample frequency)
+        - `opts.input`: `'waveform'`, or `'spectrogram'` for a `FxT` (or
+          `1xFxT`) spectrogram already computed, such as a model's output,
+          drawn as given; its time axis uses `hop_length` and
+          `sample_frequency`, and with `n_mels` its rows are mel bands
+          (`string`; default = `'waveform'`)
         - `opts.max_columns`: most time columns sent; a longer clip keeps the
           loudest value of each group of frames (`integer` >= 1; default = 1000)
         - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
@@ -3886,7 +4003,9 @@ class Visdom(object):
             opts.get("sample_frequency", 44100), "sample_frequency"
         )
         n_fft = _spectrogram_int(opts.get("n_fft", 1024), "n_fft", 2)
-        hop = _spectrogram_int(opts.get("hop_length", n_fft // 4), "hop_length", 1)
+        hop = _spectrogram_int(
+            opts.get("hop_length", max(1, n_fft // 4)), "hop_length", 1
+        )
         if hop > n_fft:
             raise ValueError(
                 "hop_length should be at most n_fft ({}), got {}".format(n_fft, hop)
@@ -3898,46 +4017,120 @@ class Visdom(object):
         fmax = opts.get("fmax")
         if fmax is not None:
             fmax = _spectrogram_number(fmax, "fmax")
+        n_mels = opts.get("n_mels")
+        if n_mels is not None:
+            n_mels = _spectrogram_int(n_mels, "n_mels", 1)
+        given = opts.get("input", "waveform")
+        if given not in ("waveform", "spectrogram"):
+            raise ValueError(
+                "input should be 'waveform' or 'spectrogram', got {!r}".format(given)
+            )
+        given = given == "spectrogram"
+        if given and ("scale" in opts or "top_db" in opts):
+            raise ValueError(
+                "scale and top_db are for a waveform; a spectrogram is drawn as given"
+            )
         max_columns = _spectrogram_int(opts.get("max_columns", 1000), "max_columns", 1)
+        stacked = isinstance(tensor, dict)
+        if stacked and not tensor:
+            raise ValueError("the dict of spectrograms is empty")
+        if stacked and not all(isinstance(name, str) for name in tensor):
+            raise ValueError("the dict keys should be strings, used as titles")
         opts["colormap"] = opts.get("colormap", "Viridis")
         opts.setdefault("xlabel", "Time (s)")
         opts.setdefault("ylabel", "Frequency (Hz)")
+        if stacked and len(tensor) > 1:
+            opts.setdefault("height", 150 + 250 * len(tensor))
         _title2str(opts)
         _assert_opts(opts)
 
-        waveform = _spectrogram_waveform(tensor)
-        if len(waveform) < n_fft:
-            # pad short clips to one frame
-            waveform = np.pad(waveform, (0, n_fft - len(waveform)))
-        z, frames = _stft_magnitude(waveform, n_fft, hop, max_columns)
-        times = frames * hop / rate
-        freqs = np.arange(n_fft // 2 + 1) * rate / n_fft
-        if scale == "db":
-            z = 20 * np.log10(np.maximum(z, 1e-10))
-            z = np.maximum(z, z.max() - top_db)
-        if fmax is not None:
-            keep = freqs <= fmax
-            keep[0] = True  # at least the 0 Hz row
-            freqs, z = freqs[keep], z[keep]
-        if scale == "db":
-            z = np.round(z, 1)
+        clips = tensor if stacked else {None: tensor}
+        panes = [
+            _spectrogram_pane(
+                _to_numpy(clip),
+                given,
+                rate,
+                n_fft,
+                hop,
+                scale,
+                fmax,
+                max_columns,
+                n_mels,
+            )
+            for clip in clips.values()
+        ]
+        db = scale == "db" and not given
+        if db:
+            # one floor for all, so a quieter clip looks quieter
+            floor = max(z.max() for z, _, _, _ in panes) - top_db
+            panes = [(np.maximum(z, floor), t, f, k) for z, t, f, k in panes]
+        panes = [
+            (z, t, f, None) if keep is None else (z[keep], t, f[keep], None)
+            for z, t, f, keep in panes
+        ]
+        if db:
+            panes = [(np.round(z, 1), t, f, k) for z, t, f, k in panes]
 
+        if given:
+            unit = "value"
+        elif scale == "db":
+            unit = "dB"
+        else:
+            unit = "power" if n_mels is not None else "magnitude"
         data = [
             {
                 "z": z.tolist(),
                 "x": times.tolist(),
-                "y": freqs.tolist(),
+                "y": freqs if isinstance(freqs, list) else freqs.tolist(),
                 "type": "heatmap",
                 "colorscale": opts.get("colormap"),
-                "colorbar": {"title": {"text": "dB" if scale == "db" else "magnitude"}},
+                "colorbar": {"title": {"text": unit}},
             }
+            for z, times, freqs, _ in panes
         ]
+        layout = _opts2layout(opts)
+        axis = dict(layout.get("yaxis") or {})
+        if n_mels is not None:
+            # mel bands are drawn at equal heights, labelled with their centres
+            axis["type"] = "category"
+            layout["yaxis"] = axis
+        if stacked:
+            low = min(z.min() for z, _, _, _ in panes)
+            high = max(z.max() for z, _, _, _ in panes)
+            gap = 0.1
+            height = (1 - gap * (len(panes) - 1)) / len(panes)
+            layout["annotations"] = []
+            for i, (name, trace) in enumerate(zip(clips, data)):
+                # first entry on top; counted from the bottom so it starts at 0
+                bottom = round((len(panes) - 1 - i) * (height + gap), 6)
+                top = round(bottom + height, 6)
+                key = "yaxis" if i == 0 else "yaxis{}".format(i + 1)
+                layout[key] = dict(axis, domain=[bottom, top], anchor="x")
+                trace.update(zmin=low, zmax=high, showscale=i == 0)
+                if i:
+                    trace["yaxis"] = "y{}".format(i + 1)
+                layout["annotations"].append(
+                    {
+                        "text": name,
+                        "x": 0,
+                        "y": top,
+                        "xref": "paper",
+                        "yref": "paper",
+                        "xanchor": "left",
+                        "yanchor": "bottom",
+                        "showarrow": False,
+                    }
+                )
+            last = len(panes)
+            layout["xaxis"] = dict(
+                layout.get("xaxis") or {}, anchor="y" if last == 1 else "y%d" % last
+            )
         return self._send(
             {
                 "data": data,
                 "win": win,
                 "eid": env,
-                "layout": _opts2layout(opts),
+                "layout": layout,
                 "opts": opts,
             }
         )

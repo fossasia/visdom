@@ -84,6 +84,13 @@ def misc_spectrogram(viz, env, args):
     viz.spectrogram(
         waveform, opts={"sample_frequency": rate, "title": "Spectrogram"}, env=env
     )
+    # mel bands, and a target next to a model's (here a muffled) output
+    muffled = np.convolve(waveform, np.ones(8) / 8, mode="same")
+    viz.spectrogram(
+        {"target": waveform, "predicted": muffled},
+        opts={"sample_frequency": rate, "n_mels": 64, "title": "Mel spectrogram"},
+        env=env,
+    )
 
 
 # audio demo:

@@ -291,3 +291,150 @@ def test_whole_number_and_numpy_opts_are_taken(capture_send):
         hop_length=np.int32(128),
     )
     assert len(trace["y"]) == 257
+
+
+@pytest.mark.parametrize("n_fft", [2, 3])
+def test_a_tiny_n_fft_gets_a_hop_of_one(capture_send, n_fft):
+    _, trace = sent(capture_send, tone(1000, 0.01), sample_frequency=RATE, n_fft=n_fft)
+    assert len(trace["y"]) == n_fft // 2 + 1
+    assert np.diff(trace["x"])[0] == pytest.approx(1 / RATE)
+
+
+def test_one_column_does_not_hold_the_whole_stft():
+    import tracemalloc
+
+    from visdom import _stft_magnitude
+
+    waveform = np.random.default_rng(3).normal(size=300 * RATE)
+    tracemalloc.start()
+    z, _ = _stft_magnitude(waveform, 1024, 256, 1)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert z.shape == (513, 1)
+    assert peak < waveform.nbytes + 100 * 2**20
+
+
+def htk_filters(n_freqs, rate, n_mels, fmax):
+    # librosa.filters.mel(htk=True, norm=None), written out
+    hz = np.linspace(0, rate / 2, n_freqs)
+    mel = np.linspace(0, 2595 * np.log10(1 + fmax / 700), n_mels + 2)
+    edges = 700 * (10 ** (mel / 2595) - 1)
+    filters = np.zeros((n_freqs, n_mels))
+    for m in range(n_mels):
+        left, centre, right = edges[m : m + 3]
+        rising = (hz - left) / (centre - left)
+        falling = (right - hz) / (right - centre)
+        filters[:, m] = np.maximum(0, np.minimum(rising, falling))
+    return filters, edges[1:-1]
+
+
+def test_mel_bands_are_the_power_through_htk_filters(capture_send):
+    waveform = np.random.default_rng(4).normal(size=RATE // 2)
+    payload, trace = sent(
+        capture_send, waveform, sample_frequency=RATE, n_mels=40, scale="linear"
+    )
+    _, _, stft = signal.stft(
+        waveform, fs=RATE, window="hann", nperseg=1024, noverlap=768
+    )
+    filters, centres = htk_filters(513, RATE, 40, RATE / 2)
+    np.testing.assert_allclose(
+        z_of(trace), filters.T @ np.abs(stft) ** 2, rtol=1e-9, atol=1e-15
+    )
+    assert [float(y) for y in trace["y"]] == pytest.approx(centres, abs=0.5)
+    assert payload["layout"]["yaxis"]["type"] == "category"
+    assert trace["colorbar"] == {"title": {"text": "power"}}
+
+
+def test_a_tone_lands_in_its_mel_band(capture_send):
+    _, trace = sent(capture_send, tone(1000), sample_frequency=RATE, n_mels=64)
+    z, centres = z_of(trace), np.array([float(y) for y in trace["y"]])
+    peaks = centres[z.argmax(axis=0)][2:-2]
+    nearest = centres[np.abs(centres - 1000).argmin()]
+    assert np.all(peaks == nearest)
+    assert z.shape[0] == 64 and trace["colorbar"] == {"title": {"text": "dB"}}
+
+
+def test_mel_bands_stop_at_fmax(capture_send):
+    _, trace = sent(
+        capture_send, tone(1000), sample_frequency=RATE, n_mels=32, fmax=4000
+    )
+    centres = [float(y) for y in trace["y"]]
+    assert len(centres) == 32 and max(centres) < 4000
+    assert np.all(np.diff(centres) > 0)
+
+
+def test_mel_bands_without_a_bin_are_warned_about(capture_send):
+    with pytest.warns(UserWarning, match="no frequency bin"):
+        sent(capture_send, tone(1000), sample_frequency=RATE, n_fft=64, n_mels=128)
+
+
+def test_a_spectrogram_is_drawn_as_given(capture_send):
+    z = np.random.default_rng(5).normal(size=(80, 50))
+    payload, trace = sent(
+        capture_send,
+        z[None],
+        input="spectrogram",
+        n_mels=80,
+        sample_frequency=22050,
+        hop_length=256,
+    )
+    np.testing.assert_array_equal(z_of(trace), z)
+    assert trace["x"] == pytest.approx(np.arange(50) * 256 / 22050)
+    assert len(set(trace["y"])) == 80
+    assert payload["layout"]["yaxis"]["type"] == "category"
+    assert trace["colorbar"] == {"title": {"text": "value"}}
+
+
+def test_a_linear_spectrogram_spans_0_hz_to_fmax(capture_send):
+    z = np.ones((5, 3))
+    _, trace = sent(capture_send, z, input="spectrogram", sample_frequency=RATE)
+    assert trace["y"] == [0.0, 2000.0, 4000.0, 6000.0, 8000.0]
+
+
+def test_a_long_spectrogram_is_capped_like_a_waveform(capture_send):
+    z = np.zeros((4, 1000))
+    z[2, 777] = 9.0
+    _, trace = sent(capture_send, z, input="spectrogram", max_columns=10)
+    assert z_of(trace).shape == (4, 10) and z_of(trace)[2, 7] == 9.0
+
+
+def test_a_dict_stacks_its_entries_on_one_colour_scale(capture_send):
+    clips = {"target": tone(1000), "predicted": 0.1 * tone(1000)}
+    payload = capture_send(
+        lambda v: v.spectrogram(clips, opts={"sample_frequency": RATE})
+    )["payload"]
+    target, predicted = payload["data"]
+    layout = payload["layout"]
+    assert [a["text"] for a in layout["annotations"]] == ["target", "predicted"]
+    assert layout["yaxis"]["domain"][0] > layout["yaxis2"]["domain"][1]
+    assert layout["yaxis2"]["domain"][0] == 0 and predicted["yaxis"] == "y2"
+    assert layout["xaxis"]["anchor"] == "y2"
+    assert target["zmin"] == predicted["zmin"] and target["zmax"] == predicted["zmax"]
+    assert target["showscale"] and not predicted["showscale"]
+    # 20 dB quieter, on the same scale
+    assert np.max(target["z"]) - np.max(predicted["z"]) == pytest.approx(20, abs=0.2)
+    _, alone = sent(capture_send, tone(1000), sample_frequency=RATE)
+    assert target["z"] == alone["z"] and target["x"] == alone["x"]
+
+
+@pytest.mark.parametrize(
+    "tensor, opts, message",
+    [
+        ({}, {}, "empty"),
+        ({1: tone(440)}, {}, "keys"),
+        ({"a": tone(440), "b": None}, {}, "needs a waveform"),
+        (tone(440), {"n_mels": 0}, "n_mels"),
+        (tone(440), {"n_mels": 2.5}, "n_mels"),
+        (tone(440), {"input": "audio"}, "input"),
+        (np.ones((4, 5)), {"input": "spectrogram", "scale": "db"}, "drawn as given"),
+        (np.ones((4, 5)), {"input": "spectrogram", "n_mels": 3}, "rows"),
+        (np.ones(5), {"input": "spectrogram"}, "2D"),
+        (np.ones((2, 4, 5)), {"input": "spectrogram"}, "2D"),
+        (np.ones((0, 5)), {"input": "spectrogram"}, "2D"),
+        (np.array([[1.0, np.nan]]), {"input": "spectrogram"}, "finite"),
+        (np.array([[1j, 2]]), {"input": "spectrogram"}, "real"),
+    ],
+)
+def test_bad_new_input_is_refused(offline_client, tensor, opts, message):
+    with pytest.raises(ValueError, match=message):
+        offline_client.spectrogram(tensor, opts=opts)
