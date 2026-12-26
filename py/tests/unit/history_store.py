@@ -153,7 +153,7 @@ def damaged_record(request):
         limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
         if not limit:
             pytest.skip("This interpreter has no integer digit limit")
-        return b'{"x":' + b"9" * (limit + 1) + b',"y":2}'
+        return b'{"t":"train","x":' + b"9" * (limit + 1) + b',"y":2}'
     # CPython's JSON decoder can have a separate C recursion limit.
     # Leave the arrays open so this is still malformed on other interpreters.
     return b"[" * 12000
@@ -210,7 +210,7 @@ def test_complete_final_record_without_newline_is_preserved(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("last_record", [b'{"x":1,"y":2}', b"{broken"])
+@pytest.mark.parametrize("last_record", [b'{"t":"train","x":1,"y":2}', b"{broken"])
 def test_append_only_reads_the_last_byte(tmp_path, last_record):
     store = ScalarHistoryStore(tmp_path)
     store.append("main", "loss", "train", [0], [1.0])
@@ -306,6 +306,9 @@ def test_invalid_records_are_skipped_in_read_and_count(tmp_path):
         '"hello"',
         "[1, 2]",
         "{}",
+        '{"x":1,"y":2.0}',
+        '{"t":null,"x":1,"y":2.0}',
+        '{"t":42,"x":1,"y":2.0}',
         '{"t":"train","x":1}',
         '{"t":"train","x":"bad","y":2.0}',
         '{"t":"train","x":true,"y":2.0}',
@@ -316,11 +319,16 @@ def test_invalid_records_are_skipped_in_read_and_count(tmp_path):
             handle.write(line + "\n")
         handle.write('{"t":"train","x":2,"y":3.0}\n')
 
-    assert store.count("main", "loss") == 2
+    store.append("main", "loss", None, [3], [4.0])
+    unnamed = {"trace": "", "x": 3, "y": 4.0}
+    assert store.count("main", "loss") == 3
     assert store.count("main", "loss", trace_name="train") == 2
+    assert store.count("main", "loss", trace_name="") == 1
+    assert store.read("main", "loss", trace_name="") == [unnamed]
     assert store.read("main", "loss") == [
         {"trace": "train", "x": 0, "y": 1.0},
         {"trace": "train", "x": 2, "y": 3.0},
+        unnamed,
     ]
 
 

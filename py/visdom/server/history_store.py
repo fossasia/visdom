@@ -72,8 +72,8 @@ class ScalarHistoryStore:
 
     @staticmethod
     def _is_valid_record(record):
-        """Return True when *record* is a dict with finite numeric x and y."""
-        if not isinstance(record, dict):
+        """Require a string trace name and finite numeric coordinates."""
+        if not isinstance(record, dict) or not isinstance(record.get("t"), str):
             return False
         for key in ("x", "y"):
             value = record.get(key)
@@ -115,7 +115,11 @@ class ScalarHistoryStore:
                 yield record
 
     def append(self, eid, win_id, trace_name, xs, ys):
-        """Append scalar ``(x, y)`` pairs for *trace_name* and return count written."""
+        """Append scalar ``(x, y)`` pairs for *trace_name* and return the count written.
+
+        Writes are not atomic. If an I/O error interrupts a batch, complete
+        records may remain readable. Retrying the whole batch can duplicate them.
+        """
         if len(xs) != len(ys):
             raise ValueError("xs and ys must have the same length")
         if len(xs) == 0:
@@ -162,14 +166,14 @@ class ScalarHistoryStore:
             if not os.path.exists(path):
                 return []
             for record in self._iter_records(path):
-                if target_trace is not None and record.get("t") != target_trace:
+                if target_trace is not None and record["t"] != target_trace:
                     continue
                 if matched < offset:
                     matched += 1
                     continue
                 results.append(
                     {
-                        "trace": record.get("t", ""),
+                        "trace": record["t"],
                         "x": record["x"],
                         "y": record["y"],
                     }
@@ -188,7 +192,7 @@ class ScalarHistoryStore:
             if not os.path.exists(path):
                 return 0
             for record in self._iter_records(path):
-                if target_trace is None or record.get("t") == target_trace:
+                if target_trace is None or record["t"] == target_trace:
                     total += 1
         return total
 
