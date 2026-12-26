@@ -191,6 +191,12 @@ def test_normalize_tags_enforces_limits(tags):
         normalize_tags(tags)
 
 
+def test_normalize_tags_rejects_names_that_collide_after_trimming():
+    """Two names that differ only by whitespace never merge silently."""
+    with pytest.raises(ValueError):
+        normalize_tags({"dataset": "cifar10", " dataset ": "mnist"})
+
+
 # -- ExperimentStore over a real backend --------------------------------------
 
 
@@ -465,6 +471,28 @@ def test_delete_experiment_through_lazy_env(live_experiments, live_state, store)
     env = store.load_env("main")
     assert "experiment" not in env
     assert "w" in env["jsons"]
+
+
+def test_delete_experiment_uses_persist_hook(store):
+    """delete_experiment routes writes through persist, not datastore.save_env."""
+    store.save_env("main", {"jsons": {"w": {"id": "w"}}, "reload": {}})
+    ExperimentStore(store).log_experiment("main", params={"lr": 0.01})
+    live = {"main": store.load_env("main")}
+    persisted = []
+    experiments = ExperimentStore(
+        store,
+        env_provider=live.get,
+        persist=lambda eid, env: persisted.append((eid, dict(env))),
+    )
+
+    assert experiments.delete_experiment("main") is True
+
+    assert "experiment" not in live["main"]
+    assert len(persisted) == 1
+    assert persisted[0][0] == "main"
+    assert "experiment" not in persisted[0][1]
+    assert persisted[0][1]["jsons"] == {"w": {"id": "w"}}
+    assert "experiment" in store.load_env("main")
 
 
 # -- ExperimentStore with persistence disabled --------------------------------
@@ -930,3 +958,18 @@ def test_an_observation_that_was_only_read_is_not_treated_as_an_edit():
     assert exp.metrics._edits() == {}
     assert exp.latest_metric_values() == {"acc": 1.0}
     assert exp.to_dict()["metrics"] is blob["metrics"]
+
+
+@pytest.mark.parametrize("descending, expected", [(False, "low"), (True, "high")])
+@pytest.mark.parametrize("keep", [None, 1])
+@pytest.mark.parametrize("high_first", [False, True])
+def test_ranking_preserves_precision(descending, expected, keep, high_first):
+    from visdom.experiments.store import _rank
+
+    for low, high in ((2**53, 2**53 + 1), (9 * 10**399, 10**400)):
+        values = [(low, "low"), (high, "high")]
+        if high_first:
+            values.reverse()
+        entries = [(index, value, name) for index, (value, name) in enumerate(values)]
+
+        assert _rank(entries, descending, keep)[0][2] == expected
