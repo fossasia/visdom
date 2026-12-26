@@ -983,6 +983,22 @@ def test_image_select_passes_the_environment_through(capture_send):
     assert sent["payload"]["eid"] == "e1"
 
 
+def test_image_select_accepts_a_numpy_integer(capture_send):
+    sent = capture_send(lambda v: v.image_select("w1", np.int64(2)))
+    selected = sent["payload"]["data"][0]["selected"]
+    assert selected == 2 and type(selected) is int
+
+
+def test_image_select_accepts_any_index_type(capture_send):
+    class Index:
+        def __index__(self):
+            return 3
+
+    sent = capture_send(lambda v: v.image_select("w1", Index()))
+    selected = sent["payload"]["data"][0]["selected"]
+    assert selected == 3 and type(selected) is int
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "args, message",
@@ -990,6 +1006,7 @@ def test_image_select_passes_the_environment_through(capture_send):
         ((None, 1), "Must specify a window"),
         (("w1", 1.5), "selected must be an integer"),
         (("w1", "1"), "selected must be an integer"),
+        (("w1", True), "selected must be an integer"),
     ],
 )
 def test_image_select_rejects_malformed_input(offline_client, args, message):

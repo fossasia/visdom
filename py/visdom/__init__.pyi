@@ -18,6 +18,7 @@ from typing import (
     Protocol,
     Set,
     Set,
+    SupportsIndex,
     Text,
     Tuple,
     Union,
@@ -270,7 +271,7 @@ class Visdom:
         self, img: Tensor, win: _OptStr = ..., env: _OptStr = ..., opts: _OptOps = ...
     ) -> _SendReturn: ...
     def image_select(
-        self, win: Text, selected: int, env: _OptStr = ...
+        self, win: Text, selected: SupportsIndex, env: _OptStr = ...
     ) -> _SendReturn: ...
     def image_heatmap(
         self,
