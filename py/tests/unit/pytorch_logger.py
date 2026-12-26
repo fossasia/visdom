@@ -14,14 +14,19 @@ a mocked viz -- no model, optimizer or training loop is needed. ``viz.line``
 returns a fresh handle per call so window bookkeeping can be asserted.
 """
 
+import json
+import math
 import os
 import sys
+import threading
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
+from visdom import Visdom
 from visdom.pytorch import VisdomLogger
 
 pytestmark = pytest.mark.unit
@@ -78,6 +83,17 @@ class TestLogValidation(unittest.TestCase):
     def test_int_value_accepted(self):
         self.logger.log("acc", 1)
         self.assertEqual(self.logger.viz.line.call_args.kwargs["Y"], [1])
+
+    def test_bool_value_raises_type_error(self):
+        for value in (
+            True,
+            False,
+            SimpleNamespace(item=lambda: True),
+            SimpleNamespace(item=lambda: False),
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    self.logger.log("flag", value)
 
 
 class TestPlotting(unittest.TestCase):
@@ -433,6 +449,292 @@ class TestRank(unittest.TestCase):
             logger.log("loss", 1.0)
         logger.viz.line.assert_not_called()
         dist.get_rank.assert_not_called()
+
+
+class _StubResponse:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self.text = body if isinstance(body, str) else json.dumps(body)
+
+
+def _real_client_with_responses(responses):
+    client = Visdom.__new__(Visdom)
+    client.server = "http://localhost"
+    client.port = 8097
+    client.base_url = ""
+    client.env = "test_env"
+    client.env_list = {"test_env"}
+    client.offline = False
+    client.use_preflight_checks = False
+    client.raise_exceptions = False
+    client.log_to_filename = None
+    client._on_send = None
+    client._session_lock = threading.Lock()
+    client._pid = os.getpid()
+    client._last_post_time = 0
+    replies = iter(responses)
+    session = Mock()
+    session.post.side_effect = lambda url, data=None, timeout=None: next(replies)
+    client._session = session
+    return client
+
+
+class TestExperimentTracking(unittest.TestCase):
+    def test_rejected_log_metrics_stops_further_writes_and_warns_tracking_stopped(
+        self,
+    ):
+        rejections = [
+            "readonly",
+            {"error": "403 Forbidden"},
+            {"error": "experiment rejected without status marker"},
+            {
+                "success": False,
+                "error": "Experiment logging is disabled while the server is in readonly mode",
+            },
+            '<html><title>Visdom - Error 409</title><body><span class="status-badge">409</span></body></html>',
+            "403 Forbidden",
+        ]
+        for reply in rejections:
+            with self.subTest(reply=reply):
+                logger = _logger(params={"lr": 0.1})
+                logger.viz.experiment.return_value = {"env_id": "test_env"}
+                logger.viz.log_metrics.return_value = reply
+                logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with logger as tracker:
+                        tracker.log("loss", 0.5)
+                        tracker.log("loss", 0.4)
+                        tracker.log("loss", 0.3)
+
+                self.assertEqual(logger.viz.line.call_count, 3)
+                logger.viz.log_metrics.assert_called_once_with(
+                    {"loss": 0.5}, step=1, env="test_env"
+                )
+                self.assertEqual(len(caught), 1)
+                self.assertIn("metric tracking has stopped", str(caught[0].message))
+                logger.viz.finish_experiment.assert_called_once_with(
+                    status="finished", env="test_env"
+                )
+
+    def test_transient_failures_keep_metric_tracking_active(self):
+        transient = [
+            False,
+            "503 Service Unavailable",
+            '<html><title>Visdom - Error 503</title><body><span class="status-badge">503</span></body></html>',
+            {"status": 503, "error": "Service Unavailable"},
+            ConnectionError("dropped connection"),
+        ]
+        for failure in transient:
+            with self.subTest(failure=failure):
+                logger = _logger(params={"lr": 0.1})
+                logger.viz.experiment.return_value = {"env_id": "test_env"}
+                logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+                def side_effect(metrics, step=None, env=None, failure=failure):
+                    if metrics["loss"] == 4:
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+                    return {"env_id": "test_env"}
+
+                logger.viz.log_metrics.side_effect = side_effect
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with logger as tracker:
+                        for val in (5, 4, 3, 2):
+                            tracker.log("loss", val)
+
+                self.assertEqual(logger.viz.line.call_count, 4)
+                self.assertEqual(
+                    [c.args[0]["loss"] for c in logger.viz.log_metrics.call_args_list],
+                    [5, 4, 3, 2],
+                )
+                self.assertEqual(len(caught), 1)
+                self.assertNotIn("stopped", str(caught[0].message).lower())
+                logger.viz.finish_experiment.assert_called_once_with(
+                    status="finished", env="test_env"
+                )
+
+    def test_non_finite_values_are_still_sent_to_log_metrics(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.return_value = {"env_id": "test_env"}
+        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+        with logger as tracker:
+            tracker.log("loss", 0.9)
+            tracker.log("loss", 0.1)
+            tracker.log("loss", float("nan"))
+            tracker.log("loss", float("inf"))
+            tracker.log("loss", float("-inf"))
+
+        self.assertEqual(logger.viz.line.call_count, 5)
+        sent = [c.args[0]["loss"] for c in logger.viz.log_metrics.call_args_list]
+        self.assertEqual(sent[:2], [0.9, 0.1])
+        self.assertTrue(math.isnan(sent[2]))
+        self.assertEqual(sent[3:], [float("inf"), float("-inf")])
+
+    def test_large_python_int_is_forwarded_and_still_finishes(self):
+        big = 10**400
+        logger = _logger(log_every=3, params={"lr": 0.1})
+        logger.viz.experiment.return_value = {"env_id": "test_env"}
+        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+        with logger as tracker:
+            tracker.log("big", 1)
+            tracker.log("big", big)  # buffered on off-interval, flushed on exit
+
+        self.assertEqual(logger.viz.line.call_count, 2)
+        self.assertEqual(
+            [c.args[0] for c in logger.viz.log_metrics.call_args_list],
+            [{"big": 1}, {"big": big}],
+        )
+        logger.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="test_env"
+        )
+
+    def test_offline_true_reply_keeps_metric_tracking_active(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.return_value = True
+        logger.viz.log_metrics.return_value = True
+        logger.viz.finish_experiment.return_value = True
+
+        with logger as tracker:
+            tracker.log("loss", 0.5)
+            tracker.log("loss", 0.4)
+
+        self.assertEqual(logger.viz.log_metrics.call_count, 2)
+        logger.viz.finish_experiment.assert_called_once()
+
+    def test_real_client_preserves_http_status_for_gateway_503_dict_and_403_rejection(
+        self,
+    ):
+        ok = {"env_id": "test_env"}
+        gateway_503 = {
+            "error": "Workspace sign-in is unavailable right now. Try again shortly."
+        }
+        opaque_503 = {"error": "custom proxy error without status text"}
+        viz_503 = _real_client_with_responses(
+            [
+                _StubResponse(200, ok),  # experiment()
+                _StubResponse(200, "win_1"),  # line(5)
+                _StubResponse(200, ok),  # log_metrics(5)
+                _StubResponse(200, "win_1"),  # line(4)
+                _StubResponse(503, gateway_503),  # log_metrics(4) -> transient 503
+                _StubResponse(200, "win_1"),  # line(3)
+                _StubResponse(503, opaque_503),  # log_metrics(3) -> opaque 503
+                _StubResponse(200, "win_1"),  # line(2)
+                _StubResponse(200, ok),  # log_metrics(2) -> recovers
+                _StubResponse(200, ok),  # finish_experiment()
+            ]
+        )
+        with warnings.catch_warnings(record=True) as caught_503:
+            warnings.simplefilter("always")
+            with VisdomLogger(viz_503, env="test_env", params={"lr": 0.1}) as tracker:
+                for val in (5, 4, 3, 2):
+                    tracker.log("loss", val)
+
+        self.assertEqual(viz_503._session.post.call_count, 10)
+        metric_calls = [
+            json.loads(c.kwargs["data"])["metrics"]["loss"]
+            for c in viz_503._session.post.call_args_list
+            if c.args[0].endswith("/experiments/log")
+            and json.loads(c.kwargs["data"]).get("action") == "metrics"
+        ]
+        self.assertEqual(metric_calls, [5, 4, 3, 2])
+        self.assertEqual(len(caught_503), 2)
+        self.assertTrue(
+            all("stopped" not in str(w.message).lower() for w in caught_503)
+        )
+
+        viz_403 = _real_client_with_responses(
+            [
+                _StubResponse(200, ok),  # experiment()
+                _StubResponse(200, "win_1"),  # line(0.5)
+                _StubResponse(403, {"error": "readonly workspace"}),  # log_metrics
+                _StubResponse(200, "win_1"),  # line(0.4) -> no log_metrics after 403
+                _StubResponse(200, ok),  # finish_experiment()
+            ]
+        )
+        with warnings.catch_warnings(record=True) as caught_403:
+            warnings.simplefilter("always")
+            with VisdomLogger(viz_403, env="test_env", params={"lr": 0.1}) as tracker:
+                tracker.log("loss", 0.5)
+                tracker.log("loss", 0.4)
+
+        self.assertEqual(viz_403._session.post.call_count, 5)
+        self.assertTrue(
+            any("metric tracking has stopped" in str(w.message) for w in caught_403)
+        )
+
+    def test_transient_start_failure_keeps_metric_forwarding_and_finishes_after_recovery(
+        self,
+    ):
+        ok = {"env_id": "test_env"}
+        viz = _real_client_with_responses(
+            [
+                _StubResponse(
+                    503, {"error": "temporarily unavailable"}
+                ),  # experiment()
+                _StubResponse(200, "win_1"),  # line(0.5)
+                _StubResponse(200, ok),  # log_metrics(0.5) recovers + creates exp
+                _StubResponse(200, ok),  # finish_experiment()
+            ]
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with VisdomLogger(viz, env="test_env", params={"lr": 0.1}) as tracker:
+                tracker.log("loss", 0.5)
+
+        self.assertEqual(viz._session.post.call_count, 4)
+        self.assertEqual(len(caught), 1)
+        self.assertNotIn("stopped", str(caught[0].message).lower())
+        actions = [
+            json.loads(c.kwargs["data"]).get("action")
+            for c in viz._session.post.call_args_list
+            if c.args[0].endswith("/experiments/log")
+        ]
+        self.assertEqual(actions, ["log", "metrics", "finish"])
+
+    def test_transient_start_exception_keeps_metric_forwarding_active(self):
+        logger = _logger(params={"lr": 0.1})
+        logger.viz.experiment.side_effect = ConnectionError("dropped connection")
+        logger.viz.log_metrics.return_value = {"env_id": "test_env"}
+        logger.viz.finish_experiment.return_value = {"env_id": "test_env"}
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with logger as tracker:
+                tracker.log("loss", 0.5)
+
+        logger.viz.log_metrics.assert_called_once_with(
+            {"loss": 0.5}, step=1, env="test_env"
+        )
+        logger.viz.finish_experiment.assert_called_once_with(
+            status="finished", env="test_env"
+        )
+        self.assertEqual(len(caught), 1)
+        self.assertNotIn("stopped", str(caught[0].message).lower())
+
+    def test_rejected_start_disables_metric_forwarding_and_finish(self):
+        viz = _real_client_with_responses(
+            [
+                _StubResponse(403, {"error": "readonly workspace"}),  # experiment()
+                _StubResponse(200, "win_1"),  # line(0.5)
+            ]
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with VisdomLogger(viz, env="test_env", params={"lr": 0.1}) as tracker:
+                tracker.log("loss", 0.5)
+
+        self.assertEqual(viz._session.post.call_count, 2)
+        self.assertEqual(len(caught), 1)
+        self.assertIn("metric tracking has stopped", str(caught[0].message))
 
 
 if __name__ == "__main__":

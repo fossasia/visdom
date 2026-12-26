@@ -6,9 +6,82 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+import re
 import warnings
 
 from visdom.utils import rank_utils
+
+_STATUS_MARKER_RE = re.compile(
+    r"(?:"
+    r"<title>[^<]*?\b(\d{3})\b"
+    r"|<span[^>]*\bstatus-badge\b[^>]*>\s*(\d{3})\s*</span>"
+    r"|<h1>\s*(\d{3})\b"
+    r"|^\s*(?:HTTP/\S+\s+)?(\d{3})(?:\s*[:\-]|\s+[A-Za-z]|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+_REJECTION_PHRASES = (
+    "readonly",
+    "read-only",
+    "already finished",
+    "terminal state",
+    "experiment logging is disabled",
+    "writes are disabled",
+    "forbidden",
+    "unauthorized",
+    "permission denied",
+    "invalid api key",
+    "expired api key",
+    "rejected",
+)
+
+
+def _extract_http_status(text):
+    """Extract an HTTP status code from a status line or HTML error page."""
+    for match in _STATUS_MARKER_RE.finditer(text):
+        for group in match.groups():
+            if group is not None:
+                return int(group)
+    return None
+
+
+def _is_rejection_status(status):
+    """Return True if HTTP ``status`` is a clear non-transient 4xx rejection."""
+    return 400 <= status < 500 and status not in (408, 429)
+
+
+def _is_rejected_reply(reply, status=None):
+    """Return True only when ``reply`` (and optional HTTP ``status``) clearly rejects the write."""
+    if reply is True or reply is False or reply is None:
+        return False
+    if type(status) is int:
+        if status >= 500 or status in (408, 429):
+            return False
+        if _is_rejection_status(status):
+            return True
+    if isinstance(reply, dict):
+        if "env_id" in reply:
+            return False
+        reply_status = reply.get("status", reply.get("status_code"))
+        if type(reply_status) is int:
+            if reply_status >= 500 or reply_status in (408, 429):
+                return False
+            if _is_rejection_status(reply_status):
+                return True
+        detail = reply.get("error") or reply.get("detail") or reply.get("message")
+        if isinstance(detail, str):
+            code = _extract_http_status(detail)
+            if code is not None:
+                return _is_rejection_status(code)
+        return True
+    if not isinstance(reply, str):
+        return False
+    code = _extract_http_status(reply)
+    if code is not None:
+        return _is_rejection_status(code)
+    lowered = reply.lower()
+    return any(phrase in lowered for phrase in _REJECTION_PHRASES)
 
 
 class VisdomLogger:
@@ -21,11 +94,16 @@ class VisdomLogger:
 
     Passing params opts into experiment tracking: the run is recorded in
     the ExperimentStore (viz.experiment() on enter, viz.log_metrics()
-    alongside every plotted point, viz.finish_experiment() on exit) so it
-    becomes queryable via viz.search_experiments() / viz.compare_experiments().
-    Without params, VisdomLogger only ever calls viz.line() — same as
-    before this existed. status is "failed" if the with-block raised,
-    "finished" otherwise.
+    alongside every plotted point, and viz.finish_experiment() on exit) so
+    it becomes queryable via viz.search_experiments() /
+    viz.compare_experiments(). Non-finite floats (such as nan/inf) are still
+    forwarded to log_metrics() (encoded as None/null by the client) rather
+    than leaving an earlier finite value as the latest metric; if the server
+    clearly rejects a log_metrics() write, further metric forwarding stops
+    for the rest of the run while finish_experiment() still runs on exit.
+    Without params, VisdomLogger only ever calls viz.line() — same as before
+    this existed. status is "failed" if the with-block raised, "finished"
+    otherwise.
 
     Under distributed training (torchrun, SLURM, mp.spawn) only the main
     process, global rank 0, plots and tracks; every other rank only
@@ -75,7 +153,9 @@ class VisdomLogger:
         if self.log_every < 1:
             raise ValueError("log_every must be >= 1, got {}".format(log_every))
         self._params = params
+        self._in_context = False
         self._tracking = params is not None
+        self._metric_tracking = params is not None
         self._wins = {}
         self._step = {}
         self._counter = {}
@@ -110,13 +190,25 @@ class VisdomLogger:
         return True
 
     def __enter__(self):
-        self._tracking = self._params is not None and self._is_main
-        if self._tracking:
+        self._in_context = True
+        can_track = self._params is not None and self._is_main
+        self._tracking = can_track
+        self._metric_tracking = can_track
+        if can_track:
             try:
                 reply = self.viz.experiment(params=self._params, env=self.env)
-                self._tracking = self._check_experiment_reply(
-                    reply, "start experiment tracking"
-                )
+                status = getattr(self.viz, "_last_response_status", None)
+                if _is_rejected_reply(reply, status=status):
+                    self._tracking = False
+                    self._metric_tracking = False
+                    warnings.warn(
+                        "VisdomLogger failed to start experiment tracking: {}; "
+                        "metric tracking has stopped".format(reply)
+                    )
+                else:
+                    self._tracking = self._check_experiment_reply(
+                        reply, "start experiment tracking"
+                    )
             except Exception as e:
                 warnings.warn(
                     "VisdomLogger failed to start experiment tracking: {}".format(e)
@@ -138,6 +230,9 @@ class VisdomLogger:
                 warnings.warn(
                     "VisdomLogger failed to finish experiment tracking: {}".format(e)
                 )
+            self._tracking = False
+            self._metric_tracking = False
+        self._in_context = False
         return False
 
     def _plot(self, name, x_val, value, xlabel):
@@ -160,22 +255,38 @@ class VisdomLogger:
                     env=self.env,
                     update="append",
                 )
-            if self._tracking:
-                reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
-                self._check_experiment_reply(reply, "log metric {!r}".format(name))
         except Exception as e:
             warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
+        if self._metric_tracking:
+            try:
+                reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
+                status = getattr(self.viz, "_last_response_status", None)
+                if _is_rejected_reply(reply, status=status):
+                    self._metric_tracking = False
+                    warnings.warn(
+                        "VisdomLogger failed to log metric {!r}: {}; "
+                        "metric tracking has stopped".format(name, reply)
+                    )
+                elif self._check_experiment_reply(
+                    reply, "log metric {!r}".format(name)
+                ):
+                    if self._in_context:
+                        self._tracking = True
+            except Exception as e:
+                warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
         return bool(win)
 
     def log(self, name, value, x=None, xlabel="epoch"):
-        """Log a scalar value under the given metric name.
+        """Log a numeric scalar value under the given metric name.
 
         Call once per epoch outside the batch loop. The x-axis auto-increments
         from 1 so graphs read "epoch 1 ... N" with no extra arguments needed.
 
         Args:
             name: metric name, used as the window title and y-axis label.
-            value: scalar value to plot.
+            value: numeric scalar value to plot (``int``, ``float``, or a
+                one-element tensor/array supporting ``.item()``); ``bool``
+                raises ``TypeError``.
             x: override the x-axis position. Use only when you need an
                explicit value (e.g. global batch step for per-batch logging).
             xlabel: x-axis label (default: "epoch"). Set to "step" when
@@ -194,7 +305,7 @@ class VisdomLogger:
 
         if hasattr(value, "item"):
             value = value.item()
-        if not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(
                 "value must be a number, got {!r}".format(type(value).__name__)
             )

@@ -448,7 +448,7 @@ Framework-specific logging bridges that wrap the Visdom API so training loops st
 
 **Requirements:** `pip install visdom torch`
 
-`visdom.pytorch.VisdomLogger` is a context manager for raw PyTorch training loops. Call `tracker.log(name, value)` for any scalar — no `viz.line()` arguments needed.
+`visdom.pytorch.VisdomLogger` is a context manager for raw PyTorch training loops. Call `tracker.log(name, value)` for any numeric scalar (`int`, `float`, or one-element tensor/array; `bool` raises `TypeError`) — no `viz.line()` arguments needed.
 
 **Epoch-level logging** (recommended default — one call per epoch):
 
@@ -497,7 +497,7 @@ viz.search_experiments("lr < 0.01 AND status = finished")
 viz.compare_experiments(["my_run", "my_other_run"])
 ```
 
-Tracking is opt-in: without `params`, `VisdomLogger` only ever calls `viz.line()`, unchanged from before this existed. With `params`, the run's status is recorded as `finished` on a normal exit or `failed` if the `with`-block raised, and every logged metric is mirrored into the experiment alongside the chart it's plotted on.
+Tracking is opt-in: without `params`, `VisdomLogger` only ever calls `viz.line()`, unchanged from before this existed. With `params`, the run's status is recorded as `finished` on a normal exit or `failed` if the `with`-block raised, and every logged numeric scalar (including non-finite floats such as `nan`/`inf`, which the client encodes as `None`/`null` so earlier finite values do not remain latest) is forwarded to the experiment alongside the chart it is plotted on; further metric forwarding stops only if the server clearly rejects a `log_metrics()` write, while `finish_experiment()` still runs on exit.
 
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance

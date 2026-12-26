@@ -2025,6 +2025,7 @@ class Visdom(object):
         does not raise on a 4xx. Each distinct reason is logged once, so a
         training loop is not flooded.
         """
+        self._last_response_status = status
         if status not in REFUSED_STATUSES:
             return
         message = "The visdom server refused this request ({0}): {1}".format(
@@ -2038,6 +2039,21 @@ class Visdom(object):
         if len(seen) > REFUSALS_REMEMBERED:
             seen.popitem(last=False)
         logger.warning(message)
+
+    @property
+    def _last_response_status(self):
+        """Return the calling thread's most recent HTTP POST status code, if any."""
+        local = self.__dict__.get("_response_local")
+        return None if local is None else getattr(local, "status", None)
+
+    @_last_response_status.setter
+    def _last_response_status(self, status):
+        """Record the calling thread's most recent HTTP POST status code."""
+        local = self.__dict__.get("_response_local")
+        if local is None:
+            local = threading.local()
+            self.__dict__["_response_local"] = local
+        local.status = status
 
     def _handle_post(self, url, data=None):
         """
@@ -2110,6 +2126,7 @@ class Visdom(object):
         if self._on_send is not None:
             self._on_send(msg, endpoint)
 
+        self._last_response_status = None
         if self.offline:
             # If offline, don't even try to post
             return msg["win"] if "win" in msg else True
@@ -2122,6 +2139,7 @@ class Visdom(object):
                 data=json.dumps(msg, cls=NanSafeEncoder),
             )
         except requests.exceptions.SSLError as e:
+            self._last_response_status = None
             ssl_msg = (
                 "SSL certificate verification failed for {}:{}. "
                 "If using a self-signed certificate, pass ssl_verify=False. "
@@ -2139,6 +2157,7 @@ class Visdom(object):
                     print(ssl_msg)
                 return False
         except (requests.RequestException, requests.ConnectionError, requests.Timeout):
+            self._last_response_status = None
             if self.raise_exceptions:
                 raise ConnectionError("Error connecting to Visdom server")
             else:
@@ -2187,6 +2206,7 @@ class Visdom(object):
         Returns the decoded reply when the server replies with JSON, otherwise
         the raw response (e.g. an error string).
         """
+        self._last_response_status = None
         response = self._send(msg, endpoint=endpoint, quiet=True)
         if not isstr(response):
             return response
