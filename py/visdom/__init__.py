@@ -5718,7 +5718,7 @@ class Visdom(object):
 
         if values is not None:
             try:
-                values = np.asarray(values, dtype=np.float64)
+                values = np.array(values, dtype=np.float64, copy=True)
             except (TypeError, ValueError):
                 raise AssertionError("values must be numeric")
             values = np.atleast_1d(np.squeeze(values))
@@ -5726,9 +5726,12 @@ class Visdom(object):
             assert len(values) == len(
                 labels
             ), "length of values should be equal to length of labels and parents"
-            assert not np.any(np.isnan(values)), "values cannot contain NaN"
-            assert np.all(values >= 0), "values cannot contain negative numbers"
-            assert not np.any(values == np.inf), "values must be finite"
+            if np.any(np.isnan(values)):
+                raise AssertionError("values cannot contain NaN")
+            if not np.all(values >= 0):
+                raise AssertionError("values cannot contain negative numbers")
+            if np.any(values == np.inf):
+                raise AssertionError("values must be finite")
 
             data_dict[0]["values"] = values.tolist()
 
@@ -5910,7 +5913,7 @@ class Visdom(object):
 
         source = np.asarray(source)
         target = np.asarray(target)
-        value = np.asarray(value)
+        value = np.array(value, copy=True)
         for name, arr in (("source", source), ("target", target), ("value", value)):
             assert arr.ndim <= 1, "sankey {} must be 1-D, got shape {}".format(
                 name, arr.shape
@@ -5929,8 +5932,10 @@ class Visdom(object):
         assert (
             target == target.astype(int)
         ).all(), "sankey target indices must be integers"
-        assert (value >= 0).all(), "sankey link values must be non-negative"
-        assert not np.any(value == np.inf), "sankey link values must be finite"
+        if not (value >= 0).all():
+            raise AssertionError("sankey link values must be non-negative")
+        if np.any(value == np.inf):
+            raise AssertionError("sankey link values must be finite")
 
         labels = labels if labels is not None else opts.get("labels")
         if labels is not None and len(source) > 0:
