@@ -28,6 +28,7 @@ from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
 from visdom.utils.server_utils import (
     LazyEnvData,
+    rewind_provisional,
     run_on_storage_executor,
     snapshot_env,
 )
@@ -130,6 +131,10 @@ class StateAccessorsMixin:
     def env_delete_watches(self):
         return self.server_state.env_delete_watches
 
+    @property
+    def provisional_metadata(self):
+        return self.server_state.provisional_metadata
+
     def mark_dirty(self, eid):
         """Mark an environment for persistence through the shared state."""
         return self.server_state.mark_dirty(eid)
@@ -220,6 +225,11 @@ class ServerState:
         # these are told as the delete starts and keep saying so until their
         # holder is done.
         self.env_delete_watches = {}
+        # Metadata writes still waiting on their own save, keyed by env id,
+        # each with the rewind that takes its change back out of a copy. Every
+        # other save of that env applies it, so a change that may yet be rolled
+        # back never reaches disk through somebody else's write.
+        self.provisional_metadata = {}
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
         # A single worker keeps the writes serialized, so two saves of the same
@@ -316,6 +326,7 @@ class ServerState:
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
+            rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             pending[eid] = marked
             snapshots[eid] = snapshot
 
