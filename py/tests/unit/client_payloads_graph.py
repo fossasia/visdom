@@ -75,6 +75,14 @@ def test_sunburst_sends_values_when_given(capture_send):
     assert trace(sent)["values"] == [1, 2]
 
 
+@requires_assertions
+def test_sunburst_rejects_infinite_sector_value(offline_client):
+    with pytest.raises(AssertionError, match="values must be finite"):
+        offline_client.sunburst(
+            labels=["root", "child"], parents=["", "root"], values=[1, np.inf]
+        )
+
+
 def test_sunburst_size_one_values_renders(capture_send):
     """Regression test for #1787: a single-value `values` array used to
     collapse to a 0-d array via an unconditional np.squeeze() and fail the
@@ -148,6 +156,20 @@ def test_sankey_sends_links_as_parallel_index_arrays(capture_send):
     sent = capture_send(lambda v: v.sankey(source=[0, 1], target=[1, 2], value=[1, 2]))
     assert trace(sent)["type"] == "sankey"
     assert trace(sent)["link"] == {"source": [0, 1], "target": [1, 2], "value": [1, 2]}
+
+
+@requires_assertions
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
+def test_sankey_rejects_infinite_link_value(offline_client, dtype):
+    values = np.array([1, np.inf], dtype=dtype)
+    with pytest.raises(AssertionError, match="link values must be finite"):
+        offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
+
+
+def test_sankey_accepts_finite_object_weights(capture_send):
+    values = np.array([0, 1.5], dtype=object)
+    sent = capture_send(lambda v: v.sankey(source=[0, 1], target=[1, 2], value=values))
+    assert trace(sent)["link"]["value"] == [0, 1.5]
 
 
 def test_sankey_defaults_the_node_geometry(capture_send):
