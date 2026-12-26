@@ -924,8 +924,8 @@ def pytorch_wrap(f):
 
 def _binary_clf_curve(y_true, y_score, pos_label=1):
     """Compute true/false positives per distinct score threshold."""
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
+    y_true = np.ma.asarray(y_true)
+    y_score = np.ma.asarray(y_score)
 
     if y_true.ndim != 1:
         raise ValueError("y_true should have 1 dim")
@@ -935,6 +935,33 @@ def _binary_clf_curve(y_true, y_score, pos_label=1):
         raise ValueError("y_true and y_score should match")
     if y_true.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
+
+    # Exclude observations masked in either input.
+    mask = np.ma.getmaskarray(y_true) | np.ma.getmaskarray(y_score)
+    valid = ~mask
+
+    if not np.any(valid):
+        raise ValueError("y_true and y_score should have at least one unmasked sample")
+
+    y_true = np.asarray(np.ma.getdata(y_true)[valid])
+    y_score = np.asarray(np.ma.getdata(y_score)[valid])
+
+    # Reject missing and non-finite true labels.
+    try:
+        if y_true.dtype.kind in "biuf":
+            if not np.all(np.isfinite(y_true)):
+                raise ValueError("y_true should only contain finite values")
+        elif y_true.dtype.kind == "O":
+            for value in y_true:
+                if value is None:
+                    raise ValueError("y_true should not contain missing values")
+                if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+                    raise ValueError("y_true should only contain finite values")
+        elif y_true.dtype.kind not in "US":
+            raise ValueError("y_true should contain valid labels")
+    except (TypeError, OverflowError):
+        raise ValueError("y_true should contain valid labels") from None
+
     if not np.all(np.isfinite(y_score)):
         raise ValueError("y_score should only contain finite values")
 
