@@ -296,7 +296,7 @@ The python visdom client takes a few options:
 - `base_url`: the base visdom server url (default: `/`)
 - `env`: Default environment to plot to when no `env` is provided (default: `main`)
 - `raise_exceptions`: Raise exceptions upon failure rather than printing them (default: `True` (soon))
-- `log_to_filename`: If not none, log all plotting and updating events to the given file (append mode) so that they can be replayed later using `replay_log` (default: `None`)
+- `log_to_filename`: If not none, log all plotting and updating events, and experiment writes (`experiment`, `log_metrics`, `finish_experiment`, `set_tags`, `hparams` and `update_hparams`), to the given file (append mode) so that they can be replayed later using `replay_log`. Reads such as `get_tags` or `search_experiments` are not logged (default: `None`)
 - `use_incoming_socket`: enable use of the socket for receiving events from the web client, allowing user to register callbacks (default: `True`)
 - `http_proxy_host`: Deprecated. Use Proxies argument for complete proxy support.
 - `http_proxy_port`: Deprecated. Use Proxies argument for complete proxy support.
@@ -1683,6 +1683,8 @@ This function returns a bool indicating whether or not the server is connected. 
 
 #### vis.replay_log
 This function takes the contents of a visdom log and replays them to the current server to restore a state or handle any missing entries.
+
+Experiment calls are replayed too. Metrics are appended, not replaced, so replaying the same log twice records its metrics twice. If a run's logged `experiment`, `log_metrics` or `set_tags` call fails to replay, its logged `finish_experiment` is held back with a warning and the experiment stays running, so a run missing some of its data never looks complete. A failed `hparams` or `update_hparams` call is only warned about.
 
 Arguments:
 - `log_filename`: log file to replay the contents of.
