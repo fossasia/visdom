@@ -15,8 +15,10 @@ import logging
 import os
 import re
 import threading
+import time
 
 from visdom.data_model.base import (
+    CORRUPT_JSON,
     DataStore,
     EnvSaveError,
     read_json_file,
@@ -138,14 +140,19 @@ class JSONStore(DataStore):
     as a no-op (matching Visdom's in-memory-only mode).
     """
 
-    def __init__(self, env_path, meta_cache_bytes=DEFAULT_META_CACHE_BYTES):
+    def __init__(
+        self, env_path, meta_cache_bytes=DEFAULT_META_CACHE_BYTES, readonly=False
+    ):
         """Create a store rooted at ``env_path`` (``None`` disables persistence).
 
         ``meta_cache_bytes`` caps the metadata cache (see :meth:`_read_meta`);
         it is a constructor argument rather than only a module constant so a
         test can set a budget small enough to evict in a handful of reads.
+        ``readonly`` is the server's ``-readonly`` flag: saves then write
+        nothing, and reads leave a damaged env file where it is.
         """
         self.env_path = env_path
+        self.readonly = readonly
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
         # entry to the end, and eviction takes from the front. See
@@ -172,6 +179,8 @@ class JSONStore(DataStore):
         self._meta_bytes = 0
         self._meta_cache_bytes = meta_cache_bytes
         self._meta_lock = threading.Lock()
+        # Shared by saves and set-asides, so a save can't be moved aside.
+        self._replace_lock = threading.Lock()
 
     def __deepcopy__(self, memo):
         """Return a store on the same path with an empty metadata cache.
@@ -187,6 +196,7 @@ class JSONStore(DataStore):
         twin = type(self)(
             copy.deepcopy(self.env_path, memo),
             meta_cache_bytes=self._meta_cache_bytes,
+            readonly=self.readonly,
         )
         memo[id(self)] = twin
         return twin
@@ -268,7 +278,7 @@ class JSONStore(DataStore):
         filename, so a crafted id cannot write outside ``env_path``. The real
         (unsanitised) ids are returned, matching how callers refer to them.
         """
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return []
         os.makedirs(os.path.abspath(self.env_path), exist_ok=True)
         written = []
@@ -301,7 +311,8 @@ class JSONStore(DataStore):
         tmp = path + ".tmp"
         with open(tmp, "w") as fn:
             fn.write(payload)
-        os.replace(tmp, path)
+        with self._replace_lock:
+            os.replace(tmp, path)
         # Every write this process makes passes through here, so dropping the
         # record is what keeps the metadata cache honest about our own saves.
         # The stat key in :meth:`_read_meta` then only has to catch edits made
@@ -370,13 +381,89 @@ class JSONStore(DataStore):
         path = self._resolve_existing(eid)
         if path is None:
             return {}
-        data = read_json_file(path, default=None)
+        data = read_json_file(path, default=None, corrupt=CORRUPT_JSON)
+        if data is CORRUPT_JSON:
+            if self.readonly:
+                # A readonly server changes nothing on disk.
+                return {}
+            set_aside = self._set_aside_corrupt_env(eid, path)
+            if set_aside is not None:
+                return set_aside
+            # A save replaced the file after it was read; read the new one.
+            data = read_json_file(path, default=None)
         if not (isinstance(data, dict) and "jsons" in data and "reload" in data):
             return {}
         env = {"jsons": data.get("jsons", {}), "reload": data.get("reload", {})}
         if "experiment" in data:
             env["experiment"] = data["experiment"]
         return env
+
+    def _set_aside_corrupt_env(self, eid, path):
+        """Move a file that no longer parses aside and start the env empty.
+
+        Returns None if a save replaced the file meanwhile.
+        """
+        with self._replace_lock:
+            again = read_json_file(path, corrupt=CORRUPT_JSON)
+            if again is CORRUPT_JSON:
+                return self._move_corrupt_env(eid, path)
+            if not os.path.exists(path):
+                # Another reader of the same env moved it aside first.
+                return {"jsons": {}, "reload": {}}
+            return None
+
+    def _move_corrupt_env(self, eid, path):
+        """Rename a damaged env file aside and log it. Caller holds the lock."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = self._corrupt_target(path, stamp)
+        try:
+            try:
+                os.rename(path, target)
+            except OSError as e:
+                # No room for the suffix: use a short name instead.
+                if (
+                    e.errno != errno.ENAMETOOLONG
+                    and getattr(e, "winerror", None) != 206
+                ):
+                    raise
+                target = self._corrupt_target(path, stamp, short=True)
+                os.rename(path, target)
+        except OSError as e:
+            if os.path.exists(path):
+                logging.error(
+                    "Environment %r cannot be read: %s is not valid JSON, and "
+                    "could not be moved aside (%s). Writes to it will fail "
+                    "until the file is fixed or moved.",
+                    eid,
+                    path,
+                    e,
+                )
+                return {}
+            # Another reader moved it first; it has already been logged.
+        else:
+            logging.error(
+                "Environment %r could not be read: %s is not valid JSON. It was "
+                "moved to %s and the environment starts empty.",
+                eid,
+                path,
+                target,
+            )
+        self._forget_meta(path)
+        return {"jsons": {}, "reload": {}}
+
+    @staticmethod
+    def _corrupt_target(path, stamp, short=False):
+        """A free name next to ``path`` for a damaged env file."""
+        directory, name = os.path.split(path)
+        if short:
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+            name = "env-" + digest
+        base = os.path.join(directory, "{0}.corrupt-{1}".format(name, stamp))
+        target, n = base, 1
+        while os.path.exists(target):
+            target = "{0}-{1}".format(base, n)
+            n += 1
+        return target
 
     def _forget_meta(self, path):
         """Drop ``path``'s cached metadata, if any."""
@@ -654,7 +741,7 @@ class JSONStore(DataStore):
         return os.path.join(self.env_path, "view", LAYOUT_FILE)
 
     def save_layouts(self, layouts):
-        """Write the saved-views layout string; no-op when persistence is off.
+        """Write the saved-views layout string; no-op if off or readonly.
 
         The string names every environment, so it can hold characters the
         system encoding cannot. They are written as JSON escapes, as
@@ -662,7 +749,7 @@ class JSONStore(DataStore):
         The write is atomic (see :meth:`_atomic_write`), so a failed save keeps
         the views already on disk.
         """
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return
         layout_path = self._layout_path()
         ensure_dir_exists(os.path.dirname(layout_path))
@@ -708,7 +795,7 @@ class JSONStore(DataStore):
 
     def save_undo(self, eid, stack):
         """Atomically persist ``eid``'s undo stack; no-op when persistence is off."""
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return
         undo_dir, plain, hashed = self._undo_paths(eid)
         os.makedirs(undo_dir, exist_ok=True)

@@ -191,7 +191,7 @@ class Application(tornado.web.Application):
         self.max_plot_history = DEFAULT_MAX_PLOT_HISTORY
         self.max_text_lines = DEFAULT_MAX_TEXT_LINES
         self.env_path = env_path
-        self.storage = JSONStore(env_path)
+        self.storage = JSONStore(env_path, readonly=readonly)
         self.workspace_manager = (
             WorkspaceManager() if os.environ.get("VISDOM_GATEWAY_URL") else None
         )
