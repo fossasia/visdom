@@ -285,6 +285,7 @@ def test_the_server_serves_the_internal_endpoints_on_their_own_port(
                 use_frontend_client_polling=False,
                 bind_local=True,
                 eager_data_loading=False,
+                use_forwarded_client_ip=False,
                 ssl_ctx=None,
                 save_interval=run_server.DEFAULT_SAVE_INTERVAL,
                 save_threshold=run_server.DEFAULT_SAVE_THRESHOLD,

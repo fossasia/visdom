@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import errno
+import threading
 import secrets
 import time
 from collections import OrderedDict
@@ -195,7 +196,136 @@ def hash_password_off_loop(password, salt):
     )
 
 
-# ------- File management helpers ----- #
+MAX_TRACKED_ADDRESSES = 1024
+
+
+class LoginThrottle:
+    """Counts failed logins per address, and holds an address out for one
+    fixed wait once too many failures have piled up.
+
+    Only failed attempts are counted, so clients that log in correctly --
+    however many, and all at once -- never come near the limit; the first
+    design reserved from the failure budget before the password check had
+    even run, and twelve correct logins starting together starved each
+    other. A success clears the address's failures and any lockout, so an
+    address shared behind a proxy does not stay locked once a legitimate
+    user gets through. The trade for that simplicity is fixed: the wait
+    does not grow with further failures, and the ``Retry-After`` a
+    refused client sees is always the same number of seconds.
+    """
+
+    def __init__(self, max_failures=10, lockout_seconds=60.0, clock=time.monotonic):
+        self.max_failures = max_failures
+        self.lockout_seconds = lockout_seconds
+        # The clock is injected so the tests can move time without
+        # sleeping; every wait the class keeps is in its units.
+        self.clock = clock
+        # address -> [failures since the address was last cleared, time of
+        # the most recent one]; the time is what lets stale counts go
+        self._failures = {}
+        # address -> time.monotonic() until which the address is refused
+        self._locked_until = {}
+
+    def refused_for(self, address, now=None):
+        """Seconds the address must still wait, or ``None`` when it may try.
+
+        A lockout is spent here, and spent to the bone: the address starts
+        over with a clean failure count, so the failure right after a wait
+        is a first failure, not a fast track back into one.
+        """
+        if now is None:
+            now = self.clock()
+        until = self._locked_until.get(address)
+        if until is None:
+            return None
+        if now >= until:
+            self._locked_until.pop(address, None)
+            self._failures.pop(address, None)
+            return None
+        return until - now
+
+    def record_failure(self, address, now=None):
+        """Count a failed login, locking the address out at the threshold.
+
+        Failures that arrive while the address is still locked out are
+        dropped: the wait was fixed when it started, and re-arming it on
+        the very attempts it exists to refuse would make it a moving
+        target. One that only lands after the wait has run out counts
+        instead as the first failure of a fresh window -- ``refused_for``
+        clears the spent lockout on the way past, so no attempt rides
+        through on an entry that has already expired.
+        """
+        if now is None:
+            now = self.clock()
+        if self.refused_for(address, now) is not None:
+            return
+        count = self._failures.get(address, (0, now))[0] + 1
+        if count >= self.max_failures:
+            self._locked_until[address] = now + self.lockout_seconds
+            self._failures.pop(address, None)
+        else:
+            self._failures[address] = (count, now)
+        if len(self._failures) + len(self._locked_until) > MAX_TRACKED_ADDRESSES:
+            self._prune(now)
+
+    def record_success(self, address):
+        """A correct login clears the address's failures and its lockout."""
+        self._failures.pop(address, None)
+        self._locked_until.pop(address, None)
+
+    def _prune(self, now):
+        """Forget stale failure counts and served lockouts, and cap the
+        ones that remain.
+
+        The maps only ever grow between logins, so this is what keeps them
+        from creeping up on a server left running for months -- and, with
+        ``-use_forwarded_client_ip`` letting a client name a different
+        address on every attempt, from being flooded with one count per
+        invented address.
+
+        The cap covers both maps together, and it is spent on failure
+        tallies before it is spent on live lockouts: a tally is only a
+        number, while a lockout is still holding a door shut. When the
+        overflow is nothing but lockouts, the ones nearest to running
+        out give way, so admitting a new address never clears a lockout
+        with most of its wait still owed. Pruning lands the maps back
+        at the cap, so its cost is paid once per address past it rather
+        than on every failure for as long as it is exceeded.
+        """
+        stale = now - self.lockout_seconds
+        self._failures = {
+            address: failure
+            for address, failure in self._failures.items()
+            if failure[1] >= stale
+        }
+        self._locked_until = {
+            address: until
+            for address, until in self._locked_until.items()
+            if now < until
+        }
+        if len(self._failures) + len(self._locked_until) <= MAX_TRACKED_ADDRESSES:
+            return
+        # Failure tallies give way first, oldest counts ahead of newer
+        # ones, and only as many of them as the lockouts leave room for.
+        tally_room = max(MAX_TRACKED_ADDRESSES - len(self._locked_until), 0)
+        if tally_room:
+            newest = sorted(self._failures.items(), key=lambda item: item[1][1])
+            self._failures = dict(newest[-tally_room:])
+        else:
+            self._failures = {}
+        # Whatever is still over the cap has to come out of the lockouts,
+        # and the one soonest to expire is the least protection still on
+        # the table -- an active lockout with most of its wait left never
+        # gives way to a mere new arrival.
+        overflow = (
+            len(self._failures) + len(self._locked_until) - MAX_TRACKED_ADDRESSES
+        )
+        if overflow > 0:
+            self._locked_until = dict(
+                sorted(self._locked_until.items(), key=lambda item: item[1])[
+                    overflow:
+                ]
+            )
 
 
 class AccessTrackingDict(dict):
