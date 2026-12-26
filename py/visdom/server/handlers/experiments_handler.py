@@ -50,8 +50,7 @@ from visdom.experiments import (
     flatten_experiments,
     resolve_targets,
 )
-from visdom.server.handlers.base_handlers import BaseHandler
-from visdom.server.handlers.web_handlers import _decode_json_body
+from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.utils.server_utils import (
     LazyEnvData,
     check_auth,
