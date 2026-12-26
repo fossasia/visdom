@@ -35,6 +35,10 @@ import ApiProvider from './api/ApiProvider';
 import EventSystem from './EventSystem';
 import EnvModal from './modals/EnvModal';
 import ViewModal from './modals/ViewModal';
+import {
+  isTableEditTargetPresent,
+  shouldKeepTableEditDraft,
+} from './panes/TablePane';
 import TextPane from './panes/TextPane';
 import {
   DEFAULT_LAYOUT,
@@ -476,6 +480,70 @@ const App = () => {
 
   const onUndoState = ({ eid, count }) => {
     setUndoCounts((prev) => ({ ...prev, [eid]: count }));
+  };
+
+  const onTableEditConflict = (cmd) => {
+    if (
+      selection.envIDs.length === 1 &&
+      cmd.eid !== undefined &&
+      cmd.eid !== selection.envIDs[0]
+    ) {
+      return;
+    }
+
+    if (selection.envIDs.length > 1) {
+      sendEnvQuery(selection.envIDs, showAllEnvWindows);
+      showToast(
+        'Table changed elsewhere — refreshed to the latest version.',
+        'warning',
+        { duration: 4000 }
+      );
+      return;
+    }
+
+    // Notify TablePane before applying the server snapshot so any unsent
+    // cell/header input is recorded before React refreshes the props.
+    EventSystem.publish('table-edit-conflict', cmd);
+
+    if (cmd.pane) {
+      const currentVersion =
+        _pendingPanesVersions.current[cmd.win] ??
+        latestRef.current.storeData.panes[cmd.win]?.version;
+      if (
+        currentVersion === undefined ||
+        (cmd.pane.version !== undefined && cmd.pane.version >= currentVersion)
+      ) {
+        addPaneBatched(cmd.pane);
+      }
+    } else if (!_envReloadInFlight.current) {
+      _envReloadInFlight.current = true;
+      sendEnvQuery(selection.envIDs);
+    }
+
+    const isTextEdit = cmd.op === 'edit_cell' || cmd.op === 'edit_header';
+    if (isTextEdit && shouldKeepTableEditDraft(cmd.op, cmd.data, cmd.pane)) {
+      showToast(
+        'Table changed elsewhere — refreshed. Your unsent edit was kept.',
+        'warning',
+        { duration: 5000 }
+      );
+    } else if (
+      isTextEdit &&
+      cmd.pane &&
+      !isTableEditTargetPresent(cmd.op, cmd.data, cmd.pane)
+    ) {
+      showToast(
+        'Table changed elsewhere — refreshed. Your unsent edit could not be kept.',
+        'warning',
+        { duration: 5000 }
+      );
+    } else {
+      showToast(
+        'Table changed elsewhere — refreshed to the latest version.',
+        'warning',
+        { duration: 4000 }
+      );
+    }
   };
 
   const onEnvUpdate = (data) => {
@@ -1271,6 +1339,7 @@ const App = () => {
     onTagsSync,
     onCloseMessage,
     onUndoState,
+    onTableEditConflict,
     onDisconnect,
   };
 

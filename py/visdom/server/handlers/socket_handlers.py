@@ -554,6 +554,45 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 except (TypeError, ValueError):
                     return None
 
+            current_version = p.get("version", 1)
+            expected_version = msg.get("version")
+            if (
+                not isinstance(expected_version, int)
+                or isinstance(expected_version, bool)
+                or expected_version != current_version
+            ):
+                if expected_version is None:
+                    reason = "missing_version"
+                elif not isinstance(expected_version, int) or isinstance(
+                    expected_version, bool
+                ):
+                    reason = "invalid_version"
+                else:
+                    reason = "version_mismatch"
+                logging.warning(
+                    f"table_edit: rejected {op!r} for pane {win!r} in env {eid!r}"
+                    f" ({reason}: expected={expected_version!r},"
+                    f" current={current_version})"
+                )
+                pane_snapshot = dict(p)
+                pane_snapshot.setdefault("command", "window")
+                pane_snapshot.setdefault("id", win)
+                pane_snapshot["eid"] = eid
+                pane_snapshot["version"] = current_version
+                conflict_packet = {
+                    "command": "table_edit_conflict",
+                    "eid": eid,
+                    "win": win,
+                    "reason": reason,
+                    "expected_version": expected_version,
+                    "version": current_version,
+                    "op": op,
+                    "data": payload,
+                    "pane": pane_snapshot,
+                }
+                self.write_message(json.dumps(conflict_packet, cls=NanSafeEncoder))
+                return
+
             patch = []
 
             if op == "edit_cell":
@@ -654,11 +693,23 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 logging.warning(f"table_edit: unknown op {op!r}, dropping event")
                 return
 
-            p["version"] = p.get("version", 1) + 1
-            patch.append({"op": "replace", "path": "/version", "value": p["version"]})
+            version_existed = "version" in p
+            content_id_existed = "contentID" in p
+            p["version"] = current_version + 1
+            patch.append(
+                {
+                    "op": "replace" if version_existed else "add",
+                    "path": "/version",
+                    "value": p["version"],
+                }
+            )
             p["contentID"] = get_rand_id()
             patch.append(
-                {"op": "replace", "path": "/contentID", "value": p["contentID"]}
+                {
+                    "op": "replace" if content_id_existed else "add",
+                    "path": "/contentID",
+                    "value": p["contentID"],
+                }
             )
 
             broadcast_packet = {

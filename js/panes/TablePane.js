@@ -11,6 +11,7 @@ import { Pencil } from 'lucide-react';
 import React, { useContext, useEffect, useRef, useState } from 'react';
 
 import ApiContext from '../api/ApiContext';
+import EventSystem from '../EventSystem';
 import { showToast } from '../toasts/toastEvents';
 import Pane from './Pane';
 import PropertyItem from './PropertyItem';
@@ -42,12 +43,63 @@ const escapeCsvCell = (value) => {
   return `"${s.replace(/"/g, '""')}"`;
 };
 
+export const isTableEditTargetPresent = (op, data, pane) => {
+  if (op !== 'edit_cell' && op !== 'edit_header') {
+    return false;
+  }
+  const content = pane?.content;
+  const headers = content?.headers;
+  const rows = content?.rows;
+  if (!Array.isArray(headers) || !Array.isArray(rows) || !data) {
+    return false;
+  }
+  const col = data.col;
+  if (!Number.isInteger(col) || col < 0 || col >= headers.length) {
+    return false;
+  }
+  if (op === 'edit_header') {
+    return true;
+  }
+  const row = data.row;
+  return (
+    Number.isInteger(row) &&
+    row >= 0 &&
+    row < rows.length &&
+    Array.isArray(rows[row]) &&
+    col < rows[row].length
+  );
+};
+
+export const shouldKeepTableEditDraft = (op, data, pane) => {
+  if (!isTableEditTargetPresent(op, data, pane)) {
+    return false;
+  }
+  if (!Object.prototype.hasOwnProperty.call(data, 'value')) {
+    return false;
+  }
+  const content = pane.content;
+  const serverValue =
+    op === 'edit_header'
+      ? content.headers[data.col]
+      : content.rows[data.row][data.col];
+  return !Object.is(serverValue, data.value);
+};
+
+const getDraftKey = (op, row, col) =>
+  op === 'edit_header' ? `header:${col}` : `cell:${row}:${col}`;
+
+const formatConflictTitle = (serverValue) =>
+  `Unsent edit (server value: ${formatCell(serverValue)}). ` +
+  'Press Enter to save or Escape to discard.';
+
 var TablePane = function (props) {
   const { sendTableEdit, sessionInfo } = useContext(ApiContext);
   const { envID, id, contentID, content } = props;
+  const paneVersion = props.version ?? 1;
   const { headers = [], rows = [] } = content || {};
   const canEdit = props.editable !== false && !sessionInfo?.readonly;
   const [locked, setLocked] = useState(false);
+  const [drafts, setDrafts] = useState({});
   const editable = canEdit && !locked;
 
   const [colWidths, setColWidths] = useState(() =>
@@ -58,6 +110,9 @@ var TablePane = function (props) {
   );
   const dragState = useRef(null);
   const tableRef = useRef(null);
+  const editBaseVersions = useRef({});
+  const paneVersionRef = useRef(paneVersion);
+  paneVersionRef.current = paneVersion;
 
   useEffect(() => {
     setColWidths((w) => headers.map((_, i) => w[i] ?? DEFAULT_COL_WIDTH));
@@ -66,6 +121,60 @@ var TablePane = function (props) {
   useEffect(() => {
     setRowHeights((h) => rows.map((_, i) => h[i] ?? DEFAULT_ROW_HEIGHT));
   }, [rows.length]);
+
+  useEffect(() => {
+    setDrafts((prev) => {
+      const next = {};
+      let changed = false;
+      Object.entries(prev).forEach(([key, val]) => {
+        if (key.startsWith('header:')) {
+          const c = Number(key.slice('header:'.length));
+          if (Number.isInteger(c) && c >= 0 && c < headers.length) {
+            next[key] = val;
+          } else {
+            changed = true;
+          }
+        } else if (key.startsWith('cell:')) {
+          const [, rStr, cStr] = key.split(':');
+          const r = Number(rStr);
+          const c = Number(cStr);
+          if (
+            Number.isInteger(r) &&
+            Number.isInteger(c) &&
+            r >= 0 &&
+            r < rows.length &&
+            c >= 0 &&
+            c < headers.length
+          ) {
+            next[key] = val;
+          } else {
+            changed = true;
+          }
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [headers.length, rows.length]);
+
+  useEffect(() => {
+    setDrafts({});
+    editBaseVersions.current = {};
+  }, [envID, id]);
+
+  useEffect(() => {
+    const handleConflict = (cmd) => {
+      if (!cmd || cmd.win !== id) return;
+      if (cmd.eid !== undefined && cmd.eid !== envID) return;
+      if (shouldKeepTableEditDraft(cmd.op, cmd.data, cmd.pane)) {
+        const key = getDraftKey(cmd.op, cmd.data.row, cmd.data.col);
+        setDrafts((prev) => ({ ...prev, [key]: cmd.data.value }));
+      }
+    };
+    EventSystem.subscribe('table-edit-conflict', handleConflict);
+    return () => {
+      EventSystem.unsubscribe('table-edit-conflict', handleConflict);
+    };
+  }, [envID, id]);
 
   useEffect(() => {
     return () => {
@@ -80,18 +189,96 @@ var TablePane = function (props) {
   // private events
   // --------------
 
-  const editCell = (r, c, value) =>
-    sendTableEdit(envID, id, 'edit_cell', { row: r, col: c, value });
-  const editHeader = (c, value) =>
-    sendTableEdit(envID, id, 'edit_header', { col: c, value });
-  const addRow = () =>
-    sendTableEdit(envID, id, 'add_row', { values: headers.map(() => '') });
-  const deleteRow = (r) => sendTableEdit(envID, id, 'delete_row', { row: r });
-  const addCol = () =>
-    sendTableEdit(envID, id, 'add_col', {
-      name: `Column ${headers.length + 1}`,
+  const clearDraft = (key) => {
+    setDrafts((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, key)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
     });
-  const deleteCol = (c) => sendTableEdit(envID, id, 'delete_col', { col: c });
+  };
+
+  const recordEditStart = (key) => {
+    if (!Object.prototype.hasOwnProperty.call(editBaseVersions.current, key)) {
+      editBaseVersions.current[key] = paneVersionRef.current;
+    }
+  };
+
+  const cancelEdit = (key) => {
+    delete editBaseVersions.current[key];
+    clearDraft(key);
+  };
+
+  const submitTextEdit = (key, op, data, serverValue, value, label) => {
+    if (!canEdit) {
+      delete editBaseVersions.current[key];
+      return false;
+    }
+    const version = editBaseVersions.current[key] ?? paneVersionRef.current;
+    delete editBaseVersions.current[key];
+    const hasDraft = Object.prototype.hasOwnProperty.call(drafts, key);
+    if (Object.is(value, serverValue)) {
+      if (hasDraft) {
+        clearDraft(key);
+      }
+      return true;
+    }
+    const sent = sendTableEdit(envID, id, op, data, version);
+    if (sent === false) {
+      setDrafts((prev) => ({ ...prev, [key]: value }));
+      showToast(
+        `Not connected — your edit was kept in the ${label}.`,
+        'warning',
+        { duration: 4000 }
+      );
+      return true;
+    }
+    if (hasDraft) {
+      clearDraft(key);
+    }
+    return true;
+  };
+
+  const editCell = (r, c, value, serverValue) =>
+    submitTextEdit(
+      getDraftKey('edit_cell', r, c),
+      'edit_cell',
+      { row: r, col: c, value },
+      serverValue,
+      value,
+      'cell'
+    );
+  const editHeader = (c, value, serverValue) =>
+    submitTextEdit(
+      getDraftKey('edit_header', null, c),
+      'edit_header',
+      { col: c, value },
+      serverValue,
+      value,
+      'header'
+    );
+  const addRow = () =>
+    sendTableEdit(
+      envID,
+      id,
+      'add_row',
+      { values: headers.map(() => '') },
+      paneVersionRef.current
+    );
+  const deleteRow = (r) =>
+    sendTableEdit(envID, id, 'delete_row', { row: r }, paneVersionRef.current);
+  const addCol = () =>
+    sendTableEdit(
+      envID,
+      id,
+      'add_col',
+      {
+        name: `Column ${headers.length + 1}`,
+      },
+      paneVersionRef.current
+    );
+  const deleteCol = (c) =>
+    sendTableEdit(envID, id, 'delete_col', { col: c }, paneVersionRef.current);
 
   const startResize = (kind, idx, ev) => {
     ev.preventDefault();
@@ -237,40 +424,55 @@ var TablePane = function (props) {
           </colgroup>
           <thead>
             <tr>
-              {headers.map((h, c) => (
-                <th key={c} className="table-header-cell">
-                  <div className="table-header-inner">
-                    {editable ? (
-                      <PropertyItem
-                        type="text"
-                        value={h}
-                        propId={c}
-                        updateValue={(_, value) => editHeader(c, value)}
-                        blurStopPropagation={true}
-                      />
-                    ) : (
-                      <span className="table-header-text">{formatCell(h)}</span>
-                    )}
+              {headers.map((h, c) => {
+                const headerKey = getDraftKey('edit_header', null, c);
+                const hasHeaderDraft = Object.prototype.hasOwnProperty.call(
+                  drafts,
+                  headerKey
+                );
+                return (
+                  <th key={c} className="table-header-cell">
+                    <div className="table-header-inner">
+                      {editable ? (
+                        <PropertyItem
+                          type="text"
+                          value={hasHeaderDraft ? drafts[headerKey] : h}
+                          propId={c}
+                          onStartEdit={() => recordEditStart(headerKey)}
+                          onCancel={() => cancelEdit(headerKey)}
+                          updateValue={(_, value) => editHeader(c, value, h)}
+                          hasConflict={hasHeaderDraft}
+                          inputTitle={
+                            hasHeaderDraft ? formatConflictTitle(h) : undefined
+                          }
+                          blurStopPropagation={true}
+                        />
+                      ) : (
+                        <span className="table-header-text">
+                          {formatCell(h)}
+                        </span>
+                      )}
+                      {editable && (
+                        <button
+                          type="button"
+                          className="table-delete-col"
+                          title="Delete column"
+                          onClick={() => deleteCol(c)}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
                     {editable && (
-                      <button
-                        type="button"
-                        className="table-delete-col"
-                        title="Delete column"
-                        onClick={() => deleteCol(c)}
-                      >
-                        ×
-                      </button>
+                      <div
+                        className="col-resize-handle"
+                        aria-hidden="true"
+                        onMouseDown={(ev) => startResize('col', c, ev)}
+                      />
                     )}
-                  </div>
-                  {editable && (
-                    <div
-                      className="col-resize-handle"
-                      aria-hidden="true"
-                      onMouseDown={(ev) => startResize('col', c, ev)}
-                    />
-                  )}
-                </th>
-              ))}
+                  </th>
+                );
+              })}
               {editable && (
                 <th className="table-add-col">
                   <button type="button" title="Add column" onClick={addCol}>
@@ -297,6 +499,11 @@ var TablePane = function (props) {
                         </td>
                       );
                     }
+                    const cellKey = getDraftKey('edit_cell', r, c);
+                    const hasCellDraft = Object.prototype.hasOwnProperty.call(
+                      drafts,
+                      cellKey
+                    );
                     return (
                       <td
                         key={c}
@@ -307,9 +514,19 @@ var TablePane = function (props) {
                         <div className="table-cell-inner">
                           <PropertyItem
                             type="text"
-                            value={cell}
+                            value={hasCellDraft ? drafts[cellKey] : cell}
                             propId={c}
-                            updateValue={(_, value) => editCell(r, c, value)}
+                            onStartEdit={() => recordEditStart(cellKey)}
+                            onCancel={() => cancelEdit(cellKey)}
+                            updateValue={(_, value) =>
+                              editCell(r, c, value, cell)
+                            }
+                            hasConflict={hasCellDraft}
+                            inputTitle={
+                              hasCellDraft
+                                ? formatConflictTitle(cell)
+                                : undefined
+                            }
                             blurStopPropagation={true}
                           />
                           {isFirst && (
@@ -356,6 +573,7 @@ var TablePane = function (props) {
 TablePane = React.memo(TablePane, (props, nextProps) => {
   if (props.contentID !== nextProps.contentID) return false;
   else if (props.content !== nextProps.content) return false;
+  else if (props.version !== nextProps.version) return false;
   else if (props.title !== nextProps.title) return false;
   else if (props.comment !== nextProps.comment) return false;
   else if (props.h !== nextProps.h || props.w !== nextProps.w) return false;

@@ -22,17 +22,34 @@ const NUMBER_PARTIAL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]*)?([eE][-+]?[0-9]*)?$/;
 const NUMBER_FULL = /^[-+]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?$/;
 
 function EditablePropertyText(props) {
-  const { value, validateHandler, submitHandler, blurStopPropagation } = props;
+  const {
+    value,
+    validateHandler,
+    submitHandler,
+    blurStopPropagation,
+    onStartEdit,
+    onCancel,
+    hasConflict,
+    inputTitle,
+  } = props;
 
   // state varibles
   // --------------
   const textInput = useRef();
   const previewRef = useRef();
+  const cancelledRef = useRef(false);
   const [actualValue, setActualValue] = useState(value);
   const [isEdited, setIsEdited] = useState(false);
 
   const hasLatex =
     typeof actualValue === 'string' && LATEX_PATTERN.test(actualValue);
+  const conflictStyle = hasConflict
+    ? {
+        boxShadow: 'inset 0 0 0 1px #d97706',
+        backgroundColor: 'rgba(217, 119, 6, 0.08)',
+      }
+    : undefined;
+  const conflictClass = hasConflict ? 'table-edit-conflict' : undefined;
 
   // private events
   // --------------
@@ -47,11 +64,15 @@ function EditablePropertyText(props) {
 
   // focus / blur toggles edit mode & blur saves the state
   const onFocus = () => {
+    cancelledRef.current = false;
     setIsEdited(true);
+    if (onStartEdit) onStartEdit();
   };
   const onBlur = (event) => {
+    const cancelled = cancelledRef.current;
+    cancelledRef.current = false;
     setIsEdited(false);
-    if (submitHandler && submitHandler(actualValue) === false)
+    if (!cancelled && submitHandler && submitHandler(actualValue) === false)
       setActualValue(value);
 
     // prevents the pane to drop focus
@@ -60,19 +81,31 @@ function EditablePropertyText(props) {
   };
 
   const handlePreviewClick = () => {
+    cancelledRef.current = false;
     setIsEdited(true);
+    if (onStartEdit) onStartEdit();
   };
 
   const handlePreviewKeyDown = (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
+      cancelledRef.current = false;
       setIsEdited(true);
+      if (onStartEdit) onStartEdit();
     }
   };
 
-  // Enter invokes blur and thus submits the change
-  const handleKeyPress = (event) => {
-    if (event.key === 'Enter') textInput.current.blur();
+  // Enter invokes blur and thus submits the change; Escape reverts locally
+  const handleKeyDown = (event) => {
+    if (event.key === 'Enter') {
+      textInput.current?.blur();
+    } else if (event.key === 'Escape') {
+      cancelledRef.current = true;
+      setIsEdited(false);
+      setActualValue(value);
+      if (onCancel) onCancel();
+      textInput.current?.blur();
+    }
   };
 
   // effects
@@ -105,7 +138,10 @@ function EditablePropertyText(props) {
         ref={previewRef}
         role="textbox"
         tabIndex={0}
-        style={{ cursor: 'text' }}
+        className={conflictClass}
+        aria-invalid={hasConflict || undefined}
+        title={inputTitle}
+        style={{ cursor: 'text', ...conflictStyle }}
         onClick={handlePreviewClick}
         onFocus={handlePreviewClick}
         onKeyDown={handlePreviewKeyDown}
@@ -120,8 +156,12 @@ function EditablePropertyText(props) {
       type="text"
       ref={textInput}
       value={actualValue}
+      className={conflictClass}
+      aria-invalid={hasConflict || undefined}
+      title={inputTitle}
+      style={conflictStyle}
       onChange={handleChange}
-      onKeyPress={handleKeyPress}
+      onKeyDown={handleKeyDown}
       onBlur={onBlur}
       onFocus={onFocus}
     />
@@ -131,7 +171,17 @@ function EditablePropertyText(props) {
 // this component abstracts several types of inputs
 // (text, number, button, checkbox, select) to a common API
 function PropertyItem(props) {
-  const { propId, type, value, values, blurStopPropagation } = props;
+  const {
+    propId,
+    type,
+    value,
+    values,
+    blurStopPropagation,
+    onStartEdit,
+    onCancel,
+    hasConflict,
+    inputTitle,
+  } = props;
 
   // by default, this item has no real function & needs to be replaced when used
   const updateValue = props.updateValue || (() => {});
@@ -145,6 +195,10 @@ function PropertyItem(props) {
           value={value}
           submitHandler={(value) => updateValue(propId, value)}
           blurStopPropagation={blurStopPropagation}
+          onStartEdit={onStartEdit}
+          onCancel={onCancel}
+          hasConflict={hasConflict}
+          inputTitle={inputTitle}
         />
       );
     case 'number':

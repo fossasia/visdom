@@ -1026,6 +1026,7 @@ def test_table_edit_marks_the_environment_dirty(app):
         eid="expt",
         win="win_0",
         op="edit_cell",
+        version=1,
         data={"row": 0, "col": 0, "value": "y"},
     )
 
