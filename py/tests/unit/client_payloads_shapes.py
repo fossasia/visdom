@@ -305,9 +305,17 @@ def test_pie_sends_values_and_legend_labels(capture_send):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
-def test_pie_rejects_infinite_slice_value(offline_client, dtype):
-    with pytest.raises(AssertionError, match="X must contain finite values"):
-        offline_client.pie(np.array([1, np.inf], dtype=dtype))
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        (np.nan, "X cannot contain negative values"),
+        (-np.inf, "X cannot contain negative values"),
+        (np.inf, "X must contain finite values"),
+    ],
+)
+def test_pie_rejects_nonfinite_slice_value(offline_client, dtype, value, message):
+    with np.errstate(invalid="ignore"), pytest.raises(AssertionError, match=message):
+        offline_client.pie(np.array([1, value], dtype=dtype))
 
 
 def test_pie_accepts_zero_and_finite_object_values(capture_send):
@@ -335,21 +343,49 @@ def test_pie_sends_validated_slice_snapshot(capture_send):
     assert trace(sent)["values"] == [1.0, 2.0]
 
 
-def test_pie_rejects_infinite_slice_with_python_optimization():
+def test_pie_rejects_nonfinite_slices_with_python_optimization():
     script = """
+import json
 from unittest.mock import patch
+import numpy as np
 from visdom import Visdom
 
-with patch.object(Visdom, '_handle_post', return_value=True):
+if __debug__:
+    raise RuntimeError('expected an optimized Python interpreter')
+
+with patch.object(Visdom, '_handle_post', return_value=True) as post:
     with patch.object(Visdom, '_start_session_reaper'):
         client = Visdom(use_incoming_socket=False)
-    try:
-        client.pie([1, float('inf')])
-    except AssertionError as error:
-        if 'X must contain finite values' not in str(error):
-            raise
-    else:
-        raise RuntimeError('infinite pie weight reached the transport')
+    invalid_values = [
+        (np.nan, 'X cannot contain negative values'),
+        (-np.inf, 'X cannot contain negative values'),
+        (np.inf, 'X must contain finite values'),
+    ]
+    for dtype in (np.float32, np.float64, object):
+        for value, message in invalid_values:
+            weights = np.array([1, value], dtype=dtype)
+            post.reset_mock()
+            try:
+                with np.errstate(invalid='ignore'):
+                    client.pie(weights)
+            except AssertionError as error:
+                if message not in str(error):
+                    raise
+            else:
+                raise RuntimeError(f'{value} ({dtype}) was accepted')
+            if post.called:
+                raise RuntimeError(f'{value} ({dtype}) reached the transport')
+
+    valid_cases = [
+        (np.array([0, 1.5], dtype=object), [0, 1.5]),
+        (np.ma.array([1.0, np.inf], mask=[False, True]), [1.0, None]),
+    ]
+    for weights, expected in valid_cases:
+        post.reset_mock()
+        client.pie(weights)
+        payload = json.loads(post.call_args.kwargs['data'])
+        if payload['data'][0]['values'] != expected:
+            raise RuntimeError('valid pie weights changed during serialization')
 """
     env = dict(os.environ)
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
