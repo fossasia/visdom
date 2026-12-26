@@ -49,6 +49,10 @@ const MODAL_STYLE = {
   },
 };
 const POLLING_INTERVAL = 500;
+// Retry delays after a lost connection: doubling from the first to the last.
+const RECONNECT_DELAY_MIN = 1000;
+const RECONNECT_DELAY_MAX = 30000;
+const RECONNECT_JITTER = 500;
 
 export {
   DEFAULT_LAYOUT,
@@ -58,5 +62,8 @@ export {
   PANE_TITLE_BAR_HEIGHT,
   PANES,
   POLLING_INTERVAL,
+  RECONNECT_DELAY_MAX,
+  RECONNECT_DELAY_MIN,
+  RECONNECT_JITTER,
   ROW_HEIGHT,
 };

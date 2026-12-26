@@ -63,8 +63,11 @@ class Poller {
         return res.json();
       })
       .then((data) => {
-        this.finishSetup(data.sid);
-      });
+        if (!this.closed) {
+          this.finishSetup(data.sid);
+        }
+      })
+      .catch(() => this.close());
   }
 
   finishSetup = (sid) => {
@@ -74,6 +77,10 @@ class Poller {
   };
 
   close = () => {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
     this.onDisconnect();
     window.clearInterval(this.poller_id);
   };
