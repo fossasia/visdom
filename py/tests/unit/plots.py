@@ -998,6 +998,15 @@ def test_surf_1d_x_raises(offline_client):
         offline_client.surf(np.array([1.0, 2.0, 3.0]))
 
 
+@pytest.mark.parametrize("method", ["surf", "contour"])
+@pytest.mark.parametrize("shape", [(0, 3), (3, 0)])
+@pytest.mark.parametrize("opts", [None, {"xmin": 0.0}])
+def test_surface_rejects_empty_matrix(offline_client, method, shape, opts):
+    """Empty 2D matrices fail with AssertionError before np.nanmin/nanmax."""
+    with pytest.raises(AssertionError, match="X must not be empty"):
+        getattr(offline_client, method)(np.zeros(shape), opts=opts)
+
+
 def test_surf_type_is_surface(capture_send):
     """surf produces a surface trace."""
     sent = capture_send(lambda v: v.surf(np.ones((3, 3))))
