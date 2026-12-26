@@ -2757,7 +2757,7 @@ class Visdom(object):
             endpoint, msg = json.loads(entry)
             self._send(msg, endpoint, from_log=True)
 
-    def restore_run(self, json_path, env=None, delay=None):
+    def restore_run(self, json_path, env=None, delay=None, dry_run=False):
         """Replay plots from a run recorded with ``record_data=True``.
 
         ``json_path`` names the run's metadata file; its sibling
@@ -2765,13 +2765,18 @@ class Visdom(object):
         ``env`` (or the recorded environment by default). Set ``delay`` to
         wait between calls.
 
-        Returns a summary with the run details and replay results. Raises
-        ``RunRestoreError`` if the files contain no replayable calls and
-        ``ValueError`` if ``delay`` is invalid.
+        Set ``dry_run=True`` to validate the run file, destination, and
+        recorded calls without dispatching any plot updates or mutating server
+        state.
+
+        Returns a summary with the run details, replay/validation results, and
+        ``dry_run``. Raises ``RunRestoreError`` if the files contain no
+        replayable calls and ``ValueError`` if ``delay`` or ``dry_run`` is
+        invalid.
         """
         from visdom.tracking.restore import restore_run
 
-        return restore_run(json_path, self, env=env, delay=delay)
+        return restore_run(json_path, self, env=env, delay=delay, dry_run=dry_run)
 
     # Notebooks
 
@@ -5158,9 +5163,7 @@ class Visdom(object):
         if X.ndim == 1:
             if legend is not None:
                 X = X[None, :]
-                assert (
-                    rownames is None
-                ), "both rownames and legend cannot be specified \
+                assert rownames is None, "both rownames and legend cannot be specified \
                     for one-dimensional X values"
             else:
                 X = X[:, None]
@@ -5760,9 +5763,11 @@ class Visdom(object):
             # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
             labels = [
-                label.decode("utf-8", errors="replace")
-                if isinstance(label, bytes)
-                else label
+                (
+                    label.decode("utf-8", errors="replace")
+                    if isinstance(label, bytes)
+                    else label
+                )
                 for label in labels
             ]
             assert len(labels) == len(
