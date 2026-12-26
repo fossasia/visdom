@@ -8,8 +8,6 @@
  */
 
 export const LATEX_STYLES = ['ieee', 'springer', 'generic'];
-
-const DEFAULT_CAPTION = 'TODO: add caption';
 const DEFAULT_EXT = 'png';
 
 const LATEX_SPECIAL_CHARS = {
@@ -36,8 +34,7 @@ export function escapeLatex(input) {
 }
 
 function resolveCaption(caption) {
-  const escaped = caption ? escapeLatex(caption) : '';
-  return escaped.length > 0 ? escaped : DEFAULT_CAPTION;
+  return caption ? escapeLatex(caption) : '';
 }
 
 export function slugify(input, fallback = 'figure') {
