@@ -5017,15 +5017,32 @@ class Visdom(object):
             }
         ]
 
-        annotations = []
-        max_val = float(cm.max()) if cm.size > 0 else 1.0
-        threshold = max_val / 2.0
+        layout = _opts2layout(opts)
+        layout["xaxis"] = layout.get("xaxis", {})
+        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
+        layout["xaxis"]["side"] = "bottom"
+        # Plotly reads numeric strings such as "3" as numbers, so class ids
+        # would land on a linear axis with uneven cells. A range given for the
+        # x axis is in label values, though, and a category axis would read it
+        # as positions, so there the type is left to Plotly. The y axis needs
+        # no such care: being reversed, it is always drawn in full.
+        # ``layoutopts`` replaces a whole axis, so the type option is read again.
+        if opts.get("xtype") is not None:
+            layout["xaxis"].setdefault("type", opts["xtype"])
+        elif layout["xaxis"].get("range") is None:
+            layout["xaxis"].setdefault("type", "category")
+        layout["yaxis"] = layout.get("yaxis", {})
+        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
+        layout["yaxis"]["autorange"] = "reversed"
+        layout["yaxis"].setdefault("type", opts.get("ytype") or "category")
+
         raw_total = float(raw_cm.sum(dtype=float))
         raw_is_integer = np.issubdtype(raw_cm.dtype, np.integer)
 
+        cell_text = []
         for i in range(cm.shape[0]):
+            row_text = []
             for j in range(cm.shape[1]):
-                cell_val = cm[i, j]
                 parts = []
                 if show_counts:
                     raw_val = raw_cm[i, j]
@@ -5035,32 +5052,17 @@ class Visdom(object):
                         parts.append("{:.3g}".format(float(raw_val)))
                 if show_percent:
                     if normalize is not None:
-                        parts.append("{:.1%}".format(cell_val))
+                        parts.append("{:.1%}".format(cm[i, j]))
                     else:
                         pct = float(raw_cm[i, j]) / raw_total if raw_total > 0 else 0
                         parts.append("{:.1%}".format(pct))
-                text = "<br>".join(parts) if parts else ""
-
-                font_color = "white" if cell_val > threshold else "black"
-
-                annotations.append(
-                    {
-                        "x": str_labels[j],
-                        "y": str_labels[i],
-                        "text": text,
-                        "showarrow": False,
-                        "font": {"color": font_color},
-                    }
-                )
-
-        layout = _opts2layout(opts)
-        layout["annotations"] = annotations
-        layout["xaxis"] = layout.get("xaxis", {})
-        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
-        layout["xaxis"]["side"] = "bottom"
-        layout["yaxis"] = layout.get("yaxis", {})
-        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
-        layout["yaxis"]["autorange"] = "reversed"
+                row_text.append("<br>".join(parts))
+            cell_text.append(row_text)
+        # Drawn by the heatmap itself, so each label stays on its cell in any
+        # category order, in a color that reads on it.
+        data[0]["text"] = cell_text
+        data[0]["texttemplate"] = "%{text}"
+        data[0]["hoverinfo"] = "x+y+z"
 
         data_to_send = {
             "data": data,

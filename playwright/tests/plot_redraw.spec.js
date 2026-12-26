@@ -7,8 +7,13 @@
  *
  */
 
+const { spawnSync } = require('child_process');
 const { test, expect } = require('@playwright/test');
-const { runDemo, waitForPlotRender } = require('../support/helpers');
+const {
+  getPythonExecutable,
+  runDemo,
+  waitForPlotRender,
+} = require('../support/helpers');
 
 const plotSelector = '.layout .window .plotly-graph-div';
 
@@ -481,4 +486,61 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
       );
     })
     .toBe(true);
+});
+
+test('confusion matrix labels stay on their cells when the categories are reordered', async ({
+  page,
+}) => {
+  const eid = 'reordered-' + Date.now();
+  const script = `
+import visdom
+vis = visdom.Visdom(port=8098, env='${eid}', use_incoming_socket=False)
+for win, axis in {
+    'array': {'categoryarray': ['7', '3']},
+    'descending': {'categoryorder': 'category descending'},
+    'total': {'categoryorder': 'total ascending'},
+}.items():
+    vis.confusion_matrix(
+        cm=[[11, 12], [21, 2]], labels=[3, 7], win=win,
+        opts={'layoutopts': {'plotly': {'xaxis': axis, 'yaxis': dict(axis)}}},
+    )
+# Plotly's median sorts the counts as text: of 2, 10 and 4 it takes 2
+median = {'categoryorder': 'median ascending'}
+vis.confusion_matrix(
+    cm=[[2, 3, 0], [10, 3, 0], [4, 3, 0]], labels=[3, 7, 9], win='median',
+    opts={'layoutopts': {'plotly': {'xaxis': median, 'yaxis': dict(median)}}},
+)
+`;
+  const run = spawnSync(getPythonExecutable(), ['-c', script], {
+    encoding: 'utf-8',
+  });
+  expect(run.status, run.stderr).toBe(0);
+
+  await page.goto('/env/' + eid);
+  const graphs = page.locator(plotSelector);
+  await expect(graphs).toHaveCount(4);
+  await expect(graphs.locator('.heatmap-label')).toHaveCount(21);
+  const mismatches = await graphs.evaluateAll((els) =>
+    els.flatMap((el) => {
+      const { xaxis, yaxis } = el._fullLayout;
+      const { x, y, z } = el.data[0];
+      const area = el.querySelector('.nsewdrag').getBoundingClientRect();
+      const category = (axis, at) => axis._categories[Math.round(axis.p2l(at))];
+      return [...el.querySelectorAll('.heatmap-label text')]
+        .filter((label) => {
+          const box = label.getBoundingClientRect();
+          const column = category(xaxis, box.x + box.width / 2 - area.x);
+          const row = category(yaxis, box.y + box.height / 2 - area.y);
+          const cell = z[y.indexOf(row)]?.[x.indexOf(column)];
+          return String(cell) !== label.textContent;
+        })
+        .map((label) => label.textContent);
+    })
+  );
+  expect(mismatches).toEqual([]);
+  const firstColumns = await graphs.evaluateAll((els) =>
+    els.map((el) => el._fullLayout.xaxis._categories[0])
+  );
+  // The windows need not be laid out in the order they were made
+  expect(firstColumns.sort()).toEqual(['7', '7', '7', '9']);
 });
