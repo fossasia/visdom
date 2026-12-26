@@ -1456,6 +1456,9 @@ class SaveHandler(BaseHandler):
 class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
+
+        if "win" not in args:
+            raise tornado.web.HTTPError(400, reason="missing required field: win")
         eid = extract_eid(args)
         win = _validated_win(args, required=True)
 
