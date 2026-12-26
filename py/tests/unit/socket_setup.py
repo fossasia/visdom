@@ -7,10 +7,12 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import traceback
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from websocket._http import proxy_info
 
 import visdom
 from visdom import Visdom
@@ -269,3 +271,222 @@ def test_setup_socket_selects_daemon_runner(polling, runner_name):
     )
     thread.start.assert_called_once_with()
     assert client.socket_thread is thread
+
+
+@pytest.mark.parametrize(
+    ("proxy_url", "expected_host", "expected_port", "expected_auth", "expected_type"),
+    [
+        ("http://127.0.0.1:8080", "127.0.0.1", 8080, None, None),
+        (
+            "http://user:p%40ss@127.0.0.1:8080",
+            "127.0.0.1",
+            8080,
+            ("user", "p@ss"),
+            None,
+        ),
+        ("socks5://127.0.0.1:1080", "127.0.0.1", 1080, None, "socks5"),
+        ("http://[::1]:8080", "::1", 8080, None, None),
+        ("localhost:3128", "localhost", 3128, None, None),
+        ("127.0.0.1", "127.0.0.1", None, None, None),
+        ("http://127.0.0.1", "127.0.0.1", None, None, None),
+        ("  http://127.0.0.1:8080  ", "127.0.0.1", 8080, None, None),
+        ("", None, None, None, None),
+        ("   ", None, None, None, None),
+        (None, None, None, None, None),
+        (123, None, None, None, None),
+    ],
+)
+def test_init_parses_http_proxy_urls(
+    tmp_path, proxy_url, expected_host, expected_port, expected_auth, expected_type
+):
+    client = Visdom(
+        proxies={"http": proxy_url},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    assert client.http_proxy_host == expected_host
+    assert client.http_proxy_port == expected_port
+    assert client.http_proxy_auth == expected_auth
+    assert client.http_proxy_type == expected_type
+    if isinstance(proxy_url, str) and proxy_url.strip():
+        assert client.proxies == {"http": proxy_url.strip()}
+    else:
+        assert client.proxies == {}
+
+
+def test_websocket_runner_forwards_proxy_auth_and_type(tmp_path):
+    client = Visdom(
+        proxies={"http": "socks5://user:pass@127.0.0.1:1080"},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    client.use_socket = True
+    ws = mock.Mock()
+    ws.run_forever.side_effect = lambda **kwargs: setattr(client, "use_socket", False)
+
+    with (
+        mock.patch.object(
+            Visdom,
+            "session",
+            new_callable=mock.PropertyMock,
+            return_value=SimpleNamespace(cookies={}),
+        ),
+        mock.patch.object(visdom.websocket, "WebSocketApp", return_value=ws),
+        mock.patch.object(visdom.time, "sleep"),
+    ):
+        client._run_websocket()
+
+    ws.run_forever.assert_called_once_with(
+        http_proxy_host="127.0.0.1",
+        http_proxy_port=1080,
+        http_proxy_auth=("user", "pass"),
+        proxy_type="socks5",
+        ping_timeout=100.0,
+    )
+
+
+def test_legacy_proxy_args_clear_parsed_auth_and_type(tmp_path):
+    with pytest.warns(DeprecationWarning):
+        client = Visdom(
+            proxies={"http": "socks5://user:pass@127.0.0.1:1080"},
+            http_proxy_host="127.0.0.2",
+            http_proxy_port=3128,
+            offline=True,
+            log_to_filename=str(tmp_path / "vis.log"),
+        )
+    assert client.http_proxy_host == "127.0.0.2"
+    assert client.http_proxy_port == 3128
+    assert client.http_proxy_auth is None
+    assert client.http_proxy_type is None
+
+
+def test_websocket_runner_defaults_port_for_portless_proxy(tmp_path):
+    client = Visdom(
+        proxies={"http": "http://proxy.example"},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    assert client.http_proxy_port is None
+    client.use_socket = True
+    ws = mock.Mock()
+    ws.run_forever.side_effect = lambda **kwargs: setattr(client, "use_socket", False)
+
+    with (
+        mock.patch.object(
+            Visdom,
+            "session",
+            new_callable=mock.PropertyMock,
+            return_value=SimpleNamespace(cookies={}),
+        ),
+        mock.patch.object(visdom.websocket, "WebSocketApp", return_value=ws),
+        mock.patch.object(visdom.time, "sleep"),
+    ):
+        client._run_websocket()
+
+    ws.run_forever.assert_called_once_with(
+        http_proxy_host="proxy.example",
+        http_proxy_port=80,
+        proxy_type="http",
+        ping_timeout=100.0,
+    )
+    info = proxy_info(**ws.run_forever.call_args.kwargs)
+    assert info.proxy_host == "proxy.example"
+    assert info.proxy_port == 80
+    assert info.proxy_protocol == "http"
+
+
+def test_websocket_runner_passes_http_proxy_type_to_websocket_client(tmp_path):
+    client = Visdom(
+        proxies={"http": "http://user:pass@proxy.example:8080"},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    client.use_socket = True
+    ws = mock.Mock()
+    ws.run_forever.side_effect = lambda **kwargs: setattr(client, "use_socket", False)
+
+    with (
+        mock.patch.object(
+            Visdom,
+            "session",
+            new_callable=mock.PropertyMock,
+            return_value=SimpleNamespace(cookies={}),
+        ),
+        mock.patch.object(visdom.websocket, "WebSocketApp", return_value=ws),
+        mock.patch.object(visdom.time, "sleep"),
+    ):
+        client._run_websocket()
+
+    ws.run_forever.assert_called_once_with(
+        http_proxy_host="proxy.example",
+        http_proxy_port=8080,
+        http_proxy_auth=("user", "pass"),
+        proxy_type="http",
+        ping_timeout=100.0,
+    )
+    info = proxy_info(**ws.run_forever.call_args.kwargs)
+    assert info.proxy_host == "proxy.example"
+    assert info.proxy_port == 8080
+    assert info.auth == ("user", "pass")
+    assert info.proxy_protocol == "http"
+
+
+def test_websocket_runner_rejects_https_proxy_scheme(tmp_path):
+    client = Visdom(
+        proxies={"http": "https://user:pass@proxy.example:8443"},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    client.use_socket = True
+
+    with (
+        mock.patch.object(
+            Visdom,
+            "session",
+            new_callable=mock.PropertyMock,
+            return_value=SimpleNamespace(cookies={}),
+        ),
+        mock.patch.object(visdom.websocket, "WebSocketApp") as websocket_app,
+        mock.patch.object(visdom.websocket, "create_connection") as create_conn,
+        mock.patch.object(visdom.time, "sleep"),
+    ):
+        with mock.patch.object(visdom.logger, "error") as log_error:
+            client._run_websocket()
+
+    assert not client.use_socket
+    websocket_app.assert_not_called()
+    create_conn.assert_not_called()
+    log_msg = str(log_error.call_args.args[0])
+    assert "Unsupported WebSocket proxy scheme: https" in log_msg
+    assert "disabling socket" in log_msg
+    assert "attempting restart" not in log_msg
+
+
+@pytest.mark.parametrize(
+    "bad_proxy",
+    [
+        "http://127.0.0.1:notaport",
+        "http://user:supersecret@127.0.0.1:notaport",
+        "http://user:Secr3t#x@host:3128",
+        "http://user:Secr3t?x@host:3128",
+        "http://user:Secr3t/x@host:3128",
+        "http://127.0.0.1:99999",
+        "http://[::1",
+        "http://",
+        ":8080",
+    ],
+)
+def test_init_rejects_invalid_proxy_url_with_context(tmp_path, bad_proxy):
+    with pytest.raises(ValueError, match=r"proxies\['http'\]") as exc_info:
+        Visdom(
+            proxies={"http": bad_proxy},
+            offline=True,
+            log_to_filename=str(tmp_path / "vis.log"),
+        )
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    assert exc.__context__ is None or exc.__suppress_context__ is True
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    for secret in ("supersecret", "Secr3t"):
+        assert secret not in str(exc)
+        assert secret not in formatted

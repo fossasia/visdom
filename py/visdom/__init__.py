@@ -37,7 +37,7 @@ import base64 as b64  # type: ignore
 from decimal import Decimal
 import numbers
 import operator
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote, unquote, urlparse, urlunparse
 import logging
 import warnings
 import time
@@ -1553,6 +1553,34 @@ class _NotebookEmbed:
         )
 
 
+_SOCKS_PROXY_SCHEMES = frozenset({"socks4", "socks4a", "socks5", "socks5h"})
+
+
+def _parse_proxy_url(proxy_url):
+    """Extract ``(host, port, auth, proxy_type)`` from a proxy URL or ``host:port``."""
+    if not isinstance(proxy_url, str):
+        return None, None, None, None
+    proxy_url = proxy_url.strip()
+    if not proxy_url:
+        return None, None, None, None
+    has_scheme = "://" in proxy_url
+    candidate = proxy_url if has_scheme else "http://{}".format(proxy_url)
+    try:
+        parsed = urlparse(candidate)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']") from None
+    if not host:
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']: missing host")
+    auth = None
+    if parsed.username is not None or parsed.password is not None:
+        auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
+    scheme = parsed.scheme.lower()
+    proxy_type = None if (not has_scheme or scheme == "http") else scheme
+    return host, port, auth, proxy_type
+
+
 class Visdom(object):
     def __init__(
         self,
@@ -1632,11 +1660,26 @@ class Visdom(object):
         self._last_post_time = time.time()
         self.session_idle_timeout = session_idle_timeout
         self.session_idle_check_interval = session_idle_check_interval
-        self.proxies = proxies
+        self.proxies = (
+            {
+                k: v.strip()
+                for k, v in proxies.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+            if proxies is not None
+            else None
+        )
         self.http_proxy_host = None
         self.http_proxy_port = None
-        if proxies is not None and "http" in proxies:
-            self.http_proxy_host, self.http_proxy_port = proxies["http"].split(":")
+        self.http_proxy_auth = None
+        self.http_proxy_type = None
+        if self.proxies and "http" in self.proxies:
+            (
+                self.http_proxy_host,
+                self.http_proxy_port,
+                self.http_proxy_auth,
+                self.http_proxy_type,
+            ) = _parse_proxy_url(self.proxies["http"])
 
         if http_proxy_host is not None or http_proxy_port is not None:
             warnings.warn(
@@ -1645,6 +1688,8 @@ class Visdom(object):
             )
             self.http_proxy_host = http_proxy_host
             self.http_proxy_port = http_proxy_port
+            self.http_proxy_auth = None
+            self.http_proxy_type = None
 
         self.username = username
         if self.username:
@@ -1912,10 +1957,23 @@ class Visdom(object):
                     "Cookie": "user_password="
                     + self.session.cookies.get("user_password", "")
                 }
+                proxy_type = getattr(self, "http_proxy_type", None)
+                if proxy_type is not None and proxy_type not in _SOCKS_PROXY_SCHEMES:
+                    self.use_socket = False
+                    raise ValueError(
+                        "Unsupported WebSocket proxy scheme: {}".format(proxy_type)
+                    )
+                proxy_port = self.http_proxy_port
+                if self.http_proxy_host and not proxy_port:
+                    proxy_port = 1080 if proxy_type else 80
                 connect_kwargs = {
                     "http_proxy_host": self.http_proxy_host,
-                    "http_proxy_port": self.http_proxy_port,
+                    "http_proxy_port": proxy_port,
                 }
+                if getattr(self, "http_proxy_auth", None) is not None:
+                    connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
+                if self.http_proxy_host:
+                    connect_kwargs["proxy_type"] = proxy_type or "http"
                 if ws_scheme == "wss":
                     if isinstance(self.ssl_verify, str):
                         connect_kwargs["sslopt"] = {
@@ -1948,7 +2006,10 @@ class Visdom(object):
                     ws.run_forever(ping_timeout=100.0, **connect_kwargs)
                     ws.close()
             except Exception as e:
-                logger.error("Socket had error {}, attempting restart".format(e))
+                if self.use_socket:
+                    logger.error("Socket had error {}, attempting restart".format(e))
+                else:
+                    logger.error("Socket had error {}, disabling socket".format(e))
             if self.use_socket:
                 time.sleep(3)
 
