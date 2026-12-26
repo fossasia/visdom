@@ -59,6 +59,7 @@ from visdom.utils.server_utils import (
     compare_envs,
     load_env,
     broadcast,
+    is_legend,
     update_window,
     scene_update_is_noop,
     hash_password_off_loop,
@@ -149,7 +150,7 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -176,6 +177,8 @@ class UpdateHandler(BaseHandler):
                     return False
         for key, val in (args.get("opts") or {}).items():
             if val is None:
+                continue
+            if key == "legend" and not is_legend(val):
                 continue
             if key == "caption":
                 if not isinstance(content, dict) or content.get("caption") != val:
@@ -209,6 +212,8 @@ class UpdateHandler(BaseHandler):
         if not isinstance(pdata, list):
             return True
         legend = args["opts"]["legend"]
+        if not is_legend(legend):
+            return True
         name = args.get("name")
         if name is not None:
             if not legend:
@@ -584,7 +589,10 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.append(new_data[0])
+            trace = dict(new_data[0])
+            if name is not None:
+                trace["name"] = name
+            pdata.append(trace)
             return p
 
         # update heatmap
@@ -668,6 +676,11 @@ class UpdateHandler(BaseHandler):
             for k in new_data:
                 if new_data[k] is not None or not append:
                     plot[k] = new_data[k]
+            # The loop above copies the payload's own "name" too, which would
+            # drop the requested name and make the next named update add a
+            # duplicate heatmap. Keep the trace under the name it was asked by.
+            if name is not None:
+                plot["name"] = name
 
             return p
 
@@ -1589,7 +1602,18 @@ class IndexHandler(BaseHandler):
         )
 
         if username_ok and password_ok:
-            self.set_secure_cookie("user_password", username + password)
+            # Secure only over https; a direct TLS connection ignores the header.
+            scheme = self.request.protocol
+            if scheme != "https":
+                forwarded = self.request.headers.get("X-Forwarded-Proto", "")
+                scheme = forwarded.split(",")[0].strip().lower() or scheme
+            self.set_secure_cookie(
+                "user_password",
+                self.application.session_token,
+                httponly=True,
+                samesite="Lax",
+                secure=scheme == "https",
+            )
         else:
             self.set_status(400)
 

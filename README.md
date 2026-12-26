@@ -642,6 +642,16 @@ booster = xgb.train(params, dtrain, evals=[(dtrain, "train"), (dval, "eval")], c
 
 Each eval metric gets its own window with one trace per data name (`train`/`eval`), and `best_iteration`/`best_score` are logged as a text pane once training finishes. See `example/train_xgboost_example.py` for a full working example.
 
+Points are plotted at the model's own boosting round, so training on from `xgb_model=` doesn't start again at round 0. Which window a run uses depends on the model it starts from:
+
+| The run starts from | Window |
+|---|---|
+| the model the curve ended with (or a saved copy of it) | the curve continues in its window |
+| any other `xgb_model=`, even one with as many rounds | new windows; the earlier run's are left alone |
+| no `xgb_model=` | `autolog()` opens new windows; a manually reused callback replaces its curve |
+
+Fits inside a search or cross-validation share one window, where the latest fit replaces the one before. A run that logs no evals plots nothing and changes no window.
+
 **Note:** one logger is active at a time. Calling `autolog()` again for a different env moves logging there and warns; the previous env keeps the windows it already has. Import `cross_validate` after `autolog()` — importing it first binds the original function, and every fold then opens its own window instead of sharing one per metric.
 
 ### TensorFlow / Keras
@@ -801,8 +811,9 @@ refresh.
 
 Completed studies with two or three objectives also get a Pareto-front pane.
 Later trials refresh the panes in `optuna_quadratic` every `refresh_every`
-successful writes by the dashboard writer. The explicit final
-`update_dashboard()` includes any trials left since the last scheduled refresh.
+trials by the dashboard writer, including trials that failed to log. The
+explicit final `update_dashboard()` includes any trials left since the last
+scheduled refresh.
 Plotly is only needed for the Optuna visualization panes. Timeline bars preserve
 each trial's true duration, and a fixed-size marker at the true start time keeps
 even sub-pixel trials visible and hoverable without exaggerating their runtime.
@@ -982,19 +993,19 @@ This function renders structured data as a styled, static HTML
 table (read-only — use `vis.table` if you need an editable pane).
 
 Arguments:
-- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple` or 1-D
-  numpy array), a 2D numpy array, or a `list` of `dict`s (in which
-  case `headers` is derived from the first dict's keys unless
-  explicitly given). In case of an empty list, a table with only the
-  header row is rendered.
-- `headers`: a `list`/`tuple`/1D numpy array of column names.
-  Required unless `data` is a list of dicts.
+- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple`, 1-D
+  numpy array, or 1-D PyTorch tensor), a 2D numpy array or PyTorch
+  tensor, or a `list` of `dict`s (in which case `headers` is derived
+  from the first dict's keys unless explicitly given). In case of an
+  empty list, a table with only the header row is rendered.
+- `headers`: a `list`/`tuple`/1D numpy array/1D PyTorch tensor of
+  column names. Required unless `data` is a list of dicts.
 
 `vis.html_table` accepts the exact same `data`/`headers` input
-shapes as `vis.table` (including numpy arrays and lists of dicts),
-so the two functions are interchangeable in how you call them —
-only the rendered pane differs (editable native table vs. static
-HTML).
+shapes as `vis.table` (including numpy arrays, PyTorch tensors, and
+lists of dicts), so the two functions are interchangeable in how you
+call them — only the rendered pane differs (editable native table vs.
+static HTML).
 
 The following `opts` are supported:
 - `opts.title`: title for the window (`string`; optional)
@@ -1014,14 +1025,15 @@ resized by dragging -- purely a client-side visual convenience, not
 persisted server-side.
 
 It takes as input `data`, either:
- - a 2D list of rows (lists, tuples or 1-D numpy arrays, e.g. `list(arr)`),
-   with `headers` required, or
+ - a 2D list of rows (lists, tuples, 1-D numpy arrays, or 1-D PyTorch
+   tensors, e.g. `list(arr)`), with `headers` required, or
  - a list of dicts, in which case `headers` is derived from the first
    dict's keys unless explicitly given (and can be used to reorder or
    select a subset of columns)
 
-`data`/`headers` may also be passed as numpy arrays (e.g. `df.values` /
-`df.columns.values`); they are converted to plain lists internally.
+`data`/`headers` may also be passed as numpy arrays or PyTorch tensors
+(e.g. `df.values` / `df.columns.values`); they are converted to plain
+lists internally.
 
 ```python
 vis.table(
@@ -1382,7 +1394,8 @@ histogram.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.numbins`: number of bins (`number`; default = 30)
+- `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
+  sample, up to 30 bins. Empty input defaults to one bin.
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 
 #### vis.histogram2d

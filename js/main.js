@@ -583,6 +583,8 @@ const App = () => {
     setSelection((prev) => ({
       ...prev,
       envIDs: selectedNodes,
+      layoutID:
+        selectedNodes[0] !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
     setStoreData((prev) => ({
       ...prev,
@@ -703,6 +705,7 @@ const App = () => {
     setSelection((prev) => ({
       ...prev,
       envIDs: [env],
+      layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
   };
 
