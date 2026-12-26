@@ -696,11 +696,13 @@ viz.search_experiments("status = finished")
 
 Hyper-parameters are recorded when training begins, each epoch's metrics as they are plotted, and the run is marked `finished` when `fit()` returns. Only epoch metrics are recorded — per-batch values from `log_every` stay visualization-only so a run's metric history keeps the granularity the search and compare views read it at.
 
-**Note:** a finished experiment rejects further writes, so an env records one tracked run. Give every run its own env, including a repeat run of the same script. Keras reports no exception to `on_train_end`, so a tracked run is always recorded as `finished`. Call `viz.finish_experiment(status="failed", env=...)` directly to record a run that did not.
+Each environment holds one tracked run. With the default client, create a new logger for each run and omit `env`. When tracking is enabled (even with `params={}`), the logger adds a UUID to the timestamp so runs started in the same second stay separate. If you name the environment yourself, choose a distinct name for each tracked run.
+
+Keras reports no exception to `on_train_end`, so a tracked run is always recorded as `finished`. Call `viz.finish_experiment(status="failed", env=...)` directly to record a run that did not.
 
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
-- `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
+- `env`: overrides the client environment. If omitted, the logger uses a non-default `viz.env` or generates a name when the client uses `main`.
 - `log_every`: also plot metrics at batch granularity, one send every N batches (default: `None`, disabled)
 - `params`: hyper-parameters to record, opting the run into experiment tracking (default: `None`, disabled)
 
@@ -1381,7 +1383,8 @@ histogram.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.numbins`: number of bins (`number`; default = 30)
+- `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
+  sample, up to 30 bins. Empty input defaults to one bin.
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 
 #### vis.histogram2d
