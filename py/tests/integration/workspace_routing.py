@@ -366,6 +366,78 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         self.assertEqual(response.code, 402)
         self.assertEqual(json.loads(response.body), {"error": "out of storage"})
 
+    def test_a_full_workspace_refuses_hparams_creation(self):
+        logged = self.post_as(
+            "key-a",
+            "/experiments/log",
+            {"eid": "run-1", "params": {"lr": 0.01}},
+        )
+        self.assertEqual(logged.code, 200)
+        self.gateway.full["ws-a"] = "out of storage"
+
+        response = self.post_as(
+            "key-a",
+            "/experiments/hparams",
+            {"eid": "main", "mode": "query", "query": "lr < 1"},
+        )
+
+        self.assertEqual(response.code, 402)
+        self.assertEqual(json.loads(response.body), {"error": "out of storage"})
+        self.assertEqual(windows(self.space("ws-a")), {})
+
+    def test_a_full_workspace_refuses_env_creation_via_env_post(self):
+        self.gateway.full["ws-a"] = "out of storage"
+
+        created = self.post_as("key-a", "/env/new-env", {"eid": "new-env"})
+        loaded = self.post_as("key-a", "/env/main", {"sid": "missing"})
+
+        self.assertEqual(created.code, 402)
+        self.assertEqual(json.loads(created.body), {"error": "out of storage"})
+        self.assertNotIn("new-env", self.space("ws-a").state)
+        self.assertEqual(loaded.code, 200)
+
+    def test_a_full_workspace_refuses_tag_writes_but_allows_reads(self):
+        self.gateway.full["ws-a"] = "out of storage"
+
+        read = self.post_as(
+            "key-a", "/experiments/tags", {"action": "get", "eid": "main"}
+        )
+        write = self.post_as(
+            "key-a",
+            "/experiments/tags",
+            {"action": "set", "eid": "main", "tags": {"a": "1"}},
+        )
+
+        self.assertEqual(read.code, 200)
+        self.assertEqual(write.code, 402)
+        self.assertEqual(json.loads(write.body), {"error": "out of storage"})
+        self.assertNotIn("experiment", self.space("ws-a").state["main"])
+
+    def test_a_full_workspace_refuses_win_data_writes_but_allows_reads(self):
+        self.space("ws-a").state["main"] = {
+            "jsons": {"w": {"type": "text", "content": "before"}},
+            "reload": {},
+        }
+        self.gateway.full["ws-a"] = "out of storage"
+
+        read = self.post_as("key-a", "/win_data", {"eid": "main", "win": "w"})
+        write = self.post_as(
+            "key-a",
+            "/win_data",
+            {
+                "eid": "main",
+                "win": "w",
+                "data": json.dumps({"type": "text", "content": "after"}),
+            },
+        )
+
+        self.assertEqual(read.code, 200)
+        self.assertEqual(write.code, 402)
+        self.assertEqual(json.loads(write.body), {"error": "out of storage"})
+        self.assertEqual(
+            self.space("ws-a").state["main"]["jsons"]["w"]["content"], "before"
+        )
+
     def test_a_full_workspace_can_still_be_read_and_cleared(self):
         self.space("ws-a").state["old"] = {"jsons": {"w": {}}, "reload": {}}
         self.gateway.full["ws-a"] = "out of storage"
@@ -587,3 +659,151 @@ def test_a_full_workspace_refuses_a_socket_layout_save(
         json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
     ]
     assert told == ([] if kept else ["out of storage"])
+
+
+def test_a_full_workspace_refuses_socket_save_all(
+    gated_app, inline_executor, monkeypatch
+):
+    from visdom.server.handlers import socket_handlers
+
+    calls = []
+    monkeypatch.setattr(
+        socket_handlers,
+        "fire_and_forget_save_all",
+        lambda handler: calls.append(handler),
+    )
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(sub.on_message(json.dumps({"cmd": "save_all"})))
+
+    told = [
+        json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
+    ]
+    assert told == ["out of storage"]
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        {"cmd": "undo", "eid": "main"},
+        {"cmd": "layout_item_update", "eid": "main", "win": "w", "data": {"x": 1}},
+        {
+            "cmd": "update_plot_layout",
+            "eid": "main",
+            "win": "p",
+            "data": {"title": "new"},
+        },
+        {"cmd": "update_comment", "eid": "main", "win": "w", "data": "note"},
+        {
+            "cmd": "table_edit",
+            "eid": "main",
+            "win": "t",
+            "op": "add_row",
+            "data": {"values": ["v2"]},
+        },
+        {
+            "cmd": "table_edit",
+            "eid": "main",
+            "win": "t",
+            "op": "add_col",
+            "data": {"name": "c2", "default": "x"},
+        },
+        {
+            "cmd": "table_edit",
+            "eid": "main",
+            "win": "t",
+            "op": "edit_cell",
+            "data": {"row": 0, "col": 0, "value": "changed"},
+        },
+        {
+            "cmd": "table_edit",
+            "eid": "main",
+            "win": "t",
+            "op": "edit_header",
+            "data": {"col": 0, "value": "H"},
+        },
+    ],
+)
+def test_a_full_workspace_refuses_socket_data_writes(gated_app, inline_executor, msg):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {
+        "jsons": {
+            "w": {"type": "text", "content": "hi", "comment": "orig"},
+            "p": {"type": "plot", "content": {"data": [], "layout": {"title": "old"}}},
+            "t": {
+                "type": "table",
+                "editable": True,
+                "content": {"headers": ["c1"], "rows": [["v1"]]},
+            },
+        },
+        "reload": {},
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(sub.on_message(json.dumps(msg)))
+
+    told = [
+        json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
+    ]
+    assert told == ["out of storage"]
+    assert space.state["main"]["reload"] == {}
+    assert space.state["main"]["jsons"]["w"]["comment"] == "orig"
+    assert space.state["main"]["jsons"]["p"]["content"]["layout"]["title"] == "old"
+    assert space.state["main"]["jsons"]["t"]["content"] == {
+        "headers": ["c1"],
+        "rows": [["v1"]],
+    }
+
+
+@pytest.mark.parametrize(
+    "op,data", [("delete_row", {"row": 0}), ("delete_col", {"col": 0})]
+)
+def test_a_full_workspace_still_allows_table_deletes(
+    gated_app, inline_executor, op, data
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {
+        "jsons": {
+            "t": {
+                "type": "table",
+                "editable": True,
+                "content": {"headers": ["c1", "c2"], "rows": [["a", "b"]]},
+            },
+        },
+        "reload": {},
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {"cmd": "table_edit", "eid": "main", "win": "t", "op": op, "data": data}
+            )
+        )
+    )
+
+    told = [
+        json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
+    ]
+    assert told == []
+    content = space.state["main"]["jsons"]["t"]["content"]
+    if op == "delete_row":
+        assert content["rows"] == []
+    else:
+        assert content["headers"] == ["c2"]

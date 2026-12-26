@@ -97,6 +97,15 @@ class TestRetention(unittest.TestCase):
 
         self.assertEqual(answer["envs"], [eid])
 
+    def test_an_unescaped_filename_does_not_remove_another_env(self):
+        self.write_env("january ", days_old=30)
+        self.write_env("january", days_old=1)
+
+        answer = self.app.retire_workspace(self.workspace, 7, dry_run=False)
+
+        self.assertEqual(answer["envs"], [])
+        self.assertEqual(self.files(), ["january .json", "january.json"])
+
     def test_an_env_with_unsaved_writes_is_kept(self):
         path = self.write_env("january", days_old=30)
         space = self.app.workspace_env_manager.space(self.workspace)
