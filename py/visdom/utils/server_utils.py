@@ -1011,8 +1011,34 @@ def scene_update_is_noop(content, scene):
     )
 
 
+def _merge_layout_options(layout, updates):
+    """Ignore None-only dicts; an explicit empty dict resets that layout object."""
+    for name, value in updates.items():
+        if value is None:
+            continue
+        if isinstance(value, dict) and value:
+            nested_layout = layout.get(name)
+            if not isinstance(nested_layout, dict):
+                nested_layout = {}
+            if (
+                name.rstrip("0123456789") in _SCENE_AXES
+                and value.get("dtick") is not None
+            ):
+                # Stored custom ticks or tick mode would override the new step.
+                for setting in ("tickvals", "ticktext", "tickmode", "nticks"):
+                    nested_layout.pop(setting, None)
+            _merge_layout_options(nested_layout, value)
+            if nested_layout:
+                layout[name] = nested_layout
+        else:
+            layout[name] = value
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
+
+    Options-only updates merge nested layout fields. Content updates replace
+    top-level layout values and use the existing 3D scene merge.
 
     Does not touch ``p["version"]``. That counter sequences the incremental
     ``window_update`` broadcast, and only some updates reach this helper --
@@ -1024,10 +1050,19 @@ def update_window(p, args):
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
     layout_update = args.get("layout", {})
     if has_layout:
+        options_only = (
+            not args.get("data") and not args.get("delete") and args.get("name") is None
+        )
         for layout_name, layout_val in layout_update.items():
             if layout_val is None:
                 continue
-            if layout_name == "scene":
+            if options_only:
+                if layout_name == "scene" and (
+                    not isinstance(layout_val, dict) or _scene_of(content) is None
+                ):
+                    continue
+                _merge_layout_options(content["layout"], {layout_name: layout_val})
+            elif layout_name == "scene":
                 _merge_scene(content, layout_val)
             else:
                 content["layout"][layout_name] = layout_val

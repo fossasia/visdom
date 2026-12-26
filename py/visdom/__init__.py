@@ -479,6 +479,22 @@ def _scrub_dict(d):
     return d
 
 
+def _scrub_layout_update(layout):
+    """Drop unset fields without turning them into explicit empty-dict resets."""
+    if not isinstance(layout, dict):
+        return layout
+    result = {}
+    for name, value in layout.items():
+        if value is None:
+            continue
+        cleaned = _scrub_layout_update(value)
+        # A supplied {} resets an object; a dict emptied by scrubbing is omitted.
+        if isinstance(value, dict) and value and not cleaned:
+            continue
+        result[name] = cleaned
+    return result
+
+
 TICK_FIELD_SUFFIXES = (
     "type",
     "label",
@@ -560,7 +576,7 @@ def _axisformat3d(xyz, opts):
         }
 
 
-def _opts2layout(opts, is3d=False):
+def _opts2layout(opts, is3d=False, *, partial=False):
     tight = opts.get("tight_layout", False)
     layout = {
         "showlegend": opts.get("showlegend", opts.get("legend") is not None),
@@ -572,6 +588,24 @@ def _opts2layout(opts, is3d=False):
             "b": opts.get("marginbottom", 0 if (is3d or tight) else 60),
         },
     }
+
+    if partial:
+        # Creation defaults must not overwrite options omitted from an update.
+        if "legend" not in opts and "showlegend" not in opts:
+            del layout["showlegend"]
+        if "tight_layout" not in opts:
+            layout["margin"] = {
+                side: opts[option]
+                for side, option in (
+                    ("l", "marginleft"),
+                    ("r", "marginright"),
+                    ("t", "margintop"),
+                    ("b", "marginbottom"),
+                )
+                if option in opts
+            }
+            if not layout["margin"]:
+                del layout["margin"]
 
     if is3d:
         layout["scene"] = {
@@ -592,7 +626,19 @@ def _opts2layout(opts, is3d=False):
     if layout_opts is not None:
         if "plotly" in layout_opts:
             layout.update(layout_opts["plotly"])
-    return _scrub_dict(_normalize_title_strings(layout))
+    layout = _normalize_title_strings(layout)
+    if not partial:
+        return _scrub_dict(layout)
+
+    layout = _scrub_layout_update(layout)
+    if not is3d and opts.get("tight_layout") is not None:
+        for axis in ("xaxis", "yaxis"):
+            axis_options = layout.get(axis)
+            if axis_options is None:
+                layout[axis] = {"automargin": bool(tight)}
+            elif isinstance(axis_options, dict) and axis_options:
+                axis_options.setdefault("automargin", bool(tight))
+    return layout
 
 
 def _normalize_labels(Y, max_label=None):
@@ -3949,14 +3995,18 @@ class Visdom(object):
     def update_window_opts(self, win, opts, env=None):
         """
         This function allows pushing new options to an existing plot window
-        without updating the content
+        without updating the content. Options not supplied or set to None
+        are preserved. An empty dict in layoutopts["plotly"] explicitly resets
+        that layout object. Upgrade the Python client and server together to obtain
+        this behavior; older peers may retain the previous layout resets.
         """
-        layout = _opts2layout(opts)
+        opts = {key: value for key, value in opts.items() if value is not None}
+        layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D
         # window's scene and ignores them on a 2D one.
         # ``layoutopts`` can take the scene out with a ``None``.
-        scene = _opts2layout(opts, is3d=True).get("scene")
+        scene = _opts2layout(opts, is3d=True, partial=True).get("scene")
         if scene:
             layout["scene"] = scene
         data_to_send = {

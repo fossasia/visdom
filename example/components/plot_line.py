@@ -223,6 +223,11 @@ def plot_line_maxsize(viz, env, args):
         opts=dict(
             width=300,
             height=300,
+            # Keep the demo's styling explicit for base/PR visual comparisons.
+            marginleft=30,
+            marginright=30,
+            marginbottom=80,
+            margintop=30,
         ),
         env=env,
     )
