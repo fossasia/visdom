@@ -21,7 +21,13 @@ import os
 
 import pytest
 
-from visdom.utils.server_utils import LazyEnvData, env_is_valid, snapshot_env
+from visdom.utils.server_utils import (
+    LazyEnvData,
+    compare_envs,
+    env_is_valid,
+    load_env,
+    snapshot_env,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -116,3 +122,25 @@ def test_an_invalid_file_is_left_as_it_is_on_disk(store, env_path):
     assert snapshot_env(lazy) is None  # a save skips it
     with open(path) as fn:
         assert json.load(fn) == payload
+
+
+@pytest.mark.parametrize("name, payload", INVALID, ids=INVALID_IDS)
+def test_loading_an_invalid_env_is_a_value_error(name, payload, store, fake_socket):
+    with pytest.raises(ValueError, match="broken"):
+        load_env({"broken": payload}, "broken", fake_socket, store)
+    assert fake_socket.sent == []
+
+
+def test_loading_an_env_that_does_not_exist_is_not_an_error(store, fake_socket):
+    load_env({}, "ghost", fake_socket, store)
+
+    assert [m.get("command") for m in fake_socket.sent] == ["layout", "undo_state"]
+
+
+@pytest.mark.parametrize("name, payload", INVALID, ids=INVALID_IDS)
+def test_comparing_an_invalid_env_is_a_value_error(name, payload, store, fake_socket):
+    state = {"main": {"jsons": {}, "reload": {}}, "broken": payload}
+
+    with pytest.raises(ValueError, match="broken"):
+        compare_envs(state, ["main", "broken"], fake_socket, store)
+    assert fake_socket.sent == []

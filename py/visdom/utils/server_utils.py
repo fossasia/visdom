@@ -1221,6 +1221,10 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 state[eid] = env
                 envs[eid] = env
 
+    for eid, env in envs.items():
+        if not env_is_valid(env):
+            raise ValueError("environment {!r} is not a valid environment".format(eid))
+
     valid_eids = [eid for eid in eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
@@ -1513,6 +1517,10 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
         if loaded:
             env = loaded
             state[eid] = env
+
+    # ``{}`` is an env with nothing to load, not a malformed one.
+    if not env_is_valid(env) and env != {}:
+        raise ValueError("environment {!r} is not a valid environment".format(eid))
 
     if "reload" in env:
         socket.write_message(
