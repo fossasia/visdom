@@ -3475,7 +3475,9 @@ class Visdom(object):
         finite = np.isfinite(heatmap)
         h_min = np.min(heatmap, where=finite, initial=np.inf)
         h_max = np.max(heatmap, where=finite, initial=-np.inf)
-        if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0):
+        # Avoid stretching rounding noise across the entire colormap.
+        eps = np.finfo(np.float32).eps
+        if np.isfinite(h_min) and (h_min < -eps or h_max > 1.0 + eps):
             if h_max > h_min:
                 with np.errstate(over="ignore"):
                     span = h_max - h_min
@@ -3490,6 +3492,7 @@ class Visdom(object):
                 heatmap = np.where(finite, 0.0, heatmap)
         heatmap = heatmap.astype(np.float32, copy=False)
         heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
+        np.clip(heatmap, 0.0, 1.0, out=heatmap)
 
         colormap = opts.get("colormap", "jet")
         try:

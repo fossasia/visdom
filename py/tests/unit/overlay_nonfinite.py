@@ -14,6 +14,8 @@ from PIL import Image
 
 pytestmark = pytest.mark.unit
 
+EPS = np.finfo(np.float32).eps
+
 
 def _extreme_overlay(dtype):
     limit = np.finfo(dtype).max
@@ -29,6 +31,10 @@ def _extreme_overlay(dtype):
         ([2.0, 2.0, np.nan, np.inf, -np.inf], [0.0, 0.0, 0.0, 1.0, 0.0]),
         ([0.2, 0.8, np.nan, np.inf, -np.inf], [0.2, 0.8, 0.0, 1.0, 0.0]),
         ([np.nan, np.inf, -np.inf], [0.0, 1.0, 0.0]),
+        (np.array([1.0, 1.0 + 2**-52, 1.0 + 2**-51]), [1.0, 1.0, 1.0]),
+        ([-EPS, 0.0, EPS, np.inf], [0.0, 0.0, EPS, 1.0]),
+        ([1.0, 1.0 + EPS], [1.0, 1.0]),
+        ([1.0, 1.0 + 2 * EPS], [0.0, 1.0]),
         (np.array([1e8, 1e8 + 1, 1e8 + 2]), [0.0, 0.5, 1.0]),
         (_extreme_overlay(np.float32), [0.0, 0.5, 1.0, 0.0, 1.0, 0.0]),
         (_extreme_overlay(np.float64), [0.0, 0.5, 1.0, 0.0, 1.0, 0.0]),
