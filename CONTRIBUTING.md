@@ -171,15 +171,19 @@ After each push, review the new diff and update the same comment.
 
 Use Python 3.12 or 3.13 for the pinned Black 23.1.0 hook. Python 3.14
 removed `ast.Str`, which this version of Black uses. From the repository
-root, run the following with a fresh `.venv` (substitute `python3.13` if needed).
+root, start with a fresh `.venv`. For Python 3.13, use `python3.13` or `py -3.13`.
+
+In Windows Command Prompt, replace the first line below with
+`py -3.12 -m venv .venv && .venv\Scripts\activate.bat`, then run the second line.
 
 ```sh
 python3.12 -m venv .venv && . .venv/bin/activate &&
 python -m pip install pre-commit && pre-commit install
 ```
 
-If pre-commit cached the hook under Python 3.14, run `pre-commit clean`
-once with the new environment active. The next run rebuilds the hooks.
+Clearing the shared cache makes other repositories download and rebuild
+their hooks on the next run. If pre-commit cached the hook under Python 3.14,
+run `pre-commit clean` once with the new environment active.
 
 
 ## Python Tests
