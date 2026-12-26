@@ -31,3 +31,15 @@
 - [ ] My code follows the code style of this project.
 - [ ] My change requires a change to the documentation.
 - [ ] I have updated the documentation accordingly.
+
+## AI coding tool use
+
+Did you use an AI coding tool to prepare this PR? Select one.
+
+- [ ] Yes
+- [ ] No
+
+<!-- If yes, replace the placeholders with the tools you used. Include the model
+     version when known. Omit unknown details and their connecting words.
+     Keep this line above bot summaries. If no, delete the line. -->
+`Created with <Model> in <Harness/IDE>, run from <Environment>.`
