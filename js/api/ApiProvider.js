@@ -195,6 +195,9 @@ const ApiProvider = ({ children }) => {
       case 'undo_state':
         apiHandlers.current.onUndoState(cmd);
         break;
+      case 'table_edit_conflict':
+        apiHandlers.current.onTableEditConflict(cmd);
+        break;
       case 'notification':
         showToast(cmd.data.message, cmd.data.type, {
           duration: cmd.data.duration,
@@ -384,16 +387,17 @@ const ApiProvider = ({ children }) => {
     });
   };
 
-  const sendTableEdit = (envID, win, op, data) => {
+  const sendTableEdit = (envID, win, op, data, version) => {
     if (win === null || sessionInfo.readonly) {
-      return;
+      return false;
     }
-    sendSocketMessage({
+    return sendSocketMessage({
       cmd: 'table_edit',
       eid: envID,
       win: win,
       op: op,
       data: data,
+      version: version,
     });
   };
 

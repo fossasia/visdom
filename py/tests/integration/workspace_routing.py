@@ -597,6 +597,7 @@ def test_a_full_workspace_refuses_socket_save_all(
             "eid": "main",
             "win": "t",
             "op": "add_row",
+            "version": 1,
             "data": {"values": ["v2"]},
         },
         {
@@ -604,6 +605,7 @@ def test_a_full_workspace_refuses_socket_save_all(
             "eid": "main",
             "win": "t",
             "op": "add_col",
+            "version": 1,
             "data": {"name": "c2", "default": "x"},
         },
         {
@@ -611,6 +613,7 @@ def test_a_full_workspace_refuses_socket_save_all(
             "eid": "main",
             "win": "t",
             "op": "edit_cell",
+            "version": 1,
             "data": {"row": 0, "col": 0, "value": "changed"},
         },
         {
@@ -618,6 +621,7 @@ def test_a_full_workspace_refuses_socket_save_all(
             "eid": "main",
             "win": "t",
             "op": "edit_header",
+            "version": 1,
             "data": {"col": 0, "value": "H"},
         },
     ],
@@ -685,7 +689,14 @@ def test_a_full_workspace_still_allows_table_deletes(
     asyncio.run(
         sub.on_message(
             json.dumps(
-                {"cmd": "table_edit", "eid": "main", "win": "t", "op": op, "data": data}
+                {
+                    "cmd": "table_edit",
+                    "eid": "main",
+                    "win": "t",
+                    "op": op,
+                    "version": 1,
+                    "data": data,
+                }
             )
         )
     )

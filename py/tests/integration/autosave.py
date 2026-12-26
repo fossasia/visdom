@@ -679,6 +679,7 @@ class TestSocketCommandsMarkTheirWrites(unittest.TestCase):
             eid="main",
             win="win_0",
             op="edit_cell",
+            version=1,
             data={"row": 0, "col": 1, "value": "changed"},
         )
 
