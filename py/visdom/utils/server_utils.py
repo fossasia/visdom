@@ -247,14 +247,17 @@ class LoginThrottle:
     def record_failure(self, address, now=None):
         """Count a failed login, locking the address out at the threshold.
 
-        Failures that arrive while the address is already locked out are
+        Failures that arrive while the address is still locked out are
         dropped: the wait was fixed when it started, and re-arming it on
         the very attempts it exists to refuse would make it a moving
-        target.
+        target. One that only lands after the wait has run out counts
+        instead as the first failure of a fresh window -- ``refused_for``
+        clears the spent lockout on the way past, so no attempt rides
+        through on an entry that has already expired.
         """
         if now is None:
             now = self.clock()
-        if address in self._locked_until:
+        if self.refused_for(address, now) is not None:
             return
         count = self._failures.get(address, (0, now))[0] + 1
         if count >= self.max_failures:
@@ -279,6 +282,15 @@ class LoginThrottle:
         ``-use_forwarded_client_ip`` letting a client name a different
         address on every attempt, from being flooded with one count per
         invented address.
+
+        The cap covers both maps together, and it is spent on failure
+        tallies before it is spent on live lockouts: a tally is only a
+        number, while a lockout is still holding a door shut. When the
+        overflow is nothing but lockouts, the ones nearest to running
+        out give way, so admitting a new address never clears a lockout
+        with most of its wait still owed. Pruning lands the maps back
+        at the cap, so its cost is paid once per address past it rather
+        than on every failure for as long as it is exceeded.
         """
         stale = now - self.lockout_seconds
         self._failures = {
@@ -291,9 +303,29 @@ class LoginThrottle:
             for address, until in self._locked_until.items()
             if now < until
         }
-        if len(self._failures) > MAX_TRACKED_ADDRESSES:
+        if len(self._failures) + len(self._locked_until) <= MAX_TRACKED_ADDRESSES:
+            return
+        # Failure tallies give way first, oldest counts ahead of newer
+        # ones, and only as many of them as the lockouts leave room for.
+        tally_room = max(MAX_TRACKED_ADDRESSES - len(self._locked_until), 0)
+        if tally_room:
             newest = sorted(self._failures.items(), key=lambda item: item[1][1])
-            self._failures = dict(newest[-MAX_TRACKED_ADDRESSES:])
+            self._failures = dict(newest[-tally_room:])
+        else:
+            self._failures = {}
+        # Whatever is still over the cap has to come out of the lockouts,
+        # and the one soonest to expire is the least protection still on
+        # the table -- an active lockout with most of its wait left never
+        # gives way to a mere new arrival.
+        overflow = (
+            len(self._failures) + len(self._locked_until) - MAX_TRACKED_ADDRESSES
+        )
+        if overflow > 0:
+            self._locked_until = dict(
+                sorted(self._locked_until.items(), key=lambda item: item[1])[
+                    overflow:
+                ]
+            )
 
 
 class AccessTrackingDict(dict):
