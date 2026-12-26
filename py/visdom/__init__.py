@@ -5704,15 +5704,19 @@ class Visdom(object):
     def pie(self, X, win=None, env=None, opts=None):
         """
         This function draws a pie chart based on the `N` tensor `X`.
+        Slice values must be finite and non-negative.
 
         The following `opts` are supported:
 
         - `opts.legend`: `list` containing legend names, one per slice
         """
 
-        X = np.atleast_1d(np.squeeze(X))
+        X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
-        assert np.all(np.greater_equal(X, 0)), "X cannot contain negative values"
+        if not np.all(np.greater_equal(X, 0)):
+            raise AssertionError("X cannot contain negative values")
+        if np.any(X == np.inf):
+            raise AssertionError("X must contain finite values")
 
         opts = {} if opts is None else opts
         _title2str(opts)

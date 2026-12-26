@@ -1430,7 +1430,7 @@ The following plot-specific `opts` are currently supported:
 
 #### vis.pie
 This function draws a pie chart based on the `N` tensor `X`. The values in
-`X` must be non-negative and define the size of each slice.
+`X` must be finite and non-negative and define the size of each slice.
 
 The following plot-specific `opts` are currently supported:
 
