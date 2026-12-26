@@ -206,6 +206,13 @@ def _refusal_reason(body):
 SESSION_IDLE_TIMEOUT = 600
 SESSION_IDLE_CHECK_INTERVAL = 60
 
+# (connect, read) for the login, so a server that never answers can't hang Visdom().
+# Per-read inactivity timeout; DNS lookup isn't covered.
+LOGIN_TIMEOUT = (20, 20)
+# Seconds reading the login answer may take, for a server that keeps sending
+# bytes and never finishes. The read timeout above restarts on every byte.
+LOGIN_DEADLINE = 60
+
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
 
 
@@ -227,6 +234,23 @@ class _KeySession(requests.Session):
             for name in KEY_HEADERS:
                 prepared_request.headers.pop(name, None)
         super().rebuild_auth(prepared_request, response)
+
+
+def _post_within_deadline(sess, url, **kwargs):
+    """POST and read the whole answer, giving up once LOGIN_DEADLINE has passed."""
+    deadline = time.monotonic() + LOGIN_DEADLINE
+    response = sess.post(url, stream=True, **kwargs)
+    try:
+        # A byte at a time: a larger read would wait for a slow server to fill it.
+        for _ in response.iter_content(1):
+            if time.monotonic() > deadline:
+                raise requests.exceptions.Timeout(
+                    "The login did not finish within %s seconds" % LOGIN_DEADLINE
+                )
+    except BaseException:
+        response.close()
+        raise
+    return response
 
 
 def isstr(s):
@@ -1701,6 +1725,9 @@ class Visdom(object):
                     self._session.close()
                 except Exception:
                     pass
+                # Drop the closed session, so a failed login below does not
+                # leave it in place to be returned by the next call.
+                self._session = None
             self._pid = current_pid
             logger.warning("Setting up a new session...")
             sess = _KeySession()
@@ -1715,12 +1742,20 @@ class Visdom(object):
                     {"X-API-KEY": self.api_key, "X-Visdom-Workspace": self.workspace}
                 )
             if self.username:
-                resp = sess.post(
-                    "%s:%s%s" % (self.server, self.port, self.base_url),
-                    json=dict(username=self.username, password=self.password),
-                )
-                if resp.status_code != requests.codes.ok:
-                    raise RuntimeError("Authentication failed")
+                # Close the new session if the login fails or times out, so a
+                # failed attempt does not leave its connection pool open.
+                try:
+                    resp = _post_within_deadline(
+                        sess,
+                        "%s:%s%s" % (self.server, self.port, self.base_url),
+                        json=dict(username=self.username, password=self.password),
+                        timeout=LOGIN_TIMEOUT,
+                    )
+                    if resp.status_code != requests.codes.ok:
+                        raise RuntimeError("Authentication failed")
+                except BaseException:
+                    sess.close()
+                    raise
                 logger.info("Authentication succeeded")
             self._session = sess
             return sess
