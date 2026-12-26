@@ -4954,7 +4954,19 @@ class Visdom(object):
             y_true = np.asarray(y_true).ravel()
             y_pred = np.asarray(y_pred).ravel()
             if labels is None:
-                labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
+                if (
+                    y_true.dtype.kind in "iu"
+                    and y_pred.dtype.kind in "iu"
+                    and np.result_type(y_true, y_pred).kind == "f"
+                ):
+                    # Mixed signed and unsigned integers can be promoted to
+                    # float64, which cannot distinguish every 64-bit label.
+                    labels = sorted(
+                        set(np.unique(y_true).tolist())
+                        | set(np.unique(y_pred).tolist())
+                    )
+                else:
+                    labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
         else:
             cm = np.asarray(cm)
             if cm.ndim != 2 or cm.shape[0] != cm.shape[1]:

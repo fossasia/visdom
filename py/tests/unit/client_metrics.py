@@ -846,6 +846,30 @@ def test_confusion_matrix_sends_a_heatmap_with_string_tick_labels(capture_send):
     assert trace["z"] == [[1, 0], [1, 1]]
 
 
+@pytest.mark.parametrize(
+    "true_dtype,pred_dtype", [(np.int64, np.uint64), (np.uint64, np.int64)]
+)
+def test_confusion_matrix_preserves_large_mixed_integer_labels(
+    capture_send, true_dtype, pred_dtype
+):
+    labels = [2**53, 2**53 + 1]
+    y_true = np.array(labels, dtype=true_dtype)
+    y_pred = np.array(labels, dtype=pred_dtype)
+    sent = capture_send(lambda v: v.confusion_matrix(y_true=y_true, y_pred=y_pred))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == trace["y"] == [str(label) for label in labels]
+    assert trace["z"] == [[1, 0], [0, 1]]
+
+
+def test_confusion_matrix_preserves_signed_and_unsigned_extreme_labels(capture_send):
+    y_true = np.array([-1, 2**63 - 1], dtype=np.int64)
+    y_pred = np.array([2**64 - 1, 2**63 - 1], dtype=np.uint64)
+    sent = capture_send(lambda v: v.confusion_matrix(y_true=y_true, y_pred=y_pred))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == trace["y"] == ["-1", str(2**63 - 1), str(2**64 - 1)]
+    assert trace["z"] == [[0, 0, 1], [0, 1, 0], [0, 0, 0]]
+
+
 def test_confusion_matrix_defaults(capture_send):
     """Title, axis labels and colormap all have defaults."""
     sent = capture_send(lambda v: v.confusion_matrix(y_true=[0, 1], y_pred=[0, 1]))
