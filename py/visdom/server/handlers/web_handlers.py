@@ -23,8 +23,8 @@ import math
 import os
 import uuid
 from collections import OrderedDict
-
 from collections.abc import Mapping, Sequence
+from urllib.parse import quote, urlsplit
 
 import tornado.escape
 from visdom.utils.shared_utils import (
@@ -1228,11 +1228,51 @@ class ForkEnvHandler(BaseHandler):
 
 
 class EnvHandler(BaseHandler):
+    def initialize(self, server_state):
+        super().initialize(server_state)
+        self.base_url = self.server_state.base_url
+
     @check_auth
     def get(self, eid):
+        original_eid = eid
         eid = escape_eid(eid)
         if eid not in self.state:
-            raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
+            raise tornado.web.HTTPError(
+                404, reason=f"Environment '{eid}' not found"
+            )
+
+        if original_eid != eid and eid not in {".", ".."}:
+            if self.workspace_slug in {".", ".."}:
+                raise tornado.web.HTTPError(
+                    400, reason="Invalid workspace redirect"
+                )
+
+            workspace_prefix = (
+                f"/vis/w/{quote(self.workspace_slug, safe='')}"
+                if self.workspace_slug
+                else ""
+            )
+            target_path = (
+                f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
+            )
+            target = target_path
+            if self.request.query:
+                target = f"{target}?{self.request.query}"
+
+            parsed_target = urlsplit(target)
+            if (
+                parsed_target.scheme
+                or parsed_target.netloc
+                or not parsed_target.path.startswith("/")
+                or parsed_target.path.startswith("//")
+                or "\\" in parsed_target.path
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason="Invalid environment redirect"
+                )
+            self.redirect(target)
+            return
+
         self.render(
             "index.html",
             wrap_socket=self.wrap_socket,

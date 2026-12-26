@@ -150,6 +150,42 @@ class TestPagesCarryTheWorkspace(WorkspaceRoutingCase):
                 self.assertEqual(response.code, 200)
                 self.assertIn(b'"slug": "alpha"', response.body)
 
+    def test_sanitized_env_redirect_keeps_the_workspace_prefix(self):
+        self.write(
+            {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"},
+            eid="a/b",
+        )
+        headers = {
+            "X-Visdom-Workspace": "alpha",
+            "Cookie": "session_token=browser",
+        }
+        response = self.fetch(
+            "/env/a%2Fb?view=1",
+            headers=headers,
+            follow_redirects=False,
+        )
+
+        self.assertEqual(response.code, 302)
+        self.assertEqual(response.headers["Location"], "/vis/w/alpha/env/a_b?view=1")
+        self.assertEqual(self.fetch("/env/a_b?view=1", headers=headers).code, 200)
+
+    def test_sanitized_env_redirect_rejects_dot_segment_workspace_slug(self):
+        self.write(
+            {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"},
+            eid="a/b",
+        )
+        response = self.fetch(
+            "/env/a%2Fb",
+            headers={
+                "X-Visdom-Workspace": "..",
+                "Cookie": "session_token=browser",
+            },
+            follow_redirects=False,
+        )
+
+        self.assertEqual(response.code, 400)
+        self.assertNotIn("Location", response.headers)
+
     def test_pages_without_a_workspace_leave_the_badge_out(self):
         for path in ["/", "/env/main", "/compare/main+main"]:
             with self.subTest(path=path):

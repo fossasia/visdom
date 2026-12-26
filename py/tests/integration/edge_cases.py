@@ -18,6 +18,7 @@ markup-bearing content, and the pages that render straight from state.
 import logging
 import os
 import unittest
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -42,6 +43,35 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
         self._assert_escaped_to("a/b", "a_b")
         self.assertEqual(self.fetch("/env/a%2Fb").code, 200)
 
+    def test_env_page_redirect_encodes_id_and_preserves_query(self):
+        self.create_text_window(eid="a/b?c", content="escaped")
+        response = self.fetch(
+            "/env/a%2Fb%3Fc?view=1",
+            follow_redirects=False,
+        )
+        self.assertEqual(response.code, 302)
+        self.assertEqual(response.headers["Location"], "/env/a_b%3Fc?view=1")
+
+    def test_env_redirect_cannot_become_an_external_url(self):
+        self.create_text_window(eid="https://evil.example", content="escaped")
+        response = self.fetch(
+            "/env/https%3A%2F%2Fevil.example?next=//evil.example",
+            follow_redirects=False,
+        )
+
+        self.assertEqual(response.code, 302)
+        location = urlsplit(response.headers["Location"])
+        self.assertEqual(location.scheme, "")
+        self.assertEqual(location.netloc, "")
+        self.assertEqual(location.path, "/env/https%3A__evil.example")
+        self.assertEqual(location.query, "next=//evil.example")
+
+    def test_env_page_does_not_redirect_dot_segment_ids(self):
+        self.create_text_window(eid=" .. ", content="dot segment")
+        response = self.fetch("/env/%20..", follow_redirects=False)
+        self.assertEqual(response.code, 200)
+        self.assertNotIn("Location", response.headers)
+
     def test_backslash_becomes_underscore(self):
         self._assert_escaped_to("a\\b", "a_b")
 
@@ -58,6 +88,42 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
         files = os.listdir(self.env_path)
         hashed = [f for f in files if f.startswith("hash_") and f.endswith(".json")]
         self.assertTrue(hashed, files)
+
+
+class TestRootBaseURL(VisdomHTTPTestCase):
+    app_kwargs = {"base_url": "/"}
+
+    def test_env_redirect_uses_a_single_leading_slash(self):
+        self.create_text_window(eid="a/b", content="root base URL")
+
+        response = self.fetch("/env/a%2Fb", follow_redirects=False)
+
+        self.assertEqual(response.code, 302)
+        self.assertEqual(response.headers["Location"], "/env/a_b")
+        self.assertEqual(self.fetch(response.headers["Location"]).code, 200)
+
+
+class TestTrailingSlashBaseURL(VisdomHTTPTestCase):
+    app_kwargs = {"base_url": "/prefix/"}
+
+    def test_env_redirect_keeps_the_normalized_base_url_prefix(self):
+        create_response = self.post_json(
+            "/prefix/events",
+            {
+                "data": [{"type": "text", "content": "prefixed"}],
+                "eid": "a/b",
+                "layout": {},
+            },
+        )
+        self.assertEqual(create_response.code, 200)
+
+        response = self.fetch(
+            "/prefix/env/a%2Fb?view=1",
+            follow_redirects=False,
+        )
+        self.assertEqual(response.code, 302)
+        self.assertEqual(response.headers["Location"], "/prefix/env/a_b?view=1")
+        self.assertEqual(self.fetch(response.headers["Location"]).code, 200)
 
 
 class TestErrorRoutes(VisdomHTTPTestCase):
