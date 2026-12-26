@@ -266,6 +266,49 @@ class TestCreateOnAppendLayout(VisdomHTTPTestCase):
         self.assertEqual(resp.code, 200, resp.body)
         self.assertEqual(self.layout_of(win), {"title": "original"})
 
+    def test_opts_create_names_the_created_pane(self):
+        self.update(
+            "named",
+            self.SCATTER,
+            append=True,
+            layout={},
+            layout_create={"title": {"text": "inner"}},
+            opts_create={"title": "t"},
+        )
+        self.assertEqual(self.get_win_data("named")["title"], "t")
+
+    def test_opts_title_wins_over_opts_create(self):
+        self.update(
+            "both",
+            self.SCATTER,
+            append=True,
+            layout={},
+            opts={"title": "opts"},
+            opts_create={"title": "default"},
+        )
+        self.assertEqual(self.get_win_data("both")["title"], "opts")
+
+    def test_opts_create_keys_never_change_an_existing_pane(self):
+        """A client also sends them in opts; for a window that's there they're dropped."""
+        win = self.create_window(self.SCATTER, opts={"title": "mine"})
+        resp = self.update(
+            win,
+            self.SCATTER,
+            append=True,
+            layout={},
+            opts={"title": "default", "width": 300},
+            opts_create={"title": "default"},
+        )
+        self.assertEqual(resp.code, 200, resp.body)
+        pane = self.get_win_data(win)
+        self.assertEqual(pane["title"], "mine")
+        self.assertEqual(pane["width"], 300)
+
+    def test_opts_create_must_be_an_object(self):
+        resp = self.update("bad", self.SCATTER, append=True, opts_create="t")
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(resp.reason, "opts_create must be an object")
+
     def test_a_non_object_layout_create_is_rejected(self):
         resp = self.append_scatter("made", layout={}, layout_create="title")
         self.assertEqual(resp.code, 400)
@@ -282,7 +325,7 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
     with the window genuinely absent and compare what gets created.
     """
 
-    def client(self, use_preflight_checks):
+    def client(self, use_preflight_checks, server_reads_opts_create=True):
         with (
             mock.patch.object(visdom.Visdom, "_handle_post", return_value=True),
             mock.patch.object(visdom.Visdom, "_start_session_reaper"),
@@ -298,6 +341,11 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         def post(url, data=None):
             endpoint = url.rsplit("/", 1)[1]
             vis.requests.append(endpoint)
+            if not server_reads_opts_create:
+                # What a server from before opts_create sees: it ignores the key.
+                body = json.loads(data)
+                body.pop("opts_create", None)
+                data = json.dumps(body)
             resp = self.fetch("/" + endpoint, method="POST", body=data)
             self.assertEqual(resp.code, 200, resp.body)
             return resp.body.decode()
@@ -324,6 +372,76 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
             for per_window in ("id", "contentID", "i"):
                 pane.pop(per_window, None)
         self.assertEqual(direct, probed)
+
+    def test_learning_curve_append_creates_the_same_pane(self):
+        probed, direct = self.created_by(
+            lambda vis, win: vis.learning_curve(
+                {"loss": [0.9]}, step=[1], win=win, update="append"
+            ),
+            "lc",
+        )
+        self.assertEqual(direct["title"], "Learning Curve")
+        layout = direct["content"]["layout"]
+        self.assertEqual(layout["title"], {"text": "Learning Curve"})
+        self.assertEqual(layout["yaxis"]["title"], {"text": "metric"})
+        self.assertSamePane(probed, direct)
+
+    def test_learning_curve_append_after_the_window_closed_creates_the_same_pane(
+        self,
+    ):
+        """The probe saw the window, then it closed: the append still names it."""
+        probed, _ = self.created_by(
+            lambda vis, win: vis.learning_curve(
+                {"loss": [0.9]}, step=[1], win=win, update="append"
+            ),
+            "lc_gone",
+        )
+        vis = self.client(True)
+        with mock.patch.object(vis, "win_exists", return_value=True):
+            vis.learning_curve(
+                {"loss": [0.9]}, step=[1], win="lc_gone_raced", update="append"
+            )
+        raced = self.get_win_data("lc_gone_raced")
+        self.assertEqual(raced["title"], "Learning Curve")
+        self.assertEqual(raced["content"]["layout"]["xaxis"]["title"], {"text": "step"})
+        self.assertSamePane(probed, raced)
+
+    def test_learning_curve_append_names_the_pane_on_a_server_without_opts_create(
+        self,
+    ):
+        vis = self.client(False, server_reads_opts_create=False)
+        vis.learning_curve({"loss": [0.9]}, step=[1], win="lc_old", update="append")
+        self.assertEqual(vis.requests, ["update"])
+        pane = self.get_win_data("lc_old")
+        self.assertEqual(pane["title"], "Learning Curve")
+        layout = pane["content"]["layout"]
+        self.assertEqual(layout["title"], {"text": "Learning Curve"})
+        self.assertEqual(layout["xaxis"]["title"], {"text": "step"})
+        self.assertEqual(layout["yaxis"]["title"], {"text": "metric"})
+
+    def test_learning_curve_append_without_preflight_keeps_the_pane_title(self):
+        vis = self.client(False)
+        vis.learning_curve(
+            {"loss": [0.9]}, step=[1], win="lc_mine", opts={"title": "Mine"}
+        )
+        vis.learning_curve({"loss": [0.5]}, step=[2], win="lc_mine", update="append")
+        pane = self.get_win_data("lc_mine")
+        self.assertEqual(pane["title"], "Mine")
+        self.assertEqual(pane["content"]["data"][0]["y"], [0.9, 0.5])
+
+    def test_learning_curve_append_with_a_plotly_title_creates_the_same_pane(self):
+        """The layout is titled by layoutopts, the pane by opts, either way."""
+        opts = {"layoutopts": {"plotly": {"title": {"text": "Inner plot"}}}}
+        probed, direct = self.created_by(
+            lambda vis, win: vis.learning_curve(
+                {"loss": [0.9]}, step=[1], win=win, update="append", opts=opts
+            ),
+            "lc_inner",
+        )
+        self.assertEqual(probed["title"], "Learning Curve")
+        self.assertEqual(direct["title"], "Learning Curve")
+        self.assertEqual(direct["content"]["layout"]["title"], {"text": "Inner plot"})
+        self.assertSamePane(probed, direct)
 
     def test_image_store_history_creates_an_image_history_pane(self):
         opts = dict(store_history=True, title="frames", caption="c0")
