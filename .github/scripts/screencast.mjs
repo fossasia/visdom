@@ -5,7 +5,6 @@ export const REMIND_MARKER = '<!-- screencast-reminder -->';
 export const HOLD_MARKER = '<!-- screencast-on-hold -->';
 const REQUEST_MARKER = '<!-- screencast-request -->';
 const REQUEST_TEXT = 'Before we can review this pull request, please add a **short screencast video**';
-const REQUEST_GRACE_MS = 10 * 60 * 1000;
 
 export function requestBody(author, holdHours) {
   const days = Math.round(holdHours / 24);
@@ -44,10 +43,7 @@ export function screencastCycle(events, label) {
 }
 
 export function nextAction(cycle, now, remindHours, holdHours) {
-  if (cycle.requestedAt === null) {
-    // Give the immediate label-triggered job time to post before recovering.
-    return now - cycle.labelledAt >= REQUEST_GRACE_MS ? 'request' : 'wait';
-  }
+  if (cycle.requestedAt === null) return 'request';
   const hours = (now - cycle.requestedAt) / 3_600_000;
   if (cycle.held) return 'wait';
   if (hours >= holdHours) return 'hold';

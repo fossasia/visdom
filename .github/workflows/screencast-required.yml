@@ -2,12 +2,12 @@
 #
 # How maintainers use it:
 #   1. Add the label "needs-screencast" to a pull request.
-#      The author is asked for a short video straight away (via Screencast required trigger).
+#      The next hourly check asks the author for a short video if needed.
 #   2. Nothing else. Every hour each open pull request with that label is checked:
 #      - If the author adds a video to the description or posts one after the
 #        label was added, the labels are removed and the pull request is back with
 #        the maintainers. An "on hold" label that a maintainer added is left alone.
-#      - If the initial request is missing after 10 minutes, send it now.
+#      - If the initial request is missing, send it now.
 #        Both deadlines below start when the bot actually asks for a video.
 #      - No video after REMIND_AFTER_HOURS: one reminder is posted.
 #      - No video after HOLD_AFTER_HOURS: the label "on hold" is added and the
@@ -27,9 +27,6 @@
 name: Screencast required
 
 on:
-  workflow_run:
-    workflows: ["Screencast required trigger"]
-    types: [completed]
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
@@ -39,16 +36,14 @@ on:
         type: boolean
         default: true
 
-# Serialize the immediate request and hourly recovery, even if the trigger is delayed.
+# Serialize scheduled and manual runs so they cannot post duplicate requests.
 concurrency:
   group: screencast-required-enforce
-  queue: max
 
 permissions:
   contents: read
   pull-requests: write
   issues: write
-  actions: read
 
 env:
   LABEL: needs-screencast
@@ -57,68 +52,7 @@ env:
   HOLD_AFTER_HOURS: "168"
 
 jobs:
-  request:
-    if: |
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion != 'skipped' &&
-      github.event.workflow_run.conclusion != 'cancelled'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-
-      - name: Download PR number artifact
-        uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: pr-number
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-          path: .pr
-
-      - name: Ask the author for a screencast
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const { resolveWorkflowRunPr } = await import(
-              `${process.env.GITHUB_WORKSPACE}/.github/scripts/workflow-run-pr.mjs`
-            );
-            const resolved = await resolveWorkflowRunPr({ github, context, core });
-            if (resolved.status === 'skipped') return;
-            if (resolved.status !== 'resolved') {
-              core.setFailed('Could not resolve pull request for workflow_run.');
-              return;
-            }
-
-            const pr = resolved.pr;
-            if (pr.state !== 'open' || !(pr.labels ?? []).some(l => l.name === process.env.LABEL)) {
-              core.info(`#${pr.number}: skipping (state=${pr.state}, missing ${process.env.LABEL} label).`);
-              return;
-            }
-
-            const { owner, repo } = context.repo;
-            const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
-              owner, repo, issue_number: pr.number, per_page: 100,
-            });
-            const { screencastCycle, requestBody } = await import(
-              `${process.env.GITHUB_WORKSPACE}/.github/scripts/screencast.mjs`
-            );
-            const cycle = screencastCycle(events, process.env.LABEL);
-            if (!cycle || cycle.requestedAt !== null) {
-              core.info(`#${pr.number}: no active label or already requested for this cycle.`);
-              return;
-            }
-
-            await github.rest.issues.createComment({
-              owner, repo, issue_number: pr.number,
-              body: requestBody(pr.user.login, Number(process.env.HOLD_AFTER_HOURS)),
-            });
-
   enforce:
-    if: github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -210,14 +144,14 @@ jobs:
 
                 const action = nextAction(cycle, now, REMIND_HOURS, HOLD_HOURS);
                 if (action === 'request') {
-                  await act(`#${n}: posting missing initial screencast request`, () =>
+                  await act(`#${n}: posting initial screencast request`, () =>
                     github.rest.issues.createComment({
                       owner, repo, issue_number: n, body: requestBody(author, HOLD_HOURS),
                     }));
                   continue;
                 }
                 if (action === 'wait') {
-                  core.info(`#${n}: waiting for ${cycle.requestedAt === null ? 'the initial request' : 'a video'}`);
+                  core.info(`#${n}: waiting for a video`);
                   continue;
                 }
 

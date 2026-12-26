@@ -16,10 +16,10 @@ const comment = (body, ms = 0, login = BOT) => ({
 const request = comment(requestBody('alice', 168));
 const action = (events, ms) => nextAction(screencastCycle(events, label), start + ms, 72, 168);
 
-test('hourly recovery waits ten minutes and skips a request already posted by the trigger', () => {
-  assert.equal(action([labelled], 10 * 60_000 - 1), 'wait');
-  assert.equal(action([labelled], 10 * 60_000), 'request');
-  assert.equal(action([labelled, request], 10 * 60_000), 'wait');
+test('the first hourly check requests a video once, even for a new label', () => {
+  assert.equal(action([labelled], 0), 'request');
+  assert.equal(action([labelled, request], 0), 'wait');
+  assert.equal(action([labelled, request], hour), 'wait');
 });
 
 test('an old label without a request gets a full seven days from the first request', () => {
