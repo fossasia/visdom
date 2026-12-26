@@ -88,6 +88,18 @@ def close_reason(message):
     return message.encode("utf-8")[:WS_REASON_BYTES].decode("utf-8", "ignore")
 
 
+def _decode_socket_message(message):
+    try:
+        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError):
+        logging.warning("ignoring malformed socket message")
+        return None
+    if not isinstance(msg, dict):
+        logging.warning("ignoring non-object socket message")
+        return None
+    return msg
+
+
 class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
     def __init__(self, *args, **kwargs):
         self.polling = False
@@ -152,7 +164,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         yields the loop to everyone else while the file is being written.
         """
         logging.info(f"from visdom client: {message}")
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
 
         cmd = msg.get("cmd")
         if self.readonly:
@@ -787,7 +801,9 @@ class VisSocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
             self.sources.pop(self.sid, None)
 
     async def on_message(self, message):
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
         cmd = msg.get("cmd")
 
         if cmd == "echo":
