@@ -83,6 +83,7 @@ from components.plot_special import (
     plot_special_boxplot,
     plot_special_quiver,
     plot_special_mesh,
+    plot_special_mesh_2d,
     plot_special_sunburst,
     plot_special_graph,
     plot_special_parallel_coordinates,
@@ -238,6 +239,7 @@ def run_demo(viz, env, args):
     plot_special_boxplot(viz, env, args)
     plot_special_quiver(viz, env, args)
     plot_special_mesh(viz, env, args)
+    plot_special_mesh_2d(viz, env, args)
     plot_special_sunburst(viz, env, args)
     plot_special_graph(viz, env, args)
     plot_special_parallel_coordinates(viz, env, args)
