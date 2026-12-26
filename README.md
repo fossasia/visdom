@@ -214,6 +214,18 @@ The following options can be provided to the server:
 Requires `-enable_login`.
 9. `-bind_local` : Flag to make the server accessible only from localhost.
 10. `-eager_data_loading` : By default visdom loads environments lazily upon user request. Setting this flag lets visdom pre-fetch all environments upon startup.
+11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
+12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
+
+The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
+
+- `VISDOM_INTERNAL_READ_KEYS`: keys that may read `/_activity` and `/_metrics`.
+- `VISDOM_INTERNAL_ADMIN_KEYS`: keys for endpoints that change or remove data.
+- `VISDOM_METRICS_TOKENS`: bearer tokens for `/_metrics`, for scrapers that cannot sign.
+
+Behind a proxy that spreads workspaces over several servers, set `VISDOM_PROXY_URL` and each server asks the proxy every `VISDOM_OWNERSHIP_INTERVAL` seconds (30) which server owns the workspaces it has viewers for, and closes the viewers of any that moved, so they reconnect to the new one.
+
+A signed request sends `X-Visdom-Timestamp` (Unix seconds) and `X-Visdom-Signature`, the hex HMAC-SHA256 of the method, the path with its query, the timestamp and the hex SHA-256 of the body, joined by newlines. A signature older or newer than 60 seconds is refused. With no key set, every signed request is refused, and `/_metrics` answers only a metrics token. `visdom.server.internal.signed_headers` builds the headers.
 
 When `-enable_login` flag is provided, the server asks user to input credentials using terminal prompt. Alternatively,
 you can setup `VISDOM_USE_ENV_CREDENTIALS` env variable, and then provide your username and password via
@@ -380,6 +392,7 @@ The following API is currently supported:
 - [`vis.contour`](#viscontour)  : contour plots
 - [`vis.roc_curve`](#visroc_curve)  : ROC curves
 - [`vis.pr_curve`](#vispr_curve)  : precision-recall curves
+- [`vis.calibration_curve`](#viscalibration_curve)  : calibration curves (reliability diagrams)
 - [`vis.quiver`](#visquiver)   : quiver plots
 - [`vis.mesh`](#vismesh)     : mesh plots
 - [`vis.sankey`](#vissankey)   : sankey (flow) diagrams
@@ -412,6 +425,8 @@ vis._send({'data': [trace], 'layout': layout, 'win': 'mywin'})
 - [`vis.save_plotly_figure`](#visplotlyplot): save a Plotly figure to an image file from code (no browser click)
 - [`vis.check_connection`](#vischeck_connection): check if the server is connected
 - [`vis.replay_log`](#visreplay_log): replay the actions from the provided log file
+- [`vis.restore_run`](#visrestore_run): replay a tracked run's plots from its recorded `.json`/`.events.jsonl` files
+- [`vis.show`](#visshow): embed the dashboard in a Jupyter or VS Code notebook cell
 
 ### Experiments
 Track experiment metadata (hyper-parameters, metrics, tags) alongside your plots, then search and compare runs across your server:
@@ -489,6 +504,9 @@ Tracking is opt-in: without `params`, `VisdomLogger` only ever calls `viz.line()
 - `env`: environment name (default: auto-generated from timestamp)
 - `log_every`: send every N calls per metric — use with per-batch logging on large datasets (default: `1`)
 - `params`: dict of hyperparameters; opts into experiment tracking (default: `None`, tracking off)
+- `is_main_process`: `True` or `False` to choose whether this process plots (default: `None`, only global rank 0 plots); any other type raises `TypeError`
+
+**Distributed training:** under `torchrun`, SLURM or `mp.spawn`, only global rank 0 plots and tracks; other ranks just validate their inputs, so one window is created per metric and nothing extra needs to be passed. The plotted value is whatever rank 0 logs, so to log a global average every rank must call `dist.all_reduce` and divide by `dist.get_world_size()` before `tracker.log()`. An `mp.spawn` worker has no rank to go by until `dist.init_process_group` has run, so create the logger after it or pass `is_main_process=(rank == 0)`. Pass `is_main_process=True` or `False` to pick the plotting process yourself, for example the last stage of a pipeline-parallel job, or when SLURM starts independent runs with `srun -n N`. Single-GPU and `nn.DataParallel` scripts run as one process and plot as before.
 
 Each unique name passed to `tracker.log()` gets its own window. The first call creates it; subsequent calls append. See `example/train_example.py` for a full working example.
 
@@ -554,6 +572,8 @@ See `example/train_lightning_example.py` for a full working example.
 **Note:** `train_score`, `train_rmse`, `train_mae` and the residual scatter are all measured on the data passed to `fit()`. They describe fit quality on the training set and are not held-out estimates — score your own test set for that.
 
 **Note:** panes are keyed on the estimator instance, so refitting the same estimator updates the panes it already owns instead of opening new ones. Two different estimator objects always get their own panes, even of the same class.
+
+**Note:** the per-fold fits made inside `GridSearchCV`/`RandomizedSearchCV` and inside the cross-validation helpers (`cross_val_score`, `cross_validate`, `cross_val_predict`, `learning_curve`, `validation_curve`, `permutation_test_score`) do not get panes of their own. The same goes for the fits a meta-estimator such as `VotingClassifier` makes of its sub-estimators, including when joblib's threading backend runs them on other threads.
 
 **Note:** one logger is active at a time. Calling `autolog()` again switches the active env **silently** — no warning is raised, and the previous env stops receiving updates.
 
@@ -622,6 +642,16 @@ booster = xgb.train(params, dtrain, evals=[(dtrain, "train"), (dval, "eval")], c
 
 Each eval metric gets its own window with one trace per data name (`train`/`eval`), and `best_iteration`/`best_score` are logged as a text pane once training finishes. See `example/train_xgboost_example.py` for a full working example.
 
+Points are plotted at the model's own boosting round, so training on from `xgb_model=` doesn't start again at round 0. Which window a run uses depends on the model it starts from:
+
+| The run starts from | Window |
+|---|---|
+| the model the curve ended with (or a saved copy of it) | the curve continues in its window |
+| any other `xgb_model=`, even one with as many rounds | new windows; the earlier run's are left alone |
+| no `xgb_model=` | `autolog()` opens new windows; a manually reused callback replaces its curve |
+
+Fits inside a search or cross-validation share one window, where the latest fit replaces the one before. A run that logs no evals plots nothing and changes no window.
+
 **Note:** one logger is active at a time. Calling `autolog()` again for a different env moves logging there and warns; the previous env keeps the windows it already has. Import `cross_validate` after `autolog()` — importing it first binds the original function, and every fold then opens its own window instead of sharing one per metric.
 
 ### TensorFlow / Keras
@@ -676,11 +706,13 @@ viz.search_experiments("status = finished")
 
 Hyper-parameters are recorded when training begins, each epoch's metrics as they are plotted, and the run is marked `finished` when `fit()` returns. Only epoch metrics are recorded — per-batch values from `log_every` stay visualization-only so a run's metric history keeps the granularity the search and compare views read it at.
 
-**Note:** a finished experiment rejects further writes, so an env records one tracked run. Give every run its own env, including a repeat run of the same script. Keras reports no exception to `on_train_end`, so a tracked run is always recorded as `finished`. Call `viz.finish_experiment(status="failed", env=...)` directly to record a run that did not.
+Each environment holds one tracked run. With the default client, create a new logger for each run and omit `env`. When tracking is enabled (even with `params={}`), the logger adds a UUID to the timestamp so runs started in the same second stay separate. If you name the environment yourself, choose a distinct name for each tracked run.
+
+Keras reports no exception to `on_train_end`, so a tracked run is always recorded as `finished`. Call `viz.finish_experiment(status="failed", env=...)` directly to record a run that did not.
 
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
-- `env`: environment name (default: `viz.env` if set, otherwise auto-generated from timestamp)
+- `env`: overrides the client environment. If omitted, the logger uses a non-default `viz.env` or generates a name when the client uses `main`.
 - `log_every`: also plot metrics at batch granularity, one send every N batches (default: `None`, disabled)
 - `params`: hyper-parameters to record, opting the run into experiment tracking (default: `None`, disabled)
 
@@ -779,8 +811,9 @@ refresh.
 
 Completed studies with two or three objectives also get a Pareto-front pane.
 Later trials refresh the panes in `optuna_quadratic` every `refresh_every`
-successful writes by the dashboard writer. The explicit final
-`update_dashboard()` includes any trials left since the last scheduled refresh.
+trials by the dashboard writer, including trials that failed to log. The
+explicit final `update_dashboard()` includes any trials left since the last
+scheduled refresh.
 Plotly is only needed for the Optuna visualization panes. Timeline bars preserve
 each trial's true duration, and a fixed-size marker at the true start time keeps
 even sub-pixel trials visible and hoverable without exaggerating their runtime.
@@ -800,6 +833,47 @@ records these values after the trial finishes rather than streaming them while
 the trial is running. Optuna does not support `trial.report()` or
 `trial.should_prune()` for multi-objective studies, so intermediate-value and
 pruning support applies only to single-objective studies.
+
+### System Monitor
+
+**Requirements:** `pip install psutil`
+
+`visdom.loggers.VisdomSystemMonitor` plots the CPU and RAM usage of the running script. A background thread samples the current process and its child processes (for example `DataLoader` workers) and appends the values to two line plots, `CPU usage (%)` and `RAM usage (MB)`. The x-axis is seconds since `start()`. The values come straight from the OS through psutil, so it works with any framework or none.
+
+```python
+import visdom
+from visdom.loggers import VisdomSystemMonitor
+
+viz = visdom.Visdom()
+
+with VisdomSystemMonitor(viz, env="my_run", interval=5):
+    train()
+```
+
+Or start and stop it yourself:
+
+```python
+monitor = VisdomSystemMonitor(viz, env="my_run").start()
+train()
+monitor.stop()
+```
+
+**Parameters:**
+- `viz`: a connected `visdom.Visdom()` instance
+- `env`: environment to plot in (default: the client's own env)
+- `interval`: seconds between samples (default: 5)
+- `is_main_process`: set `True` or `False` to choose which process is monitored; by default only global rank 0 of a distributed job is
+- `gpu`: set `False` to leave out the GPU plots (default: `True`)
+
+**Note:** if `nvidia-ml-py` (NVIDIA) or `amdsmi` (AMD) is installed and finds a GPU, up to two more plots, `GPU usage (%)` and `GPU memory (MB)` (windows `system_gpu_util`, `system_gpu_mem`), show one line per GPU that library can read. NVIDIA is tried first, and a metric a GPU cannot report is left out. These are whole-device numbers, not the share of this script. Without the library or a device nothing extra is plotted.
+
+**Note:** the windows have fixed ids (`system_cpu`, `system_ram`), so a second run in the same env replaces them instead of adding more.
+
+**Note:** CPU is the summed usage of the script and its children, divided by the number of cores the script may use. That is the size of its CPU affinity mask (a SLURM job pinned to 8 of 64 cores tops out at 100%), or all cores where the OS has no such mask, such as macOS. A container CPU quota is not taken into account. RAM is RSS summed per process, so memory shared between workers is counted once per worker.
+
+**Note:** sampling and sending run on a daemon thread, so a slow or unreachable server never stalls training. While the server keeps failing, the wait between samples doubles up to 16 times `interval`, and goes back to `interval` once a sample gets through. A warning is raised once. Without psutil, `start()` warns and the monitor does nothing.
+
+See `example/system_monitor_example.py` for a full working example.
 
 ## Details
 <img src="https://user-images.githubusercontent.com/19650074/198747904-7a8a580f-851a-45fb-8f45-94e54a910ee2.png"/>
@@ -822,6 +896,7 @@ img = img.permute(2, 0, 1)     # PyTorch
 The following `opts` are supported:
 
 - `jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
+- `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `caption`: Caption for the image
 - `store_history`: Keep all images stored to the same window and attach a slider to the bottom that will let you select the image to view. You must always provide this opt when sending new images to an image with history.
 
@@ -863,6 +938,7 @@ The following `opts` are supported:
 - `colormap`: matplotlib colormap name (`string`; default = `'jet'`). Falls back to a blue-red gradient if matplotlib is not installed.
 - `caption`: caption for the image pane
 - `jpgquality`: JPG quality (`number` 0-100). If set, the result is encoded as JPEG. Otherwise PNG.
+- `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `normalize`: normalize the image to `[0, 1]` before blending (`boolean`; default = `False`)
 
 > **Note** `heatmap` accepts any finite float range. Values outside `[0, 1]` are rescaled automatically via min-max normalization, so methods like SHAP or Integrated Gradients that return signed or unnormalized values work without any pre-processing. NaN maps to 0; infinite values are clamped to the `[0, 1]` boundary.
@@ -877,6 +953,7 @@ The following arguments and `opts` are supported:
 - `nrow`: Number of images in a row
 - `padding`: Padding around the image, equal padding around all 4 sides
 - `opts.jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
+- `opts.compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `opts.caption`: Caption for the image
 
 #### vis.text
@@ -916,19 +993,19 @@ This function renders structured data as a styled, static HTML
 table (read-only — use `vis.table` if you need an editable pane).
 
 Arguments:
-- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple` or 1-D
-  numpy array), a 2D numpy array, or a `list` of `dict`s (in which
-  case `headers` is derived from the first dict's keys unless
-  explicitly given). In case of an empty list, a table with only the
-  header row is rendered.
-- `headers`: a `list`/`tuple`/1D numpy array of column names.
-  Required unless `data` is a list of dicts.
+- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple`, 1-D
+  numpy array, or 1-D PyTorch tensor), a 2D numpy array or PyTorch
+  tensor, or a `list` of `dict`s (in which case `headers` is derived
+  from the first dict's keys unless explicitly given). In case of an
+  empty list, a table with only the header row is rendered.
+- `headers`: a `list`/`tuple`/1D numpy array/1D PyTorch tensor of
+  column names. Required unless `data` is a list of dicts.
 
 `vis.html_table` accepts the exact same `data`/`headers` input
-shapes as `vis.table` (including numpy arrays and lists of dicts),
-so the two functions are interchangeable in how you call them —
-only the rendered pane differs (editable native table vs. static
-HTML).
+shapes as `vis.table` (including numpy arrays, PyTorch tensors, and
+lists of dicts), so the two functions are interchangeable in how you
+call them — only the rendered pane differs (editable native table vs.
+static HTML).
 
 The following `opts` are supported:
 - `opts.title`: title for the window (`string`; optional)
@@ -948,14 +1025,15 @@ resized by dragging -- purely a client-side visual convenience, not
 persisted server-side.
 
 It takes as input `data`, either:
- - a 2D list of rows (lists, tuples or 1-D numpy arrays, e.g. `list(arr)`),
-   with `headers` required, or
+ - a 2D list of rows (lists, tuples, 1-D numpy arrays, or 1-D PyTorch
+   tensors, e.g. `list(arr)`), with `headers` required, or
  - a list of dicts, in which case `headers` is derived from the first
    dict's keys unless explicitly given (and can be used to reorder or
    select a subset of columns)
 
-`data`/`headers` may also be passed as numpy arrays (e.g. `df.values` /
-`df.columns.values`); they are converted to plain lists internally.
+`data`/`headers` may also be passed as numpy arrays or PyTorch tensors
+(e.g. `df.values` / `df.columns.values`); they are converted to plain
+lists internally.
 
 ```python
 vis.table(
@@ -988,20 +1066,21 @@ environment). If you've also registered an event handler via
    "value": "new value"}` for `"edit_cell"`)
 
 #### vis.audio
-This function plays audio. It takes as input the filename of the audio
-file or an `N` tensor containing the waveform (use an `Nx2` matrix for stereo
-audio). The function does not support any plot-specific `opts`.
+This function plays audio. It takes as input the filename or `pathlib.Path` of the audio
+file (`audiofile` accepts string or `os.PathLike`) or an `N` tensor containing the waveform (use an `Nx2` matrix for stereo
+audio). The `(channels, N)` layout that torchaudio and librosa return (`1xN` or
+`2xN`) is accepted too. The function does not support any plot-specific `opts`.
 
 The following `opts` are supported:
 
-- `opts.sample_frequency`: sample frequency (`integer` > 0; default = 44100)
+- `opts.sample_frequency`: sample frequency of a `tensor` (`integer` > 0, a whole-number float such as `16e3` is accepted; default = 44100). An `audiofile` plays at its own rate, so the value is passed through unchecked.
 
 Known issue: Visdom uses scipy to convert tensor inputs to wave files. Some
 versions of Chrome are known not to play these wave files (Firefox and Safari work fine).
 
 #### vis.video
-This function plays a video. It takes as input the filename of the video
-`videofile` or a `LxHxWxC`-sized
+This function plays a video. It takes as input the filename or `pathlib.Path` of the video
+`videofile` (`videofile` accepts string or `os.PathLike`) or a `LxHxWxC`-sized
 `tensor` containing all the frames of the video as input. The
 function does not support any plot-specific `opts`.
 
@@ -1015,8 +1094,8 @@ to support the Theano codec in an OGG container (Chrome supports this).
 
 #### vis.svg
 This function draws an SVG object. It takes as input a SVG string `svgstr` or
-the name of an SVG file `svgfile`. The function does not support any specific
-`opts`.
+the name or `pathlib.Path` of an SVG file `svgfile` (`os.PathLike` and `bytes`
+paths are accepted too). The function does not support any specific `opts`.
 
 #### vis.matplot
 This function draws a Matplotlib `plot`. The function supports
@@ -1034,7 +1113,7 @@ This function draws a Plotly `Figure` object. It does not explicitly take option
 
 > **Note** You must have the `plotly` Python package installed to use this function. It can typically be installed by running `pip install plotly`.
 
-**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. Both require the optional `kaleido` package: `pip install kaleido`.
+**Saving plots as images from code (without using the browser download button):** Pass `save_path` to save the figure to a file when plotting, e.g. `vis.plotlyplot(fig, save_path="plot.png")`. You can also save a figure without displaying it using `vis.save_plotly_figure(fig, "plot.png")`. `save_path` and the `filepath` argument accept `pathlib.Path`, `os.PathLike`, and `bytes` paths, not just strings. Both methods require the optional `kaleido` package: `pip install kaleido`.
 
 ```python
 import plotly.graph_objects as go
@@ -1090,7 +1169,7 @@ The following `opts` are supported:
 - `opts.markercolor`      : color per marker. (`torch.*Tensor`; default = `nil`)
 - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
 - `opts.legend`           : `table` containing legend names
-- `opts.textlabels`       : text label for each point (`list`: default = `None`)
+- `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
 - `opts.aspectmode`       : how the three axes of a 3D plot are scaled (`string`; default = `'auto'`). One of:
   - `auto`   : proportional to the data extents (like `data`), but Plotly switches to `cube` when one axis spans more than 4x the others -- so a plot with one dominant dimension silently renders distorted.
   - `data`   : always proportional to the data extents, so 1 unit looks the same on every axis -- use this for point clouds, SLAM maps, trajectories, or anything where shape must be preserved.
@@ -1099,6 +1178,7 @@ The following `opts` are supported:
 - `opts.aspectratio`      : per-axis scale for `manual` mode, a dict `{'x': .., 'y': .., 'z': ..}` (`dict`; default = `None`).
 - `opts.layoutopts`       : dict of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.traceopts`        : dict mapping trace names or indices to dicts of additional options that the graph backend accepts. For example `traceopts = {'plotly': {'myTrace': {'mode': 'markers'}}}`.
+- `opts.max_points`       : keep the newest N samples per trace (positive integer, default unlimited). Set it when creating a rolling plot, then append normally. Discarded samples are also removed from saved environments.
 - `opts.webgl`            : use WebGL for plotting (`boolean`; default = `false`). It is faster if a plot contains too many points. Use sparingly as browsers won't allow more than a couple of WebGL contexts on a single page.
 
 `opts.markercolor` is a Tensor with Integer values. The tensor can be of size `N` or `N x 3` or `K` or `K x 3`.
@@ -1127,6 +1207,7 @@ This function draws a line plot. It takes as input an `N` or `NxM` tensor
 to plot. It also takes an optional `X` tensor that specifies the
 corresponding x-axis values; `X` can be an `N` tensor (in which case all
 lines will share the same x-axis values) or have the same size as `Y`.
+An `N x 1` column vector is accepted wherever an `N` tensor is, for `X`, `Y` and `Z`.
 
 `update` can be used to efficiently update the data of an existing plot. Use 'append' to append data, 'replace' to use new data, or 'remove' to remove the trace specified by `name`. If updating a single trace, use `name` to specify the name of the trace to be updated. Update data that is all NaN is ignored (can be used for masking update).
 
@@ -1147,6 +1228,7 @@ The following `opts` are supported:
 - `opts.aspectratio` : per-axis scale `{'x': .., 'y': .., 'z': ..}` for `manual` mode (`dict`; default = `None`).
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.traceopts`   : `dict` mapping trace names or indices to `dict`s of additional options that plot.ly accepts for a trace.
+- `opts.max_points`       : keep the newest N samples per trace (positive integer, default unlimited). Set it when creating a rolling plot, then append normally. Discarded samples are also removed from saved environments.
 - `opts.webgl`       : use WebGL for plotting (`boolean`; default = `false`). It is faster if a plot contains too many points. Use sparingly as browsers won't allow more than a couple of WebGL contexts on a single page.
 
 #### vis.roc_curve
@@ -1182,6 +1264,34 @@ The following `opts` are supported:
 - `opts.layoutopts` : additional backend layout options (`dict`)
 
 
+#### vis.calibration_curve
+This function draws a calibration curve (reliability diagram) for binary
+classification from labels `y_true` and predicted probabilities `y_prob`.
+
+`y_true` and `y_prob` are 1-D, or `(n, 1)` columns, and the labels are
+numbers or strings. The probabilities are grouped into `n_bins` bins (default
+`10`, up to 1,000,000), and each bin's mean predicted probability is plotted against the fraction of positives
+in it, next to a dashed "perfectly calibrated" diagonal. `strategy` is
+`uniform` (equal-width bins, the default) or `quantile` (bins with about the
+same number of samples); empty bins are skipped. The binning is the same as
+`sklearn.calibration.calibration_curve`. Hovering a point shows how many
+samples are in its bin, and the title shows the expected calibration error
+(ECE). `pos_label` is the positive class (default 1, as in `roc_curve`);
+`None` infers it as sklearn does, for {0, 1} or {-1, 1} labels. It must be a
+value of the same kind as the labels, and one of them when both classes are
+present. If no sample is positive, a warning says so.
+
+```python
+vis.calibration_curve(y_true, y_prob, n_bins=10, strategy="uniform")
+```
+
+The following `opts` are supported:
+- `opts.title`      : plot title (`string`; default includes ECE)
+- `opts.legend`     : two legend labels for curve and diagonal (`list`)
+- `opts.xlabel`     : x-axis label (`string`; default = `Mean predicted probability`)
+- `opts.ylabel`     : y-axis label (`string`; default = `Fraction of positives`)
+- `opts.layoutopts` : additional backend layout options (`dict`)
+
 #### vis.learning_curve
 This function draws named machine-learning metrics as line plots. It accepts a mapping from metric names to scalar values or equal-length 1D series and forwards to [`vis.line`](#visline).
 
@@ -1204,6 +1314,8 @@ vis.learning_curve(
 )
 ```
 
+
+For custom labels, use a metric-name mapping such as `opts={"legend": {"train_loss": "Training loss", "val_loss": "Validation loss"}}`. Pass the same mapping on updates and removals: metric order can change, and a subset of metrics can be updated without shifting labels. Missing mapping keys keep their metric names. Labels must be unique strings, and a fallback metric name cannot reuse an explicitly mapped label, even across separate calls. List/tuple legends remain positional when creating a plot. Updates and removals with list/tuple legends target metric names, as before, and warn when the list differs from the supplied metric names. Use the mapping form to update or remove traces whose display labels differ from their metric names.
 
 #### vis.stem
 This function draws a stem plot. It takes as input an `N` or `NxM` tensor
@@ -1229,8 +1341,8 @@ The following `opts` are supported:
 - `opts.colormap`   : colormap (`string`; default = `'Viridis'`)
 - `opts.xmin`       : clip minimum value (`number`; default = `X:min()`)
 - `opts.xmax`       : clip maximum value (`number`; default = `X:max()`)
-- `opts.columnnames`: `table` containing x-axis labels
-- `opts.rownames`   : `table` containing y-axis labels
+- `opts.columnnames`: `list` or `ndarray` containing x-axis labels
+- `opts.rownames`   : `list` or `ndarray` containing y-axis labels
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.nancolor`   : color for plotting `NaN`s. If this is `None`, `NaN`s will be plotted as transparent. (`string`; default = `None`)
 
@@ -1270,7 +1382,7 @@ that contains the corresponding x-axis values.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.rownames`: `table` containing x-axis labels
+- `opts.rownames`: `list` or `ndarray` containing x-axis labels
 - `opts.stacked`    : stack multiple columns in `X`
 - `opts.legend`     : `table` containing legend labels
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
@@ -1282,14 +1394,16 @@ histogram.
 
 The following plot-specific `opts` are currently supported:
 
-- `opts.numbins`: number of bins (`number`; default = 30)
+- `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
+  sample, up to 30 bins. Empty input defaults to one bin.
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 
 #### vis.histogram2d
 This function draws a 2D histogram (density map) of paired data. It takes as
 input two `N` tensors `X` and `Y` of equal length that hold the coordinates of
 `N` points; the points are binned into a 2D grid and each cell is colored by
-the number of points that fall in it.
+the number of points that fall in it. If either coordinate is masked in a
+NumPy array, the pair is omitted.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1312,6 +1426,7 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
+Masked entries in a NumPy masked array are excluded from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1353,9 +1468,12 @@ that specifies the value at each location in the contour plot.
 The following `opts` are supported:
 
 - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
-- `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
-- `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
+- `opts.xmin`    : clip minimum value (`number`; default = automatic color domain)
+- `opts.xmax`    : clip maximum value (`number`; default = automatic color domain)
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
+
+When either color limit is supplied, the missing limit defaults to the corresponding
+minimum or maximum of `X`. Without explicit limits, Plotly chooses the color domain.
 
 #### vis.quiver
 This function draws a quiver plot in which the direction and length of the
@@ -1372,7 +1490,8 @@ The following `opts` are supported:
 #### vis.mesh
 This function draws a mesh plot from a set of vertices defined in an
 `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or
-`Mx3` matrix `Y`.
+`Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two vertices;
+without `Y`, the vertices outline one filled polygon.
 
 The following `opts` are supported:
 
@@ -1395,12 +1514,12 @@ by their index alone.
 
 The following `opts` are supported:
 
-- `opts.labels`     : list of node labels (alternative to the `labels` arg)
+- `opts.labels`     : list/array of node labels (alternative to the `labels` arg)
 - `opts.pad`        : node padding in px (`number`; default = 15)
 - `opts.thickness`  : node thickness in px (`number`; default = 20)
 - `opts.orientation`: `'h'` (default) or `'v'`
-- `opts.nodecolor`  : node color(s) (`string` or list of strings)
-- `opts.linkcolor`  : link color(s) (`string` or list of strings)
+- `opts.nodecolor`  : node color(s) (`string` or list/array of strings)
+- `opts.linkcolor`  : link color(s) (`string` or list/array of strings)
 - `opts.layoutopts` : `dict` of any additional options that the graph backend accepts for a layout.
 
 #### vis.dual_axis_lines
@@ -1429,6 +1548,7 @@ The following `opts` are supported:
 - `opts.bottom` :  Set the bottom margin of the plot
 - `opts.right` :  Set the right margin of the plot
 - `opts.left` :  Set the left margin of the plot
+- `opts.xtype` :  Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`). Inferred automatically when `X` contains datetime (`'date'`) or string/categorical (`'category'`) values.
 
 This is the image of the output:
 <p align="center"><img align="center" src="https://user-images.githubusercontent.com/19650074/198822367-666cc42e-4354-4a7a-8dd3-d8ff143f885d.gif" width="400" /></p>
@@ -1529,7 +1649,7 @@ Optional arguments:
 
 #### vis.get_env_list
 
-This function returns a list of all of the environments on the server at the time of calling. It takes no arguments.
+This function returns a list of all of the environments on the server at the time of calling. It takes no arguments. Returns `None` if the request fails or returns an invalid reply (unless `raise_exceptions=True`).
 
 
 #### vis.get_window_data
@@ -1578,6 +1698,73 @@ This function takes the contents of a visdom log and replays them to the current
 Arguments:
 - `log_filename`: log file to replay the contents of.
 
+#### vis.restore_run
+
+Replays a run's plots from the files a `visdom.tracking.RunTracker(..., record_data=True)` run wrote (`RunTracker.track(vis)` wraps a client so its chart calls auto-log to the run): reconstructs every chart the run plotted, in the order it plotted them, into a target environment. `record_data=True` is what makes a run replayable at all — without it, a run's files describe what happened but don't keep the exact data needed to redraw it.
+
+```python
+from visdom import Visdom
+vis = Visdom(server="http://localhost", port=8097)
+result = vis.restore_run(
+    "visdom_runs/mnist_baseline_20261020-123155_a4828e4c.json",
+    env="mnist_replay",
+)
+print(result)
+```
+
+By default every recorded update is sent back-to-back, as fast as the server accepts them, which for a run with many epochs can make the dashboard jump straight to its final state instead of filling in step by step. Pass `delay` (seconds) to instead wait that long between each replayed update, so the dashboard fills in the way the original run did. The server paces this with `asyncio.sleep` on its own event loop rather than blocking it, so other clients' requests are still served normally while a replay with `delay` is running.
+
+Arguments:
+- `json_path`: path to the run's `<run_id>.json` metadata file; its sibling `<run_id>.events.jsonl` (the run's full timeline) must be alongside it.
+- `env`: environment to replay into. Defaults to the env the run's own calls were originally sent to.
+- `delay`: seconds to wait between replayed updates. Defaults to `None` (no delay, replay as fast as possible).
+
+Returns a dict: `run_id`, `name`, `status`, `eid` (the env replayed into), `total` (calls recorded), `replayed` (successfully resent), `failed`, and `errors` (one message per failed call, if any). Raises `visdom.tracking.restore.RunRestoreError` if the run has no replayable data recorded, and `ValueError` up front for an invalid `delay`.
+
+Also available as `POST /restore_run` (body: `{"path": ..., "eid": ..., "delay": ...}`, `path` resolved under the `VISDOM_TRACKING_DIR` environment variable, defaulting to `visdom_runs`), so a run can be replayed directly into a running server without a Python client in between. Refused (`403`) in `-readonly` mode, and subject to the same per-workspace storage limits as any other write.
+
+#### vis.show
+
+Embeds the dashboard in a notebook cell, so the plots show up next to the code
+that drew them instead of in a separate browser tab. Works in Jupyter, VS Code
+and any other notebook frontend, and needs no extra dependency: notebooks
+render any object that has a `_repr_html_`, and this adds one rather than
+importing IPython.
+
+```python
+from visdom import Visdom
+vis = Visdom(env="run-7")
+vis.line(Y=losses, win="loss")
+
+vis              # renders the dashboard for env 'run-7' in the cell
+vis.show()       # the same thing, explicitly
+vis.show(env="baseline", height=400)
+```
+
+Arguments:
+- `env`: environment to open. Defaults to the client's own env, as elsewhere in the API. The embedded dashboard keeps its environment selector, so this is the starting point rather than a restriction.
+- `height`: iframe height. A number is pixels (default `600`) and has to be finite and positive — `nan` and `inf` are refused rather than formatted into a `nanpx` length; a string is a CSS length, e.g. `"40vh"`. Both are applied as CSS — the HTML `height` attribute is a legacy length that would read `40vh` as 40 pixels — so a dimension has to be a length and nothing else.
+- `width`: iframe width. Defaults to `"100%"`, the full width of the cell.
+
+Returns an object that renders as the iframe in a notebook and prints as the
+plain dashboard URL anywhere else, so it is also a quick way to get a link to
+the right environment from a script. An offline client (`offline=True`) has no
+server to embed and says so instead.
+
+The URL is built from the client's own `server`, `port` and `base_url`, so it
+has to be an address the **browser** can reach — which is not always the
+address the client uses:
+
+- **Kernel and browser on the same machine** (the usual local case): nothing to do.
+- **Remote kernel** (a GPU box, a cluster node, or a hosted notebook such as Colab or Kaggle): the browser cannot reach the kernel's `localhost`, so the frame stays blank. Forward the port (`ssh -L 8097:localhost:8097 <host>`), or put the server behind a reverse proxy, and point the client at that address — the embed follows the client.
+- **JupyterLab over HTTPS**: the browser blocks a plain-HTTP frame to another port. Serve visdom from the notebook's own origin, for example with [`jupyter-server-proxy`](https://jupyter-server-proxy.readthedocs.io/), and construct the client for that address — `Visdom(server="https://lab.example.com", port=443, base_url="/proxy/8097")`. Pointing only `base_url` at the proxy prefix does not help: the URL would still name the visdom port.
+
+Two more limits: a server started with `-enable_login` serves its login form
+inside the frame, and a workspace-scoped client (`api_key=`/`workspace=`) gets
+the server's default view, because a browser frame cannot send the
+`X-Visdom-Workspace` header that selects a workspace — `show()` warns when that
+is the case.
+
 ### Experiments
 
 Attach experiment metadata — hyper-parameters, metric observations and tags — to an environment, then search and compare runs across your server. Metadata is stored under the environment's `experiment` key and persisted through the server's data store, so a server started without a persistence path (`env_path=None`) has nothing to store, search or compare. Each function returns the server's reply decoded as a dict.
@@ -1614,11 +1801,12 @@ Arguments:
 
 #### vis.search_experiments
 
-This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
+This function searches the experiments logged on the server, across all environments. The `query` uses a small readable syntax — comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`, `contains`) over param, metric and tag names, combined with `AND`/`OR` and parentheses. A name is matched bare (`acc`) or namespaced (`metric.acc`, `param.lr`, `tag.owner`) when ambiguous; metrics compare on their latest value. Quote a name that is not a plain identifier, such as one with a space or a slash. Queries are evaluated in Python, never `eval`'d, so a hostile query is a parse error rather than code execution.
 
 ```python
 vis.search_experiments("lr < 0.01 AND acc > 0.9")
 vis.search_experiments("status = finished AND (dataset contains mnist)")
+vis.search_experiments('"Train Loss" < 0.5 AND "metric.val/loss" < 0.6')
 ```
 
 Arguments:

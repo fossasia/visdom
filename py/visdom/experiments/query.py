@@ -26,7 +26,8 @@ The grammar (lowest-to-highest precedence)::
     or_expr     := and_expr ( OR and_expr )*
     and_expr    := term ( AND term )*
     term        := "(" expr ")" | comparison
-    comparison  := IDENT OP value
+    comparison  := field OP value
+    field       := IDENT | STRING
     OP          := "<" | "<=" | ">" | ">=" | "=" | "==" | "!=" | "contains"
     value       := NUMBER | STRING | BOOL | BAREWORD
 
@@ -34,10 +35,15 @@ The grammar (lowest-to-highest precedence)::
 (unquoted) parse as booleans. Anything else on the value side is a string —
 quote it (``"..."`` or ``'...'``) if it contains spaces or a reserved word.
 
+A field name is quoted the same way when it is not a plain identifier, so a
+metric logged as ``Train Loss`` or ``val/loss`` is reached with
+``"Train Loss" < 0.5`` or, namespaced, ``"metric.val/loss" < 0.5``. The quotes
+go around the whole name, namespace included.
+
 Those keywords are reserved on the field-name side too, so a param, metric or
 tag named exactly ``and``, ``or`` or ``contains`` cannot be written bare:
 ``contains = 7`` reads as an operator where a field name should be and is
-rejected. Query it through its namespaced key instead — ``param.and``,
+rejected. Quote it, or query it through its namespaced key — ``param.and``,
 ``metric.contains``, ``tag.or`` — which is never mistaken for a keyword. Only
 a whole token is reserved, so ordinary names like ``and_steps`` or
 ``containsX`` need nothing special.
@@ -51,8 +57,9 @@ caller reports them like any other malformed query rather than crashing.
 
 The public surface is deliberately tiny: :func:`parse_query` (text → AST),
 the :class:`Query` convenience wrapper, :func:`build_record` (Experiment →
-queryable dict) with the :class:`ExperimentLike` shape it accepts, and
-:class:`QueryParseError`.
+queryable dict) with the :class:`ExperimentLike` shape it accepts,
+:func:`latest_metric_values` (the one value per metric key that record holds),
+and :class:`QueryParseError`.
 """
 
 from __future__ import annotations
@@ -76,6 +83,7 @@ __all__ = [
     "Query",
     "build_record",
     "ExperimentLike",
+    "latest_metric_values",
     "MAX_QUERY_LENGTH",
     "MAX_QUERY_DEPTH",
     "Node",
@@ -301,10 +309,21 @@ class _Parser:
         return self._parse_comparison()
 
     def _parse_comparison(self) -> Node:
-        key_token = self._expect("IDENT", what="a field name")
+        key = self._parse_field()
         op_token = self._expect("OP", what="a comparison operator")
         value = self._parse_value()
-        return Comparison(key_token.value, op_token.value, value)
+        return Comparison(key, op_token.value, value)
+
+    def _parse_field(self) -> str:
+        """Read a field name: bare, or quoted when it is not an identifier.
+
+        Nothing restricts what a param, metric or tag may be called, so a name
+        such as ``Train Loss`` or ``val/loss`` can only be spelled quoted.
+        """
+        token = self._peek()
+        if token is not None and token.kind == "STRING":
+            return self._advance().value
+        return self._expect("IDENT", what="a field name").value
 
     def _parse_value(self) -> Any:
         token = self._peek()
@@ -526,6 +545,12 @@ class ExperimentLike(Protocol):
     without inheriting from or knowing about it, and :mod:`query` needs no import
     of :mod:`~visdom.experiments.models`. Anything experiment-shaped — including
     a test fake — is accepted.
+
+    An implementation may additionally answer ``latest_metric_values()`` with
+    ``{key: latest value}``, which :func:`latest_metric_values` prefers over
+    walking :attr:`metrics`. It is deliberately not a member here: every member
+    of a protocol is required of every implementation, and this one is an
+    optimisation an experiment is free not to offer.
     """
 
     env_id: str
@@ -546,6 +571,27 @@ class ExperimentLike(Protocol):
     @property
     def tags(self) -> Sequence[_KeyValueLike]:
         ...
+
+
+def latest_metric_values(experiment: ExperimentLike) -> dict:
+    """Return ``{key: latest value}`` across ``experiment``'s metric series.
+
+    Metrics are a time series, but every reader of one — a query record, a
+    comparison, a hyper-parameter pane — wants a single value per key, and it
+    is the newest. An experiment that keeps its observations in their stored
+    form can answer that without building an object per observation, so it is
+    asked first; one that only exposes :attr:`metrics` is answered by the walk
+    back over the series this module has always done. The shortcut stays an
+    optimisation that way, rather than becoming part of the shape
+    :class:`ExperimentLike` requires.
+    """
+    answer = getattr(experiment, "latest_metric_values", None)
+    if answer is not None:
+        return answer()
+    latest: dict[str, Any] = {}
+    for metric in reversed(experiment.metrics):
+        latest.setdefault(metric.key, metric.value)
+    return latest
 
 
 def build_record(experiment: ExperimentLike) -> dict:
@@ -573,10 +619,7 @@ def build_record(experiment: ExperimentLike) -> dict:
     for param in experiment.params:
         record.setdefault(param.key, param.value)
         record["param." + param.key] = param.value
-    latest_metrics: dict[str, Any] = {}
-    for metric in reversed(experiment.metrics):
-        latest_metrics.setdefault(metric.key, metric.value)
-    for key, value in latest_metrics.items():
+    for key, value in latest_metric_values(experiment).items():
         record.setdefault(key, value)
         record["metric." + key] = value
     for tag in experiment.tags:

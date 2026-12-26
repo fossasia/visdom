@@ -15,17 +15,21 @@ in the previous server.py class.
 """
 
 import contextlib
-import copy
 import functools
 import hashlib
+import hmac
 import html
 import json
 import logging
 import os
 import errno
+import secrets
+import time
 from collections import OrderedDict
 
+import tornado.escape
 import tornado.ioloop
+import tornado.web
 
 MAX_ENV_NAME_LEN = 25
 from collections.abc import Mapping, Sequence
@@ -38,6 +42,7 @@ from visdom.server.defaults import (
 )
 from visdom.utils.shared_utils import (
     warn_once,
+    copy_json_data,
     get_rand_id,
     get_new_window_id,
     NanSafeEncoder,
@@ -139,6 +144,33 @@ def set_cookie(value=None):
         cookie_file.write(cookie_secret)
 
 
+def session_token(cookie_secret, user_credential):
+    """The login cookie's value for the current credential.
+
+    PBKDF2 of the client hash, so it survives restarts but not a password
+    change. Without ``client_hash`` a random seed is used instead.
+    """
+    username = user_credential["username"]
+    seed = user_credential.get("client_hash") or secrets.token_hex(32)
+    salt = "{0}\0{1}".format(cookie_secret, username).encode("utf-8")
+    key = hashlib.pbkdf2_hmac("sha256", seed.encode("utf-8"), salt, 100000)
+    return "{0}:{1}".format(username, key.hex())
+
+
+def current_session_user(handler):
+    """The login cookie, if it matches the current credential's token."""
+    app = getattr(handler, "application", None)
+    if not app or not app.settings.get("cookie_secret"):
+        return None
+    token = getattr(app, "session_token", None)
+    cookie = handler.get_secure_cookie("user_password")
+    if token is None or cookie is None:
+        return None
+    if not hmac.compare_digest(cookie, token.encode("utf-8")):
+        return None
+    return cookie
+
+
 def hash_password(password, salt=None):
     """Hash password using PBKDF2-HMAC-SHA256 with a random salt."""
     if salt is None:
@@ -166,18 +198,87 @@ def hash_password_off_loop(password, salt):
 # ------- File management helpers ----- #
 
 
+class AccessTrackingDict(dict):
+    """The server's ``state`` mapping, remembering when each env was last used.
+
+    Idle eviction has to tell an env nobody asks for from one that is merely
+    not being written to, and a plain-dict env cannot say when it was read.
+    Lookups and assignments through ``state[eid]`` / ``state.get(eid)`` stamp
+    ``accessed``; iteration and ``items()`` do not, so a sweep does not keep
+    what it is looking at alive. Building one from an existing mapping stamps
+    nothing: an env nobody has touched since startup has no entry.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.accessed = {}
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        self.accessed[key] = time.monotonic()
+        return value
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return default
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.accessed[key] = time.monotonic()
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    # A removed env takes its stamp with it, so ``accessed`` never outgrows the
+    # envs actually held -- whether or not idle eviction is turned on.
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self.accessed.pop(key, None)
+
+    def pop(self, key, *default):
+        self.accessed.pop(key, None)
+        return super().pop(key, *default)
+
+    def popitem(self):
+        key, value = super().popitem()
+        self.accessed.pop(key, None)
+        return key, value
+
+    def clear(self):
+        super().clear()
+        self.accessed.clear()
+
+
 class LazyEnvData(Mapping):
     def __init__(self, store, eid):
         self._store = store
         self._eid = eid
         self._raw_dict = None
+        self.last_access = time.monotonic()
 
     @property
     def is_loaded(self):
         """Whether this environment has been materialized in memory."""
         return self._raw_dict is not None
 
+    @property
+    def resident_data(self):
+        """Peek at materialized data for maintenance without recording a user read."""
+        return self._raw_dict
+
+    def unload(self):
+        """Drop the in-memory copy; the next access reads it from disk again.
+
+        Only safe once the on-disk copy is current -- the caller (see
+        ``ServerState.evict_idle_envs``) checks that.
+        """
+        self._raw_dict = None
+
     def lazy_load_data(self):
+        self.last_access = time.monotonic()
         if self._raw_dict is not None:
             return
         self.prime(self._store.load_env(self._eid))
@@ -189,6 +290,7 @@ class LazyEnvData(Mapping):
         """
         if self._raw_dict is not None:
             return
+        self.last_access = time.monotonic()
 
         try:
             raw = dict(env_data)
@@ -227,12 +329,20 @@ class LazyEnvData(Mapping):
 def snapshot_env(env):
     """Deep-copy one env so a worker thread can serialize it safely.
 
+    The copy is taken here, on the loop, because that is the only place the env
+    is not being written to -- so it is paid every ``save_interval`` or every
+    ``save_threshold`` updates, per environment, for the whole env however
+    little of it changed. ``copy_json_data`` is what keeps that affordable:
+    an env is JSON by construction, and copying it as JSON rather than as
+    arbitrary Python objects is several times less work for an identical
+    result (see :func:`~visdom.utils.shared_utils.copy_json_data`).
+
     Returns ``None`` for a lazy env that was never read: its on-disk copy is
     already current, so there is nothing to write.
     """
     if isinstance(env, LazyEnvData) and not env.is_loaded:
         return None
-    return copy.deepcopy(dict(env))
+    return copy_json_data(dict(env))
 
 
 def snapshot_envs(state, eids):
@@ -258,12 +368,86 @@ def run_on_storage_executor(handler, func, *args):
     )
 
 
+@contextlib.contextmanager
+def hold_envs(handler, eids):
+    """Keep ``eids`` resident for the body of the ``with``.
+
+    Idle eviction skips a held env. For a request that names several envs and
+    yields between reading them: without it, the sweep can drop an env it has
+    already prepared, and the read that follows loads it from disk on the loop.
+    """
+    held = getattr(handler, "held_envs", None)
+    eids = list(eids)
+    if held is None:
+        yield
+        return
+    for eid in eids:
+        held[eid] += 1
+    try:
+        yield
+    finally:
+        for eid in eids:
+            if held.get(eid, 0) > 1:
+                held[eid] -= 1
+            else:
+                held.pop(eid, None)
+
+
+def _hold_unsaved(handler, eids):
+    """Hold ``eids`` resident while a direct write of them is in flight.
+
+    A handler that replaces an env and saves it itself never marks it dirty, so
+    until the write finishes the copy on disk is older than the one in memory.
+    The hold stops idle eviction from reverting it meanwhile. It is not a dirty
+    mark: if the write raises or is cancelled, the hold is dropped and the env
+    is marked dirty properly, so the autosave retries it and settles that mark
+    itself. A write the backend declines -- one with no ``env_path`` to write
+    to -- is not marked, because no retry could ever clear it and the autosave
+    would deep-copy the env on every tick for nothing.
+    """
+    from visdom.data_model.base import EnvSaveError
+
+    held = getattr(handler, "held_envs", None)
+    dirty = getattr(handler, "dirty_envs", None)
+    if held is None or dirty is None:
+        return lambda future: None
+    eids = list(eids)
+    for eid in eids:
+        held[eid] += 1
+
+    def release(future):
+        error = None if future.cancelled() else future.exception()
+        failed = future.cancelled() or error is not None
+        written = set(error.written) if isinstance(error, EnvSaveError) else set()
+        for eid in eids:
+            if held.get(eid, 0) > 1:
+                held[eid] -= 1
+            else:
+                held.pop(eid, None)
+            if failed and eid not in written:
+                dirty[eid] += 1
+
+    return release
+
+
+def _covered_dirty_counts(handler, eids):
+    """Capture dirty counts alongside the snapshot, before submitting its write."""
+    dirty = getattr(handler, "dirty_envs", {})
+    return {eid: dirty[eid] for eid in eids if eid in dirty}
+
+
 def save_env_off_loop(handler, eid):
     """Persist one env off the loop, or ``None`` when there is nothing to write."""
     snapshot = snapshot_env(handler.state[eid])
     if snapshot is None:
         return None
-    return run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    release = _hold_unsaved(handler, [eid])
+    covered = _covered_dirty_counts(handler, [eid])
+    future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    future.add_done_callback(release)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def save_envs_off_loop(handler, eids):
@@ -275,16 +459,26 @@ def save_envs_off_loop(handler, eids):
     save ran inline.
     """
     eids = list(eids)
-    return run_on_storage_executor(
-        handler, handler.storage.save_envs, snapshot_envs(handler.state, eids), eids
+    snapshots = snapshot_envs(handler.state, eids)
+    release = _hold_unsaved(handler, list(snapshots))
+    covered = _covered_dirty_counts(handler, snapshots)
+    future = run_on_storage_executor(
+        handler, handler.storage.save_envs, snapshots, eids
     )
+    future.add_done_callback(release)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def save_all_off_loop(handler):
     """Persist every materialised env off the loop."""
-    return run_on_storage_executor(
-        handler, handler.storage.save_all, snapshot_state(handler.state)
-    )
+    snapshots = snapshot_state(handler.state)
+    covered = _covered_dirty_counts(handler, snapshots)
+    future = run_on_storage_executor(handler, handler.storage.save_all, snapshots)
+    if covered:
+        handler.track_saved_changes(future, covered)
+    return future
 
 
 def load_env_off_loop(handler, eid):
@@ -402,7 +596,7 @@ def delete_env_off_loop(handler, eid):
 
 
 async def ensure_env_loaded(handler, eid):
-    """Materialise a cold lazy env without blocking the loop on the read.
+    """Return the current env, warming it off-loop, or None if gone or replaced.
 
     A delete that lands while the read is on the worker takes the env out of
     ``state`` and its file off disk, so the read answers with nothing at all.
@@ -416,11 +610,13 @@ async def ensure_env_loaded(handler, eid):
     """
     env = handler.state.get(eid)
     if not isinstance(env, LazyEnvData) or env.is_loaded:
-        return
-    raw = await load_env_off_loop(handler, eid)
+        return env
+    with hold_envs(handler, [eid]):
+        raw = await load_env_off_loop(handler, eid)
     if handler.state.get(eid) is not env:
         return
     env.prime(raw)
+    return env
 
 
 async def ensure_env_present(handler, eid):
@@ -589,6 +785,232 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def is_legend(value):
+    """Whether ``value`` is a legend ``update_window`` applies: a list of names.
+
+    Anything else -- None, a string, a number, a dict -- is ignored rather than
+    renaming traces, and is never stored on the pane.
+    """
+    return isinstance(value, (list, tuple))
+
+
+def check_max_points(opts):
+    limit = opts.get("max_points")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise tornado.web.HTTPError(400, reason="max_points must be a positive integer")
+
+
+# Per-point trace attributes that Plotly maps by sample index, as
+# ``(path, ...)`` key paths relative to the trace.
+POINT_ARRAY_PATHS = (
+    ("text",),
+    ("texttemplate",),
+    ("textposition",),
+    ("hovertext",),
+    ("hovertemplate",),
+    ("customdata",),
+    ("ids",),
+    ("error_x", "array"),
+    ("error_x", "arrayminus"),
+    ("error_y", "array"),
+    ("error_y", "arrayminus"),
+    ("error_z", "array"),
+    ("error_z", "arrayminus"),
+    ("textfont", "color"),
+    ("textfont", "size"),
+    ("textfont", "family"),
+    ("marker", "color"),
+    ("marker", "size"),
+    ("marker", "symbol"),
+    ("marker", "opacity"),
+    ("marker", "angle"),
+    ("marker", "line", "color"),
+    ("marker", "line", "width"),
+)
+
+
+def _coordinate_rows(trace, axis):
+    """Return ``(path, samples)`` rows for a coordinate axis.
+
+    A multicategory axis is a list of category rows, each holding one entry
+    per sample, so its samples are trimmed within every row.
+    """
+    values = trace.get(axis)
+    if not isinstance(values, list):
+        return []
+    if values and all(isinstance(row, list) for row in values):
+        return [(f"{axis}/{i}", row) for i, row in enumerate(values)]
+    return [(axis, values)]
+
+
+def _point_array(trace, path):
+    node = trace
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, list) else None
+
+
+def trim_plot_points(pane, ops=None):
+    """Evict the same leading samples from coordinates and point attributes."""
+    limit = pane.get("max_points")
+    if type(limit) is not int or limit < 1 or pane.get("type") != "plot":
+        return
+    content = pane.get("content")
+    data = content.get("data") if isinstance(content, dict) else None
+    if not isinstance(data, list):
+        return
+    for idx, trace in enumerate(data):
+        if not isinstance(trace, dict):
+            continue
+        if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
+            continue
+        # A 2D mesh is a shape, not a run of samples.
+        if trace.get("meta") == "mesh":
+            continue
+        is_3d = trace["type"] == "scatter3d"
+        coordinates = [
+            row
+            for axis in (("x", "y", "z") if is_3d else ("x", "y"))
+            for row in _coordinate_rows(trace, axis)
+        ]
+        lengths = [len(values) for _, values in coordinates]
+        if not lengths or max(lengths) <= limit:
+            continue
+        plotted = min(lengths)
+        expired = max(0, plotted - limit)
+        xs, ys = trace.get("x"), trace.get("y")
+        # Plotly derives a missing axis from its origin and step. Preserve
+        # the coordinates of the retained samples as the oldest ones expire.
+        if not is_3d and (xs is None or ys is None):
+            axis = "x" if xs is None else "y"
+            origin_key = axis + "0"
+            origin = trace.get(origin_key, 0)
+            step = trace.get("d" + axis, 1)
+            if not isinstance(origin, (int, float)) or not isinstance(
+                step, (int, float)
+            ):
+                continue
+            trace[origin_key] = origin + expired * (step or 1)
+            if ops is not None:
+                ops.append(
+                    {
+                        "op": "add",
+                        "path": f"/content/data/{idx}/{origin_key}",
+                        "value": trace[origin_key],
+                    }
+                )
+        # ``selectedpoints`` holds sample indices rather than one entry per
+        # sample: keep the retained ones and shift them to the new origin.
+        selected = trace.get("selectedpoints")
+        if isinstance(selected, list):
+            rebased = [
+                i - expired
+                for i in selected
+                if type(i) is int and expired <= i < plotted
+            ]
+            if rebased != selected:
+                selected[:] = rebased
+                if ops is not None:
+                    ops.append(
+                        {
+                            "op": "replace",
+                            "path": f"/content/data/{idx}/selectedpoints",
+                            "value": rebased[:],
+                        }
+                    )
+        arrays = coordinates + [
+            ("/".join(path), _point_array(trace, path)) for path in POINT_ARRAY_PATHS
+        ]
+        for key, values in arrays:
+            if values is None:
+                continue
+            path = f"/content/data/{idx}/{key}"
+            if len(values) > plotted:
+                # Drop the unplotted suffix as well as expired leading samples.
+                values[:] = values[expired:plotted]
+                if ops is not None:
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                continue
+            count = min(expired, len(values))
+            del values[:count]
+            if ops is not None and count:
+                if count > len(values):
+                    ops.append({"op": "replace", "path": path, "value": values[:]})
+                else:
+                    ops.extend(
+                        {"op": "remove", "path": path + "/0"} for _ in range(count)
+                    )
+
+
+_TRACE_TYPES_3D = frozenset(
+    ("scatter3d", "surface", "mesh3d", "cone", "streamtube", "volume", "isosurface")
+)
+
+_SCENE_AXES = ("xaxis", "yaxis", "zaxis")
+
+
+def _scene_of(content):
+    """The scene a ``scene`` update merges into, or ``None`` on a 2D window.
+
+    A 3D window built with an empty layout (``plotlyplot`` allows that) has no
+    scene yet; its traces still make it 3D, so it gets an empty one.
+    """
+    layout = content["layout"]
+    current = layout.get("scene")
+    if isinstance(current, dict):
+        return current
+    traces = content.get("data")
+    if isinstance(traces, list) and any(
+        isinstance(t, dict) and t.get("type") in _TRACE_TYPES_3D for t in traces
+    ):
+        return {}
+    return None
+
+
+def _merged_scene_entry(current, key, val):
+    """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
+    old = current.get(key)
+    if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
+        merged = {**old, **val}
+        # ``nticks`` is worked out from the step, so it goes when the step does.
+        if "dtick" in val and "nticks" not in val:
+            merged.pop("nticks", None)
+        return merged
+    return val
+
+
+def _merge_scene(content, scene):
+    """Merge a ``scene`` update into a 3D window one key at a time.
+
+    ``update_window_opts`` cannot know whether its window is 3D, so it sends
+    the axes it names under ``scene`` as well as at the top level. Replacing
+    the whole scene would drop the axes the update left out, and replacing a
+    whole axis would drop its title and range, so an axis is merged setting by
+    setting and any other entry replaces its own key. The update is ignored on
+    a 2D window.
+    """
+    current = _scene_of(content)
+    if current is not None and isinstance(scene, dict):
+        for key, val in scene.items():
+            current[key] = _merged_scene_entry(current, key, val)
+        content["layout"]["scene"] = current
+
+
+def scene_update_is_noop(content, scene):
+    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+    current = _scene_of(content)
+    if current is None or not isinstance(scene, dict):
+        return True
+    if "scene" not in content["layout"]:
+        return False
+    return all(
+        key in current and current[key] == _merged_scene_entry(current, key, val)
+        for key, val in scene.items()
+    )
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
 
@@ -603,11 +1025,17 @@ def update_window(p, args):
     layout_update = args.get("layout", {})
     if has_layout:
         for layout_name, layout_val in layout_update.items():
-            if layout_val is not None:
+            if layout_val is None:
+                continue
+            if layout_name == "scene":
+                _merge_scene(content, layout_val)
+            else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
+            if opt_name == "legend" and not is_legend(opt_val):
+                continue
             if opt_name == "caption":
                 if isinstance(p.get("content"), dict):
                     p["content"]["caption"] = opt_val
@@ -619,8 +1047,8 @@ def update_window(p, args):
         and isinstance(content, dict)
         and isinstance(content.get("data"), list)
     )
-    if "legend" in opts and has_traces:
-        legend = opts["legend"]
+    legend = opts.get("legend")
+    if is_legend(legend) and has_traces:
         pdata = p["content"]["data"]
         name = args.get("name")
         if name is not None:
@@ -659,11 +1087,19 @@ def create_args_for_append(args):
     it. Clients that don't send the key are unaffected -- the layout stays
     whatever ``layout`` held, defaulting to ``{}`` rather than raising when the
     request omits it entirely.
+
+    ``opts_create`` does the same for opts: defaults such as a pane title,
+    which must not change an existing window (``UpdateHandler`` drops them
+    from ``opts`` when the window is there). ``opts`` wins over them, as on
+    the call that creates a window.
     """
     layout = args.get("layout")
     if not layout:
         layout = args.get("layout_create")
-    return dict(args, layout=layout if isinstance(layout, dict) else {})
+    created = dict(args, layout=layout if isinstance(layout, dict) else {})
+    if isinstance(args.get("opts_create"), dict):
+        created["opts"] = dict(args["opts_create"], **(args.get("opts") or {}))
+    return created
 
 
 def window(args):
@@ -734,6 +1170,10 @@ def window(args):
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
+        if opts.get("max_points") is not None:
+            check_max_points(opts)
+            p["max_points"] = opts["max_points"]
+            trim_plot_points(p)
 
     return p
 
@@ -776,7 +1216,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         socket.eid = eids
         return
     base_eid = valid_eids[0]
-    res = copy.deepcopy(envs[base_eid])
+    # Every valid env is read below, this one included, so materialising the
+    # base to copy it as JSON reads nothing that was not about to be read.
+    res = copy_json_data(dict(envs[base_eid]))
     name2Wid = {
         res["jsons"][wid].get("title", None): wid + "_compare"
         for wid in res.get("jsons", {})
@@ -787,9 +1229,17 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
-        for wid in env.get("jsons", {}).keys():
+        wids = list(env.get("jsons", {}).keys())
+        if ix == 0:
+            # A title can be on several panes of the first env, but only the
+            # pane name2Wid picked for it seeds the merged pane. Visit those
+            # first, so the env's other panes with the title merge into a pane
+            # that is already seeded, as a later env's panes do.
+            wids.sort(key=lambda w: w + "_compare" not in seed_wids)
+        for wid in wids:
             win = env["jsons"][wid]
             ptype = win.get("type", None)
             if ptype not in ["plot", "image"]:
@@ -803,6 +1253,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 continue
 
             destWid = name2Wid[title]
+            is_seed = ix == 0 and destWid == wid + "_compare"
             destWidJson = res["jsons"][destWid]
             if "content" not in destWidJson:
                 continue  # nothing in the base env to merge into
@@ -817,7 +1268,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             # envId is the enumeration of the selected environments (not the
             # long environment id string), to make combined plot lines readable.
             if ptype == "image":
-                if ix == 0 and destWid not in seen_dest_wids:
+                if is_seed and destWid not in seen_dest_wids:
                     if not isinstance(destWidJson["content"], dict):
                         # Bail before marking the pane initialised, so a later
                         # env cannot treat a base we never converted to a list
@@ -828,7 +1279,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     destWidJson["has_compare"] = False
                     destWidJson["contentID"] = get_rand_id()
 
-                    first_img = copy.deepcopy(destWidJson["content"])
+                    first_img = copy_json_data(destWidJson["content"])
                     caption = first_img.get("caption")
                     first_img["caption"] = "{}_{}".format(
                         eidNums[eid], caption if caption is not None else "image"
@@ -839,8 +1290,10 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 else:
                     if destWid not in seen_dest_wids:
                         continue  # base image never initialised; skip
-                    destWidJson["has_compare"] = True
-                    next_img = copy.deepcopy(win["content"])
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
+                    next_img = copy_json_data(win["content"])
                     caption = next_img.get("caption")
                     next_img["caption"] = "{}_{}".format(
                         eidNums[eid], caption if caption is not None else "image"
@@ -854,7 +1307,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     continue  # Skip windows with no usable data
                 if not all(_is_named_trace(trace) for trace in base_data):
                     continue  # Skip windows with unnamed data
-                if ix == 0:
+                if is_seed:
                     destWidJson["has_compare"] = False
                     # Plotly treats layout as optional, so a stored plot can
                     # legitimately carry none. Give the merged pane one rather
@@ -883,9 +1336,11 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                         continue
                     if not all(_is_named_trace(trace) for trace in incoming_data):
                         continue  # not the right format for this plot
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     for data in incoming_data:
-                        data = copy.deepcopy(data)
+                        data = copy_json_data(data)
                         data["name"] = "{}_{}".format(eidNums[eid], data["name"])
                         destWidJson["content"]["data"].append(data)
 
@@ -905,7 +1360,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 new_wid = "{}_env_{}".format(eid, wid)
                 if new_wid in res["jsons"]:
                     continue
-                win_copy = copy.deepcopy(win)
+                win_copy = copy_json_data(win)
                 win_copy["id"] = new_wid
                 label = (
                     "[{}] {}".format(eid_num, html.escape(win_title))
@@ -974,15 +1429,30 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
 
 
 def broadcast_envs(handler, target_subs=None):
+    """Broadcast the environment list to browser clients.
+
+    Every recipient gets the same bytes, so the list and its encoding are built
+    once here rather than once per subscriber, the way ``broadcast_tags`` below
+    already does it. Writing one shared string to every socket is safe: a
+    ``str`` is immutable, and the polling transport's ``write_message`` only
+    appends it to a deque.
+    """
     if target_subs is None:
         target_subs = handler.subs.values()
+    # Materialized first: a generator is truthy even when it yields nothing, so
+    # an empty one would slip past the check below and pay for the encode.
+    target_subs = list(target_subs)
+    if not target_subs:
+        # Nothing to send to, so do not pay for the encode. Without this the
+        # hoist above would make an empty room cost more than the per-subscriber
+        # loop it replaces, which never ran at all.
+        return
+    message = json.dumps(
+        {"command": "env_update", "data": list(handler.state.keys())},
+        cls=NanSafeEncoder,
+    )
     for sub in target_subs:
-        sub.write_message(
-            json.dumps(
-                {"command": "env_update", "data": list(handler.state.keys())},
-                cls=NanSafeEncoder,
-            )
-        )
+        sub.write_message(message)
 
 
 def broadcast_tags(handler, eid, tags, target_subs=None):
@@ -998,9 +1468,20 @@ def broadcast_tags(handler, eid, tags, target_subs=None):
 
 
 def send_to_sources(handler, msg):
+    """Relay one event to every connected python client.
+
+    The encode is hoisted out of the loop because ``msg`` can be large: a pane
+    close sends the whole closed pane as ``pane_data``, so a plot with many
+    points cost one full encode per connected client. The early return keeps an
+    unattended server from paying that encode for nobody -- the loop it replaces
+    did not run when there were no sources.
+    """
     target_sources = handler.sources.values()
+    if not target_sources:
+        return
+    message = json.dumps(msg, cls=NanSafeEncoder)
     for source in target_sources:
-        source.write_message(json.dumps(msg, cls=NanSafeEncoder))
+        source.write_message(message)
 
 
 def load_env(state, eid, socket, store, undo_count=None, warmed=False):
@@ -1051,13 +1532,46 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
 
 def broadcast(self, msg, eid):
+    sent = 0
     for s in self.subs:
         if isinstance(self.subs[s].eid, (list, dict, set)):
             if eid in self.subs[s].eid:
                 self.subs[s].write_message(msg)
+                sent += 1
         else:
             if self.subs[s].eid == eid:
                 self.subs[s].write_message(msg)
+                sent += 1
+    if sent:
+        record_workspace_broadcast(self, sent, msg)
+
+
+def _sent_size(msg):
+    if isinstance(msg, bytes):
+        return len(msg)
+    if isinstance(msg, dict):
+        msg = tornado.escape.json_encode(msg)
+    if isinstance(msg, str):
+        return len(msg.encode("utf-8"))
+    return 0
+
+
+def record_workspace_broadcast(handler, sent, msg):
+    """Attribute a push to the workspace whose state the handler is bound to.
+
+    Guarded rather than assumed: this is called from the broadcast path, which
+    also runs for a plain single-tenant server and under test doubles that carry
+    no state at all. Counting is not worth failing a broadcast over, so anything
+    unexpected here is simply not counted.
+    """
+    record = getattr(getattr(handler, "server_state", None), "record_broadcast", None)
+    if record is None:
+        return
+    try:
+        size = _sent_size(msg)
+        record(sent, size * sent)
+    except Exception:
+        pass
 
 
 def push_deleted(store, eid, win_id, p_data):

@@ -20,11 +20,19 @@ merge would corrupt live server state), and an image pane only enters the
 comparison when the *first* env carries it.
 """
 
+import base64
 import copy
+import io
 
 import pytest
+from PIL import Image
 
-from visdom.utils.server_utils import MAX_ENV_NAME_LEN, compare_envs
+from visdom.data_model.json_store import JSONStore
+from visdom.utils.server_utils import (
+    LazyEnvData,
+    MAX_ENV_NAME_LEN,
+    compare_envs,
+)
 
 from testutils.payloads import env_payload
 
@@ -49,14 +57,22 @@ def _plot_pane(wid, title, names=("loss",), i=0):
     }
 
 
-def _image_pane(wid, title, caption=None, i=0):
+def _png_src(level):
+    """Data URI of a 1x1 grayscale PNG, distinct for each ``level``."""
+    buf = io.BytesIO()
+    Image.new("L", (1, 1), level).save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return "data:image/png;base64," + encoded
+
+
+def _image_pane(wid, title, caption=None, i=0, src="data:image/png;base64,iVBOR"):
     return {
         "command": "window",
         "id": wid,
         "title": title,
         "type": "image",
         "i": i,
-        "content": {"src": "data:image/png;base64,iVBOR", "caption": caption},
+        "content": {"src": src, "caption": caption},
     }
 
 
@@ -130,6 +146,36 @@ def test_an_env_only_on_disk_is_loaded_and_cached(fake_socket, store):
     compare_envs(state, ["live", "saved"], fake_socket, store)
     assert "saved" in state
     assert _trace_names(_by_title(fake_socket, "loss")) == ["live_loss", "saved_loss"]
+
+
+def test_a_cold_base_env_is_parsed_once(fake_socket, store, monkeypatch):
+    """The base env is materialised and then copied, not copied and then read.
+
+    Deep-copying a cold ``LazyEnvData`` handed back a second cold env holding a
+    store of its own, so the file was parsed twice: once when the copy was
+    first read, and once by the merge loop reading the original. Copying the
+    env's data instead reads it once, and that read is one the loop below was
+    going to do anyway. ``load_env`` is counted on the class rather than on the
+    instance precisely so the copy's own store is counted too.
+    """
+    store.save_env("base", _env(_plot_pane("w1", "loss")))
+    reads = []
+    load_env = JSONStore.load_env
+
+    def counting_load_env(self, eid):
+        reads.append(eid)
+        return load_env(self, eid)
+
+    monkeypatch.setattr(JSONStore, "load_env", counting_load_env)
+    state = {
+        "base": LazyEnvData(store, "base"),
+        "other": _env(_plot_pane("w2", "loss")),
+    }
+
+    compare_envs(state, ["base", "other"], fake_socket, store)
+
+    assert reads == ["base"]
+    assert _trace_names(_by_title(fake_socket, "loss")) == ["base_loss", "other_loss"]
 
 
 # -- Env numbering ------------------------------------------------------------
@@ -536,6 +582,55 @@ def test_three_envs_stack_onto_one_pane(fake_socket, store):
     ]
 
 
+@pytest.mark.parametrize("eids", [["a", "b"], ["b", "a"]])
+def test_same_titled_plots_in_one_env_all_merge_once(eids, fake_socket, store):
+    """Every pane sharing the title is merged, whichever env is listed first.
+
+    The first env used to seed the merged pane once per same-titled pane,
+    prefixing its traces again each time and leaving out the others.
+    """
+    state = {
+        "a": _env(
+            _plot_pane("w1", "loss", names=("train",)),
+            _plot_pane("w2", "loss", names=("val",)),
+        ),
+        "b": _env(_plot_pane("w3", "loss", names=("train",))),
+    }
+    state["a"]["jsons"]["w2"]["content"]["data"][0]["y"] = [5, 6]
+    state["b"]["jsons"]["w3"]["content"]["data"][0]["y"] = [7, 8]
+    compare_envs(state, eids, fake_socket, store)
+    merged = _by_title(fake_socket, "loss")
+    assert sorted(_trace_names(merged)) == ["a_train", "a_val", "b_train"]
+    assert {t["name"]: t["y"] for t in merged["content"]["data"]} == {
+        "a_train": [3, 4],
+        "a_val": [5, 6],
+        "b_train": [7, 8],
+    }
+
+
+@pytest.mark.parametrize("eids", [["a", "b"], ["b", "a"]])
+def test_three_same_titled_plots_in_one_env_keep_their_own_data(
+    eids, fake_socket, store
+):
+    state = {
+        "a": _env(
+            *(_plot_pane("w%d" % i, "loss", names=("r%d" % i,)) for i in range(3))
+        ),
+        "b": _env(_plot_pane("x", "loss", names=("r0",))),
+    }
+    for i in range(3):
+        state["a"]["jsons"]["w%d" % i]["content"]["data"][0]["y"] = [i, i + 10]
+    state["b"]["jsons"]["x"]["content"]["data"][0]["y"] = [3, 13]
+    compare_envs(state, eids, fake_socket, store)
+    traces = _by_title(fake_socket, "loss")["content"]["data"]
+    assert sorted((trace["name"], trace["y"]) for trace in traces) == [
+        ("a_r0", [0, 10]),
+        ("a_r1", [1, 11]),
+        ("a_r2", [2, 12]),
+        ("b_r0", [3, 13]),
+    ]
+
+
 # -- Image comparison ---------------------------------------------------------
 
 
@@ -601,6 +696,39 @@ def test_three_envs_extend_the_same_strip(fake_socket, store):
     }
     compare_envs(state, ["a", "b", "c"], fake_socket, store)
     assert len(_by_title(fake_socket, "sample")["content"]) == 3
+
+
+def test_same_titled_images_in_one_env_are_not_a_comparison(fake_socket, store):
+    """A second pane in the same env does not count as a second env."""
+    state = {
+        "a": _env(
+            _image_pane("w1", "sample", caption="epoch1"),
+            _image_pane("w2", "sample", caption="epoch2"),
+        ),
+        "b": _env(_text_pane("w3", "notes")),
+    }
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert _by_title(fake_socket, "sample") is None
+
+
+@pytest.mark.parametrize("eids", [["a", "b"], ["b", "a"]])
+def test_same_titled_images_in_one_env_each_join_the_strip(eids, fake_socket, store):
+    """Each image joins once, and its caption stays with its own picture."""
+    epoch1, epoch2, other = _png_src(10), _png_src(20), _png_src(30)
+    state = {
+        "a": _env(
+            _image_pane("w1", "sample", caption="epoch1", src=epoch1),
+            _image_pane("w2", "sample", caption="epoch2", src=epoch2),
+        ),
+        "b": _env(_image_pane("w3", "sample", caption="epoch1", src=other)),
+    }
+    compare_envs(state, eids, fake_socket, store)
+    strip = _by_title(fake_socket, "sample")["content"]
+    assert sorted((img["caption"], img["src"]) for img in strip) == [
+        ("a_epoch1", epoch1),
+        ("a_epoch2", epoch2),
+        ("b_epoch1", other),
+    ]
 
 
 # -- show_all -----------------------------------------------------------------

@@ -34,8 +34,7 @@ export function escapeLatex(input) {
 }
 
 function resolveCaption(caption) {
-  const escaped = caption ? escapeLatex(caption) : '';
-  return escaped;
+  return caption ? escapeLatex(caption) : '';
 }
 
 export function slugify(input, fallback = 'figure') {
