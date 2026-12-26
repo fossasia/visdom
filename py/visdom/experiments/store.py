@@ -57,26 +57,16 @@ def retarget_experiment(env, env_id):
 
 
 def _is_number(value):
-    """Return ``True`` for a value :func:`_order_key` can order numerically.
+    """Return whether a value can be ranked numerically.
 
-    A ``bool`` is excluded so that ``True`` does not order as ``1``, matching
-    :mod:`~visdom.experiments.query`. A non-finite float is excluded because it
-    has no usable position: NaN compares ``False`` against everything including
-    itself, so admitting one makes the comparison used to sort non-transitive.
-    ``bool`` is not a ``float`` subclass, so :func:`_is_absent` needs no such
-    exclusion — only this one has to name it.
-
-    An ``int`` too wide to become a ``float`` is excluded as well, so it orders
-    by text rather than raising: JSON has no bound on integer length, so a param
-    can hold one, and both the test here and :func:`_order_key`'s conversion
-    would otherwise raise ``OverflowError`` out of a request.
+    Booleans and non-finite floats are excluded. Integers remain exact,
+    even when they are too large to convert to a float.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def _is_absent(value):
@@ -112,7 +102,7 @@ def _order_key(value):
     keeps the key itself safe to compare, whatever reaches it.
     """
     if _is_number(value):
-        return (0, float(value), "")
+        return (0, value, "")
     return (1, 0.0, str(value))
 
 
@@ -302,12 +292,44 @@ class ExperimentStore:
 
     def log_metric(self, env_id, key, value, step=None):
         """Append a metric to ``env_id``'s experiment, creating it if needed."""
+        return self.log_metrics(env_id, ((key, value),), step=step)
+
+    def log_metrics(self, env_id, observations, step=None):
+        """Append several observations in one read-append-write, creating as needed.
+
+        ``observations`` is a mapping or an iterable of ``(key, value)`` pairs,
+        all recorded at the same ``step``. A request logging three metrics at
+        one step used to be three read-append-writes, each of them re-reading
+        and re-persisting the series the other two were appending to; they now
+        share one.
+
+        Sharing the write costs the caller nothing, because an observation
+        cannot be refused on its own: everything that can reject this call --
+        an experiment that will not read, one already in a terminal state --
+        is decided before the first observation is appended, so either every
+        one of them is recorded or none is and nothing is written at all. That
+        is what lets ``/experiments/log`` go on reporting a rejection only
+        after what applied has been persisted; there is no "what applied" left
+        to lose.
+
+        A batch with nothing in it records nothing, so it creates nothing and
+        writes nothing: an experiment is brought into being by an observation,
+        and a run that was never logged to has no business appearing in a
+        search. A terminal experiment still refuses the call, because what is
+        being refused is the attempt, not the observations it carried.
+        """
+        items = list(
+            observations.items() if hasattr(observations, "items") else observations
+        )
         env, experiment = self._read(env_id)
+        if experiment is not None:
+            self._reject_if_terminal(env_id, experiment)
+        if not items:
+            return experiment
         if experiment is None:
             experiment = Experiment(env_id=env_id, name=env_id)
-        else:
-            self._reject_if_terminal(env_id, experiment)
-        experiment.add_metric(key, value, step)
+        for key, value in items:
+            experiment.add_metric(key, value, step)
         return self._write(env_id, env, experiment)
 
     def update_tags(self, env_id, tags, append=False, env_data=None):
@@ -569,5 +591,8 @@ class ExperimentStore:
         if experiment is None:
             return False
         del env[METADATA_KEY]
-        self.datastore.save_env(env_id, env)
+        if self.persist is None:
+            self.datastore.save_env(env_id, env)
+        else:
+            self.persist(env_id, env)
         return True

@@ -13,12 +13,13 @@ necessary, but defers underlying manipulations of the server's data to
 the data_model itself.
 """
 
-import copy
+import asyncio
 import getpass
 import hmac
 import json
 import jsonpatch
 import logging
+import math
 import os
 import uuid
 from collections import OrderedDict
@@ -27,6 +28,7 @@ from collections.abc import Mapping, Sequence
 
 import tornado.escape
 from visdom.utils.shared_utils import (
+    copy_json_data,
     get_rand_id,
     _coerce_image_slider_index,
     _is_missing_value,
@@ -39,6 +41,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     ensure_env_present,
+    hold_envs,
     check_readonly_message,
     reject_readonly,
     extract_eid,
@@ -56,12 +59,16 @@ from visdom.utils.server_utils import (
     load_env,
     broadcast,
     update_window,
+    scene_update_is_noop,
     hash_password_off_loop,
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
     LazyEnvData,
+    check_max_points,
+    trim_plot_points,
 )
+from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
@@ -105,20 +112,17 @@ class PostHandler(BaseHandler):
 class ExistsHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
-        if "win" not in args:
-            raise tornado.web.HTTPError(400, reason="missing required field: win")
+        win = _validated_win(args, required=True)
         eid = extract_eid(args)
-        if eid in handler.state and args["win"] in handler.state[eid]["jsons"]:
+        if eid in handler.state and win in handler.state[eid]["jsons"]:
             handler.write("true")
         else:
             handler.write("false")
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
@@ -143,7 +147,32 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
+
+    @staticmethod
+    def _heatmap_background_index(traces):
+        """Return the background index only for a two-layer heatmap."""
+        if len(traces) != 2 or any(t.get("type") != "heatmap" for t in traces):
+            return None
+        hidden = [i for i, t in enumerate(traces) if t.get("showscale") is False]
+        if len(hidden) == 1:
+            return hidden[0]
+        if len(hidden) == 2:
+            # A data heatmap can hide its own scale as well. The nancolor
+            # layer has a constant two-stop colorscale.
+            flat = []
+            for i in hidden:
+                scale = traces[i].get("colorscale")
+                if (
+                    isinstance(scale, list)
+                    and len(scale) == 2
+                    and all(isinstance(stop, list) and len(stop) == 2 for stop in scale)
+                    and scale[0][1] == scale[1][1]
+                ):
+                    flat.append(i)
+            if len(flat) == 1:
+                return flat[0]
+        return None
 
     @staticmethod
     def _validate_heatmap_update(plot, new_data, updateDir):
@@ -249,7 +278,12 @@ class UpdateHandler(BaseHandler):
         if isinstance(content, dict) and isinstance(content.get("layout"), dict):
             current = content["layout"]
             for key, val in (args.get("layout") or {}).items():
-                if val is not None and current.get(key) != val:
+                if val is None:
+                    continue
+                if key == "scene":
+                    if not scene_update_is_noop(content, val):
+                        return False
+                elif current.get(key) != val:
                     return False
         for key, val in (args.get("opts") or {}).items():
             if val is None:
@@ -344,6 +378,19 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
                 return False
+            for key in ("error_x", "error_y", "error_z"):
+                incoming = new_trace.get(key)
+                if not isinstance(incoming, dict):
+                    continue
+                existing = target.get(key)
+                for prop in ("array", "arrayminus"):
+                    if isinstance(incoming.get(prop), list) and (
+                        not isinstance(existing, dict)
+                        or not isinstance(existing.get(prop), list)
+                    ):
+                        # Creating error containers/arrays needs parent add ops
+                        # from the general path, as with new marker properties.
+                        return False
         return True
 
     @staticmethod
@@ -406,6 +453,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
+        check_max_points(args.get("opts") or {})
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(
@@ -426,6 +474,7 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
+            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -453,11 +502,14 @@ class UpdateHandler(BaseHandler):
         # Shallow copy the packet to dynamically capture changes to top-level keys.
         old_p = p.copy()
 
-        # Deepcopy only the nested structures known to be mutated in-place.
+        # Deep-copy only the nested structures known to be mutated in-place,
+        # and as JSON rather than as arbitrary objects: a pane's content is
+        # what the client posted, so there is nothing in it for
+        # ``copy.deepcopy``'s generality to protect.
         if "content" in p:
-            old_p["content"] = copy.deepcopy(p["content"])
+            old_p["content"] = copy_json_data(p["content"])
         if "old_content" in p:
-            old_p["old_content"] = copy.deepcopy(p["old_content"])
+            old_p["old_content"] = copy_json_data(p["old_content"])
 
         p = UpdateHandler.update(
             p,
@@ -476,6 +528,7 @@ class UpdateHandler(BaseHandler):
         # a version on a patch that carries no change and rerolls ``contentID``
         # to make the frontend redraw the pane it already has. Leave both alone
         # and hand back an empty patch, which ``wrap_func`` declines to send.
+        trim_plot_points(p)
         if p == old_p:
             return p, []
 
@@ -617,9 +670,21 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
+        if not delete and new_data:
+            selected = UpdateHandler.resolve_trace_idxs(pdata, name)
+            if (
+                (pdata and all(t.get("type") == "heatmap" for t in pdata))
+                or (
+                    selected
+                    and all(pdata[i].get("type") == "heatmap" for i in selected)
+                )
+            ) and any(t.get("type") != "heatmap" for t in new_data):
+                raise tornado.web.HTTPError(
+                    400, reason="cannot update a heatmap with non-heatmap data"
+                )
+        p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the
         # deletion. Ask about the delete flag first. ``not new_data`` also covers
@@ -628,7 +693,12 @@ class UpdateHandler(BaseHandler):
             return p  # we only updated the opts or layout
         append = args.get("append")
 
-        if name is not None and not delete and len(new_data) != 1:
+        if (
+            name is not None
+            and not delete
+            and len(new_data) != 1
+            and UpdateHandler._heatmap_background_index(new_data) is None
+        ):
             raise tornado.web.HTTPError(
                 400, reason="a named trace update takes exactly one data entry"
             )
@@ -640,69 +710,51 @@ class UpdateHandler(BaseHandler):
             p["content"]["data"] = [e for i, e in enumerate(pdata) if i not in idxs_set]
             return p
 
-        # add new heatmap data if plot has been deleted previously. ``extend``,
-        # not ``append``: a nancolor heatmap carries a second background
-        # trace in new_data, which a plain append silently dropped, leaving
-        # only the grey background after a remove-then-append.
-        if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.extend(new_data)
+        # Restore both layers after a delete, or add them under a new name.
+        if not idxs and new_data[0]["type"] == "heatmap":
+            for entry in new_data:
+                trace = dict(entry)
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
-        # update heatmap
-        heatmap_idxs = [i for i in idxs if pdata[i]["type"] == "heatmap"]
-        if (
-            heatmap_idxs
-            and len(heatmap_idxs) == len(idxs)
-            and all(d.get("type") == "heatmap" for d in new_data)
-        ):
-            # opts.nancolor adds a second, background trace alongside the
-            # real data trace, so a plot/update pair can each be either one
-            # or two heatmap traces. Match them up by role -- the background
-            # trace is the one with showscale=False -- rather than assuming
-            # position or count line up, since an update can toggle nancolor
-            # on or off relative to how the plot was created.
-            is_background = lambda trace: trace.get("showscale") is False
-            data_plot_idx = next((i for i in idxs if not is_background(pdata[i])), None)
-            background_plot_idx = next(
-                (i for i in idxs if is_background(pdata[i])), None
+        # Match the data and optional nancolor background by role.
+        if idxs and all(pdata[i]["type"] == "heatmap" for i in idxs):
+            plot_traces = [pdata[i] for i in idxs]
+            old_background = UpdateHandler._heatmap_background_index(plot_traces)
+            new_background = UpdateHandler._heatmap_background_index(new_data)
+            if (len(idxs) != 1 and old_background is None) or (
+                len(new_data) != 1 and new_background is None
+            ):
+                raise tornado.web.HTTPError(
+                    400,
+                    reason="heatmap update requires a data trace and optional background",
+                )
+
+            data_plot_idx = (
+                idxs[0] if old_background is None else idxs[1 - old_background]
             )
-            data_new = next((d for d in new_data if not is_background(d)), None)
-            background_new = next((d for d in new_data if is_background(d)), None)
+            background_plot_idx = (
+                None if old_background is None else idxs[old_background]
+            )
+            data_new = new_data[0 if new_background is None else 1 - new_background]
+            background_new = (
+                None if new_background is None else new_data[new_background]
+            )
             updateDir = args["updateDir"]
 
-            # A background trace can also appear on only one side of the
-            # update: toggling nancolor off for one call leaves an existing
-            # background with no incoming update (it would otherwise go
-            # stale), and toggling it on leaves an incoming background with
-            # no existing trace to update (it would otherwise never render).
-            # Synthesize whichever side is missing instead of just dropping
-            # the mismatched trace.
-            inserted_background_idx = None
-            if (
+            # Keep the existing background for directional updates, but remove
+            # it when a replacement no longer requests nancolor.
+            remove_background = (
                 background_plot_idx is not None
                 and background_new is None
-                and data_new is not None
-            ):
-                if updateDir == "replace":
-                    # A replace rewrites the plot outright, so dropping
-                    # nancolor on one means the caller wants it gone -- not
-                    # kept around as a stale all-zero layer behind the new
-                    # data. (Every replace is valid -- see
-                    # _validate_heatmap_update -- so it's safe to mutate
-                    # pdata here before the validate/apply pass below.)
-                    del pdata[background_plot_idx]
-                    if data_plot_idx > background_plot_idx:
-                        data_plot_idx -= 1
-                    background_plot_idx = None
-                else:
-                    # A directional update still has to keep an existing
-                    # background in sync with the data trace it grows
-                    # alongside, or it goes stale relative to it. Copy,
-                    # don't alias: _apply_heatmap_update assigns new_data's
-                    # label lists onto the plot directly on 'replace', and a
-                    # shared list object would then get a later appendRow's
-                    # label pushed onto it twice -- once per trace that
-                    # "+="s the same underlying list.
+                and updateDir == "replace"
+            )
+            background_to_add = None
+            if background_plot_idx is not None and background_new is None:
+                if not remove_background:
+                    # Copy labels so the two layers never share mutable axes.
                     background_new = {
                         "z": [[0] * len(row) for row in data_new["z"]],
                         "x": (
@@ -716,55 +768,36 @@ class UpdateHandler(BaseHandler):
                             else None
                         ),
                     }
-            elif (
-                background_plot_idx is None
-                and background_new is not None
-                and data_plot_idx is not None
-            ):
-                # Insert before the data trace, not after: traces draw in
-                # pdata order, and an opaque background appended last would
-                # paint over the data trace instead of sitting behind it.
+            elif background_plot_idx is None and background_new is not None:
+                # Initialize a new background from the current data shape.
                 existing = pdata[data_plot_idx]
-                pdata.insert(
-                    data_plot_idx,
-                    {
-                        "type": "heatmap",
-                        "showscale": False,
-                        "colorscale": background_new.get("colorscale"),
-                        "z": [[0] * len(row) for row in existing["z"]],
-                        "x": (
-                            list(existing["x"])
-                            if existing.get("x") is not None
-                            else None
-                        ),
-                        "y": (
-                            list(existing["y"])
-                            if existing.get("y") is not None
-                            else None
-                        ),
-                    },
-                )
-                inserted_background_idx = data_plot_idx
-                background_plot_idx = data_plot_idx
-                data_plot_idx += 1
+                background_to_add = {
+                    "type": "heatmap",
+                    "showscale": False,
+                    "colorscale": background_new.get("colorscale"),
+                    "z": [[0] * len(row) for row in existing["z"]],
+                    "x": (
+                        list(existing["x"]) if existing.get("x") is not None else None
+                    ),
+                    "y": (
+                        list(existing["y"]) if existing.get("y") is not None else None
+                    ),
+                }
 
-            pairs = []
-            if data_plot_idx is not None and data_new is not None:
-                pairs.append((pdata[data_plot_idx], data_new))
+            data_plot = pdata[data_plot_idx]
+            pairs = [(data_plot, data_new)]
             if background_plot_idx is not None and background_new is not None:
                 pairs.append((pdata[background_plot_idx], background_new))
+            elif background_to_add is not None:
+                pairs.append((background_to_add, background_new))
 
-            # Validate every trace before mutating any of them, so a bad
-            # update aborts cleanly rather than leaving the data trace
-            # updated but the background trace (or vice versa) untouched.
+            # Validate both layers before changing either one.
             validations = []
             for plot, new_trace in pairs:
                 ok, updateNames = UpdateHandler._validate_heatmap_update(
                     plot, new_trace, updateDir
                 )
                 if not ok:
-                    if inserted_background_idx is not None:
-                        pdata.pop(inserted_background_idx)
                     return p
                 validations.append(updateNames)
 
@@ -772,6 +805,15 @@ class UpdateHandler(BaseHandler):
                 UpdateHandler._apply_heatmap_update(
                     plot, new_trace, updateDir, updateNames, append
                 )
+                # The explicit request name takes precedence over payload names.
+                if name is not None:
+                    plot["name"] = name
+
+            if remove_background:
+                del pdata[background_plot_idx]
+            elif background_to_add is not None:
+                # Draw the background underneath, and keep it in the same named group.
+                pdata.insert(data_plot_idx, background_to_add)
             return p
 
         # Inject a new trace. This used to clone ``pdata[0]`` before overwriting
@@ -790,6 +832,7 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -815,6 +858,39 @@ class UpdateHandler(BaseHandler):
                 # extends a list in place, and still rebinds anything else
                 # exactly as the concatenation did.
                 series += new_trace[axis]
+
+            if append:
+                for key in ("error_x", "error_y", "error_z"):
+                    incoming = new_trace.get(key)
+                    if not isinstance(incoming, dict):
+                        continue
+                    for prop in ("array", "arrayminus"):
+                        values = incoming.get(prop)
+                        if not isinstance(values, list):
+                            continue
+                        errors = pdata[idx].get(key)
+                        if not isinstance(errors, dict):
+                            errors = pdata[idx][key] = {
+                                k: v
+                                for k, v in incoming.items()
+                                if k not in ("array", "arrayminus")
+                            }
+                        if not isinstance(errors.get(prop), list):
+                            errors[prop] = []
+                        series = errors[prop]
+                        # Missing earlier errors must not shift this batch's
+                        # values onto points from before the append. Ignore
+                        # excess values so they cannot shift a later batch.
+                        additions = [None] * max(
+                            0, previous_points - len(series)
+                        ) + values[: len(new_trace["x"])]
+                        if record_ops is not None:
+                            path = f"/content/data/{idx}/{key}/{prop}"
+                            record_ops.extend(
+                                {"op": "add", "path": f"{path}/{at}", "value": value}
+                                for at, value in enumerate(additions, len(series))
+                            )
+                        series.extend(additions)
 
             # handle marker properties
             if "marker" not in new_trace:
@@ -924,6 +1000,8 @@ class UpdateHandler(BaseHandler):
             )
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
+        if not isinstance(args.get("opts_create", {}), dict):
+            raise tornado.web.HTTPError(400, reason="opts_create must be an object")
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -934,13 +1012,33 @@ class UpdateHandler(BaseHandler):
             # that window
             append = args.get("append")
             if append:
-                p = window(create_args_for_append(args))
+                created = create_args_for_append(args)
+                name = args.get("name")
+                traces = created.get("data")
+                if (
+                    name is not None
+                    and traces
+                    and all(t.get("type") == "heatmap" for t in traces)
+                    and (
+                        len(traces) == 1
+                        or UpdateHandler._heatmap_background_index(traces) is not None
+                    )
+                ):
+                    # A subsequent named update must find the created layers too.
+                    created["data"] = [dict(trace, name=name) for trace in traces]
+                p = window(created)
                 register_window(handler, p, eid)
             else:
                 handler.write("win does not exist")
             return
 
         p = handler.state[eid]["jsons"][args["win"]]
+        create_only = args.get("opts_create")
+        if create_only and isinstance(args.get("opts"), dict):
+            # Defaults for creating the window; it exists, so they must not
+            # rename it. A client also sends them in opts for older servers.
+            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
+            args = dict(args, opts=opts)
         data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
@@ -1078,9 +1176,9 @@ class CloseHandler(BaseHandler):
         client while the server still holds it.
         """
         eid = extract_eid(args)
+        win = _validated_win(args, required=False)
         if eid not in handler.state:
             return
-        win = args.get("win")
 
         env = handler.state[eid]
         keys = list(env["jsons"].keys()) if win is None else [win]
@@ -1094,7 +1192,8 @@ class CloseHandler(BaseHandler):
         panes = [(key, p_data) for key, p_data in closed if p_data is not None]
         if panes:
             try:
-                await push_deleted_many_off_loop(handler, eid, panes)
+                with hold_envs(handler, [eid]):
+                    await push_deleted_many_off_loop(handler, eid, panes)
             except BaseException:
                 # ``BaseException`` because a cancelled request loses the panes
                 # exactly as a failed write does: the await is where the close
@@ -1149,10 +1248,15 @@ class CloseHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
+        # A blank body is not a close. Decoded as an empty object it would
+        # name the default env and no window, which every close reads as
+        # "every pane", and the request would take them all with it. The
+        # refusal is made where the body is decoded, so nothing can differ
+        # between the bodies the guard refuses and the ones the decoder reads.
+        args = _decode_json_body(
+            self.request.body, blank_body_reason="request body must be valid JSON"
         )
-        await ensure_env_loaded(self, extract_eid(args))
+        await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
 
@@ -1244,9 +1348,8 @@ class ForkEnvHandler(BaseHandler):
         # env it was forked from held. The copy also carries the source env's
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
-        source = handler.state[prev_eid]
-        await ensure_env_loaded(handler, prev_eid)
-        if handler.state.get(prev_eid) is not source:
+        source = await ensure_env_loaded(handler, prev_eid)
+        if source is None:
             # the source was deleted while it was being read off the worker,
             # so answer as though it had never been there -- indexing it here
             # would raise, and forking whatever replaced it is not what was
@@ -1275,6 +1378,7 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     @check_auth
     def get(self, eid):
+        eid = escape_eid(eid)
         if eid not in self.state:
             raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
         self.render(
@@ -1292,7 +1396,8 @@ class EnvHandler(BaseHandler):
             if sid in self.subs:
                 eid = escape_eid(args)
                 try:
-                    undo_count = await warm_env(self, eid)
+                    with hold_envs(self, [eid]):
+                        undo_count = await warm_env(self, eid)
                     load_env(
                         self.state,
                         eid,
@@ -1312,6 +1417,14 @@ class EnvHandler(BaseHandler):
         if "eid" in msg_args:
             eid = escape_eid(msg_args["eid"])
             if eid not in self.state:
+                if self.readonly:
+                    reject_readonly(self)
+                    return
+                refusal = self.storage_refusal()
+                if refusal:
+                    self.set_status(402)
+                    self.finish({"error": refusal})
+                    return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
 
@@ -1365,16 +1478,17 @@ class CompareHandler(BaseHandler):
                 # comparison reads every named env in full, and reads it from
                 # state -- so each one is brought into memory here, where the
                 # read costs a worker thread rather than the loop.
-                for eid in eids:
-                    await ensure_env_present(self, eid)
-                compare_envs(
-                    self.state,
-                    eids,
-                    self.subs[sid],
-                    self.storage,
-                    show_all=show_all,
-                    warmed=True,
-                )
+                with hold_envs(self, eids):
+                    for eid in eids:
+                        await ensure_env_present(self, eid)
+                    compare_envs(
+                        self.state,
+                        eids,
+                        self.subs[sid],
+                        self.storage,
+                        show_all=show_all,
+                        warmed=True,
+                    )
             except ValueError:
                 notify(
                     self,
@@ -1385,7 +1499,7 @@ class CompareHandler(BaseHandler):
                 return
 
 
-def _decode_json_body(body):
+def _decode_json_body(body, blank_body_reason=None):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
@@ -1394,19 +1508,72 @@ def _decode_json_body(body):
     error: without this check, malformed JSON or a bare list would surface as an
     unhandled exception and a 500 rather than a 400 naming what was wrong with
     the request.
+
+    ``blank_body_reason`` names the reason a blank body -- empty, or nothing
+    but whitespace once decoded, which is wider than what byte-wise whitespace
+    covers -- is refused instead of read as an empty object. The one route that
+    needs it is ``/close``, where an empty object names the default env and
+    every pane in it. Refusing the body here, where it is decoded, is what
+    keeps what the guard refuses from ever differing from what the decoder
+    would read.
     """
     try:
         text = tornado.escape.to_basestring(body).strip()
         if not text:
+            if blank_body_reason is not None:
+                raise tornado.web.HTTPError(400, reason=blank_body_reason)
             return {}
         args = tornado.escape.json_decode(text)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
+        # A body nested past the recursion limit is as unreadable as one that
+        # is not JSON at all; without the second catch it escaped the handler
+        # and reached the client as a 500.
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
         ) from error
     if not isinstance(args, Mapping):
         raise tornado.web.HTTPError(400, reason="request body must be an object")
     return args
+
+
+def _validated_eid(args):
+    """Return the eid a request names, or ``main`` when it names none.
+
+    ``extract_eid`` hands whatever it finds to ``escape_eid``, which is written
+    for strings; an ``eid`` of any other type used to surface as an
+    ``AttributeError`` and a 500 rather than a request the client could read.
+    ``None`` stays the default env: the Python client sends it whenever the
+    caller did not name one.
+    """
+    eid = args.get("eid")
+    if eid is not None and not isinstance(eid, str):
+        raise tornado.web.HTTPError(400, reason="invalid required field: eid")
+    return extract_eid(args)
+
+
+def _validated_win(args, required):
+    """Return the window id a request names, or ``None`` when it names none.
+
+    Window ids are dict keys in ``state``, so one that cannot be hashed cannot
+    even be looked up -- the ``TypeError`` that followed was a 500 rather than
+    a request the client could read. ``None`` is not that: every route reading
+    a window takes it to mean the environment as a whole, and the Python
+    client sends exactly that to close or read every window at once.
+
+    ``required`` marks the routes that name a window on every call; ``/close``
+    is the exception, where a missing ``win`` has always meant the same thing
+    as ``None``.
+    """
+    if required and "win" not in args:
+        raise tornado.web.HTTPError(400, reason="missing required field: win")
+    win = args.get("win")
+    try:
+        hash(win)
+    except TypeError as error:
+        raise tornado.web.HTTPError(
+            400, reason="invalid required field: win"
+        ) from error
+    return win
 
 
 class SaveHandler(BaseHandler):
@@ -1438,6 +1605,7 @@ class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = extract_eid(args)
+        win = _validated_win(args, required=True)
 
         if "data" in args:
             # Load data from client. This is the one write behind an endpoint
@@ -1446,49 +1614,74 @@ class DataHandler(BaseHandler):
                 reject_readonly(handler)
                 return
 
-            data = json.loads(args["data"])
+            refusal = handler.storage_refusal()
+            if refusal:
+                handler.set_status(402)
+                handler.finish({"error": refusal})
+                return
+
+            # The pane arrives as a JSON-encoded string. Everything that can be
+            # wrong with it is wrong before anything is written, so the env
+            # below is never created by a request that fails here.
+            try:
+                data = json.loads(args["data"])
+            except (TypeError, ValueError, RecursionError) as error:
+                raise tornado.web.HTTPError(
+                    400, reason="invalid required field: data"
+                ) from error
+
+            # A pane is a mapping of its fields, and a whole-env write is a
+            # mapping of panes. Anything else decodes fine but corrupts
+            # ``jsons``, where every reader -- update, close, the frontend
+            # reload -- assumes each pane is a dict.
+            if win is None:
+                pane_shape = isinstance(data, Mapping) and all(
+                    isinstance(pane, Mapping) for pane in data.values()
+                )
+            else:
+                pane_shape = isinstance(data, Mapping)
+            if not pane_shape:
+                raise tornado.web.HTTPError(400, reason="invalid required field: data")
 
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
 
-            if "win" in args and args["win"] is None:
+            if win is None:
                 handler.state[eid]["jsons"] = data
             else:
-                handler.state[eid]["jsons"][args["win"]] = data
+                handler.state[eid]["jsons"][win] = data
 
             handler.mark_dirty(eid)
             broadcast_envs(handler)
         else:
             # Dump data to client
             if eid not in handler.state:
-                if "win" in args and args["win"] is None:
+                if win is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
                     return
+                # Keep eid out of reason: status reason must be ASCII-safe,
+                # and eids are free-form unicode
                 raise tornado.web.HTTPError(
-                    404, reason=f"environment '{eid}' not found"
+                    404,
+                    reason="environment not found",
                 )
-
-            if "win" in args and args["win"] is None:
+            if win is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
                 )
             else:
-                if args["win"] not in handler.state[eid]["jsons"]:
+                if win not in handler.state[eid]["jsons"]:
                     raise tornado.web.HTTPError(
                         400, reason="window doesn't exist in this env"
                     )
                 handler.write(
-                    json.dumps(
-                        handler.state[eid]["jsons"][args["win"]], cls=NanSafeEncoder
-                    )
+                    json.dumps(handler.state[eid]["jsons"][win], cls=NanSafeEncoder)
                 )
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
@@ -1820,26 +2013,26 @@ class ExperimentLogHandler(BaseHandler):
                 def apply_metrics(store):
                     """Apply the request's observations, holding back a rejection.
 
-                    Each is applied in turn, as it was when every observation
-                    was its own read-append-write, so a metric the store
-                    refuses still leaves the ones before it recorded. The
-                    refusal is held rather than raised so that what did apply
-                    is persisted before the request reports it.
+                    The whole batch shares one read-append-write. Nothing can
+                    refuse a single observation -- an experiment that will not
+                    read, or one already finished, refuses the request before
+                    any of them is appended -- so either every observation in
+                    it is recorded or none is and nothing is written.
+
+                    The refusal is held rather than raised out of the mutation
+                    so that a refused request leaves the environment exactly
+                    as every other refused write leaves it: unfiled, unqueued,
+                    and answered from the one place that chooses a status.
                     """
-                    experiment = None
-                    for key, value in metrics.items():
-                        try:
-                            experiment = store.log_metric(
-                                eid, key, value, args.get("step")
-                            )
-                        except (
-                            ExperimentFinishedError,
-                            TypeError,
-                            ValueError,
-                        ) as error:
-                            rejected.append(error)
-                            break
-                    return experiment
+                    try:
+                        return store.log_metrics(eid, metrics, args.get("step"))
+                    except (
+                        ExperimentFinishedError,
+                        TypeError,
+                        ValueError,
+                    ) as error:
+                        rejected.append(error)
+                        return None
 
                 experiment, is_new_env = await _write_experiment_metadata(
                     handler, eid, apply_metrics
@@ -2271,6 +2464,12 @@ class TagsHandler(BaseHandler):
             )
             return
 
+        refusal = handler.storage_refusal()
+        if refusal:
+            handler.set_status(402)
+            handler.finish({"error": refusal})
+            return
+
         if "tags" not in args:
             raise tornado.web.HTTPError(400, reason="'tags' is required for set action")
 
@@ -2308,3 +2507,296 @@ class TagsHandler(BaseHandler):
 class HealthHandler(BaseHandler):
     def get(self):
         self.write({"status": "ok"})
+
+
+class InternalHandler(BaseHandler):
+    scope = internal.READ
+
+    def allowed(self):
+        return internal.is_signed(self.request, self.scope)
+
+    def prepare(self):
+        if not self.allowed():
+            self.set_status(401)
+            self.finish({"error": "This endpoint needs a signed request."})
+
+    def _decode_json_object(self):
+        """Decode request body as a JSON object; write 400 and return None on error."""
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except (ValueError, RecursionError):
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return None
+        if not isinstance(payload, Mapping):
+            self.set_status(400)
+            self.write({"error": "body must be a JSON object"})
+            return None
+        return payload
+
+
+class ActivityHandler(InternalHandler):
+    """Reports who is connected to each workspace this instance currently holds.
+
+    Only ever the instance's own share of them: the proxy hashes each workspace
+    onto exactly one instance, so a caller wanting the whole deployment asks every
+    instance and concatenates. Carries no environment data or plot contents, only
+    counts, but it does name every workspace on the instance, so it is served only
+    on the internal port, and only to a request signed with a read key.
+    """
+
+    # Registered against the application rather than a state, because it
+    # reports on every workspace rather than acting inside one. Named apart from
+    # the inherited accessor so it does not collide with that read-only view.
+    _manager = None
+
+    def initialize(self, app=None):
+        """Take only the workspace manager, not a state to act within.
+
+        This endpoint reports counts and never touches environments or
+        rendering, so it has no use for the rest and no reason to fail if one is
+        missing.
+        """
+        self._manager = getattr(app, "workspace_env_manager", None)
+
+    def gather(self, stored=None):
+        """Every workspace this instance can say anything about.
+
+        Split out from get so the metrics endpoint reports the same numbers
+        rather than collecting them a second way, which is how two endpoints end
+        up disagreeing about the same deployment.
+        """
+        manager = self._manager
+        workspaces = {}
+        if manager is not None:
+            for workspace_id, space in manager.workspace_spaces():
+                entry = space.activity()
+                entry["workspace_id"] = str(workspace_id)
+                workspaces[entry["workspace_id"]] = entry
+
+            # Every instance shares the env volume, so the disk pass also turns up
+            # workspaces this instance does not serve. Reporting them is harmless
+            # and it is what lets a caller see a workspace nobody has touched since
+            # the last restart, which the socket pass alone cannot show.
+            if stored is None:
+                stored = manager.stored_workspaces()
+            for workspace_id, on_disk in stored.items():
+                entry = workspaces.setdefault(
+                    workspace_id,
+                    {
+                        "workspace_id": workspace_id,
+                        "slug": None,
+                        "viewers": 0,
+                        "writers": 0,
+                        "last_active_at": None,
+                        # Zero rather than absent. This instance counts, and a
+                        # workspace it has not served since starting has had no
+                        # work done on it, which is a real answer. Leaving them
+                        # out would say the counters are unavailable, which is
+                        # what a caller should be told about an older server.
+                        "writes": 0,
+                        "broadcasts": 0,
+                        "broadcast_bytes": 0,
+                        "active_hour": None,
+                        "active_minutes_mask": 0,
+                    },
+                )
+                entry["bytes"] = on_disk["bytes"]
+                if not entry.get("last_active_at"):
+                    entry["last_active_at"] = on_disk["last_active_at"]
+
+        return list(workspaces.values())
+
+    async def stored(self):
+        if self._manager is None:
+            return {}
+        return await self._manager.stored_workspaces_off_loop()
+
+    async def get(self):
+        self.write({"workspaces": self.gather(await self.stored())})
+
+
+class MetricsHandler(ActivityHandler):
+    """The same workspace numbers, in the format a Prometheus scrape wants.
+
+    Inherits the gathering rather than repeating it. Like the activity endpoint
+    it names every workspace on the instance, so it is served only on the
+    internal port. Prometheus cannot sign a request, so a metrics token is
+    accepted here as well as a read signature.
+    """
+
+    def allowed(self):
+        return internal.has_metrics_token(self.request) or super().allowed()
+
+    async def get(self):
+        stored = await self.stored()
+        samples = [metrics.sample_from_activity(entry) for entry in self.gather(stored)]
+        # The version parameter is part of the format's content type. Scrapers
+        # accept a bare text/plain, but tools that inspect the header expect it.
+        self.set_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.write(metrics.render(samples))
+
+
+class EvictHandler(InternalHandler):
+    """Closes the sockets a workspace still has open on this instance.
+
+    The gateway calls this the moment a workspace is suspended or moved to the
+    trash. Without it the refusal only takes effect at the next resolve, and a
+    socket already open never resolves again, so a tab that was watching when
+    the workspace was switched off carries on watching.
+
+    Served on the internal port only, to a request signed with an admin key: it
+    acts on a workspace by name and nothing outside the deployment has any
+    business asking for that.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    def post(self):
+        payload = self._decode_json_object()
+        if payload is None:
+            return
+
+        raw_slug = payload.get("workspace_slug")
+        if raw_slug is None:
+            slug = ""
+        elif not isinstance(raw_slug, str):
+            self.set_status(400)
+            self.write({"error": "workspace_slug must be a string"})
+            return
+        else:
+            slug = raw_slug.strip()
+        if not slug:
+            self.set_status(400)
+            self.write({"error": "workspace_slug is required"})
+            return
+
+        raw_reason = payload.get("reason")
+        if raw_reason is None:
+            reason = None
+        elif not isinstance(raw_reason, str):
+            self.set_status(400)
+            self.write({"error": "reason must be a string"})
+            return
+        else:
+            reason = raw_reason.strip() or None
+        evict = getattr(self._app, "evict_workspace", None)
+        if evict is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        closed = evict(slug, reason) if reason else evict(slug)
+        self.write({"workspace_slug": slug, "closed": closed})
+
+
+class RetireHandler(InternalHandler):
+    """Removes the environments a workspace's plan no longer keeps.
+
+    The gateway decides who is due and how far back their plan reaches, because
+    it is the one holding plans and workspaces. This end only knows how to find
+    a workspace's aged environments and remove them properly, which is why the
+    retention window arrives in the request rather than being configured here.
+
+    Internal, like the other underscore endpoints. It names a workspace and
+    deletes work inside it, so it is served on the internal port only, to a
+    request signed with an admin key.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    async def post(self):
+        payload = self._decode_json_object()
+        if payload is None:
+            return
+
+        raw_workspace_id = payload.get("workspace_id")
+        if raw_workspace_id is None:
+            workspace_id = ""
+        elif not isinstance(raw_workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+        else:
+            workspace_id = raw_workspace_id.strip()
+        if not workspace_id:
+            self.set_status(400)
+            self.write({"error": "workspace_id is required"})
+            return
+
+        older_than_days = payload.get("older_than_days")
+        try:
+            older_than_days = float(older_than_days)
+        except (TypeError, ValueError):
+            self.set_status(400)
+            self.write({"error": "older_than_days must be a number"})
+            return
+        if not math.isfinite(older_than_days) or older_than_days <= 0:
+            self.set_status(400)
+            self.write({"error": "older_than_days must be greater than zero"})
+            return
+
+        retire = getattr(self._app, "retire_workspace_off_loop", None)
+        if retire is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        try:
+            answer = await retire(
+                workspace_id,
+                older_than_days,
+                dry_run=bool(payload.get("dry_run", True)),
+            )
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "invalid workspace id"})
+            return
+        self.write(answer)
+
+
+class DropHandler(InternalHandler):
+    """Removes a whole workspace from this instance, files included.
+
+    Called by the gateway once a workspace's rows are gone for good: emptied
+    from the trash, or taken with a deleted account. Internal like the other
+    underscore endpoints: served on the internal port only, to a request signed
+    with an admin key.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    async def post(self):
+        payload = self._decode_json_object()
+        if payload is None:
+            return
+
+        drop = getattr(self._app, "drop_workspace", None)
+        if drop is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        try:
+            answer, pending = drop(payload.get("workspace_id"))
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "workspace_id is not a workspace id"})
+            return
+
+        freed = await asyncio.wrap_future(pending)
+        answer["removed"] = freed is not None
+        answer["bytes"] = freed or 0
+        self.write(answer)

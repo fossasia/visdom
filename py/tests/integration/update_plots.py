@@ -197,22 +197,23 @@ class NancolorHeatmapMixin:
             layout={"title": "hm"},
         )
 
-    def update_nancolor_heatmap(self, win, z, update_dir, x=None, y=None):
+    def update_nancolor_heatmap(self, win, z, update_dir, x=None, y=None, name=None):
         bg_z = [[0] * len(row) for row in z]
         return self.update(
             win,
             [
                 {
                     "type": "heatmap",
+                    "name": None,
                     "z": bg_z,
                     "x": x,
                     "y": y,
                     "showscale": False,
                     "colorscale": [[0, "gray"], [1, "gray"]],
                 },
-                {"type": "heatmap", "z": z, "x": x, "y": y},
+                {"type": "heatmap", "name": None, "z": z, "x": x, "y": y},
             ],
-            name=None,
+            name=name,
             updateDir=update_dir,
             append=update_dir != "replace",
         )
@@ -235,8 +236,7 @@ class TestHeatmapNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
         self.assertEqual(z[2], [5, 6])
 
     def test_append_row_extends_the_row_labels_once(self):
-        """Regression: falling through to the positional branch doubled the
-        labels instead of extending them once."""
+        """Append each row label once."""
         win = self.create_nancolor_heatmap()
         self.update_nancolor_heatmap(win, [[5, 6]], "appendRow", y=["e"])
         self.assertEqual(self.traces(win)[1]["y"], ["c", "d", "e"])
@@ -251,7 +251,12 @@ class TestHeatmapNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
     def test_replace_swaps_the_data_trace(self):
         win = self.create_nancolor_heatmap()
         self.update_nancolor_heatmap(win, [[9]], "replace", x=["only"], y=["one"])
-        self.assertEqual(self.data_z(win), [[9]])
+        background, data = self.traces(win)
+        self.assertEqual(data["z"], [[9]])
+        self.assertEqual(background["z"], [[0]])
+        for trace in (background, data):
+            self.assertEqual(trace["x"], ["only"])
+            self.assertEqual(trace["y"], ["one"])
 
 
 class TestHeatmapNancolorToggled(NancolorHeatmapMixin, PlotUpdateTestCase):
@@ -285,29 +290,19 @@ class TestHeatmapNancolorToggled(NancolorHeatmapMixin, PlotUpdateTestCase):
         self.assertEqual(background["z"], [[0, 0], [0, 0], [0, 0]])
 
     def test_update_adding_nancolor_inserts_the_background_first(self):
-        """Regression: traces draw in pdata order, so appending the new
-        background last painted its opaque, all-zero cells over the data
-        trace instead of sitting behind it. It has to land before the data
-        trace, matching every other path that creates one."""
+        """Draw the background underneath the data trace."""
         win = self.create_heatmap()
         self.update_nancolor_heatmap(win, [[5, 6]], "appendRow", y=["e"])
         self.assertIs(self.traces(win)[0].get("showscale"), False)
 
-    def test_replace_without_nancolor_then_append_labels_once(self):
-        """Regression: synthesizing the background update by pointing
-        straight at the data update's label lists (instead of copying them)
-        made both traces share one list object after a 'replace'. A later
-        appendRow then extended that single shared list once per trace,
-        doubling the new label on both.
-
-        The replace keeps the column count at 2 so the follow-up appendRow
-        passes shape validation and its ``+=`` actually runs.
-        """
+    def test_plain_replace_then_append_preserves_labels(self):
+        """A plain replacement leaves one trace with the new axis labels."""
         win = self.create_nancolor_heatmap()
         self.update_heatmap(win, [[9, 10]], "replace", x=["c1", "c2"], y=["one"])
         self.update_heatmap(win, [[5, 6]], "appendRow", y=["e"])
-        for trace in self.traces(win):
-            self.assertEqual(trace["y"], ["one", "e"])
+        traces = self.traces(win)
+        self.assertEqual(len(traces), 1)
+        self.assertEqual(traces[0]["y"], ["one", "e"])
 
     def test_replace_without_nancolor_removes_the_background_trace(self):
         """A plain 'replace' on a nancolor heatmap drops the background
@@ -319,6 +314,163 @@ class TestHeatmapNancolorToggled(NancolorHeatmapMixin, PlotUpdateTestCase):
         self.assertEqual(len(traces), 1)
         self.assertIsNot(traces[0].get("showscale"), False)
         self.assertEqual(traces[0]["z"], [[9, 10]])
+
+
+class TestHeatmapHiddenScale(NancolorHeatmapMixin, PlotUpdateTestCase):
+    def create_hidden_scale_heatmap(self):
+        return self.create_window(
+            [
+                {
+                    "type": "heatmap",
+                    "showscale": False,
+                    "z": [[1, 2], [3, 4]],
+                    "x": ["a", "b"],
+                    "y": ["c", "d"],
+                }
+            ]
+        )
+
+    def test_append_preserves_data_when_color_scale_is_hidden(self):
+        win = self.create_hidden_scale_heatmap()
+        resp = self.update_heatmap(win, [[5, 6]], "appendRow", y=["e"])
+        self.assertEqual(resp.code, 200)
+        (trace,) = self.traces(win)
+        self.assertEqual(trace["z"], [[1, 2], [3, 4], [5, 6]])
+        self.assertEqual(trace["y"], ["c", "d", "e"])
+        self.assertIs(trace["showscale"], False)
+
+    def test_replace_preserves_data_when_color_scale_is_hidden(self):
+        win = self.create_hidden_scale_heatmap()
+        resp = self.update_heatmap(win, [[9]], "replace", x=["only"], y=["one"])
+        self.assertEqual(resp.code, 200)
+        (trace,) = self.traces(win)
+        self.assertEqual(trace["z"], [[9]])
+        self.assertEqual(trace["x"], ["only"])
+        self.assertEqual(trace["y"], ["one"])
+
+    def test_nancolor_updates_when_the_data_scale_is_hidden(self):
+        win = self.create_hidden_scale_heatmap()
+        for z, y in (([[5, 6]], ["e"]), ([[7, 8]], ["f"])):
+            resp = self.update_nancolor_heatmap(win, z, "appendRow", x=["a", "b"], y=y)
+            self.assertEqual(resp.code, 200)
+        background, data = self.traces(win)
+        self.assertEqual(data["z"], [[1, 2], [3, 4], [5, 6], [7, 8]])
+        self.assertEqual(background["z"], [[0, 0]] * 4)
+        for trace in (background, data):
+            self.assertEqual(trace["y"], ["c", "d", "e", "f"])
+
+    def test_line_update_is_rejected_without_changing_heatmap(self):
+        import numpy as np
+        from unittest.mock import patch
+        from visdom import Visdom
+
+        win = self.create_hidden_scale_heatmap()
+        before = self.get_win_data(win)
+        client = Visdom.__new__(Visdom)
+        client.use_preflight_checks = False
+        client.offline = False
+        with patch.object(client, "_send") as send:
+            client.line(
+                X=np.array([1, 2]),
+                Y=np.array([3, 4]),
+                win=win,
+                env="main",
+                update="append",
+                opts={"title": "not a heatmap"},
+            )
+            self.assertEqual(send.call_args.kwargs["endpoint"], "update")
+            payload = send.call_args.args[0]
+        resp = self.post_json("/update", payload)
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
+
+
+class TestNamedNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
+    def assert_named_layers(self, win, z, y):
+        background, data = self.traces(win)
+        self.assertIs(background.get("showscale"), False)
+        self.assertEqual(data["z"], z)
+        self.assertEqual(background["z"], [[0] * len(row) for row in z])
+        for trace in (background, data):
+            self.assertEqual(trace["name"], "named")
+            self.assertEqual(trace["x"], ["a", "b"])
+            self.assertEqual(trace["y"], y)
+
+    def test_two_updates_reuse_named_layers_in_new_window(self):
+        win = "named-heatmap"
+        for z, y in (([[1, 2]], ["c"]), ([[3, 4]], ["d"])):
+            resp = self.update_nancolor_heatmap(
+                win, z, "appendRow", x=["a", "b"], y=y, name="named"
+            )
+            self.assertEqual(resp.code, 200)
+        self.assert_named_layers(win, [[1, 2], [3, 4]], ["c", "d"])
+
+    def test_two_updates_reuse_named_layers_after_delete(self):
+        win = self.create_heatmap()
+        self.assertEqual(self.update(win, [], delete=True).code, 200)
+        for z, y in (([[1, 2]], ["c"]), ([[3, 4]], ["d"])):
+            resp = self.update_nancolor_heatmap(
+                win, z, "appendRow", x=["a", "b"], y=y, name="named"
+            )
+            self.assertEqual(resp.code, 200)
+        self.assert_named_layers(win, [[1, 2], [3, 4]], ["c", "d"])
+
+    def test_two_updates_reuse_named_layers_after_background_insertion(self):
+        win = self.create_window(
+            [
+                {
+                    "type": "heatmap",
+                    "name": "named",
+                    "z": [[1, 2]],
+                    "x": ["a", "b"],
+                    "y": ["c"],
+                }
+            ]
+        )
+        for z, y in (([[3, 4]], ["d"]), ([[5, 6]], ["e"])):
+            resp = self.update_nancolor_heatmap(
+                win, z, "appendRow", x=["a", "b"], y=y, name="named"
+            )
+            self.assertEqual(resp.code, 200)
+        self.assert_named_layers(win, [[1, 2], [3, 4], [5, 6]], ["c", "d", "e"])
+
+    def test_new_named_pair_does_not_update_unrelated_heatmap(self):
+        win = self.create_window(
+            [
+                {
+                    "type": "heatmap",
+                    "name": "other",
+                    "z": [[9, 9]],
+                    "x": ["a", "b"],
+                    "y": ["c"],
+                }
+            ]
+        )
+        original = self.traces(win)[0]
+        for z, y in (([[1, 2]], ["c"]), ([[3, 4]], ["d"])):
+            resp = self.update_nancolor_heatmap(
+                win, z, "appendRow", x=["a", "b"], y=y, name="named"
+            )
+            self.assertEqual(resp.code, 200)
+        other, background, data = self.traces(win)
+        self.assertEqual(other, original)
+        self.assertEqual(background["name"], "named")
+        self.assertEqual(data["name"], "named")
+        self.assertEqual(background["z"], [[0, 0], [0, 0]])
+        self.assertEqual(data["z"], [[1, 2], [3, 4]])
+        for trace in (background, data):
+            self.assertEqual(trace["x"], ["a", "b"])
+            self.assertEqual(trace["y"], ["c", "d"])
+
+    def test_named_replace_keeps_both_layer_names(self):
+        win = self.create_heatmap()
+        self.assertEqual(self.update(win, [], delete=True).code, 200)
+        for z in ([[1, 2]], [[3, 4]]):
+            resp = self.update_nancolor_heatmap(
+                win, z, "replace", x=["a", "b"], y=["c"], name="named"
+            )
+            self.assertEqual(resp.code, 200)
+        self.assert_named_layers(win, [[3, 4]], ["c"])
 
 
 class TestTraceUpdates(PlotUpdateTestCase):
@@ -385,6 +537,121 @@ class TestTraceUpdates(PlotUpdateTestCase):
             name="t1",
         )
         self.assertEqual(resp.code, 400)
+
+
+class TestNamedUpdateWithUnnamedTraces(PlotUpdateTestCase):
+    """A pane may hold traces with no ``name`` -- ``plotlyplot`` stores Plotly
+    traces as they are, and Plotly omits ``name`` unless it is set. A named
+    update never matches such a trace, and must not fail on it either (#2349).
+    """
+
+    def create_mixed(self):
+        """One trace named ``a`` and one without a name."""
+        return self.create_window(
+            [
+                {"type": "scatter", "x": [1], "y": [1], "name": "a"},
+                {"type": "scatter", "x": [1, 2], "y": [1, 2]},
+            ],
+            layout={"title": "mixed"},
+        )
+
+    def test_a_named_append_adds_a_new_trace(self):
+        win = self.create_mixed()
+        resp = self.update(
+            win,
+            [{"type": "scatter", "x": [3], "y": [3]}],
+            name="b",
+            append=True,
+            opts={"markers": False},
+        )
+        self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual([t.get("name") for t in traces], ["a", None, "b"])
+        self.assertEqual(traces[1]["x"], [1, 2])
+        self.assertEqual(traces[2]["x"], [3])
+
+    def test_a_named_append_updates_only_the_trace_it_names(self):
+        win = self.create_mixed()
+        resp = self.update(
+            win,
+            [{"type": "scatter", "x": [3], "y": [3]}],
+            name="a",
+            append=True,
+            opts={"markers": False},
+        )
+        self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual(traces[0]["x"], [1, 3])
+        self.assertEqual(traces[1]["x"], [1, 2])
+
+    def test_removing_a_missing_name_is_a_no_op(self):
+        win = self.create_mixed()
+        before = self.get_win_data(win)
+        resp = self.update(win, [], name="b", delete=True)
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.body.decode(), win)
+        after = self.get_win_data(win)
+        self.assertEqual(after["version"], before["version"])
+        self.assertEqual(after["content"]["data"], before["content"]["data"])
+
+    def test_a_named_heatmap_update_adds_one_trace_with_that_name(self):
+        """The heatmap added for a new name carries it, so the next update with
+        that name finds the trace instead of adding another one.
+        """
+        win = self.create_heatmap()
+        for z in ([[5, 6], [7, 8]], [[9, 9], [9, 9]]):
+            resp = self.update(
+                win,
+                [{"type": "heatmap", "z": z, "x": None, "y": None}],
+                name="b",
+                updateDir="replace",
+                append=False,
+            )
+            self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual([t.get("name") for t in traces], [None, "b"])
+        self.assertEqual(traces[1]["z"], [[9, 9], [9, 9]])
+
+        resp = self.update(win, [], name="b", delete=True)
+        self.assertEqual(resp.code, 200)
+        self.assertEqual([t.get("name") for t in self.traces(win)], [None])
+
+    def test_a_named_heatmap_replace_keeps_the_requested_name(self):
+        """A replace copies every payload key onto the trace. A payload with
+        ``"name": None`` must not unname the trace, or the next update with
+        that name finds nothing and adds a duplicate heatmap.
+        """
+        win = self.create_heatmap()
+
+        def replace_b(z, **extra):
+            resp = self.update(
+                win,
+                [{"type": "heatmap", "z": z, "x": None, "y": None, **extra}],
+                name="b",
+                updateDir="replace",
+                append=False,
+            )
+            self.assertEqual(resp.code, 200)
+
+        replace_b([[5, 6], [7, 8]])
+        replace_b([[1, 1], [1, 1]], name=None)
+        names = [t.get("name") for t in self.traces(win)]
+        self.assertEqual(names.count("b"), 1, names)
+
+        replace_b([[2, 2], [2, 2]])
+        traces = self.traces(win)
+        names = [t.get("name") for t in traces]
+        self.assertEqual(names, [None, "b"])
+        self.assertEqual(traces[1]["z"], [[2, 2], [2, 2]])
+
+    def test_a_named_append_without_opts_takes_the_fast_path(self):
+        """With no ``opts`` the append is checked by ``appendable`` first."""
+        win = self.create_mixed()
+        resp = self.update(
+            win, [{"type": "scatter", "x": [3], "y": [3]}], name="a", append=True
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.traces(win)[0]["x"], [1, 3])
 
 
 class TestMarkerUpdates(PlotUpdateTestCase):

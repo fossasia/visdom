@@ -20,10 +20,218 @@ import tornado.web
 import tornado.websocket
 
 from visdom.server.server_state import StateAccessorsMixin
+from visdom.server.workspace_manager import WorkspaceAuthError
 from visdom.utils.shared_utils import NanSafeEncoder
 
+# POST endpoints that mutate environment state; viewers are denied these.
+WRITE_ENDPOINTS = {
+    "events",
+    "update",
+    "close",
+    "delete_env",
+    "save",
+    "fork_env",
+    "upload_env",
+    "restore_run",
+}
 
-class BaseWebSocketHandler(StateAccessorsMixin, tornado.websocket.WebSocketHandler):
+FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log", "hparams"}
+
+# Methods that must not change server state, so they need no origin check.
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+# Sec-Fetch-Site values a browser sends for a request made by the visdom page
+# itself ("same-origin") or typed by the user ("none").
+TRUSTED_FETCH_SITES = {"same-origin", "none"}
+
+
+def is_cross_site_request(request, get_changes_state=False):
+    """True when a browser sent this request from another site's page.
+
+    Non-browser clients send neither header and are not affected.
+    """
+    if request.method in SAFE_METHODS and not get_changes_state:
+        return False
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site is not None:
+        # Compares no host names, so it holds behind a reverse proxy too.
+        return fetch_site not in TRUSTED_FETCH_SITES
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return False
+    if origin == "null":
+        return True
+    # Older browsers send only Origin. Compare it with our own origin, taking
+    # scheme, host and port from X-Forwarded-* when a proxy sets them.
+    wanted = _parse_origin(origin)
+    if wanted is None:
+        return True
+    scheme = _first_forwarded(request, "X-Forwarded-Proto") or request.protocol
+    forwarded_port = _first_forwarded(request, "X-Forwarded-Port")
+    ours = set()
+    for host in (request.host, _first_forwarded(request, "X-Forwarded-Host")):
+        own = _parse_origin("{0}://{1}".format(scheme, host), forwarded_port)
+        if host and own is not None:
+            ours.add(own)
+    if wanted in ours:
+        return False
+    if any(wanted[1] == hostname for _, hostname, _ in ours):
+        _warn_unmatched_proxy_origin(origin)
+    return True
+
+
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _parse_origin(origin, port_if_missing=""):
+    """``(scheme, hostname, port)`` of an origin, or None if malformed."""
+    scheme, sep, authority = origin.lower().partition("://")
+    if not sep or scheme not in DEFAULT_PORTS or not authority:
+        return None
+    if any(c in authority for c in "/?#@\\"):
+        return None
+    hostname, colon, port = authority.rpartition(":")
+    if not colon or hostname.endswith(":") or "]" in port:
+        hostname, port = authority, port_if_missing
+    if not hostname:
+        return None
+    try:
+        port = int(port) if port else DEFAULT_PORTS[scheme]
+    except ValueError:
+        return None
+    return scheme, hostname, port
+
+
+_warned_unmatched_proxy_origin = False
+
+
+def _warn_unmatched_proxy_origin(origin):
+    """Say once why a page on this server's own hostname was refused."""
+    global _warned_unmatched_proxy_origin
+    if _warned_unmatched_proxy_origin:
+        return
+    _warned_unmatched_proxy_origin = True
+    logging.warning(
+        "Refused a request from %s: the host name matches this server, but "
+        "the scheme or port the browser used does not reach Visdom. If Visdom "
+        "runs behind a proxy, have it pass them on, e.g. for nginx: "
+        "proxy_set_header X-Forwarded-Proto $scheme; "
+        "proxy_set_header X-Forwarded-Port $server_port;",
+        origin,
+    )
+
+
+def _first_forwarded(request, header):
+    """First value of a proxy header, which may list one entry per hop."""
+    return request.headers.get(header, "").split(",")[0].strip().lower()
+
+
+def build_cloud_context(slug, role):
+    """Serialise the console context for the index template, or None when not in a workspace."""
+    if not slug:
+        return None
+    payload = json.dumps({"slug": slug, "role": role})
+    return payload.replace("</", "<\\/")
+
+
+class WorkspaceScopedMixin:
+    """Shared workspace resolution and state-binding for HTTP and socket handlers.
+
+    ``resolve_workspace`` maps the request's X-Visdom-Workspace header plus its
+    credential (the X-API-KEY header on the write path, or the ``session_token``
+    cookie on the browser read path) to (workspace_id, role) via the gateway.
+
+    ``bind_workspace`` then swaps the handler's ``server_state`` for that
+    workspace's own one. Every accessor a handler reads through resolves against
+    whichever state is bound, so the handler bodies need to know nothing about
+    workspaces. Returns None (no binding) for ordinary keyless or local traffic,
+    which leaves the server's own state in place.
+    """
+
+    workspace_id = None
+    workspace_slug = None
+    workspace_role = None
+
+    @property
+    def readonly(self):
+        return self.workspace_role == "viewer" or super().readonly
+
+    @property
+    def workspace_manager(self):
+        """The gateway resolver, carried on the state every handler is given.
+
+        Passing it as a handler argument instead would mean every handler that
+        overrides ``initialize`` with its own signature had to accept it.
+        """
+        return getattr(self._bound_state, "workspace_manager", None)
+
+    @property
+    def workspace_env_manager(self):
+        return getattr(self._bound_state, "workspace_env_manager", None)
+
+    @property
+    def _bound_state(self):
+        """The state this handler was given, if it was given one at all.
+
+        A handler registered without one, such as the health endpoint, has no
+        state to scope and no managers to find; it must not raise on the way to
+        discovering that.
+        """
+        return getattr(self, "server_state", None)
+
+    def resolve_workspace(self):
+        asked = self._workspace_credential()
+        if asked is None:
+            return None
+        method, credential, workspace_slug = asked
+        return getattr(self.workspace_manager, method)(credential, workspace_slug)
+
+    async def resolve_workspace_off_loop(self):
+        asked = self._workspace_credential()
+        if asked is None:
+            return None
+        return await self.workspace_manager.resolve_off_loop(*asked)
+
+    def _workspace_credential(self):
+        if self.workspace_manager is None:
+            return None
+        # Socket test doubles stand in a bare object for the request, and a
+        # connection with no headers carries no workspace to resolve either way.
+        headers = getattr(getattr(self, "request", None), "headers", None)
+        if headers is None:
+            return None
+        workspace_slug = headers.get("X-Visdom-Workspace")
+        if not workspace_slug:
+            return None
+        api_key = headers.get("X-API-KEY")
+        session_token = self.get_cookie("session_token")
+        if api_key:
+            return "resolve", api_key, workspace_slug
+        if session_token:
+            return "resolve_session", session_token, workspace_slug
+        raise WorkspaceAuthError(401, "Sign in to use this workspace.")
+
+    def storage_refusal(self):
+        if self.workspace_id is None or self.workspace_manager is None:
+            return None
+        return self.workspace_manager.storage_refusal(self.workspace_id)
+
+    def bind_workspace(self, workspace_id, slug=None):
+        self.workspace_id = workspace_id
+        if self.workspace_env_manager is None:
+            return
+        if slug is None:
+            # Socket test doubles have no request, hence the guard rather than
+            # a direct attribute read.
+            request = getattr(self, "request", None)
+            if request is not None:
+                slug = request.headers.get("X-Visdom-Workspace")
+        self.server_state = self.workspace_env_manager.space(workspace_id, slug=slug)
+
+
+class BaseWebSocketHandler(
+    WorkspaceScopedMixin, StateAccessorsMixin, tornado.websocket.WebSocketHandler
+):
     """
     Implements any required overriden functionality from the basic tornado
     websocket handler. Also contains some shared logic for all WebSocketHandler
@@ -45,8 +253,28 @@ class BaseWebSocketHandler(StateAccessorsMixin, tornado.websocket.WebSocketHandl
             return None
         return self.get_secure_cookie("user_password")
 
+    def check_origin(self, origin):
+        """Check the socket handshake like the HTTP handlers do."""
+        return not is_cross_site_request(self.request, get_changes_state=True)
 
-class BaseHandler(StateAccessorsMixin, tornado.web.RequestHandler):
+    def write_message(self, message, binary=False):
+        try:
+            return super().write_message(message, binary)
+        except tornado.websocket.WebSocketClosedError:
+            logging.debug("Dropped a message for a closed socket")
+            return None
+
+    async def get(self, *args, **kwargs):
+        try:
+            await self.resolve_workspace_off_loop()
+        except WorkspaceAuthError:
+            pass
+        return await super().get(*args, **kwargs)
+
+
+class BaseHandler(
+    WorkspaceScopedMixin, StateAccessorsMixin, tornado.web.RequestHandler
+):
     """
     Implements any required overriden functionality from the basic tornado
     request handlers, and contains any convenient shared logic helpers.
@@ -89,6 +317,13 @@ class BaseHandler(StateAccessorsMixin, tornado.web.RequestHandler):
         self.set_header("X-Content-Type-Options", "nosniff")
         self.finish(body)
 
+    def render(self, template_name, **kwargs):
+        kwargs.setdefault(
+            "cloud_context",
+            build_cloud_context(self.workspace_slug, self.workspace_role),
+        )
+        return super().render(template_name, **kwargs)
+
     def write_text(self, body):
         """Answer with ``body`` as a plain-text body, typed and inert.
 
@@ -113,9 +348,61 @@ class BaseHandler(StateAccessorsMixin, tornado.web.RequestHandler):
             return False
         return True
 
+    # True on handlers whose GET creates server-side state.
+    get_changes_state = False
+
     def __init__(self, *request, **kwargs):
         self.include_host = False
         super(BaseHandler, self).__init__(*request, **kwargs)
+
+    async def prepare(self):
+        """Bind a workspace-authenticated request to its workspace's state slice.
+
+        Engages only when the request carries the X-Visdom-Workspace header (set
+        by the python client on the write path, or injected by nginx from the
+        ``/vis/w/<slug>/`` path on the browser read path), so ordinary visdom
+        traffic (health checks, keyless clients) is unaffected. Authenticates via
+        either the X-API-KEY header (write path) or the ``session_token`` cookie
+        (browser read path), denies writes for the viewer role, denies new data
+        while the gateway says the workspace is out of storage, and re-points this
+        handler's state/storage/subs/sources at that workspace's isolated space so
+        all subsequent handler logic operates on that workspace's environments.
+        """
+        if is_cross_site_request(self.request, self.get_changes_state):
+            self.set_status(403)
+            self.finish({"error": "Cross-site requests are not allowed."})
+            return
+        try:
+            resolved = await self.resolve_workspace_off_loop()
+        except WorkspaceAuthError as exc:
+            self.set_status(exc.status_code)
+            self.finish({"error": exc.message})
+            return
+        if resolved is None:
+            return
+
+        workspace_id, role = resolved
+        self.workspace_slug = self.request.headers.get("X-Visdom-Workspace")
+        self.workspace_role = role
+        if role == "viewer" and self._writes():
+            self.set_status(403)
+            self.finish({"error": "Your role is read-only in this workspace."})
+            return
+        refusal = self.workspace_manager.storage_refusal(workspace_id)
+        if refusal and self._writes(FILL_ENDPOINTS):
+            self.set_status(402)
+            self.finish({"error": refusal})
+            return
+
+        self.bind_workspace(workspace_id)
+
+    def _writes(self, endpoints=WRITE_ENDPOINTS):
+        endpoint = self.request.path.rstrip("/").rsplit("/", 1)[-1]
+        return (
+            self.request.method == "POST"
+            and not self.path_args
+            and endpoint in endpoints
+        )
 
     def get_current_user(self):
         """

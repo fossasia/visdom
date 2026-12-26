@@ -19,12 +19,17 @@ Two of them are subtle enough to be worth pinning down explicitly:
   an autouse fixture for that; the paired tests below are what prove it works.
 """
 
+import copy
 import io
+import itertools
 import json
 import math
 import os
+import threading
+import time
 import uuid
 import warnings
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -494,6 +499,156 @@ def test_warn_once_honours_the_warning_type():
         warn_once("going away", DeprecationWarning)
 
 
+class _ParkedCheckSet(set):
+    """A seen-set whose checks park, each in its own numbered slot.
+
+    Every membership check records its answer *before* parking, and
+    the caller cannot leave until the test releases its slot — so the
+    test controls exactly when recorded answers turn into adds.
+    ``itertools.count`` hands out slot numbers atomically, which is
+    what lets two threads claim slots without their own lock.
+    A wait that outlives its release is recorded in ``expired`` for
+    the main thread to assert on: an assert raised here would run on
+    a worker thread, and pytest would never see it fail.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._slots = itertools.count()
+        self.parked = {}
+        self.release = {}
+        self.expired = []
+
+    def __contains__(self, item):
+        result = set.__contains__(self, item)
+        slot = next(self._slots)
+        parked, release = threading.Event(), threading.Event()
+        self.parked[slot], self.release[slot] = parked, release
+        parked.set()
+        # Safety valve only: the test releases the slot, and a wait
+        # that outlives it means the test itself is broken. The expiry
+        # is recorded rather than asserted — this is a worker thread,
+        # and its assert would not fail the test — so the main thread
+        # can report it after the joins.
+        if not release.wait(timeout=10):
+            self.expired.append(slot)
+        return result
+
+
+def _await_park(seen, slot, timeout=10):
+    """Block until the slot's owner parks — its answer is then on record.
+
+    The slot appears in ``parked`` only once its thread reaches the
+    check, so waiting for the key (then the event, already set) is
+    proof the thread got there; indexing the dict directly would race
+    a thread that is still on its way.
+    """
+    deadline = time.monotonic() + timeout
+    while slot not in seen.parked:
+        assert time.monotonic() < deadline, "thread in slot {0} never parked".format(
+            slot
+        )
+        time.sleep(0.001)
+    assert seen.parked[slot].wait(timeout=timeout)
+
+
+def test_warn_once_warns_once_when_threads_race_on_one_message(monkeypatch):
+    """Concurrent first calls with the same message warn exactly once.
+
+    The check-then-add on the module set used to be unlocked, so two
+    threads could each decide the same message was new and both warn.
+    Thread A is parked inside its membership check, answer recorded,
+    before thread B runs at all; the test then proves where B is
+    *before releasing anyone*, so no schedule can produce a false
+    pass:
+
+    * unlocked code: B parks in its own slot with its own answer on
+      record, and only then is either thread released — both
+      provably warn, and the assert fails.
+    * locked code: B is queued on the lock A holds while parked, so
+      B cannot even check until A has added; exactly one warning.
+    """
+    seen = _ParkedCheckSet()
+    monkeypatch.setattr(shared_utils, "_seen_warnings", seen)
+
+    def racer():
+        warn_once("raced message")
+
+    with warnings.catch_warnings(record=True) as recorder:
+        warnings.simplefilter("always")
+        first = threading.Thread(target=racer)
+        first.start()
+        # A is parked inside its check, the answer decided but unacted on.
+        _await_park(seen, 0)
+
+        second = threading.Thread(target=racer)
+        second.start()
+
+        # Which implementation is under test? A holds the lock across
+        # its check if and only if the code takes one: probing it from
+        # here cannot race B, which cannot pass A in either case.
+        lock = shared_utils._seen_warnings_lock
+        if lock.acquire(blocking=False):
+            try:
+                # Nothing holds the lock: the unlocked code. B is free
+                # to park in its own check, and its answer is already
+                # recorded by the time it does.
+                _await_park(seen, 1)
+            finally:
+                lock.release()
+            seen.release[0].set()
+            seen.release[1].set()
+        else:
+            # Parked A holds the lock: B can only be queued on it, so
+            # mutual exclusion already orders A's add before B's check.
+            seen.release[0].set()
+            # B gets the slot once A lets the lock go; park proof
+            # before it is released, same as above.
+            _await_park(seen, 1)
+            seen.release[1].set()
+
+        first.join(timeout=10)
+        second.join(timeout=10)
+        # A join with a timeout returns silently on expiry — the expired
+        # slots only prove the checks were stuck, this proves the workers
+        # themselves made it out.
+        assert not first.is_alive(), "first racer never finished"
+        assert not second.is_alive(), "second racer never finished"
+        caught = list(recorder)
+
+    assert not seen.expired, "a parked check outlived the test's release"
+    assert len(caught) == 1
+
+
+def test_warn_once_after_fork_handler_replaces_a_held_lock():
+    """A forked child must not inherit a lock held by a vanished thread.
+
+    Simulate the fork moment: the lock is held (by this "vanishing"
+    thread), then the ``after_in_child`` handler runs, then the child's
+    first ``warn_once`` must go through on the rebound lock instead of
+    blocking forever on the stale one. Every step is probed *before*
+    ``warn_once`` is called, so a handler regression fails an assert
+    here rather than deadlocking on the stale lock this very thread
+    holds.
+    """
+    if not hasattr(os, "register_at_fork"):
+        pytest.skip("no fork support on this platform (e.g. Windows)")
+    stale = shared_utils._seen_warnings_lock
+    assert stale.acquire(timeout=5), "another test left the lock held"
+    try:
+        shared_utils._reinit_warn_once_lock_after_fork()
+        replacement = shared_utils._seen_warnings_lock
+        assert replacement is not stale, "handler left the stale lock in place"
+        assert replacement.acquire(
+            timeout=5
+        ), "handler installed a lock somebody else holds"
+        replacement.release()
+        with pytest.warns(UserWarning, match="fresh lock message"):
+            warn_once("fresh lock message")
+    finally:
+        stale.release()
+
+
 def test_reset_fixture_isolates_a_message_part_one():
     """Raise a warning that the next test raises again (see part two)."""
     with pytest.warns(UserWarning, match="shared between tests"):
@@ -590,6 +745,7 @@ def test_new_window_id_is_prefixed():
         (2.0, 2),
         (np.int32(4), 4),
         (np.float64(5.0), 5),
+        (np.longdouble(2) ** 64, 2**64),
         (np.array([6]), 6),
     ],
 )
@@ -607,7 +763,16 @@ def test_slider_index_rejects_non_numbers(index):
         _coerce_image_slider_index(index)
 
 
-@pytest.mark.parametrize("index", [2.5, float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "index",
+    [
+        2.5,
+        float("nan"),
+        float("inf"),
+        Fraction(2**54 - 1, 2**54),  # Rounds to 1.0 as a Python float.
+        np.nextafter(np.longdouble(1), np.longdouble(0)),
+    ],
+)
 def test_slider_index_rejects_unusable_floats(index):
     """A fractional or non-finite float cannot name a frame."""
     with pytest.raises(ValueError):
@@ -624,3 +789,216 @@ def test_math_isnan_would_raise_on_a_string():
     """Documents why _is_missing_value guards on type before calling isnan."""
     with pytest.raises(TypeError):
         math.isnan("cat")
+
+
+# -- copy_json_data ----------------------------------------------------------
+
+
+def _env_document():
+    """An env-shaped document holding every JSON type at several depths."""
+    return {
+        "jsons": {
+            "win_0": {
+                "id": "win_0",
+                "title": "loss",
+                "version": 3,
+                "inflate": True,
+                "width": None,
+                "content": {
+                    "data": [
+                        {
+                            "x": [0.0, 1.5, 2.0],
+                            "y": [1, 2, 3],
+                            "name": "train",
+                            "marker": {"color": ["#fff", "#000"], "size": 10},
+                        }
+                    ],
+                    "layout": {"title": {"text": "loss"}, "showlegend": False},
+                },
+            }
+        },
+        "reload": {"width": 1280, "height": None},
+    }
+
+
+def _containers(value, seen=None):
+    """Every dict and list reachable from ``value``, by identity."""
+    if seen is None:
+        seen = {}
+    if id(value) in seen:
+        return seen
+    if isinstance(value, dict):
+        seen[id(value)] = value
+        for key, item in value.items():
+            _containers(key, seen)
+            _containers(item, seen)
+    elif isinstance(value, (list, tuple)):
+        seen[id(value)] = value
+        for item in value:
+            _containers(item, seen)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        _env_document(),
+        {},
+        [],
+        {"empty_dict": {}, "empty_list": [], "zero": 0, "false": False},
+        [[1, 2], [3, [4, {"five": 5}]]],
+        {"mixed": [1, "two", 3.0, None, True, {"four": [4]}]},
+        "a bare string",
+        3.5,
+        None,
+    ],
+    ids=[
+        "env",
+        "empty_dict",
+        "empty_list",
+        "empty_containers",
+        "nested_lists",
+        "mixed_list",
+        "bare_string",
+        "bare_float",
+        "bare_none",
+    ],
+)
+def test_copy_json_data_agrees_with_deepcopy(document):
+    """The contract: an outcome indistinguishable from ``copy.deepcopy``."""
+    assert shared_utils.copy_json_data(document) == copy.deepcopy(document)
+
+
+def test_copy_json_data_shares_no_container_with_its_source():
+    """What the copy is *for*: a worker can walk it while the loop writes."""
+    live = _env_document()
+
+    copied = shared_utils.copy_json_data(live)
+
+    assert copied == live
+    assert not set(_containers(copied)) & set(_containers(live))
+
+
+def test_copy_json_data_leaves_the_source_alone_when_the_copy_is_rewritten():
+    live = _env_document()
+    trace = live["jsons"]["win_0"]["content"]["data"][0]
+
+    copied = shared_utils.copy_json_data(live)
+    copied["jsons"]["win_0"]["content"]["data"][0]["x"].append(9.0)
+    copied["jsons"]["win_1"] = {"id": "win_1"}
+
+    assert trace["x"] == [0.0, 1.5, 2.0]
+    assert list(live["jsons"]) == ["win_0"]
+
+
+def test_copy_json_data_copies_a_list_of_scalars_as_a_new_list():
+    """The slice shortcut has to produce a list, not share the original."""
+    live = {"x": [1.0, 2.0, 3.0]}
+
+    copied = shared_utils.copy_json_data(live)
+    copied["x"].append(4.0)
+
+    assert live["x"] == [1.0, 2.0, 3.0]
+
+
+def test_copy_json_data_keeps_a_shared_reference_shared():
+    """Two panes built from one object stay one object, as under deepcopy."""
+    trace = {"x": [1, 2]}
+    live = {"first": trace, "second": trace}
+
+    copied = shared_utils.copy_json_data(live)
+
+    assert copied["first"] is copied["second"]
+    assert copied["first"] is not trace
+
+
+def test_copy_json_data_terminates_on_a_cycle():
+    """A self-referential document is a RecursionError without the memo."""
+    live = {"name": "root"}
+    live["self"] = live
+    live["also"] = [live]
+
+    copied = shared_utils.copy_json_data(live)
+
+    assert copied["self"] is copied
+    assert copied["also"][0] is copied
+    assert copied is not live
+
+
+def test_copy_json_data_does_not_share_a_mutable_inside_a_tuple():
+    """The trap the scalar check exists for.
+
+    A list holding a tuple holds something ``copy.deepcopy`` would copy, so
+    testing "no element is a dict or a list" and slicing would hand the copy
+    the source's own list -- reachable, mutable, and shared.
+    """
+    inner = [1, 2]
+    live = {"rows": [(inner,)]}
+
+    copied = shared_utils.copy_json_data(live)
+    copied["rows"][0][0].append(3)
+
+    assert inner == [1, 2]
+
+
+def test_copy_json_data_copies_a_value_json_cannot_represent():
+    """Anything not JSON falls back to deepcopy rather than being shared."""
+    live = {"array": np.array([1.0, 2.0])}
+
+    copied = shared_utils.copy_json_data(live)
+    copied["array"][0] = 99.0
+
+    assert live["array"][0] == 1.0
+
+
+def test_copy_json_data_copies_a_non_string_key():
+    """JSON keys are strings, but nothing here may assume the caller's are."""
+    inner = [1]
+    live = {(1, 2): inner}
+
+    copied = shared_utils.copy_json_data(live)
+    copied[(1, 2)].append(2)
+
+    assert inner == [1]
+
+
+def test_copy_json_data_keeps_bool_and_int_apart():
+    """``True`` is an ``int``; a copy that forgets writes ``1`` to disk."""
+    copied = shared_utils.copy_json_data({"flags": [True, 1, False, 0]})
+
+    assert [type(value) for value in copied["flags"]] == [bool, int, bool, int]
+
+
+def test_copy_json_data_does_not_rebuild_an_immutable_scalar():
+    """Strings and numbers are shared, which is what deepcopy does too."""
+    text = "a title long enough not to be interned by accident"
+    live = {"title": text, "points": [1.5]}
+
+    copied = shared_utils.copy_json_data(live)
+
+    assert copied["title"] is text
+    assert copied["points"][0] is live["points"][0]
+
+
+def test_copy_json_data_copies_a_scalar_subclass_rather_than_sharing_it():
+    """A ``str`` subclass is only as immutable as its instance state.
+
+    Sharing one would hand the copy an object whose attributes the live env
+    can still rewrite -- the very thing the copy exists to prevent -- so a
+    subclass takes the deepcopy fallback like any other non-JSON value, and
+    only the exact built-in scalar types are handed back as they are.
+    """
+
+    class Tagged(str):
+        pass
+
+    tagged = Tagged("loss")
+    tagged.history = [1]
+    live = {"title": tagged, "panes": [tagged]}
+
+    copied = shared_utils.copy_json_data(live)
+    copied["title"].history.append(2)
+
+    assert tagged.history == [1]
+    assert copied["title"] == "loss"
+    assert copied["panes"][0] is copied["title"]

@@ -19,18 +19,39 @@ them. A number produced here can be re-run on any two commits.
 | `update_append.py` | What does the server spend appending one point to a plot? |
 | `payload_build.py` | What does the Python client spend building one payload? |
 | `encode.py` | What do `NanSafeEncoder` and `stringify` cost over `json.dumps`? |
+| `experiment_scan.py` | What does a search over every environment on disk cost? |
+| `server_memory.py` | How does server RSS change as traces, visited dashboards, or polling queues grow? |
+| `env_snapshot.py` | What does the copy an environment save starts from cost? |
+| `media_encode.py` | What does sending an image cost, and what does the PNG level trade? |
 
 ```bash
 python example/benchmarks/update_append.py
 python example/benchmarks/update_append.py --breakdown
 python example/benchmarks/payload_build.py
 python example/benchmarks/encode.py
+python example/benchmarks/experiment_scan.py
+python example/benchmarks/env_snapshot.py
+python example/benchmarks/media_encode.py
 ```
 
 Each accepts `--sizes` (comma-separated workload sizes), `--repeat` (timed
 calls per size) and `--warmup` (untimed calls first). `--breakdown` re-runs the
 append with the operations on the update path wrapped in timers, for a tenth
-of `--repeat`.
+of `--repeat`. `experiment_scan.py` also takes `--envs`, how many environments
+to put on disk, and `env_snapshot.py` takes `--panes`, how many windows to put
+in the environment it copies. `media_encode.py` reads `--sizes` as image edges
+in pixels, so its workload grows with the square of them.
+
+`experiment_scan.py` and `env_snapshot.py` compare two implementations in one
+process, timing them alternately. Running one side per process would measure
+the machine's drift between the two runs as much as the code, which is the trap
+that makes import- and scan-time comparisons look like wins.
+
+`env_snapshot.py` inlines its baseline, because dev's snapshot is a single
+`copy.deepcopy` call. `experiment_scan.py` cannot: its baseline is a whole
+class, so it reads dev's `json_store.py` out of git with `git show` and imports
+it as a second live module. That needs an `upstream` remote, since the baseline
+is `git merge-base upstream/dev HEAD`.
 
 ## How they measure
 
@@ -107,3 +128,46 @@ Small-payload client numbers are a floor, not a cost: a one-point append costs
 the client far less than the wire it is about to cross. Client CPU matters for
 large arrays, for media encodes, and under `AsyncVisdom`, where it is
 GIL-serialised across the bridge's threads.
+
+`media_encode.py` is where that last case is visible: the PNG encode is the
+whole cost of an image, it is charged per pixel, and the level it runs at is
+the one lever over it. Noise would make that table unreadable -- an
+incompressible image takes the same time and the same bytes at every level --
+so the fixture is a smooth, correlated-channel picture, like a photograph or a
+rendered plot.
+
+## Live server memory
+
+On macOS or Linux, run the three independent workloads with:
+
+```sh
+python example/benchmarks/server_memory.py
+```
+
+Each workload starts a fresh loopback-only server from the checkout on an
+OS-assigned port with temporary storage. The benchmark uses the HTTP and
+polling endpoints directly, so it needs no browser or downloaded frontend
+assets.
+
+- `trace` appends batches to one live line without viewers. Check
+  `retained_points` alongside RSS as you vary `--updates` or `--batch-size`.
+- `dashboards` seeds saved environments, restarts the server, then visits each
+  dashboard and drains its messages before moving on. Vary `--dashboards` and
+  `--points-per-trace`. Try `--env-idle-seconds 10 --settle-seconds 25` to measure
+  the existing idle eviction setting against the default, which disables it.
+- `polling` replaces points in a fixed-size trace while one viewer stops
+  polling. It measures RSS before draining and verifies the backlog afterward.
+  Keep this run short enough for the server's stale-viewer timeout. A reaped
+  viewer fails the benchmark instead of reporting an empty backlog.
+
+Pass one workload name as the positional argument to run it alone. JSON output
+includes settings, RSS before and after the requests, RSS after the optional
+settle period, the highest observed RSS, and p50/p95 HTTP latency in
+milliseconds. Dashboard latency covers the environment-load request. Polling
+drains and final verification reads are excluded from latency. The final reads
+for the trace and polling workloads happen after the last RSS sample.
+
+RSS measures the server process, including its allocator and runtime.
+`sampled_peak_rss_kib` can miss spikes between samples. Use the same workload
+settings and sample interval when comparing commits, and repeat runs before
+drawing conclusions from small changes.

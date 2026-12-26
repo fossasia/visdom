@@ -33,8 +33,13 @@ asserted here.
 """
 
 import base64
+import contextlib
 import io
+import json
+import os
+import re
 import sys
+import types
 from unittest.mock import patch
 
 import numpy as np
@@ -282,6 +287,250 @@ def test_image_rejects_unsupported_shapes(offline_client, img, message):
         offline_client.image(img)
 
 
+@pytest.mark.parametrize(
+    "shape",
+    [(224, 224, 3), (64, 64, 4), (28, 28, 1), (5, 5, 3)],
+    ids=["rgb", "rgba", "gray", "smallest"],
+)
+def test_image_points_a_channels_last_array_to_transpose(offline_client, shape):
+    """PIL, OpenCV and matplotlib give HxWxC; say so instead of '224 channels'."""
+    with pytest.raises(ValueError) as error:
+        offline_client.image(np.zeros(shape, dtype=np.uint8))
+    message = str(error.value)
+    assert message.startswith(
+        "Unsupported number of image channels: {}.".format(shape[0])
+    )
+    assert "If shape {} is HxWxC (channels last)".format(shape) in message
+    assert "use np.transpose(img, (2, 0, 1))" in message
+
+
+def _follow_hint(draw, pattern, **names):
+    """Call ``draw`` on a channels-last input, then run the fix its error gives."""
+    (value,) = names.values()
+    with pytest.raises(ValueError) as error:
+        draw(value)
+    code = re.search(pattern, str(error.value)).group(0)
+    return eval(code, {"np": np, **names})
+
+
+_NP_FIX = r"np\.transpose\(\w+, \([\d, ]+\)\)"
+_TORCH_FIX = r"\w+\.permute\([\d, ]+\)"
+
+
+@pytest.mark.parametrize(
+    "convert", [np.asarray, np.ndarray.tolist], ids=["array", "nested_list"]
+)
+def test_image_hint_runs_on_an_array_and_a_nested_list(
+    offline_client, capture_send, convert
+):
+    """A nested list has no transpose, so the fix can't be a method call."""
+    img = np.random.RandomState(0).rand(32, 40, 3)
+    fixed = _follow_hint(offline_client.image, _NP_FIX, img=convert(img))
+    shown = decode(capture_send(lambda v: v.image(fixed)))[1]
+    np.testing.assert_array_equal(shown, np.uint8(img * 255.0))
+
+
+@pytest.mark.parametrize(
+    "convert",
+    [np.asarray, list, np.ndarray.tolist],
+    ids=["array", "list", "nested_list"],
+)
+def test_images_hint_runs_on_an_array_and_a_list(offline_client, capture_send, convert):
+    batch = np.random.RandomState(0).rand(2, 8, 9, 3)
+    fixed = _follow_hint(offline_client.images, _NP_FIX, batch=convert(batch))
+    shown = decode(capture_send(lambda v: v.images(fixed, padding=0)))[1]
+    np.testing.assert_array_equal(shown, np.uint8(np.hstack(batch) * 255.0))
+
+
+def test_hints_run_on_torch_tensors(offline_client, capture_send):
+    """permute keeps working where numpy can't read the tensor, as with grad."""
+    torch = pytest.importorskip("torch")
+    img = torch.rand(8, 9, 3, requires_grad=True)
+    fixed = _follow_hint(offline_client.image, _TORCH_FIX, img=img)
+    assert decode(capture_send(lambda v: v.image(fixed)))[1].shape == (8, 9, 3)
+    batch = torch.rand(2, 8, 9, 3, requires_grad=True)
+    fixed = _follow_hint(offline_client.images, _TORCH_FIX, batch=batch)
+    shown = decode(capture_send(lambda v: v.images(fixed, padding=0)))[1]
+    assert shown.shape == (8, 18, 3)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (5, 8, 8),
+        (2, 8, 3),
+        (2, 8, 4),
+        (2, 8, 1),
+        (0, 8, 3),
+        (32, 0, 3),
+        (8, 3, 3),
+        (16, 4, 1),
+        (6, 1, 3),
+        (64, 4, 4),
+    ],
+    ids=[
+        "no_channel_side",
+        "2ch_width3",
+        "2ch_width4",
+        "2ch_width1",
+        "empty",
+        "no_pixels",
+        "8ch_3_rows",
+        "16ch_4_rows",
+        "6ch_1_row",
+        "64ch_4_rows",
+    ],
+)
+def test_image_gives_no_channels_last_hint_when_it_does_not_fit(offline_client, shape):
+    """A CxHxW image with 2 channels and a width of 3 isn't channels last."""
+    with pytest.raises(ValueError, match="Unsupported number of image channels") as e:
+        offline_client.image(np.zeros(shape, dtype=np.uint8))
+    assert "HxWxC" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [np.zeros((8, 32, 32, 3)), [np.zeros((32, 32, 3))] * 2, np.zeros((2, 5, 5, 1))],
+    ids=["array", "list", "smallest"],
+)
+def test_images_points_a_channels_last_batch_to_transpose(offline_client, batch):
+    """One hint for both an array and a list, since a list has no transpose."""
+    with pytest.raises(ValueError) as error:
+        offline_client.images(batch)
+    message = str(error.value)
+    channels = np.shape(batch)[1]
+    assert message.startswith(
+        "Unsupported number of image channels: {}.".format(channels)
+    )
+    assert "If shape {} is NxHxWxC".format(np.shape(batch)) in message
+    assert "use np.transpose(batch, (0, 3, 1, 2))" in message
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(4, 2, 16, 3), (4, 2, 16, 4), (4, 2, 16, 1), (4, 16, 3, 3), (2, 8, 1, 4)],
+    ids=["w3", "w4", "w1", "16ch_3_rows", "8ch_1_row"],
+)
+def test_images_gives_no_channels_last_hint_for_a_2_channel_batch(
+    offline_client, shape
+):
+    """NxCxHxW with 2 channels, or many channels and a few rows, isn't NxHxWxC."""
+    with pytest.raises(ValueError, match="Unsupported number of image channels") as e:
+        offline_client.images(np.zeros(shape))
+    assert "NxHxWxC" not in str(e.value) and "HxWxC" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "shape, padding",
+    [((1, 6, 8, 2), 1), ((1, 5, 8, 0), 2), ((1, 32, 4, 2), 1)],
+    ids=["6ch_width2", "no_pixels", "32ch_width2"],
+)
+def test_images_never_hints_about_its_own_grid(offline_client, shape, padding):
+    """The grid is images()'s own; a hint naming its shape would mislead."""
+    with pytest.raises(ValueError, match="Unsupported number of image channels") as e:
+        offline_client.images(np.zeros(shape), padding=padding)
+    assert "HxWxC" not in str(e.value)
+
+
+def test_images_still_tiles_a_chw_batch_whose_width_is_three(capture_send):
+    """(N, 3, H, 3) is a valid CHW batch, not channels last."""
+    batch = np.random.RandomState(3).randint(2, 256, (2, 3, 4, 3)).astype(np.uint8)
+    shown = decode(capture_send(lambda v: v.images(batch, padding=0)))[1]
+    assert shown.shape == (4, 6, 3)
+    np.testing.assert_array_equal(shown[:, :3], batch[0].transpose(1, 2, 0))
+    np.testing.assert_array_equal(shown[:, 3:], batch[1].transpose(1, 2, 0))
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(8, 8, 3), (8, 8, 4), (16, 9, 1)],
+    ids=["8ch_width3", "8ch_width4", "16ch_width1"],
+)
+def test_image_names_the_channel_count_of_an_ambiguous_shape(offline_client, shape):
+    """A feature map can look channels last; the transpose is only offered."""
+    with pytest.raises(ValueError) as error:
+        offline_client.image(np.zeros(shape))
+    message = str(error.value)
+    assert message.startswith(
+        "Unsupported number of image channels: {}.".format(shape[0])
+    )
+    assert "If shape {} is HxWxC".format(shape) in message
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(0, 2, 8, 8), (0, 8, 8, 3), (0, 5, 4, 4)],
+    ids=["2ch", "channels_last", "5ch"],
+)
+def test_images_checks_channels_before_an_empty_grid(offline_client, shape):
+    with pytest.raises(ValueError, match="Unsupported number of image channels"):
+        offline_client.images(np.zeros(shape))
+
+
+@pytest.mark.parametrize("shape", [(0, 3, 8, 8), (0, 1, 8, 8), (0, 4, 2, 2)])
+def test_images_refuses_an_empty_batch(offline_client, shape):
+    with pytest.raises(ValueError, match="needs at least one image"):
+        offline_client.images(np.zeros(shape))
+
+
+@pytest.mark.parametrize(
+    "nrow",
+    [
+        0,
+        -1,
+        2.0,
+        2.5,
+        float("inf"),
+        True,
+        None,
+        "2",
+        np.bool_(True),
+        np.array(True),
+        np.array(0),
+        np.array(2.0),
+        np.array([2]),
+    ],
+    ids=repr,
+)
+def test_images_refuses_a_bad_nrow(offline_client, nrow):
+    with pytest.raises(ValueError, match="nrow should be a positive integer"):
+        offline_client.images(np.zeros((3, 3, 4, 4)), nrow=nrow)
+
+
+def nrow_grid(capture_send, nrow):
+    """A grid wide enough that an int8 ``nrow`` would overflow its width."""
+    batch = np.random.default_rng(0).integers(0, 256, (4, 3, 5, 70), dtype=np.uint8)
+    return decode(capture_send(lambda v: v.images(batch, nrow=nrow)))[1]
+
+
+@pytest.mark.parametrize(
+    "nrow",
+    [
+        np.int64(2),
+        np.int8(2),
+        np.uint8(2),
+        np.array(2),
+        np.array(2, dtype=np.int8),
+        np.array(2, dtype=np.uint8),
+    ],
+    ids=repr,
+)
+def test_images_takes_an_integer_index_nrow(capture_send, nrow):
+    np.testing.assert_array_equal(
+        nrow_grid(capture_send, nrow), nrow_grid(capture_send, 2)
+    )
+
+
+def test_images_takes_a_torch_nrow(offline_client, capture_send):
+    torch = pytest.importorskip("torch")
+    expected = nrow_grid(capture_send, 2)
+    for nrow in (torch.tensor(2), torch.tensor(2, dtype=torch.int8)):
+        np.testing.assert_array_equal(nrow_grid(capture_send, nrow), expected)
+    for nrow in (torch.tensor(True), torch.tensor(2.0), torch.tensor(0)):
+        with pytest.raises(ValueError, match="nrow should be a positive integer"):
+            offline_client.images(np.zeros((3, 3, 4, 4)), nrow=nrow)
+
+
 # ---------------------------------------------------------------- images ----
 
 
@@ -367,6 +616,217 @@ def test_images_promotes_a_grayscale_image_to_three_channels(capture_send):
     sent = capture_send(lambda v: v.images(np.zeros((4, 4), dtype=np.uint8)))
     _, pixels = decode(sent)
     assert pixels.shape == (4, 4, 3)
+
+
+def _compressible(channels=3, size=128):
+    """A smooth image, so a PNG level really does change the payload size.
+
+    Random pixels are incompressible -- level 0 and level 9 come out within
+    bytes of each other -- which makes noise useless for asserting that the
+    dial is wired up at all.
+    """
+    ramp = np.linspace(0, 255, size, dtype=np.uint8)
+    plane = np.broadcast_to(ramp, (size, size))
+    return np.stack([plane] * channels)
+
+
+def _grid_dtype(client, batch, **kwargs):
+    """The dtype of the grid ``images`` hands to ``image``."""
+    seen = []
+    with patch.object(
+        client, "image", side_effect=lambda g, *a, **k: seen.append(g.dtype)
+    ):
+        client.images(batch, **kwargs)
+    assert len(seen) == 1
+    return seen[0]
+
+
+def test_images_grid_is_byte_identical_across_shapes_and_dtypes(capture_send):
+    """The vectorised tile fill must place every tile where the loop did.
+
+    The grid is built by writing one strided block per row of cells rather
+    than one block per tile, which is only valid if the slots it addresses are
+    exactly the old ``h_start:h_end``/``w_start:w_end`` windows. A partial last
+    row, ``padding=0`` (where the extra inset pixel is dropped) and a batch
+    smaller than ``nrow`` are the three ways that arithmetic can drift, so each
+    is checked against the pixels the reference loop produces.
+    """
+
+    def reference(tensor, nrow, padding):
+        nmaps = tensor.shape[0]
+        xmaps = min(nrow, nmaps)
+        ymaps = int(np.ceil(nmaps / xmaps))
+        height = tensor.shape[2] + 2 * padding
+        width = tensor.shape[3] + 2 * padding
+        offset = padding + 1 if padding > 0 else 0
+        grid = np.ones([tensor.shape[1], height * ymaps, width * xmaps])
+        k = 0
+        for y in range(ymaps):
+            for x in range(xmaps):
+                if k >= nmaps:
+                    break
+                h_start = y * height + offset
+                w_start = x * width + offset
+                grid[
+                    :,
+                    h_start : h_start + tensor.shape[2],
+                    w_start : w_start + tensor.shape[3],
+                ] = tensor[k]
+                k += 1
+        return grid
+
+    rng = np.random.default_rng(0)
+    batches = [
+        rng.integers(0, 256, (4, 3, 6, 6), dtype=np.uint8),  # exactly one row
+        rng.integers(0, 256, (10, 3, 5, 5), dtype=np.uint8),  # partial last row
+        rng.integers(0, 256, (3, 3, 4, 4), dtype=np.uint8),  # fewer than nrow
+        rng.integers(0, 2, (6, 3, 4, 4), dtype=np.uint8),  # uint8 that still scales
+        rng.random((5, 3, 4, 4)),  # float keeps the float grid
+    ]
+    for tensor in batches:
+        for nrow, padding in ((8, 2), (4, 1), (2, 0), (3, 3)):
+            sent = capture_send(
+                lambda v, t=tensor, n=nrow, p=padding: v.images(t, nrow=n, padding=p)
+            )
+            _, pixels = decode(sent)
+            expected = reference(tensor, nrow, padding)
+            # `image()` is what turns the grid into pixels, so compare through it
+            through_image = capture_send(lambda v, g=expected: v.image(g))
+            assert np.array_equal(pixels, decode(through_image)[1]), (
+                tensor.dtype,
+                tensor.shape,
+                nrow,
+                padding,
+            )
+
+
+def test_images_keeps_a_uint8_batch_in_uint8(offline_client):
+    """A uint8 batch no longer widens to float64 on its way through the grid.
+
+    The grid used to be ``np.ones(...)`` -- float64 -- which cost eight bytes a
+    pixel and then took ``image()``'s float branch with its full-size
+    temporaries. This is the observable half of that: the pixels are unchanged,
+    so the test watches the dtype the grid is actually built with.
+    """
+    batch = np.full((4, 3, 4, 4), 200, dtype=np.uint8)
+    assert _grid_dtype(offline_client, batch) == np.uint8
+
+
+def test_images_keeps_the_float_grid_for_a_low_valued_uint8_batch(offline_client):
+    """The dtype shortcut is only taken where it cannot change a pixel.
+
+    ``image()`` stretches anything whose whole range fits in [0, 1] -- and the
+    grid's fill value of 1 means a uint8 batch holding only 0s and 1s is such a
+    grid. Keeping that case in float64 preserves the stretch pinned by
+    ``test_images_padding_colour_follows_the_input_dtype``.
+    """
+    batch = np.ones((2, 3, 2, 2), dtype=np.uint8)
+    assert _grid_dtype(offline_client, batch) == np.float64
+
+
+def test_images_keeps_the_float_grid_when_normalize_is_requested(offline_client):
+    """``opts.normalize`` is implemented only inside ``image()``'s float branch.
+
+    A uint8 grid never reaches that branch, so taking the dtype shortcut under
+    ``normalize=True`` would accept the option and silently do nothing. The
+    batch here is uint8 with a maximum above 1, which is exactly what the
+    shortcut is for -- so the float grid can only be coming from the option.
+    """
+    batch = np.full((4, 3, 4, 4), 200, dtype=np.uint8)
+    assert _grid_dtype(offline_client, batch, opts={"normalize": True}) == np.float64
+    assert _grid_dtype(offline_client, batch, opts={"normalize": False}) == np.uint8
+
+
+def test_images_normalize_still_stretches_a_uint8_batch(capture_send):
+    """And the stretch itself reaches the pixels, not just the grid dtype.
+
+    A batch spanning only part of [0, 255] is min-max scaled onto the whole
+    range, so the decoded grid has to reach both ends; without the option it
+    keeps the input's own, narrower range.
+    """
+    batch = np.full((4, 3, 4, 4), 200, dtype=np.uint8)
+    batch[:, :, 0, 0] = 40
+    stretched = decode(
+        capture_send(lambda v: v.images(batch, opts={"normalize": True}))
+    )[1]
+    plain = decode(capture_send(lambda v: v.images(batch)))[1]
+    assert (stretched.min(), stretched.max()) == (0, 255)
+    assert (plain.min(), plain.max()) == (1, 200)
+
+
+def test_images_forwards_the_compress_level(capture_send):
+    """``images`` hands its opts to ``image``, so the PNG dial reaches the grid."""
+    batch = np.stack([_compressible(size=32)] * 4)
+    fast = capture_send(lambda v: v.images(batch, opts=dict(compresslevel=0)))
+    small = capture_send(lambda v: v.images(batch, opts=dict(compresslevel=9)))
+    assert len(content(fast)["src"]) > len(content(small)["src"])
+    assert np.array_equal(decode(fast)[1], decode(small)[1])
+
+
+def test_image_compress_level_changes_the_payload_not_the_pixels(capture_send):
+    """``opts.compresslevel`` is a speed/size dial, so PNG stays lossless.
+
+    Level 0 stores the image uncompressed and level 9 spends the most time on
+    it, which is visible as a payload-size ordering; the decoded pixels have to
+    be identical either way, since a lossy level would be a silent data change.
+    """
+    img = _compressible()
+    stored = capture_send(lambda v: v.image(img, opts=dict(compresslevel=0)))
+    packed = capture_send(lambda v: v.image(img, opts=dict(compresslevel=9)))
+    assert len(content(stored)["src"]) > len(content(packed)["src"])
+    assert np.array_equal(decode(stored)[1], decode(packed)[1])
+    assert decode(stored)[0] == "data:image/png;base64"
+
+
+def test_image_default_compression_is_unchanged(capture_send):
+    """Omitting the opt must encode exactly as before: PIL's default of 6.
+
+    The point of exposing the level is that nobody's payload size moves unless
+    they ask, so an unset opt and an explicit 6 have to produce the same bytes.
+    """
+    img = np.random.default_rng(1).integers(0, 256, (3, 48, 48), dtype=np.uint8)
+    default = capture_send(lambda v: v.image(img))
+    explicit = capture_send(lambda v: v.image(img, opts=dict(compresslevel=6)))
+    assert content(default)["src"] == content(explicit)["src"]
+
+
+def test_image_jpeg_quality_wins_over_a_compress_level(capture_send):
+    """``compress_level`` is a PNG argument, so JPEG must not be handed one.
+
+    Passing both used to be impossible; now it has to pick the JPEG path and
+    drop the PNG dial rather than fail inside PIL.
+    """
+    img = np.random.default_rng(2).integers(0, 256, (3, 16, 16), dtype=np.uint8)
+    sent = capture_send(
+        lambda v: v.image(img, opts=dict(jpgquality=80, compresslevel=1))
+    )
+    assert decode(sent)[0] == "data:image/jpeg;base64"
+
+
+def test_image_rgba_with_a_jpeg_quality_still_takes_the_compress_level(capture_send):
+    """An RGBA image stays PNG despite a quality, so the PNG dial still applies."""
+    img = _compressible(channels=4)
+    stored = capture_send(
+        lambda v: v.image(img, opts=dict(jpgquality=80, compresslevel=0))
+    )
+    packed = capture_send(
+        lambda v: v.image(img, opts=dict(jpgquality=80, compresslevel=9))
+    )
+    assert decode(stored)[0] == "data:image/png;base64"
+    assert len(content(stored)["src"]) > len(content(packed)["src"])
+
+
+def test_image_heatmap_takes_a_compress_level(capture_send):
+    img = _compressible()
+    heatmap = np.broadcast_to(np.linspace(0, 1, 128), (128, 128))
+    stored = capture_send(
+        lambda v: v.image_heatmap(img, heatmap, opts=dict(compresslevel=0))
+    )
+    packed = capture_send(
+        lambda v: v.image_heatmap(img, heatmap, opts=dict(compresslevel=9))
+    )
+    assert len(content(stored)["src"]) > len(content(packed)["src"])
+    assert np.array_equal(decode(stored)[1], decode(packed)[1])
 
 
 # --------------------------------------------------------- image_heatmap ----
@@ -584,6 +1044,62 @@ def test_audio_accepts_a_stereo_tensor(capture_send):
     assert "<audio controls>" in content(sent)
 
 
+def _wav(sent):
+    """Decode the WAV visdom embedded in the pane."""
+    import base64
+    import io
+    import re
+
+    import scipy.io.wavfile
+
+    data = re.search(r"base64,([^\"]+)", content(sent)).group(1)
+    return scipy.io.wavfile.read(io.BytesIO(base64.b64decode(data)))[1]
+
+
+def _expected_wav(samples):
+    """What audio() writes for (N,) or (N, 2) samples: scaled to int16."""
+    return np.int16(samples / np.max(np.abs(samples)) * 32767)
+
+
+@pytest.mark.parametrize("shape", [(1, 64), (64, 1)], ids=["1xN", "Nx1"])
+def test_audio_plays_a_single_row_or_column_as_mono(capture_send, shape):
+    wave = np.sin(np.linspace(0, 6, 64))
+    sent = capture_send(lambda v: v.audio(tensor=wave.reshape(shape)))
+    np.testing.assert_array_equal(_wav(sent), _expected_wav(wave))
+
+
+def test_audio_accepts_channels_first_stereo(capture_send):
+    """torchaudio and librosa return (2, N); each row stays its own channel."""
+    left = np.sin(np.linspace(0, 6, 64))
+    right = 0.5 * np.cos(np.linspace(0, 6, 64))
+    sent = capture_send(lambda v: v.audio(tensor=np.stack([left, right])))
+    np.testing.assert_array_equal(
+        _wav(sent), _expected_wav(np.stack([left, right], axis=1))
+    )
+
+
+def test_audio_channels_first_matches_channels_last(capture_send):
+    stereo = np.random.RandomState(0).rand(64, 2) - 0.5
+    first = capture_send(lambda v: v.audio(tensor=stereo.T.copy()))
+    last = capture_send(lambda v: v.audio(tensor=stereo))
+    assert content(first) == content(last)
+
+
+@pytest.mark.parametrize(
+    "tensor, frames",
+    [
+        (np.array([[0.5, -0.25], [0.25, 0.75]]), [[0.5, -0.25], [0.25, 0.75]]),
+        (np.array([[0.5, -0.25]]), [[0.5, -0.25]]),
+        (np.array([[0.5], [-0.25]]), [[0.5, -0.25]]),
+    ],
+    ids=["2x2", "1x2", "2x1"],
+)
+def test_audio_keeps_short_stereo_as_stereo(capture_send, tensor, frames):
+    """(2, 2) and (1, 2) stay (N, 2) frames as before; (2, 1) is one frame."""
+    sent = capture_send(lambda v: v.audio(tensor=tensor))
+    np.testing.assert_array_equal(_wav(sent), _expected_wav(np.array(frames)))
+
+
 @pytest.mark.parametrize("extension", ["wav", "mp3", "ogg", "flac"])
 def test_audio_maps_the_file_extension_to_a_mime_type(
     capture_send, tmp_path, extension
@@ -592,6 +1108,35 @@ def test_audio_maps_the_file_extension_to_a_mime_type(
     path.write_bytes(b"not really audio")
     sent = capture_send(lambda v: v.audio(audiofile=str(path)))
     assert 'type="audio/{}"'.format(extension) in content(sent)
+
+
+def test_audio_accepts_pathlib_path(capture_send, tmp_path):
+    path = tmp_path / "clip.wav"
+    path.write_bytes(b"RIFF....WAVE")
+    sent = capture_send(lambda v: v.audio(audiofile=path))
+    assert 'type="audio/wav"' in content(sent)
+
+
+class _BytesPath:
+    def __init__(self, path):
+        self._path = os.fsencode(path)
+
+    def __fspath__(self):
+        return self._path
+
+
+def test_audio_accepts_bytes_pathlike(capture_send, tmp_path):
+    path = tmp_path / "clip.wav"
+    path.write_bytes(b"RIFF....WAVE")
+    sent = capture_send(lambda v: v.audio(audiofile=_BytesPath(path)))
+    assert 'type="audio/wav"' in content(sent)
+
+
+def test_audio_accepts_non_ascii_path(capture_send, tmp_path):
+    path = tmp_path / "café_音频_test.wav"
+    path.write_bytes(b"RIFF....WAVE")
+    sent = capture_send(lambda v: v.audio(audiofile=path))
+    assert 'type="audio/wav"' in content(sent)
 
 
 def test_audio_escapes_the_caption(capture_send):
@@ -616,11 +1161,161 @@ def test_audio_rejects_an_unknown_file_type(offline_client, tmp_path):
     [
         ({}, "should specify audio tensor or file"),
         (dict(tensor=np.zeros((3, 3))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.zeros((6, 100))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.array([])), "audio tensor must not be empty"),
+        (dict(tensor=np.zeros((0, 2))), "audio tensor must not be empty"),
+        (dict(tensor=np.zeros((2, 0))), "audio tensor must not be empty"),
     ],
 )
 def test_audio_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.audio(**kwargs)
+
+
+def _wav_rate(sent):
+    """The sample rate in the header of the WAV that audio() embedded."""
+    import re
+
+    import scipy.io.wavfile
+
+    data = re.search(r"base64,([^\"]+)", content(sent)).group(1)
+    return scipy.io.wavfile.read(io.BytesIO(base64.b64decode(data)))[0]
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [16000, 16e3, 22050.0, np.float32(16000), np.int64(8000), np.array(16000)],
+)
+def test_audio_accepts_a_whole_number_sample_rate(capture_send, rate):
+    """16e3 or a rate read from a config is a float, which used to crash."""
+    sent = capture_send(
+        lambda v: v.audio(tensor=np.sin(np.arange(64)), opts={"sample_frequency": rate})
+    )
+    assert _wav_rate(sent) == int(rate)
+    assert type(sent["payload"]["opts"]["sample_frequency"]) is int
+
+
+@pytest.mark.parametrize("make", ["int", "float", "one_element"])
+def test_audio_accepts_a_sample_rate_tensor(capture_send, make):
+    """torch.tensor(16000) worked before; float and 1-element tensors too now."""
+    torch = pytest.importorskip("torch")
+    rate = {
+        "int": torch.tensor(16000),
+        "float": torch.tensor(16000.0),
+        "one_element": torch.tensor([16000]),
+    }[make]
+    sent = capture_send(
+        lambda v: v.audio(tensor=np.sin(np.arange(64)), opts={"sample_frequency": rate})
+    )
+    assert _wav_rate(sent) == 16000
+    assert type(sent["payload"]["opts"]["sample_frequency"]) is int
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [22050.5, 0, -16000, 2**32, 10**400, float("nan"), float("inf"), True, "16000"],
+    ids=[
+        "fraction",
+        "zero",
+        "negative",
+        "2**32",
+        "huge_int",
+        "nan",
+        "inf",
+        "bool",
+        "str",
+    ],
+)
+def test_audio_rejects_an_invalid_sample_rate(offline_client, rate):
+    with pytest.raises(ValueError, match="positive whole number"):
+        offline_client.audio(
+            tensor=np.sin(np.arange(64)), opts={"sample_frequency": rate}
+        )
+
+
+@pytest.mark.parametrize(
+    "wave, limit",
+    [
+        (np.sin(np.arange(64)), 2**31 - 1),
+        (np.sin(np.arange(128)).reshape(64, 2), 2**30 - 1),
+        (np.array([[0.5, -0.5]]), 2**30 - 1),
+        (np.sin(np.arange(128)).reshape(2, 64), 2**30 - 1),
+        (np.sin(np.arange(64)).reshape(1, 64), 2**31 - 1),
+    ],
+    ids=["mono", "stereo", "one_stereo_frame", "channels_first", "one_channel_first"],
+)
+def test_audio_sample_rate_limit_counts_the_channels(capture_send, wave, limit):
+    """Bytes per second (rate * channels * 2) must fit the 32-bit header too."""
+    sent = capture_send(
+        lambda v: v.audio(tensor=wave, opts={"sample_frequency": limit})
+    )
+    assert _wav_rate(sent) == limit
+    with pytest.raises(ValueError, match="up to {}".format(limit)):
+        capture_send(
+            lambda v: v.audio(tensor=wave, opts={"sample_frequency": limit + 1})
+        )
+
+
+@requires_assertions
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({}, "should specify audio tensor or file"),
+        (dict(tensor=np.zeros((3, 3))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.zeros((3, 64))), "tensor should be 1D vector or 2D matrix"),
+        (dict(tensor=np.zeros((4, 2, 2))), "tensor should be 1D vector or 2D matrix"),
+    ],
+    ids=["nothing", "three_columns", "three_channels_first", "3d"],
+)
+def test_audio_checks_the_tensor_before_the_sample_rate(
+    offline_client, kwargs, message
+):
+    """A malformed tensor is reported as such, not as a bad sample rate."""
+    with pytest.raises(AssertionError, match=message):
+        offline_client.audio(opts={"sample_frequency": 0}, **kwargs)
+
+
+@pytest.fixture
+def clip(tmp_path):
+    path = tmp_path / "clip.mp3"
+    path.write_bytes(b"not really audio")
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "rate",
+    [16000, 48000.0, 22050.5, 0, -16000, "16000"],
+    ids=["int", "float", "fraction", "zero", "negative", "str"],
+)
+def test_audio_passes_a_file_sample_rate_through(capture_send, clip, rate):
+    """A file plays at its own rate, so the option is sent as it was given."""
+    sent = capture_send(
+        lambda v: v.audio(audiofile=clip, opts={"sample_frequency": rate})
+    )
+    assert sent["payload"]["opts"]["sample_frequency"] == rate
+    assert type(sent["payload"]["opts"]["sample_frequency"]) is type(rate)
+
+
+def test_audio_keeps_the_default_sample_rate_for_a_file(capture_send, clip):
+    sent = capture_send(lambda v: v.audio(audiofile=clip))
+    assert sent["payload"]["opts"]["sample_frequency"] == 44100
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [{}, {"sample_frequency": 16e3}, {"sample_frequency": 8000, "caption": "a"}],
+    ids=["empty", "float_rate", "rate_and_caption"],
+)
+@pytest.mark.parametrize("source", ["tensor", "file"])
+def test_audio_leaves_the_callers_opts_alone(capture_send, clip, opts, source):
+    """The rate, height and width are set on a copy, not on the caller's dict."""
+    opts, before = dict(opts), dict(opts)  # parametrize shares its dicts
+    if source == "tensor":
+        capture_send(lambda v: v.audio(tensor=np.sin(np.arange(64)), opts=opts))
+    else:
+        capture_send(lambda v: v.audio(audiofile=clip, opts=opts))
+    assert opts == before
+    assert all(type(opts[k]) is type(before[k]) for k in before)
 
 
 # ----------------------------------------------------------------- video ----
@@ -633,6 +1328,27 @@ def test_video_is_sent_as_a_text_pane_holding_a_player(capture_send, tmp_path):
     assert sent["payload"]["data"][0]["type"] == "text"
     assert "<video controls" in content(sent)
     assert "data:video/mp4;base64," in content(sent)
+
+
+def test_video_accepts_pathlib_path(capture_send, tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"not really video")
+    sent = capture_send(lambda v: v.video(videofile=path))
+    assert 'type="video/mp4"' in content(sent)
+
+
+def test_video_accepts_bytes_pathlike(capture_send, tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"not really video")
+    sent = capture_send(lambda v: v.video(videofile=_BytesPath(path)))
+    assert 'type="video/mp4"' in content(sent)
+
+
+def test_video_accepts_non_ascii_path(capture_send, tmp_path):
+    path = tmp_path / "vidéo_café_動画.mp4"
+    path.write_bytes(b"not really video")
+    sent = capture_send(lambda v: v.video(videofile=path))
+    assert 'type="video/mp4"' in content(sent)
 
 
 @pytest.mark.parametrize(
@@ -694,6 +1410,13 @@ def test_video_rejects_an_unknown_file_type(offline_client, tmp_path):
             dict(tensor=np.zeros((2, 2, 2, 3)), dim="XYZ"),
             "dimension argument should be LxHxWxC or LxCxHxW",
         ),
+        (dict(tensor=np.zeros((0, 16, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 0, 16, 3))), "video tensor must not be empty"),
+        (dict(tensor=np.zeros((4, 16, 0, 3))), "video tensor must not be empty"),
+        (
+            dict(tensor=np.zeros((4, 3, 0, 16)), dim="LxCxHxW"),
+            "video tensor must not be empty",
+        ),
     ],
 )
 def test_video_rejects_malformed_input(offline_client, kwargs, message):
@@ -720,10 +1443,134 @@ def test_svg_extracts_the_markup_from_its_surroundings(capture_send):
     assert content(sent) == "<svg a='1'><g/></svg>"
 
 
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<svg\n   width='1'\n   height='1'>\n  <rect/>\n</svg>",
+        "<svg\twidth='1'><rect/></svg>",
+        "<svg><rect/></svg>",
+        "<svg width='1'/>",
+        "<svg width='1' />",
+        "<svg/>",
+        "<svg width='1'><rect/></svg >",
+        "<svg data-x='a>b'><rect/></svg>",
+    ],
+    ids=[
+        "newline",
+        "tab",
+        "no-attributes",
+        "self-closing",
+        "self-closing-space",
+        "bare-self-closing",
+        "end-tag-space",
+        "gt-in-attribute",
+    ],
+)
+def test_svg_accepts_any_valid_root_tag(capture_send, markup):
+    """The tag name need not be followed by a single space, as Inkscape shows."""
+    sent = capture_send(lambda v: v.svg(svgstr="<?xml version='1.0'?>\n" + markup))
+    assert content(sent) == markup
+
+
+def test_svg_skips_a_commented_out_root(capture_send):
+    markup = "<svg width='2'><!-- <svg width='3'/> --><rect/></svg>"
+    sent = capture_send(
+        lambda v: v.svg(svgstr="<!-- <svg width='1'><g/></svg> -->\n" + markup)
+    )
+    assert content(sent) == markup
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        '<!DOCTYPE svg [<!ENTITY example "<svg/>">]>',
+        "<?example <svg/> ?>",
+        "<![CDATA[ <svg/> ]]>",
+        "<!DOCTYPE svg [<?pi [ ?>]>",
+        "<!DOCTYPE svg [<!--> ]><svg/> -->]>",
+    ],
+    ids=[
+        "doctype-entity",
+        "processing-instruction",
+        "cdata",
+        "doctype-pi",
+        "doctype-comment-starting-with-gt",
+    ],
+)
+def test_svg_skips_svg_text_in_markup_before_the_root(capture_send, prefix):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=prefix + markup))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_a_trailing_comment(capture_send):
+    markup = "<svg width='1'><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup + "<!-- </svg > -->"))
+    assert content(sent) == markup
+
+
+def test_svg_ignores_an_end_tag_inside_cdata(capture_send):
+    markup = "<svg width='1'><style><![CDATA[ </svg> ]]></style><rect/></svg>"
+    sent = capture_send(lambda v: v.svg(svgstr=markup))
+    assert content(sent) == markup
+
+
+@pytest.mark.parametrize(
+    "svgstr",
+    ["<svg " * 100000, "<!--" * 100000, "<!" * 100000, "<svg a='" * 100000],
+    ids=["start-tags", "comments", "declarations", "quotes"],
+)
+@requires_assertions
+def test_svg_rejects_large_malformed_input_in_one_pass(offline_client, svgstr):
+    """Each of these took quadratic time when the scanner retried every '<'."""
+    with pytest.raises(AssertionError, match="could not parse SVG string"):
+        offline_client.svg(svgstr=svgstr)
+
+
+def test_svg_does_not_match_a_longer_tag_name(capture_send):
+    sent = capture_send(
+        lambda v: v.svg(svgstr="<svgfoo a='1'></svgfoo><svg a='2'><g/></svg>")
+    )
+    assert content(sent) == "<svg a='2'><g/></svg>"
+
+
+def test_svg_reads_an_inkscape_style_file(capture_send, tmp_path):
+    markup = (
+        '<svg\n   width="2"\n   xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg>'
+    )
+    path = tmp_path / "drawing.svg"
+    path.write_text('<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup)
+    sent = capture_send(lambda v: v.svg(svgfile=str(path)))
+    assert content(sent) == markup
+
+
 def test_svg_reads_a_file(capture_send, tmp_path):
     path = tmp_path / "drawing.svg"
     path.write_text("<svg width='2'><rect/></svg>")
     sent = capture_send(lambda v: v.svg(svgfile=str(path)))
+    assert content(sent) == "<svg width='2'><rect/></svg>"
+
+
+class _RawPath:
+    """A minimal os.PathLike that is not a pathlib.Path."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def __fspath__(self):
+        return self._value
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [lambda p: p, lambda p: _RawPath(str(p)), lambda p: os.fsencode(str(p))],
+    ids=["pathlib", "pathlike", "bytes"],
+)
+def test_svg_reads_pathlike_and_bytes_paths(capture_send, tmp_path, wrap):
+    """svg() normalizes every os.PathLike shape, not just str filenames."""
+    path = tmp_path / "drawing.svg"
+    path.write_text("<svg width='2'><rect/></svg>")
+    sent = capture_send(lambda v: v.svg(svgfile=wrap(path)))
     assert content(sent) == "<svg width='2'><rect/></svg>"
 
 
@@ -750,8 +1597,120 @@ def test_svg_passes_opts_through(capture_send):
     [
         ({}, "should specify SVG string or filename"),
         (dict(svgstr="no markup here"), "could not parse SVG string"),
+        (dict(svgstr="<svg width='1'><rect/>"), "could not parse SVG string"),
+        (dict(svgstr="<!-- <svg><g/></svg> -->"), "could not parse SVG string"),
+        (dict(svgstr="<!-- <svg a='1'><g/></svg>"), "could not parse SVG string"),
     ],
 )
 def test_svg_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.svg(**kwargs)
+
+
+def test_histogram_boolean_range_keeps_float_endpoints(capture_send):
+    with pytest.warns(RuntimeWarning, match="Converting input from bool"):
+        sent = capture_send(
+            lambda viz: viz.histogram(np.array([False, True]), opts={"numbins": 3})
+        )
+    assert sent["payload"]["data"][0]["y"] == [1, 0, 1]
+
+
+# -------------------------------------------------------- plotly export ----
+
+
+class _RecordingFigure:
+    """A stand-in for a Plotly figure that records what write_image received."""
+
+    def __init__(self):
+        self.paths = []
+
+    def write_image(self, filepath, **kwargs):
+        self.paths.append((filepath, kwargs))
+
+
+@contextlib.contextmanager
+def _fake_plotly():
+    """Make ``import plotly`` succeed without the optional dependency."""
+    module = types.ModuleType("plotly")
+    module.utils = types.SimpleNamespace(PlotlyJSONEncoder=json.JSONEncoder)
+    with patch.dict(sys.modules, {"plotly": module}):
+        yield module
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [lambda p: p, lambda p: _RawPath(str(p)), lambda p: os.fsencode(str(p))],
+    ids=["pathlib", "pathlike", "bytes"],
+)
+def test_save_plotly_figure_normalizes_paths(offline_client, tmp_path, wrap):
+    """Plotly only accepts str, so path-like inputs must be decoded first."""
+    figure = _RecordingFigure()
+    expected = str(tmp_path / "plot.png")
+    with _fake_plotly():
+        offline_client.save_plotly_figure(
+            figure, wrap(tmp_path / "plot.png"), width=300
+        )
+    assert figure.paths == [(expected, {"width": 300})]
+
+
+def test_save_plotly_figure_leaves_file_objects_untouched(offline_client):
+    """A stream is a valid write_image target and must not be path-decoded."""
+    figure = _RecordingFigure()
+    sink = io.BytesIO()
+    with _fake_plotly():
+        offline_client.save_plotly_figure(figure, sink)
+    assert figure.paths == [(sink, {})]
+
+
+def test_plotlyplot_forwards_a_pathlike_save_path(
+    offline_client, capture_send, tmp_path, monkeypatch
+):
+    recorded = {}
+    monkeypatch.setattr(
+        offline_client,
+        "save_plotly_figure",
+        lambda figure, filepath, **kwargs: recorded.update(
+            filepath=filepath, kwargs=kwargs
+        ),
+    )
+    save_path = _RawPath(str(tmp_path / "plot.png"))
+    with _fake_plotly():
+        capture_send(
+            lambda v: v.plotlyplot(
+                {"data": [], "layout": {}},
+                save_path=save_path,
+                save_kwargs={"width": 320},
+            )
+        )
+    assert recorded == {"filepath": save_path, "kwargs": {"width": 320}}
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [
+        ("loss", "loss"),
+        ({"text": "loss", "x": 0.5}, "loss"),
+        ({"x": 0.5, "font": {"size": 18}}, None),
+        ({"text": None, "x": 0.5}, None),
+        ({"text": 2024}, "2024"),
+    ],
+    ids=["string", "dict-with-text", "styling-only", "text-none", "numeric-text"],
+)
+def test_plotlyplot_pane_title_is_the_title_text(capture_send, title, expected):
+    """Only the title's text names the pane, always as a string. A title
+    that only sets styling gives no pane title instead of the styling dict."""
+    with _fake_plotly():
+        sent = capture_send(
+            lambda v: v.plotlyplot({"data": [], "layout": {"title": title}})
+        )
+    opts = sent["payload"]["opts"]
+    if expected is None:
+        assert "title" not in opts
+    else:
+        assert opts["title"] == expected
+
+
+def test_plotlyplot_without_a_title_sends_no_pane_title(capture_send):
+    with _fake_plotly():
+        sent = capture_send(lambda v: v.plotlyplot({"data": [], "layout": {}}))
+    assert "title" not in sent["payload"]["opts"]

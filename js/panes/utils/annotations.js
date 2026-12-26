@@ -7,7 +7,13 @@
  *
  */
 
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 
 const THREE_D_TYPES = ['scatter3d', 'surface', 'mesh3d'];
 
@@ -69,6 +75,20 @@ const traceColor = (point) => {
   return undefined;
 };
 
+// plotly places annotations on a log axis by exponent
+const axisValue = (axis, value) =>
+  axis && axis.type === 'log' ? Math.log10(value) : value;
+
+const axisRef = (axis, fallback) => (axis && axis._id) || fallback;
+
+// 'x2' is kept in the layout as xaxis2
+const axisOf = (fullLayout, ref) =>
+  fullLayout?.[ref[0] + 'axis' + ref.slice(1)];
+
+// overlaid y axes share one plot area, so their notes can collide
+const plotArea = (fullLayout, yref) =>
+  axisOf(fullLayout, yref)?.overlaying || yref;
+
 // how much text fits is a share of the pane, so a note scales with the window
 const noteBounds = (plotElement) => ({
   perLine: Math.max(
@@ -116,17 +136,49 @@ const wrapNote = (note, perLine, maxLines) => {
   return lines.length <= maxLines ? shown : shown + '…';
 };
 
+// crowding is judged against the range of the note's own x axis
+const xSpan = (traces, fullLayout, xref) => {
+  const xaxis = axisOf(fullLayout, xref);
+  let min = Infinity;
+  let max = -Infinity;
+  (traces || []).forEach((trace) => {
+    if ((trace.xaxis || 'x') !== xref) return;
+    (trace.x || []).forEach((raw) => {
+      if (typeof raw !== 'number') return;
+      const v = axisValue(xaxis, raw);
+      if (!Number.isFinite(v)) return;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    });
+  });
+  return max > min ? max - min : 0;
+};
+
 // boxes on one point stack above it, nearby ones clear what is already
 // there, and a delete closes the gap. dragged boxes keep where they were put
-const restack = (annotations, span) => {
+const restack = (annotations, traces, fullLayout) => {
   const placed = [];
+  const spans = {};
+  // plotly reads a missing reference as the primary axis
+  const xrefOf = (a) => a.xref || 'x';
+  const yrefOf = (a) => a.yref || 'y';
 
   return annotations.map((a) => {
     if (!a.hovertext) return a;
 
     const dragged = isPinned(a);
-    const auto = placed.filter((p) => !isPinned(p));
-    const onPoint = auto.filter((p) => p.x === a.x && p.y === a.y);
+    const xref = xrefOf(a);
+    const yref = yrefOf(a);
+    const span = (spans[xref] ??= xSpan(traces, fullLayout, xref));
+    const auto = placed.filter(
+      (p) =>
+        !isPinned(p) &&
+        xrefOf(p) === xref &&
+        plotArea(fullLayout, yrefOf(p)) === plotArea(fullLayout, yref)
+    );
+    const onPoint = auto.filter(
+      (p) => yrefOf(p) === yref && p.x === a.x && p.y === a.y
+    );
     const nearby = auto.filter(
       (p) => span > 0 && Math.abs(p.x - a.x) < span * crowdRatio()
     );
@@ -154,20 +206,6 @@ const restack = (annotations, span) => {
 
 const readAnnotations = (plotElement) => plotElement.layout?.annotations || [];
 
-// crowding is judged against the plot's own x range
-const xSpan = (traces) => {
-  let min = Infinity;
-  let max = -Infinity;
-  (traces || []).forEach((trace) => {
-    (trace.x || []).forEach((v) => {
-      if (typeof v !== 'number') return;
-      if (v < min) min = v;
-      if (v > max) max = v;
-    });
-  });
-  return max > min ? max - min : 0;
-};
-
 // where the click landed inside the pane, so the editor opens next to it
 const mouseOffset = (eventdata, plotElement) => {
   const rect = plotElement.getBoundingClientRect();
@@ -179,8 +217,10 @@ const mouseOffset = (eventdata, plotElement) => {
 };
 
 const pendingFromPoint = (eventdata, point, plotElement) => ({
-  x: point.x,
-  y: point.y,
+  x: axisValue(point.xaxis, point.x),
+  y: axisValue(point.yaxis, point.y),
+  xref: axisRef(point.xaxis, 'x'),
+  yref: axisRef(point.yaxis, 'y'),
   name: point.fullData && point.fullData.name,
   color: traceColor(point),
   ...mouseOffset(eventdata, plotElement),
@@ -189,6 +229,8 @@ const pendingFromPoint = (eventdata, point, plotElement) => ({
 const pendingFromNote = (eventdata, note, plotElement) => ({
   x: note.x,
   y: note.y,
+  xref: note.xref,
+  yref: note.yref,
   name: note.name,
   color: note.font && note.font.color,
   index: eventdata.index,
@@ -215,8 +257,8 @@ const buildAnnotation = (pendingPoint, noteText, plotElement, previous) => {
   const annotation = {
     x: pendingPoint.x,
     y: pendingPoint.y,
-    xref: 'x',
-    yref: 'y',
+    xref: pendingPoint.xref,
+    yref: pendingPoint.yref,
     text: wrapNote(noteText, bounds.perLine, bounds.lines),
     align: 'left',
     hovertext: escapeNote(noteText.trim()),
@@ -304,8 +346,13 @@ const useAnnotations = ({
   }, [pendingPoint, noteText]);
 
   const applyAnnotations = (annotations) => {
-    const positioned = restack(annotations, xSpan(content && content.data));
-    Plotly.relayout(plotlyRef.current, { annotations: positioned });
+    const plotElement = plotlyRef.current;
+    const positioned = restack(
+      annotations,
+      content && content.data,
+      plotElement._fullLayout
+    );
+    Plotly.relayout(plotElement, { annotations: positioned });
 
     if (content && content.layout) {
       content.layout.annotations = positioned;
@@ -380,22 +427,26 @@ const useAnnotations = ({
   }, [active, envID, paneID, frame, content]);
 
   // path data from lucide-react's pencil-line icon (24x24 viewBox)
-  const modebarButton = enabled
-    ? {
-        name: 'annotate',
-        title: active ? 'stop annotating' : 'annotate points',
-        icon: {
-          width: 24,
-          height: 24,
-          path: 'M13 21h8 m15 5 4 4 M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z',
-        },
-        toggle: true,
-        click: () => {
-          setActive((wasActive) => !wasActive);
-          setPendingPoint(null);
-        },
-      }
-    : null;
+  const modebarButton = useMemo(
+    () =>
+      enabled
+        ? {
+            name: 'annotate',
+            title: active ? 'stop annotating' : 'annotate points',
+            icon: {
+              width: 24,
+              height: 24,
+              path: 'M13 21h8 m15 5 4 4 M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z',
+            },
+            toggle: true,
+            click: () => {
+              setActive((wasActive) => !wasActive);
+              setPendingPoint(null);
+            },
+          }
+        : null,
+    [enabled, active]
+  );
 
   const hint =
     active && !pendingPoint ? (
