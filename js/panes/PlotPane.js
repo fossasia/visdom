@@ -435,6 +435,19 @@ var PlotPane = (props) => {
     };
   }, [props.envID, props.id, actualSelected, content]);
 
+  useEffect(() => {
+    const plotElement = plotlyRef.current;
+    if (!plotElement || !smoothWidgetActive) return;
+
+    // The legend only toggles the original line, redraw its smoothed copy too
+    const handleRestyle = ([changes]) => {
+      if ('visible' in changes) newPlot();
+    };
+
+    plotElement.on('plotly_restyle', handleRestyle);
+    return () => plotElement.removeListener('plotly_restyle', handleRestyle);
+  });
+
   // rendering
   // ---------
 
