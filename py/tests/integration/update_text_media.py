@@ -304,6 +304,43 @@ class TestPlotLayoutOptions(VisdomHTTPTestCase):
                 else {"l": 60, "r": 60, "t": 60, "b": 60}
             )
 
+    def test_tick_step_replaces_custom_ticks_and_keeps_axis_range(self):
+        custom_ticks = {"tickvals": [0, 3], "ticktext": ["start", "end"]}
+        for step in (0, 2):
+            with self.subTest(step=step):
+                win = self.create_window(
+                    [{"type": "scatter", "x": [0, 3], "y": [0, 3]}],
+                    layout={
+                        "xaxis": {**custom_ticks, "range": [0, 5], "tickmode": "array"},
+                        "yaxis": custom_ticks,
+                    },
+                )
+                response = self.update(
+                    win, None, layout=_opts2layout({"xtickstep": step}, partial=True)
+                )
+                assert response.code == 200, response.body
+                layout = self.get_win_data(win)["content"]["layout"]
+                assert layout["xaxis"] == {"range": [0, 5], "dtick": step}
+                assert layout["yaxis"] == custom_ticks
+
+    def test_tight_layout_can_be_disabled_with_a_plotly_axis_override(self):
+        win = self.create_window(
+            [{"type": "scatter", "x": [0, 1], "y": [1, 2]}],
+            layout={"xaxis": {"range": [0, 5], "automargin": True}},
+        )
+        override = {"title": {"text": "epoch"}}
+        opts = {"tight_layout": False, "layoutopts": {"plotly": {"xaxis": override}}}
+        response = self.update(win, None, layout=_opts2layout(opts, partial=True))
+        assert response.code == 200, response.body
+        layout = self.get_win_data(win)["content"]["layout"]
+        assert layout["xaxis"] == {
+            "range": [0, 5],
+            "title": {"text": "epoch"},
+            "automargin": False,
+        }
+        assert layout["yaxis"] == {"automargin": False}
+        assert override == {"title": {"text": "epoch"}}
+
     def test_data_update_reaches_layout_replacement_branch(self):
         win = self.create_window(
             [{"type": "scatter", "x": [0, 1], "y": [1, 2]}],
