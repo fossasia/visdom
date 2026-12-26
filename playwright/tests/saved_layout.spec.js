@@ -136,6 +136,20 @@ test.describe('Saved pane layout', () => {
     expect(two.slice(2)).toEqual(saved.two.slice(2));
   });
 
+  test('keeps unsaved moves in a tab that reconnects', async ({ page }) => {
+    await dragMouse(page, pane(page, 'three').locator('.bar'), 640, 0);
+    await dragMouse(page, pane(page, 'one').locator('.bar'), 640, 260);
+    const moved = await paneBoxes(page);
+
+    await page.getByRole('button', { name: 'online' }).click();
+    await page.getByRole('button', { name: 'offline' }).click();
+    await page.waitForTimeout(1000);
+    expect(await paneBoxes(page)).toEqual(moved);
+
+    await openPanes(page, env);
+    expect(await paneBoxes(page)).toEqual(moved);
+  });
+
   test('does not undo later unsaved moves', async ({ page }) => {
     const saved = await paneBoxes(page);
     await dragMouse(page, resizeHandle(page, 'three'), 40, 30);

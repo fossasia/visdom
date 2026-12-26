@@ -477,7 +477,7 @@ const App = () => {
   };
 
   const onReloadMessage = ({ data, eid }) => {
-    let changed = false;
+    const changed = {};
     for (const paneID in data) {
       const layoutKey = keyLS(paneID, eid);
       // Moves only reach the server on save, so a saved layout that did not
@@ -486,22 +486,21 @@ const App = () => {
       if (isNew || localStorage.getItem(layoutKey) === null) {
         localStorage.setItem(layoutKey, JSON.stringify(data[paneID]));
       }
-      changed = changed || isNew;
+      if (isNew && data[paneID]) changed[paneID] = data[paneID];
     }
 
     const { selection, filterString } = latestRef.current;
-    if (!changed || eid !== selection.envIDs[0]) return;
+    if (eid !== selection.envIDs[0]) return;
 
     // After a reconnect the panes are already open and would be stored again
     // with their old layout.
-    setStoreData((prev) => ({
-      ...prev,
-      layout: prev.layout.map(
-        (item) =>
-          safeJsonParse(localStorage.getItem(keyLS(item.i, eid))) || item
-      ),
-    }));
-    // repacking would move the panes away from where they were saved
+    if (Object.keys(changed).length > 0) {
+      setStoreData((prev) => ({
+        ...prev,
+        layout: prev.layout.map((item) => changed[item.i] || item),
+      }));
+    }
+    // repacking would move the panes away from where they were left
     skipRelayout.current =
       selection.layoutID === DEFAULT_LAYOUT && !filterString;
   };
@@ -1058,7 +1057,7 @@ const App = () => {
   // 2. We have a connection to the server
   useEffect(() => {
     if (windowSize.current.width <= 0 && windowSize.current.cols <= 0) return;
-    if (!sessionInfo.id) return;
+    if (!sessionInfo.id || mounted.current) return;
     mounted.current = true;
     relayout();
   }, [windowSize.current, sessionInfo]);
