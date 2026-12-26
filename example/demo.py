@@ -29,6 +29,7 @@ from components.image import (
     image_svg,
     image_slider_sync,
     image_compare_basic,
+    image_compare_mixed_formats,
     image_heatmap_basic,
 )
 from components.plot_scatter import (
@@ -82,6 +83,7 @@ from components.plot_special import (
     plot_special_boxplot,
     plot_special_quiver,
     plot_special_mesh,
+    plot_special_mesh_2d,
     plot_special_sunburst,
     plot_special_graph,
     plot_special_parallel_coordinates,
@@ -118,7 +120,7 @@ from components.plot_violin import (
     plot_violin_with_points,
     plot_violin_horizontal,
 )
-from components.plot_table import html_table, table, table_readonly
+from components.plot_table import html_table, table, table_csv, table_readonly
 
 
 def wait_seconds(value):
@@ -238,6 +240,7 @@ def run_demo(viz, env, args):
     plot_special_boxplot(viz, env, args)
     plot_special_quiver(viz, env, args)
     plot_special_mesh(viz, env, args)
+    plot_special_mesh_2d(viz, env, args)
     plot_special_sunburst(viz, env, args)
     plot_special_graph(viz, env, args)
     plot_special_parallel_coordinates(viz, env, args)
