@@ -3905,7 +3905,7 @@ class Visdom(object):
             if isinstance(loop_opt, bool):
                 loop = 0 if loop_opt else None
             else:
-                loop = int(loop_opt)
+                loop = operator.index(loop_opt)
                 assert loop >= 0, "loop count should be >= 0"
 
             save_kwargs = {

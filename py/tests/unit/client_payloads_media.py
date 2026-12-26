@@ -1777,6 +1777,21 @@ def test_gif_rgba_clears_previous_frame_with_disposal_2(capture_send):
         assert im.convert("RGBA").getpixel((3, 3)) == (0, 255, 0, 255)
 
 
+@pytest.mark.parametrize("bad_loop", [-0.5, 0.5, 1.9])
+def test_gif_rejects_fractional_loop_count(offline_client, bad_loop):
+    frames = np.zeros((2, 2, 2, 3), dtype=np.uint8)
+    with pytest.raises(TypeError):
+        offline_client.gif(tensor=frames, opts={"loop": bad_loop})
+
+
+def test_gif_accepts_numpy_integer_loop_count(capture_send):
+    frames = np.zeros((2, 2, 2, 3), dtype=np.uint8)
+    frames[1] = 255
+    sent = capture_send(lambda v: v.gif(tensor=frames, opts={"loop": np.int64(2)}))
+    with _decode_gif_payload(sent) as im:
+        assert im.info["loop"] == 2
+
+
 def test_async_visdom_exposes_gif_in_proxied():
     from visdom.async_client import _PROXIED
 
