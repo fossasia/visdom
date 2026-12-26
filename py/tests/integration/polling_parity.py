@@ -30,8 +30,9 @@ import pytest
 
 from visdom.server.defaults import MAX_SOCKET_WAIT
 from visdom.server.handlers.socket_handlers import SocketWrapper, VisSocketWrapper
+from visdom.utils.server_utils import broadcast_tags, notify
 
-from testutils import socket_double
+from testutils import open_sub, socket_double
 from testutils.http import VisdomHTTPTestCase
 
 pytestmark = pytest.mark.integration
@@ -339,6 +340,44 @@ class TestPollingCommandParity(PollingTestCase):
         self.assertEqual(len(self.query(first)), 1)
         self.assertEqual(len(self.query(second)), 1)
 
+    def test_viewer_closing_during_write_does_not_abort_the_post(self):
+        first, second, other = self.sub_sid(), self.sub_sid(), self.sub_sid()
+        slow = self._app.subs[first]
+        self._app.subs[second].eid = ["main", "other"]
+        self._app.subs[other].eid = "main-copy"
+        self.query(second)
+        self.query(other)
+
+        # Model a queue limit closing the socket synchronously on enqueue.
+        with mock.patch.object(
+            slow, "write_message", side_effect=lambda msg: slow.close()
+        ):
+            win = self.create_text_window(win="loss", content="latest")
+
+        self.assertEqual(win, "loss")
+        self.assertNotIn(first, self._app.subs)
+        self.assertEqual([m["content"] for m in self.query(second)], ["latest"])
+        self.assertEqual(self.query(other), [])
+
+    def test_source_closing_during_write_does_not_interrupt_forwarding(self):
+        win = self.create_text_window()
+        first, second = self.source_sid(), self.source_sid()
+        sid = self.sub_sid()
+        self.query(second, route="/vis_socket_wrap")
+        slow = self._app.sources[first]
+
+        with mock.patch.object(
+            slow, "write_message", side_effect=lambda msg: slow.close()
+        ):
+            resp = self.send(sid, {"cmd": "close", "eid": "main", "data": win})
+
+        self.assertTrue(json.loads(resp.body)["success"])
+        self.assertNotIn(first, self._app.sources)
+        events = self.query(second, route="/vis_socket_wrap")
+        self.assertEqual(
+            [(e["event_type"], e["target"]) for e in events], [("close", win)]
+        )
+
     def test_an_env_update_reaches_every_polling_subscriber_identically(self):
         """``broadcast_envs`` encodes once and hands the same string to each.
 
@@ -387,6 +426,26 @@ class TestPollingUnderReadonly(PollingTestCase):
 
         self.assertTrue(json.loads(resp.body)["success"])
         self.assertIn("expt", self._app.state)
+
+
+@pytest.mark.parametrize("command", ["tags_update", "notification"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_closing_during_a_write_preserves_other_recipients(app, command, explicit):
+    slow, active, other = open_sub(app), open_sub(app), open_sub(app)
+    active.get_messages()
+    other.get_messages()
+    targets = (s for s in app.subs.values() if s is not other) if explicit else None
+    with mock.patch.object(slow, "write_message", side_effect=lambda msg: slow.close()):
+        if command == "tags_update":
+            broadcast_tags(app, "main", {"run": "1"}, target_subs=targets)
+        else:
+            notify(app, "saved", target_subs=targets)
+
+    assert slow.sid not in app.subs
+    assert [json.loads(m)["command"] for m in active.get_messages()] == [command]
+    assert [json.loads(m)["command"] for m in other.get_messages()] == (
+        [] if explicit else [command]
+    )
 
 
 # -- The idle reaper ---------------------------------------------------------
