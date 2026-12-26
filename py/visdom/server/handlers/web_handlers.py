@@ -54,6 +54,7 @@ from visdom.utils.server_utils import (
     register_window,
     broadcast_envs,
     broadcast_tags,
+    broadcast_undo_state,
     escape_eid,
     compare_envs,
     load_env,
@@ -65,6 +66,7 @@ from visdom.utils.server_utils import (
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
+    send_to_sources,
     LazyEnvData,
     check_max_points,
     trim_plot_points,
@@ -1045,7 +1047,7 @@ class CloseHandler(BaseHandler):
         if panes:
             try:
                 with hold_envs(handler, [eid]):
-                    await push_deleted_many_off_loop(handler, eid, panes)
+                    undo_count = await push_deleted_many_off_loop(handler, eid, panes)
             except BaseException:
                 # ``BaseException`` because a cancelled request loses the panes
                 # exactly as a failed write does: the await is where the close
@@ -1089,13 +1091,25 @@ class CloseHandler(BaseHandler):
                 # just written, so there is nothing left to announce.
                 return
 
-        for key, _p_data in closed:
+        for key, p_data in closed:
+            if p_data is not None:
+                event = {
+                    "event_type": "close",
+                    "target": key,
+                    "eid": eid,
+                    # A script can close a whole env, and encoding every pane
+                    # here would block the loop.
+                    "pane_data": None,
+                }
+                send_to_sources(handler, event)
             if key in env["jsons"]:
                 # A pane was written back under this id while the undo stack
                 # was: the window there now is a new one, not the one this
                 # close popped, and it is not this close's to announce.
                 continue
             broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
+        if panes:
+            broadcast_undo_state(handler, eid, handler.storage, undo_count)
 
     @check_auth
     @check_readonly
