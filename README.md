@@ -982,19 +982,19 @@ This function renders structured data as a styled, static HTML
 table (read-only — use `vis.table` if you need an editable pane).
 
 Arguments:
-- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple` or 1-D
-  numpy array), a 2D numpy array, or a `list` of `dict`s (in which
-  case `headers` is derived from the first dict's keys unless
-  explicitly given). In case of an empty list, a table with only the
-  header row is rendered.
-- `headers`: a `list`/`tuple`/1D numpy array of column names.
-  Required unless `data` is a list of dicts.
+- `data`: a 2D `list`/`tuple` of rows (each a `list`, `tuple`, 1-D
+  numpy array, or 1-D PyTorch tensor), a 2D numpy array or PyTorch
+  tensor, or a `list` of `dict`s (in which case `headers` is derived
+  from the first dict's keys unless explicitly given). In case of an
+  empty list, a table with only the header row is rendered.
+- `headers`: a `list`/`tuple`/1D numpy array/1D PyTorch tensor of
+  column names. Required unless `data` is a list of dicts.
 
 `vis.html_table` accepts the exact same `data`/`headers` input
-shapes as `vis.table` (including numpy arrays and lists of dicts),
-so the two functions are interchangeable in how you call them —
-only the rendered pane differs (editable native table vs. static
-HTML).
+shapes as `vis.table` (including numpy arrays, PyTorch tensors, and
+lists of dicts), so the two functions are interchangeable in how you
+call them — only the rendered pane differs (editable native table vs.
+static HTML).
 
 The following `opts` are supported:
 - `opts.title`: title for the window (`string`; optional)
@@ -1014,14 +1014,15 @@ resized by dragging -- purely a client-side visual convenience, not
 persisted server-side.
 
 It takes as input `data`, either:
- - a 2D list of rows (lists, tuples or 1-D numpy arrays, e.g. `list(arr)`),
-   with `headers` required, or
+ - a 2D list of rows (lists, tuples, 1-D numpy arrays, or 1-D PyTorch
+   tensors, e.g. `list(arr)`), with `headers` required, or
  - a list of dicts, in which case `headers` is derived from the first
    dict's keys unless explicitly given (and can be used to reorder or
    select a subset of columns)
 
-`data`/`headers` may also be passed as numpy arrays (e.g. `df.values` /
-`df.columns.values`); they are converted to plain lists internally.
+`data`/`headers` may also be passed as numpy arrays or PyTorch tensors
+(e.g. `df.values` / `df.columns.values`); they are converted to plain
+lists internally.
 
 ```python
 vis.table(
