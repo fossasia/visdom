@@ -121,6 +121,19 @@ class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
         assert "listed" in await client.get_env_list()
 
     @gen_test
+    async def test_set_window_data_accepts_parsed_dict_and_json_string(self):
+        client = await self.connect()
+        await client.text("before", win="w1")
+        pane = json.loads(await client.get_window_data("w1"))
+        pane["content"] = "edited"
+        await client.set_window_data(pane, win="w1")
+        assert self.panes("main")["w1"]["content"] == "edited"
+
+        pane["content"] = "json_text"
+        await client.set_window_data(json.dumps(pane), win="w1")
+        assert self.panes("main")["w1"]["content"] == "json_text"
+
+    @gen_test
     async def test_update_appends_to_an_existing_window(self):
         client = await self.connect()
         win = await client.line(Y=[1.0, 2.0], X=[1.0, 2.0], win="appended")

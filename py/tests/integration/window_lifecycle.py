@@ -25,6 +25,7 @@ blocking version returned the same body, just later and at everyone else's
 expense.
 """
 
+import asyncio
 import inspect
 import json
 import threading
@@ -33,6 +34,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
+from tornado.testing import gen_test
 
 import visdom
 from visdom.data_model.json_store import JSONStore
@@ -102,6 +104,23 @@ class TestWindowRead(VisdomHTTPTestCase):
 
 
 class TestWindowWrite(VisdomHTTPTestCase):
+    async def _run_sync_client(self, fn):
+        port = self.get_http_port()
+
+        def worker():
+            client = visdom.Visdom(
+                server="http://127.0.0.1",
+                port=port,
+                raise_exceptions=True,
+                use_incoming_socket=False,
+            )
+            try:
+                return fn(client)
+            finally:
+                client.session.close()
+
+        return await asyncio.to_thread(worker)
+
     def test_window_data_can_be_replaced(self):
         win = self.create_text_window(content="original")
         replacement = {
@@ -115,6 +134,48 @@ class TestWindowWrite(VisdomHTTPTestCase):
         )
         self.assertEqual(resp.code, 200)
         self.assertEqual(self.get_win_data(win)["content"], "replaced")
+
+    @gen_test
+    async def test_set_window_data_round_trips_parsed_python_dict(self):
+        def round_trip(client):
+            win = client.text("hello", win="w1")
+            pane = json.loads(client.get_window_data(win))
+            pane["content"] = "edited"
+            client.set_window_data(pane, win=win)
+            return win, json.loads(client.get_window_data(win))
+
+        win, updated = await self._run_sync_client(round_trip)
+        self.assertEqual(updated["content"], "edited")
+        self.assertEqual(self.panes("main")[win]["content"], "edited")
+
+    @gen_test
+    async def test_set_window_data_round_trips_whole_env_and_nan_values(self):
+        def round_trip(client):
+            w1 = client.text("one", win="w1")
+            w2 = client.text("two", win="w2")
+            panes = json.loads(client.get_window_data())
+            panes[w1]["content"] = "one_edited"
+            panes[w2]["score"] = float("nan")
+            client.set_window_data(panes)
+            return w1, w2, json.loads(client.get_window_data())
+
+        w1, w2, updated = await self._run_sync_client(round_trip)
+        self.assertEqual(updated[w1]["content"], "one_edited")
+        self.assertIsNone(updated[w2]["score"])
+        self.assertEqual(self.panes("main")[w1]["content"], "one_edited")
+        self.assertIsNone(self.panes("main")[w2]["score"])
+
+    @gen_test
+    async def test_set_window_data_still_accepts_json_string(self):
+        def round_trip(client):
+            win = client.text("before", win="w1")
+            pane = json.loads(client.get_window_data(win))
+            pane["content"] = "from_json_str"
+            client.set_window_data(json.dumps(pane), win=win)
+            return win
+
+        win = await self._run_sync_client(round_trip)
+        self.assertEqual(self.panes("main")[win]["content"], "from_json_str")
 
 
 class TestWindowClose(VisdomHTTPTestCase):
