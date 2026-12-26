@@ -11,6 +11,7 @@ from visdom.utils.shared_utils import (
     get_rand_id,
     _coerce_image_slider_index,
     _normalize_table_data,
+    _resolve_torch_types,
 )
 from visdom import server
 import os
@@ -848,37 +849,6 @@ def _assert_sunburst_opts(opts):
 #: Extra types ``_to_numpy`` should unwrap, beyond the torch ones it finds on
 #: its own. Left here as the extension point the module-scope list used to be.
 torch_types = []
-
-
-def _resolve_torch_types():
-    """Return the torch tensor types to unwrap, without importing torch.
-
-    ``import torch`` at module scope cost every ``import visdom`` well over a
-    second, to build an isinstance tuple. It is not needed: a caller cannot be
-    holding a tensor unless they imported torch themselves, so torch being
-    absent from ``sys.modules`` is proof there is nothing here to unwrap. When
-    it is present this is three attribute reads, not an import.
-
-    The types are read fresh every call rather than cached. A cache would have
-    to be invalidated whenever torch rebinds them -- a reload keeps the same
-    module object, and a torch caught mid-import has no ``nn`` yet but grows
-    one moments later -- and a stale entry there is silent: tensors would stop
-    being converted and reach the server as unserialisable objects. Rereading
-    costs a dict lookup per plotted argument, which is what the old
-    module-scope list cost to iterate.
-
-    Each type is resolved on its own. A partially initialised torch -- an
-    ``import visdom`` from inside torch's own import, or a stub standing in
-    for it -- can have ``Tensor`` without ``nn`` yet, and dropping the type it
-    does have would pass a real tensor through unconverted, to reach the
-    server as an object it cannot serialise.
-    """
-    torch = sys.modules.get("torch")
-    if torch is None:
-        return ()
-    nn = getattr(torch, "nn", None)
-    kinds = (getattr(torch, "Tensor", None), getattr(nn, "Parameter", None))
-    return tuple(kind for kind in kinds if isinstance(kind, type))
 
 
 def _to_numpy(a):
@@ -5255,7 +5225,8 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
 
-        - `opts.numbins`: number of bins (`number`; default = 30)
+        - `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
+          sample, up to 30 bins. Empty input defaults to one bin.
         """
         X = np.atleast_1d(np.squeeze(np.asarray(X)))
         assert X.ndim == 1, "X should be one-dimensional"
@@ -6573,13 +6544,14 @@ class Visdom(object):
         This function renders structured data as a styled HTML table.
 
         - `data`: a 2D `list`/`tuple` of row data (each row a `list`,
-           `tuple` or 1-D numpy array), a 2D numpy array, or
-           a list of `dict`s (in which case `headers` is derived from
-           the first dict's keys unless explicitly given). In case of
-           an empty list, a table with only headers will be rendered.
-        - `headers`: a `list`/`tuple`/1D numpy array of column header
-           names (`string` or any type convertible to `string`).
-           Required unless `data` is a list of dicts.
+           `tuple`, 1-D numpy array, or 1-D torch tensor), a 2D numpy
+           array or torch tensor, or a list of `dict`s (in which case
+           `headers` is derived from the first dict's keys unless
+           explicitly given). In case of an empty list, a table with
+           only headers will be rendered.
+        - `headers`: a `list`/`tuple`/1D numpy array/1D torch tensor of
+           column header names (`string` or any type convertible to
+           `string`). Required unless `data` is a list of dicts.
 
         The following `opts` are supported:
 
@@ -6640,13 +6612,14 @@ class Visdom(object):
         """
         Renders a native, structured, editable table pane.
 
-        - `data`: a 2D list of rows (list of lists, tuples or 1-D numpy
-           arrays), a 2D numpy array, OR a list of
-           dicts (in which case `headers` is derived from the first
-           dict's keys unless explicitly given).
-        - `headers`: list of column names. Required if `data` rows are
-           plain lists/tuples; optional (and used to reorder/filter
-           columns) if `data` is a list of dicts.
+        - `data`: a 2D list of rows (list of lists, tuples, 1-D numpy
+           arrays, or 1-D torch tensors), a 2D numpy array or torch
+           tensor, OR a list of dicts (in which case `headers` is
+           derived from the first dict's keys unless explicitly given).
+        - `headers`: list, tuple, 1-D numpy array, or 1-D torch tensor
+           of column names. Required if `data` rows are plain
+           lists/tuples; optional (and used to reorder/filter columns)
+           if `data` is a list of dicts.
 
         The following `opts` are supported:
 
