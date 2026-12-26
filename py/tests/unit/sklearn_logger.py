@@ -837,6 +837,41 @@ class TestFoldFitWorkers(unittest.TestCase):
                 mock_log.assert_not_called()
                 self.assertEqual(self.logger._depth, 0)
 
+    def test_incremental_learning_curve_does_not_log_fold_fits(self):
+        from sklearn.neural_network import _multilayer_perceptron
+        from sklearn.preprocessing import LabelBinarizer
+
+        # MLPClassifier fits a label binarizer on the first partial_fit.
+        class Labels(LabelBinarizer):
+            pass
+
+        self._patch_workers()
+        self.logger._patch(Labels, is_cv=False)
+        X, y = self._data()
+
+        def run_curve():
+            return learning_curve(
+                MLPClassifier(hidden_layer_sizes=(2,), random_state=0),
+                X,
+                y,
+                cv=3,
+                train_sizes=[0.5, 1.0],
+                exploit_incremental_learning=True,
+            )
+
+        with patch.object(
+            _multilayer_perceptron, "LabelBinarizer", Labels
+        ), patch.object(self.logger, "_log_plain") as log:
+            result = run_curve()
+            log.assert_not_called()
+            Labels().fit(y)
+            log.assert_called_once()
+
+            VisdomSklearnLogger.active = None
+            for actual, expected in zip(run_curve(), result):
+                np.testing.assert_array_equal(actual, expected)
+            log.assert_called_once()
+
     def test_fit_outside_a_helper_is_still_logged(self):
         self._patch_workers()
         Clf = self._patched_estimator()
