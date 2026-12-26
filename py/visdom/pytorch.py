@@ -6,6 +6,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+import math
 import warnings
 
 from visdom.utils import rank_utils
@@ -21,7 +22,8 @@ class VisdomLogger:
 
     Passing params opts into experiment tracking: the run is recorded in
     the ExperimentStore (viz.experiment() on enter, viz.log_metrics()
-    alongside every plotted point, viz.finish_experiment() on exit) so it
+    for finite metrics until the server rejects a write, and
+    viz.finish_experiment() on exit) so it
     becomes queryable via viz.search_experiments() / viz.compare_experiments().
     Without params, VisdomLogger only ever calls viz.line() — same as
     before this existed. status is "failed" if the with-block raised,
@@ -76,6 +78,7 @@ class VisdomLogger:
             raise ValueError("log_every must be >= 1, got {}".format(log_every))
         self._params = params
         self._tracking = params is not None
+        self._log_metrics_enabled = True
         self._wins = {}
         self._step = {}
         self._counter = {}
@@ -110,6 +113,7 @@ class VisdomLogger:
         return True
 
     def __enter__(self):
+        self._log_metrics_enabled = True
         self._tracking = self._params is not None and self._is_main
         if self._tracking:
             try:
@@ -160,9 +164,16 @@ class VisdomLogger:
                     env=self.env,
                     update="append",
                 )
-            if self._tracking:
+            if (
+                self._tracking
+                and self._log_metrics_enabled
+                and (not isinstance(value, float) or math.isfinite(value))
+            ):
                 reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
-                self._check_experiment_reply(reply, "log metric {!r}".format(name))
+                msg = "log metric {!r}".format(name)
+                if not self._check_experiment_reply(reply, msg) and reply is not False:
+                    # False is the client's sentinel for a transport failure.
+                    self._log_metrics_enabled = False
         except Exception as e:
             warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
         return bool(win)
@@ -194,7 +205,7 @@ class VisdomLogger:
 
         if hasattr(value, "item"):
             value = value.item()
-        if not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(
                 "value must be a number, got {!r}".format(type(value).__name__)
             )
