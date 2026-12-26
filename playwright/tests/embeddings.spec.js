@@ -244,7 +244,7 @@ test('embedding pane handles global key events only while focused', async ({
     const title = page.getByText('Embedding focus events', { exact: true });
     await expect(title).toBeVisible();
 
-    const layoutWrapper = page.locator('.layout-wrapper');
+    const layoutWrapper = page.locator('.no-focus');
     const keyDownPrevented = () =>
       layoutWrapper.evaluate((element) => {
         const event = new KeyboardEvent('keydown', {
