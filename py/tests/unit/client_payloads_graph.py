@@ -25,11 +25,14 @@ client: no server, no I/O.
 """
 
 import json
+import os
+import subprocess
 import sys
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+import visdom
 
 pytestmark = pytest.mark.unit
 
@@ -75,12 +78,31 @@ def test_sunburst_sends_values_when_given(capture_send):
     assert trace(sent)["values"] == [1, 2]
 
 
-@requires_assertions
 def test_sunburst_rejects_infinite_sector_value(offline_client):
     with pytest.raises(AssertionError, match="values must be finite"):
         offline_client.sunburst(
             labels=["root", "child"], parents=["", "root"], values=[1, np.inf]
         )
+
+
+def test_sunburst_sends_validated_weight_snapshot(capture_send):
+    weights = np.array([1.0, 2.0])
+    real_any = np.any
+
+    def mutate_after_finite_check(values, *args, **kwargs):
+        result = real_any(values, *args, **kwargs)
+        if mutate_after_finite_check.calls == (2 if __debug__ else 1):
+            weights[1] = np.inf
+        mutate_after_finite_check.calls += 1
+        return result
+
+    mutate_after_finite_check.calls = 0
+    with patch.object(np, "any", side_effect=mutate_after_finite_check):
+        sent = capture_send(
+            lambda v: v.sunburst(["root", "child"], ["", "root"], weights)
+        )
+    assert weights[1] == np.inf
+    assert trace(sent)["values"] == [1.0, 2.0]
 
 
 def test_sunburst_size_one_values_renders(capture_send):
@@ -158,7 +180,6 @@ def test_sankey_sends_links_as_parallel_index_arrays(capture_send):
     assert trace(sent)["link"] == {"source": [0, 1], "target": [1, 2], "value": [1, 2]}
 
 
-@requires_assertions
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
 def test_sankey_rejects_infinite_link_value(offline_client, dtype):
     values = np.array([1, np.inf], dtype=dtype)
@@ -166,10 +187,61 @@ def test_sankey_rejects_infinite_link_value(offline_client, dtype):
         offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
 
 
+def test_sankey_sends_validated_weight_snapshot(capture_send):
+    weights = np.array([1.0, 2.0])
+    real_any = np.any
+
+    def mutate_after_finite_check(values, *args, **kwargs):
+        result = real_any(values, *args, **kwargs)
+        weights[1] = np.inf
+        return result
+
+    with patch.object(np, "any", side_effect=mutate_after_finite_check):
+        sent = capture_send(lambda v: v.sankey([0, 1], [1, 2], weights))
+    assert weights[1] == np.inf
+    assert trace(sent)["link"]["value"] == [1.0, 2.0]
+
+
 def test_sankey_accepts_finite_object_weights(capture_send):
     values = np.array([0, 1.5], dtype=object)
     sent = capture_send(lambda v: v.sankey(source=[0, 1], target=[1, 2], value=values))
     assert trace(sent)["link"]["value"] == [0, 1.5]
+
+
+def test_infinite_chart_weights_rejected_with_python_optimization():
+    script = """
+from unittest.mock import patch
+from visdom import Visdom
+
+with patch.object(Visdom, '_handle_post', return_value=True):
+    with patch.object(Visdom, '_start_session_reaper'):
+        client = Visdom(use_incoming_socket=False)
+    calls = [
+        lambda: client.sunburst(['root', 'child'], ['', 'root'], [1, float('inf')]),
+        lambda: client.sankey([0, 1], [1, 2], [1, float('inf')]),
+    ]
+    for call in calls:
+        try:
+            call()
+        except AssertionError as error:
+            if 'must be finite' not in str(error):
+                raise
+        else:
+            raise RuntimeError('infinite chart weight reached the transport')
+"""
+    env = dict(os.environ)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_sankey_defaults_the_node_geometry(capture_send):
