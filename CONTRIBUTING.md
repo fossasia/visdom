@@ -162,7 +162,7 @@ After each push, review the new diff and update the same comment.
 6. Add demos for new features. Ensure the demos work.
 7. Make sure your code lints.
     - For JavaScript-Files, use `npm lint`
-    - For Python-Files, use `black py` (`pip install black==23.1`)
+    - For Python-Files, use `black py` (`pip install black==25.11.0`)
     - To do that automatically before each `git commit`, enable pre-commit hooks: `pre-commit install`.
 8. If you haven't already, complete the Contributor License Agreement ("CLA").
 
