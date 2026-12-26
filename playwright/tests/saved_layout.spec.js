@@ -64,7 +64,7 @@ async function dragMouse(page, locator, deltaX, deltaY) {
 async function saveEnv(page) {
   await page.locator('button[title="Manage Environments"]').click();
   const modal = page.locator('div[aria-label="Environment Management Modal"]');
-  await modal.getByRole('button', { name: 'save', exact: true }).click();
+  await modal.getByRole('button', { name: 'Save', exact: true }).click();
   await modal.press('Escape');
   await expect(modal).toHaveCount(0);
 }
