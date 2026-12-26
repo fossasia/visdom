@@ -5590,16 +5590,49 @@ class Visdom(object):
         - `opts.legend`  : `list` containing legend names
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
-        if X.ndim == 1:
-            X = X[:, None]
+        X = np.asarray(X)
+        if X.ndim > 2:
+            X = np.squeeze(X)
+        assert (
+            X.ndim == 0 or X.ndim == 1 or X.ndim == 2
+        ), "X should be one or two-dimensional"
+        assert X.size > 0, "X should have at least one point"
+
+        # A (1, M) row matrix (M > 1) with a single-value Y specifies one
+        # timestamp across M series (#2051). Otherwise preserve legacy behavior
+        # and treat it as a 1D sequence of M points.
+        is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
+        single_ts_multi_series = (
+            is_row_matrix and Y is not None and np.asarray(Y).size == 1
+        )
+        if is_row_matrix and not single_ts_multi_series:
+            X = np.squeeze(X)
+
+        is_1d_x = X.ndim <= 1
+        if is_1d_x:
+            X = np.atleast_1d(X)[:, None]
 
         if Y is None:
-            Y = np.arange(1, X.shape[0] + 1)
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
-        if Y.ndim == 1:
-            Y = Y[:, None]
+            Y = np.arange(1, X.shape[0] + 1)[:, None]
+        else:
+            Y = np.asarray(Y)
+            if Y.ndim > 2:
+                Y = np.squeeze(Y)
+            assert (
+                Y.ndim == 0 or Y.ndim == 1 or Y.ndim == 2
+            ), "Y should be one or two-dimensional"
+
+            if single_ts_multi_series:
+                Y = np.atleast_2d(Y)
+            else:
+                if (
+                    Y.ndim == 2
+                    and Y.shape[0] == 1
+                    and (is_1d_x or (X.shape[0] > 1 and Y.shape[1] == X.shape[0]))
+                ):
+                    Y = np.squeeze(Y)
+                if Y.ndim <= 1:
+                    Y = np.atleast_1d(Y)[:, None]
         assert Y.shape[0] == X.shape[0], "number of rows in X and Y must match"
         assert (
             Y.shape[1] == 1 or Y.shape[1] == X.shape[1]
