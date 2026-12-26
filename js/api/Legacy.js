@@ -64,6 +64,9 @@ class Poller {
       })
       .then((data) => {
         this.finishSetup(data.sid);
+      })
+      .catch(() => {
+        this.close();
       });
   }
 

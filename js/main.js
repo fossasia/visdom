@@ -1253,12 +1253,7 @@ const App = () => {
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
   const onDisconnect = (_socket) => {
-    // check if is mounted. error can appear on unmounted component
-    if (mounted.current) {
-      callbacks.current.push(() => {
-        _socket.current = null;
-      });
-    }
+    _socket.current = null;
   };
 
   const onCloseMessage = closePane;
