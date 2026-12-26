@@ -1701,6 +1701,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
 
 def register_window(self, p, eid):
+    publish_window(self, p, eid)
+    self.write_text(p["id"])
+
+
+def publish_window(self, p, eid):
+    """Register and broadcast a pane without finishing the HTTP response."""
     # in case env doesn't exist
     is_new_env = False
     if eid not in self.state:
@@ -1725,7 +1731,6 @@ def register_window(self, p, eid):
     broadcast(self, json.dumps(broadcast_msg, cls=NanSafeEncoder), eid)
     if is_new_env:
         broadcast_envs(self)
-    self.write(p["id"])
 
 
 # ----- Json patch helpers ---------- #

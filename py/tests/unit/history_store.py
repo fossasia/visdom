@@ -175,7 +175,7 @@ def test_incomplete_trailing_record_is_recovered_consistently(tmp_path, damaged_
     assert store.count("main", "loss") == 2
     assert store.count("main", "loss", trace_name="train") == 2
 
-    # A subsequent append truncates the partial fragment before writing.
+    # A subsequent append separates the fragment from the next valid point.
     assert store.append("main", "loss", "train", [2], [3.0]) == 1
     assert store.count("main", "loss") == 3
     assert store.count("main", "loss", trace_name="train") == 3
@@ -211,26 +211,24 @@ def test_complete_final_record_without_newline_is_preserved(tmp_path):
 
 
 @pytest.mark.parametrize("last_record", [b'{"x":1,"y":2}', b"{broken"])
-def test_trailing_blank_lines_are_scanned_once_per_chunk(tmp_path, last_record):
-    path = tmp_path / "history.jsonl"
-    original = b'{"x":0,"y":1}\n' + last_record + b"\n" + b" \t\r\n" * 200
+def test_append_only_reads_the_last_byte(tmp_path, last_record):
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "train", [0], [1.0])
+    path = Path(store._window_path("main", "loss"))
+    original = path.read_bytes() + last_record + b"\n" + b" \t\r\n" * 200
     path.write_bytes(original)
-    with path.open("r+b") as handle, patch.object(
+    with path.open("a+b") as handle, patch.object(
         handle, "read", wraps=handle.read
     ) as read, patch("visdom.server.history_store.open", return_value=handle):
-        if last_record == b"{broken":
-            with pytest.raises(ValueError, match="Malformed"):
-                ScalarHistoryStore._truncate_incomplete_tail(path, chunk_size=32)
-        else:
-            ScalarHistoryStore._truncate_incomplete_tail(path, chunk_size=32)
+        assert store.append("main", "loss", "train", [2], [3.0]) == 1
 
-    # Allow a final-byte probe in addition to one pass through the file.
-    assert sum(call.args[0] for call in read.call_args_list) <= len(original) + 1
-    assert path.read_bytes() == original
+    read.assert_called_once_with(1)
+    assert path.read_bytes().startswith(original)
+    assert store.read("main", "loss")[-1]["x"] == 2
 
 
 @pytest.mark.parametrize("suffix", [b"", b" \t", b"\n \t"])
-def test_malformed_newline_terminated_record_raises_on_append(
+def test_malformed_newline_terminated_record_does_not_block_append(
     tmp_path, damaged_record, suffix
 ):
     store = ScalarHistoryStore(tmp_path)
@@ -244,10 +242,17 @@ def test_malformed_newline_terminated_record_raises_on_append(
     assert store.read("main", "loss") == [{"trace": "train", "x": 0, "y": 1.0}]
     assert store.count("main", "loss") == 1
 
-    # append() refuses to silently truncate a newline-terminated malformed line.
-    with pytest.raises(ValueError, match="Malformed"):
-        store.append("main", "loss", "train", [1], [2.0])
-    assert path.read_bytes() == original
+    assert store.append("main", "loss", "train", [1], [2.0]) == 1
+    separator = b"" if original.endswith(b"\n") else b"\n"
+    assert (
+        path.read_bytes()
+        == original + separator + b'{"t":"train","x":1,"y":2.0}' + os.linesep.encode()
+    )
+    assert store.count("main", "loss") == 2
+    assert store.read("main", "loss") == [
+        {"trace": "train", "x": 0, "y": 1.0},
+        {"trace": "train", "x": 1, "y": 2.0},
+    ]
 
 
 @pytest.mark.parametrize("ending", [b"\n", b""])
@@ -279,7 +284,7 @@ def test_malformed_middle_line_does_not_hide_later_points(
     assert store.read("main", "loss", offset=1, limit=2) == expected[1:]
 
 
-def test_incomplete_only_line_truncates_to_empty(tmp_path):
+def test_append_after_incomplete_only_line(tmp_path):
     store = ScalarHistoryStore(tmp_path)
     path = store._window_path("main", "loss")
     os.makedirs(os.path.dirname(path), exist_ok=True)

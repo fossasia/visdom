@@ -1663,9 +1663,9 @@ history** in the plot's title bar. **Previous** and **Next** move through
 updating underneath. Choose **Back to live** or press Escape to return.
 
 Use one 2D trace with finite numeric coordinates. Append to the same trace
-without changing its name. Replotting the window starts a new history.
-Closing a pane preserves its archive for undo. The server keeps the files
-under the environment storage directory until the environment is deleted.
+without changing its name. Replotting an archived window saves the
+replacement before removing the previous archive. Closing a pane preserves
+its archive for undo. Deleting the environment removes its remaining archives.
 Forks, uploads and `set_window_data` copy only the live points.
 The `store_history` slider for whole frames cannot be combined with this
 option.
