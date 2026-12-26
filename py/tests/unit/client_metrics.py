@@ -28,7 +28,6 @@ Two conventions worth knowing before editing this file:
 import datetime
 import warnings
 from decimal import Decimal
-from types import FunctionType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -346,24 +345,24 @@ def test_trapz_area_returns_a_plain_float():
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float16, np.bool_])
 @pytest.mark.parametrize("missing_trapezoid", [True, False], ids=["missing", "none"])
-def test_trapz_area_falls_back_when_numpy_has_no_trapezoid(dtype, missing_trapezoid):
-    """Exercise the fallback without changing NumPy for other callers."""
+def test_trapz_area_falls_back_when_numpy_has_no_trapezoid(
+    monkeypatch, dtype, missing_trapezoid
+):
+    """Exercise the real helper with either form of the legacy NumPy API."""
 
     def trapz(y, x):
         assert y.dtype == x.dtype == np.dtype(np.float64)
         return 42.0
 
-    # Preserve NumPy operations used before integration, but isolate the stub.
-    attributes = vars(np).copy()
-    attributes["trapz"] = trapz
     if missing_trapezoid:
-        attributes.pop("trapezoid", None)
+        monkeypatch.delattr(np, "trapezoid", raising=False)
     else:
-        attributes["trapezoid"] = None
-    namespace = dict(_trapz_area.__globals__, np=SimpleNamespace(**attributes))
-    area = FunctionType(_trapz_area.__code__, namespace)
+        monkeypatch.setattr(np, "trapezoid", None, raising=False)
+    monkeypatch.setattr(np, "trapz", trapz, raising=False)
     assert (
-        area(np.array([0.0, 1.0], dtype=dtype), np.array([0.0, 1.0], dtype=dtype))
+        _trapz_area(
+            np.array([0.0, 1.0], dtype=dtype), np.array([0.0, 1.0], dtype=dtype)
+        )
         == 42.0
     )
 
