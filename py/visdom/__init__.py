@@ -698,13 +698,22 @@ def _markerSizeCheck(ms, X, Y):
 
 def _lineColorCheck(lc, K):
     assert isndarray(lc), "lc should be a numpy ndarray"
+    assert (
+        lc.ndim == 2 and lc.shape[1] == 3
+    ), "lc should be a 2-D Kx3 ndarray, but got shape: %s" % "x".join(
+        map(str, lc.shape)
+    )
     assert lc.shape[0] == K, "lc should be same shape as K"
 
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
+    
+    # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
+    lc = np.uint8(lc)
+    
 
-    return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc]
+    return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
 
 def _dashCheck(dash, K):
@@ -2010,6 +2019,20 @@ class Visdom(object):
                         + "\n"
                     )
 
+    @property
+    def _last_response_status(self):
+        """HTTP status of this thread's last request, or None."""
+        local = self.__dict__.get("_response_local")
+        return getattr(local, "status", None)
+
+    @_last_response_status.setter
+    def _last_response_status(self, status):
+        # Per thread, so callbacks sharing one client can't read each other's.
+        local = self.__dict__.get("_response_local")
+        if local is None:
+            local = self.__dict__.setdefault("_response_local", threading.local())
+        local.status = status
+
     def _note_refusal(self, status, body):
         """Say so when the server turns a request down.
 
@@ -2025,6 +2048,7 @@ class Visdom(object):
         does not raise on a 4xx. Each distinct reason is logged once, so a
         training loop is not flooded.
         """
+        self._last_response_status = status
         if status not in REFUSED_STATUSES:
             return
         message = "The visdom server refused this request ({0}): {1}".format(
@@ -2185,8 +2209,10 @@ class Visdom(object):
         """POST to an experiment `endpoint` and decode the JSON reply.
 
         Returns the decoded reply when the server replies with JSON, otherwise
-        the raw response (e.g. an error string).
+        the raw response (e.g. an error string). ``_last_response_status`` then
+        holds this request's HTTP status (None when nothing was sent).
         """
+        self._last_response_status = None
         response = self._send(msg, endpoint=endpoint, quiet=True)
         if not isstr(response):
             return response
@@ -3699,12 +3725,21 @@ class Visdom(object):
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
             tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
-            max_val = np.max(np.abs(tensor))
+            # Widen only integer inputs: np.abs(-32768) overflows in int16
+            # and stays negative, which would scale clipped samples to the
+            # opposite sign. Float64 represents every int32 sample exactly.
+            # Floating inputs keep their dtype so extended-precision samples
+            # that float64 would underflow or overflow stay intact.
+            if np.issubdtype(tensor.dtype, np.integer):
+                work = tensor.astype(np.float64)
+            else:
+                work = tensor
+            max_val = np.max(np.abs(work))
             if max_val == 0:
                 # When all zero tensor, skip normalisation to avoid division by zero
                 tensor = np.zeros_like(tensor, dtype=np.int16)
             else:
-                tensor = np.int16(tensor / max_val * 32767)
+                tensor = np.int16(work / max_val * 32767)
             with BytesIO() as buffer:
                 scipy.io.wavfile.write(buffer, opts.get("sample_frequency"), tensor)
                 bytestr = buffer.getvalue()
@@ -6272,8 +6307,14 @@ class Visdom(object):
         max_exp = opts.get("max_experiments")
         if max_exp is not None:
             assert Y is not None, "opts.max_experiments requires Y to be provided"
+            assert (
+                not isinstance(max_exp, bool)
+                and isinstance(max_exp, (int, np.integer))
+                and max_exp >= 1
+            ), "opts.max_experiments must be a positive integer"
             if N > max_exp:
-                top_idx = np.argsort(Y)[::-1][:max_exp]
+                # Negate Y so argsort places NaN scores last instead of first.
+                top_idx = np.argsort(-Y, kind="stable")[:max_exp]
                 X = X[top_idx]
                 Y = Y[top_idx]
                 N = len(Y)
