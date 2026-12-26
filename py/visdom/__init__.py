@@ -5646,7 +5646,7 @@ class Visdom(object):
         third array called `values`, which is used to display a numerical
         value when hovering over a sector. If provided, the `values` array
         must be the same length as `labels` and `parents`, and every entry
-        must be a non-negative, non-NaN number -- omit `values` entirely if
+        must be a finite, non-negative number -- omit `values` entirely if
         some sectors don't have a known value, rather than passing NaN.
 
 
@@ -5728,6 +5728,7 @@ class Visdom(object):
             ), "length of values should be equal to length of labels and parents"
             assert not np.any(np.isnan(values)), "values cannot contain NaN"
             assert np.all(values >= 0), "values cannot contain negative numbers"
+            assert not np.any(values == np.inf), "values must be finite"
 
             data_dict[0]["values"] = values.tolist()
 
@@ -5883,7 +5884,7 @@ class Visdom(object):
 
         - `source`: source node index of each link (`N` array of ints)
         - `target`: target node index of each link (`N` array of ints)
-        - `value` : magnitude of each link (`N` array of non-negative numbers)
+        - `value` : magnitude of each link (`N` array of finite, non-negative numbers)
 
         `labels` is an optional list of node names. If omitted, nodes are
         referenced by their index alone.
@@ -5929,6 +5930,7 @@ class Visdom(object):
             target == target.astype(int)
         ).all(), "sankey target indices must be integers"
         assert (value >= 0).all(), "sankey link values must be non-negative"
+        assert not np.any(value == np.inf), "sankey link values must be finite"
 
         labels = labels if labels is not None else opts.get("labels")
         if labels is not None and len(source) > 0:
