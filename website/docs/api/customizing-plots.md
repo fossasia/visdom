@@ -57,6 +57,8 @@ The following `opts` are generic in the sense that they are the same for all vis
 | `opts.margintop` | Top margin (in pixels) |
 | `opts.marginbottom` | Bottom margin (in pixels) |
 
+On a log axis, `xtickmin`, `xtickmax`, `ytickmin` and `ytickmax` are data values, not exponents: use `10` and `1000`, not `1` and `3`.
+
 The other options are visualization-specific, and are described in the documentation of the individual functions.
 
 ## Practical Examples

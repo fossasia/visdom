@@ -1595,6 +1595,8 @@ The following `opts` are generic in the sense that they are the same for all vis
 - `opts.marginbottom`: bottom margin (in pixels)
 - `opts.caption`     : caption displayed below the plot (`string`; optional)
 
+On a log axis, `xtickmin`, `xtickmax`, `ytickmin` and `ytickmax` are data values, not exponents: use `10` and `1000`, not `1` and `3`.
+
 `opts` are passed as dictionary in python scripts.You can pass `opts` like:
 
     opts=dict(title="my title", xlabel="x axis",ylabel="y axis")

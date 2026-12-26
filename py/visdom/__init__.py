@@ -487,22 +487,43 @@ TICK_FIELD_SUFFIXES = (
 )
 
 
+def _axis_range(axis, opts):
+    """Plotly ``range`` for ``opts``' tick limits, or None to autorange.
+
+    Plotly reads the range of a log axis as powers of ten, so the limits, which
+    are data values, are converted. A log axis has no place for a limit that is
+    not positive, so it autoranges instead.
+    """
+    limits = [opts.get(axis + "tickmin"), opts.get(axis + "tickmax")]
+    if any(limit is None for limit in limits):
+        return None
+    if opts.get(axis + "type") != "log":
+        return limits
+    exponents = None
+    # A bool would pass for 0 or 1.
+    if not any(isinstance(limit, (bool, np.bool_)) for limit in limits):
+        try:
+            exponents = [math.log10(limit) for limit in limits]
+        except (TypeError, ValueError):
+            pass
+    if exponents is None or not all(math.isfinite(e) for e in exponents):
+        warnings.warn(
+            "{0}tickmin and {0}tickmax should be finite positive numbers on a "
+            "log axis, got {1!r} and {2!r}; ignoring them".format(axis, *limits),
+            UserWarning,
+        )
+        return None
+    return exponents
+
+
 def _axisformat(xy, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xy + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xy + "tickmin") is not None
-            and opts.get(xy + "tickmax") is not None
-        )
         label = opts.get(xy + "label")
         return {
             "type": opts.get(xy + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xy + "tickmin"), opts.get(xy + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": _axis_range(xy, opts),
             "tickvals": opts.get(xy + "tickvals"),
             "ticktext": opts.get(xy + "ticklabels"),
             "dtick": opts.get(xy + "tickstep"),
@@ -515,15 +536,12 @@ def _axisformat(xy, opts):
 def _axisformat3d(xyz, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xyz + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xyz + "tickmin") is not None
-            and opts.get(xyz + "tickmax") is not None
-        )
+        tick_range = _axis_range(xyz, opts)
         # A zero step means automatic ticks to Plotly, so it gets no nticks.
         # Nor do date bounds, which Plotly takes as strings: there is no
         # dividing their span, and the step reaches Plotly as dtick anyway.
         has_step = (
-            has_ticks
+            tick_range is not None
             and bool(opts.get(xyz + "tickstep"))
             and all(
                 isinstance(opts.get(xyz + i), numbers.Real)
@@ -534,18 +552,11 @@ def _axisformat3d(xyz, opts):
         return {
             "type": opts.get(xyz + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xyz + "tickmin"), opts.get(xyz + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": tick_range,
             "tickvals": opts.get(xyz + "tickvals"),
             "ticktext": opts.get(xyz + "ticklabels"),
             "nticks": (
-                (
-                    (opts.get(xyz + "tickmax") - opts.get(xyz + "tickmin"))
-                    / opts.get(xyz + "tickstep")
-                )
+                (tick_range[1] - tick_range[0]) / opts.get(xyz + "tickstep")
                 if has_step
                 else None
             ),
