@@ -819,3 +819,120 @@ class TestRestoreRunEnforcesWorkspaceOwnership(RestoreRunCase):
 
         self.assertEqual(resp.code, 200, resp.body)
         self.assertEqual(json.loads(resp.body)["replayed"], 1)
+
+
+class TestRestoreRunDryRun(RestoreRunCase):
+    def test_dry_run_validates_without_mutating_server_state(self):
+        calls = [
+            {
+                "endpoint": "events",
+                "msg": content_args("text", "epoch 0", win="w1", eid="orig"),
+            },
+            {
+                "endpoint": "update",
+                "msg": {
+                    "win": "w1",
+                    "eid": "orig",
+                    "data": [{"type": "text", "content": "epoch 1"}],
+                },
+            },
+        ]
+        rel_path = self.write_run("run_dry_ok", calls)
+
+        with (
+            patch.object(
+                tracking_restore_handler,
+                "ensure_env_loaded",
+                side_effect=AssertionError("ensure_env_loaded must not run"),
+            ),
+            patch.object(
+                tracking_restore_handler,
+                "save_env_off_loop",
+                side_effect=AssertionError("save_env_off_loop must not run"),
+            ),
+            patch.object(
+                tracking_restore_handler,
+                "broadcast_envs",
+                side_effect=AssertionError("broadcast_envs must not run"),
+            ),
+            patch.object(
+                tracking_restore_handler.RestoreRunHandler,
+                "_dispatch_call",
+                side_effect=AssertionError("_dispatch_call must not run"),
+            ),
+        ):
+            resp = self.post_json(
+                "/restore_run",
+                {"path": rel_path, "eid": "dry_env", "dry_run": True},
+            )
+
+        self.assertEqual(resp.code, 200, resp.body)
+        dry_body = json.loads(resp.body)
+        self.assertIs(dry_body["dry_run"], True)
+        self.assertEqual(dry_body["total"], 2)
+        self.assertEqual(dry_body["replayed"], 2)
+        self.assertEqual(dry_body["failed"], 0)
+        self.assertEqual(dry_body["errors"], [])
+        self.assertEqual(dry_body["eid"], "dry_env")
+        self.assertNotIn("dry_env", self._app.state)
+
+        replay_resp = self.post_json(
+            "/restore_run", {"path": rel_path, "eid": "dry_env"}
+        )
+        self.assertEqual(replay_resp.code, 200, replay_resp.body)
+        replay_body = json.loads(replay_resp.body)
+        self.assertIs(replay_body["dry_run"], False)
+        self.assertEqual(replay_body["total"], dry_body["total"])
+        self.assertEqual(replay_body["replayed"], dry_body["replayed"])
+        self.assertEqual(replay_body["failed"], dry_body["failed"])
+        self.assertEqual(
+            next(iter(self.panes("dry_env").values()))["content"],
+            "epoch 0<br>epoch 1",
+        )
+
+    def test_dry_run_reports_unsupported_and_malformed_records_with_index(self):
+        calls = [
+            {
+                "endpoint": "events",
+                "msg": content_args("text", "ok", win="w1", eid="orig"),
+            },
+            {"endpoint": "close", "msg": {"win": "w1"}},
+            {"endpoint": "events", "msg": {"data": [{"type": "text"}]}},
+            {
+                "endpoint": "update",
+                "msg": {
+                    "win": "w1",
+                    "eid": "orig",
+                    "data": [{"type": "text", "content": "ok2"}],
+                },
+            },
+        ]
+        rel_path = self.write_run("run_dry_mixed", calls)
+
+        resp = self.post_json(
+            "/restore_run",
+            {"path": rel_path, "eid": "untouched", "dry_run": True},
+        )
+
+        self.assertEqual(resp.code, 200, resp.body)
+        body = json.loads(resp.body)
+        self.assertIs(body["dry_run"], True)
+        self.assertEqual(body["total"], 4)
+        self.assertEqual(body["replayed"], 2)
+        self.assertEqual(body["failed"], 2)
+        self.assertEqual(len(body["errors"]), 2)
+        self.assertIn("1", body["errors"][0])
+        self.assertIn("close", body["errors"][0])
+        self.assertIn("2", body["errors"][1])
+        self.assertIn("window id", body["errors"][1])
+        self.assertNotIn("untouched", self._app.state)
+
+    def test_dry_run_rejects_non_boolean_flag(self):
+        rel_path = self.write_run(
+            "run_dry_bad_flag",
+            [{"endpoint": "events", "msg": content_args("text", "hi", win="w1")}],
+        )
+
+        resp = self.post_json("/restore_run", {"path": rel_path, "dry_run": "true"})
+
+        self.assertEqual(resp.code, 400)

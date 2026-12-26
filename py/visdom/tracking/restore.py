@@ -127,6 +127,39 @@ def _iter_calls_from_event(event: dict) -> Iterator[dict]:
                 yield one
 
 
+def _iter_call_entries_from_event(
+    event: Any,
+) -> Iterator[tuple[Optional[dict], Optional[str]]]:
+    """Yield ``(call, error)`` pairs from a ``plot_update`` event.
+
+    Validly shaped call dicts yield ``(call, None)``; malformed ``plot_update``
+    structures yield ``(None, reason)`` so dry-run inspection can report them
+    with their record index instead of silently dropping them.
+    """
+    if not isinstance(event, dict) or event.get("type") != "plot_update":
+        return
+    data = event.get("data")
+    if not isinstance(data, dict):
+        yield (None, "plot_update data must be an object")
+        return
+    if "call" in data and data["call"] is not None:
+        call = data["call"]
+        if isinstance(call, dict):
+            yield (call, None)
+        else:
+            yield (None, "call must be an object")
+    if "calls" in data and data["calls"] is not None:
+        raw_calls = data["calls"]
+        if not isinstance(raw_calls, list):
+            yield (None, "calls must be a list")
+        else:
+            for one in raw_calls:
+                if isinstance(one, dict):
+                    yield (one, None)
+                else:
+                    yield (None, "call entry must be an object")
+
+
 def extract_replayable_calls(events: Iterable[dict]) -> list:
     """Collect captured plot calls from ``events`` in order."""
     calls = []
@@ -140,17 +173,57 @@ def extract_replayable_calls(events: Iterable[dict]) -> list:
 SUPPORTED_REPLAY_ENDPOINTS = frozenset({"events", "update"})
 
 
+def validate_call_for_replay(call: Any, index: int) -> Optional[str]:
+    """Validate one call for replay, returning an error string or ``None``."""
+    if not isinstance(call, dict):
+        return "recorded call {0} is malformed: expected an object".format(index)
+    endpoint = call.get("endpoint")
+    if endpoint not in SUPPORTED_REPLAY_ENDPOINTS:
+        return (
+            "recorded call {0} has an unsupported endpoint {1!r}; only "
+            "{2} calls can be replayed".format(
+                index, endpoint, sorted(SUPPORTED_REPLAY_ENDPOINTS)
+            )
+        )
+    if not isinstance(call.get("msg"), dict):
+        return "recorded call {0} is malformed: missing message object".format(index)
+    return None
+
+
 def validate_calls_for_replay(calls: Iterable[dict]) -> None:
     """Reject calls that target an unsupported endpoint."""
     for index, call in enumerate(calls):
-        endpoint = call.get("endpoint")
-        if endpoint not in SUPPORTED_REPLAY_ENDPOINTS:
-            raise RunRestoreError(
-                "recorded call {0} has an unsupported endpoint {1!r}; only "
-                "{2} calls can be replayed".format(
-                    index, endpoint, sorted(SUPPORTED_REPLAY_ENDPOINTS)
-                )
+        error = validate_call_for_replay(call, index)
+        if error is not None:
+            raise RunRestoreError(error)
+
+
+def dry_run_entries(
+    entries: Iterable[tuple[Optional[dict], Optional[str]]],
+    validator: Callable[[dict, int], Optional[str]] = validate_call_for_replay,
+) -> dict:
+    """Validate call entries without dispatching, returning a replay summary."""
+    errors = []
+    supported = 0
+    total = 0
+    for index, (call, parse_error) in enumerate(entries):
+        total += 1
+        if parse_error is not None:
+            errors.append(
+                "recorded call {0} is malformed: {1}".format(index, parse_error)
             )
+            continue
+        error = validator(call, index)
+        if error is None:
+            supported += 1
+        else:
+            errors.append(error)
+    return {
+        "total": total,
+        "replayed": supported,
+        "failed": len(errors),
+        "errors": errors,
+    }
 
 
 def retarget_calls(calls: Iterable[dict], eid: str) -> list:
@@ -260,9 +333,15 @@ def run_event_consistency_warning(metadata: dict, event_count: int) -> Optional[
 
 
 def restore_run(
-    json_path: str, vis, env: Optional[str] = None, delay: Optional[float] = None
+    json_path: str,
+    vis,
+    env: Optional[str] = None,
+    delay: Optional[float] = None,
+    dry_run: bool = False,
 ) -> dict:
     """Load and replay a run through ``vis``. Used by ``Visdom.restore_run``."""
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run must be a boolean, got {0!r}".format(dry_run))
     if getattr(vis, "offline", False):
         raise RunRestoreError(
             "cannot restore_run with an offline Visdom client -- nothing it "
@@ -272,23 +351,45 @@ def restore_run(
     delay = validate_delay(delay)
     metadata = load_run_file(json_path)
     events = load_run_events(json_path, metadata)
-    calls = extract_replayable_calls(events)
-    if not calls:
-        raise RunRestoreError(
-            "{0!r} has no replayable plot data recorded. Only runs tracked "
-            "with RunTracker(..., record_data=True) (or "
-            "run.track(vis, record_data=True)) capture the wire messages "
-            "restore_run needs; a run tracked without it only has enough "
-            "to describe what happened, not to replay it.".format(json_path)
+
+    if dry_run:
+        entries = []
+        for event in events:
+            entries.extend(_iter_call_entries_from_event(event))
+        if not entries:
+            raise RunRestoreError(
+                "{0!r} has no replayable plot data recorded. Only runs tracked "
+                "with RunTracker(..., record_data=True) (or "
+                "run.track(vis, record_data=True)) capture the wire messages "
+                "restore_run needs; a run tracked without it only has enough "
+                "to describe what happened, not to replay it.".format(json_path)
+            )
+        calls_for_eid = [call for call, err in entries if call is not None]
+        target_eid = env or default_target_eid(
+            calls_for_eid, metadata, getattr(vis, "env", None)
         )
-    validate_calls_for_replay(calls)
-    target_eid = env or default_target_eid(calls, metadata, getattr(vis, "env", None))
-    calls = retarget_calls(calls, target_eid)
+        summary = dry_run_entries(entries, validator=validate_call_for_replay)
+    else:
+        calls = extract_replayable_calls(events)
+        if not calls:
+            raise RunRestoreError(
+                "{0!r} has no replayable plot data recorded. Only runs tracked "
+                "with RunTracker(..., record_data=True) (or "
+                "run.track(vis, record_data=True)) capture the wire messages "
+                "restore_run needs; a run tracked without it only has enough "
+                "to describe what happened, not to replay it.".format(json_path)
+            )
+        validate_calls_for_replay(calls)
+        target_eid = env or default_target_eid(
+            calls, metadata, getattr(vis, "env", None)
+        )
+        calls = retarget_calls(calls, target_eid)
 
-    def _send(msg, endpoint):
-        return vis._send(msg, endpoint, from_log=True)
+        def _send(msg, endpoint):
+            return vis._send(msg, endpoint, from_log=True)
 
-    summary = replay_calls(calls, _send, delay=delay)
+        summary = replay_calls(calls, _send, delay=delay)
+
     summary.update(
         {
             "run_id": metadata.get("run_id"),
@@ -296,6 +397,7 @@ def restore_run(
             "status": metadata.get("status"),
             "eid": target_eid,
             "warning": run_event_consistency_warning(metadata, len(events)),
+            "dry_run": dry_run,
         }
     )
     return summary

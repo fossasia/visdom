@@ -26,15 +26,18 @@ from visdom.tracking.core import DEFAULT_OUT_DIR
 from visdom.tracking.restore import (
     SUPPORTED_REPLAY_ENDPOINTS,
     RunRestoreError,
+    _iter_call_entries_from_event,
     _iter_calls_from_event,
     _replay_one,
     default_target_eid,
+    dry_run_entries,
     iter_run_events,
     load_run_file,
     resolve_run_events_path,
     resolve_under_root,
     retarget_calls,
     run_event_consistency_warning,
+    validate_call_for_replay,
     validate_calls_for_replay,
     validate_delay,
 )
@@ -168,12 +171,15 @@ def _check_file_size(path: str, max_bytes: int, label: str) -> None:
         )
 
 
-def _load_calls_bounded(json_path, max_calls, max_bytes, workspace_slug):
+def _load_calls_bounded(
+    json_path, max_calls, max_bytes, workspace_slug, include_malformed=False
+):
     """Load replay calls off-loop while enforcing size, count, and ownership limits.
 
     Check metadata size and ownership before reading the events file, then
     stream events and stop when the call limit is exceeded. Return metadata,
-    event count, and calls.
+    event count, and calls (or ``(call, error)`` entries when
+    ``include_malformed`` is true).
     """
     _check_file_size(json_path, max_bytes, "run file")
     metadata = load_run_file(json_path)
@@ -181,19 +187,65 @@ def _load_calls_bounded(json_path, max_calls, max_bytes, workspace_slug):
     events_path = resolve_run_events_path(json_path, metadata)
     if events_path is not None:
         _check_file_size(events_path, max_bytes, "events file")
-    calls = []
+    items = []
     event_count = 0
     for event in iter_run_events(json_path, metadata):
         event_count += 1
-        for call in _iter_calls_from_event(event):
-            calls.append(call)
-            if len(calls) > max_calls:
+        iter_fn = (
+            _iter_call_entries_from_event
+            if include_malformed
+            else _iter_calls_from_event
+        )
+        for item in iter_fn(event):
+            items.append(item)
+            if len(items) > max_calls:
                 raise _RunTooLargeError(
                     "{0!r} has more than {1} recorded calls, over this "
                     "server's limit; set VISDOM_MAX_RESTORE_CALLS to raise "
                     "it".format(json_path, max_calls)
                 )
-    return metadata, event_count, calls
+    return metadata, event_count, items
+
+
+def _validate_call_for_server_replay(call, index):
+    """Validate one call's endpoint and required fields, returning an error or None."""
+    error = validate_call_for_replay(call, index)
+    if error is not None:
+        return error
+    endpoint = call.get("endpoint")
+    msg = call.get("msg")
+    if (
+        not isinstance(msg, dict)
+        or not isinstance(msg.get("win"), str)
+        or not msg.get("win")
+    ):
+        return "recorded call {0} is missing a valid window id".format(index)
+    if endpoint == "events":
+        data = msg.get("data")
+        if (
+            not isinstance(data, list)
+            or not data
+            or not isinstance(data[0], dict)
+            or "type" not in data[0]
+        ):
+            return "recorded call {0} is missing valid plot data".format(index)
+    elif endpoint == "update":
+        # Match UpdateHandler's checks before any calls are dispatched.
+        if "data" not in msg and "layout" not in msg and "opts" not in msg:
+            return (
+                "recorded call {0} (update) has none of data, layout, "
+                "or opts".format(index)
+            )
+        if "data" not in msg and msg.get("append"):
+            return "recorded call {0} (update) has append set but no " "data".format(
+                index
+            )
+        for key in ("layout_create", "opts_create"):
+            if not isinstance(msg.get(key, {}), dict):
+                return "recorded call {0} (update) has a non-object " "{1}".format(
+                    index, key
+                )
+    return None
 
 
 def _validate_calls_for_server_replay(calls):
@@ -203,47 +255,10 @@ def _validate_calls_for_server_replay(calls):
     earlier calls have already changed the target environment. Semantic
     errors that pass these structural checks are reported during dispatch.
     """
-    validate_calls_for_replay(calls)
     for index, call in enumerate(calls):
-        endpoint = call.get("endpoint")
-        msg = call.get("msg")
-        if (
-            not isinstance(msg, dict)
-            or not isinstance(msg.get("win"), str)
-            or not msg.get("win")
-        ):
-            raise RunRestoreError(
-                "recorded call {0} is missing a valid window id".format(index)
-            )
-        if endpoint == "events":
-            data = msg.get("data")
-            if (
-                not isinstance(data, list)
-                or not data
-                or not isinstance(data[0], dict)
-                or "type" not in data[0]
-            ):
-                raise RunRestoreError(
-                    "recorded call {0} is missing valid plot data".format(index)
-                )
-        elif endpoint == "update":
-            # Match UpdateHandler's checks before any calls are dispatched.
-            if "data" not in msg and "layout" not in msg and "opts" not in msg:
-                raise RunRestoreError(
-                    "recorded call {0} (update) has none of data, layout, "
-                    "or opts".format(index)
-                )
-            if "data" not in msg and msg.get("append"):
-                raise RunRestoreError(
-                    "recorded call {0} (update) has append set but no "
-                    "data".format(index)
-                )
-            for key in ("layout_create", "opts_create"):
-                if not isinstance(msg.get(key, {}), dict):
-                    raise RunRestoreError(
-                        "recorded call {0} (update) has a non-object "
-                        "{1}".format(index, key)
-                    )
+        error = _validate_call_for_server_replay(call, index)
+        if error is not None:
+            raise RunRestoreError(error)
 
 
 class RestoreRunHandler(BaseHandler):
@@ -297,6 +312,14 @@ class RestoreRunHandler(BaseHandler):
             self.write_json({"error": "eid must be a string, got {0!r}".format(eid)})
             return
 
+        dry_run = args.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            self.set_status(400)
+            self.write_json(
+                {"error": "dry_run must be a boolean, got {0!r}".format(dry_run)}
+            )
+            return
+
         try:
             json_path = resolve_under_root(TRACKING_ROOT, rel_path)
         except RunRestoreError as e:
@@ -310,13 +333,14 @@ class RestoreRunHandler(BaseHandler):
             return
 
         try:
-            metadata, event_count, calls = await run_on_storage_executor(
+            metadata, event_count, loaded = await run_on_storage_executor(
                 self,
                 _load_calls_bounded,
                 json_path,
                 MAX_RESTORE_CALLS,
                 MAX_RESTORE_FILE_BYTES,
                 self.workspace_slug,
+                dry_run,
             )
         except _RunWorkspaceMismatchError:
             # Do not reveal whether another workspace owns this run.
@@ -332,7 +356,7 @@ class RestoreRunHandler(BaseHandler):
             self.write_json({"error": str(e)})
             return
 
-        if not calls:
+        if not loaded:
             self.set_status(422)
             self.write_json(
                 {
@@ -345,8 +369,8 @@ class RestoreRunHandler(BaseHandler):
             )
             return
 
-        if delay and len(calls) > 1:
-            total_replay_seconds = (len(calls) - 1) * delay
+        if delay and len(loaded) > 1:
+            total_replay_seconds = (len(loaded) - 1) * delay
             if total_replay_seconds > MAX_TOTAL_REPLAY_SECONDS:
                 self.set_status(400)
                 self.write_json(
@@ -357,7 +381,7 @@ class RestoreRunHandler(BaseHandler):
                             "of {3:.0f}s; set VISDOM_MAX_RESTORE_TOTAL_SECONDS "
                             "to raise it, or request fewer calls/a shorter "
                             "delay".format(
-                                len(calls),
+                                len(loaded),
                                 delay,
                                 total_replay_seconds,
                                 MAX_TOTAL_REPLAY_SECONDS,
@@ -367,6 +391,26 @@ class RestoreRunHandler(BaseHandler):
                 )
                 return
 
+        if dry_run:
+            calls_for_eid = [call for call, err in loaded if call is not None]
+            eid = escape_eid(eid or default_target_eid(calls_for_eid, metadata, None))
+            summary = dry_run_entries(
+                loaded, validator=_validate_call_for_server_replay
+            )
+            summary.update(
+                {
+                    "run_id": metadata.get("run_id"),
+                    "name": metadata.get("name"),
+                    "status": metadata.get("status"),
+                    "eid": eid,
+                    "warning": run_event_consistency_warning(metadata, event_count),
+                    "dry_run": True,
+                }
+            )
+            self.write_json(summary)
+            return
+
+        calls = loaded
         try:
             _validate_calls_for_server_replay(calls)
         except RunRestoreError as e:
@@ -395,6 +439,7 @@ class RestoreRunHandler(BaseHandler):
                 "status": metadata.get("status"),
                 "eid": eid,
                 "warning": run_event_consistency_warning(metadata, event_count),
+                "dry_run": False,
             }
         )
         self.write_json(summary)

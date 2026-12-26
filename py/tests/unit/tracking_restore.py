@@ -1013,3 +1013,91 @@ class TestValidateCallsForReplay(unittest.TestCase):
         with self.assertRaises(RunRestoreError):
             validate_calls_for_replay(calls)
         self.assertEqual(sent, [])
+
+
+class TestRestoreRunDryRun(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.out_dir = self._tmp.name
+        self.vis = _unconnected_visdom()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _track_a_run(self, eid="mnist_baseline"):
+        run = RunTracker("mnist_baseline", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+        win = None
+        for epoch in range(3):
+            win = tvis.line(
+                X=np.array([epoch]),
+                Y=np.array([1.0 / (epoch + 1)]),
+                win=win,
+                update="append" if win else None,
+                env=eid,
+            )
+        run.finish()
+        return run, win
+
+    def test_dry_run_validates_without_sending_and_matches_replay(self):
+        run, _ = self._track_a_run()
+        dry_vis = _unconnected_visdom()
+        dry_vis._send = Mock(side_effect=AssertionError("_send must not be called"))
+
+        dry_result = dry_vis.restore_run(run.path, env="dry_env", dry_run=True)
+
+        dry_vis._send.assert_not_called()
+        self.assertIs(dry_result["dry_run"], True)
+        self.assertEqual(dry_result["total"], 3)
+        self.assertEqual(dry_result["replayed"], 3)
+        self.assertEqual(dry_result["failed"], 0)
+        self.assertEqual(dry_result["errors"], [])
+        self.assertEqual(dry_result["eid"], "dry_env")
+        self.assertEqual(dry_result["run_id"], run.run_id)
+
+        replay_vis = _unconnected_visdom()
+        replay_result = replay_vis.restore_run(run.path, env="dry_env")
+        self.assertIs(replay_result["dry_run"], False)
+        self.assertEqual(replay_result["total"], dry_result["total"])
+        self.assertEqual(replay_result["replayed"], dry_result["replayed"])
+        self.assertEqual(replay_result["failed"], dry_result["failed"])
+
+    def test_dry_run_reports_unsupported_and_malformed_with_record_index(self):
+        run, _ = self._track_a_run()
+        events_path = os.path.join(self.out_dir, run.run_id + ".events.jsonl")
+        lines = _read_events_jsonl(events_path)
+        plot_indices = [
+            i for i, e in enumerate(lines) if e.get("type") == "plot_update"
+        ]
+        # Record 1: unsupported endpoint; Record 2: malformed msg.
+        lines[plot_indices[1]]["data"]["calls"][0]["endpoint"] = "close"
+        lines[plot_indices[2]]["data"]["calls"][0]["msg"] = "not_a_dict"
+        with open(events_path, "w") as f:
+            for event in lines:
+                f.write(json.dumps(event) + "\n")
+
+        dry_vis = _unconnected_visdom()
+        dry_vis._send = Mock(side_effect=AssertionError("_send must not be called"))
+
+        result = restore_run(run.path, dry_vis, env="dry_env", dry_run=True)
+
+        dry_vis._send.assert_not_called()
+        self.assertIs(result["dry_run"], True)
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(result["replayed"], 1)
+        self.assertEqual(result["failed"], 2)
+        self.assertEqual(len(result["errors"]), 2)
+        self.assertIn("1", result["errors"][0])
+        self.assertIn("close", result["errors"][0])
+        self.assertIn("2", result["errors"][1])
+        self.assertIn("malformed", result["errors"][1])
+
+    def test_dry_run_rejects_non_bool_and_offline_client(self):
+        run, _ = self._track_a_run()
+        with self.assertRaises(ValueError):
+            restore_run(run.path, self.vis, dry_run="yes")
+
+        offline_vis = _unconnected_visdom()
+        offline_vis.offline = True
+        with self.assertRaises(RunRestoreError):
+            restore_run(run.path, offline_vis, dry_run=True)

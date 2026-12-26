@@ -1700,10 +1700,11 @@ Arguments:
 - `json_path`: path to the run's `<run_id>.json` metadata file; its sibling `<run_id>.events.jsonl` (the run's full timeline) must be alongside it.
 - `env`: environment to replay into. Defaults to the env the run's own calls were originally sent to.
 - `delay`: seconds to wait between replayed updates. Defaults to `None` (no delay, replay as fast as possible).
+- `dry_run`: when `True`, validates the run file, destination, and recorded calls (reporting supported counts and any unsupported or malformed records by index) without dispatching any plot updates or mutating server state. Defaults to `False`.
 
-Returns a dict: `run_id`, `name`, `status`, `eid` (the env replayed into), `total` (calls recorded), `replayed` (successfully resent), `failed`, and `errors` (one message per failed call, if any). Raises `visdom.tracking.restore.RunRestoreError` if the run has no replayable data recorded, and `ValueError` up front for an invalid `delay`.
+Returns a dict: `run_id`, `name`, `status`, `eid` (the env replayed into), `total` (calls recorded), `replayed` (successfully resent, or supported calls in dry-run mode), `failed`, `errors` (one message per failed or rejected call, if any), and `dry_run` (`bool`). Raises `visdom.tracking.restore.RunRestoreError` if the run has no replayable data recorded, and `ValueError` up front for an invalid `delay` or `dry_run`.
 
-Also available as `POST /restore_run` (body: `{"path": ..., "eid": ..., "delay": ...}`, `path` resolved under the `VISDOM_TRACKING_DIR` environment variable, defaulting to `visdom_runs`), so a run can be replayed directly into a running server without a Python client in between. Refused (`403`) in `-readonly` mode, and subject to the same per-workspace storage limits as any other write.
+Also available as `POST /restore_run` (body: `{"path": ..., "eid": ..., "delay": ..., "dry_run": ...}`, `path` resolved under the `VISDOM_TRACKING_DIR` environment variable, defaulting to `visdom_runs`), so a run can be replayed directly into a running server without a Python client in between. With `"dry_run": true`, the endpoint still validates the file, workspace ownership, and destination environment, but performs zero visualization updates and zero environment writes. Refused (`403`) in `-readonly` mode, and subject to the same per-workspace storage limits as any other write.
 
 #### vis.show
 
