@@ -132,14 +132,21 @@ def test_client_payload_coerces_numpy_array_scalar(capture_send):
 
 def test_client_payload_coerces_torch_scalar_tensors(capture_send):
     torch = pytest.importorskip("torch")
-    for tensor in (
-        torch.tensor(2, dtype=torch.int64),
-        torch.tensor([2], dtype=torch.int64),
-        torch.tensor(2.0, dtype=torch.float32),
-    ):
+    cases = [
+        (torch.tensor(1, dtype=torch.int64), 1),
+        (torch.tensor([2], dtype=torch.int64), 2),
+        (torch.tensor(3.0, dtype=torch.float32), 3),
+        (torch.tensor(4.0, dtype=torch.bfloat16), 4),
+        (
+            torch.quantize_per_tensor(torch.tensor([5.0]), 1.0, 0, torch.quint8),
+            5,
+        ),
+        (torch.tensor([6]).to_sparse(), 6),
+    ]
+    for tensor, expected in cases:
         sent = capture_send(lambda v: v.update_image_slider("win_a", tensor))
         block = sent["payload"]["data"][0]
-        assert block["selected"] == 2
+        assert block["selected"] == expected
         assert type(block["selected"]) is int
 
 
