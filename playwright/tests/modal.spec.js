@@ -482,7 +482,7 @@ test.describe('Saved view when the environment changes', () => {
     beta = prefix + '_beta';
     forked = prefix + '_forked';
 
-    for (const eid of [alpha, beta]) {
+    async function createEnv(eid) {
       for (const title of ['one', 'two']) {
         const response = await request.post('/events', {
           data: {
@@ -496,8 +496,24 @@ test.describe('Saved view when the environment changes', () => {
       }
     }
 
+    await createEnv(alpha);
     await page.goto(`/env/${alpha}`);
     await expect(page.locator('.layout .react-grid-item')).toHaveCount(2);
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toHaveAttribute('title', alpha);
+
+    await createEnv(beta);
+    await page
+      .locator('.navbar-form .rc-tree-select')
+      .first()
+      .click({ position: { x: 5, y: 10 }, force: true });
+    await expandAllEnvGroups(page);
+    await expect(
+      page.locator('.rc-tree-select-tree').getByText(beta, { exact: true })
+    ).toBeVisible();
+    await closeEnvDropdown(page);
+
     await page.locator(viewbutton).click();
     await page.locator(viewmodal + 'input').fill('myview');
     await page.locator(viewmodal + 'button', { hasText: 'fork' }).click();
