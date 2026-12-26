@@ -639,6 +639,29 @@ def test_parallel_coordinates_keeps_the_top_experiments_by_y(capture_send):
     assert trace(sent)["line"]["color"] == [0.9, 0.5]
 
 
+def test_parallel_coordinates_ranks_nan_experiments_last(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+            Y=np.array([0.5, np.nan, 0.9, np.nan]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [5.0, 1.0]
+    assert trace(sent)["line"]["color"] == [0.9, 0.5]
+
+
+def test_parallel_coordinates_keeps_input_order_for_ties_at_the_cutoff(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+            Y=np.array([0.5, 0.5, 0.5]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [1.0, 3.0]
+
+
 def test_parallel_coordinates_leaves_a_short_matrix_alone(capture_send):
     """A cap above the row count must not reorder the experiments."""
     sent = capture_send(
