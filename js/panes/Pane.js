@@ -50,6 +50,15 @@ var Pane = forwardRef((props, ref) => {
   }, [props.comment]);
 
   useEffect(() => {
+    if (!props._commentResetKey) return;
+    clearTimeout(commentSaveTimeout.current);
+    commentSaveTimeout.current = null;
+    isEditingComment.current = false;
+    setCommentText(props.comment || '');
+    latestCommentTextRef.current = props.comment || '';
+  }, [props._commentResetKey]);
+
+  useEffect(() => {
     return () => {
       if (commentSaveTimeout.current) {
         flushCommentSave(latestCommentTextRef.current);
@@ -251,6 +260,7 @@ Pane = React.memo(Pane, (props, nextProps) => {
   else if (props.children !== nextProps.children) return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
   else if (props.comment !== nextProps.comment) return false;
+  else if (props._commentResetKey !== nextProps._commentResetKey) return false;
   return true;
 });
 

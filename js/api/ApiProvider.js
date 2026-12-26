@@ -200,6 +200,11 @@ const ApiProvider = ({ children }) => {
           duration: cmd.data.duration,
         });
         break;
+      case 'storage_refused':
+        if (apiHandlers.current.onStorageRefused) {
+          apiHandlers.current.onStorageRefused(cmd.data);
+        }
+        break;
 
       default:
         // eslint-disable-next-line no-console

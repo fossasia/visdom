@@ -381,6 +381,7 @@ var PlotPane = (props) => {
   }, [
     content,
     props.version,
+    props._plotResetKey,
     actualSelected,
     smoothWidgetActive,
     smoothvalue,
@@ -388,6 +389,12 @@ var PlotPane = (props) => {
     annotations.modebarButton,
     sessionInfo?.readonly,
   ]);
+
+  useEffect(() => {
+    if (!props._plotResetKey) return;
+    clearTimeout(layoutUpdateTimeout.current);
+    layoutUpdateTimeout.current = null;
+  }, [props._plotResetKey]);
 
   useEffect(() => {
     const plotElement = plotlyRef.current;
@@ -410,13 +417,6 @@ var PlotPane = (props) => {
             plotElement.layout?.annotations,
             dragged
           );
-        }
-
-        if (content && content.layout) {
-          content.layout.shapes = shapes;
-          if (patch.annotations) {
-            content.layout.annotations = patch.annotations;
-          }
         }
 
         sendPlotLayoutUpdate(
@@ -492,7 +492,8 @@ var PlotPane = (props) => {
 
     // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
-    content.layout.datarevision = props.version + '_' + actualSelected;
+    content.layout.datarevision =
+      props.version + '_' + actualSelected + '_' + (props._plotResetKey || 0);
 
     // Adjust top margin and title position
     layout.margin = layout.margin || {};
@@ -514,11 +515,38 @@ var PlotPane = (props) => {
       layout.margin.b = Math.max(layout.margin.b || 60, 100);
     }
 
+    // Keep axis containers shared on content.layout for Cartesian plots so
+    // Plotly zoom updates remain visible to subsequent redraws and
+    // mergeAxisZoom, while shapes and annotations stay isolated for rollback.
+    const isCartesian = !content.data?.some(
+      (d) =>
+        d?.type === 'surface' ||
+        d?.type === 'scatter3d' ||
+        d?.type === 'mesh3d' ||
+        d?.type === 'pie' ||
+        d?.type === 'sankey' ||
+        d?.type === 'sunburst' ||
+        d?.type === 'table' ||
+        d?.type === 'parcoords' ||
+        d?.type === 'splom'
+    );
+    if (isCartesian) {
+      layout.xaxis = layout.xaxis || {};
+      layout.yaxis = layout.yaxis || {};
+    }
+    const layoutForPlotly = {
+      ...layout,
+      shapes: layout.shapes ? layout.shapes.map((s) => ({ ...s })) : undefined,
+      annotations: layout.annotations
+        ? layout.annotations.map((a) => ({ ...a }))
+        : undefined,
+    };
+
     // draw / redraw plot with layout-options
     redrawn.current = Plotly.react(
       plotlyRef.current,
       data.concat(smooth_data),
-      content.layout,
+      layoutForPlotly,
       {
         displaylogo: false,
         doubleClick: 'reset',
@@ -649,6 +677,8 @@ PlotPane = React.memo(PlotPane, (props, nextProps) => {
   else if (props.h !== nextProps.h || props.w !== nextProps.w) return false;
   else if (props.comment !== nextProps.comment) return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props._plotResetKey !== nextProps._plotResetKey) return false;
+  else if (props._commentResetKey !== nextProps._commentResetKey) return false;
   return true;
 });
 

@@ -167,6 +167,57 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         )
         if refusal:
             notify(self, refusal, type="error", target_subs=[self])
+            refused_data = {
+                "cmd": cmd,
+                "eid": msg.get("eid"),
+                "win": msg.get("win"),
+                "op": msg.get("op"),
+            }
+            if cmd == "save":
+                refused_data["prev_eid"] = msg.get("prev_eid")
+            elif cmd == "table_edit":
+                payload = msg.get("data")
+                if isinstance(payload, dict):
+                    for field in ("row", "col"):
+                        val = payload.get(field)
+                        if isinstance(val, int) and not isinstance(val, bool):
+                            refused_data[field] = val
+                        elif isinstance(val, str):
+                            try:
+                                refused_data[field] = int(val)
+                            except ValueError:
+                                pass
+            elif cmd == "layout_item_update":
+                raw_eid = msg.get("eid")
+                raw_win = msg.get("win")
+                escaped_eid = (
+                    escape_eid(raw_eid) if isinstance(raw_eid, str) else raw_eid
+                )
+                if (
+                    isinstance(escaped_eid, str)
+                    and escaped_eid in self.state
+                    and isinstance(raw_win, (str, int, float))
+                    and not isinstance(raw_win, bool)
+                ):
+                    env_state = await ensure_env_loaded(self, escaped_eid)
+                    if env_state is not None and raw_win in env_state["reload"]:
+                        refused_data["item"] = env_state["reload"][raw_win]
+            self.write_message(
+                json.dumps(
+                    {"command": "storage_refused", "data": refused_data},
+                    cls=NanSafeEncoder,
+                )
+            )
+            if cmd == "save_layouts":
+                if self.server_state.get_layouts():
+                    self.broadcast_layouts(target_subs=[self])
+                else:
+                    self.write_message(
+                        json.dumps(
+                            {"command": "layout_update", "data": "{}"},
+                            cls=NanSafeEncoder,
+                        )
+                    )
             return
 
         elif cmd == "close":

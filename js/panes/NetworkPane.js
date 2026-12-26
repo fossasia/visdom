@@ -419,6 +419,7 @@ NetworkPane = React.memo(NetworkPane, (props, nextProps) => {
   else if (props.showEdgeLabels !== nextProps.showEdgeLabels) return false;
   else if (props.showVertexLabels !== nextProps.showVertexLabels) return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
+  else if (props._commentResetKey !== nextProps._commentResetKey) return false;
   return true;
 });
 

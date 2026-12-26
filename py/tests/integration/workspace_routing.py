@@ -577,6 +577,8 @@ def test_a_full_workspace_refuses_socket_save_all(
         json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
     ]
     assert told == ["out of storage"]
+    refused = [json.loads(m)["data"] for m in sub.messages if "storage_refused" in m]
+    assert refused == [{"cmd": "save_all", "eid": None, "win": None, "op": None}]
     assert calls == []
 
 
@@ -649,6 +651,19 @@ def test_a_full_workspace_refuses_socket_data_writes(gated_app, inline_executor,
         json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
     ]
     assert told == ["out of storage"]
+    refused = [json.loads(m)["data"] for m in sub.messages if "storage_refused" in m]
+    expected_refused = {
+        "cmd": msg["cmd"],
+        "eid": msg.get("eid"),
+        "win": msg.get("win"),
+        "op": msg.get("op"),
+    }
+    if msg["cmd"] == "table_edit" and isinstance(msg.get("data"), dict):
+        if "row" in msg["data"]:
+            expected_refused["row"] = msg["data"]["row"]
+        if "col" in msg["data"]:
+            expected_refused["col"] = msg["data"]["col"]
+    assert refused == [expected_refused]
     assert space.state["main"]["reload"] == {}
     assert space.state["main"]["jsons"]["w"]["comment"] == "orig"
     assert space.state["main"]["jsons"]["p"]["content"]["layout"]["title"] == "old"
@@ -656,6 +671,130 @@ def test_a_full_workspace_refuses_socket_data_writes(gated_app, inline_executor,
         "headers": ["c1"],
         "rows": [["v1"]],
     }
+
+
+def test_a_full_workspace_refuses_save_layouts_and_resyncs_layouts(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.set_layouts(json.dumps({"main": {"saved": {"w": [0, 10, 10]}}}))
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps({"cmd": "save_layouts", "data": json.dumps({"main": {}})})
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"]["message"] for m in msgs if m["command"] == "notification"] == [
+        "out of storage"
+    ]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "save_layouts", "eid": None, "win": None, "op": None}
+    ]
+    assert [m["data"] for m in msgs if m["command"] == "layout_update"] == [
+        json.dumps({"main": {"saved": {"w": [0, 10, 10]}}})
+    ]
+    assert space.get_layouts() == json.dumps({"main": {"saved": {"w": [0, 10, 10]}}})
+
+
+def test_a_full_workspace_refuses_save_layouts_with_empty_saved_state(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.set_layouts("")
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {"cmd": "save_layouts", "data": json.dumps({"main": {"draft": {}}})}
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "save_layouts", "eid": None, "win": None, "op": None}
+    ]
+    assert [m["data"] for m in msgs if m["command"] == "layout_update"] == ["{}"]
+
+
+def test_a_full_workspace_refuses_layout_item_update_with_unhashable_win(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {"jsons": {}, "reload": {}}
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps({"cmd": "layout_item_update", "eid": "main", "win": []})
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "layout_item_update", "eid": "main", "win": [], "op": None}
+    ]
+
+
+def test_a_full_workspace_refuses_layout_item_update_and_includes_saved_item(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    saved_item = {"i": "w", "x": 0, "y": 0, "w": 12, "h": 10}
+    space.state["main"] = {
+        "jsons": {"w": {"type": "text", "content": "hi"}},
+        "reload": {"w": saved_item},
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {
+                    "cmd": "layout_item_update",
+                    "eid": "main",
+                    "win": "w",
+                    "data": {"i": "w", "x": 0, "y": 0, "w": 24, "h": 20},
+                }
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "layout_item_update",
+            "eid": "main",
+            "win": "w",
+            "op": None,
+            "item": saved_item,
+        }
+    ]
+    assert space.state["main"]["reload"]["w"] == saved_item
 
 
 @pytest.mark.parametrize(
@@ -694,6 +833,7 @@ def test_a_full_workspace_still_allows_table_deletes(
         json.loads(m)["data"]["message"] for m in sub.messages if "notification" in m
     ]
     assert told == []
+    assert [m for m in sub.messages if "storage_refused" in m] == []
     content = space.state["main"]["jsons"]["t"]["content"]
     if op == "delete_row":
         assert content["rows"] == []
