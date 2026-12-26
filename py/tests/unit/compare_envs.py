@@ -842,6 +842,7 @@ def test_the_reload_settings_are_sent_before_the_panes(fake_socket, store):
     compare_envs(state, ["a"], fake_socket, store)
     assert fake_socket.commands()[0] == "reload"
     assert fake_socket.sent[0]["data"] == {"width": 200}
+    assert fake_socket.sent[0]["eid"] == "a"
 
 
 def test_a_layout_command_closes_the_stream(fake_socket, store):
