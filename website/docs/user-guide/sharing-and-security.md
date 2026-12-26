@@ -129,6 +129,7 @@ server {
 
 :::note
 The `Upgrade` and `Connection` headers are required for WebSocket support, which Visdom uses for real-time updates and callbacks.
+`X-Forwarded-Proto` tells Visdom the browser connected over HTTPS, so the login cookie is marked `Secure`.
 :::
 
 :::warning

@@ -33,6 +33,14 @@ def plot_special_mesh(viz, env, args):
     viz.mesh(X=X, Y=Y, opts=dict(opacity=0.5), env=env)
 
 
+# 2D mesh: a filled outline and a set of edges
+def plot_special_mesh_2d(viz, env, args):
+    X = np.array([[0, 0], [2, 0], [3, 1], [2, 2], [0, 2], [-1, 1]])
+    Y = np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]])
+    viz.mesh(X=X, opts=dict(title="mesh outline", opacity=0.25), env=env)
+    viz.mesh(X=X, Y=Y, opts=dict(title="mesh edges", opacity=0.25), env=env)
+
+
 # sunburst (hierarchy) chart
 def plot_special_sunburst(viz, env, args):
     labels = np.array(["A", "B", "C", "D", "E"])
