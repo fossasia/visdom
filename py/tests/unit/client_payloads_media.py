@@ -591,20 +591,31 @@ def test_images_preserves_uint8_pixels_and_white_padding(capture_send, value):
 
 
 @pytest.mark.parametrize("padding", [0, 2])
-def test_images_normalizes_uint8_batch_when_requested(capture_send, padding):
-    tensor = np.full((2, 3, 2, 2), 20, dtype=np.uint8)
+@pytest.mark.parametrize(
+    "dtype,normalize,tile_values",
+    [
+        (np.uint8, True, [0, 255]),
+        (np.float32, True, [0, 255]),
+        (np.float32, False, [20, 100]),
+    ],
+)
+def test_images_converts_tiles_before_adding_white_padding(
+    capture_send, padding, dtype, normalize, tile_values
+):
+    tensor = np.full((2, 3, 2, 2), 20, dtype=dtype)
     tensor[1] = 100
     sent = capture_send(
-        lambda v: v.images(tensor, nrow=2, padding=padding, opts=dict(normalize=True))
+        lambda v: v.images(
+            tensor, nrow=2, padding=padding, opts=dict(normalize=normalize)
+        )
     )
     _, pixels = decode(sent)
-    # With padding, the legacy float grid includes its fill value of 1 in the range.
-    expected_low = int(255 * (20 - 1) / (100 - 1)) if padding else 0
-    assert (pixels[padding : padding + 2, padding : padding + 2] == expected_low).all()
-    right = 2 + 3 * padding
-    assert (pixels[padding : padding + 2, right : right + 2] == 255).all()
-    if padding:
-        assert (pixels[0] == 0).all()
+    cell_size = 2 + 2 * padding
+    expected = np.full((cell_size, 2 * cell_size, 3), 255, dtype=np.uint8)
+    for column, value in enumerate(tile_values):
+        left = column * cell_size + padding
+        expected[padding : padding + 2, left : left + 2] = value
+    np.testing.assert_array_equal(pixels, expected)
 
 
 @pytest.mark.parametrize("dtype", [np.bool_, np.int16, np.int32])
@@ -740,17 +751,10 @@ def test_images_keeps_a_low_valued_uint8_batch_in_uint8(offline_client):
     assert _grid_dtype(offline_client, batch) == np.uint8
 
 
-def test_images_keeps_the_float_grid_when_normalize_is_requested(offline_client):
-    """``opts.normalize`` is implemented only inside ``image()``'s float branch.
-
-    A uint8 grid never reaches that branch, so taking the dtype shortcut under
-    ``normalize=True`` would accept the option and silently do nothing. The
-    batch here is uint8 with a maximum above 1, which is exactly what the
-    shortcut is for -- so the float grid can only be coming from the option.
-    """
+def test_images_uses_a_uint8_grid_after_normalizing(offline_client):
+    """Normalization happens before the batch is copied into the grid."""
     batch = np.full((4, 3, 4, 4), 200, dtype=np.uint8)
-    assert _grid_dtype(offline_client, batch, opts={"normalize": True}) == np.float64
-    assert _grid_dtype(offline_client, batch, opts={"normalize": False}) == np.uint8
+    assert _grid_dtype(offline_client, batch, opts={"normalize": True}) == np.uint8
 
 
 def test_images_normalize_still_stretches_a_uint8_batch(capture_send):

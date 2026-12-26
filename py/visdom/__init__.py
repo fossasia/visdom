@@ -408,6 +408,35 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _float_image_to_uint8(img, normalize):
+    """Scale and clip floating-point pixels before encoding."""
+    finite_range = _finite_range(img, as_float=False)
+    if finite_range is not None:
+        img_min, img_max = finite_range
+    else:
+        img_min, img_max = 0.0, 0.0
+    if normalize:
+        if img_max > img_min:
+            with np.errstate(over="ignore"):
+                span = img_max - img_min
+            if span > np.finfo(img.dtype).max.item():
+                scale = max(abs(img_min), abs(img_max))
+                img = img / scale
+                img_min, img_max = img_min / scale, img_max / scale
+                span = img_max - img_min
+            img = (img - img_min) / span * 255.0
+        else:
+            img = np.zeros_like(img)
+    elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
+        img = img * 255.0
+    elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
+        img = (img + 1.0) / 2.0 * 255.0
+    img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
+    img = np.uint8(np.clip(img, 0, 255))
+
+    return img
+
+
 def _json_strings(value):
     """``value`` with an ndarray turned into a list and bytes decoded to text."""
     if isndarray(value):
@@ -3292,29 +3321,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img, as_float=False)
-            if finite_range is not None:
-                img_min, img_max = finite_range
-            else:
-                img_min, img_max = 0.0, 0.0
-            if opts.get("normalize", False):
-                if img_max > img_min:
-                    with np.errstate(over="ignore"):
-                        span = img_max - img_min
-                    if span > np.finfo(img.dtype).max.item():
-                        scale = max(abs(img_min), abs(img_max))
-                        img = img / scale
-                        img_min, img_max = img_min / scale, img_max / scale
-                        span = img_max - img_min
-                    img = (img - img_min) / span * 255.0
-                else:
-                    img = np.zeros_like(img)
-            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
-                img = img * 255.0
-            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
-                img = (img + 1.0) / 2.0 * 255.0
-            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
-            img = np.uint8(np.clip(img, 0, 255))
+            img = _float_image_to_uint8(img, opts.get("normalize", False))
 
         # extract dimensions and process formats
         if img.ndim == 2:
@@ -3649,14 +3656,11 @@ class Visdom(object):
         width = int(tensor.shape[3] + 2 * padding)
 
         offset = padding
-        # Keep exact uint8 pixels and white padding unless image() needs the
-        # float grid to apply explicit normalization.
         normalize = opts is not None and opts.get("normalize", False)
-        use_uint8 = tensor.dtype == np.uint8 and not normalize
+        if tensor.dtype != np.uint8 or normalize:
+            tensor = _float_image_to_uint8(tensor.astype(np.float64), normalize)
         grid = np.full(
-            [tensor.shape[1], height * ymaps, width * xmaps],
-            255 if use_uint8 else 1,
-            dtype=np.uint8 if use_uint8 else np.float64,
+            [tensor.shape[1], height * ymaps, width * xmaps], 255, dtype=np.uint8
         )
 
         # One strided write per row of cells instead of one per tile: the grid
