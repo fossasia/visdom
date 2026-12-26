@@ -240,11 +240,14 @@ class TestLoginLockouts(LoginTestCase):
 
     def setUp(self):
         super().setUp()
-        # The production throttle waits half a minute. The same logic on a
-        # clock the test can advance turns waiting out a lockout into a
-        # single assignment, so the suite stays fast and deterministic.
+        # The production throttle counts ten failures for a sixty-second
+        # wait; five for thirty keeps the test quick, and the clock turns
+        # waiting out a lockout into a single assignment, so the suite
+        # stays fast and deterministic.
         self.clock = _SteppableClock()
-        self._app.server_state.login_throttle = LoginThrottle(clock=self.clock)
+        self._app.server_state.login_throttle = LoginThrottle(
+            max_failures=5, lockout_seconds=30.0, clock=self.clock
+        )
 
     def fail_five_times(self):
         for _ in range(5):
@@ -293,12 +296,12 @@ class TestLoginLockouts(LoginTestCase):
             any("user_password" in c for c in resp.headers.get_list("Set-Cookie"))
         )
 
-    def test_a_reoffender_is_told_the_doubled_wait(self):
+    def test_a_reoffender_is_told_the_same_fixed_wait(self):
         """The header advertises the lockout that is actually coming.
 
-        The second lockout doubles, and ``Retry-After`` has to say so:
-        a client told 30 seconds for a lockout that holds it 60 comes
-        back early to a second refusal it was never warned about.
+        The wait is fixed, so a client that walks straight out of one
+        lockout and fails its way back into another is told the same
+        thirty seconds it was told the first time -- never more.
         """
         self.fail_five_times()
         self.clock.now += 30.1
@@ -307,18 +310,17 @@ class TestLoginLockouts(LoginTestCase):
         resp = self.login(password=WRONG_HASH)
 
         self.assertEqual(resp.code, 429)
-        self.assertEqual(resp.headers["Retry-After"], "60")
+        self.assertEqual(resp.headers["Retry-After"], "30")
 
-    def test_a_request_cancelled_mid_attempt_releases_its_reservation(self):
-        """An abandoned attempt hands its reservation back, unjudged.
+    def test_a_request_cancelled_mid_attempt_counts_as_no_failure(self):
+        """An abandoned attempt never reaches the count.
 
-        A request abandoned mid-derivation delivers the cancellation as a
-        ``BaseException``, which the cleanup clause for ordinary failures
-        never catches: the reservation stayed counted against the client's
-        budget with no verdict ever releasing it, so enough abandoned
-        requests refused the client's later logins without a single failure
-        having been confirmed. Cancellation is not a verdict, so the fix is
-        to release the reservation rather than confirm a failure.
+        Only a login that was actually tried and actually failed reaches
+        ``record_failure``: a request abandoned mid-derivation delivers the
+        cancellation as a ``BaseException`` the failure clause never
+        catches, so nothing is confirmed and nothing is counted. The first
+        design had to hand reservations back by hand -- this one has no
+        reservation to hand back.
         """
 
         class DetachedConnection:
@@ -346,14 +348,11 @@ class TestLoginLockouts(LoginTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     asyncio.run(handler.post(""))
 
-        # Every reservation was handed back: nothing was confirmed, no
-        # lockout is armed, and the client still has its whole budget --
-        # with the leak, the fifth reservation alone would have had
-        # ``admit`` refuse the next attempt with the base delay.
+        # Nothing was confirmed, so no lockout is armed and the address
+        # still has its whole failure budget.
         self.assertIsNone(
-            self._app.server_state.login_throttle.retry_after("203.0.113.7")
+            self._app.server_state.login_throttle.refused_for("203.0.113.7")
         )
-        self.assertIsNone(self._app.server_state.login_throttle.admit("203.0.113.7"))
 
     def test_a_successful_login_forgets_the_failures(self):
         for _ in range(4):
@@ -405,7 +404,9 @@ class TestLoginLockoutBehindAProxy(LoginTestCase):
     def setUp(self):
         super().setUp()
         self.clock = _SteppableClock()
-        self._app.server_state.login_throttle = LoginThrottle(clock=self.clock)
+        self._app.server_state.login_throttle = LoginThrottle(
+            max_failures=5, lockout_seconds=30.0, clock=self.clock
+        )
 
     def get_httpserver_options(self):
         return {"xheaders": True}

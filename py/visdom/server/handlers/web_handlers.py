@@ -1412,42 +1412,35 @@ class IndexHandler(BaseHandler):
 
     async def post(self, arg, **kwargs):
         # A wrong password is expensive to refuse -- every attempt costs a
-        # PBKDF2 derivation -- so failures are counted per client, and a
-        # client that keeps failing is locked out and told when to come
-        # back. The attempt is counted when it is admitted, before the
-        # derivation is spent on it, so concurrent requests from one
-        # client cannot all pass the limit check while the earliest
-        # failure is still in flight; each admitted attempt is then
-        # confirmed as a failure or released by a success, whatever the
-        # request did in between. Behind a reverse proxy every visitor
-        # shares the proxy's transport address; -use_forwarded_client_ip
-        # tells the server to read the address the proxy forwarded, so
-        # each visitor is counted separately rather than pooling everyone
-        # behind one budget.
+        # PBKDF2 derivation -- so failed logins are counted per client, and a
+        # client that keeps failing is held out for one fixed wait and told
+        # how long. Only failures are counted, and only once the attempt has
+        # been judged, so clients that log in correctly -- however many, and
+        # all at once -- never come near the limit, and a success clears the
+        # count, so an address shared behind a proxy does not stay locked
+        # once a legitimate user gets through. Behind a reverse proxy every
+        # visitor shares the proxy's transport address;
+        # -use_forwarded_client_ip tells the server to read the address the
+        # proxy forwarded, so each visitor is counted separately -- which is
+        # only sound behind a proxy that overwrites those headers, since a
+        # client that can reach the server directly can name a new address
+        # on every attempt and never be counted at all.
         client = self.request.remote_ip
         if self.login_enabled:
-            wait = self.login_throttle.admit(client)
-            if wait is not None:
+            if self.login_throttle.refused_for(client) is not None:
                 self.set_status(429)
-                self.set_header("Retry-After", str(int(math.ceil(wait))))
+                self.set_header(
+                    "Retry-After", str(int(self.login_throttle.lockout_seconds))
+                )
                 return
             try:
                 await self._attempt_login(client)
-            except asyncio.CancelledError:
-                # Cancellation is not a verdict, but it took a reservation
-                # on the way in. CancelledError is a BaseException, so the
-                # clause below never sees it -- the reservation has to be
-                # handed back here, or requests abandoned mid-derivation
-                # would spend the client's whole limit while never being
-                # judged at all.
-                self.login_throttle.release(client)
-                raise
             except Exception:
                 # The attempt failed before it could be judged -- a body
                 # that is not the login form, a missing field -- and it
-                # spent a reservation, so it is confirmed the same way a
-                # wrong password is. Re-raised, the caller still gets the
-                # 400 it always got for a malformed login attempt.
+                # counts the same way a wrong password does. Re-raised, the
+                # caller still gets the 400 it always got for a malformed
+                # login attempt.
                 self.login_throttle.record_failure(client)
                 raise
 
