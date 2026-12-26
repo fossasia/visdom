@@ -91,7 +91,11 @@ def get_visdom_path(filename=None):
 
 def _coerce_image_slider_index(index):
     """Validate and normalize a slider index to a plain Python int."""
-    if isinstance(index, np.ndarray):
+    if _is_torch_tensor(index):
+        if index.numel() != 1:
+            raise TypeError("image slider index must be a single integer value")
+        index = _prepare_tensor(index).item()
+    elif isinstance(index, np.ndarray):
         if index.size != 1:
             raise TypeError("image slider index must be a single integer value")
         index = index.item()

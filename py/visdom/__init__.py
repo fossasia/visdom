@@ -3568,7 +3568,6 @@ class Visdom(object):
             endpoint="events",
         )
 
-    @pytorch_wrap
     def update_image_slider(self, win, index, env=None):
         """
         Set the displayed frame of an ``image_history`` window.
@@ -3576,12 +3575,16 @@ class Visdom(object):
         Args:
             win (str): Window ID of an existing image_history pane.
             index: Frame index to display (0-based). Accepts Python integers,
-                integral floats, and NumPy integer scalars or 0-d arrays.
-                Fractional or non-finite values raise an error. Clamped to
-                the valid range by the server.
+                integral floats, NumPy integer scalars or single-element
+                arrays, and single-element PyTorch tensors (including
+                bfloat16, quantized, and sparse tensors). Fractional or
+                non-finite values raise an error. Clamped to the valid range
+                by the server.
             env (str, optional): Environment ID. Defaults to ``self.env``.
         """
         assert win is not None, "update_image_slider requires a window id"
+        if isinstance(index, list):
+            index = np.array(index)
         index = _coerce_image_slider_index(index)
         return self._send(
             {

@@ -130,6 +130,50 @@ def test_client_payload_coerces_numpy_array_scalar(capture_send):
     assert isinstance(block["selected"], int)
 
 
+def test_client_payload_coerces_single_element_lists(capture_send, offline_client):
+    for value, expected in (([2], 2), ([[3]], 3)):
+        sent = capture_send(lambda v: v.update_image_slider("win_a", value))
+        block = sent["payload"]["data"][0]
+        assert block["selected"] == expected
+        assert type(block["selected"]) is int
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", [1, 2])
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", [])
+
+
+def test_client_payload_coerces_torch_scalar_tensors(capture_send):
+    torch = pytest.importorskip("torch")
+    cases = [
+        (torch.tensor(1, dtype=torch.int64), 1),
+        (torch.tensor([2], dtype=torch.int64), 2),
+        (torch.tensor(3.0, dtype=torch.float32), 3),
+        (torch.tensor(4.0, dtype=torch.bfloat16), 4),
+        (
+            torch.quantize_per_tensor(torch.tensor([5.0]), 1.0, 0, torch.quint8),
+            5,
+        ),
+        (torch.tensor([6]).to_sparse(), 6),
+    ]
+    for tensor, expected in cases:
+        sent = capture_send(lambda v: v.update_image_slider("win_a", tensor))
+        block = sent["payload"]["data"][0]
+        assert block["selected"] == expected
+        assert type(block["selected"]) is int
+
+
+def test_client_payload_rejects_invalid_torch_tensors(offline_client):
+    torch = pytest.importorskip("torch")
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", torch.tensor([1, 2]))
+    with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", torch.tensor(True))
+    with pytest.raises(ValueError):
+        offline_client.update_image_slider("win_a", torch.tensor(2.5))
+    with pytest.raises(ValueError):
+        offline_client.update_image_slider("win_a", torch.tensor(float("nan")))
+
+
 # ------------------------------------------------------------- wrap_func ----
 
 
