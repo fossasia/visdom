@@ -1165,7 +1165,45 @@ def _wav(sent):
 
 def _expected_wav(samples):
     """What audio() writes for (N,) or (N, 2) samples: scaled to int16."""
-    return np.int16(samples / np.max(np.abs(samples)) * 32767)
+    # Widen integers first: np.abs of an integer minimum overflows in its own
+    # dtype. Floats keep their dtype.
+    arr = np.asarray(samples)
+    work = arr.astype(np.float64) if np.issubdtype(arr.dtype, np.integer) else arr
+    return np.int16(work / np.max(np.abs(work)) * 32767)
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        np.array([-128, 50, 20, -10], dtype=np.int8),
+        np.array([-32768, 50, 20, -10], dtype=np.int16),
+        np.array([-(2**31), 2**30, 0, -(2**29)], dtype=np.int32),
+    ],
+    ids=["int8-min", "int16-min", "int32-min"],
+)
+def test_audio_integer_minimum_does_not_wrap(capture_send, samples):
+    sent = capture_send(lambda v: v.audio(tensor=samples))
+    decoded = _wav(sent)
+    np.testing.assert_array_equal(decoded, _expected_wav(samples))
+    # The minimum sample scales to -32767, never wraps to a positive value.
+    assert decoded[np.argmin(samples)] == -32767
+
+
+def test_audio_all_minimum_int16_stays_negative(capture_send):
+    samples = np.full(64, -32768, dtype=np.int16)
+    sent = capture_send(lambda v: v.audio(tensor=samples))
+    decoded = _wav(sent)
+    assert np.all(decoded == -32767)
+
+
+def test_audio_keeps_extended_precision_floats(capture_send):
+    if np.finfo(np.longdouble).max <= np.finfo(np.float64).max:
+        pytest.skip("platform longdouble is not wider than float64")
+    samples = np.array(["-1e-400", "5e-401"], dtype=np.longdouble)
+    sent = capture_send(lambda v: v.audio(tensor=samples))
+    decoded = _wav(sent)
+    np.testing.assert_array_equal(decoded, _expected_wav(samples))
+    assert decoded[0] == -32767
 
 
 @pytest.mark.parametrize("shape", [(1, 64), (64, 1)], ids=["1xN", "Nx1"])
