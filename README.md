@@ -364,6 +364,7 @@ Visdom offers the following basic visualization functions:
 - [`vis.table`](#vistable)     : editable, resizable table pane
 - [`vis.html_table`](#vishtml_table)     : static styled HTML table
 - [`vis.audio`](#visaudio)    : audio
+- [`vis.spectrogram`](#visspectrogram)    : spectrogram of a waveform
 - [`vis.video`](#visvideo)    : videos
 - [`vis.svg`](#vissvg)      : SVG object
 - [`vis.matplot`](#vismatplot)  : matplotlib plot
@@ -1066,6 +1067,37 @@ The following `opts` are supported:
 
 Known issue: Visdom uses scipy to convert tensor inputs to wave files. Some
 versions of Chrome are known not to play these wave files (Firefox and Safari work fine).
+
+#### vis.spectrogram
+This function draws the spectrogram of a waveform: how loud each frequency is
+over time, as a heatmap with time in seconds on the x axis and frequency in Hz
+on the y axis. It takes the waveforms `vis.audio` does: an `N` tensor, an `Nx2`
+matrix for stereo, or the `(channels, N)` layout that torchaudio and librosa
+return (`1xN` or `2xN`). Stereo is averaged to mono.
+
+For audio models, `opts.n_mels` draws mel bands, and `opts.input='spectrogram'`
+draws a spectrogram you already have, such as a model's output. A dict such as
+`{'target': target, 'predicted': predicted}` stacks one spectrogram per entry in
+one pane, with the keys as titles and one colour scale, so they can be compared:
+
+```python
+vis.spectrogram({'target': target_mel, 'predicted': predicted_mel}, win='mel',
+                opts=dict(input='spectrogram', n_mels=80, sample_frequency=22050,
+                          hop_length=256))
+```
+
+The following `opts` are supported:
+
+- `opts.sample_frequency`: sample frequency (`number` > 0; default = 44100)
+- `opts.n_fft`: samples per frame (`integer` >= 2; default = 1024)
+- `opts.hop_length`: samples between frames (`integer` from 1 to `n_fft`; default = `n_fft // 4`, at least 1)
+- `opts.scale`: `'db'` for the magnitude in dB, `'linear'` for the magnitude itself (`string`; default = `'db'`)
+- `opts.top_db`: in dB, how far below the loudest value the colours reach (`number` > 0; default = 80)
+- `opts.n_mels`: draw this many mel bands instead of linear frequency bins, from the power spectrum, like torchaudio's `MelSpectrogram` (HTK mel scale, no norm); dB is then `10 * log10` of the power (`integer` >= 1; default = None)
+- `opts.fmax`: highest frequency shown, in Hz; with `n_mels` the top of the mel bands (`number` > 0; default = half the sample frequency)
+- `opts.input`: `'waveform'`, or `'spectrogram'` for a `FxT` (or `1xFxT`) spectrogram already computed, drawn as given; its time axis uses `hop_length` and `sample_frequency`, and with `n_mels` its rows are mel bands (`string`; default = `'waveform'`)
+- `opts.max_columns`: most time columns sent; a longer clip keeps the loudest value of each group of frames (`integer` >= 1; default = 1000)
+- `opts.colormap`: colormap (`string`; default = `'Viridis'`)
 
 #### vis.video
 This function plays a video. It takes as input the filename or `pathlib.Path` of the video
