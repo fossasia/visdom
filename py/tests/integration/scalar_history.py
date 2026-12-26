@@ -68,10 +68,71 @@ class TestScalarHistory(VisdomHTTPTestCase):
         )
         assert response.code == 400
 
-    def test_replot_starts_a_fresh_archive(self):
-        self.archive(plot_data(name="old"))
-        self.archive(plot_data("scattergl", x=[7], y=[0.25]))
-        assert self.page()["points"] == [{"trace": "", "x": 7, "y": 0.25}]
+    def test_replot_replaces_only_its_own_archive(self):
+        self.archive(plot_data(name="other"), eid="other")
+        other = set(Path(self.env_path).rglob("*.jsonl"))
+        assert len(other) == 1
+        for x in (7, 8, 9):
+            self.archive(plot_data("scattergl", x=[x], y=[0.25]))
+            assert self.page()["points"] == [{"trace": "", "x": x, "y": 0.25}]
+            files = set(Path(self.env_path).rglob("*.jsonl"))
+            assert other < files and len(files) == 2
+        self.create_text_window(win="loss")
+        assert set(Path(self.env_path).rglob("*.jsonl")) == other
+
+    def test_failed_replot_keeps_the_previous_archive(self):
+        self.archive(plot_data())
+        original = self.page()
+        with patch.object(ScalarHistoryStore, "append", side_effect=OSError("full")):
+            body = window_args(
+                data=[plot_data(x=[7], y=[8])],
+                win="loss",
+                opts={"max_points": 2, "archive_history": True},
+            )
+            assert self.post_json("/events", body).code == 500
+        assert self.page() == original
+
+    def test_failed_replot_save_preserves_the_last_saved_archive(self):
+        self.archive(plot_data())
+        assert self.save(["main"]).code == 200
+        saved = self._app.storage.load_env("main")["jsons"]["loss"]
+        with patch.object(self._app.storage, "save_env", side_effect=OSError("full")):
+            body = window_args(data=[plot_data()], win="loss")
+            assert self.post_json("/events", body).code == 500
+        store = ScalarHistoryStore(self.env_path)
+        assert store.count("main", saved["history_id"]) == 3
+
+    def test_replot_does_not_leave_saved_pane_pointing_at_deleted_history(self):
+        self.archive(plot_data())
+        assert self.save(["main"]).code == 200
+        self.archive(plot_data(x=[4], y=[7]))
+        saved = self._app.storage.load_env("main")["jsons"]["loss"]
+        assert saved["history_id"] == self.get_win_data("loss")["history_id"]
+        self._app.shutdown_storage()
+        self._app = self.get_app()
+        self.http_server.request_callback = self._app
+        assert self.page()["points"] == [{"trace": "", "x": 4, "y": 7}]
+
+    def test_damaged_final_line_does_not_freeze_the_live_plot(self):
+        self.archive(plot_data())
+        (path,) = Path(self.env_path).rglob("*.jsonl")
+        with path.open("ab") as archive:
+            archive.write(b"{broken\n")
+        assert self.update("loss", [plot_data(x=[4], y=[7])], append=True).code == 200
+        assert self.get_win_data("loss")["content"]["data"][0]["x"] == [3, 4]
+        assert [p["x"] for p in self.page()["points"]] == [1, 2, 3, 4]
+
+    def test_archive_creation_returns_the_window_id_as_plain_text(self):
+        body = window_args(
+            data=[plot_data()],
+            win="loss<train>",
+            opts={"max_points": 2, "archive_history": True},
+        )
+        response = self.post_json("/events", body)
+        assert response.code == 200
+        assert response.body == b"loss<train>"
+        assert response.headers["Content-Type"].startswith("text/plain")
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
 
     def test_append_can_create_an_archived_plot(self):
         response = self.update(

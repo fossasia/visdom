@@ -4,6 +4,7 @@
 """Disk history for a single append-only scalar trace in a rolling plot."""
 
 import asyncio
+import logging
 import math
 import os
 from contextlib import AsyncExitStack
@@ -16,8 +17,9 @@ from visdom.utils.server_utils import (
     create_args_for_append,
     ensure_env_loaded,
     hold_envs,
-    register_window,
+    publish_window,
     run_on_storage_executor,
+    save_env_off_loop,
     watch_env_deletes,
     window,
 )
@@ -109,6 +111,27 @@ def _pane(handler, eid, win):
     return handler.state.get(eid, {}).get("jsons", {}).get(win)
 
 
+def _delete_window(root, eid, history_id):
+    _store(root).delete_window(eid, history_id)
+
+
+async def _publish_replot(handler, eid, pane, old):
+    """Retire only the archive displaced by a successful replot, never a close."""
+    publish_window(handler, pane, eid)
+    previous = old and old.get("archive_history") is True and old.get("history_id")
+    if previous and previous != pane.get("history_id"):
+        # A restart must not load a saved pane whose archive we just deleted.
+        if await save_env_off_loop(handler, eid):
+            try:
+                await run_on_storage_executor(
+                    handler, _delete_window, handler.env_path, eid, previous
+                )
+            except (OSError, ValueError):
+                # The replacement is already durable. A retry would replace it again.
+                logging.exception("Could not remove superseded scalar history")
+    handler.write_text(pane["id"])
+
+
 async def write_if_archived(handler, args, eid, *, creating):
     """Handle an archive write, leaving ordinary plots on the synchronous path."""
     opts = args.get("opts") or {}
@@ -118,17 +141,19 @@ async def write_if_archived(handler, args, eid, *, creating):
     win = args.get("win")
     if isinstance(win, (dict, list)):
         raise HTTPError(400, reason="invalid window id")
+    if creating and win is not None:
+        win = str(win)  # window() keys the published pane by its string id.
     locks = handler.history_locks
     key = (eid, win)
     requested = opts.get("archive_history", False)
     if type(requested) is not bool or "history_id" in opts:
         raise HTTPError(400, reason="invalid archive options")
     if not requested and key not in locks:
-        if creating:
-            return False
         current = _pane(handler, eid, win)
         if not (current and current.get("archive_history") is True) and not (
-            isinstance(defaults, dict) and defaults.get("archive_history")
+            not creating
+            and isinstance(defaults, dict)
+            and defaults.get("archive_history")
         ):
             return False
     if not creating:
@@ -148,6 +173,9 @@ async def write_if_archived(handler, args, eid, *, creating):
                 creating = True
             if creating:
                 if not opts.get("archive_history"):
+                    if old and old.get("archive_history") is True:
+                        await _publish_replot(handler, eid, window(args), old)
+                        return True
                     return False
                 check_max_points(opts)
                 if (
@@ -217,7 +245,7 @@ async def write_if_archived(handler, args, eid, *, creating):
             if watch.deleted or _pane(handler, eid, win) is not old:
                 raise HTTPError(409, reason="window changed while archiving")
             if creating:
-                register_window(handler, pane, eid)
+                await _publish_replot(handler, eid, pane, old)
             else:
                 handler.state[eid]["jsons"][win] = pane
                 handler.publish_update(handler, args, eid, pane, patch)
