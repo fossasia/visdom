@@ -26,6 +26,7 @@ race a thread pool.
 
 import asyncio
 import json
+import threading
 from unittest import mock
 
 import pytest
@@ -352,6 +353,146 @@ def test_save_repoints_the_socket_at_the_new_environment(env):
     send(sub, cmd="save", eid="copy", prev_eid="expt", data={})
 
     assert sub.eid == "copy"
+
+
+def test_save_announces_a_forked_environment(env):
+    """A fork made in one browser reaches the others too.
+
+    The browser that forks adds the new environment to its own list, so the
+    missing announcement only showed in every other one: their environment
+    selectors kept the old list until the page was reloaded.
+    """
+    forker = open_sub(env)
+    other = open_sub(env)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    send(forker, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub] + 1
+        assert last(sub, "env_update")["data"] == ["main", "expt", "copy"]
+
+
+def test_save_onto_an_existing_environment_announces_nothing(env):
+    """Saving an environment under its own name leaves the list as it was."""
+    sub = open_sub(env)
+    announced = commands(sub).count("env_update")
+
+    send(sub, cmd="save", eid="expt", prev_eid="expt", data={})
+
+    assert commands(sub).count("env_update") == announced
+
+
+def test_save_failure_does_not_announce(env):
+    """Failed persistence does not broadcast the unpersisted fork."""
+    forker = open_sub(env)
+    other = open_sub(env)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    with mock.patch.object(env.storage, "save_env", side_effect=OSError("disk full")):
+        send(forker, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub]
+    assert not env.storage.env_exists("copy")
+
+
+def test_save_declined_by_storage_does_not_announce(env):
+    """A store returning False does not broadcast the fork."""
+    forker = open_sub(env)
+    other = open_sub(env)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    with mock.patch.object(env.storage, "save_env", return_value=False):
+        send(forker, cmd="save", eid="copy_declined", prev_eid="expt", data={})
+
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub]
+
+
+def test_save_in_memory_mode_announces_fork(app_factory):
+    """In-memory mode (env_path=None) announces the fork without disk writes."""
+    app = app_factory(env_path=None)
+    app.state["expt"] = {"jsons": {"win_0": pane()}, "reload": {}}
+    forker = open_sub(app)
+    other = open_sub(app)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    send(forker, cmd="save", eid="memcopy", prev_eid="expt", data={})
+
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub] + 1
+        assert last(sub, "env_update")["data"] == ["main", "expt", "memcopy"]
+
+    send(forker, cmd="save", eid="memcopy", prev_eid="memcopy", data={})
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub] + 1
+
+
+def test_fork_env_after_failed_socket_save_announces_environment(env):
+    """A failed socket fork does not hide the env if /fork_env later saves it."""
+    from visdom.server.handlers.web_handlers import ForkEnvHandler
+
+    forker = open_sub(env)
+    other = open_sub(env)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    with mock.patch.object(env.storage, "save_env", side_effect=OSError("disk full")):
+        send(forker, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub]
+
+    handler = mock.MagicMock()
+    handler.state = env.state
+    handler.storage = env.storage
+    handler.storage_executor = env.storage_executor
+    handler.env_path = env.env_path
+    handler.server_state = env.server_state
+    handler.subs = env.subs
+    asyncio.run(ForkEnvHandler.wrap_func(handler, {"prev_eid": "expt", "eid": "copy"}))
+
+    assert env.storage.env_exists("copy")
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub] + 1
+        assert last(sub, "env_update")["data"] == ["main", "expt", "copy"]
+    late_sub = open_sub(env)
+    assert last(late_sub, "register")["envList"] == ["copy", "expt", "main"]
+
+
+def test_in_flight_save_dropped_when_environment_deleted(env):
+    """An environment deleted while its save is in flight is not reannounced."""
+    sub = open_sub(env)
+    heard = commands(sub).count("env_update")
+
+    save_started = threading.Event()
+    delete_done = threading.Event()
+    orig_save = env.storage.save_env
+
+    def slow_save(eid, env_data):
+        save_started.set()
+        delete_done.wait(timeout=2.0)
+        return orig_save(eid, env_data)
+
+    save_msg = json.dumps(
+        {"cmd": "save", "eid": "raced", "prev_eid": "expt", "data": {}}
+    )
+    delete_msg = json.dumps({"cmd": "delete_env", "eid": "raced"})
+
+    async def run_race():
+        with mock.patch.object(env.storage, "save_env", side_effect=slow_save):
+            t1 = asyncio.create_task(sub.on_message(save_msg))
+            while not save_started.is_set():
+                await asyncio.sleep(0.005)
+            await sub.on_message(delete_msg)
+            delete_done.set()
+            await t1
+
+    asyncio.run(run_race())
+
+    assert "raced" not in env.state
+    assert last(sub, "env_update")["data"] == ["main", "expt"]
+    assert commands(sub).count("env_update") == heard + 1
 
 
 def test_save_without_a_known_source_is_a_noop(env):
