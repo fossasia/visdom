@@ -285,15 +285,13 @@ var ImagePane = function (props) {
     if (Math.abs(view['scale'] - 1) > Number.EPSILON) handleReset();
   }, [width, height]);
 
-  // initialize mouse events
   useEffect(() => {
+    if (!isFocused) return;
+
     const onEvent = (event) => {
       switch (event.type) {
         case 'keydown':
         case 'keypress': {
-          if (!isFocused) {
-            break;
-          }
           const tag = event.target.tagName;
           if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
             event.preventDefault();
@@ -301,36 +299,32 @@ var ImagePane = function (props) {
           break;
         }
         case 'keyup':
-          if (isFocused)
-            sendPaneMessage(
-              {
-                event_type: 'KeyPress',
-                key: event.key,
-                key_code: event.keyCode,
-              },
-              id,
-              envID
-            );
+          sendPaneMessage(
+            {
+              event_type: 'KeyPress',
+              key: event.key,
+              key_code: event.keyCode,
+            },
+            id,
+            envID
+          );
           break;
         case 'click':
-          if (isFocused)
-            sendPaneMessage(
-              {
-                event_type: 'Click',
-                image_coord: mouseLocationRef.current,
-              },
-              id,
-              envID
-            );
+          sendPaneMessage(
+            {
+              event_type: 'Click',
+              image_coord: mouseLocationRef.current,
+            },
+            id,
+            envID
+          );
           break;
       }
     };
 
     EventSystem.subscribe('global.event', onEvent);
-    return function cleanup() {
-      EventSystem.unsubscribe('global.event', onEvent);
-    };
-  }, [isFocused]);
+    return () => EventSystem.unsubscribe('global.event', onEvent);
+  }, [isFocused, id, envID, sendPaneMessage]);
 
   // image size/pos computation
   // --------------------------
@@ -494,6 +488,8 @@ var ImagePane = function (props) {
 };
 
 ImagePane = React.memo(ImagePane, (props, nextProps) => {
+  if (props.id !== nextProps.id || props.envID !== nextProps.envID)
+    return false;
   if (props.contentID !== nextProps.contentID) return false;
   else if (props.content !== nextProps.content) return false;
   else if (props.title !== nextProps.title) return false;

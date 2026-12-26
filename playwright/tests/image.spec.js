@@ -7,6 +7,7 @@
  *
  */
 
+const fs = require('fs');
 const { test, expect } = require('@playwright/test');
 const { runDemo, openEnv, closeEnvs } = require('../support/helpers');
 
@@ -504,11 +505,127 @@ test.describe('Image Pane', () => {
     await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
 
     const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
-    expect(filenames).toContain('Random!_1.jpg');
-    expect(filenames).toContain('Random!_2.jpg');
+    expect(filenames).toEqual(['Random!_1.png', 'Random!_2.png']);
     for (const dl of downloads) {
-      expect(await dl.path()).toBeTruthy();
+      const bytes = fs.readFileSync(await dl.path());
+      expect(bytes.subarray(0, 4).toString('hex')).toBe('89504e47');
     }
+  });
+
+  test('Image Compare Mode: jpeg images download as jpg', async ({ page }) => {
+    const envA = `compare_jpeg_env_A_${Math.floor(Math.random() * 1e6)}`;
+    const envB = `compare_jpeg_env_B_${Math.floor(Math.random() * 1e6)}`;
+
+    await closeEnvs(page);
+
+    await runDemo(page, 'image_save_jpeg', { env: envA, open: false });
+    await runDemo(page, 'image_save_jpeg', { env: envB, open: false });
+
+    await openEnv(page, envA);
+    await openEnv(page, envB);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'Random image as jpg!' })
+      .first();
+
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    const downloads = [];
+    page.on('download', (dl) => downloads.push(dl));
+
+    await comparePane.locator("button[title='save']").click();
+
+    await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
+
+    const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
+    expect(filenames).toEqual([
+      'Random image as jpg!_1.jpg',
+      'Random image as jpg!_2.jpg',
+    ]);
+    for (const dl of downloads) {
+      const bytes = fs.readFileSync(await dl.path());
+      expect(bytes.subarray(0, 3).toString('hex')).toBe('ffd8ff');
+    }
+  });
+
+  test('Image Compare Mode: png and jpeg images each keep their extension', async ({
+    page,
+  }) => {
+    const baseEnv = `compare_mixed_${Math.floor(Math.random() * 1e6)}`;
+
+    await runDemo(page, 'image_compare_mixed_formats', {
+      env: baseEnv,
+      open: false,
+    });
+
+    await closeEnvs(page);
+    await openEnv(page, baseEnv);
+    await openEnv(page, `${baseEnv}_compare`);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'CompareMixed' })
+      .first();
+
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    const downloads = [];
+    page.on('download', (dl) => downloads.push(dl));
+
+    await comparePane.locator("button[title='save']").click();
+
+    await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
+
+    const magic = {};
+    for (const dl of downloads) {
+      const bytes = fs.readFileSync(await dl.path());
+      magic[dl.suggestedFilename()] = bytes.subarray(0, 3).toString('hex');
+    }
+    expect(magic).toEqual({
+      'CompareMixed_1.png': '89504e',
+      'CompareMixed_2.jpg': 'ffd8ff',
+    });
+  });
+
+  test('Image Compare Mode: an image linked by URL gets no guessed extension', async ({
+    page,
+    request,
+  }) => {
+    const envs = ['A', 'B'].map((s) => `compare_url_${s}_${Date.now()}`);
+    for (const eid of envs) {
+      const response = await request.post('/events', {
+        data: {
+          eid,
+          win: 'linked',
+          opts: { title: 'Linked' },
+          data: [{ type: 'image', content: { src: '/static/favicon.png' } }],
+        },
+      });
+      expect(response.ok()).toBeTruthy();
+    }
+
+    await closeEnvs(page);
+    await openEnv(page, envs[0]);
+    await openEnv(page, envs[1]);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'Linked' })
+      .first();
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    // Read the attribute itself: the browser may add its own extension.
+    await page.evaluate(() => {
+      window.__downloadNames = [];
+      HTMLAnchorElement.prototype.click = function () {
+        window.__downloadNames.push(this.download);
+      };
+    });
+    await comparePane.locator("button[title='save']").click();
+    await expect
+      .poll(() => page.evaluate(() => window.__downloadNames))
+      .toEqual(['Linked_1', 'Linked_2']);
   });
 
   test('image_compare_basic: captions are visible and do not overlap images', async ({
@@ -596,6 +713,6 @@ test.describe('Image Pane', () => {
     await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
 
     const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
-    expect(filenames).toEqual(['CompareTest_1.jpg', 'CompareTest_2.jpg']);
+    expect(filenames).toEqual(['CompareTest_1.png', 'CompareTest_2.png']);
   });
 });
