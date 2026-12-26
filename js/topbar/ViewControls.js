@@ -7,7 +7,14 @@
  *
  */
 
-import { Download, FolderOpen, LayoutGrid, Undo2, Upload } from 'lucide-react';
+import {
+  Download,
+  FileDown,
+  FolderOpen,
+  LayoutGrid,
+  Undo2,
+  Upload,
+} from 'lucide-react';
 import React, { useContext, useEffect, useRef, useState } from 'react';
 
 import ApiContext from '../api/ApiContext';
@@ -26,12 +33,16 @@ function ViewControls(props) {
     onUndoButton,
     canUndo,
     onExportHtml,
+    onExportAllPlots,
+    isExportingPlots,
   } = props;
 
   const fileInputRef = useRef(null);
 
   const [isViewMenuOpen, setViewMenuOpen] = useState(false);
   const viewDropdownRef = useRef(null);
+  const [isExportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportDropdownRef = useRef(null);
 
   useEffect(() => {
     if (!isViewMenuOpen) return undefined;
@@ -59,8 +70,34 @@ function ViewControls(props) {
   }, [isViewMenuOpen]);
 
   useEffect(() => {
+    if (!isExportMenuOpen) return undefined;
+
+    const handleOutsideClick = (event) => {
+      if (
+        exportDropdownRef.current &&
+        !exportDropdownRef.current.contains(event.target)
+      ) {
+        setExportMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setExportMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isExportMenuOpen]);
+
+  useEffect(() => {
     if (!(connected && envIDs.length > 0)) {
       setViewMenuOpen(false);
+      setExportMenuOpen(false);
     }
   }, [connected, envIDs.length]);
 
@@ -233,6 +270,44 @@ function ViewControls(props) {
         >
           <Download size={14} />
         </button>
+        <div className="btn-group" role="group" ref={exportDropdownRef}>
+          <button
+            title="Export All Plots"
+            className="btn btn-default btn-sm dropdown-toggle"
+            type="button"
+            id="exportAllPlotsDropdown"
+            aria-label="Export All Plots"
+            aria-haspopup="true"
+            aria-expanded={isExportMenuOpen}
+            disabled={!(connected && envIDs.length > 0) || isExportingPlots}
+            onClick={() => setExportMenuOpen((open) => !open)}
+          >
+            <FileDown size={14} />
+            &nbsp;
+            <span className="caret" />
+          </button>
+          <ul
+            className={'dropdown-menu' + (isExportMenuOpen ? ' show' : '')}
+            aria-labelledby="exportAllPlotsDropdown"
+          >
+            {['png', 'jpg', 'svg', 'pdf'].map((format) => (
+              <li key={format}>
+                <a
+                  href={`#export-${format}`}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setExportMenuOpen(false);
+                    if (onExportAllPlots) {
+                      onExportAllPlots(format);
+                    }
+                  }}
+                >
+                  Export all as {format.toUpperCase()}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
       </div>
     </span>
   );
