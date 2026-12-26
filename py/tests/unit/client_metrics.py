@@ -344,13 +344,28 @@ def test_trapz_area_returns_a_plain_float():
     assert type(_trapz_area(np.array([0.0, 1.0]), np.array([0.0, 1.0]))) is float
 
 
-def test_trapz_area_falls_back_when_numpy_has_no_trapezoid():
-    """Exercise the fallback whether or not NumPy provides np.trapezoid."""
-    # Give only this call a legacy NumPy namespace, leaving other callers alone.
-    legacy_np = SimpleNamespace(trapz=lambda y, x: 42.0)
-    namespace = dict(_trapz_area.__globals__, np=legacy_np)
+@pytest.mark.parametrize("dtype", [np.float64, np.float16, np.bool_])
+@pytest.mark.parametrize("missing_trapezoid", [True, False], ids=["missing", "none"])
+def test_trapz_area_falls_back_when_numpy_has_no_trapezoid(dtype, missing_trapezoid):
+    """Exercise the fallback without changing NumPy for other callers."""
+
+    def trapz(y, x):
+        assert y.dtype == x.dtype == np.dtype(np.float64)
+        return 42.0
+
+    # Preserve NumPy operations used before integration, but isolate the stub.
+    attributes = vars(np).copy()
+    attributes["trapz"] = trapz
+    if missing_trapezoid:
+        attributes.pop("trapezoid", None)
+    else:
+        attributes["trapezoid"] = None
+    namespace = dict(_trapz_area.__globals__, np=SimpleNamespace(**attributes))
     area = FunctionType(_trapz_area.__code__, namespace)
-    assert area(np.array([0.0, 1.0]), np.array([0.0, 1.0])) == 42.0
+    assert (
+        area(np.array([0.0, 1.0], dtype=dtype), np.array([0.0, 1.0], dtype=dtype))
+        == 42.0
+    )
 
 
 @pytest.mark.parametrize(
@@ -571,6 +586,23 @@ def test_roc_curve_respects_supplied_opts(capture_send):
     assert opts["title"] == "mine"
     assert opts["xlabel"] == "x"
     assert sent["payload"]["data"][0]["name"] == "a"
+
+
+@pytest.mark.parametrize(
+    "fpr_dtype, tpr_dtype, middle, expected",
+    [
+        (float, bool, 1, "1.0000"),
+        (bool, bool, 1, "1.0000"),
+        (np.float16, np.float16, 0.99951171875, "0.9998"),
+    ],
+)
+def test_roc_curve_precomputed_auc_precision(
+    capture_send, fpr_dtype, tpr_dtype, middle, expected
+):
+    fpr = np.array([0, 0, 1], dtype=fpr_dtype)
+    tpr = np.array([0, middle, 1], dtype=tpr_dtype)
+    sent = capture_send(lambda v: v.roc_curve(fpr=fpr, tpr=tpr))
+    assert sent["payload"]["opts"]["title"] == f"ROC Curve (AUC={expected})"
 
 
 def test_roc_curve_from_precomputed_points(capture_send):
