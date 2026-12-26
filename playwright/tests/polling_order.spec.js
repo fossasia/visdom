@@ -263,7 +263,7 @@ test('slow heartbeat bodies do not postpone the next heartbeat', async ({
 });
 
 for (const stage of ['headers', 'body']) {
-  test(`a stalled ${stage} retries the same batch and a 70s replay arrives in order`, async ({
+  test(`replays a batch in order after a ${stage} timeout`, async ({
     page,
   }) => {
     await page.evaluate((stage) => {
