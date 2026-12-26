@@ -91,8 +91,8 @@ function EditablePropertyText(props) {
 
   useEffect(() => {
     if (!resetKey) return;
-    setIsEdited(false);
     setActualValue(value);
+    setIsEdited(document.activeElement === textInput.current);
   }, [resetKey]);
 
   useEffect(() => {

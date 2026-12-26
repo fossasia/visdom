@@ -183,10 +183,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 if (
                     isinstance(escaped_eid, str)
+                    and escaped_eid in self.state
                     and isinstance(raw_win, (str, int, float))
                     and not isinstance(raw_win, bool)
                 ):
-                    env_state = self.state.get(escaped_eid)
+                    env_state = await ensure_env_loaded(self, escaped_eid)
                     if env_state is not None and raw_win in env_state["reload"]:
                         refused_data["item"] = env_state["reload"][raw_win]
             self.write_message(
@@ -196,7 +197,15 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
             )
             if cmd == "save_layouts":
-                self.broadcast_layouts(target_subs=[self])
+                if self.server_state.get_layouts():
+                    self.broadcast_layouts(target_subs=[self])
+                else:
+                    self.write_message(
+                        json.dumps(
+                            {"command": "layout_update", "data": "{}"},
+                            cls=NanSafeEncoder,
+                        )
+                    )
             return
 
         elif cmd == "close":

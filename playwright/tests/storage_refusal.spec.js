@@ -9,12 +9,96 @@
 
 const { test, expect } = require('@playwright/test');
 
+function buildRefusalFrames(msg, savedLayouts) {
+  const frames = [
+    JSON.stringify({
+      command: 'notification',
+      data: { message: 'out of storage', type: 'error' },
+    }),
+    JSON.stringify({
+      command: 'storage_refused',
+      data: {
+        cmd: msg.cmd,
+        eid: msg.eid !== undefined ? msg.eid : null,
+        win: msg.win !== undefined ? msg.win : null,
+        op: msg.op !== undefined ? msg.op : null,
+      },
+    }),
+  ];
+  if (msg.cmd === 'save_layouts' && savedLayouts !== null) {
+    frames.push(
+      JSON.stringify({
+        command: 'layout_update',
+        data: savedLayouts,
+      })
+    );
+  }
+  return frames;
+}
+
 async function interceptStorageRefusal(
   page,
+  testInfo,
   shouldRefuse,
-  { savedLayouts = null } = {}
+  { savedLayouts = null, gate = null } = {}
 ) {
   const refused = [];
+  const isPolling =
+    (testInfo.project.metadata || {}).transport === 'polling' ||
+    testInfo.project.name.endsWith('-polling');
+
+  if (isPolling) {
+    const queued = [];
+    await page.route('**/socket_wrap', async (route) => {
+      const req = route.request();
+      let body;
+      try {
+        body = JSON.parse(req.postData() || '{}');
+      } catch {
+        await route.continue();
+        return;
+      }
+      if (body.message_type === 'send') {
+        let msg;
+        try {
+          msg = JSON.parse(body.message);
+        } catch {
+          await route.continue();
+          return;
+        }
+        if (shouldRefuse(msg)) {
+          refused.push(msg);
+          const frames = buildRefusalFrames(msg, savedLayouts);
+          if (gate) {
+            gate.then(() => queued.push(...frames));
+          } else {
+            queued.push(...frames);
+          }
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ success: true }),
+          });
+          return;
+        }
+      }
+      if (body.message_type === 'query' && queued.length > 0) {
+        const res = await route.fetch();
+        const data = await res.json();
+        const extra = queued.splice(0, queued.length);
+        data.messages = (data.messages || []).concat(extra);
+        await route.fulfill({
+          response: res,
+          contentType: 'application/json',
+          body: JSON.stringify(data),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    return refused;
+  }
+
   await page.routeWebSocket(/\/socket$/, (ws) => {
     const server = ws.connectToServer();
     ws.onMessage((raw) => {
@@ -27,31 +111,10 @@ async function interceptStorageRefusal(
       }
       if (shouldRefuse(msg)) {
         refused.push(msg);
-        ws.send(
-          JSON.stringify({
-            command: 'notification',
-            data: { message: 'out of storage', type: 'error' },
-          })
-        );
-        ws.send(
-          JSON.stringify({
-            command: 'storage_refused',
-            data: {
-              cmd: msg.cmd,
-              eid: msg.eid !== undefined ? msg.eid : null,
-              win: msg.win !== undefined ? msg.win : null,
-              op: msg.op !== undefined ? msg.op : null,
-            },
-          })
-        );
-        if (msg.cmd === 'save_layouts' && savedLayouts !== null) {
-          ws.send(
-            JSON.stringify({
-              command: 'layout_update',
-              data: savedLayouts,
-            })
-          );
-        }
+        const frames = buildRefusalFrames(msg, savedLayouts);
+        const deliver = () => frames.forEach((f) => ws.send(f));
+        if (gate) gate.then(deliver);
+        else deliver();
         return;
       }
       server.send(raw);
@@ -64,7 +127,7 @@ test.describe('Storage refusal UI rollback', () => {
   test('reverts table cell and header edits when refused', async ({
     page,
     request,
-  }) => {
+  }, testInfo) => {
     const eid = 'refusal-table-' + Date.now();
     const res = await request.post('/events', {
       data: {
@@ -83,6 +146,7 @@ test.describe('Storage refusal UI rollback', () => {
 
     const refused = await interceptStorageRefusal(
       page,
+      testInfo,
       (msg) =>
         msg.cmd === 'table_edit' &&
         (msg.op === 'edit_cell' || msg.op === 'edit_header')
@@ -105,7 +169,10 @@ test.describe('Storage refusal UI rollback', () => {
     expect(refused.map((m) => m.op)).toEqual(['edit_header', 'edit_cell']);
   });
 
-  test('reverts pane comment when refused', async ({ page, request }) => {
+  test('reverts pane comment when refused', async ({
+    page,
+    request,
+  }, testInfo) => {
     const eid = 'refusal-comment-' + Date.now();
     const res = await request.post('/events', {
       data: {
@@ -119,6 +186,7 @@ test.describe('Storage refusal UI rollback', () => {
 
     const refused = await interceptStorageRefusal(
       page,
+      testInfo,
       (msg) => msg.cmd === 'update_comment'
     );
 
@@ -135,7 +203,10 @@ test.describe('Storage refusal UI rollback', () => {
     expect(refused).toHaveLength(1);
   });
 
-  test('reverts plot annotation when refused', async ({ page, request }) => {
+  test('reverts plot annotation when refused', async ({
+    page,
+    request,
+  }, testInfo) => {
     const eid = 'refusal-plot-' + Date.now();
     const res = await request.post('/events', {
       data: {
@@ -148,9 +219,15 @@ test.describe('Storage refusal UI rollback', () => {
     });
     expect(res.ok()).toBeTruthy();
 
+    let releaseRefusal;
+    const gate = new Promise((resolve) => {
+      releaseRefusal = resolve;
+    });
     const refused = await interceptStorageRefusal(
       page,
-      (msg) => msg.cmd === 'update_plot_layout'
+      testInfo,
+      (msg) => msg.cmd === 'update_plot_layout',
+      { gate }
     );
 
     await page.goto('/env/' + eid);
@@ -172,19 +249,22 @@ test.describe('Storage refusal UI rollback', () => {
     await input.fill('refused note');
     await input.press('Enter');
 
+    await expect
+      .poll(() => graph.evaluate((el) => (el.layout.annotations || []).length))
+      .toBe(1);
+    releaseRefusal();
+
     await expect(page.getByText('out of storage').first()).toBeVisible();
     await expect
-      .poll(() =>
-        graph.evaluate((el) => (el.layout.annotations || []).length)
-      )
+      .poll(() => graph.evaluate((el) => (el.layout.annotations || []).length))
       .toBe(0);
     expect(refused).toHaveLength(1);
   });
 
-  test('reverts pane resize when layout_item_update is refused', async ({
+  test('reverts pane resize width and height when layout_item_update is refused', async ({
     page,
     request,
-  }) => {
+  }, testInfo) => {
     const eid = 'refusal-resize-' + Date.now();
     const res = await request.post('/events', {
       data: {
@@ -197,6 +277,7 @@ test.describe('Storage refusal UI rollback', () => {
 
     const refused = await interceptStorageRefusal(
       page,
+      testInfo,
       (msg) => msg.cmd === 'layout_item_update'
     );
 
@@ -218,16 +299,19 @@ test.describe('Storage refusal UI rollback', () => {
     await expect
       .poll(async () => {
         const after = await gridItem.boundingBox();
-        return Math.abs(after.width - before.width);
+        return (
+          Math.abs(after.width - before.width) < 5 &&
+          Math.abs(after.height - before.height) < 5
+        );
       })
-      .toBeLessThan(5);
+      .toBe(true);
     expect(refused).toHaveLength(1);
   });
 
   test('reverts saved view when save_layouts is refused', async ({
     page,
     request,
-  }) => {
+  }, testInfo) => {
     const eid = 'refusal-layouts-' + Date.now();
     const res = await request.post('/events', {
       data: {
@@ -240,8 +324,9 @@ test.describe('Storage refusal UI rollback', () => {
 
     const refused = await interceptStorageRefusal(
       page,
+      testInfo,
       (msg) => msg.cmd === 'save_layouts',
-      { savedLayouts: JSON.stringify({ [eid]: { current: {} } }) }
+      { savedLayouts: '{}' }
     );
 
     await page.goto('/env/' + eid);

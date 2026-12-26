@@ -700,6 +700,57 @@ def test_a_full_workspace_refuses_save_layouts_and_resyncs_layouts(
     assert space.get_layouts() == json.dumps({"main": {"saved": {"w": [0, 10, 10]}}})
 
 
+def test_a_full_workspace_refuses_save_layouts_with_empty_saved_state(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.set_layouts("")
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {"cmd": "save_layouts", "data": json.dumps({"main": {"draft": {}}})}
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "save_layouts", "eid": None, "win": None, "op": None}
+    ]
+    assert [m["data"] for m in msgs if m["command"] == "layout_update"] == ["{}"]
+
+
+def test_a_full_workspace_refuses_layout_item_update_with_unhashable_win(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {"jsons": {}, "reload": {}}
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps({"cmd": "layout_item_update", "eid": "main", "win": []})
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {"cmd": "layout_item_update", "eid": "main", "win": [], "op": None}
+    ]
+
+
 def test_a_full_workspace_refuses_layout_item_update_and_includes_saved_item(
     gated_app, inline_executor
 ):

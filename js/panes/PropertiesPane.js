@@ -87,7 +87,7 @@ PropertiesPane = React.memo(PropertiesPane, (props, nextProps) => {
   )
     return false;
   else if (props.isFocused !== nextProps.isFocused) return false;
-  else if (props._resetKey !== nextProps._resetKey) return false;
+  else if (props._commentResetKey !== nextProps._commentResetKey) return false;
   return true;
 });
 
