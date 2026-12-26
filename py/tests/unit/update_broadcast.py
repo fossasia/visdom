@@ -634,6 +634,14 @@ def test_named_append_patches_only_the_trace_it_names():
     assert all(path.startswith("/content/data/1/") for path in paths), paths
 
 
+def test_a_name_matches_only_the_traces_carrying_it():
+    """A trace stored without a ``name`` (plotlyplot, heatmap) never matches one."""
+    pdata = [{"type": "scatter", "name": "a"}, {"type": "scatter"}]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "a") == [0]
+    assert UpdateHandler.resolve_trace_idxs(pdata, "missing") == []
+
+
 def test_append_with_fewer_entries_than_traces_patches_the_ones_it_reaches():
     """``update`` walks ``zip(idxs, data)``, so a short update is a short patch."""
     pane = plot_pane(traces=3)
@@ -1319,6 +1327,13 @@ def test_lowering_limit_trims_each_scatter_trace_and_point_attributes():
     assert all(large[key] == [3] for key in ("x", "y", "z", "text"))
     assert large["marker"] == {"size": [3], "color": ["c"]}
     assert pane["content"]["data"][1:] == before["content"]["data"][1:]
+
+
+def test_rolling_limit_leaves_a_2d_mesh_whole():
+    mesh = dict(plot_data(x=[0, 1, None], y=[0, 1, None]), meta="mesh")
+    pane = window(window_args(data=[mesh], opts={"max_points": 1}))
+    assert pane["content"]["data"][0]["x"] == [0, 1, None]
+    assert pane["content"]["data"][0]["y"] == [0, 1, None]
 
 
 def test_oversized_rolling_batch_then_empty_batch():
