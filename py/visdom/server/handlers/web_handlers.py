@@ -147,7 +147,7 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -582,7 +582,10 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.append(new_data[0])
+            trace = dict(new_data[0])
+            if name is not None:
+                trace["name"] = name
+            pdata.append(trace)
             return p
 
         # update heatmap
@@ -666,6 +669,11 @@ class UpdateHandler(BaseHandler):
             for k in new_data:
                 if new_data[k] is not None or not append:
                     plot[k] = new_data[k]
+            # The loop above copies the payload's own "name" too, which would
+            # drop the requested name and make the next named update add a
+            # duplicate heatmap. Keep the trace under the name it was asked by.
+            if name is not None:
+                plot["name"] = name
 
             return p
 
@@ -853,6 +861,8 @@ class UpdateHandler(BaseHandler):
             )
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
+        if not isinstance(args.get("opts_create", {}), dict):
+            raise tornado.web.HTTPError(400, reason="opts_create must be an object")
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -870,6 +880,12 @@ class UpdateHandler(BaseHandler):
             return
 
         p = handler.state[eid]["jsons"][args["win"]]
+        create_only = args.get("opts_create")
+        if create_only and isinstance(args.get("opts"), dict):
+            # Defaults for creating the window; it exists, so they must not
+            # rename it. A client also sends them in opts for older servers.
+            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
+            args = dict(args, opts=opts)
         data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
@@ -1251,6 +1267,11 @@ class EnvHandler(BaseHandler):
                 if self.readonly:
                     reject_readonly(self)
                     return
+                refusal = self.storage_refusal()
+                if refusal:
+                    self.set_status(402)
+                    self.finish({"error": refusal})
+                    return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
 
@@ -1438,6 +1459,12 @@ class DataHandler(BaseHandler):
             # that also reads, so it cannot be refused by the decorator.
             if handler.readonly:
                 reject_readonly(handler)
+                return
+
+            refusal = handler.storage_refusal()
+            if refusal:
+                handler.set_status(402)
+                handler.finish({"error": refusal})
                 return
 
             # The pane arrives as a JSON-encoded string. Everything that can be
@@ -2284,6 +2311,12 @@ class TagsHandler(BaseHandler):
             )
             return
 
+        refusal = handler.storage_refusal()
+        if refusal:
+            handler.set_status(402)
+            handler.finish({"error": refusal})
+            return
+
         if "tags" not in args:
             raise tornado.web.HTTPError(400, reason="'tags' is required for set action")
 
@@ -2333,6 +2366,20 @@ class InternalHandler(BaseHandler):
         if not self.allowed():
             self.set_status(401)
             self.finish({"error": "This endpoint needs a signed request."})
+
+    def _decode_json_object(self):
+        """Decode request body as a JSON object; write 400 and return None on error."""
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except (ValueError, RecursionError):
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return None
+        if not isinstance(payload, Mapping):
+            self.set_status(400)
+            self.write({"error": "body must be a JSON object"})
+            return None
+        return payload
 
 
 class ActivityHandler(InternalHandler):
@@ -2457,20 +2504,33 @@ class EvictHandler(InternalHandler):
         self._app = app
 
     def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        slug = (payload.get("workspace_slug") or "").strip()
+        raw_slug = payload.get("workspace_slug")
+        if raw_slug is None:
+            slug = ""
+        elif not isinstance(raw_slug, str):
+            self.set_status(400)
+            self.write({"error": "workspace_slug must be a string"})
+            return
+        else:
+            slug = raw_slug.strip()
         if not slug:
             self.set_status(400)
             self.write({"error": "workspace_slug is required"})
             return
 
-        reason = (payload.get("reason") or "").strip() or None
+        raw_reason = payload.get("reason")
+        if raw_reason is None:
+            reason = None
+        elif not isinstance(raw_reason, str):
+            self.set_status(400)
+            self.write({"error": "reason must be a string"})
+            return
+        else:
+            reason = raw_reason.strip() or None
         evict = getattr(self._app, "evict_workspace", None)
         if evict is None:
             self.set_status(503)
@@ -2501,14 +2561,19 @@ class RetireHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        workspace_id = (str(payload.get("workspace_id") or "")).strip()
+        raw_workspace_id = payload.get("workspace_id")
+        if raw_workspace_id is None:
+            workspace_id = ""
+        elif not isinstance(raw_workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+        else:
+            workspace_id = raw_workspace_id.strip()
         if not workspace_id:
             self.set_status(400)
             self.write({"error": "workspace_id is required"})
@@ -2561,11 +2626,8 @@ class DropHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
         drop = getattr(self._app, "drop_workspace", None)
