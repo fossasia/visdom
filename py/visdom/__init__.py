@@ -433,7 +433,20 @@ def _exact_64bit_sum_to_f64(grid, vectors):
 
 
 def _quiver_tips(grid, vectors):
-    """Add integer offsets without wrapping or losing exact cancellation."""
+    """Add offsets without losing masks or exact integer cancellation."""
+    if np.ma.isMaskedArray(grid) or np.ma.isMaskedArray(vectors):
+        tips = grid + vectors
+        grid_data, vector_data = np.ma.getdata(grid), np.ma.getdata(vectors)
+        if grid_data.dtype.kind in "iu" and vector_data.dtype.kind in "iu":
+            mask = np.ma.getmaskarray(tips)
+            exact = _quiver_tips(grid_data, vector_data)
+            # column_stack drops masks later. Preserve masked addition's
+            # backing values too, so hidden shafts still end at their origin.
+            return np.ma.array(
+                np.where(mask, np.ma.getdata(tips), exact), mask=mask, copy=False
+            )
+        return tips
+
     grid = np.asarray(grid)
     vectors = np.asarray(vectors)
     dtype = np.result_type(grid, vectors)

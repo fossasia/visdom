@@ -275,3 +275,140 @@ def test_overflowing_tips_broadcast_scalar_and_strided_inputs(dtype):
     assert visdom._quiver_tips(grid, np.array(2049, dtype=dtype)) == float(
         maximum + 2049
     )
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.int64, ">u8", np.float64, np.longdouble])
+@pytest.mark.parametrize("masked_operand", ["grid", "vectors", "both"])
+@pytest.mark.parametrize("mask", [np.ma.nomask, [False, True], [True, True]])
+def test_masked_tips_preserve_addition_semantics(dtype, masked_operand, mask):
+    grid = np.array([10, 20], dtype=dtype)
+    vectors = np.array([1, 2], dtype=dtype)
+    if masked_operand in ("grid", "both"):
+        grid = np.ma.array(grid, mask=mask)
+    if masked_operand in ("vectors", "both"):
+        vectors = np.ma.array(vectors, mask=mask)
+    originals = [
+        (np.ma.getdata(value).copy(), np.ma.getmaskarray(value).copy())
+        for value in (grid, vectors)
+    ]
+    expected = grid + vectors
+
+    actual = visdom._quiver_tips(grid, vectors)
+
+    assert np.ma.isMaskedArray(actual)
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual.data, expected.data)
+    np.testing.assert_array_equal(
+        np.ma.getmaskarray(actual), np.ma.getmaskarray(expected)
+    )
+    for value, (data, original_mask) in zip((grid, vectors), originals):
+        np.testing.assert_array_equal(np.ma.getdata(value), data)
+        np.testing.assert_array_equal(np.ma.getmaskarray(value), original_mask)
+
+
+@pytest.mark.parametrize(
+    "grid_dtype,vector_dtype,start,step",
+    [
+        (np.int8, np.int8, 120, 20),
+        (np.uint8, np.uint8, 250, 10),
+        (">i8", "<i8", 2**63 - 1, 1025),
+        (">u8", "<u8", 2**64 - 1, 2049),
+        (np.int64, np.int64, -(2**63), -1025),
+        (">u8", "<i8", 2**63 + 5, -(2**63)),
+        (">i8", "<u8", -(2**63), 2**63 + 5),
+    ],
+)
+@pytest.mark.parametrize("masked_operand", ["grid", "vectors", "both"])
+def test_masked_tips_keep_exact_unmasked_sums_and_broadcast_masks(
+    grid_dtype, vector_dtype, start, step, masked_operand
+):
+    grid = np.full((2, 1), start, dtype=grid_dtype)
+    vectors = np.full((1, 3), step, dtype=vector_dtype)
+    if masked_operand in ("grid", "both"):
+        grid = np.ma.array(grid, mask=[[False], [True]])
+    if masked_operand in ("vectors", "both"):
+        vectors = np.ma.array(vectors, mask=[[False, True, False]])
+    native = grid + vectors
+    mask = np.ma.getmaskarray(native)
+
+    with np.errstate(over="raise", invalid="raise"):
+        actual = visdom._quiver_tips(grid, vectors)
+
+    assert np.ma.isMaskedArray(actual)
+    assert actual.shape == (2, 3)
+    np.testing.assert_array_equal(np.ma.getmaskarray(actual), mask)
+    np.testing.assert_array_equal(actual.data[~mask], float(start + step))
+    # Quiver's column_stack drops masks. Keep native masked-addition backing
+    # values too, so a masked endpoint still collapses to its grid coordinate.
+    np.testing.assert_array_equal(
+        actual.data[mask], native.data[mask].astype(actual.dtype)
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.float64])
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("arrowheads", [False, True])
+@pytest.mark.parametrize("masked_operand", ["grid", "vectors", "both"])
+def test_masked_quiver_payload_matches_native_addition(
+    capture_send, monkeypatch, dtype, axis, arrowheads, masked_operand
+):
+    grid = np.array([[10, 20]], dtype=dtype)
+    vectors = np.array([[1, 2]], dtype=dtype)
+    if masked_operand in ("grid", "both"):
+        grid = np.ma.array(grid, mask=[[False, True]])
+    if masked_operand in ("vectors", "both"):
+        vectors = np.ma.array(vectors, mask=[[False, True]])
+    zero = np.zeros((1, 2), dtype=dtype)
+
+    def draw(client):
+        x, y = (vectors, zero) if axis == "x" else (zero, vectors)
+        grid_x, grid_y = (grid, zero) if axis == "x" else (zero, grid)
+        return client.quiver(
+            x, y, gridX=grid_x, gridY=grid_y, opts={"arrowheads": arrowheads}
+        )
+
+    actual = capture_send(draw)["payload"]["data"][0]
+    monkeypatch.setattr(visdom, "_quiver_tips", lambda grid, vectors: grid + vectors)
+    expected = capture_send(draw)["payload"]["data"][0]
+    for coordinate in ("x", "y"):
+        np.testing.assert_equal(actual[coordinate], expected[coordinate])
+    # The masked shaft must not grow from the grid to the hidden displacement.
+    assert actual[axis][3] == actual[axis][4] == 20
+    assert actual[axis][1] == 11
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("arrowheads", [False, True])
+def test_masked_quiver_preserves_visible_mixed_integer_cancellation(
+    capture_send, axis, arrowheads
+):
+    grid = np.array([[2**63 + 5, 100]], dtype=">u8")
+    vectors = np.ma.array(
+        np.array([[-(2**63), 20]], dtype="<i8"), mask=[[False, True]]
+    )
+    zero = np.zeros((1, 2), dtype=np.int64)
+    x, y = (vectors, zero) if axis == "x" else (zero, vectors)
+    grid_x, grid_y = (grid, zero) if axis == "x" else (zero, grid)
+    sent = capture_send(
+        lambda client: client.quiver(
+            x, y, gridX=grid_x, gridY=grid_y, opts={"arrowheads": arrowheads}
+        )
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace[axis][1] == 5.0
+    assert trace[axis][3] == trace[axis][4] == 100
+
+
+@pytest.mark.parametrize("masked_operand", ["grid", "vectors", "both"])
+def test_masked_scalar_tips_keep_mask_and_backing_value(masked_operand):
+    grid, vectors = np.array(10), np.array(2)
+    if masked_operand in ("grid", "both"):
+        grid = np.ma.array(grid, mask=True)
+    if masked_operand in ("vectors", "both"):
+        vectors = np.ma.array(vectors, mask=True)
+    expected = grid + vectors
+    actual = visdom._quiver_tips(grid, vectors)
+    assert np.ma.isMaskedArray(actual)
+    assert actual.shape == ()
+    assert actual.mask
+    np.testing.assert_array_equal(actual.data, np.ma.getdata(expected))
