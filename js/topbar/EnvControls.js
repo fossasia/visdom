@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Download,
   Eraser,
   Eye,
   File,
@@ -22,6 +23,8 @@ import TreeSelect, { SHOW_CHILD } from 'rc-tree-select';
 import React, { useContext, useState } from 'react';
 
 import ApiContext from '../api/ApiContext';
+import serverPath from '../api/serverPath';
+import { showToast } from '../toasts/toastEvents';
 
 const isGroupNode = (nodeProps) =>
   typeof nodeProps.eventKey === 'string' &&
@@ -105,6 +108,45 @@ function EnvControls(props) {
   const validEnvIDs = envIDs.filter((env) => slist.indexOf(env) !== -1);
   const currentIdx = envIDs.length > 0 ? slist.indexOf(envIDs[0]) : -1;
   const hasSingleSelectedEnv = envIDs.length === 1 && currentIdx !== -1;
+  const onDownloadEnv = async () => {
+    const eid = envIDs[0];
+    const url = `${serverPath()}download_env?eid=${encodeURIComponent(eid)}`;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        let message = `Download failed (${res.status}).`;
+        try {
+          const payload = await res.json();
+          if (payload && payload.error) {
+            message = payload.error;
+          }
+        } catch (_err) {
+          // Non-JSON error body; keep status fallback.
+        }
+        showToast(message, res.status === 413 ? 'warning' : 'error', {
+          duration: 4000,
+        });
+        return;
+      }
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="([^"]+)"/);
+      const safeEid = eid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 200);
+      const filename = match ? match[1] : `visdom-${safeEid}.json`;
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(objectUrl);
+    } catch (err) {
+      showToast(`Download failed: ${err.message}`, 'error', {
+        duration: 4000,
+      });
+    }
+  };
   const onPrevEnv = () => {
     if (hasSingleSelectedEnv && currentIdx > 0) {
       onEnvSelect([slist[currentIdx - 1]]);
@@ -211,6 +253,16 @@ function EnvControls(props) {
           onClick={sendSaveAll}
         >
           <Save size={14} />
+        </button>
+        <button
+          type="button"
+          title="Download Environment JSON"
+          aria-label="Download Environment JSON"
+          className="btn btn-default btn-sm"
+          disabled={!connected || !hasSingleSelectedEnv}
+          onClick={onDownloadEnv}
+        >
+          <Download size={14} />
         </button>
         <button
           title="Manage Environments"
