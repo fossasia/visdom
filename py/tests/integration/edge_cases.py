@@ -18,6 +18,7 @@ markup-bearing content, and the pages that render straight from state.
 import logging
 import os
 import unittest
+import urllib.parse
 
 import pytest
 
@@ -213,6 +214,36 @@ class TestRenderedPages(VisdomHTTPTestCase):
     def test_compare_page_escapes_environment_ids(self):
         """Compare page sanitizes environment IDs containing surrounding whitespace."""
         self.assertEqual(self.fetch("/compare/%20main%20+main").code, 200)
+
+    def test_env_page_missing_ascii_returns_404(self):
+        resp = self.fetch("/env/missing_env")
+        self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, "Environment 'missing_env' not found")
+
+    def test_env_page_missing_non_ascii_returns_404(self):
+        for eid in ("测试", "🚀", "éàü"):
+            resp = self.fetch(f"/env/{urllib.parse.quote(eid)}")
+            self.assertEqual(resp.code, 404)
+            resp.reason.encode("ascii")
+
+    def test_compare_page_missing_ascii_returns_404(self):
+        resp = self.fetch("/compare/main+missing_env")
+        self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, "Environment 'missing_env' not found")
+
+    def test_compare_page_missing_non_ascii_returns_404(self):
+        for eid in ("测试", "🚀", "éàü"):
+            quoted = urllib.parse.quote(eid)
+            for path in (f"/compare/main+{quoted}", f"/compare/{quoted}+main"):
+                resp = self.fetch(path)
+                self.assertEqual(resp.code, 404)
+                resp.reason.encode("ascii")
+
+    def test_existing_non_ascii_env_pages_render(self):
+        self.create_text_window(eid="测试", content="ok")
+        quoted = urllib.parse.quote("测试")
+        self.assertEqual(self.fetch(f"/env/{quoted}").code, 200)
+        self.assertEqual(self.fetch(f"/compare/main+{quoted}").code, 200)
 
 
 class TestCompareEndpoint(VisdomHTTPTestCase):
