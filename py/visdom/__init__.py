@@ -1540,22 +1540,15 @@ def _parse_proxy_url(proxy_url):
         parsed = urlparse(candidate)
         host = parsed.hostname
         port = parsed.port
-    except ValueError as exc:
-        raise ValueError(
-            "Invalid HTTP proxy URL in proxies['http']: {}".format(exc)
-        ) from exc
+    except ValueError:
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']") from None
     if not host:
         raise ValueError("Invalid HTTP proxy URL in proxies['http']: missing host")
     auth = None
     if parsed.username is not None or parsed.password is not None:
         auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
     scheme = parsed.scheme.lower()
-    if not has_scheme or scheme == "http":
-        proxy_type = None
-    elif scheme in _SOCKS_PROXY_SCHEMES:
-        proxy_type = scheme
-    else:
-        proxy_type = scheme
+    proxy_type = None if (not has_scheme or scheme == "http") else scheme
     return host, port, auth, proxy_type
 
 
@@ -1950,8 +1943,8 @@ class Visdom(object):
                 }
                 if getattr(self, "http_proxy_auth", None) is not None:
                     connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
-                if proxy_type is not None:
-                    connect_kwargs["proxy_type"] = proxy_type
+                if self.http_proxy_host:
+                    connect_kwargs["proxy_type"] = proxy_type or "http"
                 if ws_scheme == "wss":
                     if isinstance(self.ssl_verify, str):
                         connect_kwargs["sslopt"] = {

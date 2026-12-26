@@ -7,10 +7,12 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import traceback
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from websocket._http import proxy_info
 
 import visdom
 from visdom import Visdom
@@ -384,8 +386,49 @@ def test_websocket_runner_defaults_port_for_portless_proxy(tmp_path):
     ws.run_forever.assert_called_once_with(
         http_proxy_host="proxy.example",
         http_proxy_port=80,
+        proxy_type="http",
         ping_timeout=100.0,
     )
+    info = proxy_info(**ws.run_forever.call_args.kwargs)
+    assert info.proxy_host == "proxy.example"
+    assert info.proxy_port == 80
+    assert info.proxy_protocol == "http"
+
+
+def test_websocket_runner_passes_http_proxy_type_to_websocket_client(tmp_path):
+    client = Visdom(
+        proxies={"http": "http://user:pass@proxy.example:8080"},
+        offline=True,
+        log_to_filename=str(tmp_path / "vis.log"),
+    )
+    client.use_socket = True
+    ws = mock.Mock()
+    ws.run_forever.side_effect = lambda **kwargs: setattr(client, "use_socket", False)
+
+    with (
+        mock.patch.object(
+            Visdom,
+            "session",
+            new_callable=mock.PropertyMock,
+            return_value=SimpleNamespace(cookies={}),
+        ),
+        mock.patch.object(visdom.websocket, "WebSocketApp", return_value=ws),
+        mock.patch.object(visdom.time, "sleep"),
+    ):
+        client._run_websocket()
+
+    ws.run_forever.assert_called_once_with(
+        http_proxy_host="proxy.example",
+        http_proxy_port=8080,
+        http_proxy_auth=("user", "pass"),
+        proxy_type="http",
+        ping_timeout=100.0,
+    )
+    info = proxy_info(**ws.run_forever.call_args.kwargs)
+    assert info.proxy_host == "proxy.example"
+    assert info.proxy_port == 8080
+    assert info.auth == ("user", "pass")
+    assert info.proxy_protocol == "http"
 
 
 def test_websocket_runner_rejects_https_proxy_scheme(tmp_path):
@@ -424,6 +467,9 @@ def test_websocket_runner_rejects_https_proxy_scheme(tmp_path):
     [
         "http://127.0.0.1:notaport",
         "http://user:supersecret@127.0.0.1:notaport",
+        "http://user:Secr3t#x@host:3128",
+        "http://user:Secr3t?x@host:3128",
+        "http://user:Secr3t/x@host:3128",
         "http://127.0.0.1:99999",
         "http://[::1",
         "http://",
@@ -437,4 +483,10 @@ def test_init_rejects_invalid_proxy_url_with_context(tmp_path, bad_proxy):
             offline=True,
             log_to_filename=str(tmp_path / "vis.log"),
         )
-    assert "supersecret" not in str(exc_info.value)
+    exc = exc_info.value
+    assert exc.__cause__ is None
+    assert exc.__context__ is None or exc.__suppress_context__ is True
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    for secret in ("supersecret", "Secr3t"):
+        assert secret not in str(exc)
+        assert secret not in formatted
