@@ -606,6 +606,34 @@ class TestRestoreRunRejectsBadInput(RestoreRunCase):
         self.assertEqual(resp.code, 422)
         self.assertNotIn("untouched", self._app.state)
 
+    def test_a_later_label_given_twice_is_rejected_before_dispatch(self):
+        """Checked up front, so the first call doesn't leave a partial restore."""
+        scatter = {"type": "scatter", "x": [1], "y": [1]}
+        rel_path = self.write_run(
+            "run_twice_labelled",
+            [
+                {
+                    "endpoint": "events",
+                    "msg": {"win": "w1", "data": [scatter], "layout": {}, "opts": {}},
+                },
+                {
+                    "endpoint": "update",
+                    "msg": {
+                        "win": "w1",
+                        "data": [scatter, scatter],
+                        "append": True,
+                        "opts": {},
+                        "trace_labels": [1, "1"],
+                    },
+                },
+            ],
+        )
+
+        resp = self.post_json("/restore_run", {"path": rel_path, "eid": "untouched"})
+
+        self.assertEqual(resp.code, 422)
+        self.assertNotIn("untouched", self._app.state)
+
     def test_a_later_non_object_opts_create_is_rejected_before_dispatch(self):
         """Checked up front, so the first call doesn't leave a partial restore."""
         rel_path = self.write_run(
