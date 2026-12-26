@@ -227,6 +227,39 @@ class TestAsyncVisdomBackchannel(AsyncClientTestCase):
         assert client.socket_alive is True
         assert seen[0]["event_type"] == "Click"
 
+    async def assert_scoped_callback_with_normalized_env(self, use_polling):
+        client = await self.connect(
+            use_incoming_socket=not use_polling, use_polling=use_polling
+        )
+        await client.text("hello", win="w1", env=" run/fold ")
+        await wait_for(lambda: self._app.sources)
+        assert len(self._app.sources) == 1
+        source = next(iter(self._app.sources.values()))
+        assert source.polling is use_polling
+        assert "w1" in self.panes("run_fold")
+        scoped = []
+        global_events = []
+        client.register_event_handler(scoped.append, "w1", env=" run/fold ")
+        client.register_event_handler(global_events.append, "w1")
+        message = {"target": "w1", "eid": "run_fold", "event_type": "Click"}
+
+        await self.push(message)
+        await wait_for(lambda: len(global_events) == 1)
+        assert scoped == [message]
+
+        client.clear_event_handlers("w1", env="run_fold")
+        await self.push(message)
+        await wait_for(lambda: len(global_events) == 2)
+        assert scoped == [message]
+
+    @gen_test
+    async def test_scoped_callback_normalizes_env_over_websocket(self):
+        await self.assert_scoped_callback_with_normalized_env(use_polling=False)
+
+    @gen_test
+    async def test_scoped_callback_normalizes_env_over_polling(self):
+        await self.assert_scoped_callback_with_normalized_env(use_polling=True)
+
     @gen_test
     async def test_shutdown_drops_the_connection_server_side(self):
         client = await self.connect(use_incoming_socket=True)
