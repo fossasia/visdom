@@ -348,6 +348,35 @@ def test_axisformat3d_applies_a_lone_tick_step():
     assert axis["nticks"] is None
 
 
+@pytest.mark.parametrize("show", [True, False])
+def test_axisformat3d_carries_tick_visibility(show):
+    """``opts.xtick`` reaches a 3d axis as ``showticklabels``, as in 2d.
+
+    The option was part of the gate, so it built an axis, but the axis it
+    built had no field for it and the ticks stayed visible either way.
+    """
+    for xyz in "xyz":
+        axis = _axisformat3d(xyz, {xyz + "tick": show})
+        assert axis["showticklabels"] is show
+
+
+@pytest.mark.parametrize(
+    "plot",
+    [
+        lambda v, opts: v.scatter(np.random.rand(4, 3), opts=opts),
+        lambda v, opts: v.surf(np.random.rand(3, 3), opts=opts),
+        lambda v, opts: v.mesh(np.random.rand(4, 3), opts=opts),
+    ],
+    ids=["scatter3d", "surf", "mesh3d"],
+)
+def test_3d_plots_hide_tick_labels_on_request(capture_send, plot):
+    opts = {"xtick": False, "ytick": False, "ztick": False}
+    sent = capture_send(lambda v: plot(v, opts))
+    scene = sent["payload"]["layout"]["scene"]
+    for axis in ("xaxis", "yaxis", "zaxis"):
+        assert scene[axis]["showticklabels"] is False
+
+
 def test_opts2layout_builds_flat_axes_in_2d():
     """A 2d plot carries xaxis and yaxis at the top level."""
     layout = _opts2layout({"xlabel": "e", "ylabel": "l"})
@@ -643,7 +672,13 @@ def test_line_color_check_returns_hex_strings():
         "#0000ff",
     ]
 
-
+def test_line_color_check_accepts_integer_valued_floats():
+    """Integer-valued floats are converted with np.uint8, like the marker colours."""
+    assert _lineColorCheck(np.array([[255.0, 0.0, 0.0]]), 1) == ["#ff0000"]
+    assert _lineColorCheck(np.array([[0.0, 128.0, 255.0], [1.0, 2.0, 3.0]]), 2) == [
+        "#0080ff",
+        "#010203",
+    ]
 @requires_assertions
 @pytest.mark.parametrize(
     "lc, K, message",
@@ -653,6 +688,10 @@ def test_line_color_check_returns_hex_strings():
         (np.array([[-1, 0, 0]]), 1, "line colors have to be >= 0"),
         (np.array([[256, 0, 0]]), 1, "line colors have to be <= 255"),
         (np.array([[0.5, 0.0, 0.0]]), 1, "line colors are assumed to be ints"),
+        (np.array([255, 0, 0]), 3, "lc should be a 2-D Kx3 ndarray"),
+        (np.array([[255, 0]]), 1, "lc should be a 2-D Kx3 ndarray"),
+        (np.array([[255, 0, 0, 0]]), 1, "lc should be a 2-D Kx3 ndarray"),
+        (np.zeros((1, 3, 1)), 1, "lc should be a 2-D Kx3 ndarray"),
     ],
 )
 def test_line_color_check_rejects_bad_input(lc, K, message):

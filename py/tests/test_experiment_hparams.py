@@ -253,6 +253,138 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
         )
 
 
+class TestHparamsEndpointValidation(tornado.testing.AsyncHTTPTestCase):
+    """POST /experiments/hparams answers 400 for a body it cannot read.
+
+    The body used to be decoded with a bare ``json_decode`` and its ``eid``,
+    ``win`` and ``opts`` used as given, so a body that was not JSON, was not an
+    object, or carried one of those under the wrong type escaped as the
+    exception it raised and a 500. These tests hold every one of those shapes
+    to a 400 naming the field, and to the guarantee that comes with it: a
+    refused request registers no pane and brings no env into being.
+    """
+
+    def setUp(self):
+        self._tmp_dir = tempfile.mkdtemp(prefix="visdom_exp_hparams_valid_")
+        super().setUp()
+        seed_experiments(ExperimentStore(self._app.storage))
+
+    def tearDown(self):
+        super().tearDown()
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    def get_app(self):
+        self._app = Application(port=self.get_http_port(), env_path=self._tmp_dir)
+        return self._app
+
+    def hparams_raw(self, body):
+        """POST a body exactly as given, so a test can send JSON that is not."""
+        return self.fetch(
+            "/experiments/hparams",
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def hparams(self, body):
+        return self.hparams_raw(json.dumps(body))
+
+    def test_a_body_that_is_not_json_is_400(self):
+        resp = self.hparams_raw("{not json")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_body_that_is_not_an_object_is_400(self):
+        resp = self.hparams_raw("[1, 2, 3]")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be an object", resp.reason)
+
+    def test_a_blank_body_names_no_selection_so_it_is_400(self):
+        """Decoded as an empty object, a blank body is a missing selection."""
+        for body in (b"", b"   "):
+            resp = self.hparams_raw(body)
+            self.assertEqual(resp.code, 400)
+            self.assertIn("a query, env_ids, or both is required", resp.reason)
+
+    def test_a_non_string_eid_is_400(self):
+        for eid in (5, ["main"], True):
+            resp = self.hparams({"query": "lr < 0.01", "eid": eid})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'eid' must be a string", resp.reason)
+        # the app brings a materialized ``main`` into being on its own; a
+        # refused request brings nothing else in, and no pane into it.
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_a_win_that_is_not_a_non_empty_string_is_400(self):
+        for win in (["hp1"], {}, "", True):
+            resp = self.hparams({"query": "lr < 0.01", "win": win})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'win' must be a non-empty string or a number", resp.reason)
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_a_number_names_a_window_as_it_always_has(self):
+        """``window()`` files a pane under ``str(win)``, and the client takes
+        ``win`` here as it does for the plotting methods, where a number has
+        always been accepted and stringified -- ``42`` registers ``"42"``."""
+        resp = self.hparams({"query": "lr < 0.01", "win": 42})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.body.decode(), "42")
+        self.assertIn("42", self._app.state["main"]["jsons"])
+
+    def test_data_that_is_not_an_object_is_400(self):
+        """Neither hparams route reads ``data`` -- the pane's content is built
+        from the selection -- but a body that sends one that is not an object
+        still names the field rather than passing quietly. A ``null`` is
+        supplied, not omitted, so it is refused like the rest."""
+        for data in (5, "junk", [], None):
+            resp = self.hparams({"query": "lr < 0.01", "data": data})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'data' must be an object", resp.reason)
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_a_body_nested_past_the_recursion_limit_is_400(self):
+        """Unterminated, so the parse fails on every Python: where the
+        recursion limit ends it early the failure is the depth, and where
+        it does not, there is no closing bracket to find. Either way it is
+        the decoder that refuses the body -- as unreadable as one that is
+        not JSON at all, where the ``RecursionError`` it raises used to
+        escape the shared decoder and reach the client as a 500."""
+        resp = self.hparams_raw("[" * 100_000)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_deep_balanced_body_is_still_never_a_500(self):
+        """A balanced body this deep decodes on Pythons whose parser reads
+        past it, and the object rule then refuses the array -- on the
+        others the decoder refuses the depth first. Which of the two rules
+        fires depends on the Python, so only the code is asserted here. The
+        object rule itself is asserted separately, on a body every Python
+        decodes, by ``test_a_body_that_is_not_an_object_is_400`` above."""
+        resp = self.hparams_raw("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(resp.code, 400)
+
+    def test_opts_that_are_not_an_object_are_400(self):
+        for opts in (5, "sweep", ["lr"]):
+            resp = self.hparams({"query": "lr < 0.01", "opts": opts})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'opts' must be an object", resp.reason)
+        self.assertEqual(set(self._app.state), {"main"})
+        self.assertEqual(self._app.state["main"]["jsons"], {})
+
+    def test_the_requests_the_client_sends_still_answer(self):
+        """A named win with pane options still creates the titled pane."""
+        resp = self.hparams(
+            {"query": "lr < 0.01", "win": "hp9", "opts": {"title": "Sweep"}}
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.body.decode(), "hp9")
+        window = self._app.state["main"]["jsons"]["hp9"]
+        self.assertEqual(window["title"], "Sweep")
+
+
 if __name__ == "__main__":
     unittest.main()
 
