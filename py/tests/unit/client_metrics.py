@@ -28,7 +28,6 @@ Two conventions worth knowing before editing this file:
 import datetime
 import warnings
 from decimal import Decimal
-from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -344,16 +343,28 @@ def test_trapz_area_returns_a_plain_float():
     assert type(_trapz_area(np.array([0.0, 1.0]), np.array([0.0, 1.0]))) is float
 
 
-def test_trapz_area_falls_back_when_numpy_has_no_trapezoid():
-    """numpy < 2.0 has only np.trapz, and np.trapezoid is what 2.0 renamed it to.
+@pytest.mark.parametrize("dtype", [np.float64, np.float16, np.bool_])
+@pytest.mark.parametrize("missing_trapezoid", [True, False], ids=["missing", "none"])
+def test_trapz_area_falls_back_when_numpy_has_no_trapezoid(
+    monkeypatch, dtype, missing_trapezoid
+):
+    """Exercise the real helper with either form of the legacy NumPy API."""
 
-    np.trapz was removed outright in numpy 2.0, so on the version this suite
-    runs against the fallback branch is unreachable without standing both
-    attributes up by hand.
-    """
-    with patch.object(np, "trapezoid", None):
-        with patch.object(np, "trapz", lambda y, x: 42.0, create=True):
-            assert _trapz_area(np.array([0.0, 1.0]), np.array([0.0, 1.0])) == 42.0
+    def trapz(y, x):
+        assert y.dtype == x.dtype == np.dtype(np.float64)
+        return 42.0
+
+    if missing_trapezoid:
+        monkeypatch.delattr(np, "trapezoid", raising=False)
+    else:
+        monkeypatch.setattr(np, "trapezoid", None, raising=False)
+    monkeypatch.setattr(np, "trapz", trapz, raising=False)
+    assert (
+        _trapz_area(
+            np.array([0.0, 1.0], dtype=dtype), np.array([0.0, 1.0], dtype=dtype)
+        )
+        == 42.0
+    )
 
 
 @pytest.mark.parametrize(
@@ -574,6 +585,20 @@ def test_roc_curve_respects_supplied_opts(capture_send):
     assert opts["title"] == "mine"
     assert opts["xlabel"] == "x"
     assert sent["payload"]["data"][0]["name"] == "a"
+
+
+def test_roc_curve_unusable_legend_falls_back_with_warning(capture_send):
+    """An unusable legend (non-list or too short) emits a warning and falls back to default."""
+    with pytest.warns(UserWarning, match="at least 2 elements"):
+        sent = capture_send(
+            lambda v: v.roc_curve(
+                y_true=[0, 1],
+                y_score=[0.2, 0.8],
+                opts={"legend": "ROC"},
+            )
+        )
+    opts = sent["payload"]["opts"]
+    assert opts["legend"] == ["ROC", "Chance"]
 
 
 @pytest.mark.parametrize(
