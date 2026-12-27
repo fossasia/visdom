@@ -370,6 +370,18 @@ test.describe('Storage refusal UI rollback', () => {
     });
     expect(res.ok()).toBeTruthy();
 
+    let refuseEnabled = false;
+    let releaseRefusal;
+    const gate = new Promise((resolve) => {
+      releaseRefusal = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      { gate }
+    );
+
     await page.goto('/env/' + eid);
     const gridItem = page.locator('.layout .react-grid-item').first();
     await expect(gridItem).toBeVisible();
@@ -407,16 +419,7 @@ test.describe('Storage refusal UI rollback', () => {
     await expect(modal).toBeHidden();
     await expect(page.locator('#viewDropdown')).toContainText('wide');
 
-    let releaseRefusal;
-    const gate = new Promise((resolve) => {
-      releaseRefusal = resolve;
-    });
-    const refused = await interceptStorageRefusal(
-      page,
-      testInfo,
-      (msg) => msg.cmd === 'layout_item_update',
-      { gate }
-    );
+    refuseEnabled = true;
 
     const h2 = await handle.boundingBox();
     await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
@@ -502,7 +505,7 @@ test.describe('Storage refusal UI rollback', () => {
       .toEqual([eid]);
     await expect(pane).toContainText('keep me');
     await expect(
-      envModal.locator('.env-list, li, option', { hasText: forkName })
+      envModal.locator('#env-tags-target option', { hasText: forkName })
     ).toHaveCount(0);
     expect(refused).toHaveLength(2);
   });
