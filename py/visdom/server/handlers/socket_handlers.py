@@ -267,10 +267,10 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     # was being read; there is nothing left to copy.
                     return
                 is_new_env = msg["eid"] not in self.state
-                self.state[msg["eid"]] = retarget_experiment(
-                    snapshot_env(source), msg["eid"]
-                )
-                self.state[msg["eid"]]["reload"] = msg["data"]
+                new_env = retarget_experiment(snapshot_env(source), msg["eid"])
+                new_env["reload"] = msg["data"]
+                self.state[msg["eid"]] = new_env
+                prev_self_eid = self.eid
                 self.eid = msg["eid"]
                 saved = False
                 try:
@@ -279,11 +279,18 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 except OSError as e:
                     logging.error(f"failed to save environment {self.eid}: {e}")
                     saved = False
-                if saved and is_new_env and msg["eid"] in self.state:
-                    # The browser that forked adds the env to its own list;
-                    # every other one only learns of it from this. Sent once
-                    # the copy is saved, in the order /fork_env uses.
-                    broadcast_envs(self)
+                if saved:
+                    if is_new_env and msg["eid"] in self.state:
+                        # The browser that forked adds the env to its own list;
+                        # every other one only learns of it from this. Sent once
+                        # the copy is saved, in the order /fork_env uses.
+                        broadcast_envs(self)
+                elif is_new_env and self.state.get(msg["eid"]) is new_env:
+                    # Undo the failed new entry if nothing else replaced it, so
+                    # retrying the same fork still announces once it saves.
+                    self.state.pop(msg["eid"], None)
+                    if self.eid == msg["eid"]:
+                        self.eid = prev_self_eid
 
         elif cmd == "save_all":
             fire_and_forget_save_all(self)

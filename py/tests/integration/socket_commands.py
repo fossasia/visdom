@@ -395,6 +395,28 @@ def test_save_failure_does_not_announce(env):
     for sub in (forker, other):
         assert commands(sub).count("env_update") == heard[sub]
     assert not env.storage.env_exists("copy")
+    assert "copy" not in env.state
+
+
+def test_save_retry_after_failure_announces_once(env):
+    """Retrying a failed socket fork announces the environment once it saves."""
+    forker = open_sub(env)
+    other = open_sub(env)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    with mock.patch.object(env.storage, "save_env", side_effect=OSError("disk full")):
+        send(forker, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub]
+    assert not env.storage.env_exists("copy")
+
+    send(forker, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    assert env.storage.env_exists("copy")
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub] + 1
+        assert last(sub, "env_update")["data"] == ["main", "expt", "copy"]
 
 
 def test_save_declined_by_storage_does_not_announce(env):
