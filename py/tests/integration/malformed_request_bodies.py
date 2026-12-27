@@ -237,11 +237,30 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
             "/update",
             {
                 "win": win,
-                "data": {"update_type": "RegionSelected", "selected": [0]},
+                "data": {"update_type": "RegionSelected", "points": [[0, 1]]},
             },
         )
 
         self.assertEqual(resp.code, 200)
+
+    def test_malformed_embeddings_selection_is_a_bad_request(self):
+        win = self.create_window(
+            [{"type": "embeddings", "content": {"data": [[1, 2]], "labels": []}}],
+            win="emb_bad",
+        )
+
+        for payload in (
+            {},
+            {"update_type": "EntitySelected"},
+            {"update_type": "RegionSelected", "selected": [0]},
+        ):
+            resp = self.post_json("/update", {"win": win, "data": payload})
+
+            self.assertEqual(resp.code, 400, payload)
+
+        pane = self.panes()[win]
+        self.assertEqual(pane["content"]["data"], [[1, 2]])
+        self.assertEqual(pane["old_content"], [])
 
     def test_non_string_eid_is_a_bad_request(self):
         for eid in (123, ["main"]):

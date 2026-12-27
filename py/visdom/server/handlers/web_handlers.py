@@ -463,9 +463,17 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="embeddings update data must be an object"
             )
+        if "update_type" not in data:
+            raise tornado.web.HTTPError(
+                400, reason="embeddings update data must include update_type"
+            )
         update_type = data["update_type"]
-        content_id = get_rand_id()
         if update_type == "EntitySelected":
+            if "selected" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="EntitySelected update must include selected"
+                )
+            content_id = get_rand_id()
             selected = data["selected"]
             p["content"]["selected"] = selected
             p["contentID"] = content_id
@@ -478,6 +486,11 @@ class UpdateHandler(BaseHandler):
                 {"op": "replace", "path": "/version", "value": version},
             ]
         if update_type == "RegionSelected":
+            if "points" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="RegionSelected update must include points"
+                )
+            content_id = get_rand_id()
             old_data = p["content"]["data"]
             new_data = data["points"]
             p["old_content"].append(old_data)
