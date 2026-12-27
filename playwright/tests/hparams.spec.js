@@ -72,4 +72,77 @@ test.describe('HParams Pane', () => {
     await page.getByLabel('Search runs').fill('adam');
     await expect(shown).toHaveText('showing 2 of 5 runs');
   });
+  test('groups metric histories by parameter at exact logged steps', async ({
+    page,
+    request,
+  }) => {
+    const histories = [
+      [
+        [1, 2],
+        [2, 4],
+        [4, 8],
+      ],
+      [[1, 4]],
+      [
+        [1, 6],
+        [2, 8],
+        [4, 16],
+      ],
+      [
+        [1, 10],
+        [3, 6],
+      ],
+      [[undefined, 99]],
+    ];
+    for (const [i, history] of histories.entries()) {
+      for (const [step, value] of history) {
+        const response = await request.post('/experiments/log', {
+          data: {
+            eid: envs[i],
+            action: 'metrics',
+            step,
+            metrics: { loss: value },
+          },
+        });
+        expect(response.ok()).toBeTruthy();
+      }
+    }
+
+    // Select the complete fixture only after all metric logs are written.
+    await page.reload();
+    await expect(page.locator('.content-hparams')).toBeVisible();
+    await page.getByLabel('Select all runs').check();
+    await page.getByRole('tab', { name: 'Metrics' }).click();
+    const chart = page.locator('.hparams-metrics-plot');
+    const groupBy = page.getByLabel('Group metrics by parameter');
+    const traces = () =>
+      chart.evaluate((el) =>
+        (el.data || []).map((trace) => ({
+          x: Array.from(trace.x),
+          y: Array.from(trace.y),
+          count: trace.customdata ? Array.from(trace.customdata) : [],
+          fill: trace.fill || '',
+        }))
+      );
+
+    await expect(groupBy).toHaveValue('');
+    await expect.poll(async () => (await traces()).length).toBe(5);
+    await groupBy.selectOption('layers');
+
+    await expect.poll(async () => (await traces()).length).toBe(6);
+    expect(await traces()).toEqual([
+      { x: [1, 2, 4], y: [3, 5, 10], count: [], fill: '' },
+      { x: [1, 2, 4], y: [5, 7, 14], count: [], fill: 'tonexty' },
+      { x: [1, 2, 4], y: [4, 6, 12], count: [3, 2, 2], fill: '' },
+      { x: [1, 3], y: [10, 6], count: [], fill: '' },
+      { x: [1, 3], y: [10, 6], count: [], fill: 'tonexty' },
+      { x: [1, 3], y: [10, 6], count: [1, 1], fill: '' },
+    ]);
+    await expect(page.locator('.hparams-plot-note')).toContainText(
+      '1 without parameter or logged steps'
+    );
+
+    await groupBy.selectOption('');
+    await expect.poll(async () => (await traces()).length).toBe(5);
+  });
 });

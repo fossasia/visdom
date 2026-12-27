@@ -621,6 +621,69 @@ export function selectMetricSeries(runs, metricKey, colorIndex) {
   return { plotted, missing };
 }
 
+// Linear quantiles of the sorted observations at a single logged step.
+function metricQuantile(sorted, q) {
+  const position = (sorted.length - 1) * q;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  const weight = position - lower;
+  return sorted[lower] * (1 - weight) + sorted[upper] * weight;
+}
+
+export function buildGroupedMetricSeries(plotted, records, paramKey) {
+  const recordsById = new Map(records.map((record) => [record.env_id, record]));
+  const byValue = new Map();
+  let excluded = 0;
+
+  plotted.forEach((run) => {
+    const record = recordsById.get(run.env_id);
+    const value = record && record.params && record.params[paramKey];
+    // Observation indices are not logged steps; don't align them as steps.
+    if (run.usesIndex || isMissing(value)) {
+      excluded += 1;
+      return;
+    }
+
+    const key = valueKey(value);
+    if (!byValue.has(key)) {
+      byValue.set(key, {
+        key,
+        label: paramKey + '=' + valueKey(value),
+        colorIndex: run.colorIndex,
+        byStep: new Map(),
+      });
+    }
+    const group = byValue.get(key);
+    run.x.forEach((step, i) => {
+      const observation = run.y[i];
+      if (!isNumeric(step) || !isNumeric(observation)) return;
+      if (!group.byStep.has(step)) group.byStep.set(step, []);
+      group.byStep.get(step).push(observation);
+    });
+  });
+
+  const groups = Array.from(byValue.values()).map((group) => {
+    const { byStep, ...info } = group;
+    const x = Array.from(byStep.keys()).sort((a, b) => a - b);
+    const median = [];
+    const lower = [];
+    const upper = [];
+    const count = [];
+
+    x.forEach((step) => {
+      const values = byStep.get(step).sort((a, b) => a - b);
+      median.push(metricQuantile(values, 0.5));
+      lower.push(metricQuantile(values, 0.25));
+      upper.push(metricQuantile(values, 0.75));
+      count.push(values.length);
+    });
+
+    return { ...info, x, median, lower, upper, count };
+  });
+
+  return { groups, excluded };
+}
+
 export const StatusBadge = ({ status }) =>
   status ? (
     <span className={'hparams-run-status hparams-status-' + status}>
