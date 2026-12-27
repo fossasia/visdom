@@ -329,6 +329,35 @@ def test_pie_preserves_existing_masked_values(capture_send):
     assert trace(sent)["values"] == [1.0, None]
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
+@pytest.mark.parametrize("values", [[np.inf], [np.inf, np.nan, -np.inf]])
+def test_pie_accepts_all_masked_values(capture_send, dtype, values):
+    weights = np.ma.array(values, dtype=dtype, mask=True)
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [None] * len(values)
+
+
+def test_pie_ignores_masked_nonnumeric_object(capture_send):
+    weights = np.ma.array([1, "hidden"], dtype=object, mask=[False, True])
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [1, None]
+
+
+@pytest.mark.parametrize(
+    "invalid, message",
+    [
+        (-1, "X cannot contain negative values"),
+        (np.nan, "X cannot contain negative values"),
+        (-np.inf, "X cannot contain negative values"),
+        (np.inf, "X must contain finite values"),
+    ],
+)
+def test_pie_rejects_invalid_unmasked_values(offline_client, invalid, message):
+    weights = np.ma.array([np.inf, invalid], mask=[True, False])
+    with pytest.raises(AssertionError, match=message):
+        offline_client.pie(weights)
+
+
 def test_pie_sends_validated_slice_snapshot(capture_send):
     weights = np.array([1.0, 2.0])
     assert_opts = visdom._assert_opts
@@ -379,6 +408,7 @@ with patch.object(Visdom, '_handle_post', return_value=True) as post:
     valid_cases = [
         (np.array([0, 1.5], dtype=object), [0, 1.5]),
         (np.ma.array([1.0, np.inf], mask=[False, True]), [1.0, None]),
+        (np.ma.array([np.inf, np.nan, -np.inf], mask=True), [None, None, None]),
     ]
     for weights, expected in valid_cases:
         post.reset_mock()
