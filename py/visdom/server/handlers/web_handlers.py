@@ -682,12 +682,10 @@ class UpdateHandler(BaseHandler):
         if not delete and new_data:
             selected = UpdateHandler.resolve_trace_idxs(pdata, name)
             if (
-                (pdata and all(t.get("type") == "heatmap" for t in pdata))
-                or (
-                    selected
-                    and all(pdata[i].get("type") == "heatmap" for i in selected)
-                )
-            ) and any(t.get("type") != "heatmap" for t in new_data):
+                selected
+                and all(pdata[i].get("type") == "heatmap" for i in selected)
+                and any(t.get("type") != "heatmap" for t in new_data)
+            ):
                 raise tornado.web.HTTPError(
                     400, reason="cannot update a heatmap with non-heatmap data"
                 )

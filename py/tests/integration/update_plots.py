@@ -462,6 +462,39 @@ class TestNamedNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
             self.assertEqual(trace["x"], ["a", "b"])
             self.assertEqual(trace["y"], ["c", "d"])
 
+    def test_named_line_overlay_can_be_added_and_updated(self):
+        import numpy as np
+        from unittest.mock import patch
+        from visdom import Visdom
+
+        win = self.create_nancolor_heatmap()
+        original = self.traces(win)
+        client = Visdom.__new__(Visdom)
+        client.use_preflight_checks = False
+        client.offline = False
+        with patch.object(client, "_send") as send:
+            for x, y in (([1, 2], [3, 4]), ([5], [6])):
+                client.line(
+                    X=np.array(x),
+                    Y=np.array(y),
+                    win=win,
+                    env="main",
+                    update="append",
+                    name="overlay",
+                )
+                self.assertEqual(send.call_args.kwargs["endpoint"], "update")
+                payload = send.call_args.args[0]
+                self.assertEqual(self.post_json("/update", payload).code, 200)
+                self.assertEqual(self.traces(win)[:2], original)
+
+        traces = self.traces(win)
+        self.assertEqual(len(traces), 3)
+        overlay = traces[2]
+        self.assertEqual(overlay["type"], "scatter")
+        self.assertEqual(overlay["name"], "overlay")
+        self.assertEqual(overlay["x"], [1, 2, 5])
+        self.assertEqual(overlay["y"], [3, 4, 6])
+
     def test_named_replace_keeps_both_layer_names(self):
         win = self.create_heatmap()
         self.assertEqual(self.update(win, [], delete=True).code, 200)
