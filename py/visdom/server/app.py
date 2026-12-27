@@ -28,6 +28,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     broadcast_envs,
     delete_env_off_loop,
+    env_is_valid,
     purge_env,
     session_token,
 )
@@ -774,24 +775,17 @@ class Application(tornado.web.Application):
         for eid in self.storage.list_envs():
             if self.eager_data_loading:
                 env_data = self.storage.load_env(eid)
-                if not isinstance(env_data, dict):
-                    env_data = {}
-
-                if "jsons" not in env_data or "reload" not in env_data:
-                    logging.warning(
-                        "Environment '%s' is malformed or missing expected fields.",
-                        eid,
-                    )
-
-                # Copy the whole env rather than picking out jsons/reload, so
-                # keys the server does not read itself (such as the experiment
-                # metadata blob) survive the load and are still there when the
-                # env is saved back. LazyEnvData keeps them for the lazy path.
-                state[eid] = dict(env_data)
-                state[eid].setdefault("jsons", {})
-                state[eid].setdefault("reload", {})
-            else:
-                state[eid] = LazyEnvData(self.storage, eid)
+                if env_is_valid(env_data):
+                    # Copy the whole env rather than picking out jsons/reload,
+                    # so keys the server does not read itself (such as the
+                    # experiment metadata blob) survive the load and are still
+                    # there when the env is saved back. LazyEnvData keeps them
+                    # for the lazy path.
+                    state[eid] = dict(env_data)
+                    continue
+                # A malformed env is left lazy, as on the lazy path: opening it
+                # reports it, and nothing is written over its file.
+            state[eid] = LazyEnvData(self.storage, eid)
 
         if "main" not in state:
             state["main"] = {"jsons": {}, "reload": {}}
