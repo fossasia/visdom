@@ -20,6 +20,7 @@ import jsonpatch
 import logging
 import math
 import os
+import re
 import posixpath
 import uuid
 from collections import OrderedDict
