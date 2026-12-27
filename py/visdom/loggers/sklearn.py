@@ -8,6 +8,7 @@
 import datetime
 import functools
 import html
+import importlib
 import inspect
 import threading
 import time
@@ -29,6 +30,30 @@ _SECTION = (
     "style='font-size:10px;font-weight:bold;text-transform:uppercase;"
     "color:#888;margin:8px 0 4px'"
 )
+
+
+# The model-selection helpers (cross_val_score, cross_validate,
+# cross_val_predict, learning_curve, validation_curve,
+# permutation_test_score) fit a clone of the estimator once per fold
+# through these workers, and GridSearchCV does the same through _search.
+# The workers are wrapped rather than the public helpers because they are
+# looked up when the helper runs (so a helper imported before autolog() is
+# covered too) and they run on the thread that does the fit, where the
+# thread-local depth would otherwise still be 0 under joblib's threading
+# backend. A worker missing from the installed sklearn is skipped.
+_FOLD_FIT_WORKERS = (
+    ("sklearn.model_selection._validation", "_fit_and_score"),
+    ("sklearn.model_selection._validation", "_fit_and_predict"),
+    ("sklearn.model_selection._validation", "_permutation_test_score"),
+    ("sklearn.model_selection._search", "_fit_and_score"),
+)
+
+
+def _with_visdom_depth(task, depth, task_cls):
+    """Record ``depth`` on one of sklearn's Parallel tasks, if it is one."""
+    if isinstance(task, task_cls):
+        task._visdom_depth = depth
+    return task
 
 
 class VisdomSklearnLogger:
@@ -59,6 +84,13 @@ class VisdomSklearnLogger:
     estimator replaces its panes instead of opening new ones. Distinct
     estimator objects always get their own panes.
 
+    The per-fold fits made inside GridSearchCV/RandomizedSearchCV and
+    inside the cross-validation helpers (cross_val_score, cross_validate,
+    cross_val_predict, learning_curve, validation_curve,
+    permutation_test_score) are not logged one by one. Neither are the
+    sub-estimator fits of a meta-estimator such as VotingClassifier, also
+    when joblib's threading backend runs them on other threads.
+
     Usage::
 
         from visdom.loggers import VisdomSklearnLogger
@@ -70,6 +102,11 @@ class VisdomSklearnLogger:
     """
 
     active = None
+    # One wrapper per original function, shared by every module that holds
+    # it (_search imports _fit_and_score from _validation). Two wrappers
+    # with the same qualified name could not both be pickled by reference,
+    # which joblib's multiprocessing backend needs.
+    _depth_wrappers = {}
 
     def __init__(self, viz=None, env=None):
         if viz is None:
@@ -116,6 +153,9 @@ class VisdomSklearnLogger:
             instance._patch(cv_cls, is_cv=True)
         for _name, est_cls in all_estimators():
             instance._patch(est_cls, is_cv=False)
+        for module_name, fn_name in _FOLD_FIT_WORKERS:
+            instance._patch_depth_function(module_name, fn_name)
+        instance._patch_parallel()
 
     @staticmethod
     def _fit_signature(original):
@@ -197,6 +237,93 @@ class VisdomSklearnLogger:
 
         patched_fit._visdom_patched = True
         cls.fit = patched_fit
+
+    def _patch_depth_function(self, module_name, name):
+        """Run ``module_name.name`` one level deeper, so the estimator fits
+        it makes are treated as nested and not logged on their own."""
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            return
+        original = getattr(module, name, None)
+        if original is None or getattr(original, "_visdom_patched", False):
+            return
+
+        patched = self._depth_wrappers.get(original)
+        if patched is None:
+            visdom_cls = self.__class__
+
+            @functools.wraps(original)
+            def patched(*args, **kwargs):
+                logger = visdom_cls.active
+                if logger is None:
+                    return original(*args, **kwargs)
+                logger._depth += 1
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    logger._depth -= 1
+
+            patched._visdom_patched = True
+            self._depth_wrappers[original] = patched
+        setattr(module, name, patched)
+
+    def _patch_parallel(self):
+        """Carry the depth into the tasks of sklearn's Parallel.
+
+        The depth is thread-local, so a task that joblib's threading
+        backend runs on another thread would start at depth 0 and log the
+        fits it makes, such as the sub-estimator fits of a
+        VotingClassifier(n_jobs=2) inside a cross-validation fold. Like
+        sklearn does with its own config, the depth is read on the calling
+        thread when Parallel is called and set again inside each task.
+        Tasks dispatched outside any fit start at 0, so their fits are
+        still logged.
+        """
+        try:
+            from sklearn.utils import parallel as sk_parallel
+        except ImportError:
+            return
+        parallel_cls = getattr(sk_parallel, "Parallel", None)
+        task_cls = getattr(sk_parallel, "_FuncWrapper", None)
+        if parallel_cls is None or task_cls is None:
+            return
+        if getattr(parallel_cls.__call__, "_visdom_patched", False):
+            return
+
+        original_call = parallel_cls.__call__
+        original_task_call = task_cls.__call__
+        visdom_cls = self.__class__
+
+        @functools.wraps(original_call)
+        def patched_call(self_parallel, iterable, *args, **kwargs):
+            logger = visdom_cls.active
+            depth = logger._depth if logger is not None else 0
+            # Tag every task, also with 0, so a task first run inside a fit
+            # does not keep hiding its fits when it is run again later.
+            iterable = (
+                (_with_visdom_depth(task, depth, task_cls), task_args, task_kwargs)
+                for task, task_args, task_kwargs in iterable
+            )
+            return original_call(self_parallel, iterable, *args, **kwargs)
+
+        @functools.wraps(original_task_call)
+        def patched_task_call(self_task, *args, **kwargs):
+            depth = getattr(self_task, "_visdom_depth", 0)
+            logger = visdom_cls.active
+            if not depth or logger is None:
+                return original_task_call(self_task, *args, **kwargs)
+            saved = logger._depth
+            logger._depth = max(saved, depth)
+            try:
+                return original_task_call(self_task, *args, **kwargs)
+            finally:
+                logger._depth = saved
+
+        patched_call._visdom_patched = True
+        patched_task_call._visdom_patched = True
+        parallel_cls.__call__ = patched_call
+        task_cls.__call__ = patched_task_call
 
     def _win(self, est, name):
         """Window id for one of est's panes, stable across refits.

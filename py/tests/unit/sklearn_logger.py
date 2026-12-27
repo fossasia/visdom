@@ -14,23 +14,41 @@ against a mocked viz. ``autolog()`` is deliberately never called here: it
 monkeypatches every real sklearn estimator class for the life of the
 process, which would leak across the rest of the suite. The nested-fit
 depth bookkeeping that ``autolog()`` relies on is instead exercised through
-``_patch`` against small local classes defined per test.
+``_patch`` against small local classes defined per test. The per-fold
+worker wrapping is exercised on the real sklearn modules, and every test
+that wraps them puts the originals back afterwards.
 """
 
+import contextlib
+import importlib
+import pickle
+import sys
+import types
 import unittest
+import warnings
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+from joblib import parallel_backend
 from sklearn.ensemble import (
     GradientBoostingRegressor,
     HistGradientBoostingClassifier,
+    VotingClassifier,
 )
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import (
+    GridSearchCV,
+    cross_val_predict,
+    cross_val_score,
+    learning_curve,
+    permutation_test_score,
+    validation_curve,
+)
 from sklearn.neural_network import MLPClassifier
+from sklearn.utils import parallel as sk_parallel
 
-from visdom.loggers.sklearn import VisdomSklearnLogger
+from visdom.loggers.sklearn import _FOLD_FIT_WORKERS, VisdomSklearnLogger
 
 pytestmark = pytest.mark.unit
 
@@ -756,6 +774,288 @@ class TestPipelineHistory(unittest.TestCase):
         logger = _logger()
         logger._log_cv(search, 0.1)
         logger.viz.line.assert_not_called()
+
+
+class TestFoldFitWorkers(unittest.TestCase):
+    """The per-fold fits made by the cross-validation helpers are nested
+    fits, like the inner fits of GridSearchCV, and must not be logged."""
+
+    def setUp(self):
+        self.logger = _logger()
+        VisdomSklearnLogger.active = self.logger
+        # autolog() would leave the workers patched for the whole session;
+        # put the originals back after each test.
+        self._restore = contextlib.ExitStack()
+        for module_name, fn_name in _FOLD_FIT_WORKERS:
+            module = importlib.import_module(module_name)
+            if hasattr(module, fn_name):
+                self._restore.enter_context(
+                    patch.object(module, fn_name, getattr(module, fn_name))
+                )
+
+    def tearDown(self):
+        self._restore.close()
+        VisdomSklearnLogger.active = None
+
+    def _patch_workers(self):
+        for module_name, fn_name in _FOLD_FIT_WORKERS:
+            self.logger._patch_depth_function(module_name, fn_name)
+
+    def _patched_estimator(self):
+        class Clf(LogisticRegression):
+            pass
+
+        self.logger._patch(Clf, is_cv=False)
+        return Clf
+
+    def _data(self):
+        rng = np.random.RandomState(0)
+        X = rng.rand(60, 3)
+        return X, (X[:, 0] > 0.5).astype(int)
+
+    def test_cv_helpers_do_not_log_fold_fits(self):
+        self._patch_workers()
+        Clf = self._patched_estimator()
+        X, y = self._data()
+        helpers = {
+            "cross_val_score": lambda: cross_val_score(Clf(), X, y, cv=3),
+            "cross_val_predict": lambda: cross_val_predict(Clf(), X, y, cv=3),
+            "learning_curve": lambda: learning_curve(
+                Clf(), X, y, cv=3, train_sizes=[0.5, 1.0]
+            ),
+            "validation_curve": lambda: validation_curve(
+                Clf(), X, y, param_name="C", param_range=[0.1, 1.0], cv=3
+            ),
+            "permutation_test_score": lambda: permutation_test_score(
+                Clf(), X, y, cv=3, n_permutations=2, random_state=0
+            ),
+        }
+        for name, run in helpers.items():
+            with self.subTest(helper=name):
+                with patch.object(self.logger, "_log_plain") as mock_log:
+                    run()
+                mock_log.assert_not_called()
+                self.assertEqual(self.logger._depth, 0)
+
+    def test_fit_outside_a_helper_is_still_logged(self):
+        self._patch_workers()
+        Clf = self._patched_estimator()
+        X, y = self._data()
+        with patch.object(self.logger, "_log_plain") as mock_log:
+            cross_val_score(Clf(), X, y, cv=3)
+            Clf().fit(X, y)
+        mock_log.assert_called_once()
+
+    def test_threading_backend_does_not_log_fold_fits(self):
+        """Under joblib's threading backend the folds run on worker threads,
+        where the thread-local depth starts at 0."""
+        self._patch_workers()
+        Clf = self._patched_estimator()
+
+        class Search(GridSearchCV):
+            pass
+
+        self.logger._patch(Search, is_cv=True)
+        X, y = self._data()
+        with patch.object(self.logger, "_log_plain") as log_plain, patch.object(
+            self.logger, "_log_cv"
+        ) as log_cv:
+            with parallel_backend("threading", n_jobs=2):
+                cross_val_score(Clf(), X, y, cv=3, n_jobs=2)
+                Search(Clf(), {"C": [0.1, 1.0]}, cv=3, n_jobs=2).fit(X, y)
+        log_plain.assert_not_called()
+        log_cv.assert_called_once()
+
+    def test_wrapped_workers_pickle_by_reference(self):
+        """joblib's multiprocessing backend pickles the worker by name, so
+        each wrapper must be the object its module-level name points to,
+        including _search's copy of _fit_and_score."""
+        self._patch_workers()
+        for module_name, fn_name in _FOLD_FIT_WORKERS:
+            module = importlib.import_module(module_name)
+            if not hasattr(module, fn_name):
+                continue
+            with self.subTest(worker="{}.{}".format(module_name, fn_name)):
+                fn = getattr(module, fn_name)
+                self.assertTrue(getattr(fn, "_visdom_patched", False))
+                self.assertIs(pickle.loads(pickle.dumps(fn)), fn)
+
+    def test_depth_is_restored_when_the_worker_raises(self):
+        module = types.ModuleType("_visdom_fake_validation")
+
+        def worker():
+            raise ValueError("fold failed")
+
+        module.worker = worker
+        with patch.dict(sys.modules, {module.__name__: module}):
+            self.logger._patch_depth_function(module.__name__, "worker")
+            with self.assertRaises(ValueError):
+                module.worker()
+        self.assertEqual(self.logger._depth, 0)
+
+    def test_inactive_logger_passes_through(self):
+        module = types.ModuleType("_visdom_fake_validation")
+        module.worker = lambda x: x + 1
+        with patch.dict(sys.modules, {module.__name__: module}):
+            self.logger._patch_depth_function(module.__name__, "worker")
+            VisdomSklearnLogger.active = None
+            self.assertEqual(module.worker(1), 2)
+
+    def test_double_patch_is_noop(self):
+        module = types.ModuleType("_visdom_fake_validation")
+        module.worker = lambda: None
+        with patch.dict(sys.modules, {module.__name__: module}):
+            self.logger._patch_depth_function(module.__name__, "worker")
+            patched_once = module.worker
+            self.logger._patch_depth_function(module.__name__, "worker")
+            self.assertIs(module.worker, patched_once)
+
+    def test_missing_module_or_worker_is_skipped(self):
+        module = types.ModuleType("_visdom_fake_validation")
+        with patch.dict(sys.modules, {module.__name__: module}):
+            self.logger._patch_depth_function(module.__name__, "missing")
+            self.assertFalse(hasattr(module, "missing"))
+        self.logger._patch_depth_function("_visdom_no_such_module", "worker")
+
+
+class TestNestedParallelFits(unittest.TestCase):
+    """Fits that sklearn's Parallel runs on another thread from inside a
+    fit (a VotingClassifier(n_jobs=2) fitting its sub-estimators, inside a
+    fold or on its own) are nested and must not be logged."""
+
+    def setUp(self):
+        self.logger = _logger()
+        VisdomSklearnLogger.active = self.logger
+        # Put the originals back after each test, as autolog() would leave
+        # them patched for the whole session.
+        self._restore = contextlib.ExitStack()
+        for module_name, fn_name in _FOLD_FIT_WORKERS:
+            module = importlib.import_module(module_name)
+            if hasattr(module, fn_name):
+                self._restore.enter_context(
+                    patch.object(module, fn_name, getattr(module, fn_name))
+                )
+        for cls in (sk_parallel.Parallel, sk_parallel._FuncWrapper):
+            self._restore.enter_context(
+                patch.object(cls, "__call__", cls.__dict__["__call__"])
+            )
+
+    def tearDown(self):
+        self._restore.close()
+        VisdomSklearnLogger.active = None
+
+    def _patch_all(self):
+        for module_name, fn_name in _FOLD_FIT_WORKERS:
+            self.logger._patch_depth_function(module_name, fn_name)
+        self.logger._patch_parallel()
+        # The tests below would pass unpatched if the patch were skipped.
+        self.assertTrue(sk_parallel.Parallel.__call__._visdom_patched)
+        self.assertTrue(sk_parallel._FuncWrapper.__call__._visdom_patched)
+
+    def _classes(self):
+        class Clf(LogisticRegression):
+            pass
+
+        class Voting(VotingClassifier):
+            pass
+
+        self.logger._patch(Clf, is_cv=False)
+        self.logger._patch(Voting, is_cv=False)
+        return Clf, Voting
+
+    def _data(self):
+        rng = np.random.RandomState(0)
+        X = rng.rand(60, 3)
+        return X, (X[:, 0] > 0.5).astype(int)
+
+    def test_threaded_sub_estimator_fits_are_not_logged(self):
+        self._patch_all()
+        Clf, Voting = self._classes()
+        X, y = self._data()
+
+        def voting():
+            return Voting([("a", Clf()), ("b", Clf(C=0.5))], n_jobs=2)
+
+        with patch.object(self.logger, "_log_plain") as mock_log:
+            with parallel_backend("threading", n_jobs=2):
+                cross_val_score(voting(), X, y, cv=3, n_jobs=2)
+                mock_log.assert_not_called()
+                est = voting()
+                est.fit(X, y)
+        mock_log.assert_called_once()
+        self.assertIs(mock_log.call_args[0][0], est)
+        self.assertEqual(self.logger._depth, 0)
+
+    def test_parallel_outside_a_fit_still_logs(self):
+        """Fits the user dispatches with Parallel themselves are top-level."""
+        self._patch_all()
+        Clf, _ = self._classes()
+        X, y = self._data()
+        with patch.object(self.logger, "_log_plain") as mock_log:
+            with parallel_backend("threading", n_jobs=2):
+                sk_parallel.Parallel(n_jobs=2)(
+                    sk_parallel.delayed(Clf().fit)(X, y) for _ in range(3)
+                )
+        self.assertEqual(mock_log.call_count, 3)
+
+    def test_task_reused_outside_a_fit_is_logged(self):
+        """A task first run inside a fit must not stay hidden when the same
+        task object is run again by a Parallel outside any fit."""
+        self._patch_all()
+        Clf, _ = self._classes()
+        X, y = self._data()
+        tasks = [sk_parallel.delayed(Clf().fit)(X, y) for _ in range(2)]
+        with patch.object(self.logger, "_log_plain") as mock_log:
+            with parallel_backend("threading", n_jobs=2):
+                self.logger._depth = 1
+                try:
+                    sk_parallel.Parallel(n_jobs=2)(tasks)
+                finally:
+                    self.logger._depth = 0
+                mock_log.assert_not_called()
+                sk_parallel.Parallel(n_jobs=2)(tasks)
+        self.assertEqual(mock_log.call_count, 2)
+
+    def test_task_with_depth_pickles(self):
+        """Process backends pickle each task; the recorded depth is a plain
+        attribute and the patched methods live on the class."""
+        self._patch_all()
+        task = sk_parallel.delayed(len)([1, 2])[0]
+        task._visdom_depth = 1
+        clone = pickle.loads(pickle.dumps(task))
+        self.assertEqual(clone._visdom_depth, 1)
+        with warnings.catch_warnings():
+            # Called outside Parallel, so sklearn warns that no config was set.
+            warnings.simplefilter("ignore", UserWarning)
+            self.assertEqual(clone([1, 2]), 2)
+
+    def test_depth_is_restored_when_a_task_raises(self):
+        self._patch_all()
+
+        def boom():
+            self.assertEqual(self.logger._depth, 2)
+            raise ValueError("task failed")
+
+        task = sk_parallel.delayed(boom)()[0]
+        task._visdom_depth = 2
+        with warnings.catch_warnings(), self.assertRaises(ValueError):
+            warnings.simplefilter("ignore", UserWarning)
+            task()
+        self.assertEqual(self.logger._depth, 0)
+
+    def test_inactive_logger_passes_through(self):
+        self._patch_all()
+        VisdomSklearnLogger.active = None
+        out = sk_parallel.Parallel(n_jobs=1)(
+            sk_parallel.delayed(abs)(-i) for i in range(3)
+        )
+        self.assertEqual(out, [0, 1, 2])
+
+    def test_double_patch_is_noop(self):
+        self._patch_all()
+        patched_once = sk_parallel.Parallel.__call__
+        self.logger._patch_parallel()
+        self.assertIs(sk_parallel.Parallel.__call__, patched_once)
 
 
 if __name__ == "__main__":
