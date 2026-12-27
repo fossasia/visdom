@@ -418,7 +418,9 @@ vis._send({'data': [trace], 'layout': layout, 'win': 'mywin'})
 - [`vis.close`](#visclose)    : close a window by id
 - [`vis.delete_env`](#visdelete_env) : delete an environment by env_id
 - [`vis.win_exists`](#viswin_exists) : check if a window already exists by id
+- [`vis.env_exists`](#visenv_exists) : check if an environment exists on the server
 - [`vis.get_env_list`](#visget_env_list) : get a list of all of the environments on your server
+- [`vis.health`](#vishealth) : query the server's `GET /health` endpoint
 - [`vis.get_window_data`](#visget_window_data): get current data for a window
 - [`vis.set_tags`](#visset_tags): replace or append environment tags
 - [`vis.get_tags`](#visget_tags): read environment tags
@@ -1646,6 +1648,17 @@ This function returns a bool indicating whether or not a window `win` exists on 
 
 Optional arguments:
 - `env`: Environment to search for the window in. Default is `None`.
+
+#### vis.env_exists
+
+Returns `True` if environment `env` exists on the server and `False` otherwise. Respects `raise_exceptions` on connection or invalid-reply errors (returning `False` when `raise_exceptions` is falsy).
+
+Arguments:
+- `env`: Environment ID string to check.
+
+#### vis.health
+
+Queries `GET /health` and returns the parsed JSON status dict (e.g. `{"status": "ok"}`). Respects `raise_exceptions` on connection, SSL, or invalid-reply errors (returning `None` when `raise_exceptions` is falsy).
 
 #### vis.get_env_list
 

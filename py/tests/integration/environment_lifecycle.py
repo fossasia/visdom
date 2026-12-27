@@ -262,6 +262,24 @@ class TestApplicationSettings(VisdomHTTPTestCase):
         self.assertEqual(app_module.tornado_settings, before)
         self.assertEqual(built.settings["static_url_prefix"], "/sub/static/")
 
+    def test_client_health_and_env_exists_against_live_server(self):
+        import visdom
+
+        client = visdom.Visdom(
+            server="http://127.0.0.1",
+            port=self.get_http_port(),
+            use_incoming_socket=False,
+            raise_exceptions=True,
+        )
+        try:
+            self.assertEqual(client.health(), {"status": "ok"})
+            self.assertTrue(client.env_exists("main"))
+            self.assertFalse(client.env_exists("does_not_exist"))
+            self.create_text_window(eid="present_env", content="hi")
+            self.assertTrue(client.env_exists("present_env"))
+        finally:
+            client.close_session()
+
 
 if __name__ == "__main__":
     unittest.main()

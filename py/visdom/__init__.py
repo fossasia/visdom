@@ -708,10 +708,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
@@ -2063,6 +2062,31 @@ class Visdom(object):
             seen.popitem(last=False)
         logger.warning(message)
 
+    def _handle_get(self, url):
+        """Send a GET request using the client session with retry on drop."""
+        self._last_post_time = time.time()
+        had_session = self._session is not None
+        try:
+            r = self.session.get(url, timeout=(20, None))
+            self._note_refusal(r.status_code, r.text)
+            return r
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.RequestException, requests.ConnectionError, requests.Timeout):
+            if not had_session:
+                raise
+            logger.warning("Connection failed, resetting session and retrying...")
+            with self._session_lock:
+                try:
+                    if self._session is not None:
+                        self._session.close()
+                except Exception:
+                    pass
+                self._session = None
+            r = self.session.get(url, timeout=(20, None))
+            self._note_refusal(r.status_code, r.text)
+            return r
+
     def _handle_post(self, url, data=None):
         """
         This function has the responsibility of sending the request to the
@@ -2723,6 +2747,58 @@ class Visdom(object):
             return False
         else:
             return None
+
+    def env_exists(self, env):
+        """Return ``True`` if ``env`` exists on the server, ``False`` otherwise.
+
+        Respects ``self.raise_exceptions`` on connection or invalid-reply
+        errors; when ``raise_exceptions`` is falsy, returns ``False``.
+        """
+        assert isinstance(env, str), "env should be a string"
+        if self.offline:
+            return env in self.env_list
+        envs = self.get_env_list()
+        if envs is None:
+            return False
+        return env in envs
+
+    def health(self):
+        """Query ``GET /health`` and return the parsed JSON status payload.
+
+        Respects ``self.raise_exceptions`` on connection, SSL, or invalid-reply
+        errors; returns ``None`` when ``raise_exceptions`` is falsy or offline.
+        """
+        if self.offline:
+            if self.raise_exceptions:
+                raise RuntimeError("cannot query health with an offline Visdom client")
+            return None
+        url = "{0}:{1}{2}/health".format(self.server, self.port, self.base_url)
+        try:
+            response = self._handle_get(url)
+        except requests.exceptions.SSLError as e:
+            if self.raise_exceptions:
+                raise ConnectionError(
+                    "SSL certificate verification failed for {0}:{1}".format(
+                        self.server, self.port
+                    )
+                ) from e
+            return None
+        except (
+            requests.RequestException,
+            requests.ConnectionError,
+            requests.Timeout,
+        ) as e:
+            if self.raise_exceptions:
+                raise ConnectionError("Error connecting to Visdom server") from e
+            return None
+
+        if response.status_code >= 400:
+            if self.raise_exceptions:
+                raise RuntimeError(
+                    "Health check failed with status {0}".format(response.status_code)
+                )
+            return None
+        return self._parse_json_reply(response.text, dict)
 
     def _has_connection(self):
         """
@@ -5158,9 +5234,7 @@ class Visdom(object):
         if X.ndim == 1:
             if legend is not None:
                 X = X[None, :]
-                assert (
-                    rownames is None
-                ), "both rownames and legend cannot be specified \
+                assert rownames is None, "both rownames and legend cannot be specified \
                     for one-dimensional X values"
             else:
                 X = X[:, None]
@@ -5760,9 +5834,11 @@ class Visdom(object):
             # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
             labels = [
-                label.decode("utf-8", errors="replace")
-                if isinstance(label, bytes)
-                else label
+                (
+                    label.decode("utf-8", errors="replace")
+                    if isinstance(label, bytes)
+                    else label
+                )
                 for label in labels
             ]
             assert len(labels) == len(
