@@ -26,6 +26,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      # Black 23.1.0 requires a Python runtime with the legacy ast classes.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - uses: psf/black@26.12.0
         with:
           src: "./py"
