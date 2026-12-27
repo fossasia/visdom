@@ -424,9 +424,12 @@ class TestHookLockSerialization(unittest.TestCase):
         vis = _unconnected_visdom()
         started = threading.Event()
         release = threading.Event()
+        posted = []
 
         def post(url, data=None, **kwargs):
             msg = json.loads(data)
+            if url.endswith("/events"):
+                posted.append((msg["eid"], msg["win"]))
             if msg["eid"] == "training":
                 started.set()
                 self.assertTrue(release.wait(5))
@@ -450,6 +453,7 @@ class TestHookLockSerialization(unittest.TestCase):
                         release.set()
                     self.assertEqual(pending.result(timeout=5), "loss")
 
+            self.assertEqual(posted, [("training", "loss"), ("other", "loss")])
             calls = extract_replayable_calls(load_run_events(run.path))
             self.assertEqual([call["msg"]["eid"] for call in calls], ["training"])
 
