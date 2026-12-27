@@ -510,63 +510,119 @@ test.describe.serial('Test View Modal', () => {
     await runDemo(page, 'text_basic', { env: testEnv, args: ['"Text Pane"'] });
     await expect(page.locator('.layout .react-grid-item')).toHaveCount(1);
 
-    // Push a saved layout snapshot without 'current' to simulate an older
-    // saved layout file that already lost 'current'
-    await page.evaluate(async (envName) => {
-      await new Promise((resolve, reject) => {
-        const ws = new WebSocket(`ws://${window.location.host}/socket`);
-        ws.onopen = () => {
-          ws.send(
-            JSON.stringify({
-              cmd: 'save_layouts',
-              data: JSON.stringify({
-                [envName]: {
-                  saved_view: {},
-                },
-              }),
-            })
-          );
-          ws.close();
-          resolve();
-        };
-        ws.onerror = reject;
+    const readServerLayouts = async () => {
+      return await page.evaluate(async () => {
+        return await new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://${window.location.host}/socket`);
+          ws.onmessage = (ev) => {
+            const msg = JSON.parse(ev.data);
+            if (msg.command === 'layout_update') {
+              ws.close();
+              resolve(msg.data || '');
+            }
+          };
+          ws.onerror = reject;
+        });
       });
-    }, testEnv);
+    };
 
-    // Reload and reopen the environment so layouts are loaded from server
-    await page.reload();
-    await closeEnvs(page);
-    await openEnv(page, testEnv);
+    const saveServerLayouts = async (rawLayouts) => {
+      await page.evaluate(async (payload) => {
+        await new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://${window.location.host}/socket`);
+          let sent = false;
+          ws.onopen = () => {
+            sent = true;
+            ws.send(
+              JSON.stringify({
+                cmd: 'save_layouts',
+                data: payload,
+              })
+            );
+          };
+          ws.onmessage = (ev) => {
+            if (!sent) {
+              return;
+            }
+            const msg = JSON.parse(ev.data);
+            // broadcast_layouts runs after await save_layouts_off_loop(self)
+            if (msg.command === 'layout_update' && msg.data === payload) {
+              ws.close();
+              resolve();
+            }
+          };
+          ws.onerror = reject;
+        });
+      }, rawLayouts);
+    };
 
-    // Both 'current' and 'saved_view' should be available in the view modal
-    await page.locator(viewbutton).click();
-    await expect(
-      page.locator(viewmodal + 'select option[value="current"]')
-    ).toHaveCount(1);
-    await expect(
-      page.locator(viewmodal + 'select option[value="saved_view"]')
-    ).toHaveCount(1);
+    // Capture the existing server layouts so we preserve unrelated envs and
+    // can restore the original state in finally even if an assertion fails
+    const originalLayoutsRaw = await readServerLayouts();
+    const originalLayouts = originalLayoutsRaw
+      ? JSON.parse(originalLayoutsRaw)
+      : {};
 
-    // 'current' cannot be deleted, while 'saved_view' can be deleted
-    const deleteSelect = page.locator(viewmodal + 'select');
-    const deleteButton = page.locator(viewmodal + 'button', {
-      hasText: 'Delete',
-    });
+    try {
+      // Push a saved layout snapshot with 'current' missing for testEnv,
+      // while preserving all other environments' saved layouts
+      const updated = {
+        ...originalLayouts,
+        [testEnv]: {
+          saved_view: {},
+        },
+      };
+      await saveServerLayouts(JSON.stringify(updated));
 
-    await deleteSelect.selectOption('current');
-    await expect(deleteButton).toBeDisabled();
+      // Reload and reopen the environment so layouts are loaded from server
+      await page.reload();
+      await closeEnvs(page);
+      await openEnv(page, testEnv);
 
-    await deleteSelect.selectOption('saved_view');
-    await expect(deleteButton).toBeEnabled();
-    await deleteButton.click();
+      // Both 'current' and 'saved_view' should be available in the view modal
+      await page.locator(viewbutton).click();
+      await expect(
+        page.locator(viewmodal + 'select option[value="current"]')
+      ).toHaveCount(1);
+      await expect(
+        page.locator(viewmodal + 'select option[value="saved_view"]')
+      ).toHaveCount(1);
 
-    await expect(
-      page.locator(viewmodal + 'select option[value="saved_view"]')
-    ).toHaveCount(0);
-    await expect(
-      page.locator(viewmodal + 'select option[value="current"]')
-    ).toHaveCount(1);
-    await page.locator(viewmodal).press('Escape');
+      // 'current' cannot be deleted, while 'saved_view' can be deleted
+      const deleteSelect = page.locator(viewmodal + 'select');
+      const deleteButton = page.locator(viewmodal + 'button', {
+        hasText: 'Delete',
+      });
+
+      await deleteSelect.selectOption('current');
+      await expect(deleteButton).toBeDisabled();
+
+      await deleteSelect.selectOption('saved_view');
+      await expect(deleteButton).toBeEnabled();
+      await deleteButton.click();
+
+      await expect(
+        page.locator(viewmodal + 'select option[value="saved_view"]')
+      ).toHaveCount(0);
+      await expect(
+        page.locator(viewmodal + 'select option[value="current"]')
+      ).toHaveCount(1);
+      await page.locator(viewmodal).press('Escape');
+
+      // Verify persisted server state still retains pre-existing layouts
+      await page.reload();
+      const persistedAfterDeleteRaw = await readServerLayouts();
+      const persistedAfterDelete = persistedAfterDeleteRaw
+        ? JSON.parse(persistedAfterDeleteRaw)
+        : {};
+      if (originalLayouts.main && originalLayouts.main.unrelated_saved_view) {
+        expect(persistedAfterDelete.main?.unrelated_saved_view).toEqual(
+          originalLayouts.main.unrelated_saved_view
+        );
+      }
+    } finally {
+      await saveServerLayouts(originalLayoutsRaw);
+    }
   });
 });
 

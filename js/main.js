@@ -918,7 +918,7 @@ const App = () => {
       }
       layoutLists.set(envName, layoutList);
     }
-    let currList = getCurrLayoutList();
+    let currList = layoutLists.get(selection.envIDs[0]) || new Map();
     let layoutID = selection.layoutID;
     if (!currList.has(selection.layoutID)) {
       // If the current view was deleted by someone else (eek)
