@@ -37,6 +37,24 @@ const scenarios = [
     updates: [{ tags: { stage: 'second' } }],
     reject: true,
   },
+  {
+    name: 'deleted environments do not regain tags when recreated after a snapshot',
+    updates: [{ tags: { stage: 'second' } }],
+    remove: true,
+  },
+  {
+    name: 'recreating an environment before a snapshot does not restore old tags',
+    updates: [{ tags: { stage: 'second' } }],
+    remove: true,
+    recreateBeforeSnapshot: true,
+  },
+  {
+    name: 'fresh tags on a recreated environment survive an older snapshot',
+    updates: [{ tags: { stage: 'second' } }],
+    remove: true,
+    recreateBeforeSnapshot: true,
+    recreatedTags: { stage: 'third' },
+  },
 ];
 
 for (const scenario of scenarios) {
@@ -75,6 +93,14 @@ for (const scenario of scenarios) {
       await expect(page.locator('text=online').first()).toBeVisible();
       await page.locator('.navbar-form .rc-tree-select').first().click();
       await expect(untouchedLabel).toBeVisible();
+    };
+    const recreate = async () => {
+      const data = { eid: env, params: { recreated: true } };
+      if (scenario.recreatedTags) data.tags = scenario.recreatedTags;
+      expect((await request.post('/experiments/log', { data })).ok()).toBe(
+        true
+      );
+      await expect(tagLabel(scenario.recreatedTags || {})).toBeVisible();
     };
 
     try {
@@ -129,6 +155,13 @@ for (const scenario of scenarios) {
         scenario.updates[scenario.updates.length - 1].tags
       );
       if (scenario.reconnect) await reconnect();
+      if (scenario.remove) {
+        expect(
+          (await request.post('/delete_env', { data: { eid: env } })).ok()
+        ).toBe(true);
+        await expect(latest).toHaveCount(0);
+        if (scenario.recreateBeforeSnapshot) await recreate();
+      }
 
       const completed = page.waitForResponse((response) =>
         response.url().endsWith('/experiments/tags')
@@ -154,7 +187,15 @@ for (const scenario of scenarios) {
         // Prove React applied the snapshot before checking retained live tags.
         await expect(untouchedLabel).toBeVisible();
       }
-      await expect(latest).toBeVisible();
+      if (scenario.remove) {
+        if (!scenario.recreateBeforeSnapshot) await recreate();
+        const tags = await (await request.get('/experiments/tags')).json();
+        expect(tags[env]).toEqual(scenario.recreatedTags);
+        await expect(tagLabel(scenario.recreatedTags || {})).toBeVisible();
+        await expect(latest).toHaveCount(0);
+      } else {
+        await expect(latest).toBeVisible();
+      }
     } finally {
       releaseSnapshot();
       await page.unrouteAll({ behavior: 'wait' });

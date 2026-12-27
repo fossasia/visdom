@@ -139,9 +139,13 @@ const ApiProvider = ({ children }) => {
   // Process messages received from the server by
   // implicitly defining event handlers for
   // different types of server-commands
-  const syncTags = () => {
-    const updates = new Map();
-    pendingTagSync.current = updates;
+  const syncTags = (envList = []) => {
+    const sync = {
+      updates: new Map(),
+      envs: new Set(envList),
+      removed: new Set(),
+    };
+    pendingTagSync.current = sync;
     $.ajax({
       url: correctPathname() + 'experiments/tags',
       method: 'GET',
@@ -149,20 +153,25 @@ const ApiProvider = ({ children }) => {
       global: false,
     })
       .done((tags) => {
-        if (pendingTagSync.current !== updates) {
+        if (pendingTagSync.current !== sync) {
           return;
         }
-        apiHandlers.current.onTagsSync(tags);
+        const snapshot = { ...tags };
+        // A recreated ID must not inherit tags from its deleted incarnation.
+        sync.removed.forEach((eid) => delete snapshot[eid]);
+        apiHandlers.current.onTagsSync(snapshot);
         // Replay complete per-environment updates, including empty-map deletes.
-        updates.forEach((update) => apiHandlers.current.onTagsUpdate(update));
+        sync.updates.forEach((update) =>
+          apiHandlers.current.onTagsUpdate(update)
+        );
       })
       .fail(() => {
-        if (pendingTagSync.current === updates) {
+        if (pendingTagSync.current === sync) {
           showToast('Unable to load environment tags.', 'error');
         }
       })
       .always(() => {
-        if (pendingTagSync.current === updates) {
+        if (pendingTagSync.current === sync) {
           pendingTagSync.current = null;
         }
       });
@@ -180,7 +189,7 @@ const ApiProvider = ({ children }) => {
         if (cmd.envList) {
           apiHandlers.current.onEnvUpdate(cmd.envList);
         }
-        syncTags();
+        syncTags(cmd.envList);
         break;
       case 'pane':
       case 'window':
@@ -203,13 +212,25 @@ const ApiProvider = ({ children }) => {
           update: cmd.command === 'layout_update',
         });
         break;
-      case 'env_update':
+      case 'env_update': {
+        const sync = pendingTagSync.current;
+        if (sync) {
+          const envs = new Set(cmd.data);
+          sync.envs.forEach((eid) => {
+            if (!envs.has(eid)) {
+              sync.removed.add(eid);
+              sync.updates.delete(eid);
+            }
+          });
+          sync.envs = envs;
+        }
         apiHandlers.current.onEnvUpdate(cmd.data);
         break;
+      }
       case 'tags_update': {
         const { eid, tags } = cmd.data;
         if (pendingTagSync.current && eid && tags && typeof tags === 'object') {
-          pendingTagSync.current.set(eid, cmd.data);
+          pendingTagSync.current.updates.set(eid, cmd.data);
         }
         apiHandlers.current.onTagsUpdate(cmd.data);
         break;
