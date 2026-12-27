@@ -24,8 +24,10 @@ Everything here runs through ``capture_send`` against an ``offline_client``
 client: no server, no I/O.
 """
 
+from fractions import Fraction
 import json
 import os
+import re
 import subprocess
 import sys
 from unittest.mock import patch
@@ -396,6 +398,19 @@ def test_sankey_skips_the_label_check_with_no_links(capture_send):
             "opts.pad must be a non-negative number",
         ),
         (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=-(10**400))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(
+                source=[0],
+                target=[1],
+                value=[1],
+                opts=dict(pad=-Fraction(10**400, 3)),
+            ),
+            "opts.pad must be a non-negative number",
+        ),
+        (
             dict(source=[0], target=[1], value=[1], opts=dict(thickness=0)),
             "opts.thickness must be a positive number",
         ),
@@ -416,14 +431,76 @@ def test_sankey_skips_the_label_check_with_no_links(capture_send):
             "opts.thickness must be a positive number",
         ),
         (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=-(10**400))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(
+                source=[0],
+                target=[1],
+                value=[1],
+                opts=dict(thickness=-Fraction(10**400, 3)),
+            ),
+            "opts.thickness must be a positive number",
+        ),
+        (
             dict(source=[0], target=[1], value=[1], opts=dict(orientation="x")),
             "opts.orientation must be",
         ),
     ],
 )
 def test_sankey_rejects_malformed_input(offline_client, kwargs, message):
-    with pytest.raises(AssertionError, match=message):
+    with pytest.raises(AssertionError, match=re.escape(message)):
         offline_client.sankey(**kwargs)
+
+
+def test_sankey_accepts_large_finite_pad_and_thickness(capture_send):
+    big_int = 10**400
+    big_frac = Fraction(10**400, 3)
+    sent_int = capture_send(
+        lambda v: v.sankey(
+            source=[0], target=[1], value=[1], opts=dict(pad=big_int, thickness=big_int)
+        )
+    )
+    assert trace(sent_int)["node"]["pad"] == big_int
+    assert trace(sent_int)["node"]["thickness"] == big_int
+    sent_frac = capture_send(
+        lambda v: v.sankey(
+            source=[0],
+            target=[1],
+            value=[1],
+            opts=dict(pad=big_frac, thickness=big_frac),
+        )
+    )
+    assert trace(sent_frac)["node"]["pad"] == big_frac
+    assert trace(sent_frac)["node"]["thickness"] == big_frac
+
+
+def test_sankey_rejects_invalid_pad_and_thickness_with_optimize():
+    code = (
+        "import visdom\n"
+        "v = object.__new__(visdom.Visdom)\n"
+        "v._send = lambda msg: msg\n"
+        "for bad in (float('inf'), float('nan'), True, 1+2j, -(10**400)):\n"
+        "    for key, expected in (\n"
+        "        ('pad', 'opts.pad must be a non-negative number'),\n"
+        "        ('thickness', 'opts.thickness must be a positive number'),\n"
+        "    ):\n"
+        "        try:\n"
+        "            v.sankey(source=[0], target=[1], value=[1], opts={key: bad})\n"
+        "        except AssertionError as exc:\n"
+        "            if str(exc) != expected:\n"
+        "                raise SystemExit(f'wrong msg for {key}={bad!r}: {exc!r}')\n"
+        "        else:\n"
+        "            raise SystemExit(f'did not reject {key}={bad!r}')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 # ----------------------------------------------------------------- graph ----
