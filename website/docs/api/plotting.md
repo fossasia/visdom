@@ -258,7 +258,7 @@ vis.histogram(
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.numbins` | `30` | Number of bins (`number`) |
+| `opts.numbins` | One bin per sample, capped at 30; one bin for empty input | Number of bins (`number`) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 
 ## vis.boxplot
