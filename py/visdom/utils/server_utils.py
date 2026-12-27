@@ -1022,7 +1022,7 @@ def update_window(p, args):
     """
     content = p["content"]
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
-    layout_update = args.get("layout", {})
+    layout_update = args.get("layout") or {}
     if has_layout:
         for layout_name, layout_val in layout_update.items():
             if layout_val is None:
@@ -1031,7 +1031,7 @@ def update_window(p, args):
                 _merge_scene(content, layout_val)
             else:
                 content["layout"][layout_name] = layout_val
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
             if opt_name == "legend" and not is_legend(opt_val):
@@ -1102,13 +1102,28 @@ def create_args_for_append(args):
     return created
 
 
+CONTENT_PANE_TYPES = frozenset(
+    (
+        "image_history",
+        "plot_history",
+        "image",
+        "text",
+        "properties",
+        "hparams",
+        "table",
+        "network",
+        "embeddings",
+    )
+)
+
+
 def window(args):
     """Build a window dict structure for sending to client"""
     uid = args.get("win", get_new_window_id())
     version = args.get("version", 1)
     if uid is None:
         uid = get_new_window_id()
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
 
     ptype = args["data"][0]["type"]
     is_visdom_type = "content" in args["data"][0]
@@ -1166,7 +1181,7 @@ def window(args):
     else:
         p["content"] = {
             "data": args["data"],
-            "layout": args["layout"],
+            "layout": args.get("layout") or {},
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"

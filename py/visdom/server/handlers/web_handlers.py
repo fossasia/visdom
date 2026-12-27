@@ -35,6 +35,7 @@ from visdom.utils.shared_utils import (
     NanSafeEncoder,
 )
 from visdom.utils.server_utils import (
+    CONTENT_PANE_TYPES,
     check_auth,
     check_readonly,
     create_args_for_append,
@@ -91,9 +92,7 @@ class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        req = _decode_json_body(self.request.body)
 
         if req.get("func") is not None:
             raise Exception(
@@ -103,7 +102,30 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
-        eid = extract_eid(req)
+        data = req.get("data")
+        if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
+            raise tornado.web.HTTPError(
+                400, reason="'data' must be a non-empty list of traces"
+            )
+        if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
+            raise tornado.web.HTTPError(
+                400,
+                reason="the first entry of 'data' must be an object with a string 'type'",
+            )
+        if "opts" in req and not isinstance(req["opts"], Mapping):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
+
+        is_visdom_content_pane = (
+            data[0]["type"] in CONTENT_PANE_TYPES and "content" in data[0]
+        )
+        if not is_visdom_content_pane:
+            layout = req.get("layout")
+            if layout is not None and not isinstance(layout, Mapping):
+                raise tornado.web.HTTPError(
+                    400, reason="'layout' must be an object for plot requests"
+                )
+
+        eid = _validated_eid(req)
         await ensure_env_loaded(self, eid)
 
         p = window(req)
@@ -856,24 +878,43 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def wrap_func(handler, args):
-        if "win" not in args:
-            raise tornado.web.HTTPError(400, reason="missing required field: win")
+        win = _validated_win(args, required=True)
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:
             raise tornado.web.HTTPError(
                 400, reason="request must include one of: data, layout, or opts"
             )
+        if "data" in args and args["data"] is not None:
+            is_valid_list = isinstance(args["data"], Sequence) and not isinstance(
+                args["data"], (str, bytes)
+            )
+            if not (is_valid_list or isinstance(args["data"], Mapping)):
+                raise tornado.web.HTTPError(
+                    400, reason="'data' must be a list of traces or an object"
+                )
+        if (
+            "layout" in args
+            and args["layout"] is not None
+            and not isinstance(args["layout"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'layout' must be an object")
+        if (
+            "opts" in args
+            and args["opts"] is not None
+            and not isinstance(args["opts"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
-        eid = extract_eid(args)
+        eid = _validated_eid(args)
 
         if eid not in handler.state:
             handler.state[eid] = {"jsons": {}, "reload": {}}
 
-        if args["win"] not in handler.state[eid]["jsons"]:
+        if win not in handler.state[eid]["jsons"]:
             # Append to a window that doesn't exist attempts to create
             # that window
             append = args.get("append")
@@ -995,10 +1036,8 @@ class UpdateHandler(BaseHandler):
         if self.login_enabled and not self.current_user:
             self.set_status(400)
             return
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
