@@ -173,6 +173,21 @@ class TestUploadEnvRejections(UploadTestCase):
         self.upload_json("run.json", "{not json")
         self.assertEqual(set(self.get_envs()), before)
 
+    def test_an_env_of_the_wrong_shape_is_rejected(self):
+        for payload in (
+            {"jsons": [], "reload": {}},
+            {"jsons": None, "reload": {}},
+            {"jsons": {"w1": "not a pane"}, "reload": {}},
+            {"jsons": {}, "reload": "wide"},
+            {"jsons": {}, "reload": None},
+        ):
+            with self.subTest(payload=payload):
+                before = set(self.get_envs())
+                resp, body = self.upload_json("run.json", payload)
+                self.assertEqual(resp.code, 400)
+                self.assertIn("Visdom JSON", body["error"])
+                self.assertEqual(set(self.get_envs()), before)
+
 
 class TestForkEnvTransfer(VisdomHTTPTestCase):
     def test_the_new_id_is_returned(self):

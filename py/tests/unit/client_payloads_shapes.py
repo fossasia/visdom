@@ -260,11 +260,161 @@ def test_stem_is_sent_as_a_line_mode_scatter(capture_send):
     assert sent["payload"]["opts"]["mode"] == "lines"
 
 
+def test_stem_handles_single_timestamp_multi_series_matrix(capture_send):
+    """A (1, M) matrix with a single-value Y plots M series at that timestamp (#2051)."""
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=np.array([100.0]),
+            opts={"title": "Test Stem"},
+        )
+    )
+    assert len(sent["payload"]["data"]) == 2
+    traces = sent["payload"]["data"]
+    assert traces[0]["name"] == "1"
+    assert traces[1]["name"] == "2"
+    assert segments(traces[0]["x"]) == [[100.0, 100.0]]
+    assert segments(traces[1]["x"]) == [[100.0, 100.0]]
+    assert segments(traces[0]["y"]) == [[0.0, 10.0]]
+    assert segments(traces[1]["y"]) == [[0.0, 20.0]]
+
+
+def test_stem_does_not_infer_multi_series_from_legend_length(capture_send):
+    """Legend length alone preserves legacy single-series behavior for row-vector X."""
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            opts={"legend": ["Alpha", "Beta"]},
+        )
+    )
+    assert len(sent["payload"]["data"]) == 1
+    assert sent["payload"]["data"][0]["name"] == "Alpha"
+    assert segments(trace(sent)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
+
+
 def test_stem_does_not_mutate_caller_opts(capture_send):
-    caller_opts = {"title": "my stem"}
-    sent = capture_send(lambda v: v.stem(X=np.array([1.0, 2.0]), opts=caller_opts))
-    assert sent["payload"]["opts"]["mode"] == "lines"
-    assert caller_opts == {"title": "my stem"}
+    opts = {"title": "Custom Stem Plot"}
+    capture_send(lambda v: v.stem(X=np.array([1.0, 2.0]), opts=opts))
+    assert opts == {"title": "Custom Stem Plot"}
+
+
+def test_stem_handles_single_row_2d_y_input(capture_send):
+    """Single-value 2D Y (1, 1) plots M series; (1, M) preserves 1D point sequence."""
+    sent1 = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=np.array([[100.0]]),
+        )
+    )
+    assert len(sent1["payload"]["data"]) == 2
+    assert segments(sent1["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
+    assert segments(sent1["payload"]["data"][1]["x"]) == [[100.0, 100.0]]
+    assert segments(sent1["payload"]["data"][0]["y"]) == [[0.0, 10.0]]
+    assert segments(sent1["payload"]["data"][1]["y"]) == [[0.0, 20.0]]
+
+    sent2 = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=np.array([[100.0, 200.0]]),
+        )
+    )
+    assert len(sent2["payload"]["data"]) == 1
+    assert segments(trace(sent2)["x"]) == [[100.0, 100.0], [200.0, 200.0]]
+    assert segments(trace(sent2)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
+
+    # 0D scalar Y with (1, M) X also plots M series at that timestamp
+    sent_scalar = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=100.0,
+            opts={"legend": ("Series A", "Series B")},
+        )
+    )
+    assert len(sent_scalar["payload"]["data"]) == 2
+    assert sent_scalar["payload"]["data"][0]["name"] == "Series A"
+    assert sent_scalar["payload"]["data"][1]["name"] == "Series B"
+    assert segments(sent_scalar["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
+    assert segments(sent_scalar["payload"]["data"][1]["x"]) == [[100.0, 100.0]]
+
+
+def test_stem_handles_row_vector_x_inputs(capture_send):
+    """Row-vector X inputs (1, N) preserve existing behavior as 1D series of N points."""
+    # Row-vector X without Y defaults to 1..N timestamps in 1 series
+    sent = capture_send(lambda v: v.stem(X=np.array([[10.0, 20.0, 30.0]])))
+    assert len(sent["payload"]["data"]) == 1
+    t = trace(sent)
+    assert segments(t["x"]) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+    assert segments(t["y"]) == [[0.0, 10.0], [0.0, 20.0], [0.0, 30.0]]
+
+    # Row-vector X with 1D sequential Y (N,)
+    sent_with_y = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0, 30.0]]),
+            Y=np.array([1.0, 2.0, 3.0]),
+        )
+    )
+    assert len(sent_with_y["payload"]["data"]) == 1
+    t_y = trace(sent_with_y)
+    assert segments(t_y["x"]) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+    assert segments(t_y["y"]) == [[0.0, 10.0], [0.0, 20.0], [0.0, 30.0]]
+
+
+def test_stem_handles_1d_x_with_row_vector_y(capture_send):
+    """1D X inputs with row-vector Y (1, N) preserve timestamps and produce stems to baseline."""
+    # 1D X with (1, N) row-vector Y
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([10.0, 20.0, 30.0]),
+            Y=np.array([[1.0, 2.0, 3.0]]),
+        )
+    )
+    assert len(sent["payload"]["data"]) == 1
+    assert segments(trace(sent)["x"]) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+    assert segments(trace(sent)["y"]) == [[0.0, 10.0], [0.0, 20.0], [0.0, 30.0]]
+
+    # 2D X (N, M) with (1, N) row-vector Y
+    sent_multi = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0], [30.0, 40.0]]),
+            Y=np.array([[1.0, 2.0]]),
+        )
+    )
+    assert len(sent_multi["payload"]["data"]) == 2
+    assert segments(sent_multi["payload"]["data"][0]["x"]) == [[1.0, 1.0], [2.0, 2.0]]
+    assert segments(sent_multi["payload"]["data"][1]["x"]) == [[1.0, 1.0], [2.0, 2.0]]
+    assert segments(sent_multi["payload"]["data"][0]["y"]) == [[0.0, 10.0], [0.0, 30.0]]
+    assert segments(sent_multi["payload"]["data"][1]["y"]) == [[0.0, 20.0], [0.0, 40.0]]
+
+
+def test_stem_squeezes_multidimensional_inputs_with_singleton_dims(capture_send):
+    """Inputs with ndim > 2 containing singleton dimensions are squeezed."""
+    # 3D X with leading singleton dimension (1, 2, 2)
+    sent_3d_x = capture_send(
+        lambda v: v.stem(
+            X=np.ones((1, 2, 2)),
+            opts={"legend": ["Series A", "Series B"]},
+        )
+    )
+    assert len(sent_3d_x["payload"]["data"]) == 2
+
+    # 3D X with trailing singleton dimension (2, 1, 1) squeezes to 1D
+    sent_3d_1d = capture_send(
+        lambda v: v.stem(
+            X=np.array([[[10.0]], [[20.0]]]),
+        )
+    )
+    assert len(sent_3d_1d["payload"]["data"]) == 1
+
+    # 3D Y with singleton dimension (1, 2, 1) squeezes to match 2x1 X
+    sent_3d_y = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0], [20.0]]),
+            Y=np.array([[[1.0]], [[2.0]]]),
+        )
+    )
+    assert len(sent_3d_y["payload"]["data"]) == 1
+    assert segments(trace(sent_3d_y)["x"]) == [[1.0, 1.0], [2.0, 2.0]]
+    assert segments(trace(sent_3d_y)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
 
 
 @requires_assertions
@@ -272,6 +422,15 @@ def test_stem_does_not_mutate_caller_opts(capture_send):
     "kwargs, message",
     [
         (dict(X=np.ones((2, 2, 2))), "X should be one or two-dimensional"),
+        (dict(X=np.ones((1, 2, 2, 2))), "X should be one or two-dimensional"),
+        (
+            dict(X=np.ones((2, 2)), Y=np.ones((2, 2, 2))),
+            "Y should be one or two-dimensional",
+        ),
+        (
+            dict(X=np.ones((2, 2)), Y=np.ones((1, 2, 2, 2))),
+            "Y should be one or two-dimensional",
+        ),
         (
             dict(X=np.ones((3, 1)), Y=np.ones((2, 1))),
             "number of rows in X and Y must match",
@@ -279,6 +438,22 @@ def test_stem_does_not_mutate_caller_opts(capture_send):
         (
             dict(X=np.ones((2, 3)), Y=np.ones((2, 2))),
             "Y should be a single column or the same number of columns as X",
+        ),
+        (
+            dict(X=np.ones((2, 2)), opts=dict(legend="string_legend")),
+            "opts.legend must be a list or tuple",
+        ),
+        (
+            dict(X=np.ones((2, 2)), opts=dict(legend=123)),
+            "opts.legend must be a list or tuple",
+        ),
+        (
+            dict(X=np.ones((1, 4)), Y=np.ones((2, 2))),
+            "number of rows in X and Y must match",
+        ),
+        (
+            dict(X=np.empty((1, 0))),
+            "X should have at least one point",
         ),
     ],
 )
