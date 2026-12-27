@@ -501,4 +501,70 @@ test.describe.serial('Test View Modal', () => {
     ).toHaveCount(1);
     await page.locator(viewmodal).press('Escape');
   });
+
+  test('Restores default layout current when missing from saved layouts', async ({
+    page,
+  }) => {
+    const testEnv = 'view_modal_restore_' + Math.floor(Math.random() * 1e6);
+    await runDemo(page, 'text_basic', { env: testEnv, args: ['"Text Pane"'] });
+    await expect(page.locator('.layout .react-grid-item')).toHaveCount(1);
+
+    // Push a saved layout snapshot without 'current' to simulate an older
+    // saved layout file that already lost 'current'
+    await page.evaluate(async (envName) => {
+      await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://${window.location.host}/socket`);
+        ws.onopen = () => {
+          ws.send(
+            JSON.stringify({
+              cmd: 'save_layouts',
+              data: JSON.stringify({
+                [envName]: {
+                  saved_view: {},
+                },
+              }),
+            })
+          );
+          ws.close();
+          resolve();
+        };
+        ws.onerror = reject;
+      });
+    }, testEnv);
+
+    // Reload and reopen the environment so layouts are loaded from server
+    await page.reload();
+    await closeEnvs(page);
+    await openEnv(page, testEnv);
+
+    // Both 'current' and 'saved_view' should be available in the view modal
+    await page.locator(viewbutton).click();
+    await expect(
+      page.locator(viewmodal + 'select option[value="current"]')
+    ).toHaveCount(1);
+    await expect(
+      page.locator(viewmodal + 'select option[value="saved_view"]')
+    ).toHaveCount(1);
+
+    // 'current' cannot be deleted, while 'saved_view' can be deleted
+    const deleteSelect = page.locator(viewmodal + 'select');
+    const deleteButton = page.locator(viewmodal + 'button', {
+      hasText: 'Delete',
+    });
+
+    await deleteSelect.selectOption('current');
+    await expect(deleteButton).toBeDisabled();
+
+    await deleteSelect.selectOption('saved_view');
+    await expect(deleteButton).toBeEnabled();
+    await deleteButton.click();
+
+    await expect(
+      page.locator(viewmodal + 'select option[value="saved_view"]')
+    ).toHaveCount(0);
+    await expect(
+      page.locator(viewmodal + 'select option[value="current"]')
+    ).toHaveCount(1);
+    await page.locator(viewmodal).press('Escape');
+  });
 });

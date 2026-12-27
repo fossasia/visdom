@@ -22,7 +22,6 @@ from enum import Enum
 
 import tornado.ioloop
 import tornado.escape
-from visdom.server.defaults import DEFAULT_LAYOUT
 from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandler
 from visdom.server.workspace_manager import WorkspaceAuthError
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
@@ -51,39 +50,6 @@ from visdom.experiments import retarget_experiment
 WS_POLICY_VIOLATION = 1008
 WS_TRY_AGAIN_LATER = 1013
 WS_REASON_BYTES = 123
-
-
-def _parse_layout_dict(layouts):
-    if not isinstance(layouts, str) or not layouts:
-        return None
-    try:
-        parsed = json.loads(layouts)
-    except (ValueError, TypeError, RecursionError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _preserve_default_layout(layouts, previous_layouts=None):
-    """Ensure every environment layout dict retains the built-in default layout."""
-    parsed = _parse_layout_dict(layouts)
-    if parsed is None:
-        return layouts
-
-    previous = _parse_layout_dict(previous_layouts) or {}
-    changed = False
-    for env_name, env_layouts in parsed.items():
-        if not isinstance(env_layouts, dict) or DEFAULT_LAYOUT in env_layouts:
-            continue
-        prev_env = previous.get(env_name)
-        if not isinstance(prev_env, dict) or not isinstance(
-            prev_env.get(DEFAULT_LAYOUT), dict
-        ):
-            continue
-        parsed[env_name] = {DEFAULT_LAYOUT: prev_env[DEFAULT_LAYOUT], **env_layouts}
-        changed = True
-
-    return json.dumps(parsed) if changed else layouts
-
 
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
@@ -304,10 +270,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
         elif cmd == "save_layouts":
             if "data" in msg:
-                layouts = _preserve_default_layout(
-                    msg.get("data"), self.server_state.get_layouts()
-                )
-                self.server_state.set_layouts(layouts)
+                self.server_state.set_layouts(msg.get("data"))
                 await save_layouts_off_loop(self)
                 self.broadcast_layouts()
 
