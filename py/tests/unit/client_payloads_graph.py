@@ -554,6 +554,21 @@ def test_violin_squeezes_higher_dimensional_input(capture_send):
     assert len(sent["payload"]["data"]) == 2
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (5.0, [5.0]),
+        (np.array(5.0), [5.0]),
+        (np.array([[[5.0]]]), [5.0]),
+        (np.ma.array([[[5.0]]], mask=[[[True]]]), []),
+    ],
+)
+def test_violin_handles_size_one_inputs(capture_send, values, expected):
+    sent = capture_send(lambda v: v.violin(X=values))
+    assert len(sent["payload"]["data"]) == 1
+    assert trace(sent)["y"] == expected
+
+
 def test_violin_defaults_to_a_boxed_vertical_violin(capture_send):
     sent = capture_send(lambda v: v.violin(X=np.array([1.0, 2.0])))
     assert trace(sent)["type"] == "violin"
@@ -619,7 +634,7 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        (dict(X=np.array(1.0)), "X should be one or two-dimensional"),
+        (dict(X=np.ones((2, 2, 2))), "X should be one or two-dimensional"),
         (
             dict(X=np.array([[1.0, 2.0]]), opts=dict(legend=["only-one"])),
             "number of legend labels must match",

@@ -6817,7 +6817,9 @@ class Visdom(object):
 
         # Strip matrix semantics so each column yields a flat sample list.
         X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
-        if X.ndim > 2:
+        if X.size == 1:
+            X = X.reshape(1)
+        elif X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
