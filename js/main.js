@@ -763,7 +763,7 @@ const App = () => {
   };
 
   const applySavedLayout = (layout, layoutID, layoutMap) => {
-    if (layoutID !== DEFAULT_LAYOUT) {
+    if (layoutID !== DEFAULT_LAYOUT && layoutMap) {
       return layout.map((paneLayout) => {
         if (layoutMap.has(paneLayout.i)) {
           let storedVals = layoutMap.get(paneLayout.i);
@@ -821,7 +821,7 @@ const App = () => {
           (newPanes[b.i].title.match(filter) != null);
         if (diff != 0) {
           return -diff;
-        } else if (layoutID !== DEFAULT_LAYOUT) {
+        } else if (layoutID !== DEFAULT_LAYOUT && layoutMap) {
           let aVal = layoutMap.has(a.i) ? -layoutMap.get(a.i)[0] : 1;
           let bVal = layoutMap.has(b.i) ? -layoutMap.get(b.i)[0] : 1;
           let diff = bVal - aVal;
@@ -914,22 +914,31 @@ const App = () => {
         }
         layoutList.set(layoutName, layoutMap);
       }
+      if (!layoutList.has(DEFAULT_LAYOUT)) {
+        layoutList.set(DEFAULT_LAYOUT, new Map());
+      }
       layoutLists.set(envName, layoutList);
     }
-    let currList = getCurrLayoutList();
-    let layoutID = selection.layoutID;
-    if (!currList.has(selection.layoutID)) {
-      // If the current view was deleted by someone else (eek)
-      layoutID = DEFAULT_LAYOUT;
-    }
-    setStoreMeta((prev) => ({
-      ...prev,
-      layoutLists: layoutLists,
-    }));
-    setSelection((prev) => ({
-      ...prev,
-      layoutID: layoutID,
-    }));
+    setStoreMeta((prev) => {
+      const nextLayoutLists = new Map(layoutLists);
+      prev.envList.forEach((env) => {
+        if (!nextLayoutLists.has(env)) {
+          nextLayoutLists.set(env, new Map([[DEFAULT_LAYOUT, new Map()]]));
+        }
+      });
+      return {
+        ...prev,
+        layoutLists: nextLayoutLists,
+      };
+    });
+    setSelection((prev) => {
+      const currList = layoutLists.get(prev.envIDs[0]);
+      const layoutID =
+        currList && currList.has(prev.layoutID)
+          ? prev.layoutID
+          : DEFAULT_LAYOUT;
+      return prev.layoutID === layoutID ? prev : { ...prev, layoutID };
+    });
   };
 
   const publishEvent = (event) => {

@@ -569,4 +569,48 @@ test.describe('Saved view when the environment changes', () => {
     await expect(page.locator(currentView)).toHaveText('current');
     await expectRepackKeepsPanes(page, alpha);
   });
+
+  test('Remote view deletion resets the selected view without crashing', async ({
+    page,
+    context,
+  }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+    const peer = await context.newPage();
+    peer.on('pageerror', (err) => pageErrors.push(err));
+    try {
+      await peer.goto(`/env/${alpha}`);
+      await expect(peer.locator('.layout .react-grid-item')).toHaveCount(2);
+
+      // select the view created by `beforeEach` in the second tab
+      await peer.locator(currentView).click();
+      await peer.locator(viewselect + "a[href='#myview']").click();
+      await expect(peer.locator(currentView)).toHaveText('myview');
+
+      // delete the view from the first tab
+      await page.locator(viewbutton).click();
+      const section = page.locator(viewmodal);
+      const savedView = section.getByRole('combobox', { name: 'Saved view' });
+      await savedView.selectOption('myview');
+      await section.getByRole('button', { name: 'Delete view' }).click();
+      await expect(savedView).toHaveValue('current');
+      await section.press('Escape');
+
+      // second tab must fall back to the default view, remove the deleted
+      // option, and repack cleanly
+      await expect(peer.locator(currentView)).toHaveText('current');
+      await peer.locator(currentView).click();
+      await expect(peer.locator(viewselect + "a[href='#myview']")).toHaveCount(
+        0
+      );
+      await expect(peer.locator(viewselect + "a[href='#current']")).toHaveCount(
+        1
+      );
+      await peer.keyboard.press('Escape');
+      await expectRepackKeepsPanes(peer, alpha);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await peer.close();
+    }
+  });
 });
