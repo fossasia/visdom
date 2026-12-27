@@ -113,7 +113,7 @@ def test_list_legend_is_unchanged(capture_send, method):
     "legend, expected",
     [
         (np.array(["first", "second"]), ["first", "second"]),
-        (np.array([10, 20]), [10, 20]),
+        (np.array([10, 20]), ["10", "20"]),
         (np.array([b"first", b"second"]), ["first", "second"]),
         (np.array([[b"first"], [b"second"]]), ["first", "second"]),
     ],

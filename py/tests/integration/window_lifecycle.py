@@ -427,6 +427,28 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
         self.assertEqual(pane["title"], "Mine")
         self.assertEqual(pane["content"]["data"][0]["y"], [0.9, 0.5])
 
+    def test_line_numeric_ndarray_legend_appends_to_matching_trace(self):
+        vis = self.client(True)
+        vis.line(
+            X=np.array([0.0, 1.0]),
+            Y=np.array([[1.0, 2.0], [3.0, 4.0]]),
+            win="num_legend",
+            opts={"legend": np.array([10, 20])},
+        )
+        vis.line(
+            X=np.array([2.0]),
+            Y=np.array([5.0]),
+            win="num_legend",
+            update="append",
+            name="10",
+        )
+        traces = self.get_win_data("num_legend")["content"]["data"]
+        self.assertEqual(len(traces), 2)
+        self.assertEqual([t["name"] for t in traces], ["10", "20"])
+        self.assertEqual(traces[0]["x"], [0.0, 1.0, 2.0])
+        self.assertEqual(traces[0]["y"], [1.0, 3.0, 5.0])
+        self.assertEqual(traces[1]["y"], [2.0, 4.0])
+
     def test_learning_curve_append_with_a_plotly_title_creates_the_same_pane(self):
         """The layout is titled by layoutopts, the pane by opts, either way."""
         opts = {"layoutopts": {"plotly": {"title": {"text": "Inner plot"}}}}

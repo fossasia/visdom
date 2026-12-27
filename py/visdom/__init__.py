@@ -713,10 +713,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
@@ -4402,6 +4401,9 @@ class Visdom(object):
             assert K <= len(
                 opts["legend"]
             ), "largest label should not be greater than size of the legends table"
+            opts["legend"] = [
+                None if label is None else str(label) for label in opts["legend"]
+            ]
         else:
             opts.pop("legend", None)
 
