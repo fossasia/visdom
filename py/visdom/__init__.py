@@ -3685,9 +3685,9 @@ class Visdom(object):
         finite = np.isfinite(heatmap)
         h_min = np.min(heatmap, where=finite, initial=np.inf)
         h_max = np.max(heatmap, where=finite, initial=-np.inf)
-        # A sum of probabilities can round a couple of steps past one.
+        # Summing many softmax probabilities can accumulate rounding error.
         # An absolute tolerance around zero would erase small signed ranges.
-        tol = min(np.finfo(np.float32).eps, 2 * np.finfo(heatmap.dtype).eps)
+        tol = max(np.finfo(heatmap.dtype).eps, 1e-12)
         # Constant out-of-range maps still have zero overlay strength.
         near_one = 1.0 - tol <= h_min < h_max <= 1.0 + tol
         if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0) and not near_one:

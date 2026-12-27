@@ -17,6 +17,14 @@ pytestmark = pytest.mark.unit
 EPS = np.finfo(np.float32).eps
 
 
+def _softmax_sums():
+    # Uniform and peaked logits accumulate different float64 rounding errors.
+    logits = np.zeros((100, 2), dtype=np.float64)
+    logits[1:, 1] = -50.0
+    weights = np.exp(logits)
+    return (weights / weights.sum(axis=0)).sum(axis=0)
+
+
 def _extreme_overlay(dtype):
     limit = np.finfo(dtype).max
     return np.array([-limit, 0, limit, np.nan, np.inf, -np.inf], dtype=dtype)
@@ -34,6 +42,8 @@ def _extreme_overlay(dtype):
         (np.array([1.0, 1.0 + 2**-52, 1.0 + 2**-51]), [1.0, 1.0, 1.0]),
         ([-EPS, 0.0, EPS, np.inf], [0.0, 0.5, 1.0, 1.0]),
         (np.array([-1e-8, 0.0, 1e-8]), [0.0, 0.5, 1.0]),
+        (_softmax_sums(), [1.0, 1.0]),
+        (np.array([1.0, 1.0 + 2e-12]), [0.0, 1.0]),
         (np.array([1.0, 1.0 + 1e-8]), [0.0, 1.0]),
         ([0.5, 1.0 + EPS], [0.0, 1.0]),
         ([1.0, 1.0 + EPS], [1.0, 1.0]),
