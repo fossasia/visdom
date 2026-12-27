@@ -37,7 +37,7 @@ import base64 as b64  # type: ignore
 from decimal import Decimal
 import numbers
 import operator
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote, unquote, urlparse, urlunparse
 import logging
 import warnings
 import time
@@ -205,6 +205,11 @@ def _refusal_reason(body):
 
 SESSION_IDLE_TIMEOUT = 600
 SESSION_IDLE_CHECK_INTERVAL = 60
+
+# requests' (connect, read) for a POST. The read half is unbounded because a
+# send can carry a video the server is still writing out; a caller that
+# cannot wait that long sets its own.
+POST_TIMEOUT = (20, None)
 
 KEY_HEADERS = ("X-API-KEY", "X-Visdom-Workspace")
 
@@ -474,6 +479,22 @@ def _scrub_dict(d):
     return d
 
 
+def _scrub_layout_update(layout):
+    """Drop unset fields without turning them into explicit empty-dict resets."""
+    if not isinstance(layout, dict):
+        return layout
+    result = {}
+    for name, value in layout.items():
+        if value is None:
+            continue
+        cleaned = _scrub_layout_update(value)
+        # A supplied {} resets an object; a dict emptied by scrubbing is omitted.
+        if isinstance(value, dict) and value and not cleaned:
+            continue
+        result[name] = cleaned
+    return result
+
+
 TICK_FIELD_SUFFIXES = (
     "type",
     "label",
@@ -555,7 +576,7 @@ def _axisformat3d(xyz, opts):
         }
 
 
-def _opts2layout(opts, is3d=False):
+def _opts2layout(opts, is3d=False, *, partial=False):
     tight = opts.get("tight_layout", False)
     layout = {
         "showlegend": opts.get("showlegend", opts.get("legend") is not None),
@@ -567,6 +588,24 @@ def _opts2layout(opts, is3d=False):
             "b": opts.get("marginbottom", 0 if (is3d or tight) else 60),
         },
     }
+
+    if partial:
+        # Creation defaults must not overwrite options omitted from an update.
+        if "legend" not in opts and "showlegend" not in opts:
+            del layout["showlegend"]
+        if "tight_layout" not in opts:
+            layout["margin"] = {
+                side: opts[option]
+                for side, option in (
+                    ("l", "marginleft"),
+                    ("r", "marginright"),
+                    ("t", "margintop"),
+                    ("b", "marginbottom"),
+                )
+                if option in opts
+            }
+            if not layout["margin"]:
+                del layout["margin"]
 
     if is3d:
         layout["scene"] = {
@@ -587,7 +626,19 @@ def _opts2layout(opts, is3d=False):
     if layout_opts is not None:
         if "plotly" in layout_opts:
             layout.update(layout_opts["plotly"])
-    return _scrub_dict(_normalize_title_strings(layout))
+    layout = _normalize_title_strings(layout)
+    if not partial:
+        return _scrub_dict(layout)
+
+    layout = _scrub_layout_update(layout)
+    if not is3d and opts.get("tight_layout") is not None:
+        for axis in ("xaxis", "yaxis"):
+            axis_options = layout.get(axis)
+            if axis_options is None:
+                layout[axis] = {"automargin": bool(tight)}
+            elif isinstance(axis_options, dict) and axis_options:
+                axis_options.setdefault("automargin", bool(tight))
+    return layout
 
 
 def _normalize_labels(Y, max_label=None):
@@ -708,10 +759,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
@@ -1333,6 +1383,10 @@ def _json_legend_label(label):
     return label
 
 
+class _LineMode(str):
+    """The display mode ``line`` fills in for ``scatter``, not one a caller chose."""
+
+
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
     # Boolean addition acts like OR, and float16 can round adjacent heights
@@ -1469,8 +1523,9 @@ def _without_userinfo(url):
     """``url`` with any ``user:password@`` dropped from its host.
 
     ``show()`` puts the server URL in markup a notebook saves and people
-    share, and ``__repr__`` prints it. A password typed into ``server=`` has
-    no business in either.
+    share, ``__repr__`` prints it, and the connection diagnostics name it in
+    a warning the same notebook saves. A password typed into ``server=`` has
+    no business in any of them.
     """
     parsed = urlparse(url)
     if "@" not in parsed.netloc:
@@ -1507,11 +1562,17 @@ def _embed_size(value):
 
     A number is pixels, matching the ``height=600`` default, and has to be
     finite and positive; a string is the CSS the caller wants, such as
-    ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these end up in a ``style`` attribute, and a
-    second declaration smuggled in after a semicolon would be styling the
-    notebook rather than sizing the frame.
+    ``"100%"`` or ``"40vh"``. It has to be a length and nothing else -- these
+    end up in a ``style`` attribute, and a second declaration smuggled in after
+    a semicolon would be styling the notebook rather than sizing the frame.
     """
-    if isinstance(value, bool) or not isinstance(value, numbers.Number):
+    if isinstance(value, bool):
+        raise ValueError(
+            "iframe dimensions must be a number or a CSS length, got {0!r}".format(
+                value
+            )
+        )
+    if not isinstance(value, numbers.Number):
         text = str(value).strip()
         if not text or ";" in text:
             raise ValueError(
@@ -1562,7 +1623,39 @@ class _NotebookEmbed:
         )
 
 
+_SOCKS_PROXY_SCHEMES = frozenset({"socks4", "socks4a", "socks5", "socks5h"})
+
+
+def _parse_proxy_url(proxy_url):
+    """Extract ``(host, port, auth, proxy_type)`` from a proxy URL or ``host:port``."""
+    if not isinstance(proxy_url, str):
+        return None, None, None, None
+    proxy_url = proxy_url.strip()
+    if not proxy_url:
+        return None, None, None, None
+    has_scheme = "://" in proxy_url
+    candidate = proxy_url if has_scheme else "http://{}".format(proxy_url)
+    try:
+        parsed = urlparse(candidate)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']") from None
+    if not host:
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']: missing host")
+    auth = None
+    if parsed.username is not None or parsed.password is not None:
+        auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
+    scheme = parsed.scheme.lower()
+    proxy_type = None if (not has_scheme or scheme == "http") else scheme
+    return host, port, auth, proxy_type
+
+
 class Visdom(object):
+    # A class attribute rather than a constructor argument: the constructor
+    # POSTs before it returns, so there is no instance to set it on yet.
+    post_timeout = POST_TIMEOUT
+
     def __init__(
         self,
         server="http://localhost",
@@ -1617,6 +1710,13 @@ class Visdom(object):
         ), "base_url should not end with / as it is appended automatically"
 
         self.ipv6 = ipv6
+        # Whether this client's environment exists on the server. A caller
+        # that deep-links to it rather than plotting into it -- the notebook
+        # embed does -- has a 404 to show otherwise.
+        self._env_registered = False
+        # The status of the last POST, or None when it never reached a
+        # response. Read by _register_env, right after its own send.
+        self._last_post_status = None
         self.env = (
             env.replace("/", "_")
             .replace("\\", "_")
@@ -1641,11 +1741,26 @@ class Visdom(object):
         self._last_post_time = time.time()
         self.session_idle_timeout = session_idle_timeout
         self.session_idle_check_interval = session_idle_check_interval
-        self.proxies = proxies
+        self.proxies = (
+            {
+                k: v.strip()
+                for k, v in proxies.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+            if proxies is not None
+            else None
+        )
         self.http_proxy_host = None
         self.http_proxy_port = None
-        if proxies is not None and "http" in proxies:
-            self.http_proxy_host, self.http_proxy_port = proxies["http"].split(":")
+        self.http_proxy_auth = None
+        self.http_proxy_type = None
+        if self.proxies and "http" in self.proxies:
+            (
+                self.http_proxy_host,
+                self.http_proxy_port,
+                self.http_proxy_auth,
+                self.http_proxy_type,
+            ) = _parse_proxy_url(self.proxies["http"])
 
         if http_proxy_host is not None or http_proxy_port is not None:
             warnings.warn(
@@ -1654,10 +1769,13 @@ class Visdom(object):
             )
             self.http_proxy_host = http_proxy_host
             self.http_proxy_port = http_proxy_port
+            self.http_proxy_auth = None
+            self.http_proxy_type = None
 
         self.username = username
         if self.username:
             assert password, "no password given for authentication"
+            # Login wire format shared with run_server.py, not password storage.
             self.password = hashlib.sha256(password.encode("utf-8")).hexdigest()
 
         self.api_key = api_key
@@ -1686,20 +1804,16 @@ class Visdom(object):
         # storage for data associated with specific windows
 
         # Setup for online interactions
-        result = self._send({"eid": env}, endpoint="env/" + env)
-        if result is False:
+        if not self._register_env(env):
+            # Without the userinfo: a notebook saves this message into the
+            # .ipynb, which is no place for a password typed into server=.
+            unreachable = "Could not connect to server at {}:{}.".format(
+                _without_userinfo(self.server), self.port
+            )
             if self.raise_exceptions:
-                raise ConnectionError(
-                    "Could not connect to server at {}:{}.".format(
-                        self.server, self.port
-                    )
-                )
+                raise ConnectionError(unreachable)
             else:
-                logger.warning(
-                    "Could not connect to server at {}:{}.".format(
-                        self.server, self.port
-                    )
-                )
+                logger.warning(unreachable)
         # when talking to a server, get a backchannel
         if use_incoming_socket:
             self.setup_socket()
@@ -1764,9 +1878,10 @@ class Visdom(object):
             return sess
 
     def _start_session_reaper(self):
+        stop = self._session_reaper_stop = threading.Event()
+
         def run_reaper():
-            while True:
-                time.sleep(self.session_idle_check_interval)
+            while not stop.wait(self.session_idle_check_interval):
                 idle_for = time.time() - self._last_post_time
                 if idle_for <= self.session_idle_timeout:
                     continue
@@ -1791,6 +1906,28 @@ class Visdom(object):
             target=run_reaper, name="Visdom-Session-Reaper", daemon=True
         )
         self.session_reaper_thread.start()
+
+    def _stop_session_reaper(self, timeout=1.0):
+        """Stop the session reaper thread and close the HTTP session.
+
+        For a caller that holds clients only for a while -- the notebook magic,
+        which releases them on ``%unload_ext`` -- so a discarded client does
+        not leave its thread running for the life of the process. The client
+        still works afterwards: the next send opens a new session.
+        """
+        stop = getattr(self, "_session_reaper_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "session_reaper_thread", None)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+        with self._session_lock:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                except Exception:
+                    pass
+                self._session = None
 
     def register_event_handler(self, handler, target, env=None):
         assert callable(handler), "Event handler must be a function"
@@ -1921,10 +2058,23 @@ class Visdom(object):
                     "Cookie": "user_password="
                     + self.session.cookies.get("user_password", "")
                 }
+                proxy_type = getattr(self, "http_proxy_type", None)
+                if proxy_type is not None and proxy_type not in _SOCKS_PROXY_SCHEMES:
+                    self.use_socket = False
+                    raise ValueError(
+                        "Unsupported WebSocket proxy scheme: {}".format(proxy_type)
+                    )
+                proxy_port = self.http_proxy_port
+                if self.http_proxy_host and not proxy_port:
+                    proxy_port = 1080 if proxy_type else 80
                 connect_kwargs = {
                     "http_proxy_host": self.http_proxy_host,
-                    "http_proxy_port": self.http_proxy_port,
+                    "http_proxy_port": proxy_port,
                 }
+                if getattr(self, "http_proxy_auth", None) is not None:
+                    connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
+                if self.http_proxy_host:
+                    connect_kwargs["proxy_type"] = proxy_type or "http"
                 if ws_scheme == "wss":
                     if isinstance(self.ssl_verify, str):
                         connect_kwargs["sslopt"] = {
@@ -1957,7 +2107,10 @@ class Visdom(object):
                     ws.run_forever(ping_timeout=100.0, **connect_kwargs)
                     ws.close()
             except Exception as e:
-                logger.error("Socket had error {}, attempting restart".format(e))
+                if self.use_socket:
+                    logger.error("Socket had error {}, attempting restart".format(e))
+                else:
+                    logger.error("Socket had error {}, disabling socket".format(e))
             if self.use_socket:
                 time.sleep(3)
 
@@ -2063,6 +2216,25 @@ class Visdom(object):
             seen.popitem(last=False)
         logger.warning(message)
 
+    def _register_env(self, env):
+        """Create ``env`` on the server. ``False`` when no server answered.
+
+        A method rather than a line in ``__init__`` so that a caller holding a
+        client built while the server was down -- whose frame would show the
+        ``404`` -- can ask again instead of carrying the failure for the life
+        of the process.
+
+        An answer is not an agreement: a read-only server, or one that wants a
+        login, is reachable but refuses the env. That is no connection error,
+        so only ``_env_registered`` records it.
+        """
+        self._last_post_status = None
+        result = self._send({"eid": env}, endpoint="env/" + env)
+        status = self._last_post_status
+        reached = result is not False
+        self._env_registered = reached and (status is None or status < 400)
+        return reached
+
     def _handle_post(self, url, data=None):
         """
         This function has the responsibility of sending the request to the
@@ -2074,7 +2246,8 @@ class Visdom(object):
         self._last_post_time = time.time()
         had_session = self._session is not None
         try:
-            r = self.session.post(url, data=data, timeout=(20, None))
+            r = self.session.post(url, data=data, timeout=self.post_timeout)
+            self._last_post_status = r.status_code
             self._note_refusal(r.status_code, r.text)
             return r.text
         except requests.exceptions.SSLError:
@@ -2090,7 +2263,8 @@ class Visdom(object):
                 except Exception:
                     pass
                 self._session = None
-            r = self.session.post(url, data=data, timeout=(20, None))
+            r = self.session.post(url, data=data, timeout=self.post_timeout)
+            self._last_post_status = r.status_code
             self._note_refusal(r.status_code, r.text)
             return r.text
 
@@ -2151,7 +2325,7 @@ class Visdom(object):
                 "If using a self-signed certificate, pass ssl_verify=False. "
                 "If using mkcert, run: "
                 "export REQUESTS_CA_BUNDLE=$(mkcert -CAROOT)/rootCA.pem".format(
-                    self.server, self.port
+                    _without_userinfo(self.server), self.port
                 )
             )
             if self.raise_exceptions:
@@ -3293,6 +3467,34 @@ class Visdom(object):
             )
         return win
 
+    def _send_image_payload(self, b64encoded, image_type, win, env, opts):
+        data = [
+            {
+                "content": {
+                    "src": "data:image/" + image_type + ";base64," + b64encoded,
+                    "caption": opts.get("caption"),
+                },
+                "type": "image_history" if opts.get("store_history") else "image",
+            }
+        ]
+
+        msg = {
+            "data": data,
+            "win": win,
+            "eid": env,
+            "opts": opts,
+        }
+        endpoint = "events"
+        if opts.get("store_history") and win is not None:
+            if self.use_preflight_checks:
+                if self.win_exists(win, env):
+                    endpoint = "update"
+            else:
+                msg["append"] = True
+                endpoint = "update"
+
+        return self._send(msg, endpoint=endpoint)
+
     @pytorch_wrap
     def image(self, img, win=None, env=None, opts=None):
         """
@@ -3371,33 +3573,7 @@ class Visdom(object):
         im.save(buf, format=image_type.upper(), **imsave_args)
 
         b64encoded = b64.b64encode(buf.getvalue()).decode("utf-8")
-
-        data = [
-            {
-                "content": {
-                    "src": "data:image/" + image_type + ";base64," + b64encoded,
-                    "caption": opts.get("caption"),
-                },
-                "type": "image_history" if opts.get("store_history") else "image",
-            }
-        ]
-
-        msg = {
-            "data": data,
-            "win": win,
-            "eid": env,
-            "opts": opts,
-        }
-        endpoint = "events"
-        if opts.get("store_history") and win is not None:
-            if self.use_preflight_checks:
-                if self.win_exists(win, env):
-                    endpoint = "update"
-            else:
-                msg["append"] = True
-                endpoint = "update"
-
-        return self._send(msg, endpoint=endpoint)
+        return self._send_image_payload(b64encoded, image_type, win, env, opts)
 
     def image_select(self, win, selected, env=None):
         """
@@ -3882,17 +4058,136 @@ class Visdom(object):
             videodata += "<p>%s</p>" % html.escape(str(opts["caption"]))
         return self.text(text=videodata, win=win, env=env, opts=opts)
 
+    @pytorch_wrap
+    def gif(
+        self,
+        tensor=None,
+        dim="LxHxWxC",
+        giffile=None,
+        win=None,
+        env=None,
+        opts=None,
+    ):
+        """
+        This function displays an animated GIF. It takes as input the filename
+        or `pathlib.Path` (`os.PathLike` supported) of an existing GIF via
+        `giffile`, or a 4D `LxHxWxC` or `LxCxHxW` `tensor` containing the frames
+        in RGB/RGBA/grayscale order, as specified by `dim`.
+
+        The following `opts` are supported:
+
+        - `opts.fps`: frames per second when encoding a tensor (`number` > 0; default = `10`)
+        - `opts.duration`: per-frame duration in milliseconds, overriding `fps` when encoding a tensor (`integer` > 0)
+        - `opts.loop`: number of loops when encoding a tensor (`integer` >= 0, `0` loops forever; `boolean` also accepted; default = `0`)
+        - `opts.normalize`: min-max scale float tensor to [0, 255] (`boolean`; default = `False`)
+        - `opts.caption`: caption below the GIF (`string`; optional)
+        - `opts.store_history`: append to image history pane (`boolean`)
+        """
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+        assert (
+            tensor is not None or giffile is not None
+        ), "should specify gif tensor or file"
+
+        if tensor is None:
+            giffile = os.fsdecode(giffile)
+            bytestr = loadfile(giffile)
+            with Image.open(BytesIO(bytestr)) as im:
+                if im.format != "GIF":
+                    raise ValueError(
+                        f"Expected a GIF file, got {im.format or 'unknown format'}"
+                    )
+                opts["width"] = opts.get("width", im.size[0])
+                opts["height"] = opts.get("height", im.size[1])
+        else:
+            assert tensor.ndim == 4, "gif should be in 4D tensor"
+            assert tensor.shape[0] > 0, "gif tensor must contain at least one frame"
+            assert (
+                dim == "LxHxWxC" or dim == "LxCxHxW"
+            ), "dimension argument should be LxHxWxC or LxCxHxW"
+            if dim == "LxCxHxW":
+                tensor = tensor.transpose([0, 2, 3, 1])
+
+            nchannels = tensor.shape[-1]
+            if nchannels not in (1, 3, 4):
+                raise ValueError(
+                    f"Unsupported number of image channels: {nchannels}. "
+                    "Only 1 (grayscale), 3 (RGB), or 4 (RGBA) channels are supported."
+                )
+
+            if np.issubdtype(tensor.dtype, np.floating):
+                tensor = _float_image_to_uint8(tensor, opts.get("normalize", False))
+            if tensor.dtype == np.bool_:
+                tensor = tensor.astype(np.uint8) * 255
+            elif np.issubdtype(tensor.dtype, np.integer) and tensor.dtype != np.uint8:
+                tensor = np.uint8(np.clip(tensor, 0, 255))
+            elif tensor.dtype != np.uint8:
+                raise TypeError(
+                    f"Unsupported tensor dtype for gif: {tensor.dtype}. "
+                    "Expected uint8, integer, bool, or float."
+                )
+            opts["width"] = opts.get("width", tensor.shape[2])
+            opts["height"] = opts.get("height", tensor.shape[1])
+
+            mode = {1: "L", 3: "RGB", 4: "RGBA"}[nchannels]
+            frames = [
+                Image.fromarray(
+                    tensor[i, :, :, 0] if nchannels == 1 else tensor[i],
+                    mode=mode,
+                )
+                for i in range(tensor.shape[0])
+            ]
+
+            if "duration" in opts and opts["duration"] is not None:
+                duration_ms = float(opts["duration"])
+                assert duration_ms > 0, "duration should be positive"
+            else:
+                fps = opts.get("fps", 10)
+                assert fps > 0, "fps should be positive"
+                duration_ms = 1000.0 / fps
+            duration = max(20, int(round(duration_ms / 10.0)) * 10)
+
+            loop_opt = opts.get("loop", 0)
+            if isinstance(loop_opt, bool):
+                loop = 0 if loop_opt else None
+            else:
+                loop = operator.index(loop_opt)
+                assert loop >= 0, "loop count should be >= 0"
+
+            save_kwargs = {
+                "format": "GIF",
+                "save_all": True,
+                "append_images": frames[1:],
+                "duration": duration,
+            }
+            if mode == "RGBA":
+                save_kwargs["disposal"] = 2
+            if loop is not None:
+                save_kwargs["loop"] = loop
+
+            buf = BytesIO()
+            frames[0].save(buf, **save_kwargs)
+            bytestr = buf.getvalue()
+
+        b64encoded = b64.b64encode(bytestr).decode("utf-8")
+        return self._send_image_payload(b64encoded, "gif", win, env, opts)
+
     def update_window_opts(self, win, opts, env=None):
         """
         This function allows pushing new options to an existing plot window
-        without updating the content
+        without updating the content. Options not supplied or set to None
+        are preserved. An empty dict in layoutopts["plotly"] explicitly resets
+        that layout object. Upgrade the Python client and server together to obtain
+        this behavior; older peers may retain the previous layout resets.
         """
-        layout = _opts2layout(opts)
+        opts = {key: value for key, value in opts.items() if value is not None}
+        layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D
         # window's scene and ignores them on a 2D one.
         # ``layoutopts`` can take the scene out with a ``None``.
-        scene = _opts2layout(opts, is3d=True).get("scene")
+        scene = _opts2layout(opts, is3d=True, partial=True).get("scene")
         if scene:
             layout["scene"] = scene
         data_to_send = {
@@ -4168,6 +4463,13 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         opts = {} if opts is None else dict(opts)
+        explicit_opts = [
+            opt
+            for opt in ("mode", "markersize")
+            if opts.get(opt) is not None
+            # ``line`` always fills in a mode, which the caller did not choose.
+            and not isinstance(opts[opt], _LineMode)
+        ]
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
         else:
@@ -4367,6 +4669,9 @@ class Visdom(object):
         if update:
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
+            if explicit_opts:
+                # The trace also carries defaults, which must not restyle a plot.
+                data_to_send["explicit_opts"] = explicit_opts
             if send_layout_create:
                 create_opts = dict(create_defaults or {}, **opts)
                 data_to_send["layout_create"] = _opts2layout(create_opts, is3d)
@@ -4499,7 +4804,7 @@ class Visdom(object):
                 stacklevel=2,
             )
             opts["fillarea"] = False
-        opts["mode"] = "lines+markers" if opts.get("markers") else "lines"
+        opts["mode"] = _LineMode("lines+markers" if opts.get("markers") else "lines")
 
         _title2str(opts)
         _assert_opts(opts)
@@ -4989,7 +5294,19 @@ class Visdom(object):
             y_true = np.asarray(y_true).ravel()
             y_pred = np.asarray(y_pred).ravel()
             if labels is None:
-                labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
+                if (
+                    y_true.dtype.kind in "iu"
+                    and y_pred.dtype.kind in "iu"
+                    and np.result_type(y_true, y_pred).kind == "f"
+                ):
+                    # Mixed signed and unsigned integers can be promoted to
+                    # float64, which cannot distinguish every 64-bit label.
+                    labels = sorted(
+                        set(np.unique(y_true).tolist())
+                        | set(np.unique(y_pred).tolist())
+                    )
+                else:
+                    labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
         else:
             cm = np.asarray(cm)
             if cm.ndim != 2 or cm.shape[0] != cm.shape[1]:
@@ -5590,16 +5907,49 @@ class Visdom(object):
         - `opts.legend`  : `list` containing legend names
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
-        if X.ndim == 1:
-            X = X[:, None]
+        X = np.asarray(X)
+        if X.ndim > 2:
+            X = np.squeeze(X)
+        assert (
+            X.ndim == 0 or X.ndim == 1 or X.ndim == 2
+        ), "X should be one or two-dimensional"
+        assert X.size > 0, "X should have at least one point"
+
+        # A (1, M) row matrix (M > 1) with a single-value Y specifies one
+        # timestamp across M series (#2051). Otherwise preserve legacy behavior
+        # and treat it as a 1D sequence of M points.
+        is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
+        single_ts_multi_series = (
+            is_row_matrix and Y is not None and np.asarray(Y).size == 1
+        )
+        if is_row_matrix and not single_ts_multi_series:
+            X = np.squeeze(X)
+
+        is_1d_x = X.ndim <= 1
+        if is_1d_x:
+            X = np.atleast_1d(X)[:, None]
 
         if Y is None:
-            Y = np.arange(1, X.shape[0] + 1)
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
-        if Y.ndim == 1:
-            Y = Y[:, None]
+            Y = np.arange(1, X.shape[0] + 1)[:, None]
+        else:
+            Y = np.asarray(Y)
+            if Y.ndim > 2:
+                Y = np.squeeze(Y)
+            assert (
+                Y.ndim == 0 or Y.ndim == 1 or Y.ndim == 2
+            ), "Y should be one or two-dimensional"
+
+            if single_ts_multi_series:
+                Y = np.atleast_2d(Y)
+            else:
+                if (
+                    Y.ndim == 2
+                    and Y.shape[0] == 1
+                    and (is_1d_x or (X.shape[0] > 1 and Y.shape[1] == X.shape[0]))
+                ):
+                    Y = np.squeeze(Y)
+                if Y.ndim <= 1:
+                    Y = np.atleast_1d(Y)[:, None]
         assert Y.shape[0] == X.shape[0], "number of rows in X and Y must match"
         assert (
             Y.shape[1] == 1 or Y.shape[1] == X.shape[1]
@@ -5639,7 +5989,7 @@ class Visdom(object):
         third array called `values`, which is used to display a numerical
         value when hovering over a sector. If provided, the `values` array
         must be the same length as `labels` and `parents`, and every entry
-        must be a non-negative, non-NaN number -- omit `values` entirely if
+        must be a finite, non-negative number -- omit `values` entirely if
         some sectors don't have a known value, rather than passing NaN.
 
 
@@ -5711,7 +6061,7 @@ class Visdom(object):
 
         if values is not None:
             try:
-                values = np.asarray(values, dtype=np.float64)
+                values = np.array(values, dtype=np.float64, copy=True)
             except (TypeError, ValueError):
                 raise AssertionError("values must be numeric")
             values = np.atleast_1d(np.squeeze(values))
@@ -5719,8 +6069,12 @@ class Visdom(object):
             assert len(values) == len(
                 labels
             ), "length of values should be equal to length of labels and parents"
-            assert not np.any(np.isnan(values)), "values cannot contain NaN"
-            assert np.all(values >= 0), "values cannot contain negative numbers"
+            if np.any(np.isnan(values)):
+                raise AssertionError("values cannot contain NaN")
+            if not np.all(values >= 0):
+                raise AssertionError("values cannot contain negative numbers")
+            if np.any(values == np.inf):
+                raise AssertionError("values must be finite")
 
             data_dict[0]["values"] = values.tolist()
 
@@ -5876,7 +6230,7 @@ class Visdom(object):
 
         - `source`: source node index of each link (`N` array of ints)
         - `target`: target node index of each link (`N` array of ints)
-        - `value` : magnitude of each link (`N` array of non-negative numbers)
+        - `value` : magnitude of each link (`N` array of finite, non-negative numbers)
 
         `labels` is an optional list of node names. If omitted, nodes are
         referenced by their index alone.
@@ -5902,7 +6256,7 @@ class Visdom(object):
 
         source = np.asarray(source)
         target = np.asarray(target)
-        value = np.asarray(value)
+        value = np.array(value, copy=True)
         for name, arr in (("source", source), ("target", target), ("value", value)):
             assert arr.ndim <= 1, "sankey {} must be 1-D, got shape {}".format(
                 name, arr.shape
@@ -5921,7 +6275,10 @@ class Visdom(object):
         assert (
             target == target.astype(int)
         ).all(), "sankey target indices must be integers"
-        assert (value >= 0).all(), "sankey link values must be non-negative"
+        if not (value >= 0).all():
+            raise AssertionError("sankey link values must be non-negative")
+        if np.any(value == np.inf):
+            raise AssertionError("sankey link values must be finite")
 
         labels = labels if labels is not None else opts.get("labels")
         if labels is not None and len(source) > 0:
