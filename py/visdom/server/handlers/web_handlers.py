@@ -54,22 +54,25 @@ from visdom.utils.server_utils import (
     register_window,
     broadcast_envs,
     broadcast_tags,
+    broadcast_undo_state,
     escape_eid,
     compare_envs,
     load_env,
     broadcast,
+    is_legend,
     update_window,
     scene_update_is_noop,
     hash_password_off_loop,
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
+    send_to_sources,
     LazyEnvData,
     check_max_points,
     trim_plot_points,
 )
 from visdom.server import internal, metrics
-from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
     Experiment,
@@ -175,6 +178,8 @@ class UpdateHandler(BaseHandler):
         for key, val in (args.get("opts") or {}).items():
             if val is None:
                 continue
+            if key == "legend" and not is_legend(val):
+                continue
             if key == "caption":
                 if not isinstance(content, dict) or content.get("caption") != val:
                     return False
@@ -207,6 +212,8 @@ class UpdateHandler(BaseHandler):
         if not isinstance(pdata, list):
             return True
         legend = args["opts"]["legend"]
+        if not is_legend(legend):
+            return True
         name = args.get("name")
         if name is not None:
             if not legend:
@@ -1040,7 +1047,7 @@ class CloseHandler(BaseHandler):
         if panes:
             try:
                 with hold_envs(handler, [eid]):
-                    await push_deleted_many_off_loop(handler, eid, panes)
+                    undo_count = await push_deleted_many_off_loop(handler, eid, panes)
             except BaseException:
                 # ``BaseException`` because a cancelled request loses the panes
                 # exactly as a failed write does: the await is where the close
@@ -1084,13 +1091,25 @@ class CloseHandler(BaseHandler):
                 # just written, so there is nothing left to announce.
                 return
 
-        for key, _p_data in closed:
+        for key, p_data in closed:
+            if p_data is not None:
+                event = {
+                    "event_type": "close",
+                    "target": key,
+                    "eid": eid,
+                    # A script can close a whole env, and encoding every pane
+                    # here would block the loop.
+                    "pane_data": None,
+                }
+                send_to_sources(handler, event)
             if key in env["jsons"]:
                 # A pane was written back under this id while the undo stack
                 # was: the window there now is a new one, not the one this
                 # close popped, and it is not this close's to announce.
                 continue
             broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
+        if panes:
+            broadcast_undo_state(handler, eid, handler.storage, undo_count)
 
     @check_auth
     @check_readonly
@@ -1386,43 +1405,6 @@ class CompareHandler(BaseHandler):
                 return
 
 
-def _decode_json_body(body, blank_body_reason=None):
-    """Return a request body decoded into a dict of arguments.
-
-    Shared by handlers whose bodies are JSON objects, so an empty body is read
-    as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
-
-    ``blank_body_reason`` names the reason a blank body -- empty, or nothing
-    but whitespace once decoded, which is wider than what byte-wise whitespace
-    covers -- is refused instead of read as an empty object. The one route that
-    needs it is ``/close``, where an empty object names the default env and
-    every pane in it. Refusing the body here, where it is decoded, is what
-    keeps what the guard refuses from ever differing from what the decoder
-    would read.
-    """
-    try:
-        text = tornado.escape.to_basestring(body).strip()
-        if not text:
-            if blank_body_reason is not None:
-                raise tornado.web.HTTPError(400, reason=blank_body_reason)
-            return {}
-        args = tornado.escape.json_decode(text)
-    except (ValueError, RecursionError) as error:
-        # A body nested past the recursion limit is as unreadable as one that
-        # is not JSON at all; without the second catch it escaped the handler
-        # and reached the client as a 500.
-        raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
-        ) from error
-    if not isinstance(args, Mapping):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    return args
-
-
 def _validated_eid(args):
     """Return the eid a request names, or ``main`` when it names none.
 
@@ -1623,7 +1605,18 @@ class IndexHandler(BaseHandler):
         )
 
         if username_ok and password_ok:
-            self.set_secure_cookie("user_password", username + password)
+            # Secure only over https; a direct TLS connection ignores the header.
+            scheme = self.request.protocol
+            if scheme != "https":
+                forwarded = self.request.headers.get("X-Forwarded-Proto", "")
+                scheme = forwarded.split(",")[0].strip().lower() or scheme
+            self.set_secure_cookie(
+                "user_password",
+                self.application.session_token,
+                httponly=True,
+                samesite="Lax",
+                secure=scheme == "https",
+            )
         else:
             self.set_status(400)
 
