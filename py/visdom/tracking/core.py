@@ -477,6 +477,8 @@ class RunTracker:
         with self._active_calls_cv:
             self._reject_if_terminal("finish")
             self._wait_for_active_calls_locked(timeout)
+            # Waiting releases the lock; another finalizer may have finished.
+            self._reject_if_terminal("finish")
             self._finish_locked(status, reason)
 
     def _wait_for_active_calls_locked(self, timeout: Optional[float]) -> None:
@@ -550,6 +552,8 @@ class RunTracker:
             if self.status in _TERMINAL_STATUSES:
                 return False
             self._wait_for_active_calls_locked(DEFAULT_FINISH_WAIT_TIMEOUT)
+            if self.status in _TERMINAL_STATUSES:
+                return False
             if exc_type is None:
                 self._finish_locked(STATUS_FINISHED, None)
             else:
