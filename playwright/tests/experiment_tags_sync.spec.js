@@ -55,6 +55,17 @@ const scenarios = [
     recreateBeforeSnapshot: true,
     recreatedTags: { stage: 'third' },
   },
+  ...[false, true].map((delayRequest) => ({
+    name: `a recreated fork keeps its tags when the first snapshot is read ${
+      delayRequest ? 'after' : 'before'
+    } the fork`,
+    updates: [{ tags: { stage: 'second' } }],
+    remove: true,
+    recreateBeforeSnapshot: true,
+    fork: true,
+    delayRequest,
+    recreatedTags: { stage: 'fresh' },
+  })),
 ];
 
 for (const scenario of scenarios) {
@@ -62,8 +73,16 @@ for (const scenario of scenarios) {
     const suffix = Date.now();
     const env = `tagsync-${suffix}`;
     const untouched = `tagkeep-${suffix}`;
+    const untouchedTags = scenario.fork
+      ? scenario.recreatedTags
+      : { marker: 'snapshot' };
+    const [markerKey, markerValue] = Object.entries(untouchedTags)[0];
     const initial = scenario.initial || { stage: 'first' };
     let releaseSnapshot;
+    let markIntercepted;
+    const intercepted = new Promise((resolve) => {
+      markIntercepted = resolve;
+    });
     let captureSnapshot;
     const release = new Promise((resolve) => {
       releaseSnapshot = resolve;
@@ -83,9 +102,12 @@ for (const scenario of scenarios) {
         { exact: true }
       );
     };
-    const untouchedLabel = tree.getByText(`${untouched} [marker=snapshot]`, {
-      exact: true,
-    });
+    const untouchedLabel = tree.getByText(
+      `${untouched} [${markerKey}=${markerValue}]`,
+      {
+        exact: true,
+      }
+    );
     const reconnect = async () => {
       await page.locator('text=online').first().click();
       await expect(page.locator('text=offline').first()).toBeVisible();
@@ -95,6 +117,17 @@ for (const scenario of scenarios) {
       await expect(untouchedLabel).toBeVisible();
     };
     const recreate = async () => {
+      if (scenario.fork) {
+        expect(
+          (
+            await request.post('/fork_env', {
+              data: { prev_eid: untouched, eid: env },
+            })
+          ).ok()
+        ).toBe(true);
+        await expect(tagLabel(scenario.recreatedTags)).toBeVisible();
+        return;
+      }
       const data = { eid: env, params: { recreated: true } };
       if (scenario.recreatedTags) data.tags = scenario.recreatedTags;
       expect((await request.post('/experiments/log', { data })).ok()).toBe(
@@ -114,13 +147,15 @@ for (const scenario of scenarios) {
       expect(
         (
           await request.post('/experiments/log', {
-            data: { eid: untouched, tags: { marker: 'snapshot' } },
+            data: { eid: untouched, tags: untouchedTags },
           })
         ).ok()
       ).toBe(true);
       await page.route(
         '**/experiments/tags',
         async (route) => {
+          markIntercepted();
+          if (scenario.delayRequest) await release;
           const response = await route.fetch();
           captureSnapshot(await response.json());
           await release;
@@ -136,7 +171,9 @@ for (const scenario of scenarios) {
         { times: 1 }
       );
       await page.goto('/', { waitUntil: 'domcontentloaded' });
-      expect((await captured)[env]).toEqual(initial);
+      await intercepted;
+      if (!scenario.delayRequest)
+        expect((await captured)[env]).toEqual(initial);
       await expect(page.locator('text=online').first()).toBeVisible();
       await page.locator('.navbar-form .rc-tree-select').first().click();
       await expect(untouchedLabel).toHaveCount(0);
@@ -168,6 +205,11 @@ for (const scenario of scenarios) {
       );
       releaseSnapshot();
       await (await completed).finished();
+      if (scenario.delayRequest) {
+        const tags = await captured;
+        expect(tags[env]).toEqual(scenario.recreatedTags);
+        expect(tags[untouched]).toEqual(scenario.recreatedTags);
+      }
       if (scenario.reject) {
         await expect(
           page.getByText('Unable to load environment tags.', { exact: true })

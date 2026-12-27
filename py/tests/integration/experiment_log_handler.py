@@ -109,6 +109,31 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
             },
         )
 
+    def test_fork_tag_broadcast_tolerates_invalid_stored_metadata(self):
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        cases = [
+            (
+                {"params": None, "tags": [{"key": "stage", "value": "fresh"}]},
+                {"stage": "fresh"},
+            ),
+            ({"tags": None}, {}),
+        ]
+        for metadata, expected in cases:
+            with self.subTest(metadata=metadata):
+                self._app.state["main"]["experiment"] = {"env_id": "main", **metadata}
+                response = self.post_json(
+                    "/fork_env", {"prev_eid": "main", "eid": "copy"}
+                )
+                self.assertEqual(response.code, 200)
+                self.assertEqual(
+                    socket.last("tags_update"),
+                    {
+                        "command": "tags_update",
+                        "data": {"eid": "copy", "tags": expected},
+                    },
+                )
+
     def test_log_empty_tags_broadcasts_the_existing_mapping(self):
         self.post_json(
             "/experiments/log", {"eid": "main", "tags": {"dataset": "mnist"}}

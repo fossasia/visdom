@@ -1221,9 +1221,24 @@ class ForkEnvHandler(BaseHandler):
             # would raise, and forking whatever replaced it is not what was
             # asked for.
             raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        forked_env = retarget_experiment(snapshot_env(source), eid)
+        handler.state[eid] = forked_env
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
+        # A pending tag snapshot may still refer to the previous use of this ID.
+        if handler.state.get(eid) is forked_env:
+            # Forking copies stored metadata as-is; only read usable tag entries.
+            metadata = forked_env.get("experiment")
+            raw_tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+            tags = {}
+            if isinstance(raw_tags, list):
+                for tag in raw_tags:
+                    if not isinstance(tag, Mapping):
+                        continue
+                    key, value = tag.get("key"), tag.get("value", "")
+                    if isinstance(key, str) and isinstance(value, str):
+                        tags[key] = value
+            broadcast_tags(handler, eid, tags)
 
         handler.write(eid)
 
