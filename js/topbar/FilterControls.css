@@ -1,0 +1,52 @@
+/**
+ * Copyright 2017-present, The Visdom Authors
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ *
+ */
+
+.filter-controls {
+  position: relative;
+}
+
+.filter-controls-invalid .form-control,
+.filter-controls-invalid .form-control:focus {
+  border-color: var(--vis-danger);
+  background-color: var(--vis-danger-subtle);
+}
+
+.filter-controls-invalid .form-control:focus {
+  box-shadow: 0 0 0 2px rgba(229, 72, 77, 0.2);
+}
+
+.filter-controls-invalid .input-group-btn > .btn {
+  border-color: var(--vis-danger);
+}
+
+.filter-error-tooltip {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 210px;
+  max-width: 340px;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: #a42c32;
+  background-color: var(--vis-danger-subtle);
+  border: 1px solid var(--vis-danger);
+  border-radius: var(--vis-radius-2);
+  box-shadow: var(--vis-shadow-1);
+  pointer-events: none;
+}
+
+.filter-error-tooltip svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
