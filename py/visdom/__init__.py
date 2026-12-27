@@ -479,6 +479,22 @@ def _scrub_dict(d):
     return d
 
 
+def _scrub_layout_update(layout):
+    """Drop unset fields without turning them into explicit empty-dict resets."""
+    if not isinstance(layout, dict):
+        return layout
+    result = {}
+    for name, value in layout.items():
+        if value is None:
+            continue
+        cleaned = _scrub_layout_update(value)
+        # A supplied {} resets an object; a dict emptied by scrubbing is omitted.
+        if isinstance(value, dict) and value and not cleaned:
+            continue
+        result[name] = cleaned
+    return result
+
+
 TICK_FIELD_SUFFIXES = (
     "type",
     "label",
@@ -560,7 +576,7 @@ def _axisformat3d(xyz, opts):
         }
 
 
-def _opts2layout(opts, is3d=False):
+def _opts2layout(opts, is3d=False, *, partial=False):
     tight = opts.get("tight_layout", False)
     layout = {
         "showlegend": opts.get("showlegend", opts.get("legend") is not None),
@@ -572,6 +588,24 @@ def _opts2layout(opts, is3d=False):
             "b": opts.get("marginbottom", 0 if (is3d or tight) else 60),
         },
     }
+
+    if partial:
+        # Creation defaults must not overwrite options omitted from an update.
+        if "legend" not in opts and "showlegend" not in opts:
+            del layout["showlegend"]
+        if "tight_layout" not in opts:
+            layout["margin"] = {
+                side: opts[option]
+                for side, option in (
+                    ("l", "marginleft"),
+                    ("r", "marginright"),
+                    ("t", "margintop"),
+                    ("b", "marginbottom"),
+                )
+                if option in opts
+            }
+            if not layout["margin"]:
+                del layout["margin"]
 
     if is3d:
         layout["scene"] = {
@@ -592,7 +626,19 @@ def _opts2layout(opts, is3d=False):
     if layout_opts is not None:
         if "plotly" in layout_opts:
             layout.update(layout_opts["plotly"])
-    return _scrub_dict(_normalize_title_strings(layout))
+    layout = _normalize_title_strings(layout)
+    if not partial:
+        return _scrub_dict(layout)
+
+    layout = _scrub_layout_update(layout)
+    if not is3d and opts.get("tight_layout") is not None:
+        for axis in ("xaxis", "yaxis"):
+            axis_options = layout.get(axis)
+            if axis_options is None:
+                layout[axis] = {"automargin": bool(tight)}
+            elif isinstance(axis_options, dict) and axis_options:
+                axis_options.setdefault("automargin", bool(tight))
+    return layout
 
 
 def _normalize_labels(Y, max_label=None):
@@ -713,10 +759,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
@@ -4066,14 +4111,18 @@ class Visdom(object):
     def update_window_opts(self, win, opts, env=None):
         """
         This function allows pushing new options to an existing plot window
-        without updating the content
+        without updating the content. Options not supplied or set to None
+        are preserved. An empty dict in layoutopts["plotly"] explicitly resets
+        that layout object. Upgrade the Python client and server together to obtain
+        this behavior; older peers may retain the previous layout resets.
         """
-        layout = _opts2layout(opts)
+        opts = {key: value for key, value in opts.items() if value is not None}
+        layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D
         # window's scene and ignores them on a 2D one.
         # ``layoutopts`` can take the scene out with a ``None``.
-        scene = _opts2layout(opts, is3d=True).get("scene")
+        scene = _opts2layout(opts, is3d=True, partial=True).get("scene")
         if scene:
             layout["scene"] = scene
         data_to_send = {
@@ -5771,16 +5820,49 @@ class Visdom(object):
         - `opts.legend`  : `list` containing legend names
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
-        if X.ndim == 1:
-            X = X[:, None]
+        X = np.asarray(X)
+        if X.ndim > 2:
+            X = np.squeeze(X)
+        assert (
+            X.ndim == 0 or X.ndim == 1 or X.ndim == 2
+        ), "X should be one or two-dimensional"
+        assert X.size > 0, "X should have at least one point"
+
+        # A (1, M) row matrix (M > 1) with a single-value Y specifies one
+        # timestamp across M series (#2051). Otherwise preserve legacy behavior
+        # and treat it as a 1D sequence of M points.
+        is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
+        single_ts_multi_series = (
+            is_row_matrix and Y is not None and np.asarray(Y).size == 1
+        )
+        if is_row_matrix and not single_ts_multi_series:
+            X = np.squeeze(X)
+
+        is_1d_x = X.ndim <= 1
+        if is_1d_x:
+            X = np.atleast_1d(X)[:, None]
 
         if Y is None:
-            Y = np.arange(1, X.shape[0] + 1)
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
-        if Y.ndim == 1:
-            Y = Y[:, None]
+            Y = np.arange(1, X.shape[0] + 1)[:, None]
+        else:
+            Y = np.asarray(Y)
+            if Y.ndim > 2:
+                Y = np.squeeze(Y)
+            assert (
+                Y.ndim == 0 or Y.ndim == 1 or Y.ndim == 2
+            ), "Y should be one or two-dimensional"
+
+            if single_ts_multi_series:
+                Y = np.atleast_2d(Y)
+            else:
+                if (
+                    Y.ndim == 2
+                    and Y.shape[0] == 1
+                    and (is_1d_x or (X.shape[0] > 1 and Y.shape[1] == X.shape[0]))
+                ):
+                    Y = np.squeeze(Y)
+                if Y.ndim <= 1:
+                    Y = np.atleast_1d(Y)[:, None]
         assert Y.shape[0] == X.shape[0], "number of rows in X and Y must match"
         assert (
             Y.shape[1] == 1 or Y.shape[1] == X.shape[1]
