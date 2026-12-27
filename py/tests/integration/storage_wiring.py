@@ -151,6 +151,19 @@ def test_eager_loads_plain_dicts(store, app_factory):
     assert app.state["expt"] == env_payload()
 
 
+def test_unescaped_filename_does_not_overwrite_an_env(store, env_path, app_factory):
+    """``exp .json`` is not loaded as a second env that also saves to ``exp.json``."""
+    store.save_env("exp", env_payload("w1"))
+    with open(os.path.join(env_path, "exp .json"), "w") as fn:
+        json.dump(env_payload("w1"), fn)
+    app = app_factory(eager_data_loading=True)
+
+    app.state["exp"]["jsons"]["w2"] = {"id": "w2"}
+    app.shutdown_storage()
+
+    assert set(store.load_env("exp")["jsons"]) == {"w1", "w2"}
+
+
 def test_eager_preserves_extra_env_keys(store, app_factory):
     """Eager loading keeps env keys the server itself does not read.
 
@@ -823,6 +836,23 @@ def test_http_close_of_a_whole_env_can_be_undone_pane_by_pane(spy_store, env_pat
     assert pop_deleted(spy_store, "expt")[0] == "win_0"
 
 
+def test_http_close_reports_the_undo_count_and_the_closed_ids(spy_store, env_path):
+    """Browsers are not relied on to report a close back to the server."""
+    env = env_with("win_0", "win_1")
+    handler = close_handler(spy_store, env_path, {"expt": env})
+    sub = handler.add_sub(eid="expt")
+    source = handler.sources["py"] = FakeSocket()
+
+    close_over_http(handler, eid="expt", win=None)
+
+    assert sub.last()["command"] == "undo_state"
+    assert sub.last()["count"] == 2
+    events = source.sent
+    assert [event["event_type"] for event in events] == ["close", "close"]
+    assert [event["target"] for event in events] == ["win_0", "win_1"]
+    assert [event["pane_data"] for event in events] == [None, None]
+
+
 def test_http_close_of_a_pane_that_is_already_gone_writes_nothing(spy_store, env_path):
     """Nothing was closed, so there is nothing to record -- but it is announced."""
     handler = close_handler(spy_store, env_path, {"expt": env_payload()})
@@ -1300,6 +1330,21 @@ def race_close_with_rewrite(handler, store, eid, rewritten, **args):
             await close
 
     asyncio.run(main())
+
+
+def test_http_close_tells_sources_about_a_pane_written_again_behind_it(
+    spy_store, env_path, storage_worker
+):
+    """The first pane still closed, so callbacks get its event."""
+    handler = close_handler(spy_store, env_path, {"expt": env_with("win_0")})
+    handler.storage_executor = storage_worker
+    source = handler.sources["py"] = FakeSocket()
+
+    race_close_with_rewrite(handler, spy_store, "expt", "win_0", win="win_0")
+
+    assert [event["event_type"] for event in source.sent] == ["close"]
+    assert source.last()["target"] == "win_0"
+    assert "win_0" in handler.state["expt"]["jsons"]
 
 
 def test_http_close_does_not_announce_a_pane_written_again_behind_it(

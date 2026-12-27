@@ -522,14 +522,21 @@ const App = () => {
   };
 
   // remove paneID from pane list
-  // (also tell server)
-  const closePane = (paneID, keepPosition = false, setState = true) => {
+  // (also tell server, unless it is the one that closed the pane)
+  const closePane = (
+    paneID,
+    keepPosition = false,
+    setState = true,
+    tellServer = true
+  ) => {
     if (latestRef.current.sessionInfo.readonly) {
       return;
     }
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
-      sendPaneClose(paneID, latestRef.current.selection.envIDs[0]);
+      if (tellServer) {
+        sendPaneClose(paneID, latestRef.current.selection.envIDs[0]);
+      }
     }
 
     if (setState) {
@@ -576,6 +583,8 @@ const App = () => {
     setSelection((prev) => ({
       ...prev,
       envIDs: selectedNodes,
+      layoutID:
+        selectedNodes[0] !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
     setStoreData((prev) => ({
       ...prev,
@@ -696,6 +705,7 @@ const App = () => {
     setSelection((prev) => ({
       ...prev,
       envIDs: [env],
+      layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
   };
 
@@ -1258,7 +1268,9 @@ const App = () => {
     }
   };
 
-  const onCloseMessage = closePane;
+  // Sending the close back would delete a pane that a script has already
+  // created again under the same id.
+  const onCloseMessage = (paneID) => closePane(paneID, false, true, false);
   apiHandlers.current = {
     onWindowMessage,
     onLayoutMessage,
