@@ -352,16 +352,23 @@ test.describe('Storage refusal UI rollback', () => {
 
     await page.goto('/env/' + eid);
     await page.locator('button[title="Manage Views"]').click();
-    const modal = page.locator('.ReactModal__Content');
-    await modal.locator('input[type="text"]').fill('unsaved-view');
-    await modal.locator('button', { hasText: 'fork' }).click();
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await viewSection.locator('#view-name').fill('unsaved-view');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
 
     await expect(page.getByText('out of storage').first()).toBeVisible();
     await expect(page.locator('#viewDropdown')).toContainText('current');
-    await page
-      .locator('.ReactModal__Overlay')
-      .click({ position: { x: 5, y: 5 } });
-    await expect(modal).toBeHidden();
+    await expect(
+      viewSection.getByRole('combobox', { name: 'Saved view' })
+    ).toHaveValue('current');
+    await viewSection.locator('#view-name').fill('retry-view');
+    await expect(
+      viewSection.getByRole('button', { name: 'Fork' })
+    ).toBeEnabled();
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
     await page.locator('#viewDropdown').click();
     await expect(
       page.locator('.dropdown-menu li', { hasText: 'unsaved-view' })
@@ -419,13 +426,13 @@ test.describe('Storage refusal UI rollback', () => {
     const narrowBox = await gridItem.boundingBox();
 
     await page.locator('button[title="Manage Views"]').click();
-    const modal = page.locator('.ReactModal__Content');
-    await modal.locator('input[type="text"]').fill('narrow');
-    await modal.locator('button', { hasText: 'fork' }).click();
-    await page
-      .locator('.ReactModal__Overlay')
-      .click({ position: { x: 5, y: 5 } });
-    await expect(modal).toBeHidden();
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await viewSection.locator('#view-name').fill('narrow');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSection.press('Escape');
+    await expect(viewSection).toHaveCount(0);
     await expect(page.locator('#viewDropdown')).toContainText('narrow');
 
     const handle = gridItem.locator('.react-resizable-handle');
@@ -442,12 +449,10 @@ test.describe('Storage refusal UI rollback', () => {
     const wideBox = await gridItem.boundingBox();
 
     await page.locator('button[title="Manage Views"]').click();
-    await modal.locator('input[type="text"]').fill('wide');
-    await modal.locator('button', { hasText: 'fork' }).click();
-    await page
-      .locator('.ReactModal__Overlay')
-      .click({ position: { x: 5, y: 5 } });
-    await expect(modal).toBeHidden();
+    await viewSection.locator('#view-name').fill('wide');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSection.press('Escape');
+    await expect(viewSection).toHaveCount(0);
     await expect(page.locator('#viewDropdown')).toContainText('wide');
     await wideSaved;
 
@@ -518,19 +523,20 @@ test.describe('Storage refusal UI rollback', () => {
     await expect(pane).toContainText('keep me');
 
     await page.locator('button[title="Manage Views"]').click();
-    const viewModal = page.locator('.ReactModal__Content');
-    await viewModal.locator('input[type="text"]').fill('wide');
-    await viewModal.locator('button', { hasText: 'fork' }).click();
-    await page
-      .locator('.ReactModal__Overlay')
-      .click({ position: { x: 5, y: 5 } });
-    await expect(viewModal).toBeHidden();
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await viewSection.locator('#view-name').fill('wide');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSection.press('Escape');
+    await expect(viewSection).toHaveCount(0);
     await expect(page.locator('#viewDropdown')).toContainText('wide');
 
     await page.locator('button[title="Manage Environments"]').click();
     const envModal = page.locator('.env-manager');
+    const saveRow = envModal.locator('#env-save-name').locator('..');
     await envModal.locator('#env-save-name').fill(eid);
-    await envModal.locator('.env-save-row button').click();
+    await saveRow.getByRole('button').click();
     await expect(page.getByText('out of storage').first()).toBeVisible();
     await expect(page.locator('#viewDropdown')).toContainText('wide');
 
@@ -540,7 +546,7 @@ test.describe('Storage refusal UI rollback', () => {
         resp.request().method() === 'POST' && resp.url().endsWith('/env/' + eid)
     );
     await envModal.locator('#env-save-name').fill(forkName);
-    await envModal.locator('.env-save-row button').click();
+    await saveRow.getByRole('button').click();
     const reloadResp = await reloadPromise;
     expect(reloadResp.ok()).toBeTruthy();
     await expect
