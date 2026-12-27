@@ -45,7 +45,7 @@ Never hardcode credentials in scripts or commit them to version control. Use a s
 
 ### Brute-force protection
 
-Failed logins are counted per client address. Five rejected attempts lock that client out for 30 seconds; each later lockout doubles (60s, 120s, ...) up to 15 minutes, and a successful login clears the counter. While locked out the endpoint answers `429 Too Many Requests` with a `Retry-After` header, and the credentials are not even checked — the login form shows the advertised wait rather than reporting a wrong password.
+Failed logins are counted per client address. Ten rejected attempts lock that client out for one fixed 60-second wait — the wait never grows, however many more failures arrive — and a successful login clears the count. Correct logins are never counted, so any number of clients starting at once with the right password all get in. While locked out the endpoint answers `429 Too Many Requests` with a `Retry-After` header, and the credentials are not even checked — the login form shows the advertised wait rather than reporting a wrong password.
 
 Behind a reverse proxy the server sees every visitor as the proxy's own address, so their lockouts would pool into one shared budget. Start the server with `-use_forwarded_client_ip` and have the proxy forward the visitor's address, as in the [reverse proxy](#using-a-reverse-proxy) example, and each visitor's real address is counted separately.
 
@@ -134,7 +134,7 @@ The `Upgrade` and `Connection` headers are required for WebSocket support, which
 :::
 
 :::warning
-When the server is behind a proxy, start it with `visdom -use_forwarded_client_ip`. The proxy's own address then no longer stands in for every visitor, so the [brute-force protection](#brute-force-protection) counts each visitor's real address instead of pooling all of them into one budget. Only enable this flag when the server is reachable only through the proxy — a client that reaches the server directly could otherwise forge `X-Forwarded-For` and claim a different address on every attempt.
+When the server is behind a proxy, start it with `visdom -use_forwarded_client_ip`. The proxy's own address then no longer stands in for every visitor, so the [brute-force protection](#brute-force-protection) counts each visitor's real address instead of pooling all of them into one budget. Only enable this flag when the server is reachable solely through a proxy that overwrites `X-Forwarded-For` and `X-Real-IP` rather than passing client-supplied values through — a client that could set those headers itself would otherwise claim a different address on every attempt and never be counted.
 :::
 
 ## Custom base URL

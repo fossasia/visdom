@@ -34,6 +34,7 @@ from unittest.mock import patch
 import pytest
 from tornado.httputil import HTTPServerRequest
 from tornado.ioloop import IOLoop
+from tornado.testing import gen_test
 
 from visdom.server import app as app_module
 from visdom.server.app import Application
@@ -388,6 +389,32 @@ class TestLoginLockouts(LoginTestCase):
         # The fifth failure locked the transport peer. A different claimed
         # address is the same peer, so the lockout follows.
         self.assertEqual(attempt("203.0.113.2").code, 429)
+
+    @gen_test
+    async def test_correct_logins_starting_together_all_succeed(self):
+        """The case #2411 opened with: only failures reach the counter.
+
+        A training job that starts twelve processes against one server
+        authenticates all of them at once -- twelve PBKDF2 derivations
+        in flight together, every one with the right password, and none
+        of them counted, let alone refused. The first design spent from
+        the failure budget at admission, before the password had been
+        checked, and eight of these twelve came back 429.
+        """
+        responses = await asyncio.gather(
+            *[
+                self.http_client.fetch(
+                    self.get_url("/"),
+                    method="POST",
+                    body=json.dumps({"username": USERNAME, "password": CLIENT_HASH}),
+                    headers={"Content-Type": "application/json"},
+                    raise_error=False,
+                )
+                for _ in range(12)
+            ]
+        )
+
+        self.assertEqual([resp.code for resp in responses], [200] * 12)
 
 
 class TestLoginLockoutBehindAProxy(LoginTestCase):

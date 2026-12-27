@@ -430,8 +430,9 @@ def main(print_func=None):
         "(X-Forwarded-For / X-Real-IP), so per-client limits such as the "
         "login lockout count each visitor separately instead of pooling "
         "everyone behind the proxy. Only enable this when the server is "
-        "reachable only through the proxy, as any other client could "
-        "otherwise forge the headers.",
+        "reachable solely through a proxy that overwrites those headers, "
+        "as a client that could set them itself would otherwise send a "
+        "new address on every attempt and never be counted.",
     )
     parser.add_argument(
         "-eager_data_loading",
