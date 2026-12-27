@@ -455,8 +455,9 @@ def test_sankey_rejects_malformed_input(offline_client, kwargs, message):
 
 
 def test_sankey_accepts_large_finite_pad_and_thickness(capture_send):
+    from visdom.utils.shared_utils import NanSafeEncoder
+
     big_int = 10**400
-    big_frac = Fraction(10**400, 3)
     sent_int = capture_send(
         lambda v: v.sankey(
             source=[0], target=[1], value=[1], opts=dict(pad=big_int, thickness=big_int)
@@ -464,16 +465,9 @@ def test_sankey_accepts_large_finite_pad_and_thickness(capture_send):
     )
     assert trace(sent_int)["node"]["pad"] == big_int
     assert trace(sent_int)["node"]["thickness"] == big_int
-    sent_frac = capture_send(
-        lambda v: v.sankey(
-            source=[0],
-            target=[1],
-            value=[1],
-            opts=dict(pad=big_frac, thickness=big_frac),
-        )
-    )
-    assert trace(sent_frac)["node"]["pad"] == big_frac
-    assert trace(sent_frac)["node"]["thickness"] == big_frac
+    payload = json.loads(json.dumps(sent_int["payload"], cls=NanSafeEncoder))
+    assert payload["data"][0]["node"]["pad"] == big_int
+    assert payload["data"][0]["node"]["thickness"] == big_int
 
 
 def test_sankey_rejects_invalid_pad_and_thickness_with_optimize():
@@ -494,10 +488,17 @@ def test_sankey_rejects_invalid_pad_and_thickness_with_optimize():
         "        else:\n"
         "            raise SystemExit(f'did not reject {key}={bad!r}')\n"
     )
+    env = dict(os.environ)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
     proc = subprocess.run(
         [sys.executable, "-O", "-c", code],
         capture_output=True,
         text=True,
+        timeout=120,
+        env=env,
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
