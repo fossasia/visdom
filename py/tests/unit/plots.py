@@ -851,6 +851,27 @@ def test_histogram_size_one_x_renders(capture_send):
     assert sum(sent["payload"]["data"][0]["y"]) == 1
 
 
+@pytest.mark.parametrize("shape", [(4,), (4, 1), (1, 4)])
+def test_histogram_excludes_masked_values(capture_send, shape):
+    X = np.ma.masked_equal([1, 2, 3, 999], 999).reshape(shape)
+    sent = capture_send(lambda v: v.histogram(X))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == [1.0, 2.0, 3.0]
+    assert trace["y"] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("values", [[5.0], [5.0, 6.0]])
+def test_histogram_with_every_value_masked_is_empty(capture_send, values):
+    X = np.ma.array(values, mask=True)
+    sent = capture_send(lambda v: v.histogram(X))
+    assert sent["payload"]["data"][0]["y"] == [0]
+
+
+def test_histogram_masked_array_without_masked_values(capture_send):
+    sent = capture_send(lambda v: v.histogram(np.ma.array([1.0, 2.0, 3.0])))
+    assert sent["payload"]["data"][0]["y"] == [1, 1, 1]
+
+
 # ------------------------------------------------------------------- boxplot ----
 
 
