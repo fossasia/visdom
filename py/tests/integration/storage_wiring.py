@@ -178,6 +178,34 @@ def test_eager_preserves_extra_env_keys(store, app_factory):
     assert app.state["expt"]["experiment"] == experiment
 
 
+MALFORMED_FILES = pytest.mark.parametrize(
+    "content",
+    [
+        '{"jsons": [], "reload": {}}',
+        '{"jsons": {"w1": "not a pane"}, "reload": {}}',
+        "{",
+    ],
+    ids=["jsons_is_a_list", "a_pane_is_a_string", "unparseable"],
+)
+
+
+@MALFORMED_FILES
+def test_eager_leaves_a_malformed_env_unloaded(env_path, app_factory, content):
+    """Opening it reports a malformed env, and its file is never written over."""
+    path = os.path.join(env_path, "broken.json")
+    with open(path, "w") as fn:
+        fn.write(content)
+
+    app = app_factory(eager_data_loading=True)
+
+    assert isinstance(app.state["broken"], LazyEnvData)
+    with pytest.raises(ValueError, match="broken"):
+        app.state["broken"]["jsons"]
+    app.shutdown_storage()
+    with open(path) as fn:
+        assert fn.read() == content
+
+
 def test_load_state_routes_through_storage(store, app_factory):
     """Discovery lists through the store, and the read is deferred to access."""
     store.save_env("expt", env_payload())
@@ -358,6 +386,26 @@ def test_eager_workspace_load_keeps_extra_env_keys(app_factory, env_path):
 
     assert space.state["expt"]["experiment"] == experiment
     assert space.state["expt"]["jsons"] == env_payload("w1")["jsons"]
+
+
+@MALFORMED_FILES
+def test_eager_workspace_load_leaves_a_malformed_env_unloaded(
+    app_factory, env_path, content
+):
+    """A workspace loaded eagerly treats a malformed env as the server does."""
+    folder = os.path.join(env_path, "workspaces", "ws-a")
+    os.makedirs(folder)
+    path = os.path.join(folder, "broken.json")
+    with open(path, "w") as fn:
+        fn.write(content)
+
+    space = app_factory(eager_data_loading=True).workspace_env_manager.space("ws-a")
+
+    assert isinstance(space.state["broken"], LazyEnvData)
+    with pytest.raises(ValueError, match="broken"):
+        space.state["broken"]["jsons"]
+    with open(path) as fn:
+        assert fn.read() == content
 
 
 @pytest.mark.parametrize(
