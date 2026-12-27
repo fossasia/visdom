@@ -28,45 +28,45 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def reaper_clock(monkeypatch):
-    class StopReaper(Exception):
-        pass
-
     waits = Queue()
     resume = threading.Semaphore(0)
-    stopped = threading.Event()
     workers = []
     clock = SimpleNamespace(now=100)
 
-    def sleep(interval):
-        waits.put(interval)
-        resume.acquire()
-        if stopped.is_set():
-            raise StopReaper
+    class StopEvent(threading.Event):
+        def wait(self, interval):
+            waits.put(interval)
+            resume.acquire()
+            return self.is_set()
 
-    class ReaperThread(threading.Thread):
-        def __init__(self, *, target, **kwargs):
-            def run():
-                try:
-                    target()
-                except StopReaper:
-                    pass
+        def set(self):
+            super().set()
+            resume.release()
 
-            super().__init__(target=run, **kwargs)
-            workers.append(self)
+    stop = StopEvent()
 
+    def track_thread(**kwargs):
+        worker = threading.Thread(**kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(visdom, "time", SimpleNamespace(time=lambda: clock.now))
     monkeypatch.setattr(
-        visdom, "time", SimpleNamespace(time=lambda: clock.now, sleep=sleep)
-    )
-    monkeypatch.setattr(
-        visdom, "threading", SimpleNamespace(Thread=ReaperThread, Lock=threading.Lock)
+        visdom,
+        "threading",
+        SimpleNamespace(
+            Thread=track_thread,
+            Lock=threading.Lock,
+            Event=lambda: stop,
+            current_thread=threading.current_thread,
+        ),
     )
     monkeypatch.setattr(Visdom, "_handle_post", lambda *args, **kwargs: True)
     clock.wait = lambda: waits.get(timeout=3)
     clock.resume = resume.release
     yield clock
-    stopped.set()
+    stop.set()
     for worker in workers:
-        resume.release()
         worker.join(timeout=3)
         assert not worker.is_alive(), "test left a session reaper running"
 
@@ -116,6 +116,18 @@ def test_idle_session_is_closed_and_client_can_create_another(
     assert replacement is not session
     assert client.session is replacement
     replacement.close()
+
+
+def test_explicit_stop_wakes_waiting_reaper_and_closes_session(reaper_clock):
+    client = Visdom(use_incoming_socket=False, session_idle_check_interval=3600)
+    session = client._session = Mock()
+    assert reaper_clock.wait() == 3600
+
+    client._stop_session_reaper()
+
+    assert not client.session_reaper_thread.is_alive()
+    session.close.assert_called_once_with()
+    assert client._session is None
 
 
 def test_recent_session_is_kept_and_updated_check_interval_is_used(reaper_clock):
