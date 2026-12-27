@@ -71,6 +71,9 @@ def test_waiting_finalizer_cannot_overwrite_terminal_run(tmp_path, context_exit)
             run.finish(
                 status=RunTracker.STATUS_FAILED, reason="first finish", timeout=0
             )
+            # The losing finalizer must return even while the plot is active.
+            worker.join(timeout=5)
+            assert not worker.is_alive()
         finally:
             run._end_call()
             worker.join(timeout=5)
