@@ -1429,8 +1429,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
-This function draws a pie chart based on the `N` tensor `X`. The values in
-`X` must be finite and non-negative and define the size of each slice.
+This function draws a pie chart based on the `N` tensor `X`. Unmasked values in
+`X` must be finite and non-negative and define the size of each slice. Masked
+entries are sent as JSON `null` values, regardless of the values they mask.
 
 The following plot-specific `opts` are currently supported:
 
