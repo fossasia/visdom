@@ -86,6 +86,64 @@ class TestTheInternalPort(InternalPortCase):
             headers=internal.signed_headers(key, "POST", path, raw),
         )
 
+    def signed_post_raw(self, path, raw, key="admin-key"):
+        return self.fetch(
+            path,
+            method="POST",
+            body=raw,
+            headers=internal.signed_headers(key, "POST", path, raw),
+        )
+
+    def test_internal_post_endpoints_reject_malformed_and_non_object_json(self):
+        for path in ("/_evict", "/_retire", "/_drop"):
+            for raw in (b"{not json", b"\xff\xfe"):
+                with self.subTest(path=path, raw=raw):
+                    resp = self.signed_post_raw(path, raw)
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(
+                        json.loads(resp.body), {"error": "body must be JSON"}
+                    )
+
+            with self.subTest(path=path, recursion=True):
+                with mock.patch(
+                    "tornado.escape.json_decode",
+                    side_effect=RecursionError("maximum recursion depth exceeded"),
+                ):
+                    resp = self.signed_post_raw(path, b"{}")
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(json.loads(resp.body), {"error": "body must be JSON"})
+
+            for bad_payload in ([1, 2, 3], "text", 42, None, True):
+                with self.subTest(path=path, payload=bad_payload):
+                    resp = self.signed_post(path, bad_payload, "admin-key")
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(
+                        json.loads(resp.body), {"error": "body must be a JSON object"}
+                    )
+
+    def test_evicting_rejects_non_string_slug_and_reason(self):
+        for bad_slug in (123, ["alpha"], True, False, {"slug": "alpha"}):
+            with self.subTest(workspace_slug=bad_slug):
+                resp = self.signed_post(
+                    "/_evict", {"workspace_slug": bad_slug}, "admin-key"
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body), {"error": "workspace_slug must be a string"}
+                )
+
+        for bad_reason in (123, ["maintenance"], True, False, {"reason": "x"}):
+            with self.subTest(reason=bad_reason):
+                resp = self.signed_post(
+                    "/_evict",
+                    {"workspace_slug": "alpha", "reason": bad_reason},
+                    "admin-key",
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body), {"error": "reason must be a string"}
+                )
+
     def test_evicting_needs_the_admin_key(self):
         body = {"workspace_slug": "alpha"}
 
@@ -103,6 +161,24 @@ class TestTheInternalPort(InternalPortCase):
         allowed = self.signed_post("/_retire", body, "admin-key")
         self.assertEqual(allowed.code, 200)
         self.assertEqual(json.loads(allowed.body)["dry_run"], True)
+
+    def test_retiring_rejects_non_string_workspace_id(self):
+        for bad_id in (123, ["ws-a"], True, False, {"id": "ws-a"}):
+            with self.subTest(workspace_id=bad_id):
+                resp = self.signed_post(
+                    "/_retire",
+                    {"workspace_id": bad_id, "older_than_days": 7},
+                    "admin-key",
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body), {"error": "workspace_id must be a string"}
+                )
+
+        oversized = b'{"workspace_id": ' + b"9" * 5000 + b', "older_than_days": 7}'
+        resp = self.signed_post_raw("/_retire", oversized)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("error", json.loads(resp.body))
 
     def test_retiring_refuses_a_bad_request(self):
         for body in [

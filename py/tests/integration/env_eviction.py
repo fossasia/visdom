@@ -28,7 +28,13 @@ from visdom.server.handlers import experiments_handler, socket_handlers
 from visdom.server import run_server
 from visdom.server.app import Application
 from visdom.utils import server_utils
-from visdom.utils.server_utils import LazyEnvData, hold_envs, save_env_off_loop
+from visdom.data_model.base import EnvSaveError
+from visdom.utils.server_utils import (
+    LazyEnvData,
+    hold_envs,
+    save_env_off_loop,
+    save_envs_off_loop,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -294,6 +300,26 @@ def test_failed_direct_save_keeps_the_env_dirty_and_resident(env_path):
     _age(app, "a")
     assert _sweep(app.server_state) == []
     assert app.state["a"]["jsons"]["w"]["v"] == 2
+
+
+def test_a_partly_failed_direct_save_only_marks_what_was_not_written(env_path):
+    app = _make_app(env_path)
+    handler = _Handler(app)
+    handler.track_saved_changes = app.server_state.track_saved_changes
+    bad = "bad\x00name"
+    for eid in ("alpha", bad, "zeta"):
+        app.state[eid] = {"jsons": {}, "reload": {}}
+    app.server_state.dirty_envs["zeta"] = 1
+
+    async def run():
+        return await save_envs_off_loop(handler, ["alpha", bad, "zeta"])
+
+    with pytest.raises(EnvSaveError):
+        asyncio.run(run())
+
+    assert "alpha" not in app.server_state.dirty_envs
+    assert "zeta" not in app.server_state.dirty_envs
+    assert app.server_state.dirty_envs[bad] == 1
 
 
 def test_held_env_is_not_evicted_until_released(env_path):

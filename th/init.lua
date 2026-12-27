@@ -448,7 +448,8 @@ M.histogram = argcheck{
 
       The following plot-specific `opts` are currently supported:
 
-       - `opts.numbins`: number of bins (`number`; default = 30)
+       - `opts.numbins`: number of bins (`number`). By default, Visdom uses one
+         bin per sample, capped at 30, and one bin for empty input.
    ]],
    noordered = true,
    {name = 'self',    type = 'visdom.client'},
