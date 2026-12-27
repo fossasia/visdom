@@ -1259,15 +1259,6 @@ const App = () => {
   );
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
-  const onDisconnect = (_socket) => {
-    // check if is mounted. error can appear on unmounted component
-    if (mounted.current) {
-      callbacks.current.push(() => {
-        _socket.current = null;
-      });
-    }
-  };
-
   // Sending the close back would delete a pane that a script has already
   // created again under the same id.
   const onCloseMessage = (paneID) => closePane(paneID, false, true, false);
@@ -1280,7 +1271,6 @@ const App = () => {
     onTagsSync,
     onCloseMessage,
     onUndoState,
-    onDisconnect,
   };
 
   return (

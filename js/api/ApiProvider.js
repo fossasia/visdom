@@ -64,24 +64,29 @@ const ApiProvider = ({ children }) => {
       return;
     }
 
+    let transport;
     const _onConnect = () => {
+      if (_socket.current !== transport) return;
       setConnected(true);
     };
     const _onDisconnect = () => {
-      // Silent cleanup - logging handled by event handlers
+      if (_socket.current !== transport) return;
+      _socket.current = null;
       pendingTagSync.current = null;
-      apiHandlers.current.onDisconnect(_socket);
       setConnected(false);
     };
 
     // eslint-disable-next-line no-undef
     if (USE_POLLING) {
-      _socket.current = new Poller(
+      transport = new Poller(
         correctPathname,
-        handleMessage,
+        (event) => {
+          if (_socket.current === transport) handleMessage(event);
+        },
         _onConnect,
         _onDisconnect
       );
+      _socket.current = transport;
       return;
     }
 
@@ -95,7 +100,8 @@ const ApiProvider = ({ children }) => {
 
     const wsUrl = ws_protocol + '://' + url.host + correctPathname() + 'socket';
 
-    var socket = new WebSocket(wsUrl);
+    const socket = new WebSocket(wsUrl);
+    transport = socket;
 
     socket.onmessage = handleMessage;
     socket.onopen = _onConnect;
@@ -127,8 +133,10 @@ const ApiProvider = ({ children }) => {
   const disconnect = () => {
     pendingTagSync.current = null;
     if (_socket.current) {
-      _socket.current.close();
+      const socket = _socket.current;
       _socket.current = null;
+      socket.close();
+      setConnected(false);
     }
   };
 
@@ -250,8 +258,13 @@ const ApiProvider = ({ children }) => {
     }
   };
 
-  // we need to update the socket-callback so that we have an up-to date state
-  if (_socket.current) _socket.current.onmessage = handleMessage;
+  // Refresh the callback's state without dropping its connection ownership.
+  const currentTransport = _socket.current;
+  if (currentTransport) {
+    currentTransport.onmessage = (event) => {
+      if (_socket.current === currentTransport) handleMessage(event);
+    };
+  }
 
   // --------------- //
   // API send events //

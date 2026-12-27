@@ -9,6 +9,125 @@
 
 const { test, expect } = require('@playwright/test');
 
+for (const success of [false, true]) {
+  test(`an old poll (${
+    success ? 'success' : 'failure'
+  }) does not cancel the replacement tag snapshot`, async ({
+    page,
+    request,
+  }, testInfo) => {
+    test.skip(
+      !testInfo.project.name.includes('polling'),
+      'Polling transport only'
+    );
+    const env = `tagpoll-${Date.now()}`;
+    let releasePoll, releaseSnapshot, markPoll, markSnapshot;
+    const heldPoll = new Promise((resolve) => {
+      releasePoll = resolve;
+    });
+    const heldSnapshot = new Promise((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    const pollStarted = new Promise((resolve) => {
+      markPoll = resolve;
+    });
+    const snapshotStarted = new Promise((resolve) => {
+      markSnapshot = resolve;
+    });
+    try {
+      expect(
+        (
+          await request.post('/experiments/log', {
+            data: { eid: env, tags: { stage: 'fresh' } },
+          })
+        ).ok()
+      ).toBe(true);
+      // Observe when the poller has had a turn to act on the obsolete response.
+      await page.addInitScript(() => {
+        const fetch = window.fetch;
+        window.fetch = async (...args) => {
+          const response = await fetch(...args);
+          if (response.headers.get('x-stale-poll') === 'true') {
+            const json = response.json.bind(response);
+            response.json = async () => {
+              const data = await json();
+              setTimeout(() => {
+                document.documentElement.dataset.stalePollDone = 'true';
+              }, 0);
+              return data;
+            };
+          }
+          return response;
+        };
+      });
+      const initialSnapshot = page.waitForResponse('**/experiments/tags');
+      await page.goto('/');
+      await (await initialSnapshot).finished();
+      let interceptedPoll = false;
+      await page.route('**/socket_wrap', async (route) => {
+        const req = route.request();
+        if (
+          interceptedPoll ||
+          req.method() !== 'POST' ||
+          req.postDataJSON().message_type !== 'query'
+        ) {
+          return route.fallback();
+        }
+        interceptedPoll = true;
+        markPoll();
+        await heldPoll;
+        await route.fulfill({
+          json: success
+            ? {
+                success: true,
+                messages: [
+                  JSON.stringify({
+                    command: 'register',
+                    data: req.postDataJSON().sid,
+                  }),
+                ],
+              }
+            : { success: false },
+          headers: { 'x-stale-poll': 'true' },
+        });
+      });
+      await pollStarted;
+      const online = page.getByText('online', { exact: true });
+      await online.click();
+      await page.route(
+        '**/experiments/tags',
+        async (route) => {
+          markSnapshot();
+          await heldSnapshot;
+          const response = await route.fetch();
+          const tags = await response.json();
+          tags[env] = { stage: 'replacement-snapshot' };
+          await route.fulfill({ response, json: tags });
+        },
+        { times: 1 }
+      );
+      await page.getByText('offline', { exact: true }).click();
+      await snapshotStarted;
+      releasePoll();
+      await expect(page.locator('html')).toHaveAttribute(
+        'data-stale-poll-done',
+        'true'
+      );
+      await expect(online).toBeVisible();
+      releaseSnapshot();
+      await page.locator('.navbar-form .rc-tree-select').first().click();
+      await expect(
+        page.getByText(`${env} [stage=replacement-snapshot]`, { exact: true })
+      ).toBeVisible();
+    } finally {
+      releasePoll();
+      releaseSnapshot();
+      await page.unrouteAll({ behavior: 'wait' });
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  });
+}
+
 const scenarios = [
   {
     name: 'live experiment tags survive a delayed initial snapshot',
@@ -137,6 +256,29 @@ for (const scenario of scenarios) {
     };
 
     try {
+      if (scenario.reconnect) {
+        await page.addInitScript(() => {
+          const open = XMLHttpRequest.prototype.open;
+          let first = true;
+          XMLHttpRequest.prototype.open = function (method, url, ...args) {
+            if (
+              first &&
+              new URL(url, location.href).pathname.endsWith('/experiments/tags')
+            ) {
+              first = false;
+              // jQuery handles the load event before loadend is dispatched.
+              this.addEventListener(
+                'loadend',
+                () => {
+                  document.documentElement.dataset.staleTagRequestDone = 'true';
+                },
+                { once: true }
+              );
+            }
+            return open.call(this, method, url, ...args);
+          };
+        });
+      }
       expect(
         (
           await request.post('/experiments/log', {
@@ -217,8 +359,11 @@ for (const scenario of scenarios) {
         await expect(latest).toBeVisible();
         await reconnect();
       } else if (scenario.reconnect) {
-        // Drain rendering after the obsolete response; the fresh sync's marker
-        // was already visible before the old response was released.
+        await expect(page.locator('html')).toHaveAttribute(
+          'data-stale-tag-request-done',
+          'true'
+        );
+        // Flush React rendering only after the page has handled the stale XHR.
         await page.evaluate(
           () =>
             new Promise((resolve) =>

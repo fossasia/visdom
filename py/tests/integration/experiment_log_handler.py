@@ -28,6 +28,7 @@ import pytest
 from visdom.data_model import JSONStore
 from visdom.experiments import ExperimentStore, tags_to_mapping
 from visdom.server.app import Application
+from visdom.server.handlers import web_handlers
 
 from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
@@ -118,6 +119,11 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
                 {"stage": "fresh"},
             ),
             ({"tags": None}, {}),
+            ({"tags": [{"key": "stage", "value": 1}]}, {"stage": 1}),
+            (
+                {"tags": [{"key": "stage", "value": {"toString": 0}}]},
+                {},
+            ),
         ]
         for metadata, expected in cases:
             with self.subTest(metadata=metadata):
@@ -133,6 +139,40 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
                         "data": {"eid": "copy", "tags": expected},
                     },
                 )
+
+    def test_fork_broadcast_uses_its_own_saved_tags(self):
+        self.post_json("/experiments/log", {"eid": "main", "tags": {"stage": "saved"}})
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        save = web_handlers.save_env_off_loop
+
+        async def save_then_edit(handler, eid):
+            await save(handler, eid)
+            handler.state[eid]["experiment"]["tags"] = [
+                {"key": "stage", "value": "pending"}
+            ]
+
+        with mock.patch.object(web_handlers, "save_env_off_loop", save_then_edit):
+            response = self.post_json("/fork_env", {"prev_eid": "main", "eid": "copy"})
+        self.assertEqual(response.code, 200)
+        self.assertEqual(socket.last("tags_update")["data"]["tags"], {"stage": "saved"})
+
+    def test_replaced_env_does_not_receive_old_log_tags(self):
+        self.post_json("/experiments/log", {"eid": "main", "tags": {"stage": "old"}})
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        save = web_handlers.save_env_off_loop
+
+        async def save_then_replace(handler, eid):
+            await save(handler, eid)
+            handler.state[eid] = {"jsons": {}, "reload": {}}
+
+        with mock.patch.object(web_handlers, "save_env_off_loop", save_then_replace):
+            response = self.post_json(
+                "/experiments/log", {"eid": "main", "tags": {"stage": "stale"}}
+            )
+        self.assertEqual(response.code, 200)
+        self.assertIsNone(socket.last("tags_update"))
 
     def test_log_empty_tags_broadcasts_the_existing_mapping(self):
         self.post_json(
