@@ -155,16 +155,21 @@ paths:
                 win:
                   type:
                     - string
+                    - number
                     - "null"
                   description: >
-                    Window ID to close. If null or omitted, all windows in
-                    the environment are closed.
+                    Window ID to close (string or safe finite number; strings
+                    match verbatim). If null or omitted, all windows in the
+                    environment are closed.
                 eid:
                   type:
                     - string
+                    - number
                     - "null"
                   description: >
-                    Environment ID. Defaults to `"main"` if omitted.
+                    Environment ID (string or safe finite number; strings are
+                    not parsed as numbers and are normalized via escaping).
+                    Defaults to `"main"` if omitted or null.
       responses:
         "200":
           description: >
@@ -190,14 +195,21 @@ paths:
               required: [win]
               properties:
                 win:
-                  type: string
-                  description: Window ID to check.
+                  type:
+                    - string
+                    - number
+                  description: >
+                    Window ID to check (string or safe finite number; strings
+                    match verbatim; `""` returns `"false"` for legacy clients).
                 eid:
                   type:
                     - string
+                    - number
                     - "null"
                   description: >
-                    Environment ID. Defaults to `"main"` if omitted.
+                    Environment ID (string or safe finite number; strings are
+                    not parsed as numbers and are normalized via escaping).
+                    Defaults to `"main"` if omitted or null.
       responses:
         "200":
           description: Returns `"true"` or `"false"` as plain text.
@@ -307,10 +319,15 @@ paths:
               type: object
               properties:
                 eid:
-                  type: string
+                  type:
+                    - string
+                    - number
+                    - "null"
                   description: >
-                    Environment ID to delete. Forward/backward slashes are
-                    replaced with underscores.
+                    Environment ID to delete (string or safe finite number;
+                    strings are not parsed as numbers and are normalized via
+                    escaping). Forward/backward slashes are replaced with
+                    underscores.
       responses:
         "200":
           description: >
@@ -326,28 +343,47 @@ paths:
       summary: List all available environments
       description: >
         Returns a JSON array of all environment IDs currently loaded in
-        the server state. The request body is ignored but must be valid
-        JSON (an empty object `{}` is sufficient).
+        the server state when `eid` is omitted or null, or the JSON window map
+        for a specific environment when `eid` is provided.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              description: Request body is ignored. Send an empty object.
+              properties:
+                eid:
+                  type:
+                    - string
+                    - number
+                    - "null"
+                  description: >
+                    Optional environment ID (string or safe finite number;
+                    strings are not parsed as numbers and are normalized via
+                    escaping). When omitted or null, all environment IDs are
+                    listed.
       responses:
         "200":
-          description: JSON array of environment IDs.
+          description: >
+            JSON array of environment IDs (when `eid` is omitted or null), or
+            the JSON window map for the requested environment (when `eid` is
+            provided).
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  type: string
-                examples:
-                  - ["main", "experiment_1", "experiment_2"]
+                oneOf:
+                  - type: array
+                    items:
+                      type: string
+                    examples:
+                      - ["main", "experiment_1", "experiment_2"]
+                  - type: object
+                    additionalProperties:
+                      $ref: "#/components/schemas/WindowObject"
         "400":
-          description: Authentication required but not provided (when login is enabled).
+          description: Invalid request body or `eid` parameter (or authentication required when login is enabled).
+        "404":
+          description: Requested environment was not found.
 
   /fork_env:
     post:
@@ -1607,14 +1643,21 @@ components:
       description: Request body for updating an existing visualization window.
       properties:
         win:
-          type: string
-          description: Window ID to update.
+          type:
+            - string
+            - number
+          description: >
+            Window ID to update (string or safe finite number; strings match
+            verbatim).
         eid:
           type:
             - string
+            - number
             - "null"
           description: >
-            Environment ID. Defaults to `"main"` if omitted.
+            Environment ID (string or safe finite number; strings are not
+            parsed as numbers and are normalized via escaping). Defaults to
+            `"main"` if omitted or null.
         data:
           oneOf:
             - type: array
@@ -1696,38 +1739,49 @@ components:
 
     GetWindowDataRequest:
       type: object
+      required: [win]
       description: Request to retrieve window or environment data.
       properties:
         eid:
           type:
             - string
+            - number
             - "null"
           description: >
-            Environment ID. Defaults to `"main"` if omitted.
+            Environment ID (string or safe finite number; strings are not
+            parsed as numbers and are normalized via escaping). Defaults to
+            `"main"` if omitted or null.
         win:
           type:
             - string
+            - number
             - "null"
           description: >
-            Window ID. If null, returns all windows in the environment.
+            Window ID (string or safe finite number; strings match verbatim).
+            If null, returns all windows in the environment.
 
     SetWindowDataRequest:
       type: object
-      required: [data]
+      required: [win, data]
       description: Request to overwrite window or environment data.
       properties:
         eid:
           type:
             - string
+            - number
             - "null"
           description: >
-            Environment ID. Defaults to `"main"` if omitted.
+            Environment ID (string or safe finite number; strings are not
+            parsed as numbers and are normalized via escaping). Defaults to
+            `"main"` if omitted or null.
         win:
           type:
             - string
+            - number
             - "null"
           description: >
-            Window ID. If null, replaces all windows in the environment.
+            Window ID (string or safe finite number; strings match verbatim).
+            If null, replaces all windows in the environment.
         data:
           type: string
           description: >
