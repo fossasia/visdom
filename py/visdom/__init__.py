@@ -708,10 +708,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
@@ -2204,6 +2203,158 @@ class Visdom(object):
         assert isstr(eid), "eid should be a string"
 
         return self._send(msg={"prev_eid": prev_eid, "eid": eid}, endpoint="fork_env")
+
+    def _post_multipart_file(self, url, filename, body_bytes):
+        """POST a multipart file upload to ``url`` using the client session."""
+        files = {"file": (filename, body_bytes, "application/json")}
+        self._last_post_time = time.time()
+        had_session = self._session is not None
+        try:
+            r = self.session.post(url, files=files, timeout=(20, None))
+            self._note_refusal(r.status_code, r.text)
+            return r
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.RequestException, requests.ConnectionError, requests.Timeout):
+            if not had_session:
+                raise
+            logger.warning("Connection failed, resetting session and retrying...")
+            with self._session_lock:
+                try:
+                    if self._session is not None:
+                        self._session.close()
+                except Exception:
+                    pass
+                self._session = None
+            r = self.session.post(url, files=files, timeout=(20, None))
+            self._note_refusal(r.status_code, r.text)
+            return r
+
+    def upload_env(self, file_or_data, filename=None):
+        """Upload an exported environment JSON file or dict via ``POST /upload_env``.
+
+        ``file_or_data`` may be a path (``str`` or ``os.PathLike``) to a
+        ``.json`` file or a ``dict`` with ``"jsons"`` and ``"reload"`` keys.
+        Returns the decoded server response dict (containing ``"eid"`` on
+        success). Errors respect ``self.raise_exceptions``.
+        """
+        max_size = 100 * 1024 * 1024
+
+        def _fail(exc_type, message, cause=None):
+            if self.raise_exceptions:
+                if cause is not None:
+                    raise exc_type(message) from cause
+                raise exc_type(message)
+            logger.warning(message)
+            return None
+
+        if self.offline:
+            return _fail(
+                RuntimeError, "cannot upload_env with an offline Visdom client"
+            )
+
+        if filename is not None and not isstr(filename):
+            return _fail(
+                TypeError,
+                "filename must be a string, got {0}".format(type(filename).__name__),
+            )
+
+        if isinstance(file_or_data, (str, os.PathLike)):
+            path = os.fspath(file_or_data)
+            upload_name = filename or os.path.basename(path) or "env.json"
+            try:
+                file_size = os.path.getsize(path)
+                if file_size > max_size:
+                    return _fail(ValueError, "File is too large. Max 100MB")
+                with open(path, "rb") as f:
+                    body_bytes = f.read()
+            except OSError as e:
+                return _fail(
+                    type(e),
+                    "Could not read environment file {0!r}: {1}".format(path, e),
+                    e,
+                )
+            try:
+                parsed_input = json.loads(body_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as e:
+                return _fail(ValueError, "Invalid JSON file: {0}".format(e), e)
+            if not (
+                isinstance(parsed_input, dict)
+                and isinstance(parsed_input.get("jsons"), dict)
+                and isinstance(parsed_input.get("reload"), dict)
+            ):
+                return _fail(
+                    ValueError,
+                    "This is not a valid Visdom JSON: expected 'jsons' and 'reload' objects",
+                )
+        elif isinstance(file_or_data, dict):
+            if not (
+                isinstance(file_or_data.get("jsons"), dict)
+                and isinstance(file_or_data.get("reload"), dict)
+            ):
+                return _fail(
+                    ValueError,
+                    "This is not a valid Visdom JSON: expected 'jsons' and 'reload' objects",
+                )
+            upload_name = filename or "env.json"
+            body_bytes = json.dumps(
+                file_or_data, cls=NanSafeEncoder, separators=(",", ":")
+            ).encode("utf-8")
+        else:
+            return _fail(
+                TypeError,
+                "file_or_data must be a file path or dict, got {0}".format(
+                    type(file_or_data).__name__
+                ),
+            )
+
+        if len(body_bytes) > max_size:
+            return _fail(ValueError, "File is too large. Max 100MB")
+
+        url = "{0}:{1}{2}/upload_env".format(self.server, self.port, self.base_url)
+        try:
+            response = self._post_multipart_file(url, upload_name, body_bytes)
+        except requests.exceptions.SSLError as e:
+            return _fail(
+                ConnectionError,
+                "SSL certificate verification failed for {0}:{1}".format(
+                    self.server, self.port
+                ),
+                e,
+            )
+        except (
+            requests.RequestException,
+            requests.ConnectionError,
+            requests.Timeout,
+        ) as e:
+            return _fail(ConnectionError, "Error connecting to Visdom server", e)
+
+        try:
+            reply = response.json()
+        except ValueError as e:
+            if self.raise_exceptions:
+                raise ValueError(
+                    "Invalid response from /upload_env (status {0})".format(
+                        response.status_code
+                    )
+                ) from e
+            return None
+
+        if response.status_code >= 400 or (
+            isinstance(reply, dict) and reply.get("success") is False
+        ):
+            error_msg = (
+                reply.get("error")
+                if isinstance(reply, dict) and reply.get("error")
+                else "Upload failed with status {0}".format(response.status_code)
+            )
+            if self.raise_exceptions:
+                raise RuntimeError(error_msg)
+            return reply if isinstance(reply, dict) else None
+
+        if isinstance(reply, dict) and reply.get("eid"):
+            self.env_list.add(reply["eid"])
+        return reply
 
     def _experiment_request(self, msg, endpoint):
         """POST to an experiment `endpoint` and decode the JSON reply.
@@ -5158,9 +5309,7 @@ class Visdom(object):
         if X.ndim == 1:
             if legend is not None:
                 X = X[None, :]
-                assert (
-                    rownames is None
-                ), "both rownames and legend cannot be specified \
+                assert rownames is None, "both rownames and legend cannot be specified \
                     for one-dimensional X values"
             else:
                 X = X[:, None]
@@ -5760,9 +5909,11 @@ class Visdom(object):
             # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
             labels = [
-                label.decode("utf-8", errors="replace")
-                if isinstance(label, bytes)
-                else label
+                (
+                    label.decode("utf-8", errors="replace")
+                    if isinstance(label, bytes)
+                    else label
+                )
                 for label in labels
             ]
             assert len(labels) == len(

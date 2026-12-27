@@ -417,6 +417,7 @@ vis._send({'data': [trace], 'layout': layout, 'win': 'mywin'})
 ### Others
 - [`vis.close`](#visclose)    : close a window by id
 - [`vis.delete_env`](#visdelete_env) : delete an environment by env_id
+- [`vis.upload_env`](#visupload_env) : upload an exported environment JSON file or dict
 - [`vis.win_exists`](#viswin_exists) : check if a window already exists by id
 - [`vis.get_env_list`](#visget_env_list) : get a list of all of the environments on your server
 - [`vis.get_window_data`](#visget_window_data): get current data for a window
@@ -1639,6 +1640,16 @@ Arguments:
 - `eid`: New Environment ID that will be created with the fork.
 
 > **Note**: `fork_env` an exception will occur if an env that doesn't exist is forked.
+
+#### vis.upload_env
+
+Uploads an exported environment JSON file or `{"jsons": ..., "reload": ...}` dictionary to `POST /upload_env`, restoring it under a generated environment ID.
+
+Arguments:
+- `file_or_data`: path (`str` or `os.PathLike`) to an exported `.json` file, or a `dict` with `"jsons"` and `"reload"` keys.
+- `filename`: optional filename hint used when generating the uploaded environment ID (defaults to the file's basename or `"env.json"`).
+
+Returns the server's JSON response dict (`{"success": True, "eid": ..., "message": ...}`). Errors on invalid inputs, oversized payloads (> 100 MiB), or server refusals respect `raise_exceptions`.
 
 #### vis.win_exists
 

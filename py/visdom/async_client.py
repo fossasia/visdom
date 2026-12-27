@@ -981,6 +981,7 @@ _PROXIED = frozenset(
         "update_hparams",
         "update_image_slider",
         "update_window_opts",
+        "upload_env",
         "video",
         "violin",
         "win_exists",
