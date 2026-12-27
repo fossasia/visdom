@@ -154,27 +154,47 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def _heatmap_background_index(traces):
-        """Return the background index only for a two-layer heatmap."""
+        """Recognize the two-layer shape emitted by Visdom.heatmap.
+
+        A hidden colorbar alone says nothing about a trace's role. The client
+        draws an all-zero, flat-color layer before the data, with the same
+        name, matrix shape and axis labels. Reject ambiguous pairs instead
+        of treating an independent heatmap as a disposable background.
+        """
         if len(traces) != 2 or any(t.get("type") != "heatmap" for t in traces):
             return None
-        hidden = [i for i, t in enumerate(traces) if t.get("showscale") is False]
-        if len(hidden) == 1:
-            return hidden[0]
-        if len(hidden) == 2:
-            # A data heatmap can hide its own scale as well. The nancolor
-            # layer has a constant two-stop colorscale.
-            flat = []
-            for i in hidden:
-                scale = traces[i].get("colorscale")
-                if (
-                    isinstance(scale, list)
-                    and len(scale) == 2
-                    and all(isinstance(stop, list) and len(stop) == 2 for stop in scale)
-                    and scale[0][1] == scale[1][1]
-                ):
-                    flat.append(i)
-            if len(flat) == 1:
-                return flat[0]
+        background, data = traces
+        if any(background.get(key) != data.get(key) for key in ("name", "x", "y")):
+            return None
+
+        bg_z, data_z = background.get("z"), data.get("z")
+        if not isinstance(bg_z, list) or not isinstance(data_z, list):
+            return None
+        if len(bg_z) != len(data_z) or any(
+            not isinstance(bg_row, list)
+            or not isinstance(data_row, list)
+            or len(bg_row) != len(data_row)
+            for bg_row, data_row in zip(bg_z, data_z)
+        ):
+            return None
+
+        def is_background(trace):
+            scale = trace.get("colorscale")
+            return (
+                trace.get("showscale") is False
+                and isinstance(scale, list)
+                and len(scale) == 2
+                and all(isinstance(stop, list) and len(stop) == 2 for stop in scale)
+                and scale[0][0] == 0
+                and scale[1][0] == 1
+                and scale[0][1] == scale[1][1]
+                and all(value == 0 for row in trace["z"] for value in row)
+            )
+
+        # The client always places the background first. If both traces
+        # resemble a background, there is no reliable way to choose one.
+        if is_background(background) and not is_background(data):
+            return 0
         return None
 
     @staticmethod
@@ -679,35 +699,58 @@ class UpdateHandler(BaseHandler):
         new_data = args.get("data")
         name = args.get("name")
         delete = args.get("delete")
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        heatmap_update = False
+        old_background = new_background = None
         if not delete and new_data:
-            selected = UpdateHandler.resolve_trace_idxs(pdata, name)
-            if (
-                selected
-                and all(pdata[i].get("type") == "heatmap" for i in selected)
-                and any(t.get("type") != "heatmap" for t in new_data)
-            ):
-                raise tornado.web.HTTPError(
-                    400, reason="cannot update a heatmap with non-heatmap data"
+            new_background = UpdateHandler._heatmap_background_index(new_data)
+            heatmap_update = bool(idxs) and all(
+                pdata[i].get("type") == "heatmap" for i in idxs
+            )
+            if heatmap_update:
+                if any(t.get("type") != "heatmap" for t in new_data):
+                    raise tornado.web.HTTPError(
+                        400, reason="cannot update a heatmap with non-heatmap data"
+                    )
+                old_background = UpdateHandler._heatmap_background_index(
+                    [pdata[i] for i in idxs]
                 )
-        p = update_window(p, args)
-        # An unnamed delete carries no name and no data, which this shortcut used
-        # to read as "opts-only update" and return early, silently dropping the
-        # deletion. Ask about the delete flag first. ``not new_data`` also covers
-        # an empty list, which a layout-only update sends in place of None.
-        if not delete and name is None and not new_data:
-            return p  # we only updated the opts or layout
-        append = args.get("append")
+                if (len(idxs) != 1 and old_background is None) or (
+                    len(new_data) != 1 and new_background is None
+                ):
+                    raise tornado.web.HTTPError(
+                        400,
+                        reason="heatmap update requires a data trace and optional background",
+                    )
+            elif any(pdata[i].get("type") == "heatmap" for i in idxs) and (
+                any(t.get("type") == "heatmap" for t in new_data)
+                or any(
+                    pdata[i].get("type") == "heatmap" for i, _ in zip(idxs, new_data)
+                )
+            ):
+                # A positional update must not fall through to the scatter
+                # path and modify the axes of an unrelated heatmap.
+                raise tornado.web.HTTPError(
+                    400, reason="a heatmap update must select only its own layers"
+                )
 
         if (
             name is not None
             and not delete
-            and len(new_data) != 1
-            and UpdateHandler._heatmap_background_index(new_data) is None
+            and (not new_data or len(new_data) != 1)
+            and new_background is None
         ):
             raise tornado.web.HTTPError(
                 400, reason="a named trace update takes exactly one data entry"
             )
-        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+
+        # Validate heatmap roles against the original names, before legend or
+        # layout updates can change the pane. Other trace types retain their
+        # existing update_window/selection order.
+        if not heatmap_update:
+            p = update_window(p, args)
+            idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        append = args.get("append")
 
         # Delete a trace
         if delete:
@@ -725,18 +768,7 @@ class UpdateHandler(BaseHandler):
             return p
 
         # Match the data and optional nancolor background by role.
-        if idxs and all(pdata[i]["type"] == "heatmap" for i in idxs):
-            plot_traces = [pdata[i] for i in idxs]
-            old_background = UpdateHandler._heatmap_background_index(plot_traces)
-            new_background = UpdateHandler._heatmap_background_index(new_data)
-            if (len(idxs) != 1 and old_background is None) or (
-                len(new_data) != 1 and new_background is None
-            ):
-                raise tornado.web.HTTPError(
-                    400,
-                    reason="heatmap update requires a data trace and optional background",
-                )
-
+        if heatmap_update:
             data_plot_idx = (
                 idxs[0] if old_background is None else idxs[1 - old_background]
             )
@@ -806,6 +838,7 @@ class UpdateHandler(BaseHandler):
                     return p
                 validations.append(updateNames)
 
+            p = update_window(p, args)
             for (plot, new_trace), updateNames in zip(pairs, validations):
                 UpdateHandler._apply_heatmap_update(
                     plot, new_trace, updateDir, updateNames, append
@@ -814,10 +847,18 @@ class UpdateHandler(BaseHandler):
                 if name is not None:
                     plot["name"] = name
 
+            # An unnamed update can add a background to an already named
+            # heatmap. Keep both layers in the same logical trace group.
+            if len(pairs) == 2:
+                background = pairs[1][0]
+                if "name" in data_plot:
+                    background["name"] = data_plot["name"]
+                else:
+                    background.pop("name", None)
+
             if remove_background:
                 del pdata[background_plot_idx]
             elif background_to_add is not None:
-                # Draw the background underneath, and keep it in the same named group.
                 pdata.insert(data_plot_idx, background_to_add)
             return p
 

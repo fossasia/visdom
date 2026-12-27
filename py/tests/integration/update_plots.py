@@ -385,6 +385,129 @@ class TestHeatmapHiddenScale(NancolorHeatmapMixin, PlotUpdateTestCase):
         self.assertEqual(self.get_win_data(win), before)
 
 
+class TestIndependentHeatmaps(PlotUpdateTestCase):
+    def create_independent_heatmaps(self, left_scale, left_z):
+        win = self.create_window(
+            [
+                {
+                    "type": "heatmap",
+                    "name": "left",
+                    "showscale": False,
+                    "colorscale": left_scale,
+                    "z": left_z,
+                    "x": ["a", "b"],
+                    "y": ["c", "d"],
+                }
+            ],
+            layout={"title": "independent heatmaps"},
+        )
+        resp = self.update(
+            win,
+            [
+                {
+                    "type": "heatmap",
+                    "showscale": True,
+                    "colorscale": "Viridis",
+                    "z": [[5, 6], [7, 8]],
+                    "x": ["a", "b"],
+                    "y": ["c", "d"],
+                }
+            ],
+            name="right",
+            updateDir="replace",
+            append=False,
+        )
+        self.assertEqual(resp.code, 200)
+        return win
+
+    def assert_ambiguous_replace_is_rejected(self, win):
+        before = self.get_win_data(win)
+        for extra in (
+            {},
+            {
+                "layout": {"title": "must not change"},
+                "opts": {"legend": ["same", "same"]},
+            },
+        ):
+            with self.subTest(extra=extra):
+                resp = self.update(
+                    win,
+                    [{"type": "heatmap", "z": [[9]], "x": ["e"], "y": ["f"]}],
+                    updateDir="replace",
+                    append=False,
+                    **extra,
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_hidden_viridis_scale_does_not_make_a_background(self):
+        win = self.create_independent_heatmaps("Viridis", [[1, 2], [3, 4]])
+        self.assert_ambiguous_replace_is_rejected(win)
+
+        # A named update still selects just the intended independent heatmap.
+        left, right = self.traces(win)
+        resp = self.update(
+            win,
+            [{"type": "heatmap", "z": [[9]], "x": ["e"], "y": ["f"]}],
+            name="right",
+            updateDir="replace",
+            append=False,
+        )
+        self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual(traces[0], left)
+        self.assertEqual(traces[1]["name"], right["name"])
+        self.assertEqual(traces[1]["z"], [[9]])
+
+    def test_flat_zero_heatmap_with_different_name_is_not_a_background(self):
+        win = self.create_independent_heatmaps(
+            [[0, "gray"], [1, "gray"]], [[0, 0], [0, 0]]
+        )
+        self.assert_ambiguous_replace_is_rejected(win)
+
+    def test_flat_nonzero_heatmap_is_not_a_background_even_with_matching_name(self):
+        win = self.create_independent_heatmaps(
+            [[0, "gray"], [1, "gray"]], [[1, 2], [3, 4]]
+        )
+        # The legend may assign the same name to independent traces.
+        self.update(win, [], opts={"legend": ["same", "same"]})
+        self.assert_ambiguous_replace_is_rejected(win)
+
+    def test_ambiguous_append_does_not_change_either_heatmap(self):
+        win = self.create_independent_heatmaps("Viridis", [[1, 2], [3, 4]])
+        before = self.get_win_data(win)
+        resp = self.update_heatmap(win, [[9, 10]], "appendRow", y=["e"])
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
+
+    def test_two_background_like_traces_are_ambiguous(self):
+        trace = {
+            "type": "heatmap",
+            "name": "same",
+            "showscale": False,
+            "colorscale": [[0, "gray"], [1, "gray"]],
+            "z": [[0, 0], [0, 0]],
+            "x": ["a", "b"],
+            "y": ["c", "d"],
+        }
+        win = self.create_window([trace, dict(trace)])
+        self.assert_ambiguous_replace_is_rejected(win)
+
+    def test_flat_zero_heatmap_with_different_axes_is_not_a_background(self):
+        win = self.create_independent_heatmaps(
+            [[0, "gray"], [1, "gray"]], [[0, 0], [0, 0]]
+        )
+        self.update(
+            win,
+            [{"type": "heatmap", "z": [[1]], "x": ["e"], "y": ["f"]}],
+            name="right",
+            updateDir="replace",
+            append=False,
+        )
+        self.update(win, [], opts={"legend": ["same", "same"]})
+        self.assert_ambiguous_replace_is_rejected(win)
+
+
 class TestNamedNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
     def assert_named_layers(self, win, z, y):
         background, data = self.traces(win)
@@ -461,6 +584,47 @@ class TestNamedNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
         for trace in (background, data):
             self.assertEqual(trace["x"], ["a", "b"])
             self.assertEqual(trace["y"], ["c", "d"])
+
+    def test_unnamed_updates_keep_new_background_in_existing_named_group(self):
+        win = self.create_window(
+            [
+                {
+                    "type": "heatmap",
+                    "name": "named",
+                    "z": [[1, 2]],
+                    "x": ["a", "b"],
+                    "y": ["c"],
+                }
+            ]
+        )
+        for z, y in (([[3, 4]], ["d"]), ([[5, 6]], ["e"])):
+            resp = self.update_nancolor_heatmap(win, z, "appendRow", x=["a", "b"], y=y)
+            self.assertEqual(resp.code, 200)
+        self.assert_named_layers(win, [[1, 2], [3, 4], [5, 6]], ["c", "d", "e"])
+
+        self.assertEqual(
+            self.update_heatmap(win, [[9]], "replace", x=["only"], y=["one"]).code,
+            200,
+        )
+        (data,) = self.traces(win)
+        self.assertEqual(data["name"], "named")
+        self.assertEqual(data["z"], [[9]])
+
+    def test_unnamed_update_rejects_mixed_heatmap_and_scatter_selection(self):
+        win = self.create_nancolor_heatmap()
+        self.assertEqual(
+            self.update(
+                win,
+                [{"type": "scatter", "x": [1], "y": [2]}],
+                name="overlay",
+                append=True,
+            ).code,
+            200,
+        )
+        before = self.get_win_data(win)
+        resp = self.update_heatmap(win, [[9]], "replace", x=["e"], y=["f"])
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
 
     def test_named_line_overlay_can_be_added_and_updated(self):
         import numpy as np
