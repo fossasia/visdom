@@ -48,7 +48,7 @@ async function interceptStorageRefusal(
   page,
   testInfo,
   shouldRefuse,
-  { savedLayouts = null, gate = null } = {}
+  { savedLayouts = null, gate = null, onServerMessage = null } = {}
 ) {
   const refused = [];
   const isPolling =
@@ -90,11 +90,18 @@ async function interceptStorageRefusal(
           return;
         }
       }
-      if (body.message_type === 'query' && queued.length > 0) {
+      if (
+        body.message_type === 'query' &&
+        (queued.length > 0 || onServerMessage)
+      ) {
         const res = await route.fetch();
         const data = await res.json();
+        const incoming = data.messages || [];
+        if (onServerMessage) {
+          incoming.forEach((raw) => onServerMessage(raw));
+        }
         const extra = queued.splice(0, queued.length);
-        data.messages = (data.messages || []).concat(extra);
+        data.messages = incoming.concat(extra);
         await route.fulfill({
           response: res,
           contentType: 'application/json',
@@ -109,6 +116,12 @@ async function interceptStorageRefusal(
 
   await page.routeWebSocket(/\/socket$/, (ws) => {
     const server = ws.connectToServer();
+    if (onServerMessage) {
+      server.onMessage((raw) => {
+        onServerMessage(raw);
+        ws.send(raw);
+      });
+    }
     ws.onMessage((raw) => {
       let msg;
       try {
@@ -375,11 +388,29 @@ test.describe('Storage refusal UI rollback', () => {
     const gate = new Promise((resolve) => {
       releaseRefusal = resolve;
     });
+    let markWideSaved;
+    const wideSaved = new Promise((resolve) => {
+      markWideSaved = resolve;
+    });
     const refused = await interceptStorageRefusal(
       page,
       testInfo,
       (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
-      { gate }
+      {
+        gate,
+        onServerMessage: (raw) => {
+          if (typeof raw !== 'string') return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.command === 'layout_update') {
+              const layouts = JSON.parse(parsed.data || '{}');
+              if (layouts[eid] && layouts[eid].wide) markWideSaved();
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        },
+      }
     );
 
     await page.goto('/env/' + eid);
@@ -418,6 +449,20 @@ test.describe('Storage refusal UI rollback', () => {
       .click({ position: { x: 5, y: 5 } });
     await expect(modal).toBeHidden();
     await expect(page.locator('#viewDropdown')).toContainText('wide');
+    await wideSaved;
+
+    // Reload so pendingResizesRef starts empty; the refused drag is the only
+    // queued entry for this pane, proving updateToLayout supersedes it.
+    await page.goto('/env/' + eid);
+    await expect(gridItem).toBeVisible();
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'wide' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+    await expect
+      .poll(async () =>
+        Math.abs((await gridItem.boundingBox()).width - wideBox.width)
+      )
+      .toBeLessThan(10);
 
     refuseEnabled = true;
 
