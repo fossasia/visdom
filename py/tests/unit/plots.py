@@ -1512,3 +1512,26 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
     assert first["x"] == [0.0, 1.0, 2.0]
     assert first["y"] == [0.0, 1.0, 2.0]
     assert second["y"] == [0.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize(
+    "plot, opts, explicit",
+    [
+        ("scatter", {}, None),
+        ("scatter", {"markersize": 10}, ["markersize"]),
+        ("scatter", {"mode": "text", "markersize": 3}, ["mode", "markersize"]),
+        ("scatter", {"mode": "text", "markers": False}, ["mode"]),
+        ("line", {"markers": True}, None),
+        ("line", {"mode": "markers"}, None),
+        ("line", {"markersize": 3}, ["markersize"]),
+    ],
+)
+def test_an_update_names_the_opts_the_caller_chose(capture_send, plot, opts, explicit):
+    points = np.ones((2, 2)) if plot == "scatter" else np.ones(2)
+    extra = {} if plot == "scatter" else {"X": np.arange(2)}
+    sent = capture_send(
+        lambda v: getattr(v, plot)(
+            points, win="w", update="replace", opts=opts, **extra
+        )
+    )
+    assert sent["payload"].get("explicit_opts") == explicit
