@@ -167,6 +167,8 @@ def test_client_payload_rejects_invalid_torch_tensors(offline_client):
     with pytest.raises(TypeError):
         offline_client.update_image_slider("win_a", torch.tensor([1, 2]))
     with pytest.raises(TypeError):
+        offline_client.update_image_slider("win_a", torch.tensor([1, 2]).to_sparse())
+    with pytest.raises(TypeError):
         offline_client.update_image_slider("win_a", torch.tensor(True))
     with pytest.raises(ValueError):
         offline_client.update_image_slider("win_a", torch.tensor(2.5))
