@@ -317,14 +317,10 @@ class LoginThrottle:
         # and the one soonest to expire is the least protection still on
         # the table -- an active lockout with most of its wait left never
         # gives way to a mere new arrival.
-        overflow = (
-            len(self._failures) + len(self._locked_until) - MAX_TRACKED_ADDRESSES
-        )
+        overflow = len(self._failures) + len(self._locked_until) - MAX_TRACKED_ADDRESSES
         if overflow > 0:
             self._locked_until = dict(
-                sorted(self._locked_until.items(), key=lambda item: item[1])[
-                    overflow:
-                ]
+                sorted(self._locked_until.items(), key=lambda item: item[1])[overflow:]
             )
 
 
