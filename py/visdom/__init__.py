@@ -5977,7 +5977,7 @@ class Visdom(object):
         third array called `values`, which is used to display a numerical
         value when hovering over a sector. If provided, the `values` array
         must be the same length as `labels` and `parents`, and every entry
-        must be a finite, non-negative number -- omit `values` entirely if
+        must be a finite, non-negative real number. Omit `values` entirely if
         some sectors don't have a known value, rather than passing NaN.
 
 
@@ -6049,6 +6049,20 @@ class Visdom(object):
 
         if values is not None:
             try:
+                # Inspect mixed sequences without coercing their elements.
+                raw_values = (
+                    values
+                    if isinstance(values, np.ndarray)
+                    else np.asarray(values, dtype=object)
+                )
+                if np.iscomplexobj(raw_values) or (
+                    raw_values.dtype == object
+                    and any(
+                        isinstance(value, (complex, np.complexfloating))
+                        for value in raw_values.flat
+                    )
+                ):
+                    raise AssertionError("values must be real numbers")
                 values = np.array(values, dtype=np.float64, copy=True)
             except (TypeError, ValueError):
                 raise AssertionError("values must be numeric")
