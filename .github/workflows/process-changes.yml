@@ -26,13 +26,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      # Black 23.1 crashes on Python 3.14 instead of printing its diff.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - uses: psf/black@26.12.0
         with:
           src: "./py"
           version: 23.1.0
       - name: Check for Linting Errors
         if: failure()
-        run: echo "::warning title='Python Linter Check failed'::Please run \"pip install black; black py\" before committing code changes to python files."
+        run: echo "::warning title='Python Linter Check failed'::Please run \"pip install black==23.1.0; black py\" before committing code changes to python files."
 
   install-and-build:
     name: "Install and Build"
