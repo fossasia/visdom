@@ -380,7 +380,39 @@ def test_sankey_skips_the_label_check_with_no_links(capture_send):
             "opts.pad must be a non-negative number",
         ),
         (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=float("inf"))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=float("nan"))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=True)),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=1 + 2j)),
+            "opts.pad must be a non-negative number",
+        ),
+        (
             dict(source=[0], target=[1], value=[1], opts=dict(thickness=0)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=float("inf"))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=float("nan"))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=True)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=1 + 2j)),
             "opts.thickness must be a positive number",
         ),
         (

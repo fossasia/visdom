@@ -6280,10 +6280,16 @@ class Visdom(object):
         thickness = opts.get("thickness", 20)
         orientation = opts.get("orientation", "h")
         assert (
-            isinstance(pad, numbers.Number) and pad >= 0
+            isinstance(pad, numbers.Real)
+            and not isinstance(pad, bool)
+            and math.isfinite(pad)
+            and pad >= 0
         ), "opts.pad must be a non-negative number"
         assert (
-            isinstance(thickness, numbers.Number) and thickness > 0
+            isinstance(thickness, numbers.Real)
+            and not isinstance(thickness, bool)
+            and math.isfinite(thickness)
+            and thickness > 0
         ), "opts.thickness must be a positive number"
         assert orientation in ("h", "v"), "opts.orientation must be 'h' or 'v'"
 
