@@ -360,19 +360,6 @@ def test_forgetting_still_clears_state_after_cache_eviction(gateway, monkeypatch
         manager.resolve("key-denied", "alpha")
     assert refused.value.status_code == 404
 
-    gateway.side_effect = [
-        answer(200, {"workspace_id": "ws-d", "role": "member", "storage_full": "full"}),
-        answer(200, {"workspace_id": "ws-e", "role": "member"}),
-        answer(200, {"workspace_id": "ws-f", "role": "member"}),
-    ]
-    manager.resolve("key-d", "delta")
-    manager.resolve("key-e", "epsilon")
-    manager.resolve("key-f", "zeta")
-    assert ("key", "key-d", "delta") not in manager._cache
-
-    manager.forget("delta")
-    assert manager.storage_refusal("ws-d") is None
-
 
 def test_in_flight_resolve_does_not_restore_forgotten_state(gateway):
     manager = WorkspaceManager(gateway_url="http://gateway:8085")

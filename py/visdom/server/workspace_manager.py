@@ -102,15 +102,8 @@ class WorkspaceManager:
                 if key[2] != workspace_slug
             }
             still_cached = {canonical_id(value[0]) for value in self._cache.values()}
-            if removed_ids:
-                for workspace_id in removed_ids - still_cached:
-                    self._full.pop(workspace_id, None)
-            else:
-                self._full = {
-                    workspace_id: refusal
-                    for workspace_id, refusal in self._full.items()
-                    if workspace_id in still_cached
-                }
+            for workspace_id in removed_ids - still_cached:
+                self._full.pop(workspace_id, None)
 
     def forget_workspace(self, workspace_id):
         target = canonical_id(workspace_id)
