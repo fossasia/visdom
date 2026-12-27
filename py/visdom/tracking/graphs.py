@@ -42,6 +42,7 @@ GRAPH_METHODS = frozenset(
         "calibration_curve",
         "confusion_matrix",
         "learning_curve",
+        "feature_importance",
         "graph",
         "embeddings",
         "plotlyplot",
