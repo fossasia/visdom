@@ -18,11 +18,17 @@ import logging
 import time
 import types
 from collections import deque
+from collections.abc import Mapping
 from enum import Enum
 
 import tornado.ioloop
 import tornado.escape
-from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandler
+import tornado.web
+from visdom.server.handlers.base_handlers import (
+    BaseWebSocketHandler,
+    BaseHandler,
+    _decode_json_body,
+)
 from visdom.server.workspace_manager import WorkspaceAuthError
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
@@ -247,6 +253,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             # save localStorage window metadata
             if "data" in msg and "eid" in msg:
                 msg["eid"] = escape_eid(msg["eid"])
+                if not isinstance(msg["data"], Mapping):
+                    # Saved as the env's ``reload``, which every reader of the
+                    # env assumes is an object.
+                    logging.warning(
+                        f"save: layout for env {msg['eid']!r} is not an object,"
+                        " dropping save"
+                    )
+                    notify(
+                        self,
+                        f"Environment '{msg['eid']}' was not saved: its layout"
+                        " is not an object.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
                 prev_eid = escape_eid(msg["prev_eid"]) if msg.get("prev_eid") else None
                 if prev_eid not in self.state:
                     return
@@ -929,13 +950,27 @@ def WrapSocketWrapper(BaseWrapper):
             here the way the WebSocket edge awaits it: the response still goes
             out only once the command has been carried out.
             """
-            args = tornado.escape.json_decode(
-                tornado.escape.to_basestring(self.request.body)
+            args = _decode_json_body(
+                self.request.body, blank_body_reason="request body must be valid JSON"
             )
             msg_type = args.get("message_type")
             sid = args.get("sid")
+            if sid is not None and not isinstance(sid, str):
+                raise tornado.web.HTTPError(400, reason="invalid field: 'sid'")
 
-            if BaseWrapper == VisSocketWrapper and sid is None:
+            if msg_type == "send" and "message" in args:
+                msg = args["message"]
+                if not isinstance(msg, str):
+                    raise tornado.web.HTTPError(
+                        400, reason="'message' must be a JSON-encoded string"
+                    )
+                _decode_json_body(
+                    msg,
+                    blank_body_reason="'message' must be valid JSON",
+                    label="'message'",
+                )
+
+            if BaseWrapper == VisSocketWrapper and sid is None and msg_type != "send":
                 # open() logs the peer it is mocking a socket for, so the
                 # wrapper needs a request the same way the subscriber path
                 # below gives it one. Without it every polling client raised
@@ -967,15 +1002,14 @@ def WrapSocketWrapper(BaseWrapper):
                 messages = socket_wrap.get_messages()
                 self.write(json.dumps({"success": True, "messages": messages}))
             elif msg_type == "send":
-                msg = args.get("message")
-                if msg is None:
+                if "message" not in args:
                     self.write(
                         json.dumps(
                             SocketFailureReason.MISSING_MESSAGE.to_failure_response()
                         )
                     )
                 else:
-                    await socket_wrap.on_message(msg)
+                    await socket_wrap.on_message(args["message"])
                     self.write(json.dumps({"success": True}))
             else:
                 self.write(
