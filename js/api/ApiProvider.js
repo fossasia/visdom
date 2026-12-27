@@ -1,5 +1,5 @@
 import $ from 'jquery';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { showToast } from '../toasts/toastEvents';
 import ApiContext from './ApiContext';
@@ -23,7 +23,7 @@ const ApiProvider = ({ children }) => {
   // ------------------- //
 
   // Send a low-level message to the server
-  const sendSocketMessage = (data) => {
+  const sendSocketMessage = useCallback((data) => {
     const socket = _socket.current;
     if (
       !socket ||
@@ -55,7 +55,7 @@ const ApiProvider = ({ children }) => {
       console.error('[Visdom API] Failed to send message:', e, data);
       return false;
     }
-  };
+  }, []);
 
   // Establish a connection to the server
   const connect = () => {
@@ -257,20 +257,23 @@ const ApiProvider = ({ children }) => {
   };
 
   // Send message to server backend for a specific pane and environment.
-  const sendPaneMessage = (data, targetPaneID, targetEnvID) => {
-    if (targetPaneID === null || sessionInfo.readonly) {
-      return;
-    }
-    let finalData = {
-      target: targetPaneID,
-      eid: targetEnvID,
-    };
-    $.extend(finalData, data);
-    sendSocketMessage({
-      cmd: 'forward_to_vis',
-      data: finalData,
-    });
-  };
+  const sendPaneMessage = useCallback(
+    (data, targetPaneID, targetEnvID) => {
+      if (targetPaneID === null || sessionInfo.readonly) {
+        return;
+      }
+      let finalData = {
+        target: targetPaneID,
+        eid: targetEnvID,
+      };
+      $.extend(finalData, data);
+      sendSocketMessage({
+        cmd: 'forward_to_vis',
+        data: finalData,
+      });
+    },
+    [sessionInfo.readonly, sendSocketMessage]
+  );
 
   // Send request to revert to the previous set of embeddings in the given pane
   const sendEmbeddingPop = (data, targetPaneID, targetEnvID) => {
