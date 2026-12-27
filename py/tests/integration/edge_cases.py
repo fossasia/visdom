@@ -29,6 +29,8 @@ except ImportError:
 import pytest
 import visdom
 
+from visdom.utils.server_utils import LazyEnvData
+
 from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
 
@@ -1180,6 +1182,44 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(
             self.post_json("/win_exists", {"eid": "main", "win": 88.0}).body.decode(),
             "true",
+        )
+
+
+class TestMalformedEnvFile(VisdomHTTPTestCase):
+    """An env file that is not shaped like an env is reported, not served."""
+
+    payload = {"jsons": [], "reload": {}}
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.env_path, "broken.json")
+        with open(self.path, "w") as fn:
+            json.dump(self.payload, fn)
+        self._app.state["broken"] = LazyEnvData(self._app.storage, "broken")
+        self.subscriber = FakeSocket(sid="valid-session-id")
+        self._app.subs[self.subscriber.sid] = self.subscriber
+
+    def assert_reported(self, resp, message):
+        self.assertEqual(resp.code, 200)
+        notes = [m for m in self.subscriber.sent if m.get("command") == "notification"]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["data"]["type"], "error")
+        self.assertEqual(notes[0]["data"]["message"], message)
+        with open(self.path) as fn:
+            self.assertEqual(json.load(fn), self.payload)
+
+    def test_opening_it_reports_an_invalid_env(self):
+        resp = self.post_json("/env/broken", {"sid": "valid-session-id"})
+        self.assert_reported(
+            resp, "Could not load environment: invalid environment JSON format"
+        )
+
+    def test_comparing_it_reports_an_invalid_env(self):
+        resp = self.post_json(
+            "/compare/main+broken", {"sid": "valid-session-id", "show_all": False}
+        )
+        self.assert_reported(
+            resp, "Could not compare environments: invalid environment JSON format"
         )
 
 
