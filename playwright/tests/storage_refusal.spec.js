@@ -16,6 +16,9 @@ function buildRefusalFrames(msg, savedLayouts) {
     win: msg.win !== undefined ? msg.win : null,
     op: msg.op !== undefined ? msg.op : null,
   };
+  if (msg.cmd === 'save') {
+    data.prev_eid = msg.prev_eid !== undefined ? msg.prev_eid : null;
+  }
   if (msg.cmd === 'table_edit' && msg.data && typeof msg.data === 'object') {
     if ('row' in msg.data) data.row = msg.data.row;
     if ('col' in msg.data) data.col = msg.data.col;
@@ -351,5 +354,156 @@ test.describe('Storage refusal UI rollback', () => {
       page.locator('.dropdown-menu li', { hasText: 'unsaved-view' })
     ).toHaveCount(0);
     expect(refused).toHaveLength(1);
+  });
+
+  test('does not overwrite a view selected after a refused resize', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-resize-view-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'view switch test' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    const narrowBox = await gridItem.boundingBox();
+
+    await page.locator('button[title="Manage Views"]').click();
+    const modal = page.locator('.ReactModal__Content');
+    await modal.locator('input[type="text"]').fill('narrow');
+    await modal.locator('button', { hasText: 'fork' }).click();
+    await page
+      .locator('.ReactModal__Overlay')
+      .click({ position: { x: 5, y: 5 } });
+    await expect(modal).toBeHidden();
+    await expect(page.locator('#viewDropdown')).toContainText('narrow');
+
+    const handle = gridItem.locator('.react-resizable-handle');
+    const h1 = await handle.boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 180, h1.y + 80, {
+      steps: 5,
+    });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(narrowBox.width + 60);
+    const wideBox = await gridItem.boundingBox();
+
+    await page.locator('button[title="Manage Views"]').click();
+    await modal.locator('input[type="text"]').fill('wide');
+    await modal.locator('button', { hasText: 'fork' }).click();
+    await page
+      .locator('.ReactModal__Overlay')
+      .click({ position: { x: 5, y: 5 } });
+    await expect(modal).toBeHidden();
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+
+    let releaseRefusal;
+    const gate = new Promise((resolve) => {
+      releaseRefusal = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'layout_item_update',
+      { gate }
+    );
+
+    const h2 = await handle.boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 120, h2.y + 40, {
+      steps: 5,
+    });
+    await page.mouse.up();
+    await expect(page.locator('#viewDropdown')).toContainText('current');
+
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'narrow' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('narrow');
+    await expect
+      .poll(async () =>
+        Math.abs((await gridItem.boundingBox()).width - narrowBox.width)
+      )
+      .toBeLessThan(10);
+
+    releaseRefusal();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(page.locator('#viewDropdown')).toContainText('narrow');
+    const afterWidth = (await gridItem.boundingBox()).width;
+    expect(Math.abs(afterWidth - narrowBox.width)).toBeLessThan(10);
+    expect(Math.abs(afterWidth - wideBox.width)).toBeGreaterThan(40);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('preserves view and reloads fallback env on refused saves', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-save-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'keep me' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'save'
+    );
+
+    await page.goto('/env/' + eid);
+    const pane = page.locator('.layout .window').first();
+    await expect(pane).toContainText('keep me');
+
+    await page.locator('button[title="Manage Views"]').click();
+    const viewModal = page.locator('.ReactModal__Content');
+    await viewModal.locator('input[type="text"]').fill('wide');
+    await viewModal.locator('button', { hasText: 'fork' }).click();
+    await page
+      .locator('.ReactModal__Overlay')
+      .click({ position: { x: 5, y: 5 } });
+    await expect(viewModal).toBeHidden();
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+
+    await page.locator('button[title="Manage Environments"]').click();
+    const envModal = page.locator('.env-manager');
+    await envModal.locator('#env-save-name').fill(eid);
+    await envModal.locator('.env-save-row button').click();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+
+    const forkName = eid + '-fork';
+    const reloadPromise = page.waitForResponse(
+      (resp) =>
+        resp.request().method() === 'POST' && resp.url().endsWith('/env/' + eid)
+    );
+    await envModal.locator('#env-save-name').fill(forkName);
+    await envModal.locator('.env-save-row button').click();
+    const reloadResp = await reloadPromise;
+    expect(reloadResp.ok()).toBeTruthy();
+    await expect
+      .poll(() =>
+        page.evaluate(() => JSON.parse(localStorage.getItem('envIDs') || '[]'))
+      )
+      .toEqual([eid]);
+    await expect(pane).toContainText('keep me');
+    await expect(
+      envModal.locator('.env-list, li, option', { hasText: forkName })
+    ).toHaveCount(0);
+    expect(refused).toHaveLength(2);
   });
 });

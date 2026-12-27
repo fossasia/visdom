@@ -797,6 +797,90 @@ def test_a_full_workspace_refuses_layout_item_update_and_includes_saved_item(
     assert space.state["main"]["reload"]["w"] == saved_item
 
 
+def test_a_full_workspace_refuses_corrupt_cold_layout_item_update(
+    gated_app, inline_executor, monkeypatch
+):
+    import visdom.server.handlers.socket_handlers as socket_handlers
+
+    async def fail_load(handler, eid):
+        raise ValueError("corrupt env file")
+
+    monkeypatch.setattr(socket_handlers, "ensure_env_loaded", fail_load)
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {
+        "jsons": {"w": {"type": "text", "content": "hi"}},
+        "reload": {},
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {
+                    "cmd": "layout_item_update",
+                    "eid": "main",
+                    "win": "w",
+                    "data": {"i": "w", "x": 0, "y": 0, "w": 24, "h": 20},
+                }
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "layout_item_update",
+            "eid": "main",
+            "win": "w",
+            "op": None,
+        }
+    ]
+
+
+def test_a_full_workspace_refuses_layout_item_update_with_non_dict_reload(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {
+        "jsons": {"w": {"type": "text", "content": "hi"}},
+        "reload": None,
+    }
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {
+                    "cmd": "layout_item_update",
+                    "eid": "main",
+                    "win": "w",
+                    "data": {"i": "w", "x": 0, "y": 0, "w": 24, "h": 20},
+                }
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "layout_item_update",
+            "eid": "main",
+            "win": "w",
+            "op": None,
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "op,data", [("delete_row", {"row": 0}), ("delete_col", {"col": 0})]
 )

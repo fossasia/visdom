@@ -204,8 +204,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     and isinstance(raw_win, (str, int, float))
                     and not isinstance(raw_win, bool)
                 ):
-                    env_state = await ensure_env_loaded(self, escaped_eid)
-                    if env_state is not None and raw_win in env_state["reload"]:
+                    try:
+                        env_state = await ensure_env_loaded(self, escaped_eid)
+                    except ValueError as err:
+                        logging.warning(
+                            "layout_item_update: env %r could not be loaded"
+                            " for refusal (%s), sending refusal without item",
+                            escaped_eid,
+                            err,
+                        )
+                        env_state = None
+                    if (
+                        env_state is not None
+                        and isinstance(env_state["reload"], dict)
+                        and raw_win in env_state["reload"]
+                    ):
                         refused_data["item"] = env_state["reload"][raw_win]
             self.write_message(
                 json.dumps(
