@@ -117,8 +117,8 @@ def _resolve_win_key(env_jsons, win, allow_empty=False):
     """Return the key in env_jsons matching win, or win itself.
 
     String IDs match verbatim so distinct panes like ``"42"`` and ``"042"``
-    never alias each other. Only numeric ``int``/``float`` IDs are mapped to
-    their string equivalents.
+    never alias each other. Only finite numeric ``int``/``float`` IDs are
+    mapped to their string equivalents.
     """
     if win is None:
         return None
@@ -133,13 +133,18 @@ def _resolve_win_key(env_jsons, win, allow_empty=False):
         if int_str in env_jsons:
             return int_str
     elif isinstance(win, float):
-        if math.isfinite(win) and win.is_integer() and abs(win) <= _MAX_SAFE_FLOAT_INT:
-            int_val = int(win)
-            int_str = str(int_val)
-            if int_str in env_jsons:
-                return int_str
-            if int_val in env_jsons:
-                return int_val
+        if math.isfinite(win) and abs(win) <= _MAX_SAFE_FLOAT_INT:
+            if win.is_integer():
+                int_val = int(win)
+                int_str = str(int_val)
+                if int_str in env_jsons:
+                    return int_str
+                if int_val in env_jsons:
+                    return int_val
+            else:
+                float_str = str(win)
+                if float_str in env_jsons:
+                    return float_str
 
     return win
 
@@ -176,25 +181,30 @@ def _decode_json_body(body, blank_body_reason=None):
         ) from error
     if not isinstance(args, Mapping):
         raise tornado.web.HTTPError(400, reason="request body must be an object")
-    if isinstance(args.get("win"), float):
+    float_fields = [
+        field for field in ("win", "eid") if isinstance(args.get(field), float)
+    ]
+    if float_fields:
         try:
-            raw_win = json.loads(
+            raw_args = json.loads(
                 text,
                 parse_constant=_reject_json_constant,
                 parse_float=Decimal,
-            ).get("win")
+            )
         except (ValueError, RecursionError) as error:
             raise tornado.web.HTTPError(
                 400, reason="request body must be valid JSON"
             ) from error
-        if isinstance(raw_win, Decimal) and (
-            not raw_win.is_finite()
-            or abs(raw_win) > _MAX_SAFE_FLOAT_INT
-            or (args["win"].is_integer() and raw_win != raw_win.to_integral_value())
-        ):
-            raise tornado.web.HTTPError(
-                400, reason="'win' float value exceeds safe precision"
-            )
+        for field in float_fields:
+            raw_val = raw_args.get(field)
+            if isinstance(raw_val, Decimal) and (
+                not raw_val.is_finite()
+                or abs(raw_val) > _MAX_SAFE_FLOAT_INT
+                or raw_val != Decimal(str(args[field]))
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason=f"'{field}' float value exceeds safe precision"
+                )
     return args
 
 
@@ -1504,15 +1514,10 @@ class CompareHandler(BaseHandler):
 def _validated_eid(args):
     """Return the eid a request names, or ``main`` when it names none.
 
-    ``extract_eid`` hands whatever it finds to ``escape_eid``, which is written
-    for strings; an ``eid`` of any other type used to surface as an
-    ``AttributeError`` and a 500 rather than a request the client could read.
-    ``None`` stays the default env: the Python client sends it whenever the
-    caller did not name one.
+    Delegates to ``extract_eid`` so ``ensure_env_loaded`` and every route
+    handler accept and reject the exact same ``eid`` types (strings and finite
+    numbers, rejecting booleans, NaN/Inf, and structured values with HTTP 400).
     """
-    eid = args.get("eid")
-    if eid is not None and not isinstance(eid, str):
-        raise tornado.web.HTTPError(400, reason="invalid required field: eid")
     return extract_eid(args)
 
 

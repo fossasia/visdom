@@ -920,6 +920,122 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             asyncio.run(CloseHandler.wrap_func(None, [1, 2]))
         self.assertEqual(ctx.exception.status_code, 400)
 
+    def test_fractional_win_and_numeric_eid_consistent_across_routes(self):
+        """Fractional float win IDs and numeric eids behave consistently across routes."""
+        self.create_text_window(eid="123", content="frac", win="42.5")
+        self.create_text_window(eid="123", content="plain", win="42")
+        self.create_text_window(eid="123", content="padded", win="042")
+
+        # /env_state accepts numeric eid 123
+        resp_state = self.post_json("/env_state", {"eid": 123})
+        self.assertEqual(resp_state.code, 200)
+        self.assertIn("42.5", json.loads(resp_state.body.decode()))
+
+        # /win_exists accepts numeric eid 123 and fractional float win 42.5
+        for win, expected in (
+            ("42.5", "true"),
+            (42.5, "true"),
+            ("42", "true"),
+            (42, "true"),
+            ("042", "true"),
+            ("42.50", "false"),
+            (42.75, "false"),
+        ):
+            resp = self.post_json("/win_exists", {"eid": 123, "win": win})
+            self.assertEqual(resp.code, 200, f"win={win!r}")
+            self.assertEqual(resp.body.decode(), expected, f"win={win!r}")
+
+        # /win_data read keeps "42.5", "42", and "042" distinct with numeric eid 123
+        resp_frac = self.post_json("/win_data", {"eid": 123, "win": 42.5})
+        self.assertEqual(resp_frac.code, 200)
+        self.assertEqual(json.loads(resp_frac.body.decode())["content"], "frac")
+
+        resp_plain = self.post_json("/win_data", {"eid": 123, "win": "42"})
+        self.assertEqual(resp_plain.code, 200)
+        self.assertEqual(json.loads(resp_plain.body.decode())["content"], "plain")
+
+        resp_pad = self.post_json("/win_data", {"eid": 123, "win": "042"})
+        self.assertEqual(resp_pad.code, 200)
+        self.assertEqual(json.loads(resp_pad.body.decode())["content"], "padded")
+
+        # /win_data write with numeric eid and fractional win updates "42.5" in place
+        updated = {"id": "42.5", "type": "text", "content": "frac-updated"}
+        resp_write = self.post_json(
+            "/win_data", {"eid": 123, "win": 42.5, "data": json.dumps(updated)}
+        )
+        self.assertEqual(resp_write.code, 200)
+        self.assertEqual(set(self.panes("123")), {"42.5", "42", "042"})
+        self.assertEqual(self.panes("123")["42.5"]["content"], "frac-updated")
+
+        # /update with numeric eid and fractional win updates "42.5" in place
+        resp_update = self.post_json(
+            "/update",
+            {
+                "eid": 123,
+                "win": 42.5,
+                "append": True,
+                "data": [{"type": "text", "content": " +more"}],
+            },
+        )
+        self.assertEqual(resp_update.code, 200)
+        self.assertEqual(set(self.panes("123")), {"42.5", "42", "042"})
+        self.assertIn("frac-updated", self.panes("123")["42.5"]["content"])
+
+        # Integral float 42.0 does not fall through to literal key "42.0"
+        self.create_text_window(eid="123", content="dotzero", win="42.0")
+        resp_close_42 = self.post_json("/close", {"eid": 123, "win": 42.0})
+        self.assertEqual(resp_close_42.code, 200)
+        self.assertEqual(set(self.panes("123")), {"42.5", "042", "42.0"})
+        resp_close_42_again = self.post_json("/close", {"eid": 123, "win": 42.0})
+        self.assertEqual(resp_close_42_again.code, 200)
+        self.assertIn("42.0", self.panes("123"))
+
+        # Exact string eids "042" and "42" stay distinct
+        self.create_text_window(eid="042", content="zero-padded", win="w")
+        self.create_text_window(eid="42", content="plain-env", win="w")
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": "042", "win": "w"}).body.decode(),
+            "true",
+        )
+        self.assertEqual(
+            json.loads(
+                self.post_json("/win_data", {"eid": "042", "win": "w"}).body.decode()
+            )["content"],
+            "zero-padded",
+        )
+        self.assertEqual(
+            json.loads(
+                self.post_json("/win_data", {"eid": 42, "win": "w"}).body.decode()
+            )["content"],
+            "plain-env",
+        )
+
+        # /close with numeric eid and fractional win removes only "42.5"
+        resp_close = self.post_json("/close", {"eid": 123, "win": 42.5})
+        self.assertEqual(resp_close.code, 200)
+        self.assertEqual(set(self.panes("123")), {"042", "42.0"})
+        resp_gone = self.post_json("/win_exists", {"eid": 123, "win": 42.5})
+        self.assertEqual(resp_gone.code, 200)
+        self.assertEqual(resp_gone.body.decode(), "false")
+
+        # Imprecise float win / eid and invalid eid types return 400 consistently
+        for body in (
+            '{"eid": 123, "win": 42.500000000000001}',
+            '{"eid": 9007199254740993.0, "win": "w"}',
+            '{"eid": 123.000000000000001, "win": "w"}',
+            '{"eid": 1e309, "win": "w"}',
+            '{"eid": true, "win": "w"}',
+            '{"eid": [], "win": "w"}',
+        ):
+            for path in ("/win_exists", "/win_data", "/close"):
+                resp = self.fetch(
+                    path,
+                    method="POST",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(resp.code, 400, f"{path} body={body}")
+
 
 if __name__ == "__main__":
     unittest.main()
