@@ -315,7 +315,7 @@ class TestDeleteEnvEndpoint(VisdomHTTPTestCase):
         self.assertIn("request body must be valid JSON", resp.reason)
 
     def test_json_constants_in_body_returns_400(self):
-        """A delete_env request with non-standard JSON constants returns HTTP 400."""
+        """A delete_env request with non-standard JSON constants in 'eid' returns HTTP 400."""
         for constant_body in (
             '{"eid": NaN}',
             '{"eid": Infinity}',
@@ -328,7 +328,7 @@ class TestDeleteEnvEndpoint(VisdomHTTPTestCase):
                 headers={"Content-Type": "application/json"},
             )
             self.assertEqual(resp.code, 400)
-            self.assertIn("request body must be valid JSON", resp.reason)
+            self.assertIn("invalid required field: eid", resp.reason)
 
     def test_non_object_json_body_returns_400(self):
         """A delete_env request where body is not a JSON object returns HTTP 400."""
@@ -400,7 +400,7 @@ class TestEnvStateEndpoint(VisdomHTTPTestCase):
         self.assertIn("request body must be valid JSON", resp.reason)
 
     def test_json_constants_in_body_returns_400(self):
-        """An env_state request with non-standard JSON constants returns HTTP 400."""
+        """An env_state request with non-standard JSON constants in 'eid' returns HTTP 400."""
         for constant_body in (
             '{"eid": NaN}',
             '{"eid": Infinity}',
@@ -413,7 +413,7 @@ class TestEnvStateEndpoint(VisdomHTTPTestCase):
                 headers={"Content-Type": "application/json"},
             )
             self.assertEqual(resp.code, 400)
-            self.assertIn("request body must be valid JSON", resp.reason)
+            self.assertIn("invalid required field: eid", resp.reason)
 
     def test_non_object_json_body_returns_400(self):
         """An env_state request where body is not a JSON object returns HTTP 400."""
@@ -566,15 +566,23 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(resp2.code, 400)
         self.assertIn("invalid required field: win", resp2.reason)
 
-    def test_null_or_boolean_win_returns_400(self):
-        """A win_exists request with null or boolean 'win' returns HTTP 400."""
+    def test_null_win_returns_false_and_boolean_win_returns_400(self):
+        """A win_exists request with null 'win' returns false; boolean 'win' returns 400."""
         resp = self.post_json("/win_exists", {"win": None, "eid": "main"})
-        self.assertEqual(resp.code, 400)
-        self.assertIn("invalid required field: win", resp.reason)
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.body.decode(), "false")
+
+        resp_bad_eid = self.post_json("/win_exists", {"win": None, "eid": ["bad"]})
+        self.assertEqual(resp_bad_eid.code, 400)
+        self.assertIn("invalid required field: eid", resp_bad_eid.reason)
 
         resp2 = self.post_json("/win_exists", {"win": True, "eid": "main"})
         self.assertEqual(resp2.code, 400)
         self.assertIn("invalid required field: win", resp2.reason)
+
+        resp3 = self.post_json("/win_exists", {"win": False, "eid": "main"})
+        self.assertEqual(resp3.code, 400)
+        self.assertIn("invalid required field: win", resp3.reason)
 
     def test_numeric_win_matches_string_key(self):
         """A win_exists request with numeric win matches window with string key."""
@@ -1064,7 +1072,7 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.create_text_window(eid="main", content="zero-pane", win="0")
         self.create_text_window(eid="0", content="zero-env", win="w")
         int_5000 = "9" * 5000
-        bad_bodies = [
+        bad_win_bodies = [
             '{"eid": "main", "win": 1e-400}',
             '{"eid": "main", "win": -1e-400}',
             '{"eid": "main", "win": 1e-324}',
@@ -1074,9 +1082,8 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             '{"eid": "main", "win": 1e9999999}',
             '{"eid": "main", "win": 1e99999999999999999999}',
             '{"eid": "main", "win": ' + int_5000 + "}",
-            '{"eid": "main", "win": 42.5, "opts": {"huge": 1e99999999999999999999}}',
-            '{"eid": "main", "win": "42.5", "opts": {"huge": 1e309}}',
-            '{"eid": "main", "win": "42.5", "opts": {"huge": 1e99999999999999999999}}',
+        ]
+        bad_eid_bodies = [
             '{"eid": 1e-400, "win": "w"}',
             '{"eid": -1e-400, "win": "w"}',
             '{"eid": 1e-9999999, "win": "w"}',
@@ -1085,7 +1092,16 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             '{"eid": 1e99999999999999999999, "win": "w"}',
             '{"eid": ' + int_5000 + ', "win": "w"}',
         ]
-        for body in bad_bodies:
+        for body in bad_win_bodies:
+            for path in ("/win_exists", "/win_data", "/close", "/update"):
+                resp = self.fetch(
+                    path,
+                    method="POST",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(resp.code, 400, f"{path} body={body[:60]}")
+        for body in bad_eid_bodies:
             for path in (
                 "/win_exists",
                 "/win_data",
@@ -1183,6 +1199,126 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             self.post_json("/win_exists", {"eid": "main", "win": 88.0}).body.decode(),
             "true",
         )
+
+
+class TestUpdatePayloadConstants(VisdomHTTPTestCase):
+    """/update accepts non-finite payload constants (like visdom 0.2.4) but not ID constants."""
+
+    def test_update_accepts_non_finite_payload_constants_and_broadcasts_null(self):
+        """Bare Infinity/-Infinity/NaN and overflowing opts work and broadcast valid JSON."""
+        subscriber = FakeSocket(sid="update-const-sub")
+        self._app.subs[subscriber.sid] = subscriber
+        self._app.state["main"]["jsons"]["42.5"] = {
+            "id": "42.5",
+            "type": "plot",
+            "content": {
+                "data": [{"x": [0], "y": [1.0], "type": "scatter"}],
+                "layout": {},
+            },
+        }
+        for body in (
+            '{"eid": "main", "win": "42.5", "append": true, "data": [{"x": [1], "y": [Infinity], "type": "scatter"}]}',
+            '{"eid": "main", "win": 42.5, "append": true, "data": [{"x": [2], "y": [-Infinity], "type": "scatter"}]}',
+            '{"eid": "main", "win": 42.5, "append": true, "data": [{"x": [3], "y": [NaN], "type": "scatter"}]}',
+            '{"eid": "main", "win": 42.5, "opts": {"huge": 1e309}}',
+            '{"eid": "main", "win": 42.5, "opts": {"huge": 1e99999999999999999999}}',
+            '{"eid": "main", "win": "42.5", "opts": {"huge": 1e309}}',
+        ):
+            subscriber.messages.clear()
+            resp = self.fetch(
+                "/update",
+                method="POST",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp.code, 200, body)
+        self.assertEqual(
+            len(self.panes("main")["42.5"]["content"]["data"][0]["x"]),
+            4,
+        )
+        # Verify broadcast payloads are strict RFC 8259 JSON (inf/nan -> null)
+        subscriber.messages.clear()
+        resp_inf = self.fetch(
+            "/update",
+            method="POST",
+            body='{"eid": "main", "win": "42.5", "append": true, "data": [{"x": [4], "y": [Infinity], "type": "scatter"}]}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_inf.code, 200)
+        self.assertTrue(subscriber.messages)
+
+        def _forbid_const(c):
+            raise ValueError(f"non-standard JSON constant on wire: {c}")
+
+        raw_updates = [
+            json.loads(m, parse_constant=_forbid_const) if isinstance(m, str) else m
+            for m in subscriber.messages
+        ]
+        matching = [
+            m for m in raw_updates if isinstance(m, dict) and m.get("id") == "42.5"
+        ]
+        self.assertTrue(matching, raw_updates)
+        self.assertEqual(
+            matching[-1]["content"]["data"][0]["y"], [1.0, None, None, None, None]
+        )
+        self.assertIsNone(matching[-1]["huge"])
+        # Create-on-append with bare Infinity also works and broadcasts strict JSON
+        subscriber.messages.clear()
+        resp_create = self.fetch(
+            "/update",
+            method="POST",
+            body='{"eid": "main", "win": "created_inf", "append": true, "data": [{"x": [0], "y": [Infinity], "type": "scatter"}]}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_create.code, 200)
+        self.assertIn("created_inf", self.panes("main"))
+        self.assertTrue(subscriber.messages)
+        raw_creates = [
+            json.loads(m, parse_constant=_forbid_const) if isinstance(m, str) else m
+            for m in subscriber.messages
+        ]
+        created = [
+            m
+            for m in raw_creates
+            if isinstance(m, dict) and m.get("id") == "created_inf"
+        ]
+        self.assertTrue(created, raw_creates)
+        self.assertEqual(created[-1]["content"]["data"][0]["y"], [None])
+        # IDs must still reject non-finite constants with 400
+        for bad_id in (
+            '{"eid": "main", "win": NaN}',
+            '{"eid": "main", "win": Infinity}',
+            '{"eid": "main", "win": -Infinity}',
+            '{"eid": NaN, "win": "42.5"}',
+            '{"eid": Infinity, "win": "42.5"}',
+            '{"eid": -Infinity, "win": "42.5"}',
+        ):
+            resp = self.fetch(
+                "/update",
+                method="POST",
+                body=bad_id,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp.code, 400, bad_id)
+
+    def test_env_endpoints_ignore_non_id_win_field_precision(self):
+        """/env_state and /delete_env only precision-check 'eid', not unused 'win'."""
+        resp_state = self.fetch(
+            "/env_state",
+            method="POST",
+            body='{"eid": "main", "win": 9007199254740993.0, "extra": NaN}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_state.code, 200)
+        self.create_text_window(eid="del_target", content="temp", win="w1")
+        resp_del = self.fetch(
+            "/delete_env",
+            method="POST",
+            body='{"eid": "del_target", "win": 9007199254740993.0, "extra": NaN}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp_del.code, 200)
+        self.assertNotIn("del_target", self.get_envs())
 
 
 class TestMalformedEnvFile(VisdomHTTPTestCase):

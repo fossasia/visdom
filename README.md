@@ -1664,11 +1664,11 @@ documentation of the functions.
 
 #### vis.close
 
-This function closes a specific window. It takes input window id `win` (non-empty string, safe finite number, or `None`) and environment id `eid` (string or finite number). Use `win` as `None` to close all windows in an environment; invalid request payloads or invalid `win`/`eid` types return HTTP 400.
+This function closes a specific window. It takes input window id `win` (non-whitespace string, safe finite number, or `None`) and environment id `eid` (string or safe finite number). Use `win` as `None` to close all windows in an environment; invalid request payloads or invalid `win`/`eid` types return HTTP 400.
 
 #### vis.delete_env
 
-This function deletes a specified env entirely. It takes env id `eid` (string or finite number) as input; invalid payload or `eid` types return HTTP 400.
+This function deletes a specified env entirely. It takes env id `eid` (string or safe finite number) as input; invalid payload or `eid` types return HTTP 400.
 
 > **Note**: `delete_env` deletes all data for an environment and is IRREVERSIBLE. Do not use unless you absolutely want to remove an environment.
 
@@ -1685,7 +1685,7 @@ Arguments:
 
 #### vis.win_exists
 
-This function returns a bool indicating whether or not a window `win` (string or safe finite number; `""` returns `False` for compatibility with older clients' `check_connection()`) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
+This function returns a bool indicating whether or not a window `win` (string, safe finite number, or `None`; `None` always returns `False`, while `""` is allowed and matched verbatim so older clients checking an absent empty ID get `False`; whitespace-only strings return HTTP 400) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
 
 Optional arguments:
 - `env`: Environment to search for the window in. Default is `None`.
@@ -1696,19 +1696,19 @@ This function returns a list of all of the environments on the server at the tim
 
 
 #### vis.get_window_data
-This function returns the window data for the given window. Returns data for all windows in an env if `win` is `None`. Invalid request payloads, missing or invalid `win`/`eid` types, or unknown windows return HTTP 400.
+This function returns the window data for the given window. Returns data for all windows in an env if `win` is `None`. Invalid request payloads, missing or invalid `win`/`eid` types, or unknown windows return HTTP 400; unknown `eid` returns HTTP 404 when `win` is not `None`.
 
 Arguments:
-- `env`: Environment ID (string or finite number).
-- `win`: Window ID (non-empty string or safe finite number) to return data for. Set to `None` to retrieve all the windows in an environment.
+- `env`: Environment ID (string or safe finite number).
+- `win`: Window ID (non-whitespace string or safe finite number) to return data for. Set to `None` to retrieve all the windows in an environment.
 
 #### vis.set_window_data
-This function replaces the window data for a specified window, or replaces all window data in the environment when `win` is `None`. Invalid request payloads (malformed JSON, deeply nested JSON, missing `win`, invalid JSON in `data`, non-object pane `data`, or non-mapping-of-objects `data` when `win` is `None`) and invalid `win`/`eid` types return HTTP 400.
+This function replaces the window data for a specified window, or replaces all window data in the environment when `win` is `None`. Invalid request payloads (malformed JSON, deeply nested JSON, missing `win`, invalid JSON in `data`, non-standard constants such as `NaN`/`Infinity` or overflowing floats inside `data`, non-object pane `data`, or non-mapping-of-objects `data` when `win` is `None`) and invalid `win`/`eid` types return HTTP 400.
 
 Arguments:
 - `data`: JSON-encoded payload as returned by `get_window_data` (must decode to a JSON object for a window, or a JSON object mapping window IDs to pane objects when `win` is `None`).
-- `win`: Window ID (non-empty string, safe finite number, or `None` to replace the entire environment).
-- `env`: Environment ID (string or finite number).
+- `win`: Window ID (non-whitespace string, safe finite number, or `None` to replace the entire environment).
+- `env`: Environment ID (string or safe finite number).
 
 #### vis.set_tags
 

@@ -198,9 +198,13 @@ paths:
                   type:
                     - string
                     - number
+                    - "null"
                   description: >
-                    Window ID to check (string or safe finite number; strings
-                    match verbatim; `""` returns `"false"` for legacy clients).
+                    Window ID to check (string, safe finite number, or `null`;
+                    strings match verbatim; `null` always returns `"false"`,
+                    while `""` is allowed and matched verbatim so older clients
+                    checking an absent empty ID get `"false"`; whitespace-only
+                    strings return `400`).
                 eid:
                   type:
                     - string
@@ -1796,7 +1800,9 @@ components:
           type: string
           description: >
             JSON-encoded string of the window object or the complete
-            environment jsons map (when win is null).
+            environment jsons map (when win is null). Non-standard JSON
+            constants (`NaN`, `Infinity`, `-Infinity`) and overflowing floats
+            inside this encoded string are rejected with `400`.
 
     SocketWrapRequest:
       type: object

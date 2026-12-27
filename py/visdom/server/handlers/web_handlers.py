@@ -104,6 +104,42 @@ def _parse_finite_float(value):
 
 
 _MAX_SAFE_FLOAT_INT = 1 << 53
+_INVALID_ID_DECIMAL = object()
+
+
+def _parse_id_decimal(value):
+    """Parse JSON floats with exact Decimal precision when checking IDs."""
+    try:
+        return Decimal(value)
+    except DecimalException:
+        return _INVALID_ID_DECIMAL
+
+
+def _check_id_float_precision(body, args, fields=("win", "eid")):
+    """Reject JSON float ID literals that lose precision in IEEE-754."""
+    float_fields = [field for field in fields if isinstance(args.get(field), float)]
+    if not float_fields:
+        return
+    try:
+        text = tornado.escape.to_basestring(body)
+        raw_args = json.loads(text, parse_float=_parse_id_decimal)
+    except (ValueError, TypeError, RecursionError) as error:
+        raise tornado.web.HTTPError(
+            400, reason="request body must be valid JSON"
+        ) from error
+    for field in float_fields:
+        raw_val = raw_args.get(field)
+        if raw_val is _INVALID_ID_DECIMAL or (
+            isinstance(raw_val, Decimal)
+            and (
+                not raw_val.is_finite()
+                or raw_val.copy_abs() > _MAX_SAFE_FLOAT_INT
+                or raw_val != Decimal(str(args[field]))
+            )
+        ):
+            raise tornado.web.HTTPError(
+                400, reason=f"'{field}' float value exceeds safe precision"
+            )
 
 
 def _validate_win(win, allow_empty=False):
@@ -161,69 +197,6 @@ def _resolve_win_key(env_jsons, win, allow_empty=False):
     return win
 
 
-def _decode_json_body(body, blank_body_reason=None):
-    """Return a request body decoded into a dict of arguments.
-
-    Shared by handlers whose bodies are JSON objects, so an empty body is read
-    as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
-
-    ``blank_body_reason`` refuses empty or whitespace-only decoded text instead
-    of treating it as ``{}``. ``/close`` requires this because ``{}`` means
-    "close every pane in main".
-    """
-    try:
-        text = tornado.escape.to_basestring(body).strip()
-    except (TypeError, ValueError) as error:
-        raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
-        ) from error
-    if not text:
-        if blank_body_reason is not None:
-            raise tornado.web.HTTPError(400, reason=blank_body_reason)
-        return {}
-    try:
-        args = json.loads(
-            text,
-            parse_constant=_reject_json_constant,
-            parse_float=_parse_finite_float,
-        )
-    except (ValueError, RecursionError) as error:
-        raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
-        ) from error
-    if not isinstance(args, Mapping):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    float_fields = [
-        field for field in ("win", "eid") if isinstance(args.get(field), float)
-    ]
-    if float_fields:
-        try:
-            raw_args = json.loads(
-                text,
-                parse_constant=_reject_json_constant,
-                parse_float=Decimal,
-            )
-        except (ValueError, RecursionError, DecimalException) as error:
-            raise tornado.web.HTTPError(
-                400, reason="request body must be valid JSON"
-            ) from error
-        for field in float_fields:
-            raw_val = raw_args.get(field)
-            if isinstance(raw_val, Decimal) and (
-                not raw_val.is_finite()
-                or raw_val.copy_abs() > _MAX_SAFE_FLOAT_INT
-                or raw_val != Decimal(str(args[field]))
-            ):
-                raise tornado.web.HTTPError(
-                    400, reason=f"'{field}' float value exceeds safe precision"
-                )
-    return args
-
-
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
 class PostHandler(BaseHandler):
@@ -257,9 +230,12 @@ class ExistsHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="request body must be an object")
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
-        win = args["win"]
-        _validate_win(win, allow_empty=True)
         eid = extract_eid(args)
+        win = args["win"]
+        if win is None:
+            handler.write("false")
+            return
+        _validate_win(win, allow_empty=True)
         if eid in handler.state:
             env_jsons = handler.state[eid]["jsons"]
             if _resolve_win_key(env_jsons, win, allow_empty=True) in env_jsons:
@@ -271,6 +247,7 @@ class ExistsHandler(BaseHandler):
     async def post(self):
         """Handle POST request to check window existence."""
         args = _decode_json_body(self.request.body)
+        _check_id_float_precision(self.request.body, args)
         await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
@@ -1299,6 +1276,7 @@ class UpdateHandler(BaseHandler):
             self.set_status(400)
             return
         args = _decode_json_body(self.request.body)
+        _check_id_float_precision(self.request.body, args)
         await ensure_env_loaded(self, extract_eid(args))
         self.wrap_func(self, args)
 
@@ -1429,6 +1407,7 @@ class CloseHandler(BaseHandler):
         args = _decode_json_body(
             self.request.body, blank_body_reason="request body must be valid JSON"
         )
+        _check_id_float_precision(self.request.body, args)
         await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
@@ -1462,6 +1441,7 @@ class DeleteEnvHandler(BaseHandler):
     async def post(self):
         """Handle POST request to delete an environment."""
         args = _decode_json_body(self.request.body)
+        _check_id_float_precision(self.request.body, args, fields=("eid",))
         removal = self.wrap_func(self, args)
         if removal is not None:
             await removal
@@ -1489,6 +1469,7 @@ class EnvStateHandler(BaseHandler):
     async def post(self):
         """Handle POST request for environment state."""
         args = _decode_json_body(self.request.body)
+        _check_id_float_precision(self.request.body, args, fields=("eid",))
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, extract_eid(args))
@@ -1808,6 +1789,7 @@ class DataHandler(BaseHandler):
     @check_auth
     async def post(self):
         args = _decode_json_body(self.request.body)
+        _check_id_float_precision(self.request.body, args)
         await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
