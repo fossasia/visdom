@@ -19,10 +19,16 @@ Every test runs through the ``capture_send`` fixture, which patches ``_send``
 on an ``offline_client`` — no server, no I/O, no sockets.
 """
 
+import datetime
+import json
 import math
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pytest
+
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -254,6 +260,13 @@ def test_stem_is_sent_as_a_line_mode_scatter(capture_send):
     assert sent["payload"]["opts"]["mode"] == "lines"
 
 
+def test_stem_does_not_mutate_caller_opts(capture_send):
+    caller_opts = {"title": "my stem"}
+    sent = capture_send(lambda v: v.stem(X=np.array([1.0, 2.0]), opts=caller_opts))
+    assert sent["payload"]["opts"]["mode"] == "lines"
+    assert caller_opts == {"title": "my stem"}
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "kwargs, message",
@@ -286,6 +299,32 @@ def test_pie_sends_values_and_legend_labels(capture_send):
     assert trace(sent)["labels"] == ["a", "b", "c"]
 
 
+def test_pie_sends_an_ndarray_legend_as_a_list(capture_send):
+    sent = capture_send(
+        lambda v: v.pie(X=np.array([1, 2]), opts=dict(legend=np.array(["a", "b"])))
+    )
+    assert trace(sent)["labels"] == ["a", "b"]
+    assert sent["payload"]["opts"]["legend"] == ["a", "b"]
+    # _send encodes the whole message, opts included.
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.parametrize("legend", [np.array([b"one", b"two"]), [b"one", b"two"]])
+def test_pie_decodes_byte_string_labels(capture_send, legend):
+    sent = capture_send(lambda v: v.pie(X=np.array([1, 2]), opts=dict(legend=legend)))
+    assert trace(sent)["labels"] == ["one", "two"]
+    assert sent["payload"]["opts"]["legend"] == ["one", "two"]
+    # The whole outgoing message must encode, trace and opts alike.
+    json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+
+
+def test_pie_leaves_the_callers_legend_untouched(capture_send):
+    legend = np.array(["a", "b"])
+    opts = dict(legend=legend)
+    capture_send(lambda v: v.pie(X=np.array([1, 2]), opts=opts))
+    assert opts["legend"] is legend
+
+
 def test_pie_leaves_labels_unset_without_a_legend(capture_send):
     """Plotly falls back to numbering the slices itself."""
     sent = capture_send(lambda v: v.pie(X=np.array([1, 2])))
@@ -315,17 +354,24 @@ def test_pie_rejects_malformed_input(offline_client, X, message):
         offline_client.pie(X=X)
 
 
+@requires_assertions
+@pytest.mark.parametrize("legend", [["a"], ["a", "b", "c"], "ab"])
+def test_pie_rejects_a_legend_that_does_not_fit_the_slices(offline_client, legend):
+    with pytest.raises(AssertionError, match="legend"):
+        offline_client.pie(X=np.array([1, 2]), opts=dict(legend=legend))
+
+
 # ------------------------------------------------------------------ mesh ----
 
 
-def test_mesh_two_column_vertices_stay_two_dimensional(capture_send):
-    """Without a z column the trace is a flat mesh and z/i/j/k are empty."""
+def test_mesh_two_column_vertices_draw_a_closed_filled_polygon(capture_send):
+    """Plotly has no 2D mesh trace, so the outline is a filled scatter."""
     sent = capture_send(lambda v: v.mesh(X=np.array([[0, 0], [1, 0], [1, 1]])))
-    assert trace(sent)["type"] == "mesh"
-    assert trace(sent)["x"] == [0, 1, 1]
-    assert trace(sent)["y"] == [0, 0, 1]
-    assert trace(sent)["z"] is None
-    assert trace(sent)["i"] is None
+    assert trace(sent)["type"] == "scatter"
+    assert trace(sent)["fill"] == "toself"
+    assert trace(sent)["x"] == [0, 1, 1, 0]
+    assert trace(sent)["y"] == [0, 0, 1, 0]
+    assert "z" not in trace(sent) and "i" not in trace(sent)
 
 
 def test_mesh_three_column_vertices_become_mesh3d(capture_send):
@@ -343,20 +389,42 @@ def test_mesh_polygons_populate_the_vertex_indices(capture_send):
     assert (trace(sent)["i"], trace(sent)["j"], trace(sent)["k"]) == ([0], [1], [2])
 
 
-def test_mesh_two_dimensional_polygons_have_no_third_index(capture_send):
-    """k only exists on a 3D mesh, even when polygons are given."""
+def test_mesh_two_dimensional_rows_of_y_are_drawn_as_edges(capture_send):
     sent = capture_send(
-        lambda v: v.mesh(X=np.array([[0, 0], [1, 0], [1, 1]]), Y=np.array([[0, 1]]))
+        lambda v: v.mesh(
+            X=np.array([[0, 0], [1, 0], [1, 1]]), Y=np.array([[0, 1], [1.0, 2.0]])
+        )
     )
-    assert trace(sent)["i"] == [0]
-    assert trace(sent)["j"] == [1]
-    assert trace(sent)["k"] is None
+    assert trace(sent)["type"] == "scatter"
+    assert trace(sent)["mode"] == "lines"
+    assert "fill" not in trace(sent)
+    assert trace(sent)["x"] == [0, 1, None, 1, 1, None]
+    assert trace(sent)["y"] == [0, 0, None, 0, 1, None]
+
+
+def test_mesh_edges_accept_object_dtype_vertices(capture_send):
+    X = np.array([[0, 0], [1, 2.5]], dtype=object)
+    sent = capture_send(lambda v: v.mesh(X=X, Y=np.array([[0, 1]])))
+    assert trace(sent)["x"] == [0, 1, None]
+    assert trace(sent)["y"] == [0, 2.5, None]
 
 
 def test_mesh_reads_color_and_opacity_from_opts(capture_send):
     sent = capture_send(
         lambda v: v.mesh(
             X=np.array([[0, 0], [1, 0]]), opts=dict(color="red", opacity=0.25)
+        )
+    )
+    assert trace(sent)["line"] == {"color": "red"}
+    assert trace(sent)["fillcolor"] == "red"
+    assert trace(sent)["opacity"] == 0.25
+
+
+def test_mesh_3d_reads_color_and_opacity_from_opts(capture_send):
+    sent = capture_send(
+        lambda v: v.mesh(
+            X=np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0]]),
+            opts=dict(color="red", opacity=0.25),
         )
     )
     assert trace(sent)["color"] == "red"
@@ -374,6 +442,10 @@ def test_mesh_reads_color_and_opacity_from_opts(capture_send):
             dict(X=np.ones((3, 2)), Y=np.ones((1, 3))),
             "X and Y must have same number of columns",
         ),
+        (dict(X=np.ones((3, 2)), Y=np.array([[0, 3]])), "Y indexes a missing vertex"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[-1, 0]])), "Y indexes a missing vertex"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[-0.5, 1.9]])), "whole vertex indices"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[0, np.nan]])), "whole vertex indices"),
     ],
 )
 def test_mesh_rejects_malformed_input(offline_client, kwargs, message):
@@ -504,8 +576,330 @@ def test_dual_axis_lines_resolves_the_environment_itself(capture_send, offline_c
             dict(X=np.arange(3), Y1=np.arange(3), Y2=np.arange(2)),
             "values of X and Y2 are not in proper shape",
         ),
+        (
+            dict(X=np.zeros((3, 1)), Y1=np.zeros(3), Y2=np.zeros((3, 1))),
+            "values of X and Y1 are not in proper shape",
+        ),
+        (
+            dict(X=np.zeros(3), Y1=np.zeros((3, 1)), Y2=np.zeros(3)),
+            "values of X and Y1 are not in proper shape",
+        ),
+        (
+            dict(X=np.zeros(3), Y1=np.zeros(3), Y2=np.zeros((3, 1))),
+            "values of X and Y2 are not in proper shape",
+        ),
+        (
+            dict(X=np.zeros((3, 2)), Y1=np.zeros((3, 2)), Y2=np.zeros((3, 2))),
+            "values of X should be one-dimensional",
+        ),
+        (
+            dict(X=np.zeros((3, 2, 2)), Y1=np.zeros((3, 2, 2)), Y2=np.zeros((3, 2, 2))),
+            "values of X should be one-dimensional",
+        ),
+        (
+            dict(
+                X=np.arange(2), Y1=np.arange(2), Y2=np.arange(2), opts=dict(xtype=123)
+            ),
+            "xtype should be a string",
+        ),
+        (
+            dict(
+                X=np.arange(2),
+                Y1=np.arange(2),
+                Y2=np.arange(2),
+                opts=dict(xtype="invalid"),
+            ),
+            "xtype should be one of 'linear', 'log', 'date', 'category'",
+        ),
+        (
+            dict(
+                X=np.arange(2),
+                Y1=np.arange(2),
+                Y2=np.arange(2),
+                opts=dict(xtype=""),
+            ),
+            "xtype should be one of 'linear', 'log', 'date', 'category'",
+        ),
     ],
 )
 def test_dual_axis_lines_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.dual_axis_lines(**kwargs)
+
+
+def test_dual_axis_lines_accepts_column_vectors(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=np.array([[10.0], [20.0]]),
+            Y1=np.array([[1.0], [2.0]]),
+            Y2=np.array([[3.0], [4.0]]),
+        )
+    )
+    first, second = sent["payload"]["data"]
+    assert first["x"] == [10.0, 20.0]
+    assert first["y"] == [1.0, 2.0]
+    assert second["x"] == [10.0, 20.0]
+    assert second["y"] == [3.0, 4.0]
+
+
+def test_dual_axis_lines_does_not_mutate_caller_opts(capture_send):
+    opts = {"title": "Immutable Options"}
+    capture_send(
+        lambda v: v.dual_axis_lines(
+            X=np.arange(2), Y1=np.arange(2), Y2=np.arange(2), opts=opts
+        )
+    )
+    assert opts == {"title": "Immutable Options"}
+
+
+def test_dual_axis_lines_accepts_categorical_x(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=["Jan", "Feb"], Y1=np.array([10, 20]), Y2=np.array([100, 200])
+        )
+    )
+    first, second = sent["payload"]["data"]
+    assert first["x"] == ["Jan", "Feb"]
+    assert first["y"] == [10.0, 20.0]
+    assert second["x"] == ["Jan", "Feb"]
+    assert second["y"] == [100.0, 200.0]
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
+
+
+def test_dual_axis_lines_preserves_numeric_string_labels(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=["001", "002"], Y1=np.array([10, 20]), Y2=np.array([100, 200])
+        )
+    )
+    first, second = sent["payload"]["data"]
+    assert first["x"] == ["001", "002"]
+    assert first["y"] == [10.0, 20.0]
+    assert second["x"] == ["001", "002"]
+    assert second["y"] == [100.0, 200.0]
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
+
+
+def test_dual_axis_lines_accepts_mixed_categorical_x(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=["Jan", 1], Y1=np.array([10, 20]), Y2=np.array([100, 200])
+        )
+    )
+    first, second = sent["payload"]["data"]
+    assert first["x"] == ["Jan", "1"]
+    assert first["y"] == [10.0, 20.0]
+    assert second["x"] == ["Jan", "1"]
+    assert second["y"] == [100.0, 200.0]
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
+
+
+@pytest.mark.parametrize("xtype", ["linear", "log", "date", "category"])
+def test_dual_axis_lines_explicit_xtype(capture_send, xtype):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=np.arange(1, 3),
+            Y1=np.arange(2),
+            Y2=np.arange(2),
+            opts={"xtype": xtype},
+        )
+    )
+    assert sent["payload"]["layout"]["xaxis"] == {"type": xtype}
+
+
+def test_dual_axis_lines_none_xtype_allows_categorical_fallback(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=["Jan", "Feb"],
+            Y1=np.array([10, 20]),
+            Y2=np.array([100, 200]),
+            opts={"xtype": None},
+        )
+    )
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
+
+
+def test_dual_axis_lines_none_xtype_numeric_omits_xaxis(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=np.arange(2),
+            Y1=np.arange(2),
+            Y2=np.arange(2),
+            opts={"xtype": None},
+        )
+    )
+    assert "xaxis" not in sent["payload"]["layout"]
+
+
+def test_dual_axis_lines_accepts_datetime64_x(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=np.array(["2023-01-01", "2023-01-02"], dtype="datetime64[D]"),
+            Y1=np.array([10.0, 20.0]),
+            Y2=np.array([100.0, 200.0]),
+        )
+    )
+    first, second = sent["payload"]["data"]
+    assert first["x"] == ["2023-01-01", "2023-01-02"]
+    assert first["y"] == [10.0, 20.0]
+    assert second["x"] == ["2023-01-01", "2023-01-02"]
+    assert second["y"] == [100.0, 200.0]
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "date"}
+
+
+def test_dual_axis_lines_accepts_python_date_and_datetime_x(capture_send):
+    sent_date = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=[datetime.date(2023, 1, 1), datetime.date(2023, 1, 2)],
+            Y1=np.array([10.0, 20.0]),
+            Y2=np.array([100.0, 200.0]),
+        )
+    )
+    assert sent_date["payload"]["data"][0]["x"] == ["2023-01-01", "2023-01-02"]
+    assert sent_date["payload"]["layout"]["xaxis"] == {"type": "date"}
+
+    sent_dt = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=[
+                datetime.datetime(2023, 1, 1, 10, 0),
+                datetime.datetime(2023, 1, 2, 12, 30),
+            ],
+            Y1=np.array([10.0, 20.0]),
+            Y2=np.array([100.0, 200.0]),
+        )
+    )
+    assert sent_dt["payload"]["data"][0]["x"] == [
+        "2023-01-01T10:00:00",
+        "2023-01-02T12:30:00",
+    ]
+    assert sent_dt["payload"]["layout"]["xaxis"] == {"type": "date"}
+
+
+def test_dual_axis_lines_explicit_xtype_overrides_date(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=[datetime.date(2023, 1, 1), datetime.date(2023, 1, 2)],
+            Y1=np.array([10.0, 20.0]),
+            Y2=np.array([100.0, 200.0]),
+            opts={"xtype": "category"},
+        )
+    )
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
+
+
+@pytest.mark.parametrize(
+    "invalid_x",
+    [
+        [object(), object()],
+        [{"a": 1}, {"b": 2}],
+        [None, None],
+        [True, False],
+        [datetime.date(2023, 1, 1), object()],
+    ],
+)
+def test_dual_axis_lines_rejects_invalid_x_element_types(offline_client, invalid_x):
+    with pytest.raises(
+        TypeError,
+        match="values of X must be numeric, datetime, or string categories",
+    ):
+        offline_client.dual_axis_lines(
+            X=invalid_x,
+            Y1=np.array([10.0, 20.0]),
+            Y2=np.array([100.0, 200.0]),
+        )
+
+
+def test_dual_axis_lines_accepts_object_array_of_numbers(capture_send):
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(
+            X=np.array([1, 2], dtype=object),
+            Y1=np.array([10.0, 20.0]),
+            Y2=np.array([100.0, 200.0]),
+        )
+    )
+    assert sent["payload"]["data"][0]["x"] == [1.0, 2.0]
+    assert "xaxis" not in sent["payload"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "bad_x",
+    [
+        [1, True],
+        ["Jan", True],
+        [[1], [True]],
+    ],
+)
+def test_dual_axis_lines_rejects_booleans_in_lists(capture_send, bad_x):
+    y1 = (
+        np.array([[10.0], [20.0]])
+        if isinstance(bad_x[0], list)
+        else np.array([10.0, 20.0])
+    )
+    y2 = (
+        np.array([[100.0], [200.0]])
+        if isinstance(bad_x[0], list)
+        else np.array([100.0, 200.0])
+    )
+    with pytest.raises(TypeError, match="numeric, datetime, or string categories"):
+        capture_send(lambda vis: vis.dual_axis_lines(X=bad_x, Y1=y1, Y2=y2))
+
+
+@pytest.mark.parametrize(
+    "x_values",
+    [
+        [Decimal("1.5"), Fraction(5, 2)],
+        np.array([Decimal("1.5"), Fraction(5, 2)], dtype=object),
+    ],
+)
+def test_dual_axis_lines_accepts_decimal_and_fraction_x(capture_send, x_values):
+    sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=x_values,
+            Y1=[10.0, 20.0],
+            Y2=[100.0, 200.0],
+        )
+    )
+    assert sent["payload"]["data"][0]["x"] == [1.5, 2.5]
+    assert "xaxis" not in sent["payload"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "x_values",
+    [
+        ["Jan", Decimal("2.5")],
+        np.array(["Jan", Decimal("2.5")], dtype=object),
+    ],
+)
+def test_dual_axis_lines_accepts_decimal_in_mixed_categories(capture_send, x_values):
+    sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=x_values,
+            Y1=[10.0, 20.0],
+            Y2=[100.0, 200.0],
+        )
+    )
+    assert sent["payload"]["data"][0]["x"] == ["Jan", "2.5"]
+    assert sent["payload"]["layout"]["xaxis"] == {"type": "category"}
+
+
+def test_dual_axis_lines_date_then_numeric_omits_stale_xaxis_type(capture_send):
+    date_sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=[datetime.date(2023, 1, 1), datetime.date(2023, 1, 2)],
+            Y1=[1.0, 2.0],
+            Y2=[3.0, 4.0],
+            win="shared-win",
+        )
+    )
+    assert date_sent["payload"]["layout"]["xaxis"] == {"type": "date"}
+
+    numeric_sent = capture_send(
+        lambda vis: vis.dual_axis_lines(
+            X=[1.0, 2.0],
+            Y1=[5.0, 6.0],
+            Y2=[7.0, 8.0],
+            win="shared-win",
+        )
+    )
+    assert numeric_sent["payload"]["data"][0]["x"] == [1.0, 2.0]
+    assert "xaxis" not in numeric_sent["payload"]["layout"]

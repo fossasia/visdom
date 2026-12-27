@@ -39,6 +39,7 @@ GRAPH_METHODS = frozenset(
         "sankey",
         "roc_curve",
         "pr_curve",
+        "calibration_curve",
         "confusion_matrix",
         "learning_curve",
         "graph",
@@ -51,6 +52,7 @@ GRAPH_METHODS = frozenset(
 NON_GRAPH_METHODS = frozenset(
     {
         "audio",
+        "gif",
         "html_table",
         "image",
         "image_heatmap",
