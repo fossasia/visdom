@@ -10,7 +10,7 @@
 
 ``/win_exists``, ``/close`` and ``/win_data`` decoded their bodies with a bare
 ``json_decode`` and used whatever the result held without checking it, so a
-malformed body, a body that was not an object, a non-string ``eid``, a window
+malformed body, a body that was not an object, an invalid ``eid``, a window
 id that cannot be a dict key, a missing ``win``, or a ``data`` field that is
 not a JSON-encoded string all escaped as the exception they raised and an HTTP
 500. These tests hold every one of those shapes to a 400 with a reason, and
@@ -62,8 +62,9 @@ class TestWinExistsValidation(VisdomHTTPTestCase):
             self.assertEqual(resp.code, 400)
             self.assertIn("invalid required field: win", resp.reason)
 
-    def test_a_non_string_eid_is_a_bad_request(self):
-        for eid in (5, ["main"], True):
+    def test_an_invalid_eid_is_a_bad_request(self):
+        """Safe numeric eids are normalized consistently across routes; other non-strings fail."""
+        for eid in (["main"], True, {"a": 1}):
             resp = self.post_json("/win_exists", {"eid": eid, "win": "w1"})
             self.assertEqual(resp.code, 400)
             self.assertIn("invalid required field: eid", resp.reason)
@@ -121,11 +122,13 @@ class TestCloseValidation(VisdomHTTPTestCase):
         self.assertEqual(resp.code, 400)
         self.assertIn("request body must be an object", resp.reason)
 
-    def test_a_non_string_eid_closes_nothing(self):
+    def test_an_invalid_eid_closes_nothing(self):
+        """Safe numeric eids are normalized consistently across routes; other non-strings fail."""
         self._two_panes()
-        resp = self.post_json("/close", {"eid": 5, "win": "w1"})
-        self.assertEqual(resp.code, 400)
-        self.assertIn("invalid required field: eid", resp.reason)
+        for eid in (["main"], True, {"a": 1}):
+            resp = self.post_json("/close", {"eid": eid, "win": "w1"})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("invalid required field: eid", resp.reason)
         self.assertEqual(set(self.panes()), {"w1", "w2"})
 
     def test_an_unhashable_window_id_closes_nothing(self):
@@ -174,10 +177,12 @@ class TestWinDataValidation(VisdomHTTPTestCase):
             self.assertEqual(resp.code, 400)
             self.assertIn("invalid required field: win", resp.reason)
 
-    def test_a_non_string_eid_is_a_bad_request(self):
-        resp = self.post_json("/win_data", {"eid": 5, "win": "w1"})
-        self.assertEqual(resp.code, 400)
-        self.assertIn("invalid required field: eid", resp.reason)
+    def test_an_invalid_eid_is_a_bad_request(self):
+        """Safe numeric eids are normalized consistently across routes; other non-strings fail."""
+        for eid in (["main"], True, {"a": 1}):
+            resp = self.post_json("/win_data", {"eid": eid, "win": "w1"})
+            self.assertEqual(resp.code, 400)
+            self.assertIn("invalid required field: eid", resp.reason)
 
     def test_writing_without_a_window_creates_no_environment(self):
         """The old code created the env, then lost its way to the ``KeyError``."""

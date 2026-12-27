@@ -1027,7 +1027,7 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             '{"eid": true, "win": "w"}',
             '{"eid": [], "win": "w"}',
         ):
-            for path in ("/win_exists", "/win_data", "/close"):
+            for path in ("/win_exists", "/win_data", "/close", "/update"):
                 resp = self.fetch(
                     path,
                     method="POST",
@@ -1035,6 +1035,152 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
                     headers={"Content-Type": "application/json"},
                 )
                 self.assertEqual(resp.code, 400, f"{path} body={body}")
+
+    def test_win_data_rejects_json_constants_in_data_string(self):
+        """NaN/Infinity/-Infinity and overflowing floats inside data return 400."""
+        for bad_data in (
+            '{"x": NaN}',
+            '{"x": Infinity}',
+            '{"x": -Infinity}',
+            '{"w1": {"x": NaN}}',
+            '{"x": 1e309}',
+            '{"x": -1e309}',
+            '{"x": 1e99999999999999999999}',
+            '{"w1": {"x": 1e309}}',
+        ):
+            for win in ("w1", None):
+                resp = self.post_json(
+                    "/win_data",
+                    {"eid": "ghost_nan_env", "win": win, "data": bad_data},
+                )
+                self.assertEqual(resp.code, 400, f"win={win!r} data={bad_data}")
+                self.assertIn("invalid required field: data", resp.reason)
+                self.assertNotIn("ghost_nan_env", self.get_envs())
+
+    def test_extreme_tiny_and_huge_numbers_return_400_without_aliasing(self):
+        """Subnormal/underflowing/overflowing literals return 400, never 500 or '0'."""
+        self.create_text_window(eid="main", content="zero-pane", win="0")
+        self.create_text_window(eid="0", content="zero-env", win="w")
+        int_5000 = "9" * 5000
+        bad_bodies = [
+            '{"eid": "main", "win": 1e-400}',
+            '{"eid": "main", "win": -1e-400}',
+            '{"eid": "main", "win": 1e-324}',
+            '{"eid": "main", "win": 4.9406564584124654e-324}',
+            '{"eid": "main", "win": 1e-9999999}',
+            '{"eid": "main", "win": 1e-99999999999999999999}',
+            '{"eid": "main", "win": 1e9999999}',
+            '{"eid": "main", "win": 1e99999999999999999999}',
+            '{"eid": "main", "win": ' + int_5000 + "}",
+            '{"eid": "main", "win": 42.5, "opts": {"huge": 1e99999999999999999999}}',
+            '{"eid": "main", "win": "42.5", "opts": {"huge": 1e309}}',
+            '{"eid": "main", "win": "42.5", "opts": {"huge": 1e99999999999999999999}}',
+            '{"eid": 1e-400, "win": "w"}',
+            '{"eid": -1e-400, "win": "w"}',
+            '{"eid": 1e-9999999, "win": "w"}',
+            '{"eid": 1e-99999999999999999999, "win": "w"}',
+            '{"eid": 1e9999999, "win": "w"}',
+            '{"eid": 1e99999999999999999999, "win": "w"}',
+            '{"eid": ' + int_5000 + ', "win": "w"}',
+        ]
+        for body in bad_bodies:
+            for path in (
+                "/win_exists",
+                "/win_data",
+                "/close",
+                "/update",
+                "/env_state",
+                "/delete_env",
+            ):
+                resp = self.fetch(
+                    path,
+                    method="POST",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(resp.code, 400, f"{path} body={body[:60]}")
+        self.assertIn("0", self.panes("main"))
+        self.assertIn("0", self.get_envs())
+
+    def test_integral_float_win_matches_int_key_type_and_numeric_eid_5(self):
+        """Integral float win resolves to int key (not float); numeric eid 5 is consistent."""
+        self._app.state["main"]["jsons"][100] = {
+            "id": 100,
+            "type": "text",
+            "content": "int-pane",
+        }
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": "main", "win": 100.0}).body.decode(),
+            "true",
+        )
+        self.assertEqual(
+            self.post_json("/close", {"eid": "main", "win": 100.0}).code,
+            200,
+        )
+        self.assertNotIn(100, self.panes("main"))
+
+        self.create_text_window(eid="5", content="env-five", win="w1")
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": 5, "win": "w1"}).body.decode(),
+            "true",
+        )
+        self.assertEqual(
+            json.loads(
+                self.post_json("/win_data", {"eid": 5, "win": "w1"}).body.decode()
+            )["content"],
+            "env-five",
+        )
+        self.assertEqual(
+            self.post_json("/close", {"eid": 5, "win": "w1"}).code,
+            200,
+        )
+        self.assertEqual(self.panes("5"), {})
+
+        # New writes/creates normalize float keys so lookups round-trip cleanly
+        resp_wd_int = self.post_json(
+            "/win_data",
+            {
+                "eid": "main",
+                "win": 77.0,
+                "data": json.dumps({"id": 77, "type": "text", "content": "f-int"}),
+            },
+        )
+        self.assertEqual(resp_wd_int.code, 200)
+        self.assertIn(77, self.panes("main"))
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": "main", "win": 77.0}).body.decode(),
+            "true",
+        )
+        resp_wd_frac = self.post_json(
+            "/win_data",
+            {
+                "eid": "main",
+                "win": 77.5,
+                "data": json.dumps({"id": "77.5", "type": "text", "content": "f-frac"}),
+            },
+        )
+        self.assertEqual(resp_wd_frac.code, 200)
+        self.assertIn("77.5", self.panes("main"))
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": "main", "win": 77.5}).body.decode(),
+            "true",
+        )
+        resp_up_int = self.post_json(
+            "/update",
+            {
+                "eid": "main",
+                "win": 88.0,
+                "append": True,
+                "data": [{"type": "text", "content": "created"}],
+            },
+        )
+        self.assertEqual(resp_up_int.code, 200)
+        self.assertIn("88", self.panes("main"))
+        self.assertNotIn("88.0", self.panes("main"))
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": "main", "win": 88.0}).body.decode(),
+            "true",
+        )
 
 
 if __name__ == "__main__":

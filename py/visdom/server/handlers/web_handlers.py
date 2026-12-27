@@ -23,7 +23,7 @@ import math
 import os
 import uuid
 from collections import OrderedDict
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 
 from collections.abc import Mapping, Sequence
 
@@ -93,6 +93,14 @@ def _reject_json_constant(value):
     raise ValueError("invalid JSON constant: {}".format(value))
 
 
+def _parse_finite_float(value):
+    """Reject overflowing JSON float literals (e.g. 1e309, 1e99999999)."""
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("non-finite JSON float: {}".format(value))
+    return parsed
+
+
 _MAX_SAFE_FLOAT_INT = 1 << 53
 
 
@@ -123,12 +131,12 @@ def _resolve_win_key(env_jsons, win, allow_empty=False):
     if win is None:
         return None
     _validate_win(win, allow_empty=allow_empty)
-    if win in env_jsons:
-        return win
     if isinstance(win, str):
         return win
 
     if isinstance(win, int):
+        if win in env_jsons:
+            return win
         int_str = str(win)
         if int_str in env_jsons:
             return int_str
@@ -142,6 +150,8 @@ def _resolve_win_key(env_jsons, win, allow_empty=False):
                 if int_val in env_jsons:
                     return int_val
             else:
+                if win in env_jsons:
+                    return win
                 float_str = str(win)
                 if float_str in env_jsons:
                     return float_str
@@ -174,7 +184,11 @@ def _decode_json_body(body, blank_body_reason=None):
             raise tornado.web.HTTPError(400, reason=blank_body_reason)
         return {}
     try:
-        args = json.loads(text, parse_constant=_reject_json_constant)
+        args = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
     except (ValueError, RecursionError) as error:
         raise tornado.web.HTTPError(
             400, reason="request body must be valid JSON"
@@ -191,7 +205,7 @@ def _decode_json_body(body, blank_body_reason=None):
                 parse_constant=_reject_json_constant,
                 parse_float=Decimal,
             )
-        except (ValueError, RecursionError) as error:
+        except (ValueError, RecursionError, DecimalException) as error:
             raise tornado.web.HTTPError(
                 400, reason="request body must be valid JSON"
             ) from error
@@ -199,7 +213,7 @@ def _decode_json_body(body, blank_body_reason=None):
             raw_val = raw_args.get(field)
             if isinstance(raw_val, Decimal) and (
                 not raw_val.is_finite()
-                or abs(raw_val) > _MAX_SAFE_FLOAT_INT
+                or raw_val.copy_abs() > _MAX_SAFE_FLOAT_INT
                 or raw_val != Decimal(str(args[field]))
             ):
                 raise tornado.web.HTTPError(
@@ -1017,6 +1031,8 @@ class UpdateHandler(BaseHandler):
             # that window
             append = args.get("append")
             if append:
+                if isinstance(win, float) and win.is_integer():
+                    args = dict(args, win=int(win))
                 p = window(create_args_for_append(args))
                 register_window(handler, p, eid)
             else:
@@ -1576,7 +1592,11 @@ class DataHandler(BaseHandler):
             # wrong with it is wrong before anything is written, so the env
             # below is never created by a request that fails here.
             try:
-                data = json.loads(args["data"])
+                data = json.loads(
+                    args["data"],
+                    parse_constant=_reject_json_constant,
+                    parse_float=_parse_finite_float,
+                )
             except (TypeError, ValueError, RecursionError) as error:
                 raise tornado.web.HTTPError(
                     400, reason="invalid required field: data"
@@ -1601,6 +1621,10 @@ class DataHandler(BaseHandler):
                 handler.state[eid]["jsons"] = data
             else:
                 win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
+                if win_key not in handler.state[eid]["jsons"] and isinstance(
+                    win_key, float
+                ):
+                    win_key = int(win_key) if win_key.is_integer() else str(win_key)
                 handler.state[eid]["jsons"][win_key] = data
 
             handler.mark_dirty(eid)

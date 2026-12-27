@@ -618,3 +618,39 @@ def test_resolve_win_key_avoids_float_precision_aliasing():
     assert _resolve_win_key(env_jsons, "9007199254740993") == "9007199254740993"
     assert _resolve_win_key(env_jsons, "9007199254740993.0") == "9007199254740993.0"
     assert _resolve_win_key(env_jsons, "1e10000000") == "1e10000000"
+
+
+def test_resolve_win_key_fractional_and_integral_float_types():
+    env_jsons = {"42.5": "frac", "42.0": "dotzero", 100: "int_key", "0": "zero"}
+    assert _resolve_win_key(env_jsons, 42.5) == "42.5"
+    assert _resolve_win_key(env_jsons, "42.5") == "42.5"
+    assert _resolve_win_key(env_jsons, 42.0) == 42.0
+    resolved_100 = _resolve_win_key(env_jsons, 100.0)
+    assert resolved_100 == 100 and type(resolved_100) is int
+    assert _resolve_win_key(env_jsons, -0.0) == "0"
+
+
+def test_extract_eid_validates_numeric_and_rejects_bad_types():
+    from visdom.utils.server_utils import extract_eid
+
+    assert extract_eid({}) == "main"
+    assert extract_eid({"eid": 123}) == "123"
+    assert extract_eid({"eid": 123.0}) == "123"
+    assert extract_eid({"eid": -0.0}) == "0"
+    assert extract_eid({"eid": "123.0"}) == "123.0"
+    assert extract_eid({"eid": "042"}) == "042"
+    assert extract_eid({"eid": "42"}) == "42"
+    for bad_eid in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        float((1 << 53) + 2),
+        True,
+        False,
+        [],
+        {},
+    ):
+        with pytest.raises(tornado.web.HTTPError) as exc_info:
+            extract_eid({"eid": bad_eid})
+        assert exc_info.value.status_code == 400
+        assert "invalid required field: eid" in exc_info.value.reason

@@ -787,9 +787,14 @@ def extract_eid(args):
     if (
         isinstance(eid, bool)
         or not isinstance(eid, (str, int, float))
-        or (isinstance(eid, float) and (eid != eid or abs(eid) == float("inf")))
+        or (
+            isinstance(eid, float)
+            and (eid != eid or abs(eid) == float("inf") or abs(eid) > (1 << 53))
+        )
     ):
         raise tornado.web.HTTPError(400, reason="invalid required field: eid")
+    if isinstance(eid, float) and eid.is_integer():
+        eid = int(eid)
     return escape_eid(str(eid))
 
 
