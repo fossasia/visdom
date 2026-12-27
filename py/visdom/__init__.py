@@ -924,6 +924,16 @@ def _to_numpy(a):
     return a
 
 
+def _plain_array(a):
+    """Return ``a`` as a plain array, keeping the mask of a masked array.
+
+    ``np.asarray`` alone drops the mask, so hidden values would be plotted.
+    """
+    if np.ma.isMaskedArray(a):
+        return np.ma.array(np.asarray(a), mask=np.ma.getmask(a))
+    return np.asarray(a)
+
+
 def _plain_scalar(value, what):
     """Turn a one-element tensor or numpy value into a plain Python number.
 
@@ -4766,11 +4776,11 @@ class Visdom(object):
 
         # An ``np.matrix`` is always 2D, and ``ravel`` on one keeps it 2D, so
         # convert to plain arrays before anything below flattens or stacks.
-        Y = np.asarray(Y)
+        Y = _plain_array(Y)
         if X is not None:
-            X = np.asarray(X)
+            X = _plain_array(X)
         if Z is not None:
-            Z = np.asarray(Z)
+            Z = _plain_array(Z)
 
         if Y.ndim == 2 and Y.shape[1] == 1:
             Y = Y.ravel()
@@ -4809,16 +4819,20 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        # np.column_stack drops masks, so masked input needs the np.ma version.
+        masked = any(np.ma.isMaskedArray(a) for a in (X, Y, Z))
+        column_stack = np.ma.column_stack if masked else np.column_stack
+
         if Y.ndim == 1:
             if Z is not None:
-                linedata = np.column_stack((X, Y, Z))
+                linedata = column_stack((X, Y, Z))
             else:
-                linedata = np.column_stack((X, Y))
+                linedata = column_stack((X, Y))
         else:
             cols = [X.ravel(order="F"), Y.ravel(order="F")]
             if Z is not None:
                 cols.append(Z.ravel(order="F"))
-            linedata = np.column_stack(cols)
+            linedata = column_stack(cols)
 
         labels = None
         if Y.ndim == 2:
@@ -5294,7 +5308,19 @@ class Visdom(object):
             y_true = np.asarray(y_true).ravel()
             y_pred = np.asarray(y_pred).ravel()
             if labels is None:
-                labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
+                if (
+                    y_true.dtype.kind in "iu"
+                    and y_pred.dtype.kind in "iu"
+                    and np.result_type(y_true, y_pred).kind == "f"
+                ):
+                    # Mixed signed and unsigned integers can be promoted to
+                    # float64, which cannot distinguish every 64-bit label.
+                    labels = sorted(
+                        set(np.unique(y_true).tolist())
+                        | set(np.unique(y_pred).tolist())
+                    )
+                else:
+                    labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
         else:
             cm = np.asarray(cm)
             if cm.ndim != 2 or cm.shape[0] != cm.shape[1]:
