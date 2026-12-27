@@ -54,6 +54,7 @@ from visdom.utils.server_utils import (
     register_window,
     broadcast_envs,
     broadcast_tags,
+    broadcast_undo_state,
     escape_eid,
     compare_envs,
     load_env,
@@ -65,12 +66,13 @@ from visdom.utils.server_utils import (
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
+    send_to_sources,
     LazyEnvData,
     check_max_points,
     trim_plot_points,
 )
 from visdom.server import internal, metrics
-from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
     Experiment,
@@ -1045,7 +1047,7 @@ class CloseHandler(BaseHandler):
         if panes:
             try:
                 with hold_envs(handler, [eid]):
-                    await push_deleted_many_off_loop(handler, eid, panes)
+                    undo_count = await push_deleted_many_off_loop(handler, eid, panes)
             except BaseException:
                 # ``BaseException`` because a cancelled request loses the panes
                 # exactly as a failed write does: the await is where the close
@@ -1089,13 +1091,25 @@ class CloseHandler(BaseHandler):
                 # just written, so there is nothing left to announce.
                 return
 
-        for key, _p_data in closed:
+        for key, p_data in closed:
+            if p_data is not None:
+                event = {
+                    "event_type": "close",
+                    "target": key,
+                    "eid": eid,
+                    # A script can close a whole env, and encoding every pane
+                    # here would block the loop.
+                    "pane_data": None,
+                }
+                send_to_sources(handler, event)
             if key in env["jsons"]:
                 # A pane was written back under this id while the undo stack
                 # was: the window there now is a new one, not the one this
                 # close popped, and it is not this close's to announce.
                 continue
             broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
+        if panes:
+            broadcast_undo_state(handler, eid, handler.storage, undo_count)
 
     @check_auth
     @check_readonly
@@ -1232,7 +1246,7 @@ class EnvHandler(BaseHandler):
     def get(self, eid):
         eid = escape_eid(eid)
         if eid not in self.state:
-            raise _env_not_found(eid)
+            raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
         self.render(
             "index.html",
             wrap_socket=self.wrap_socket,
@@ -1287,7 +1301,9 @@ class CompareHandler(BaseHandler):
         for raw_eid in eids.split("+"):
             eid = escape_eid(raw_eid)
             if eid not in self.state:
-                raise _env_not_found(eid)
+                raise tornado.web.HTTPError(
+                    404, reason=f"Environment '{eid}' not found"
+                )
         self.render(
             "index.html",
             wrap_socket=self.wrap_socket,
@@ -1347,59 +1363,6 @@ class CompareHandler(BaseHandler):
                     target_subs=[self.subs[sid]],
                 )
                 return
-
-
-def _reason(text):
-    """Return ``text`` as a reason phrase that is safe to put on the status line.
-
-    Reason phrases are latin-1 encoded by Tornado and cannot span lines, so
-    anything built from the request body — an env id, a query — is escaped to
-    ASCII and flattened onto one line first. A run named with an emoji should
-    come back as the 404 it is rather than a 500 from the error path itself.
-    """
-    return " ".join(text.split()).encode("ascii", "backslashreplace").decode("ascii")
-
-
-def _env_not_found(eid):
-    """Return a 404 for a missing ``eid`` with an ASCII-safe reason phrase."""
-    return tornado.web.HTTPError(404, reason=_reason(f"Environment '{eid}' not found"))
-
-
-def _decode_json_body(body, blank_body_reason=None):
-    """Return a request body decoded into a dict of arguments.
-
-    Shared by handlers whose bodies are JSON objects, so an empty body is read
-    as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
-
-    ``blank_body_reason`` names the reason a blank body -- empty, or nothing
-    but whitespace once decoded, which is wider than what byte-wise whitespace
-    covers -- is refused instead of read as an empty object. The one route that
-    needs it is ``/close``, where an empty object names the default env and
-    every pane in it. Refusing the body here, where it is decoded, is what
-    keeps what the guard refuses from ever differing from what the decoder
-    would read.
-    """
-    try:
-        text = tornado.escape.to_basestring(body).strip()
-        if not text:
-            if blank_body_reason is not None:
-                raise tornado.web.HTTPError(400, reason=blank_body_reason)
-            return {}
-        args = tornado.escape.json_decode(text)
-    except (ValueError, RecursionError) as error:
-        # A body nested past the recursion limit is as unreadable as one that
-        # is not JSON at all; without the second catch it escaped the handler
-        # and reached the client as a 500.
-        raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
-        ) from error
-    if not isinstance(args, Mapping):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    return args
 
 
 def _validated_eid(args):

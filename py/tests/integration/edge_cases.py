@@ -215,29 +215,26 @@ class TestRenderedPages(VisdomHTTPTestCase):
         """Compare page sanitizes environment IDs containing surrounding whitespace."""
         self.assertEqual(self.fetch("/compare/%20main%20+main").code, 200)
 
-    def test_env_page_missing_ascii_returns_404(self):
-        resp = self.fetch("/env/missing_env")
-        self.assertEqual(resp.code, 404)
-        self.assertEqual(resp.reason, "Environment 'missing_env' not found")
-
-    def test_env_page_missing_non_ascii_returns_404(self):
-        for eid in ("测试", "🚀", "éàü"):
-            resp = self.fetch(f"/env/{urllib.parse.quote(eid)}")
-            self.assertEqual(resp.code, 404)
-            resp.reason.encode("ascii")
-
-    def test_compare_page_missing_ascii_returns_404(self):
-        resp = self.fetch("/compare/main+missing_env")
-        self.assertEqual(resp.code, 404)
-        self.assertEqual(resp.reason, "Environment 'missing_env' not found")
-
-    def test_compare_page_missing_non_ascii_returns_404(self):
-        for eid in ("测试", "🚀", "éàü"):
+    def test_missing_env_pages_name_the_env_in_ascii(self):
+        """The 404 names the missing env, with non-ASCII characters escaped."""
+        for eid, shown in (
+            ("missing_env", "missing_env"),
+            ("two  spaces", "two  spaces"),
+            ("测试", r"\u6d4b\u8bd5"),
+            ("🚀", r"\U0001f680"),
+            ("éàü", r"\xe9\xe0\xfc"),
+            ("a\x01b", r"a\x01b"),
+        ):
             quoted = urllib.parse.quote(eid)
-            for path in (f"/compare/main+{quoted}", f"/compare/{quoted}+main"):
-                resp = self.fetch(path)
-                self.assertEqual(resp.code, 404)
-                resp.reason.encode("ascii")
+            for path in (
+                f"/env/{quoted}",
+                f"/compare/main+{quoted}",
+                f"/compare/{quoted}+main",
+            ):
+                with self.subTest(path=path):
+                    resp = self.fetch(path)
+                    self.assertEqual(resp.code, 404)
+                    self.assertEqual(resp.reason, f"Environment '{shown}' not found")
 
     def test_existing_non_ascii_env_pages_render(self):
         self.create_text_window(eid="测试", content="ok")

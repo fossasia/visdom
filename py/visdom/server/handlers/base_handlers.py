@@ -12,10 +12,13 @@ Contain the basic web request handlers that all other handlers derive from
 
 import json
 import logging
+import re
 import traceback
 import http.client
 import time
+from collections.abc import Mapping
 
+import tornado.escape
 import tornado.web
 import tornado.websocket
 
@@ -270,6 +273,20 @@ class BaseWebSocketHandler(
         return await super().get(*args, **kwargs)
 
 
+def _reason_phrase(text):
+    """Return ``text`` as a reason phrase that is safe on the status line.
+
+    A reason can name what the client sent: an env id, a window, a query.
+    Depending on its version, Tornado sends other characters than ASCII as
+    UTF-8 or replaces the whole phrase with "Unknown". So a line break becomes
+    a space, and anything else outside printable ASCII is escaped.
+    """
+    text = re.sub(r"\s*[\t\n\v\f\r]\s*", " ", text)
+    return re.sub(
+        r"[^ -~]", lambda c: c[0].encode("unicode_escape").decode("ascii"), text
+    )
+
+
 class BaseHandler(
     WorkspaceScopedMixin, StateAccessorsMixin, tornado.web.RequestHandler
 ):
@@ -291,6 +308,12 @@ class BaseHandler(
         such handlers simply never touch the state accessors.
         """
         self.server_state = server_state
+
+    def set_status(self, status_code, reason=None):
+        """Set the status, with a reason that is safe on the status line."""
+        if reason is not None:
+            reason = _reason_phrase(reason)
+        super().set_status(status_code, reason)
 
     def write_json(self, payload):
         """Answer with ``payload`` as a JSON body, typed and inert.
@@ -445,3 +468,43 @@ class BaseHandler(
                 <h1>{status_code} - {title}</h1>
                 """
             )
+
+
+def _decode_json_body(body, blank_body_reason=None, *, label="request body"):
+    """Return a request body decoded into a dict of arguments.
+
+    Shared by handlers whose bodies are JSON objects, so an empty body is read
+    as an empty object and each handler decides on its own whether the arguments
+    it needs are missing. Anything else that is not a JSON object is the caller's
+    error: without this check, malformed JSON or a bare list would surface as an
+    unhandled exception and a 500 rather than a 400 naming what was wrong with
+    the request.
+
+    ``blank_body_reason`` names the reason a blank body -- empty, or nothing
+    but whitespace once decoded, which is wider than what byte-wise whitespace
+    covers -- is refused instead of read as an empty object. Routes such as
+    ``/close`` and ``/socket_wrap`` pass it so an empty body is not accepted.
+    Refusing the body here, where it is decoded, is what keeps what the guard
+    refuses from ever differing from what the decoder would read.
+    """
+    if body is None:
+        if blank_body_reason is not None:
+            raise tornado.web.HTTPError(400, reason=blank_body_reason)
+        return {}
+    try:
+        text = tornado.escape.to_basestring(body)
+        if not text.strip():
+            if blank_body_reason is not None:
+                raise tornado.web.HTTPError(400, reason=blank_body_reason)
+            return {}
+        args = tornado.escape.json_decode(text)
+    except (ValueError, TypeError, RecursionError) as error:
+        # A body nested past the recursion limit is as unreadable as one that
+        # is not JSON at all; without the second catch it escaped the handler
+        # and reached the client as a 500.
+        raise tornado.web.HTTPError(
+            400, reason=f"{label} must be valid JSON"
+        ) from error
+    if not isinstance(args, Mapping):
+        raise tornado.web.HTTPError(400, reason=f"{label} must be an object")
+    return args

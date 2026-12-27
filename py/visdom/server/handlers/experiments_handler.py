@@ -50,8 +50,7 @@ from visdom.experiments import (
     flatten_experiments,
     resolve_targets,
 )
-from visdom.server.handlers.base_handlers import BaseHandler
-from visdom.server.handlers.web_handlers import _decode_json_body, _reason
+from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.utils.server_utils import (
     LazyEnvData,
     check_auth,
@@ -82,7 +81,7 @@ def _unknown_env_ids(unknown):
     if len(unknown) > UNKNOWN_IDS_SHOWN:
         named += " (and {0} more)".format(len(unknown) - UNKNOWN_IDS_SHOWN)
     return tornado.web.HTTPError(
-        404, reason=_reason("no experiment for env_ids: {0}".format(named))
+        404, reason="no experiment for env_ids: {0}".format(named)
     )
 
 
@@ -352,7 +351,7 @@ class ExperimentHparamsHandler(BaseHandler):
         try:
             experiments = store.search(query=spec.get("query"))
         except QueryParseError as e:
-            raise tornado.web.HTTPError(400, reason=_reason(str(e)))
+            raise tornado.web.HTTPError(400, reason=str(e))
         if wanted is not None:
             by_id = {experiment.env_id: experiment for experiment in experiments}
             unknown = [
