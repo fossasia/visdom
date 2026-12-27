@@ -128,7 +128,10 @@ const mergeAxisZoom = (
   axisID,
   renderedOldType
 ) => {
-  const newRangeSet = newAxis !== undefined && newAxis.autorange === false;
+  // extra axes like y2 also follow a range or autorange sent by the script
+  const newRangeSet =
+    newAxis?.autorange === false ||
+    (axisID.length > 1 && Boolean(newAxis?.range || newAxis?.autorange));
   if (oldAxis === undefined || oldAxis.autorange !== false || newRangeSet) {
     return newAxis;
   }
@@ -167,13 +170,30 @@ function disposePlot(plotElement) {
   }
 }
 
-// Plotly only writes the camera to the layout after a drag, not after a scroll,
-// so take it from the scene itself. A camera set by the new plot is left alone.
-const keepCameras = (fullLayout, newLayout) => {
-  for (const key in fullLayout) {
-    const scene = /^scene\d*$/.test(key) && fullLayout[key]._scene;
+const isScene = (key) => /^scene\d*$/.test(key);
+const TRACES_3D = [
+  'cone',
+  'isosurface',
+  'mesh3d',
+  'scatter3d',
+  'streamtube',
+  'surface',
+  'volume',
+];
+
+// On a scroll Plotly writes the camera from before it to the layout, so take
+// the camera from the scene itself. One set by the script is left alone.
+const keepCameras = (fullLayout, newContent, isUserCamera) => {
+  const newLayout = newContent.layout;
+  const scenes = (newContent.data || [])
+    .filter((trace) => TRACES_3D.includes(trace?.type))
+    .map((trace) => trace.scene || 'scene');
+  for (const key of new Set(scenes)) {
+    const scene = fullLayout?.[key]?._scene;
     // there is no camera when WebGL is not available
-    if (scene?.camera && !newLayout[key]?.camera) {
+    if (!scene?.camera) continue;
+    const camera = newLayout[key]?.camera;
+    if (camera === undefined || isUserCamera(key, camera)) {
       newLayout[key] = { ...newLayout[key], camera: scene.getCamera() };
     }
   }
@@ -196,6 +216,7 @@ var PlotPane = (props) => {
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
+  const userCameras = useRef({});
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -402,23 +423,31 @@ var PlotPane = (props) => {
       const prevLayout = previousContent.layout || {};
       const nextLayout = content.layout || (content.layout = {});
       const fullLayout = plotlyRef.current?._fullLayout;
-      const axes = Object.keys(nextLayout).filter((key) =>
-        /^[xy]axis\d+$/.test(key)
-      );
-      for (const axis of ['xaxis', 'yaxis', ...axes]) {
+      const extraAxes = (content.data || [])
+        .flatMap((trace) => [trace?.xaxis, trace?.yaxis])
+        .filter((axisID) => /^[xy]\d+$/.test(axisID));
+      for (const axisID of new Set(['x', 'y', ...extraAxes])) {
+        const axis = axisID[0] + 'axis' + axisID.slice(1);
         const merged = mergeAxisZoom(
           prevLayout[axis],
           nextLayout[axis],
           previousContent,
           content,
-          axis.replace('axis', ''),
+          axisID,
           fullLayout?.[axis]?.type
         );
         if (merged !== nextLayout[axis]) {
           nextLayout[axis] = merged;
         }
       }
-      keepCameras(fullLayout, nextLayout);
+      // an append reuses the layout, with the camera Plotly wrote to it
+      keepCameras(
+        fullLayout,
+        content,
+        (key, camera) =>
+          nextLayout === prevLayout &&
+          JSON.stringify(camera) === userCameras.current[key]
+      );
     }
 
     newPlot();
@@ -438,6 +467,12 @@ var PlotPane = (props) => {
     if (!plotElement) return;
 
     const handleRelayout = (eventdata) => {
+      for (const key of Object.keys(plotElement.layout).filter(isScene)) {
+        userCameras.current[key] = JSON.stringify(
+          plotElement.layout[key].camera
+        );
+      }
+
       const touchedShapes = Object.keys(eventdata).some((k) =>
         k.includes('shapes')
       );
