@@ -58,6 +58,8 @@ _ExperimentQueryReply = Optional[_ExperimentReply]
 # Tensor = Union[torch.Tensor, numpy.ndarray, List]
 # For now, we fall back to 'Any'.
 Tensor = Any
+# Exclude bare str/bytes where possible; accepts lists, tuples, arrays, and tensors.
+_FeatureNames = Union[List[Any], Tuple[Any, ...], Tensor]
 
 # The return type of 'Visdom._send', which is turn is also the return type of most of the the plotting commands.
 # It technically can return a union of several different types, but in normal usage,
@@ -436,7 +438,7 @@ class Visdom:
     ) -> _SendReturn: ...
     def feature_importance(
         self,
-        names: Sequence[Any],
+        names: _FeatureNames,
         scores: Tensor,
         errors: Optional[Tensor] = ...,
         top_k: Optional[int] = ...,

@@ -48,6 +48,7 @@ from visdom import (
     _Event,
     _EventHandler,
     _ExperimentQueryReply,
+    _FeatureNames,
     _ExperimentReply,
     _LineUpdate,
     _OptOps,
@@ -525,7 +526,7 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def feature_importance(
         self,
-        names: Sequence[Any],
+        names: _FeatureNames,
         scores: Tensor,
         errors: Optional[Tensor] = ...,
         top_k: Optional[int] = ...,

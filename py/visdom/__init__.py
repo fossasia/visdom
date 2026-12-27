@@ -5291,7 +5291,6 @@ class Visdom(object):
             endpoint = "update"
         return self._send(data_to_send, endpoint=endpoint)
 
-    @pytorch_wrap
     def feature_importance(
         self,
         names,
@@ -5335,13 +5334,21 @@ class Visdom(object):
 
         if isinstance(names, (str, bytes)):
             raise TypeError("names must be a sequence of feature labels, not a string")
+        names = _to_numpy(names)
         names_arr = np.asarray(names, dtype=object)
         if names_arr.ndim != 1 or names_arr.size == 0:
             raise ValueError("names must be a non-empty 1D sequence")
         feature_names = [str(n) for n in names_arr.tolist()]
+        if len(set(feature_names)) != len(feature_names):
+            raise ValueError("names must contain unique feature labels")
 
         if isinstance(scores, (str, bytes)):
             raise TypeError("scores must be a 1D sequence of finite numbers")
+        if isinstance(scores, list) and any(
+            isinstance(s, (bool, np.bool_)) for s in scores
+        ):
+            raise ValueError("scores must contain only numeric values")
+        scores = _to_numpy(scores)
         raw_scores = np.asarray(scores, dtype=object)
         if raw_scores.ndim != 1:
             raise ValueError("scores must be a 1D sequence")
@@ -5350,9 +5357,9 @@ class Visdom(object):
 
         score_vals = []
         for s in raw_scores.tolist():
-            if hasattr(s, "item") and not isinstance(s, (str, bytes)):
-                s = s.item()
-            if isinstance(s, bool) or not isinstance(s, (int, float)):
+            if not isinstance(s, (str, bytes)):
+                s = _plain_scalar(s, "scores entry")
+            if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, float)):
                 raise ValueError("scores must contain only numeric values")
             s_float = float(s)
             if not math.isfinite(s_float):
@@ -5363,6 +5370,11 @@ class Visdom(object):
         if errors is not None:
             if isinstance(errors, (str, bytes)):
                 raise TypeError("errors must be a 1D sequence of non-negative numbers")
+            if isinstance(errors, list) and any(
+                isinstance(e, (bool, np.bool_)) for e in errors
+            ):
+                raise ValueError("errors must contain only numeric values")
+            errors = _to_numpy(errors)
             raw_errors = np.asarray(errors, dtype=object)
             if raw_errors.ndim != 1:
                 raise ValueError("errors must be a 1D sequence")
@@ -5370,9 +5382,9 @@ class Visdom(object):
                 raise ValueError("errors must have the same length as scores")
             error_vals = []
             for e in raw_errors.tolist():
-                if hasattr(e, "item") and not isinstance(e, (str, bytes)):
-                    e = e.item()
-                if isinstance(e, bool) or not isinstance(e, (int, float)):
+                if not isinstance(e, (str, bytes)):
+                    e = _plain_scalar(e, "errors entry")
+                if isinstance(e, (bool, np.bool_)) or not isinstance(e, (int, float)):
                     raise ValueError("errors must contain only numeric values")
                 e_float = float(e)
                 if not math.isfinite(e_float) or e_float < 0:
@@ -5438,10 +5450,11 @@ class Visdom(object):
 
         layout = _opts2layout(opts)
         layout["xaxis"] = layout.get("xaxis", {})
-        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
+        layout["xaxis"].setdefault("title", {"text": opts["xlabel"]})
         layout["yaxis"] = layout.get("yaxis", {})
-        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
-        layout["yaxis"]["automargin"] = True
+        layout["yaxis"].setdefault("title", {"text": opts["ylabel"]})
+        layout["yaxis"].setdefault("automargin", True)
+        layout["yaxis"].setdefault("type", "category")
 
         data_to_send = {
             "data": [trace],

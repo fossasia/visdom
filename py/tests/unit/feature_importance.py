@@ -49,6 +49,36 @@ def test_feature_importance_sorts_by_abs_and_puts_top_at_top_of_hbar(capture_sen
     assert trace["marker"]["color"] == ["#1f77b4", "#1f77b4", "#d62728"]
     assert sent["payload"]["layout"]["title"]["text"] == "Feature Importance"
     assert sent["payload"]["layout"]["yaxis"]["automargin"] is True
+    assert sent["payload"]["layout"]["yaxis"]["type"] == "category"
+
+
+def test_feature_importance_preserves_caller_layoutopts_and_accepts_longdouble(
+    capture_send,
+):
+    sent = capture_send(
+        lambda v: v.feature_importance(
+            ["2024-01-01", "2024-01-02"],
+            np.array([2.0, 1.0], dtype=np.longdouble),
+            errors=np.array([0.2, 0.1], dtype=np.longdouble),
+            opts={
+                "layoutopts": {
+                    "plotly": {
+                        "xaxis": {"title": {"text": "Custom X"}},
+                        "yaxis": {
+                            "title": {"text": "Custom Y"},
+                            "automargin": False,
+                            "type": "linear",
+                        },
+                    }
+                }
+            },
+        )
+    )
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["title"] == {"text": "Custom X"}
+    assert layout["yaxis"]["title"] == {"text": "Custom Y"}
+    assert layout["yaxis"]["automargin"] is False
+    assert layout["yaxis"]["type"] == "linear"
 
 
 def test_feature_importance_sort_by_value_and_none(capture_send):
@@ -122,9 +152,21 @@ def test_feature_importance_validation_errors(tmp_path):
         with pytest.raises(ValueError):
             client.feature_importance(["a"], [bad_score])
 
+    with pytest.raises(ValueError, match="numeric"):
+        client.feature_importance(["a", "b"], [True, 2.0])
+
     for bad_err in (-0.1, float("nan"), True, "bad"):
         with pytest.raises(ValueError):
             client.feature_importance(["a"], [1.0], errors=[bad_err])
+
+    with pytest.raises(ValueError, match="numeric"):
+        client.feature_importance(["a", "b"], [1.0, 2.0], errors=[False, 0.1])
+
+    with pytest.raises(ValueError, match="unique"):
+        client.feature_importance(["age", "age"], [2.0, 1.0])
+
+    with pytest.raises(ValueError, match="unique"):
+        client.feature_importance([1, "1"], [2.0, 1.0])
 
     with pytest.raises(ValueError, match="sort_by"):
         client.feature_importance(["a"], [1.0], sort_by="invalid")
