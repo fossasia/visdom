@@ -1911,6 +1911,23 @@ def test_gif_scales_float_tensor_and_does_not_mutate_opts(capture_send):
         assert np.array(im.convert("RGB")).mean() > 200
 
 
+@pytest.mark.parametrize("normalize, expected", [(False, [100, 255]), (True, [0, 255])])
+def test_gif_float_frames_clip_or_normalize_without_integer_warning(
+    capture_send, normalize, expected
+):
+    frames = np.array([100.0, 300.0], dtype=np.float32).reshape(2, 1, 1, 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        sent = capture_send(
+            lambda v: v.gif(tensor=frames, opts={"normalize": normalize})
+        )
+    with _decode_gif_payload(sent) as im:
+        assert im.n_frames == 2
+        for index, value in enumerate(expected):
+            im.seek(index)
+            assert im.convert("L").getpixel((0, 0)) == value
+
+
 def test_gif_reads_giffile_and_pathlike(capture_send, tmp_path):
     path = tmp_path / "sample.gif"
     buf = io.BytesIO()

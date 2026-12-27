@@ -414,8 +414,10 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
-def _float_image_to_uint8(img, normalize, source_dtype):
-    """Scale and clip floating-point pixels before encoding."""
+def _float_image_to_uint8(img, normalize, source_dtype=None):
+    """Scale float pixels, using the original dtype for integer clipping warnings."""
+    if source_dtype is None:
+        source_dtype = img.dtype
     finite_range = _finite_range(img, as_float=False)
     if finite_range is not None:
         img_min, img_max = finite_range
@@ -719,10 +721,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
