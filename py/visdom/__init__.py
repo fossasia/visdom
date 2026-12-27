@@ -11,6 +11,7 @@ from visdom.utils.shared_utils import (
     get_rand_id,
     _coerce_image_slider_index,
     _normalize_table_data,
+    _prepare_tensor,
     _resolve_torch_types,
 )
 from visdom import server
@@ -920,7 +921,12 @@ def _to_numpy(a):
     if torch_types:
         kinds = tuple(torch_types) + kinds
     if kinds and isinstance(a, kinds):
-        return a.detach().cpu().numpy()
+        a = _prepare_tensor(a).detach().cpu()
+        torch = sys.modules.get("torch")
+        bfloat16 = getattr(torch, "bfloat16", None)
+        if bfloat16 is not None and getattr(a, "dtype", None) == bfloat16:
+            a = a.float()
+        return a.numpy()
     return a
 
 
@@ -3754,6 +3760,7 @@ class Visdom(object):
             endpoint="events",
         )
 
+    @pytorch_wrap
     def update_image_slider(self, win, index, env=None):
         """
         Set the displayed frame of an ``image_history`` window.
@@ -3769,8 +3776,6 @@ class Visdom(object):
             env (str, optional): Environment ID. Defaults to ``self.env``.
         """
         assert win is not None, "update_image_slider requires a window id"
-        if isinstance(index, list):
-            index = np.array(index)
         index = _coerce_image_slider_index(index)
         return self._send(
             {

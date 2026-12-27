@@ -174,6 +174,13 @@ def test_client_payload_rejects_invalid_torch_tensors(offline_client):
         offline_client.update_image_slider("win_a", torch.tensor(float("nan")))
 
 
+def test_line_accepts_bfloat16_tensor(capture_send):
+    torch = pytest.importorskip("torch")
+    values = torch.tensor([1.0, 2.5, 4.0], dtype=torch.bfloat16)
+    sent = capture_send(lambda v: v.line(Y=values))
+    assert sent["payload"]["data"][0]["y"] == [1.0, 2.5, 4.0]
+
+
 # ------------------------------------------------------------- wrap_func ----
 
 
