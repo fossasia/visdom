@@ -44,6 +44,7 @@ _SECTION = (
 _FOLD_FIT_WORKERS = (
     ("sklearn.model_selection._validation", "_fit_and_score"),
     ("sklearn.model_selection._validation", "_fit_and_predict"),
+    ("sklearn.model_selection._validation", "_incremental_fit_estimator"),
     ("sklearn.model_selection._validation", "_permutation_test_score"),
     ("sklearn.model_selection._search", "_fit_and_score"),
 )
