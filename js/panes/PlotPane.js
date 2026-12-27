@@ -292,10 +292,12 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
       }
 
       if (format === 'pdf') {
-        return Plotly.toImage(plotlyRef.current, {
+        const exportPromise = Plotly.toImage(plotlyRef.current, {
           format: 'jpeg',
           scale: dpiToScale(PDF_CAPTURE_DPI),
-        })
+        });
+        trackOperation(exportPromise);
+        return exportPromise
           .then((dataUrl) => {
             if (isAborted()) {
               return { ok: false, aborted: true };
@@ -322,7 +324,15 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
       }
 
       if (format === 'svg') {
-        return Plotly.toImage(plotlyRef.current, { format: 'svg' })
+        const rect = plotlyRef.current.getBoundingClientRect();
+        const svgOpts = { format: 'svg' };
+        if (rect.width > 0 && rect.height > 0) {
+          svgOpts.width = Math.round(rect.width);
+          svgOpts.height = Math.round(rect.height);
+        }
+        const exportPromise = Plotly.toImage(plotlyRef.current, svgOpts);
+        trackOperation(exportPromise);
+        return exportPromise
           .then((dataUrl) => {
             if (isAborted()) {
               return { ok: false, aborted: true };
@@ -338,10 +348,12 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
       }
 
       const dpiToEmbed = dpi || 96;
-      return Plotly.toImage(plotlyRef.current, {
+      const exportPromise = Plotly.toImage(plotlyRef.current, {
         format: format === 'jpg' ? 'jpeg' : 'png',
         scale: dpiToScale(dpiToEmbed),
-      })
+      });
+      trackOperation(exportPromise);
+      return exportPromise
         .then((dataUrl) => {
           if (isAborted()) {
             return { ok: false, aborted: true };
@@ -400,6 +412,7 @@ var PlotPane = forwardRef(function PlotPane(props, ref) {
     copyLatexToClipboard(style, {
       contentID,
       id: props.id,
+      filename: `${baseFilename}.png`,
       caption: content?.caption || plotTitle,
     })
       .then(() =>
