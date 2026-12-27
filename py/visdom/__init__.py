@@ -5608,16 +5608,15 @@ class Visdom(object):
         """
         This function draws boxplots of the specified data. It takes as input
         an `N` or an `NxM` tensor `X` that specifies the `N` data values of
-        which to construct the `M` boxplots.
+        which to construct the `M` boxplots. Masked NumPy entries are excluded
+        from each box's samples.
 
         The following plot-specific `opts` are currently supported:
         - `opts.legend`: labels for each of the columns in `X`
         """
 
-        # np.ma.asarray, not np.asarray: a masked array's mask marks entries
-        # the caller wants excluded from a box's observations, and plain
-        # np.asarray silently drops it.
-        X = np.ma.asarray(X)
+        # Use ndarray data for flat column slices and retain any input mask.
+        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
         if X.size == 1:
             # A single value -- a bare scalar, or a shape that's entirely
             # singleton like (1, 1, 1) -- stays one series with one

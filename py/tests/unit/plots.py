@@ -989,6 +989,18 @@ def test_boxplot_masked_array_excludes_masked_observations(capture_send):
     assert sent["payload"]["data"][1]["y"] == [20.0, 30.0]
 
 
+@pytest.mark.parametrize("masked", [False, True])
+def test_boxplot_flattens_matrix_columns(capture_send, masked):
+    X = np.matrix([[1, 10], [2, 20], [3, 30]])
+    if masked:
+        X = np.ma.array(X, mask=[[False, True], [False, False], [True, False]])
+
+    sent = capture_send(lambda v: v.boxplot(X))
+
+    samples = [trace["y"] for trace in sent["payload"]["data"]]
+    assert samples == ([[1, 2], [20, 30]] if masked else [[1, 2, 3], [10, 20, 30]])
+
+
 # ---------------------------------------------------------------------- surf ----
 
 
