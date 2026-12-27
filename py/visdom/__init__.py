@@ -494,6 +494,8 @@ def _quiver_tips(grid, vectors):
     else:
         result[wrapped] = _exact_64bit_sum_to_f64(grid[wrapped], vectors[wrapped])
     return result
+
+
 def _float_image_to_uint8(img, normalize):
     """Scale and clip floating-point pixels before encoding."""
     finite_range = _finite_range(img, as_float=False)
