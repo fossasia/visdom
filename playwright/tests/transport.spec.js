@@ -38,6 +38,7 @@ test('uses the configured frontend transport', async ({ page }, testInfo) => {
       socketWrapRequests.push(request);
     }
   });
+
   page.on('websocket', (webSocket) => {
     webSocketURLs.push(webSocket.url());
   });
@@ -54,7 +55,9 @@ test('uses the configured frontend transport', async ({ page }, testInfo) => {
         socketWrapRequests.some((request) => request.method() === 'GET')
       )
       .toBe(true);
+
     await expect.poll(() => socketWrapRequests.some(isPollingQuery)).toBe(true);
+
     expect(webSocketURLs.some((url) => isSocketPath(url, '/socket'))).toBe(
       false
     );
@@ -62,8 +65,37 @@ test('uses the configured frontend transport', async ({ page }, testInfo) => {
     await expect
       .poll(() => webSocketURLs.some((url) => isSocketPath(url, '/socket')))
       .toBe(true);
+
     expect(socketWrapRequests).toHaveLength(0);
   }
+});
+
+test('recovers when the initial polling handshake fails', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.config.metadata.transport !== 'polling');
+
+  let handshakeAttempts = 0;
+
+  await page.route('**/socket_wrap', async (route) => {
+    if (route.request().method() === 'GET' && handshakeAttempts++ === 0) {
+      await route.abort();
+      return;
+    }
+
+    await route.continue();
+  });
+
+  await page.goto('/');
+
+  const connection = page.getByRole('button', { name: /offline|online/ });
+
+  await expect(connection).toContainText('offline');
+  await connection.click();
+
+  await expect.poll(() => handshakeAttempts).toBeGreaterThan(1);
+
+  await expect(connection).toContainText('online');
 });
 
 test('preserves literal NaN and Infinity text and window IDs', async ({
@@ -74,38 +106,47 @@ test('preserves literal NaN and Infinity text and window IDs', async ({
   const win = 'Infinity';
   const content = String.raw`Loss is NaN; Infinity and -Infinity are labels.
 {"NaN":"Infinity","-Infinity":null} and escaped \"NaN\" stay unchanged.`;
+
   const packet = {
     eid,
     win,
     opts: { title: 'NaN and Infinity' },
     data: [{ type: 'text', content }],
   };
+
   const response = await request.post('/events', { data: packet });
   expect(response.ok()).toBe(true);
 
   try {
     await page.goto(`/env/${eid}`);
+
     const pane = page.locator('.layout .window');
+
     await expect(pane).toHaveCount(1);
     await expect(pane.locator('.bar')).toContainText(packet.opts.title);
     await expect(pane.locator('.content')).toHaveText(content);
 
     const appendedContent = ` Appended: ${content}`;
+
     const updated = await request.post('/update', {
       data: { eid, win, data: [{ type: 'text', content: appendedContent }] },
     });
+
     expect(updated.ok()).toBe(true);
+
     await expect(pane.locator('.content')).toHaveText(
       content + appendedContent
     );
 
     await pane.locator('button[title="close"]').click();
     await expect(pane).toHaveCount(0);
+
     await expect
       .poll(async () => {
         const exists = await request.post('/win_exists', {
           data: { eid, win },
         });
+
         expect(exists.ok()).toBe(true);
         return exists.text();
       })
