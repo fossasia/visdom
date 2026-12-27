@@ -5704,7 +5704,8 @@ class Visdom(object):
     def pie(self, X, win=None, env=None, opts=None):
         """
         This function draws a pie chart based on the `N` tensor `X`.
-        Slice values must be finite and non-negative.
+        Unmasked slice values must be finite and non-negative.
+        Masked entries are sent as JSON null values, regardless of the values they mask.
 
         The following `opts` are supported:
 
