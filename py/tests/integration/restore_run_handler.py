@@ -16,6 +16,7 @@ format itself (what ``RunTracker``/``TrackedVisdom`` actually produce) is
 covered in ``unit/tracking_restore.py``.
 """
 
+import asyncio
 import json
 import os
 import tempfile
@@ -23,6 +24,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+from tornado.testing import gen_test
 
 from visdom.server.handlers import tracking_restore_handler
 from visdom.server.workspace_manager import WorkspaceAuthError
@@ -282,6 +284,66 @@ class TestRestoreRunDelay(RestoreRunCase):
         # Check both inter-call delays with some timing margin.
         self.assertGreaterEqual(elapsed, 0.25)
         self.assertLess(elapsed, 5.0)
+
+    @gen_test
+    async def test_deleting_target_during_replay_does_not_resurrect_it(self):
+        await self._check_delete_during_replay(recreate=False)
+
+    @gen_test
+    async def test_old_replay_does_not_write_into_recreated_target(self):
+        await self._check_delete_during_replay(recreate=True)
+
+    async def _check_delete_during_replay(self, recreate):
+        rel_path = self.write_run("run_deleted", self._calls(3))
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def pause_between_calls(delay):
+            paused.set()
+            await resume.wait()
+
+        async def post(path, body):
+            return await self.http_client.fetch(
+                self.get_url(path),
+                method="POST",
+                body=json.dumps(body),
+                headers={"Content-Type": "application/json"},
+                raise_error=False,
+            )
+
+        with patch.object(tracking_restore_handler, "asyncio") as pacing:
+            pacing.sleep.side_effect = pause_between_calls
+            replay = asyncio.ensure_future(
+                post("/restore_run", {"path": rel_path, "eid": "removed", "delay": 1})
+            )
+            try:
+                await paused.wait()
+                self.assertIn("w0", self.panes("removed"))
+                deletion = await post("/delete_env", {"eid": "removed"})
+                self.assertEqual(deletion.code, 200)
+                self.assertNotIn("removed", self._app.state)
+                if recreate:
+                    creation = await post(
+                        "/events", content_args("text", "new", win="new", eid="removed")
+                    )
+                    self.assertEqual(creation.code, 200)
+                    saved = await post("/save", {"data": ["removed"]})
+                    self.assertEqual(saved.code, 200)
+            finally:
+                resume.set()
+                response = await replay
+
+        self.assertEqual(response.code, 409, response.body)
+        self.assertIn("deleted during replay", json.loads(response.body)["error"])
+        self.assertNotIn("removed", self._app.server_state.env_delete_watches)
+        if recreate:
+            self.assertEqual(set(self.panes("removed")), {"new"})
+            self.assertEqual(
+                set(self._app.storage.load_env("removed")["jsons"]), {"new"}
+            )
+        else:
+            self.assertNotIn("removed", self._app.state)
+            self.assertNotIn("removed", self._app.storage.list_envs())
 
     def test_no_delay_replays_immediately(self):
         rel_path = self.write_run("run_fast", self._calls(3))
