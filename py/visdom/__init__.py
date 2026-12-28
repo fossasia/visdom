@@ -247,6 +247,8 @@ def _is_finite_real(value):
         return False
     if isinstance(value, numbers.Integral):
         return True
+    if isinstance(value, np.floating):
+        return bool(np.isfinite(value))
     try:
         return math.isfinite(value)
     except OverflowError:
