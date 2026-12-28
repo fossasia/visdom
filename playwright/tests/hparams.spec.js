@@ -129,4 +129,18 @@ test.describe('HParams Pane export', () => {
       ].join('\n')
     );
   });
+
+  test('export buttons stay inside a narrow pane', async ({ page }) => {
+    await page.setViewportSize({ width: 600, height: 700 });
+    await page.reload();
+    await expect(page.locator('.content-hparams')).toBeVisible();
+    const pane = await page.locator('.window-hparams').boundingBox();
+    for (const name of ['CSV', 'JSON', 'Markdown']) {
+      const button = await page
+        .locator('.hparams-export')
+        .getByRole('button', { name, exact: true })
+        .boundingBox();
+      expect(button.x + button.width).toBeLessThanOrEqual(pane.x + pane.width);
+    }
+  });
 });
