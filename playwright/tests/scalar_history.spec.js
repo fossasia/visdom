@@ -70,6 +70,33 @@ test('pages through archived points while the live trace advances', async ({
   expect(await xs(livePlot(page))).toEqual([1000, 1001]);
 });
 
+test('draws separate line segments around an archived gap', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-gap-' + Date.now();
+  const data = trace([1, 2, 3, 4, 5]);
+  data.y[2] = null;
+  const response = await request.post('/events', {
+    data: {
+      eid,
+      win: 'loss',
+      layout: {},
+      opts: { title: 'Loss', archive_history: true, max_points: 2 },
+      data: [data],
+    },
+  });
+  expect(await response.text()).toBe('loss');
+  await page.goto('/env/' + eid);
+  await openButton(page).click();
+  const archive = historyDialog(page).locator('.js-plotly-plot');
+  await expect(archive.locator('.scatterlayer path.js-line')).toHaveCount(2);
+  expect(await archive.evaluate((el) => el.data[0].y)).toEqual(data.y);
+  await page.keyboard.press('Escape');
+  await expect(historyDialog(page)).toHaveCount(0);
+  await expect.poll(() => xs(livePlot(page))).toEqual([4, 5]);
+});
+
 test('retries a failed page and dismisses history with Escape', async ({
   page,
   request,

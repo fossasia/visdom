@@ -13,6 +13,9 @@ import serverPath from '../api/serverPath';
 import { MODAL_STYLE } from '../settings';
 
 const PAGE_SIZE = 1000;
+const isCoordinate = (value) => value === null || Number.isFinite(value);
+const describePoint = ({ x, y }) =>
+  x === null || y === null ? 'gap' : `(${x}, ${y})`;
 
 async function readPage(eid, win, offset, signal) {
   const response = await fetch(serverPath() + 'win_data', {
@@ -29,7 +32,7 @@ async function readPage(eid, win, offset, signal) {
     typeof page.has_more !== 'boolean' ||
     !Array.isArray(page.points) ||
     page.points.length > PAGE_SIZE ||
-    !page.points.every((p) => Number.isFinite(p?.x) && Number.isFinite(p?.y))
+    !page.points.every((p) => isCoordinate(p?.x) && isCoordinate(p?.y))
   ) {
     throw new Error('Invalid history page');
   }
@@ -74,9 +77,9 @@ function HistoryPlot({ points, mode }) {
       role="img"
       aria-label={
         points.length === 1
-          ? `Archived point (${first.x}, ${first.y})`
+          ? `Archived point ${describePoint(first)}`
           : `Archived plot of ${points.length} points ` +
-            `from (${first.x}, ${first.y}) to (${last.x}, ${last.y})`
+            `from ${describePoint(first)} to ${describePoint(last)}`
       }
       style={{ height: '100%', width: '100%' }}
     />
