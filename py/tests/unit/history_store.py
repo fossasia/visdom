@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from visdom.server.history_store import ScalarHistoryStore
+from visdom.server.history_store import ScalarHistoryStore, _PageIndex
 
 pytestmark = pytest.mark.unit
 
@@ -34,6 +34,51 @@ def test_append_read_count_and_pagination(tmp_path):
         {"trace": "train", "x": 2, "y": 0.5},
     ]
     assert store.read("main", "loss", limit=0) == []
+
+
+def test_late_page_seeks_across_batches_without_skipping_filtered_points(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(_PageIndex, "stride", 4)
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "α", range(7), range(7))
+    store.append("main", "loss", "β", range(7, 15), [None] * 8)
+    with patch.object(
+        ScalarHistoryStore, "_decode_record", wraps=store._decode_record
+    ) as decode:
+        page = store.read("main", "loss", offset=13, limit=2)
+        assert decode.call_count == 3
+    assert [p["x"] for p in page] == [13, 14]
+    assert store.read("main", "loss", trace_name="β", offset=6) == page
+    assert store.read("main", "loss", offset=15) == []
+
+
+def test_seek_hints_rebuild_on_reopen_damage_and_replacement(tmp_path, monkeypatch):
+    monkeypatch.setattr(_PageIndex, "stride", 4)
+    store = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "", range(12), range(12))
+    path = Path(store._window_path("main", "loss"))
+    assert store.read("main", "loss", offset=10)[0]["x"] == 10
+
+    # Replace a valid line with a damaged one without changing the file size.
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(path.read_bytes().replace(b'"x":0', b'"x":?', 1))
+    replacement.replace(path)
+    assert store.read("main", "loss", offset=10)[0]["x"] == 11
+    store.append("main", "loss", "", [12], [12])
+    assert store.read("main", "loss", offset=11)[0]["x"] == 12
+    reopened = ScalarHistoryStore(tmp_path)
+    assert reopened.count("main", "loss") == 12
+    with patch.object(
+        ScalarHistoryStore, "_decode_record", wraps=reopened._decode_record
+    ) as decode:
+        assert reopened.read("main", "loss", offset=8, limit=1)[0]["x"] == 9
+        assert decode.call_count == 1
+
+    store.delete_window("main", "loss")
+    store.append("main", "loss", "", [123], [456])
+    assert store.read("main", "loss", offset=8) == []
+    assert store.read("main", "loss")[0]["x"] == 123
 
 
 def test_read_and_count_missing_window_return_empty(tmp_path):
