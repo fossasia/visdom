@@ -677,10 +677,10 @@ class JSONStore(DataStore):
     def load_layouts(self):
         """Read the saved-views layout string; return ``""`` if none is stored.
 
-        A file whose bytes cannot be decoded is treated like a missing one: the
-        server comes up with no saved views instead of failing on a broken
-        layouts file. Other read errors still propagate, so a transient
-        failure cannot lead to the stored views being replaced.
+        A path that is not a regular file, or whose bytes cannot be decoded, is
+        treated like missing saved views so the server still starts. An
+        undecodable file is moved aside to ``layouts.json.corrupt`` first, so
+        the next save cannot overwrite the views it still holds.
         """
         if self.env_path is None:
             return ""
@@ -690,10 +690,20 @@ class JSONStore(DataStore):
                 return fn.read()
         except FileNotFoundError:
             return ""
-        except UnicodeDecodeError as e:
+        except IsADirectoryError:
             logging.warning(
-                f"Could not decode saved layouts in {layout_path}; ignoring them: {e}"
+                f"Saved layouts path {layout_path} is a directory; ignoring it"
             )
+            return ""
+        except UnicodeDecodeError as e:
+            aside = layout_path + ".corrupt"
+            logging.warning(
+                f"Could not decode saved layouts in {layout_path}; moving it to {aside}: {e}"
+            )
+            try:
+                os.replace(layout_path, aside)
+            except OSError as move_error:
+                logging.warning(f"Could not move {layout_path} aside: {move_error}")
             return ""
 
     def _undo_paths(self, eid):

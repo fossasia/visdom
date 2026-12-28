@@ -290,11 +290,24 @@ def test_load_layouts_invalid_utf8_is_ignored(store, env_path, caplog, monkeypat
 
     monkeypatch.setattr(json_store_module, "open", utf8_open, raising=False)
     os.mkdir(os.path.join(env_path, "view"))
-    with open(os.path.join(env_path, "view", "layouts.json"), "wb") as fn:
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    with open(layout_path, "wb") as fn:
         fn.write(b"\xff\xfe not utf-8")
     with caplog.at_level("WARNING", logger="visdom"):
         assert store.load_layouts() == ""
     assert "Could not decode saved layouts" in caplog.text
+    assert not os.path.exists(layout_path)
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == b"\xff\xfe not utf-8"
+
+
+def test_load_layouts_directory_is_ignored(store, env_path, caplog):
+    """A directory where the layouts file belongs is skipped, not fatal."""
+    os.mkdir(os.path.join(env_path, "view"))
+    os.mkdir(os.path.join(env_path, "view", "layouts.json"))
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    assert "is a directory" in caplog.text
 
 
 def test_load_layouts_missing_is_silent(store, caplog):
