@@ -790,6 +790,10 @@ def test_mesh_3d_reads_color_and_opacity_from_opts(capture_send):
             "whole vertex indices",
         ),
         (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 10**400]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
             dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 2**64 - 1]], dtype=np.uint64)),
             "Y indexes a missing vertex",
         ),

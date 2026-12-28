@@ -6217,19 +6217,13 @@ class Visdom(object):
             Y = np.asarray(Y)
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
-            if Y.dtype == object:
-                for value in Y.flat:
-                    if isinstance(value, (bool, np.bool_)):
-                        raise AssertionError("Y must hold whole vertex indices")
-                    try:
-                        if not math.isfinite(value):
-                            raise AssertionError("Y must hold whole vertex indices")
-                    except TypeError:
-                        raise AssertionError("Y must hold whole vertex indices")
             if np.issubdtype(Y.dtype, np.unsignedinteger) and np.any(Y >= len(X)):
                 raise AssertionError("Y indexes a missing vertex")
-            with np.errstate(invalid="ignore"):
-                indices = Y.astype(int)
+            try:
+                with np.errstate(invalid="ignore"):
+                    indices = Y.astype(int)
+            except (TypeError, ValueError, OverflowError):
+                raise AssertionError("Y must hold whole vertex indices")
             if not np.all(indices == Y):
                 raise AssertionError("Y must hold whole vertex indices")
             if not np.all((indices >= 0) & (indices < len(X))):
