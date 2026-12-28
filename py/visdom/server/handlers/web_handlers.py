@@ -161,6 +161,17 @@ class UpdateHandler(BaseHandler):
         return len(rows[0][1]) if rows else 0
 
     @staticmethod
+    def append_has_no_points(trace, axes):
+        """A missing primary axis or entirely missing category rows add no points."""
+        primary = "x" if trace.get("x") is not None else "y"
+        for axis in axes:
+            rows = _coordinate_rows(trace, axis)
+            if rows and (axis == primary or rows[0][0] != axis):
+                if all(_is_missing_value(value) for _, row in rows for value in row):
+                    return True
+        return False
+
+    @staticmethod
     def is_explicit(args, opt):
         """Whether the caller chose ``opt`` rather than getting its default.
 
@@ -845,34 +856,53 @@ class UpdateHandler(BaseHandler):
             # A multicategory axis stores one row per level, not per sample.
             # Reject incompatible levels before changing any of the traces.
             for idx, new_trace in zip(idxs, new_data):
-                if not new_trace.get("x") or all(
-                    _is_missing_value(value) for value in new_trace["x"]
-                ):
-                    continue
                 axes = (
                     ("x", "y", "z")
                     if pdata[idx].get("type") == "scatter3d"
                     else ("x", "y")
                 )
+                for axis in axes:
+                    values = new_trace.get(axis)
+                    if (
+                        isinstance(values, list)
+                        and any(isinstance(value, list) for value in values)
+                        and not all(isinstance(value, list) for value in values)
+                    ):
+                        raise tornado.web.HTTPError(
+                            400,
+                            reason="multicategory coordinates cannot mix rows and values",
+                        )
+                if UpdateHandler.append_has_no_points(new_trace, axes):
+                    continue
                 stored_counts = set()
                 incoming_counts = set()
                 multicategory = False
+                axis_presence_matches = True
                 for axis in axes:
                     stored = _coordinate_rows(pdata[idx], axis)
                     incoming = _coordinate_rows(new_trace, axis)
                     stored_nested = bool(stored and stored[0][0] != axis)
                     incoming_nested = bool(incoming and incoming[0][0] != axis)
                     multicategory |= stored_nested or incoming_nested
+                    axis_presence_matches &= bool(stored) == bool(incoming)
                     stored_counts.update(len(values) for _, values in stored)
                     incoming_counts.update(len(values) for _, values in incoming)
-                    if (stored_nested or incoming_nested) and (
-                        stored_nested != incoming_nested or len(stored) != len(incoming)
+                    initializes_levels = pdata[idx].get(axis) == [] and incoming_nested
+                    if (
+                        not initializes_levels
+                        and (stored_nested or incoming_nested)
+                        and (
+                            stored_nested != incoming_nested
+                            or len(stored) != len(incoming)
+                        )
                     ):
                         raise tornado.web.HTTPError(
                             400, reason="multicategory axis levels must match"
                         )
                 if multicategory and (
-                    len(stored_counts) != 1 or len(incoming_counts) != 1
+                    not axis_presence_matches
+                    or len(stored_counts) != 1
+                    or len(incoming_counts) != 1
                 ):
                     raise tornado.web.HTTPError(
                         400, reason="multicategory coordinate sample counts must match"
@@ -882,7 +912,12 @@ class UpdateHandler(BaseHandler):
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
         for idx, new_trace in zip(idxs, new_data):
-            if all(_is_missing_value(i) for i in new_trace["x"]):
+            axes = ["x", "y"]
+            if pdata[idx]["type"] == "scatter3d":
+                axes.append("z")
+            if append and UpdateHandler.append_has_no_points(new_trace, axes):
+                continue
+            if not append and all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
@@ -890,15 +925,39 @@ class UpdateHandler(BaseHandler):
             previous_points = UpdateHandler.point_count(pdata[idx]) if append else 0
             added_points = UpdateHandler.point_count(new_trace)
             # handle data for plotting
-            axes = ["x", "y"]
-            if pdata[idx]["type"] == "scatter3d":
-                axes.append("z")
             for axis in axes:
                 if not append:
                     pdata[idx][axis] = new_trace[axis]
                     continue
+                if (
+                    len(axes) == 2
+                    and pdata[idx].get(axis) is None
+                    and new_trace.get(axis) is None
+                    and isinstance(pdata[idx].get("y" if axis == "x" else "x"), list)
+                    and isinstance(new_trace.get("y" if axis == "x" else "x"), list)
+                ):
+                    # Both traces use an implicit coordinate for this axis.
+                    continue
                 rows = _coordinate_rows(pdata[idx], axis)
                 incoming_rows = _coordinate_rows(new_trace, axis)
+                if (
+                    pdata[idx].get(axis) == []
+                    and incoming_rows
+                    and incoming_rows[0][0] != axis
+                ):
+                    # The first categorical batch establishes the level rows.
+                    for at, (_, values) in enumerate(incoming_rows):
+                        row = list(values)
+                        pdata[idx][axis].append(row)
+                        if record_ops is not None:
+                            record_ops.append(
+                                {
+                                    "op": "add",
+                                    "path": f"/content/data/{idx}/{axis}/{at}",
+                                    "value": row[:],
+                                }
+                            )
+                    continue
                 if not rows or not incoming_rows:
                     # Preserve the existing behavior for invalid/non-list axes.
                     series = pdata[idx][axis]
