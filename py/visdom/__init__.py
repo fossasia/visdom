@@ -2784,8 +2784,9 @@ class Visdom(object):
         """Read a page from a plot created with `opts.archive_history=True`.
 
         Returns raw JSON with `points`, `offset` and `has_more`, or None offline.
-        Points are ordered by arrival, starting at zero. Advance the offset by
-        the number of points returned to read the next page.
+        Points are ordered by arrival, starting at zero. Missing and nonfinite
+        coordinates are JSON null. Advance the offset by the number of points
+        returned, including gaps, to read the next page.
         """
         if not isstr(win) or not win:
             raise ValueError("win must be a non-empty window id")

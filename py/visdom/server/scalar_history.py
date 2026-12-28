@@ -93,13 +93,18 @@ def _trace(data):
         or not isinstance(y, list)
         or len(x) != len(y)
         or not x
-        or any(
-            type(v) is not int and (type(v) is not float or not math.isfinite(v))
-            for axis in (x, y)
-            for v in axis
-        )
     ):
-        raise HTTPError(400, reason="expected paired finite numeric x and y values")
+        raise HTTPError(400, reason="expected paired numeric x and y values")
+    # The client sends null for gaps. Raw HTTP and recorded calls can also
+    # contain nonfinite floats. Normalize before building the live pane/patch.
+    for axis in (x, y):
+        for index, value in enumerate(axis):
+            if value is None or type(value) is int:
+                continue
+            if type(value) is not float:
+                raise HTTPError(400, reason="expected numeric coordinates or null")
+            if not math.isfinite(value):
+                axis[index] = None
     return trace
 
 
@@ -132,8 +137,9 @@ async def _publish_replot(handler, eid, pane, old):
     handler.write_text(pane["id"])
 
 
-async def write_if_archived(handler, args, eid, *, creating):
+async def write_if_archived(handler, args, eid, *, update_handler=None):
     """Handle an archive write, leaving ordinary plots on the synchronous path."""
+    creating = update_handler is None
     opts = args.get("opts") or {}
     defaults = args.get("opts_create") or {}
     if not isinstance(opts, dict):
@@ -157,7 +163,7 @@ async def write_if_archived(handler, args, eid, *, creating):
         ):
             return False
     if not creating:
-        handler.validate_request(args)
+        update_handler.validate_request(args)
 
     # Serialize concurrent appends to this pane across the disk await. A
     # different pane can progress while this one waits. Weak entries expire
@@ -201,7 +207,7 @@ async def write_if_archived(handler, args, eid, *, creating):
                             400, reason="enable archive_history at creation"
                         )
                     return False
-                args = handler.existing_window_args(args)
+                args = update_handler.existing_window_args(args)
                 opts = args.get("opts") or {}
                 check_max_points(opts)
                 if (
@@ -227,7 +233,7 @@ async def write_if_archived(handler, args, eid, *, creating):
                 trace = _trace(args.get("data"))
                 # Apply to a bounded copy first. A rejected update or failed
                 # disk write must not advance the viewer's pane or its version.
-                pane, patch = handler.update_packet(
+                pane, patch = update_handler.update_packet(
                     copy_json_data(old),
                     args,
                     handler.max_text_lines,
@@ -248,7 +254,7 @@ async def write_if_archived(handler, args, eid, *, creating):
                 await _publish_replot(handler, eid, pane, old)
             else:
                 handler.state[eid]["jsons"][win] = pane
-                handler.publish_update(handler, args, eid, pane, patch)
+                update_handler.publish_update(handler, args, eid, pane, patch)
             return True
 
 

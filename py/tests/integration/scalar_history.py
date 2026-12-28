@@ -311,10 +311,30 @@ class TestScalarHistory(VisdomHTTPTestCase):
                 assert not self.win_exists("loss")
         assert not list(Path(self.env_path).rglob("*.jsonl"))
 
+    def test_gaps_preserve_live_points_and_archive_offsets(self):
+        self.archive(plot_data(x=[0, 1, 2], y=[0, float("nan"), 2]))
+        assert self.get_win_data("loss")["content"]["data"][0]["y"] == [None, 2]
+        batch = plot_data(x=[3, 4, 5, 6], y=[float("inf"), None, float("-inf"), 6])
+        assert self.update("loss", [batch], append=True).code == 200
+        assert self.get_win_data("loss")["content"]["data"][0]["y"] == [None, 6]
+        assert [p["y"] for p in self.page()["points"]] == [
+            0,
+            None,
+            2,
+            None,
+            None,
+            None,
+            6,
+        ]
+        missing_x = plot_data(x=[float("nan")], y=[7])
+        assert self.update("loss", [missing_x], append=True).code == 200
+        assert self.get_win_data("loss")["content"]["data"][0]["x"] == [6, None]
+        assert self.page(7)["points"] == [{"trace": "", "x": None, "y": 7}]
+
     def test_rejected_append_leaves_live_and_archived_data_unchanged(self):
         self.archive(plot_data())
         live, page = self.get_win_data("loss"), self.page()
-        response = self.update("loss", [plot_data(x=[4], y=[None])], append=True)
+        response = self.update("loss", [plot_data(x=[4], y=["bad"])], append=True)
         assert response.code == 400
         with patch.object(
             ScalarHistoryStore, "append", side_effect=OSError("disk full")

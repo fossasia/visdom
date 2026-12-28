@@ -113,8 +113,12 @@ class PostHandler(BaseHandler):
         eid = extract_eid(req)
         await ensure_env_loaded(self, eid)
 
-        if not await scalar_history.write_if_archived(self, req, eid, creating=True):
-            register_window(self, window(req), eid)
+        await self.dispatch(self, req, eid)
+
+    @staticmethod
+    async def dispatch(handler, args, eid):
+        if not await scalar_history.write_if_archived(handler, args, eid):
+            register_window(handler, window(args), eid)
 
 
 class ExistsHandler(BaseHandler):
@@ -848,7 +852,10 @@ class UpdateHandler(BaseHandler):
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
         for idx, new_trace in zip(idxs, new_data):
-            if all(_is_missing_value(i) for i in new_trace["x"]):
+            # Archived gaps occupy a position in both the file and the live tail.
+            if not p.get("archive_history") and all(
+                _is_missing_value(i) for i in new_trace["x"]
+            ):
                 continue
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
@@ -1168,8 +1175,14 @@ class UpdateHandler(BaseHandler):
         )
         eid = extract_eid(args)
         await ensure_env_loaded(self, eid)
-        if not await scalar_history.write_if_archived(self, args, eid, creating=False):
-            self.wrap_func(self, args)
+        await self.dispatch(self, args, eid)
+
+    @staticmethod
+    async def dispatch(handler, args, eid):
+        if not await scalar_history.write_if_archived(
+            handler, args, eid, update_handler=UpdateHandler
+        ):
+            UpdateHandler.wrap_func(handler, args)
 
 
 class CloseHandler(BaseHandler):

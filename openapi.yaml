@@ -1771,9 +1771,9 @@ components:
               trace:
                 type: string
               x:
-                type: number
+                type: [number, "null"]
               y:
-                type: number
+                type: [number, "null"]
         offset:
           type: integer
           minimum: 0
@@ -2217,8 +2217,9 @@ components:
           type: boolean
           default: false
           description: >
-            Archive all initial and appended finite x/y points of one 2D
-            scatter or scattergl trace. Requires max_points at creation.
+            Archive all initial and appended x/y points of one 2D scatter or
+            scattergl trace. Missing and nonfinite coordinates are stored as
+            null and retain their position. Requires max_points at creation.
             Cannot be combined with store_history.
         store_history:
           type: boolean

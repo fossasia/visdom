@@ -1724,10 +1724,14 @@ creating a line or scatter plot. The live plot and saved window retain the
 latest `max_points` samples. The server keeps all initial and appended
 coordinates in a separate file on disk, so disk usage grows with the run.
 
-Use one 2D trace with finite numeric coordinates. Append to the same trace
-without changing its name. Replotting an archived window saves the
-replacement before removing the previous archive. Closing a pane preserves
-its archive for undo. Deleting the environment removes its remaining archives.
+Use one 2D trace with numeric coordinates. Missing values, NaN and infinities
+appear as gaps. Each gap keeps its position in the live plot and the archive,
+where the missing coordinate is JSON `null`. Restoring a recorded run rebuilds
+the archive in the target environment. Workspace usage includes archive files.
+
+Append to the same trace without changing its name. Replotting an archived
+window saves the replacement before removing the previous archive. Closing a
+pane preserves its archive for undo. Deleting an environment removes its archives.
 Forks, uploads and `set_window_data` copy only the live points.
 The `store_history` slider for whole frames cannot be combined with this
 option.
