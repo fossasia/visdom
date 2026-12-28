@@ -30,10 +30,16 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from stat import S_ISREG
 
 from visdom.data_model.json_store import HASHED_ENV_RE, JSONStore
 from visdom.server.server_state import ServerState
-from visdom.utils.server_utils import AccessTrackingDict, LazyEnvData, escape_eid
+from visdom.utils.server_utils import (
+    AccessTrackingDict,
+    LazyEnvData,
+    env_is_valid,
+    escape_eid,
+)
 from visdom.utils.shared_utils import ensure_dir_exists
 
 # How long a disk scan is reused before the directories are walked again.
@@ -71,14 +77,12 @@ def build_state(storage, eager=False, ensure_main=True):
             {"main": {"jsons": {}, "reload": {}}} if ensure_main else {}
         )
     for eid in storage.list_envs():
-        if eager:
-            env_data = storage.load_env(eid)
-            if not isinstance(env_data, dict):
-                env_data = {}
+        env_data = storage.load_env(eid) if eager else None
+        if env_is_valid(env_data):
             state[eid] = dict(env_data)
-            state[eid].setdefault("jsons", {})
-            state[eid].setdefault("reload", {})
         else:
+            # A malformed env stays lazy, so it is reported rather than
+            # served empty and written over.
             state[eid] = LazyEnvData(storage, eid)
     if ensure_main and "main" not in state:
         state["main"] = {"jsons": {}, "reload": {}}
@@ -296,20 +300,23 @@ class WorkspaceEnvManager:
             entries = []
 
         for entry in entries:
-            if not entry.is_dir():
+            if not entry.is_dir(follow_symlinks=False):
                 continue
             total = 0
             newest = 0.0
-            try:
-                for item in os.scandir(entry.path):
+            # Scalar archives live below history/<environment>/. Count actual
+            # files, including their last write, without following links out.
+            for directory, _, files in os.walk(entry.path):
+                for name in files:
                     try:
-                        stat = item.stat()
+                        stat = os.stat(
+                            os.path.join(directory, name), follow_symlinks=False
+                        )
                     except OSError:
                         continue
-                    total += stat.st_size
-                    newest = max(newest, stat.st_mtime)
-            except OSError:
-                continue
+                    if S_ISREG(stat.st_mode):
+                        total += stat.st_size
+                        newest = max(newest, stat.st_mtime)
             found[entry.name] = {"bytes": total, "last_active_at": newest or None}
 
         with self._disk_lock:
