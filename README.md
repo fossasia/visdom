@@ -101,6 +101,15 @@ can affect how environments appear hierarchically in the UI.
 
 From the main page it is possible to toggle between different environments using the environment selector. Selecting a new environment will query the server for the plots that exist in that environment. The environment selector allows for searching and filtering for the new environment.
 
+#### Downloading an Environment
+
+Select one environment and click **Download Environment JSON** to back up its
+panes and layout, even in read-only mode. The authenticated endpoint
+`GET /download_env?eid=main` returns the same JSON file for `main`. Use the
+exact environment ID from the selector; unknown IDs return 404. Upload the
+file on a writable server with `/upload_env` to restore it under a new ID
+without overwriting the original.
+
 #### Comparing Environments
 
 From the main page it is possible to compare different environments using the environment selector. Selecting multiple environments in the check box will query the server for the plots with the same titles in all environments and plot them in a single plot. An additional compare legend pane is created with a number corresponding to each selected environment. Individual plots are updated with legends corresponding to "x_name" where `x` is a number corresponding with the compare legend pane and `name` is the original name in the legend.
