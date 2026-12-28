@@ -1493,11 +1493,16 @@ def _normalize_title_strings(layout):
     list of dicts such as layout['annotations'] -- so handing it a trace makes
     one call per plotted coordinate, and a list of numbers can hold no title to
     find. Normalize whatever a caller merges into a trace, not the trace.
+
+    ``meta`` and ``customdata`` contain arbitrary user data, so their keys are
+    not Plotly attributes and must not be normalized.
     """
     if isinstance(layout, dict):
         fixed = {}
         for key, value in layout.items():
-            if key == "title" and isinstance(value, str):
+            if key in ("meta", "customdata"):
+                fixed[key] = value
+            elif key == "title" and isinstance(value, str):
                 fixed[key] = {"text": value}
             else:
                 fixed[key] = _normalize_title_strings(value)
@@ -2315,8 +2320,10 @@ class Visdom(object):
         if not from_log:
             self._log(msg, endpoint)
 
-        if self._on_send is not None:
-            self._on_send(msg, endpoint)
+        # A tracked plot in another thread can restore the hook during a send.
+        on_send = self._on_send
+        if on_send is not None:
+            on_send(msg, endpoint)
 
         if self.offline:
             # If offline, don't even try to post
@@ -4449,7 +4456,9 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
-                    X = np.column_stack((X, Y))
+                    masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+                    column_stack = np.ma.column_stack if masked else np.column_stack
+                    X = column_stack((X, Y))
                     Y = None
 
         assert X.ndim == 2, "X should have two dims"
@@ -6126,15 +6135,21 @@ class Visdom(object):
     def pie(self, X, win=None, env=None, opts=None):
         """
         This function draws a pie chart based on the `N` tensor `X`.
+        Unmasked slice values must be finite and non-negative.
+        Masked entries are sent as JSON null values, regardless of the values they mask.
 
         The following `opts` are supported:
 
         - `opts.legend`: `list` containing legend names, one per slice
         """
 
-        X = np.atleast_1d(np.squeeze(X))
+        X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
-        assert np.all(np.greater_equal(X, 0)), "X cannot contain negative values"
+        unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if not np.all(np.greater_equal(unmasked, 0)):
+            raise AssertionError("X cannot contain negative values")
+        if np.any(unmasked == np.inf):
+            raise AssertionError("X must contain finite values")
 
         opts = {} if opts is None else opts
         _title2str(opts)
@@ -6836,7 +6851,9 @@ class Visdom(object):
 
         # Strip matrix semantics so each column yields a flat sample list.
         X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
-        if X.ndim > 2:
+        if X.size == 1:
+            X = X.reshape(1)
+        elif X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
