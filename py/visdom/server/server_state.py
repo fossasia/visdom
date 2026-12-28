@@ -252,6 +252,9 @@ class ServerState:
     def save_layouts(self, layouts=None):
         """Persist the layout blob, defaulting to the one held in memory.
 
+        Returns what the store wrote, or ``None`` if it did not say, and lets
+        :class:`~visdom.data_model.base.LayoutSaveError` propagate.
+
         A caller writing from the storage worker passes the snapshot it took on
         the loop, so the write records the layouts as they were when it was
         scheduled rather than whatever a later edit has since installed.
@@ -263,7 +266,7 @@ class ServerState:
                 RuntimeWarning,
             )
             return
-        self.storage.save_layouts(self._layouts if layouts is None else layouts)
+        return self.storage.save_layouts(self._layouts if layouts is None else layouts)
 
     def _load_layouts(self):
         if self.env_path is None:

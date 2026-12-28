@@ -481,6 +481,38 @@ def test_save_layouts_without_data_is_a_noop(env):
     assert env.layouts == before
 
 
+def test_a_failed_layout_save_is_reported_and_not_published(env, monkeypatch):
+    sub, other = open_sub(env), open_sub(env)
+    send(sub, cmd="save_layouts", data='{"main": {"kept": {}}}')
+    before = env.layouts
+    seen_sub, seen_other = len(sent(sub)), len(sent(other))
+
+    def fail(*args):
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.storage, "_atomic_write", fail)
+        send(sub, cmd="save_layouts", data='{"main": {"lost": {}}}')
+
+    assert env.layouts == before
+    assert env.storage.load_layouts() == before
+    assert [m["command"] for m in sent(sub)[seen_sub:]] == ["notification"]
+    assert last(sub, "notification")["data"]["type"] == "error"
+    assert sent(other)[seen_other:] == []
+
+    send(sub, cmd="save_layouts", data='{"main": {"later": {}}}')
+    assert env.storage.load_layouts() == '{"main": {"later": {}}}'
+    assert last(other, "layout_update")["data"] == env.layouts
+
+
+def test_save_layouts_refuses_a_payload_that_is_not_a_string(env):
+    sub = open_sub(env)
+    before = env.layouts
+    send(sub, cmd="save_layouts", data={"main": {}})
+    assert env.layouts == before
+    assert last(sub, "notification")["data"]["type"] == "error"
+
+
 # -- layout_item_update ------------------------------------------------------
 
 

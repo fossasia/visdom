@@ -23,7 +23,12 @@ import pytest
 
 from visdom.data_model import JSONStore, DataStore
 from visdom.data_model import base as data_model_base
-from visdom.data_model.base import EnvSaveError, read_json_file, UNREADABLE_JSON
+from visdom.data_model.base import (
+    EnvSaveError,
+    read_json_file,
+    UNREADABLE_JSON,
+    LayoutSaveError,
+)
 from visdom.data_model import json_store as json_store_module
 from visdom.utils.server_utils import LazyEnvData, extract_eid
 
@@ -243,34 +248,6 @@ def test_save_layouts_writes_expected_file(store, env_path):
     with open(expected) as fn:
         assert fn.read() == "[]"
 
-
-def test_load_layouts_invalid_encoding_returns_empty(store, monkeypatch):
-    """Unreadable layouts do not crash or overwrite the existing file."""
-    store.save_layouts("[]")
-    layout_path = store._layout_path()
-
-    with open(layout_path, "wb") as fn:
-        fn.write(b"\xff[]")
-
-    real_open = open
-
-    def strict_open(path, mode="r", *args, **kwargs):
-        if os.fspath(path) == layout_path and "b" not in mode:
-            raise UnicodeDecodeError(
-                "utf-8", b"\xff", 0, 1, "invalid start byte"
-            )
-        return real_open(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(
-        json_store_module, "open", strict_open, raising=False
-    )
-
-    assert store.load_layouts() == ""
-
-    store.save_layouts('[{"id": "new-layout"}]')
-
-    with open(layout_path, "rb") as fn:
-        assert fn.read() == b"\xff[]"
 
 def test_load_layouts_missing_returns_empty(store):
     """load_layouts returns '' when no layout file has been written."""
@@ -1385,3 +1362,191 @@ def test_a_forked_store_starts_cold(store):
     assert fork.env_path == store.env_path
     assert fork._meta_cache == {}
     assert fork.load_experiment("run") == _experiment_env()["experiment"]
+
+
+BAD_BYTES = b"\xff\xfe not utf-8"
+OLD_VIEWS = '{"main": {"old": {}}}'
+NEW_VIEWS = '{"main": {"new": {}}}'
+
+
+@pytest.fixture
+def utf8_default(monkeypatch):
+    """Make ``open`` default to UTF-8 in the store on every platform."""
+
+    def utf8_open(path, mode="r"):
+        return open(path, mode, encoding="utf-8")
+
+    monkeypatch.setattr(json_store_module, "open", utf8_open, raising=False)
+
+
+def put_layouts(store, payload):
+    path = store._layout_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fn:
+        fn.write(payload)
+    return path
+
+
+def read_bytes(path):
+    with open(path, "rb") as fn:
+        return fn.read()
+
+
+def backups(store):
+    view = os.path.dirname(store._layout_path())
+    return [
+        os.path.join(view, name) for name in os.listdir(view) if ".corrupt-" in name
+    ]
+
+
+def fail(*args, **kwargs):
+    raise PermissionError("denied")
+
+
+def test_invalid_utf8_layouts_are_preserved_and_saving_recovers(store, utf8_default):
+    path = put_layouts(store, BAD_BYTES)
+    assert store.load_layouts() == ""
+    assert [read_bytes(p) for p in backups(store)] == [BAD_BYTES]
+    store.save_layouts(NEW_VIEWS)
+    assert read_bytes(path) == NEW_VIEWS.encode()
+
+
+def test_a_second_corruption_keeps_the_first_backup(store, utf8_default):
+    for payload in (b"\xff first", b"\xff second"):
+        put_layouts(store, payload)
+        store.load_layouts()
+    assert sorted(map(read_bytes, backups(store))) == [b"\xff first", b"\xff second"]
+
+
+def test_failed_move_keeps_the_file_until_it_succeeds(store, utf8_default, monkeypatch):
+    path = put_layouts(store, BAD_BYTES)
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store_module.os, "replace", fail)
+        assert store.load_layouts() == ""
+        with pytest.raises(LayoutSaveError):
+            store.save_layouts(NEW_VIEWS)
+    assert read_bytes(path) == BAD_BYTES
+    assert backups(store) == []
+    store.save_layouts(NEW_VIEWS)
+    assert [read_bytes(p) for p in backups(store)] == [BAD_BYTES]
+
+
+def test_transient_read_failure_does_not_lose_stored_views(store, monkeypatch):
+    path = put_layouts(store, OLD_VIEWS.encode())
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store_module, "open", fail, raising=False)
+        assert store.load_layouts() == ""
+        with pytest.raises(LayoutSaveError):
+            store.save_layouts(NEW_VIEWS)
+    assert read_bytes(path) == OLD_VIEWS.encode()
+    saved = store.save_layouts(NEW_VIEWS)
+    assert json.loads(saved) == {"main": {"old": {}, "new": {}}}
+    assert store.load_layouts() == saved
+
+
+def test_a_failed_write_after_recovery_still_merges_next_time(store, monkeypatch):
+    put_layouts(store, OLD_VIEWS.encode())
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store_module, "open", fail, raising=False)
+        store.load_layouts()
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store_module.os, "replace", fail)
+        with pytest.raises(LayoutSaveError):
+            store.save_layouts(NEW_VIEWS)
+    assert "old" in store.save_layouts(NEW_VIEWS)
+
+
+LIST_VIEWS = '[["view A", {"win_0": [0, 0, 3, 3]}]]'
+
+
+def load_while_unreadable(store, monkeypatch, payload):
+    """Load ``payload`` through a failing ``open``, then let reads work again."""
+    path = put_layouts(store, payload)
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store_module, "open", fail, raising=False)
+        assert store.load_layouts() == ""
+    return path
+
+
+def test_merge_keeps_every_view_in_the_client_format(store, monkeypatch):
+    old = {
+        "main": {"a": {"win_0": [0, 3, 3]}, "b": {"win_1": [1, 2, 2]}},
+        "other": {"c": {}},
+    }
+    new = {"main": {"current": {}, "b": {"win_1": [0, 5, 5]}}, "new": {"d": {}}}
+    load_while_unreadable(store, monkeypatch, json.dumps(old).encode())
+    assert json.loads(store.save_layouts(json.dumps(new))) == {
+        "main": {"a": {"win_0": [0, 3, 3]}, "b": {"win_1": [0, 5, 5]}, "current": {}},
+        "other": {"c": {}},
+        "new": {"d": {}},
+    }
+
+
+@pytest.mark.parametrize(
+    "stored, incoming",
+    [
+        (LIST_VIEWS, NEW_VIEWS),
+        (OLD_VIEWS, LIST_VIEWS),
+        ('{"main": 5}', NEW_VIEWS),
+        (OLD_VIEWS, '{"main": {"a": 5}}'),
+    ],
+)
+def test_unmergeable_layouts_are_refused_and_left_in_place(
+    store, monkeypatch, stored, incoming
+):
+    path = load_while_unreadable(store, monkeypatch, stored.encode())
+    with pytest.raises(LayoutSaveError):
+        store.save_layouts(incoming)
+    assert read_bytes(path) == stored.encode()
+    assert backups(store) == []
+
+
+def test_list_layouts_load_unchanged_after_a_restart(store):
+    put_layouts(store, LIST_VIEWS.encode())
+    assert store.load_layouts() == LIST_VIEWS
+
+
+@pytest.mark.parametrize("incoming", ["", "not json", '{"main":', "5", "null"])
+@pytest.mark.parametrize("stored", [OLD_VIEWS.encode(), BAD_BYTES])
+def test_malformed_incoming_layouts_touch_nothing(store, monkeypatch, stored, incoming):
+    path = load_while_unreadable(store, monkeypatch, stored)
+    with pytest.raises(LayoutSaveError):
+        store.save_layouts(incoming)
+    assert read_bytes(path) == stored
+    assert backups(store) == []
+
+
+@pytest.mark.parametrize("payload", [b"not json", b'{"main":'])
+def test_malformed_stored_layouts_are_preserved(store, payload):
+    put_layouts(store, payload)
+    assert store.load_layouts() == ""
+    assert [read_bytes(p) for p in backups(store)] == [payload]
+    assert store.save_layouts(NEW_VIEWS) == NEW_VIEWS
+
+
+def test_invalid_utf8_is_caught_even_when_cp1252_decodes_it(store, cp1252_default):
+    put_layouts(store, b"\xff[]")
+    assert store.load_layouts() == ""
+    assert [read_bytes(p) for p in backups(store)] == [b"\xff[]"]
+
+
+def test_failed_write_raises_and_keeps_the_old_file(store, monkeypatch):
+    store.save_layouts(OLD_VIEWS)
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store_module.os, "replace", fail)
+        with pytest.raises(LayoutSaveError):
+            store.save_layouts(NEW_VIEWS)
+    assert store.load_layouts() == OLD_VIEWS
+
+
+def test_save_layouts_without_persistence_returns_none():
+    assert JSONStore(None).save_layouts(NEW_VIEWS) is None
+
+
+@pytest.mark.parametrize("incoming", [None, {}, [], b"{}", 5])
+def test_non_string_layouts_are_refused_and_touch_nothing(store, incoming):
+    path = put_layouts(store, OLD_VIEWS.encode())
+    with pytest.raises(LayoutSaveError):
+        store.save_layouts(incoming)
+    assert read_bytes(path) == OLD_VIEWS.encode()
+    assert backups(store) == []

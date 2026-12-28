@@ -24,6 +24,7 @@ from enum import Enum
 import tornado.ioloop
 import tornado.escape
 import tornado.web
+from visdom.data_model.base import LayoutSaveError
 from visdom.server.handlers.base_handlers import (
     BaseWebSocketHandler,
     BaseHandler,
@@ -160,6 +161,32 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         )
         for sub in target_subs:
             sub.write_message(message)
+
+    async def _save_layouts(self, layouts):
+        """Persist ``layouts``, then publish them; tell the sender if that fails.
+
+        Memory and subscribers change only after the write succeeds. The
+        sender's own view is left alone, so saving again sends it again.
+        """
+        saved = None
+        error = "the layouts were not sent as a string"
+        if isinstance(layouts, str):
+            try:
+                saved = await save_layouts_off_loop(self, layouts)
+                error = None
+            except LayoutSaveError as exc:
+                error = exc
+        if error is not None:
+            logging.error(f"save_layouts: {error}")
+            notify(
+                self,
+                "Views were not saved. Check the server log, then save again.",
+                type="error",
+                target_subs=[self],
+            )
+            return
+        self.server_state.set_layouts(layouts if saved is None else saved)
+        self.broadcast_layouts()
 
     async def on_message(self, message):
         """Dispatch one socket command, keeping its disk work off the loop.
@@ -323,9 +350,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
         elif cmd == "save_layouts":
             if "data" in msg:
-                self.server_state.set_layouts(msg.get("data"))
-                await save_layouts_off_loop(self)
-                self.broadcast_layouts()
+                await self._save_layouts(msg["data"])
 
         elif cmd == "forward_to_vis":
             packet = msg.get("data")

@@ -14,11 +14,13 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 
 from visdom.data_model.base import (
     DataStore,
     EnvSaveError,
+    LayoutSaveError,
     read_json_file,
     UNREADABLE_JSON,
 )
@@ -129,6 +131,19 @@ def meta_weight(record):
     return total
 
 
+def _is_view_map(layouts):
+    """Whether ``layouts`` is ``{env: {view name: {window: position}}}``.
+
+    This is what the client sends (``sendLayoutsSave`` in ``ApiProvider.js``),
+    and the only shape whose entries can be matched up and merged.
+    """
+    return isinstance(layouts, dict) and all(
+        isinstance(views, dict)
+        and all(isinstance(view, dict) for view in views.values())
+        for views in layouts.values()
+    )
+
+
 class JSONStore(DataStore):
     """DataStore backed by one ``<eid>.json`` file per environment.
 
@@ -146,7 +161,8 @@ class JSONStore(DataStore):
         test can set a budget small enough to evict in a handful of reads.
         """
         self.env_path = env_path
-        self._layouts_read_failed = False
+        # True while a stored layout file exists that the server never loaded.
+        self._layouts_unread = False
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
         # entry to the end, and eviction takes from the front. See
@@ -660,47 +676,127 @@ class JSONStore(DataStore):
         return os.path.join(self.env_path, "view", LAYOUT_FILE)
 
     def save_layouts(self, layouts):
-        """Write saved layouts unless an existing layout file is unreadable."""
+        """Write the saved-views layout string and return what was written.
+
+        Returns ``None`` when persistence is off. The string names every
+        environment, so it can hold characters the system encoding cannot.
+        They are written as JSON escapes, as ``json.dumps`` does for the
+        environments, which any encoding can store. The write is atomic (see
+        :meth:`_atomic_write`), so a failed save keeps the views on disk.
+
+        If the stored views could not be loaded earlier, ``layouts`` cannot
+        contain them, so they are read again and merged in before writing.
+        Raises :class:`LayoutSaveError`, leaving the stored views in place, if
+        ``layouts`` is not a string holding a JSON list or object, if the stored views cannot be
+        read or merged, or if the write fails.
+        """
         if self.env_path is None:
-            return
-
-        if self._layouts_read_failed:
-            logging.warning(
-                "Skipping saved-layout write because the existing layout file "
-                "could not be read: %s",
-                self._layout_path(),
-            )
-            return
-
+            return None
         layout_path = self._layout_path()
-        ensure_dir_exists(os.path.dirname(layout_path))
-        escaped = NON_ASCII_RE.sub(
-            lambda char: json.dumps(char[0])[1:-1], layouts
-        )
-        self._atomic_write(layout_path, escaped)
-
+        # Checked before anything on disk is read, moved or replaced.
+        if not isinstance(layouts, str):
+            raise LayoutSaveError(
+                f"Layouts must be a string, not {type(layouts).__name__}"
+            )
+        try:
+            new = json.loads(layouts)
+        except (ValueError, RecursionError) as error:
+            raise LayoutSaveError(f"Layouts are not valid JSON: {error}") from error
+        if not isinstance(new, (dict, list)):
+            raise LayoutSaveError("Layouts must be a JSON object or list")
+        try:
+            if self._layouts_unread:
+                layouts = self._merge_unread_layouts(layouts)
+            ensure_dir_exists(os.path.dirname(layout_path))
+            escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
+            self._atomic_write(layout_path, escaped)
+        except OSError as error:
+            raise LayoutSaveError(
+                f"Could not save layouts to {layout_path}: {error}"
+            ) from error
+        self._layouts_unread = False
+        return layouts
 
     def load_layouts(self):
-        """Read saved layouts, returning an empty string if unavailable."""
+        """Read the saved-views layout string; return ``""`` if unavailable.
+
+        An undecodable or non-JSON file is moved aside so the server can start
+        without losing its bytes. If the file cannot be read or moved, it is left in
+        place and the next :meth:`save_layouts` tries again.
+        """
         if self.env_path is None:
             return ""
+        self._layouts_unread = False
+        try:
+            return self._read_layouts()
+        except OSError as error:
+            self._layouts_unread = True
+            logging.warning(f"Could not load saved layouts: {error}")
+            return ""
 
-        layout_path = self._layout_path()
-        self._layouts_read_failed = False
+    def _read_layouts(self):
+        """Return the stored string, or ``""`` if there is nothing to keep.
 
-        if os.path.isfile(layout_path):
-            try:
-                with open(layout_path, "r") as fn:
-                    return fn.read()
-            except (OSError, UnicodeError) as error:
-                self._layouts_read_failed = True
-                logging.warning(
-                    "Could not read saved layouts from %s: %s",
-                    layout_path,
-                    error,
-                )
+        The system encoding is used, as older versions wrote these files with
+        it. Some such encodings (cp1252) decode almost any byte, so a file
+        must also parse as JSON to be accepted.
 
+        Raises :class:`OSError` if a stored file is still in place but could
+        not be read or moved aside.
+        """
+        try:
+            with open(self._layout_path(), "r") as fn:
+                stored = fn.read()
+            if stored.strip():
+                json.loads(stored)
+                return stored
+        except FileNotFoundError:
+            pass
+        except (ValueError, RecursionError) as error:
+            # ``UnicodeDecodeError`` is a ValueError too.
+            self._move_layouts_aside(error)
         return ""
+
+    def _move_layouts_aside(self, reason):
+        """Rename the layout file to a new, unused ``.corrupt-*`` name."""
+        layout_path = self._layout_path()
+        # mkstemp reserves a unique name, so the rename below can only replace
+        # our own empty placeholder, never an earlier backup.
+        fd, backup = tempfile.mkstemp(
+            prefix=LAYOUT_FILE + ".corrupt-", dir=os.path.dirname(layout_path)
+        )
+        os.close(fd)
+        try:
+            os.replace(layout_path, backup)
+        except OSError:
+            os.remove(backup)
+            raise
+        logging.warning(
+            f"Unreadable saved layouts moved from {layout_path} to {backup}: {reason}"
+        )
+
+    def _merge_unread_layouts(self, layouts):
+        """Add the stored views that ``layouts`` could not have known about.
+
+        Views are matched by environment and name, and one in ``layouts``
+        replaces a stored view of the same name, as saving over it would. If
+        either side is not a view map, nothing is guessed: the save is refused
+        and the stored file stays where it is.
+        """
+        stored = self._read_layouts()
+        if not stored:
+            return layouts
+        old, new = json.loads(stored), json.loads(layouts)
+        if not old:
+            return layouts
+        if not (_is_view_map(old) and _is_view_map(new)):
+            raise LayoutSaveError(
+                "Cannot merge these layouts with the stored ones; "
+                "copy view/layouts.json somewhere safe and restart the server"
+            )
+        for eid, views in new.items():
+            old[eid] = {**old.get(eid, {}), **views}
+        return json.dumps(old, ensure_ascii=False)
 
     def _undo_paths(self, eid):
         """Return ``(undo_dir, plain_path, hashed_path)`` for ``eid``'s undo file.

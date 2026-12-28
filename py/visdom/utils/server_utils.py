@@ -721,15 +721,14 @@ def count_deleted_off_loop(handler, eid):
     return run_on_storage_executor(handler, count_deleted, handler.storage, eid)
 
 
-def save_layouts_off_loop(handler):
-    """Persist the app's layouts off the loop, snapshotting them first.
+def save_layouts_off_loop(handler, layouts):
+    """Persist ``layouts`` off the loop.
 
-    The blob is read here, on the loop, and travels to the worker as an
-    argument: a later edit then cannot overtake this write and leave the two
-    saves landing in the order the disk happened to finish them.
+    The blob travels to the worker as an argument, and the single worker writes
+    in the order saves were submitted. The caller installs it in memory only
+    once the write has succeeded.
     """
-    state = handler.server_state
-    return run_on_storage_executor(handler, state.save_layouts, state.get_layouts())
+    return run_on_storage_executor(handler, handler.server_state.save_layouts, layouts)
 
 
 def _log_storage_failure(future):
@@ -1369,9 +1368,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     # Every base trace was validated above, so the rename
                     # cannot stop half way and leave the pane part renamed.
                     for dataIdx, data in enumerate(destWidJson["content"]["data"]):
-                        destWidJson["content"]["data"][dataIdx][
-                            "name"
-                        ] = "{}_{}".format(eidNums[eid], data["name"])
+                        destWidJson["content"]["data"][dataIdx]["name"] = (
+                            "{}_{}".format(eidNums[eid], data["name"])
+                        )
                 else:
                     # has_compare will be set to True only if the window title is
                     # shared by at least 2 envs.
@@ -1441,9 +1440,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         border: 1px solid black;
     }}
     </style>
-    <table> {} </table>""".format(
-        " ".join(tableRows)
-    )
+    <table> {} </table>""".format(" ".join(tableRows))
 
     res["jsons"]["window_compare_legend"] = {
         "command": "window",

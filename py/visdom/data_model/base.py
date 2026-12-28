@@ -47,6 +47,10 @@ class EnvSaveError(OSError):
         )
 
 
+class LayoutSaveError(OSError):
+    """Saved layouts did not reach storage; what was stored before is intact."""
+
+
 class DataStore(ABC):
     """Interface for persisting Visdom environments.
 
@@ -99,7 +103,11 @@ class DataStore(ABC):
 
     @abstractmethod
     def save_layouts(self, layouts):
-        """Persist the saved-views layout blob (an opaque serialized string)."""
+        """Persist the saved-views layout blob (a serialized string).
+
+        May return the blob actually stored, when that differs from ``layouts``.
+        Raises :class:`LayoutSaveError` if nothing could be stored.
+        """
         raise NotImplementedError
 
     @abstractmethod
