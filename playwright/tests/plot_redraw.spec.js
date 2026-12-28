@@ -251,6 +251,50 @@ test('a 2D mesh keeps its opacity and offers no smoothing', async ({
   await expect(page.locator('button[title="smooth lines"]')).toHaveCount(0);
 });
 
+test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
+  const eid = 'smooth-gaps-' + Date.now();
+  const x = [...Array(12).keys()];
+  // smoothing a flat or a straight line gives the same line back
+  const lines = {
+    noX: x.map((v) => (v === 5 ? null : 100)),
+    middle: x.map((v) => (v === 5 ? null : 100)),
+    start: x.map((v) => (v < 3 ? null : 100 + v)),
+    end: x.map((v) => (v > 7 ? null : 100 + v)),
+    tooShort: x.map((v) => (v > 4 ? null : 100 + v * v)),
+  };
+  const noisy = x.map((v) => (v === 5 ? null : 100 + 4 * (v % 2)));
+  const data = Object.entries({ ...lines, noisy }).map(([name, y]) => {
+    return { type: 'scatter', mode: 'lines', name, x, y };
+  });
+  // a point without an x is not drawn, so its y must not count either
+  data[0].x = x.map((v) => (v === 5 ? null : v));
+  data[0].y = x.map((v) => (v === 5 ? 999 : 100));
+  const response = await request.post('/events', {
+    data: { eid, win: 'loss', layout: {}, data },
+  });
+  expect(response.ok()).toBeTruthy();
+  await page.goto('/env/' + eid);
+  await waitForPlotRender(page);
+  await openSmoothing(page, '5');
+
+  // calcdata holds the points Plotly has drawn, a gap has no y there
+  const drawn = await page
+    .locator(plotSelector)
+    .evaluate((graph) =>
+      graph.calcdata
+        .filter(([{ trace }]) => trace.name && trace.showlegend === false)
+        .map((points) => [
+          points[0].trace.name,
+          points.map(({ y }) => (y === undefined ? null : +y.toFixed(6))),
+        ])
+    );
+  const { noisy: smoothed, ...unchanged } = Object.fromEntries(drawn);
+  expect(unchanged).toEqual(lines);
+  expect(smoothed).not.toEqual(noisy);
+  expect(smoothed.indexOf(null)).toBe(5);
+  expect(smoothed.lastIndexOf(null)).toBe(5);
+});
+
 test('closing a 3D pane waits for its redraw and purges only that plot', async ({
   page,
   request,

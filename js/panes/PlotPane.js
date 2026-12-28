@@ -51,6 +51,16 @@ const isLinePlot = (trace) =>
   trace['mode'] == 'lines' &&
   trace['meta'] !== 'mesh';
 
+// Indices of the points Plotly draws; a missing value is a gap in the line.
+const drawnPoints = ({ x, y }) => {
+  const drawn = [];
+  if (!x || !y) return drawn;
+  for (let i = 0; i < y.length; i++) {
+    if (x[i] !== null && Number.isFinite(parseFloat(y[i]))) drawn.push(i);
+  }
+  return drawn;
+};
+
 const AXIS_ATTR = { x: 'xaxis', y: 'yaxis' };
 
 // Match Plotly ISO date strings (requiring at least YYYY-MM) so bare numbers
@@ -490,11 +500,14 @@ var PlotPane = (props) => {
         var smooth_d = smoothingCopy(d);
         var windowSize = 2 * smoothvalue + 1;
 
+        // the filter reads a gap (null) as 0, so only give it drawn points
+        const drawn = drawnPoints(d);
+
         // remove legend of smoothed plot
         smooth_d.showlegend = false;
 
         // turn off smoothing for smoothvalue of 3 or too small arrays
-        if (windowSize < 5 || !smooth_d.x || smooth_d.x.length <= 5) {
+        if (windowSize < 5 || drawn.length <= 5) {
           d.opacity = 1.0;
 
           return smooth_d;
@@ -504,11 +517,20 @@ var PlotPane = (props) => {
         windowSize = Math.max(windowSize, 5);
 
         // window size needs to be odd
-        if (smooth_d.x.length % 2 == 0)
-          windowSize = Math.min(windowSize, smooth_d.x.length - 1);
-        else windowSize = Math.min(windowSize, smooth_d.x.length);
-        smooth_d.y = sgg(smooth_d.y, smooth_d.x, {
-          windowSize: windowSize,
+        if (drawn.length % 2 == 0)
+          windowSize = Math.min(windowSize, drawn.length - 1);
+        else windowSize = Math.min(windowSize, drawn.length);
+        const smoothed = sgg(
+          drawn.map((i) => d.y[i]),
+          drawn.map((i) => d.x[i]),
+          { windowSize: windowSize }
+        );
+
+        // put the smoothed values back in place and keep the gaps (NaN)
+        // Plotly would not redraw a plain array: datarevision is unchanged
+        smooth_d.y = new Float64Array(d.y.length).fill(NaN);
+        drawn.forEach((i, k) => {
+          smooth_d.y[i] = smoothed[k];
         });
 
         // adapt color & transparency
