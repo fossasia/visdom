@@ -87,6 +87,24 @@ def test_sunburst_rejects_infinite_sector_value(offline_client):
         )
 
 
+@pytest.mark.parametrize("dtype", [np.complex128, object])
+def test_sunburst_rejects_complex_sector_values(offline_client, dtype):
+    values = np.array([np.complex128(2 + 8j), np.complex128(1 + 9j)], dtype=dtype)
+
+    with pytest.raises(AssertionError, match="values must be real numbers"):
+        offline_client.sunburst(["root", "child"], ["", "root"], values)
+
+
+def test_sunburst_preserves_real_weight_conversion_for_mixed_tuple(capture_send):
+    values = (True, np.float16(0.3333), "2")
+
+    sent = capture_send(
+        lambda v: v.sunburst(["root", "a", "b"], ["", "root", "root"], values)
+    )
+
+    assert trace(sent)["values"] == [1.0, 0.333251953125, 2.0]
+
+
 def test_sunburst_sends_validated_weight_snapshot(capture_send):
     weights = np.array([1.0, 2.0])
     real_any = np.any
@@ -664,6 +682,21 @@ def test_violin_squeezes_higher_dimensional_input(capture_send):
     assert len(sent["payload"]["data"]) == 2
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (5.0, [5.0]),
+        (np.array(5.0), [5.0]),
+        (np.array([[[5.0]]]), [5.0]),
+        (np.ma.array([[[5.0]]], mask=[[[True]]]), []),
+    ],
+)
+def test_violin_handles_size_one_inputs(capture_send, values, expected):
+    sent = capture_send(lambda v: v.violin(X=values))
+    assert len(sent["payload"]["data"]) == 1
+    assert trace(sent)["y"] == expected
+
+
 def test_violin_defaults_to_a_boxed_vertical_violin(capture_send):
     sent = capture_send(lambda v: v.violin(X=np.array([1.0, 2.0])))
     assert trace(sent)["type"] == "violin"
@@ -729,7 +762,7 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        (dict(X=np.array(1.0)), "X should be one or two-dimensional"),
+        (dict(X=np.ones((2, 2, 2))), "X should be one or two-dimensional"),
         (
             dict(X=np.array([[1.0, 2.0]]), opts=dict(legend=["only-one"])),
             "number of legend labels must match",
