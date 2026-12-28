@@ -196,29 +196,120 @@ class TestHeatmapLegacyUpdates(PlotUpdateTestCase):
 
 
 class TestHeatmapMismatch(PlotUpdateTestCase):
-    """A shape or label conflict logs and leaves the plot untouched."""
+    """A shape or label conflict returns an error and leaves the plot untouched."""
 
-    def test_wrong_column_count_is_a_no_op(self):
+    def test_wrong_column_count_is_rejected(self):
         win = self.create_heatmap()
         resp = self.update_heatmap(win, [[5, 6, 7]], "appendRow", y=["e"])
-        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.code, 400)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
-    def test_wrong_row_count_is_a_no_op(self):
+    def test_wrong_row_count_is_rejected(self):
         win = self.create_heatmap()
         resp = self.update_heatmap(win, [[7]], "appendColumn", x=["e"])
-        self.assertEqual(resp.code, 200)
+        self.assertEqual(resp.code, 400)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
-    def test_duplicate_labels_are_a_no_op(self):
+    def test_duplicate_labels_are_rejected(self):
         win = self.create_heatmap()
-        self.update_heatmap(win, [[5, 6]], "appendRow", y=["c"])
+        resp = self.update_heatmap(win, [[5, 6]], "appendRow", y=["c"])
+        self.assertEqual(resp.code, 400)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
-    def test_missing_labels_are_a_no_op(self):
+    def test_missing_labels_are_rejected(self):
         win = self.create_heatmap()
-        self.update_heatmap(win, [[5, 6]], "appendRow", y=None)
+        resp = self.update_heatmap(win, [[5, 6]], "appendRow", y=None)
+        self.assertEqual(resp.code, 400)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
+
+    def test_invalid_directional_updates_do_not_change_options_or_layout(self):
+        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
+            row_update = direction.endswith("Row")
+            invalid_matrices = (
+                ([[5, 6, 7]] if row_update else [[5]]),
+                [[5, 6], [7]],
+                [],
+                [[], []],
+                [5, 6],
+                None,
+            )
+            for z in invalid_matrices:
+                with self.subTest(direction=direction, z=z):
+                    win = self.create_heatmap()
+                    before = self.get_win_data(win)
+                    resp = self.update(
+                        win,
+                        [
+                            {
+                                "type": "heatmap",
+                                "z": z,
+                                "x": None if row_update else ["e"],
+                                "y": ["e"] if row_update else None,
+                            }
+                        ],
+                        updateDir=direction,
+                        append=True,
+                        opts={"caption": "must not change"},
+                        layout={"title": "must not change"},
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(self.get_win_data(win), before)
+
+    def test_invalid_growing_axis_labels_do_not_change_options(self):
+        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
+            row_update = direction.endswith("Row")
+            for labels in (None, [], ["c" if row_update else "a"], ["e", "f"]):
+                with self.subTest(direction=direction, labels=labels):
+                    win = self.create_heatmap()
+                    before = self.get_win_data(win)
+                    resp = self.update(
+                        win,
+                        [
+                            {
+                                "type": "heatmap",
+                                "z": [[5, 6]] if row_update else [[5], [6]],
+                                "x": None if row_update else labels,
+                                "y": labels if row_update else None,
+                            }
+                        ],
+                        updateDir=direction,
+                        append=True,
+                        opts={"caption": "must not change"},
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(self.get_win_data(win), before)
+
+    def test_duplicate_labels_within_new_rows_are_rejected(self):
+        win = self.create_heatmap()
+        before = self.get_win_data(win)
+        resp = self.update_heatmap(win, [[5, 6], [7, 8]], "appendRow", y=["e", "e"])
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
+
+    def test_valid_directional_update_can_change_options_and_layout(self):
+        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
+            with self.subTest(direction=direction):
+                win = self.create_heatmap()
+                row_update = direction.endswith("Row")
+                resp = self.update(
+                    win,
+                    [
+                        {
+                            "type": "heatmap",
+                            "z": [[5, 6]] if row_update else [[5], [6]],
+                            "x": ["a", "b"] if row_update else ["e"],
+                            "y": ["e"] if row_update else ["c", "d"],
+                        }
+                    ],
+                    updateDir=direction,
+                    append=True,
+                    opts={"caption": "accepted"},
+                    layout={"title": "accepted"},
+                )
+                self.assertEqual(resp.code, 200)
+                pane = self.get_win_data(win)
+                self.assertEqual(pane["content"]["caption"], "accepted")
+                self.assertEqual(pane["content"]["layout"]["title"], "accepted")
 
     def test_row_updates_reject_conflicting_column_labels(self):
         for direction in ("appendRow", "prependRow"):
