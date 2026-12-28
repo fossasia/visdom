@@ -81,6 +81,21 @@ def test_seek_hints_rebuild_on_reopen_damage_and_replacement(tmp_path, monkeypat
     assert store.read("main", "loss")[0]["x"] == 123
 
 
+def test_cold_page_yields_between_scans_and_allows_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(_PageIndex, "stride", 4)
+    ScalarHistoryStore(tmp_path).append("main", "loss", "", range(14), range(14))
+    store = ScalarHistoryStore(tmp_path)
+    assert store.read_page_step("main", "loss", 12, 3) is None
+    store.append("main", "loss", "", [14], [14])
+    assert store.read_page_step("main", "loss", 12, 3, step=1) is None
+    page = store.read_page_step("main", "loss", 12, 3, step=2)
+    assert [p["x"] for p in page] == [12, 13, 14]
+    assert store.read_page_step("main", "loss", 120, 3) == []
+    assert store.read_page_step("main", "loss", 12, 3) == page
+    store._index.cache_clear()
+    assert store.read_page_step("main", "loss", 12, 3, step=1) == page
+
+
 def test_read_and_count_missing_window_return_empty(tmp_path):
     store = ScalarHistoryStore(tmp_path)
     assert store.read("main", "missing") == []
