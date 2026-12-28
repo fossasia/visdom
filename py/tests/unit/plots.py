@@ -711,6 +711,22 @@ def test_heatmap_append_sends_creation_only_layout(capture_send, update):
     assert appended["payload"]["layout_create"] == normal["payload"]["layout"]
 
 
+@pytest.mark.parametrize(
+    "update", ["appendRow", "appendColumn", "prependRow", "prependColumn"]
+)
+def test_heatmap_append_only_sends_a_colormap_that_was_given(capture_send, update):
+    default = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
+    assert default["payload"]["data"][0]["colorscale"] is None
+    assert "colormap" not in default["payload"]["opts"]
+
+    explicit = capture_send(
+        lambda v: v.heatmap(
+            np.ones((2, 2)), win="w", update=update, opts=dict(colormap="Hot")
+        )
+    )
+    assert explicit["payload"]["data"][0]["colorscale"] == "Hot"
+
+
 @pytest.mark.parametrize("update", [None, "replace", "remove"])
 def test_heatmap_non_append_does_not_send_creation_layout(capture_send, update):
     sent = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
@@ -1596,6 +1612,30 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
     assert first["x"] == [0.0, 1.0, 2.0]
     assert first["y"] == [0.0, 1.0, 2.0]
     assert second["y"] == [0.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_keeps_independent_gaps_for_masked_values(capture_send, shape):
+    X = np.arange(3).reshape(shape)
+    Y1 = np.ma.array([1, 999, 3], mask=[False, True, False]).reshape(shape)
+    Y2 = np.ma.array([888, 5, 6], mask=[True, False, False]).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y1, Y2=Y2))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == [0.0, 1.0, 2.0]
+    assert first["y"] == [1.0, None, 3.0]
+    assert second["y"] == [None, 5.0, 6.0]
+
+
+def test_dual_axis_lines_skips_conversion_of_masked_sample(capture_send):
+    Y1 = np.ma.array(["1", "missing", "3"], mask=[False, True, False])
+
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(X=np.arange(3), Y1=Y1, Y2=[4, 5, 6])
+    )
+
+    assert sent["payload"]["data"][0]["y"] == [1.0, None, 3.0]
 
 
 def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):
