@@ -19,6 +19,7 @@ which point the TemporaryDirectory used as out_dir has already been removed.
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -37,6 +38,65 @@ def _read_events_jsonl(path):
     """Read every line of a run's .events.jsonl file as a list of dicts."""
     with open(path) as f:
         return [json.loads(line) for line in f if line.strip()]
+
+
+@pytest.mark.parametrize("context_exit", [False, True])
+def test_waiting_finalizer_cannot_overwrite_terminal_run(tmp_path, context_exit):
+    run = RunTracker("exp", out_dir=str(tmp_path), capture_environment=False)
+    waiting = threading.Event()
+    errors = []
+    original_wait = run._active_calls_cv.wait
+
+    def signal_wait(timeout=None):
+        waiting.set()
+        return original_wait(timeout)
+
+    def finalize():
+        try:
+            if context_exit:
+                run.__exit__(None, None, None)
+            else:
+                run.finish(timeout=None)
+        except Exception as error:
+            errors.append(error)
+
+    assert run._begin_call()
+    worker = threading.Thread(target=finalize)
+    with patch.object(run._active_calls_cv, "wait", side_effect=signal_wait), patch(
+        "visdom.tracking.core.DEFAULT_FINISH_WAIT_TIMEOUT", None
+    ):
+        worker.start()
+        try:
+            assert waiting.wait(timeout=5)
+            run.finish(
+                status=RunTracker.STATUS_FAILED, reason="first finish", timeout=0
+            )
+            # The losing finalizer must return even while the plot is active.
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+        finally:
+            run._end_call()
+            worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    if context_exit:
+        assert not errors
+    else:
+        assert len(errors) == 1
+        assert isinstance(errors[0], RunAlreadyFinishedError)
+    assert run.status == RunTracker.STATUS_FAILED
+    assert run.stop_reason == "first finish"
+    with open(run.path) as metadata_file:
+        metadata = json.load(metadata_file)
+    assert metadata["status"] == RunTracker.STATUS_FAILED
+    assert metadata["stop_reason"] == "first finish"
+    terminal_events = [
+        event
+        for event in _read_events_jsonl(run.events_path)
+        if event["type"] == "status_change"
+    ]
+    assert len(terminal_events) == 1
+    assert terminal_events[0]["data"]["status"] == RunTracker.STATUS_FAILED
 
 
 class TestRunTrackerLifecycle(unittest.TestCase):
