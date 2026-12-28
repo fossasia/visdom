@@ -94,6 +94,7 @@ class VisdomXGBLogger(TrainingCallback):
             datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         )
         self._wins = {}
+        self._traces = {}
         self._depth = 0
         self._next_round = 0  # round after the last one plotted
         self._fresh = None  # whether this run starts a new curve
@@ -347,6 +348,7 @@ class VisdomXGBLogger(TrainingCallback):
         resumes = start != 0 and self._depth == 0
         if not continues and (self._new_windows or resumes):
             self._wins = {}
+            self._traces = {}
         self._new_windows = False
 
     def after_iteration(self, model, epoch, evals_log):
@@ -359,29 +361,61 @@ class VisdomXGBLogger(TrainingCallback):
         step = (self._run_start or 0) + epoch if rounds is None else rounds - 1
         fresh = self._fresh if self._fresh is not None else step == 0
         try:
+            traces_by_win = {}
             for data_name, metrics in evals_log.items():
                 for metric_name, log in metrics.items():
                     value = log[-1]
                     if isinstance(value, tuple):
                         value = value[0]
-                    win_name = metric_name
-                    trace_name = data_name
-                    if win_name not in self._wins:
-                        self._wins[win_name] = self.viz.line(
-                            X=[step],
-                            Y=[value],
+                    traces_by_win.setdefault(metric_name, []).append(
+                        (data_name, value)
+                    )
+
+            for win_name, entries in traces_by_win.items():
+                current_traces = {trace_name for trace_name, _ in entries}
+                if win_name not in self._wins:
+                    for trace_name, value in entries:
+                        if win_name not in self._wins:
+                            self._wins[win_name] = self.viz.line(
+                                X=[step],
+                                Y=[value],
+                                env=self.env,
+                                name=trace_name,
+                                opts={
+                                    "title": win_name,
+                                    "xlabel": "round",
+                                    "ylabel": win_name,
+                                    "showlegend": True,
+                                },
+                            )
+                            self._traces[win_name] = {trace_name}
+                        else:
+                            self.viz.line(
+                                X=[step],
+                                Y=[value],
+                                win=self._wins[win_name],
+                                env=self.env,
+                                name=trace_name,
+                                update="append",
+                            )
+                            self._traces[win_name].add(trace_name)
+                elif fresh:
+                    # New run reusing an old window (nested fit, or a
+                    # manually reused callback) — remove stale traces, then
+                    # replace current ones.
+                    stale_traces = sorted(
+                        self._traces.get(win_name, set()) - current_traces
+                    )
+                    for stale_trace in stale_traces:
+                        self.viz.line(
+                            X=None,
+                            Y=None,
+                            win=self._wins[win_name],
                             env=self.env,
-                            name=trace_name,
-                            opts={
-                                "title": win_name,
-                                "xlabel": "round",
-                                "ylabel": win_name,
-                                "showlegend": True,
-                            },
+                            name=stale_trace,
+                            update="remove",
                         )
-                    elif fresh:
-                        # New run reusing an old window (nested fit, or a
-                        # manually reused callback) — replace, don't append.
+                    for trace_name, value in entries:
                         self.viz.line(
                             X=[step],
                             Y=[value],
@@ -390,7 +424,9 @@ class VisdomXGBLogger(TrainingCallback):
                             name=trace_name,
                             update="replace",
                         )
-                    else:
+                    self._traces[win_name] = current_traces
+                else:
+                    for trace_name, value in entries:
                         self.viz.line(
                             X=[step],
                             Y=[value],
@@ -399,10 +435,12 @@ class VisdomXGBLogger(TrainingCallback):
                             name=trace_name,
                             update="append",
                         )
+                        self._traces.setdefault(win_name, set()).add(trace_name)
         except Exception as e:
             warnings.warn("VisdomXGBLogger failed to log round {}: {}".format(step, e))
-        if self._fresh is not None:
-            self._fresh = False
+        else:
+            if self._fresh is not None:
+                self._fresh = False
         self._next_round = step + 1
         return False
 

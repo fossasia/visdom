@@ -736,6 +736,65 @@ class TestContinuedTraining(unittest.TestCase):
             rounds, [(0, None), (1, "append"), (0, "replace"), (1, "append")]
         )
 
+    def test_reused_callback_removes_stale_validation_traces_on_fresh_run(self):
+        rng = np.random.RandomState(0)
+        dtrain = xgb.DMatrix(rng.rand(60, 3), label=rng.randint(0, 2, 60))
+        params = {"objective": "binary:logistic", "verbosity": 0}
+        viz = _unconnected_visdom()
+        logger = VisdomXGBLogger(viz, env="xgb_test")
+        with patch.object(viz, "line", return_value="win1") as line:
+            xgb.train(
+                params,
+                dtrain,
+                2,
+                evals=[(dtrain, "train"), (dtrain, "valid")],
+                callbacks=[logger],
+            )
+            line.reset_mock()
+            xgb.train(
+                params,
+                dtrain,
+                2,
+                evals=[(dtrain, "train")],
+                callbacks=[logger],
+            )
+        calls = [
+            (call.kwargs.get("name"), call.kwargs.get("update"))
+            for call in line.call_args_list
+        ]
+        self.assertIn(("valid", "remove"), calls)
+        self.assertIn(("train", "replace"), calls)
+        self.assertEqual(calls[-1], ("train", "append"))
+
+    def test_stale_trace_cleanup_failure_does_not_fall_back_to_append(self):
+        viz = _unconnected_visdom()
+        logger = VisdomXGBLogger(viz, env="xgb_test")
+        model = Mock(num_boosted_rounds=Mock(side_effect=[1, 1, 2]))
+        with patch.object(viz, "line", return_value="win1"):
+            logger.before_training(model)
+            logger.after_iteration(
+                model, 0, {"train": {"rmse": [0.5]}, "valid": {"rmse": [0.6]}}
+            )
+
+        def flaky_line(*args, **kwargs):
+            if kwargs.get("update") == "remove":
+                raise RuntimeError("cleanup failed")
+            return "win1"
+
+        logger.before_training(model)
+        with patch.object(viz, "line", side_effect=flaky_line):
+            with self.assertWarnsRegex(UserWarning, "cleanup failed"):
+                logger.after_iteration(model, 0, {"train": {"rmse": [0.4]}})
+
+        with patch.object(viz, "line", return_value="win1") as line:
+            logger.after_iteration(model, 1, {"train": {"rmse": [0.3]}})
+
+        updates = [
+            (call.kwargs.get("name"), call.kwargs.get("update"))
+            for call in line.call_args_list
+        ]
+        self.assertEqual(updates, [("valid", "remove"), ("train", "replace")])
+
 
 if __name__ == "__main__":
     unittest.main()
