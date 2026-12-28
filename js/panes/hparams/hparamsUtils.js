@@ -721,11 +721,12 @@ export function buildCsv(records, columns) {
 
 const MARKDOWN_SYNTAX = /[\\`*_[\]<>|~$&]/g;
 // Captures a URL, leaving trailing sentence punctuation outside it.
-const MARKDOWN_URL = /((?:(?:https?|ftp):\/\/|www\.)[^\s<>"]*[^\s<>".,;:!?])/i;
+const MARKDOWN_URL =
+  /((?:(?:https?|ftp):\/\/|www\.)[^\s<>"\\]*[^\s<>"\\.,;:!?])/i;
 
-// Escaping inside a URL breaks the link, so URLs only escape the cell's |.
+// Backslash escapes would end up in the link, so a URL percent-encodes its |.
 function markdownUrl(url) {
-  const safe = url.replace(/\|/g, '\\|');
+  const safe = url.replace(/\|/g, '%7C');
   return /^www\./i.test(url) ? safe : '<' + safe + '>';
 }
 
