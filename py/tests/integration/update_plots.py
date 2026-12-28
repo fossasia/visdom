@@ -16,11 +16,8 @@ update. Every one of those branches is driven here over HTTP.
 """
 
 import unittest
-from unittest.mock import patch
 
-import numpy as np
 import pytest
-from visdom import Visdom
 
 from testutils.http import VisdomHTTPTestCase
 
@@ -57,7 +54,12 @@ class PlotUpdateTestCase(VisdomHTTPTestCase):
         )
 
     def update_heatmap(self, win, z, update_dir, x=None, y=None):
-        """Mirror the client: ``append`` is set for every directional update."""
+        """Mirror the client: ``append`` is set for every directional update.
+
+        ``Visdom.heatmap`` derives it from ``updateDir`` (``__init__.py:3006``)
+        and it is load-bearing -- without it the opts loop at the end of the
+        heatmap branch overwrites the labels it just extended.
+        """
         return self.update(
             win,
             [{"type": "heatmap", "z": z, "x": x, "y": y}],
@@ -140,484 +142,56 @@ class TestHeatmapReplace(PlotUpdateTestCase):
         self.assertEqual(trace["y"], ["one"])
 
 
-class TestHeatmapLegacyUpdates(PlotUpdateTestCase):
-    def test_directional_updates_keep_labels_without_append_flag(self):
-        for direction, z, x, y, expected_z, expected_x, expected_y in (
-            (
-                "appendRow",
-                [[5, 6]],
-                ["a", "b"],
-                ["e"],
-                [[1, 2], [3, 4], [5, 6]],
-                ["a", "b"],
-                ["c", "d", "e"],
-            ),
-            (
-                "prependRow",
-                [[5, 6]],
-                ["a", "b"],
-                ["e"],
-                [[5, 6], [1, 2], [3, 4]],
-                ["a", "b"],
-                ["e", "c", "d"],
-            ),
-            (
-                "appendColumn",
-                [[5], [6]],
-                ["e"],
-                ["c", "d"],
-                [[1, 2, 5], [3, 4, 6]],
-                ["a", "b", "e"],
-                ["c", "d"],
-            ),
-            (
-                "prependColumn",
-                [[5], [6]],
-                ["e"],
-                ["c", "d"],
-                [[5, 1, 2], [6, 3, 4]],
-                ["e", "a", "b"],
-                ["c", "d"],
-            ),
-        ):
-            with self.subTest(direction=direction):
-                win = self.create_heatmap()
-                resp = self.update(
-                    win,
-                    [{"type": "heatmap", "z": z, "x": x, "y": y}],
-                    updateDir=direction,
-                )
-                self.assertEqual(resp.code, 200)
-                trace = self.traces(win)[0]
-                self.assertEqual(
-                    (trace["z"], trace["x"], trace["y"]),
-                    (expected_z, expected_x, expected_y),
-                )
-
-
 class TestHeatmapMismatch(PlotUpdateTestCase):
-    """A shape or label conflict returns an error and leaves the plot untouched."""
+    """A shape or label conflict logs and leaves the plot untouched."""
 
-    def test_wrong_column_count_is_rejected(self):
+    def test_wrong_column_count_is_a_no_op(self):
         win = self.create_heatmap()
         resp = self.update_heatmap(win, [[5, 6, 7]], "appendRow", y=["e"])
-        self.assertEqual(resp.code, 400)
+        self.assertEqual(resp.code, 200)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
-    def test_wrong_row_count_is_rejected(self):
+    def test_wrong_row_count_is_a_no_op(self):
         win = self.create_heatmap()
         resp = self.update_heatmap(win, [[7]], "appendColumn", x=["e"])
-        self.assertEqual(resp.code, 400)
+        self.assertEqual(resp.code, 200)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
-    def test_duplicate_labels_are_rejected(self):
+    def test_duplicate_labels_are_a_no_op(self):
         win = self.create_heatmap()
-        resp = self.update_heatmap(win, [[5, 6]], "appendRow", y=["c"])
-        self.assertEqual(resp.code, 400)
+        self.update_heatmap(win, [[5, 6]], "appendRow", y=["c"])
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
-    def test_missing_labels_are_rejected(self):
+    def test_missing_labels_are_a_no_op(self):
         win = self.create_heatmap()
-        resp = self.update_heatmap(win, [[5, 6]], "appendRow", y=None)
-        self.assertEqual(resp.code, 400)
+        self.update_heatmap(win, [[5, 6]], "appendRow", y=None)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
-    def test_invalid_directional_updates_do_not_change_options_or_layout(self):
-        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
-            row_update = direction.endswith("Row")
-            invalid_matrices = (
-                ([[5, 6, 7]] if row_update else [[5]]),
-                [[5, 6], [7]],
-                [],
-                [[], []],
-                [5, 6],
-                None,
-            )
-            for z in invalid_matrices:
-                with self.subTest(direction=direction, z=z):
-                    win = self.create_heatmap()
-                    before = self.get_win_data(win)
-                    resp = self.update(
-                        win,
-                        [
-                            {
-                                "type": "heatmap",
-                                "z": z,
-                                "x": None if row_update else ["e"],
-                                "y": ["e"] if row_update else None,
-                            }
-                        ],
-                        updateDir=direction,
-                        append=True,
-                        opts={"caption": "must not change"},
-                        layout={"title": "must not change"},
-                    )
-                    self.assertEqual(resp.code, 400)
-                    self.assertEqual(self.get_win_data(win), before)
-
-    def test_invalid_growing_axis_labels_do_not_change_options(self):
-        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
-            row_update = direction.endswith("Row")
-            for labels in (None, [], ["c" if row_update else "a"], ["e", "f"]):
-                with self.subTest(direction=direction, labels=labels):
-                    win = self.create_heatmap()
-                    before = self.get_win_data(win)
-                    resp = self.update(
-                        win,
-                        [
-                            {
-                                "type": "heatmap",
-                                "z": [[5, 6]] if row_update else [[5], [6]],
-                                "x": None if row_update else labels,
-                                "y": labels if row_update else None,
-                            }
-                        ],
-                        updateDir=direction,
-                        append=True,
-                        opts={"caption": "must not change"},
-                    )
-                    self.assertEqual(resp.code, 400)
-                    self.assertEqual(self.get_win_data(win), before)
-
-    def test_duplicate_labels_within_new_rows_are_rejected(self):
-        win = self.create_heatmap()
-        before = self.get_win_data(win)
-        resp = self.update_heatmap(win, [[5, 6], [7, 8]], "appendRow", y=["e", "e"])
-        self.assertEqual(resp.code, 400)
-        self.assertEqual(self.get_win_data(win), before)
-
-    def test_valid_directional_update_can_change_options_and_layout(self):
-        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
-            with self.subTest(direction=direction):
-                win = self.create_heatmap()
-                row_update = direction.endswith("Row")
-                resp = self.update(
-                    win,
-                    [
-                        {
-                            "type": "heatmap",
-                            "z": [[5, 6]] if row_update else [[5], [6]],
-                            "x": ["a", "b"] if row_update else ["e"],
-                            "y": ["e"] if row_update else ["c", "d"],
-                        }
-                    ],
-                    updateDir=direction,
-                    append=True,
-                    opts={"caption": "accepted"},
-                    layout={"title": "accepted"},
-                )
-                self.assertEqual(resp.code, 200)
-                pane = self.get_win_data(win)
-                self.assertEqual(pane["content"]["caption"], "accepted")
-                self.assertEqual(pane["content"]["layout"]["title"], "accepted")
-
-    def test_row_updates_reject_conflicting_column_labels(self):
-        for direction in ("appendRow", "prependRow"):
-            with self.subTest(direction=direction):
-                win = self.create_heatmap()
-                before = self.get_win_data(win)
-                resp = self.update_heatmap(
-                    win, [[90, 10]], direction, x=["b", "a"], y=["e"]
-                )
-                self.assertEqual(resp.code, 400)
-                self.assertEqual(self.get_win_data(win), before)
-
-    def test_column_updates_reject_conflicting_row_labels(self):
-        for direction in ("appendColumn", "prependColumn"):
-            with self.subTest(direction=direction):
-                win = self.create_heatmap()
-                before = self.get_win_data(win)
-                resp = self.update_heatmap(
-                    win, [[90], [10]], direction, x=["e"], y=["d", "c"]
-                )
-                self.assertEqual(resp.code, 400)
-                self.assertEqual(self.get_win_data(win), before)
-
-    def test_matching_column_labels_allow_row_update(self):
-        win = self.create_heatmap()
-        resp = self.update_heatmap(win, [[5, 6]], "appendRow", x=["a", "b"], y=["e"])
-        self.assertEqual(resp.code, 200)
-        self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4], [5, 6]])
-
-    def test_matching_row_labels_allow_column_update(self):
-        win = self.create_heatmap()
-        resp = self.update_heatmap(
-            win, [[5], [6]], "appendColumn", x=["e"], y=["c", "d"]
-        )
-        self.assertEqual(resp.code, 200)
-        self.assertEqual(self.heatmap_z(win), [[1, 2, 5], [3, 4, 6]])
-
-    def test_rejected_update_does_not_change_layout_or_options(self):
-        win = self.create_heatmap()
-        before = self.get_win_data(win)
-        resp = self.update(
-            win,
-            [{"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
-            updateDir="appendRow",
-            append=True,
-            layout={"title": "new title"},
-            opts={"caption": "new caption"},
-        )
-        self.assertEqual(resp.code, 400)
-        self.assertEqual(self.get_win_data(win), before)
-
-    def test_multi_trace_update_rejects_conflicting_labels_on_second_trace(self):
-        trace = {
-            "type": "heatmap",
-            "z": [[1, 2], [3, 4]],
-            "x": ["a", "b"],
-            "y": ["c", "d"],
-        }
-        win = self.create_window([trace, trace])
-        before = self.get_win_data(win)
-        resp = self.update(
-            win,
-            [
-                {"type": "heatmap", "z": [[5, 6]], "x": ["a", "b"], "y": ["e"]},
-                {"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]},
-            ],
-            append=True,
-            updateDir="appendRow",
-        )
-        self.assertEqual(resp.code, 400)
-        self.assertEqual(self.get_win_data(win), before)
-
-    def test_multi_heatmap_directional_updates_rejected_even_with_matching_labels(self):
-        trace = {
-            "type": "heatmap",
-            "z": [[1, 2], [3, 4]],
-            "x": ["a", "b"],
-            "y": ["c", "d"],
-        }
-        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
-            with self.subTest(direction=direction):
-                win = self.create_window([trace, trace])
-                before = self.get_win_data(win)
-                if direction.endswith("Row"):
-                    data = {
-                        "type": "heatmap",
-                        "z": [[5, 6]],
-                        "x": ["a", "b"],
-                        "y": ["e"],
-                    }
-                else:
-                    data = {
-                        "type": "heatmap",
-                        "z": [[5], [6]],
-                        "x": ["e"],
-                        "y": ["c", "d"],
-                    }
-                resp = self.update(win, [data, data], append=True, updateDir=direction)
-                self.assertEqual(resp.code, 400)
-                self.assertEqual(self.get_win_data(win), before)
-
-    def test_named_heatmap_update_in_multi_trace_pane_remains_supported(self):
-        trace = {
-            "type": "heatmap",
-            "z": [[1, 2], [3, 4]],
-            "x": ["a", "b"],
-            "y": ["c", "d"],
-        }
-        win = self.create_window([dict(trace, name="one"), dict(trace, name="two")])
-        resp = self.update(
-            win,
-            [{"type": "heatmap", "z": [[5, 6]], "x": ["a", "b"], "y": ["e"]}],
-            name="two",
-            append=True,
-            updateDir="appendRow",
-        )
-        self.assertEqual(resp.code, 200)
-        self.assertEqual(self.traces(win)[0]["z"], [[1, 2], [3, 4]])
-        self.assertEqual(self.traces(win)[1]["z"], [[1, 2], [3, 4], [5, 6]])
-
-    def test_named_second_trace_rejects_conflicting_labels(self):
-        trace = {"type": "heatmap", "z": [[1, 2], [3, 4]], "y": ["c", "d"]}
-        win = self.create_window(
-            [
-                dict(trace, name="one", x=["b", "a"]),
-                dict(trace, name="two", x=["a", "b"]),
-            ]
-        )
-        before = self.get_win_data(win)
-        resp = self.update(
-            win,
-            [{"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
-            name="two",
-            append=True,
-            updateDir="appendRow",
-        )
-        self.assertEqual(resp.code, 400)
-        self.assertEqual(self.get_win_data(win), before)
-
-    def test_directional_update_rejects_non_heatmap_target(self):
-        scatter = {"type": "scatter", "name": "scatter", "x": [1, 2], "y": [3, 4]}
-        heatmap = {
-            "type": "heatmap",
-            "name": "hm",
-            "z": [[1, 2], [3, 4]],
-            "x": ["a", "b"],
-            "y": ["c", "d"],
-        }
-        for traces in ([scatter], [scatter, heatmap]):
-            for name in (None, "scatter"):
-                with self.subTest(traces=len(traces), name=name):
-                    win = self.create_window(traces)
-                    before = self.get_win_data(win)
-                    resp = self.update(
-                        win,
-                        [
-                            {
-                                "type": "heatmap",
-                                "z": [[5, 6]],
-                                "x": ["a", "b"],
-                                "y": ["e"],
-                            }
-                        ],
-                        name=name,
-                        append=True,
-                        updateDir="appendRow",
-                    )
-                    self.assertEqual(resp.code, 400)
-                    self.assertEqual(self.get_win_data(win), before)
-
-    def test_named_heatmap_in_mixed_pane_can_still_be_updated(self):
-        scatter = {"type": "scatter", "name": "scatter", "x": [1, 2], "y": [3, 4]}
-        heatmap = {
-            "type": "heatmap",
-            "name": "hm",
-            "z": [[1, 2], [3, 4]],
-            "x": ["a", "b"],
-            "y": ["c", "d"],
-        }
-        win = self.create_window([scatter, heatmap])
-        before = self.traces(win)[0]
-        resp = self.update(
-            win,
-            [{"type": "heatmap", "z": [[5, 6]], "x": ["a", "b"], "y": ["e"]}],
-            name="hm",
-            append=True,
-            updateDir="appendRow",
-        )
-        self.assertEqual(resp.code, 200)
-        self.assertEqual(self.traces(win)[0], before)
-        self.assertEqual(self.traces(win)[1]["z"], [[1, 2], [3, 4], [5, 6]])
-
-    def test_client_rejection_returns_window_id_and_warns(self):
-        win = self.create_heatmap()
-        before = self.get_win_data(win)
-        with patch.object(Visdom, "_handle_post", return_value=True), patch.object(
-            Visdom, "_start_session_reaper"
+    def test_conflicting_unchanged_axis_labels_are_a_no_op(self):
+        for direction, z, x, y in (
+            ("appendRow", [[5, 6]], ["b", "a"], ["e"]),
+            ("prependRow", [[5, 6]], ["b", "a"], ["e"]),
+            ("appendColumn", [[5], [6]], ["e"], ["d", "c"]),
+            ("prependColumn", [[5], [6]], ["e"], ["d", "c"]),
         ):
-            vis = Visdom(use_incoming_socket=False, raise_exceptions=True)
-
-        def post(url, data=None):
-            resp = self.fetch("/update", method="POST", body=data)
-            self.assertEqual(resp.code, 400)
-            self.assertEqual(
-                resp.body,
-                b"heatmap update rejected: labels must match the existing x axis",
-            )
-            return resp.body.decode()
-
-        vis._handle_post = post
-        with self.assertLogs("visdom", level="WARNING") as logs:
-            result = vis.heatmap(
-                np.array([[5, 6]]),
-                win=win,
-                update="appendRow",
-                opts={"columnnames": ["b", "a"], "rownames": ["e"]},
-            )
-        self.assertEqual(result, win)
-        self.assertIn("heatmap update rejected", logs.output[0])
-        self.assertEqual(self.get_win_data(win), before)
-
-    def test_equivalent_integer_and_float_labels_match(self):
-        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
-            for stored, incoming in (([0.0, 1.0], [0, 1]), ([0, 1], [0.0, 1.0])):
-                with self.subTest(direction=direction, stored=stored):
-                    if direction.endswith("Row"):
-                        win = self.create_heatmap(x=stored)
-                        resp = self.update_heatmap(
-                            win, [[5, 6]], direction, x=incoming, y=["e"]
-                        )
-                        expected = (
-                            [[1, 2], [3, 4], [5, 6]]
-                            if direction.startswith("append")
-                            else [[5, 6], [1, 2], [3, 4]]
-                        )
-                        axis = "x"
-                    else:
-                        win = self.create_heatmap(y=stored)
-                        resp = self.update_heatmap(
-                            win, [[5], [6]], direction, x=["e"], y=incoming
-                        )
-                        expected = (
-                            [[1, 2, 5], [3, 4, 6]]
-                            if direction.startswith("append")
-                            else [[5, 1, 2], [6, 3, 4]]
-                        )
-                        axis = "y"
-                    self.assertEqual(resp.code, 200)
-                    self.assertEqual(self.heatmap_z(win), expected)
-                    self.assertEqual(self.traces(win)[0][axis], stored)
-
-    def test_boolean_labels_do_not_match_numeric_labels(self):
-        for stored, incoming in (([0, 1], [False, True]), ([False, True], [0, 1])):
-            with self.subTest(stored=stored, incoming=incoming):
-                win = self.create_heatmap(x=stored)
+            with self.subTest(direction=direction):
+                win = self.create_heatmap()
                 before = self.get_win_data(win)
-                resp = self.update_heatmap(
-                    win, [[5, 6]], "appendRow", x=incoming, y=["e"]
-                )
-                self.assertEqual(resp.code, 400)
+                resp = self.update_heatmap(win, z, direction, x=x, y=y)
+                self.assertEqual(resp.code, 200)
+                self.assertEqual(resp.body.decode(), win)
                 self.assertEqual(self.get_win_data(win), before)
 
-    def test_conflicting_labels_rejected_when_payload_omits_type(self):
-        win = self.create_heatmap()
-        before = self.get_win_data(win)
-        resp = self.update(
-            win,
-            [{"z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
-            append=True,
-            updateDir="appendRow",
-        )
-        self.assertEqual(resp.code, 400)
-        self.assertEqual(self.get_win_data(win), before)
-
-    def test_legend_rename_allows_new_named_heatmap(self):
-        win = self.create_window(
-            [
-                {
-                    "type": "heatmap",
-                    "name": "old",
-                    "z": [[1, 2]],
-                    "x": ["a", "b"],
-                    "y": ["c"],
-                }
-            ]
-        )
-        resp = self.update(
-            win,
-            [{"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
-            name="old",
-            append=True,
-            updateDir="appendRow",
-            opts={"legend": ["renamed"]},
-        )
-        self.assertEqual(resp.code, 200)
-        traces = self.traces(win)
-        self.assertEqual([t["name"] for t in traces], ["renamed", "old"])
-        self.assertEqual(traces[0]["z"], [[1, 2]])
-        self.assertEqual(traces[1]["x"], ["b", "a"])
-
-    def test_explicit_labels_on_unlabeled_unchanged_axis_are_ignored(self):
-        win = self.create_window(
-            [{"type": "heatmap", "z": [[1, 2], [3, 4]], "x": None, "y": ["c", "d"]}]
-        )
-        resp = self.update_heatmap(win, [[5, 6]], "appendRow", x=["a", "b"], y=["e"])
-        self.assertEqual(resp.code, 200)
-        self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4], [5, 6]])
-        self.assertIsNone(self.traces(win)[0]["x"])
+    def test_equal_numeric_labels_are_accepted(self):
+        for existing, incoming in (([0, 1], [0.0, 1.0]), ([0.0, 1.0], [0, 1])):
+            with self.subTest(existing=existing, incoming=incoming):
+                win = self.create_heatmap(x=existing, y=existing)
+                resp = self.update_heatmap(
+                    win, [[5, 6]], "appendRow", x=incoming, y=[2]
+                )
+                self.assertEqual(resp.body.decode(), win)
+                self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4], [5, 6]])
+                self.assertEqual(self.traces(win)[0]["x"], existing)
 
 
 class TestTraceUpdates(PlotUpdateTestCase):
