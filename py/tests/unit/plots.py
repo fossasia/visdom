@@ -742,6 +742,17 @@ def test_heatmap_nan_values_pass_through(capture_send):
     assert np.isnan(z[1][0])
 
 
+def test_heatmap_nancolor_covers_masked_cells(capture_send):
+    X = np.ma.array([[1.0, 99.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+
+    sent = capture_send(lambda v: v.heatmap(X, opts={"nancolor": "gray"}))
+
+    background, data = sent["payload"]["data"]
+    assert background["colorscale"] == [[0, "gray"], [1, "gray"]]
+    assert background["z"] == [[0.0, 0.0], [0.0, 0.0]]
+    assert data["z"] == [[1.0, None], [3.0, 4.0]]
+
+
 # ----------------------------------------------------------------------- bar ----
 
 
