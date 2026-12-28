@@ -7,8 +7,8 @@
  *
  */
 
-import { Pencil } from 'lucide-react';
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import { Pencil, Search, X } from 'lucide-react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import ApiContext from '../api/ApiContext';
 import { showToast } from '../toasts/toastEvents';
@@ -20,6 +20,7 @@ const DEFAULT_COL_WIDTH = 120;
 const DEFAULT_ROW_HEIGHT = 28;
 const MIN_COL_WIDTH = 40;
 const MIN_ROW_HEIGHT = 18;
+const NO_SORT = { col: null, dir: null };
 
 // React renders nothing for a boolean child, so a read-only `true` or
 // `false` cell would show up blank. Spell it out the way the editable
@@ -42,13 +43,98 @@ const escapeCsvCell = (value) => {
   return `"${s.replace(/"/g, '""')}"`;
 };
 
+const sortGlyph = (dir) => {
+  if (dir === 'asc') return '▲';
+  if (dir === 'desc') return '▼';
+  return '⇅';
+};
+
+const nextSort = (current, col) => {
+  if (current.col !== col) return { col, dir: 'asc' };
+  if (current.dir === 'asc') return { col, dir: 'desc' };
+  return NO_SORT;
+};
+
+const ariaSort = (sort, col) => {
+  if (sort.col !== col) return 'none';
+  return sort.dir === 'asc' ? 'ascending' : 'descending';
+};
+
+const isMissingCell = (value) =>
+  value === null ||
+  value === undefined ||
+  (typeof value === 'number' && Number.isNaN(value)) ||
+  (typeof value === 'string' && value.trim() === '');
+
+const parseNumericCell = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed !== '' && NUMERIC.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+};
+
+const compareCells = (a, b, dir) => {
+  const ma = isMissingCell(a);
+  const mb = isMissingCell(b);
+  if (ma && mb) return 0;
+  if (ma) return 1;
+  if (mb) return -1;
+
+  const na = parseNumericCell(a);
+  const nb = parseNumericCell(b);
+  let cmp = 0;
+  if (na !== null && nb !== null) {
+    cmp = na < nb ? -1 : na > nb ? 1 : 0;
+  } else if (na !== null) {
+    cmp = -1;
+  } else if (nb !== null) {
+    cmp = 1;
+  } else {
+    const sa = String(formatCell(a));
+    const sb = String(formatCell(b));
+    cmp = sa.localeCompare(sb, undefined, { sensitivity: 'base' });
+    if (cmp === 0) {
+      cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
+    }
+  }
+  return dir === 'desc' ? -cmp : cmp;
+};
+
+const rowMatchesQuery = (cells, normalizedQuery) =>
+  cells.some(
+    (cell) =>
+      cell !== null &&
+      cell !== undefined &&
+      String(formatCell(cell)).toLowerCase().includes(normalizedQuery)
+  );
+
 var TablePane = function (props) {
   const { sendTableEdit, sessionInfo } = useContext(ApiContext);
   const { envID, id, contentID, content } = props;
   const { headers = [], rows = [] } = content || {};
   const canEdit = props.editable !== false && !sessionInfo?.readonly;
   const [locked, setLocked] = useState(false);
-  const editable = canEdit && !locked;
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sort, setSort] = useState(NO_SORT);
+
+  const activeSort =
+    sort.col !== null && sort.col >= 0 && sort.col < headers.length
+      ? sort
+      : NO_SORT;
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const isFiltered = normalizedQuery.length > 0;
+  const isSorted = activeSort.col !== null;
+  const isViewModified = isFiltered || isSorted;
+  const editable = canEdit && !locked && !isViewModified;
 
   const [colWidths, setColWidths] = useState(() =>
     headers.map(() => DEFAULT_COL_WIDTH)
@@ -178,6 +264,59 @@ var TablePane = function (props) {
       });
   };
 
+  // sorting & filtering
+  // -------------------
+
+  const blurActiveCell = () => {
+    const active = document.activeElement;
+    if (
+      tableRef.current &&
+      active &&
+      tableRef.current.contains(active) &&
+      typeof active.blur === 'function'
+    ) {
+      active.blur();
+    }
+  };
+
+  const handleSort = (col) => {
+    blurActiveCell();
+    setSort((prev) => {
+      const current =
+        prev.col !== null && prev.col >= 0 && prev.col < headers.length
+          ? prev
+          : NO_SORT;
+      return nextSort(current, col);
+    });
+  };
+
+  const handleResetView = () => {
+    setSearchQuery('');
+    setSort(NO_SORT);
+  };
+
+  const displayRows = useMemo(() => {
+    const indexed = rows.map((row, originalIndex) => {
+      const cells =
+        row.length === headers.length
+          ? row
+          : headers.map((_, i) => row[i] ?? '');
+      return { cells, originalIndex };
+    });
+    const filtered = isFiltered
+      ? indexed.filter(({ cells }) => rowMatchesQuery(cells, normalizedQuery))
+      : indexed;
+    if (!isSorted) return filtered;
+    return filtered.slice().sort((a, b) => {
+      const cmp = compareCells(
+        a.cells[activeSort.col],
+        b.cells[activeSort.col],
+        activeSort.dir
+      );
+      return cmp !== 0 ? cmp : a.originalIndex - b.originalIndex;
+    });
+  }, [rows, headers, isFiltered, normalizedQuery, isSorted, activeSort]);
+
   // rendering
   // ---------
 
@@ -188,21 +327,16 @@ var TablePane = function (props) {
     <button
       key="table-edit-toggle-button"
       title={
-        editable
-          ? 'Lock editing for yourself'
-          : 'Editing is locked for yourself -- click to unlock'
+        isViewModified
+          ? 'Clear sort and search to edit'
+          : editable
+            ? 'Lock editing for yourself'
+            : 'Editing is locked for yourself -- click to unlock'
       }
       aria-pressed={editable}
+      disabled={isViewModified}
       onClick={() => {
-        const active = document.activeElement;
-        if (
-          tableRef.current &&
-          active &&
-          tableRef.current.contains(active) &&
-          typeof active.blur === 'function'
-        ) {
-          active.blur();
-        }
+        blurActiveCell();
         setLocked((v) => !v);
       }}
       className={
@@ -217,6 +351,8 @@ var TablePane = function (props) {
     ''
   );
 
+  const showToolbar = headers.length > 0 || rows.length > 0;
+
   return (
     <Pane
       {...props}
@@ -225,129 +361,247 @@ var TablePane = function (props) {
       barwidgets={[editToggleButton]}
     >
       <div className="content-table" ref={tableRef}>
-        <table
-          className="table-native"
-          style={{ tableLayout: 'fixed', width: totalWidth }}
-        >
-          <colgroup>
-            {colWidths.map((w, i) => (
-              <col key={i} style={{ width: w }} />
-            ))}
-            {editable && <col style={{ width: 24 }} />}
-          </colgroup>
-          <thead>
-            <tr>
-              {headers.map((h, c) => (
-                <th key={c} className="table-header-cell">
-                  <div className="table-header-inner">
-                    {editable ? (
-                      <PropertyItem
-                        type="text"
-                        value={h}
-                        propId={c}
-                        updateValue={(_, value) => editHeader(c, value)}
-                        blurStopPropagation={true}
-                      />
-                    ) : (
-                      <span className="table-header-text">{formatCell(h)}</span>
-                    )}
-                    {editable && (
-                      <button
-                        type="button"
-                        className="table-delete-col"
-                        title="Delete column"
-                        onClick={() => deleteCol(c)}
-                      >
-                        ×
-                      </button>
-                    )}
-                  </div>
-                  {editable && (
-                    <div
-                      className="col-resize-handle"
-                      aria-hidden="true"
-                      onMouseDown={(ev) => startResize('col', c, ev)}
-                    />
-                  )}
-                </th>
-              ))}
-              {editable && (
-                <th className="table-add-col">
-                  <button type="button" title="Add column" onClick={addCol}>
-                    +
-                  </button>
-                </th>
+        {showToolbar && (
+          <div className="table-toolbar">
+            <div className="table-search-wrap">
+              <Search
+                size={12}
+                className="table-search-icon"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                className="table-search-input"
+                value={searchQuery}
+                onChange={(ev) => setSearchQuery(ev.target.value)}
+                placeholder="Search rows..."
+                aria-label="Search rows"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="table-search-clear"
+                  aria-label="Clear search"
+                  title="Clear search"
+                  onClick={() => setSearchQuery('')}
+                >
+                  <X size={11} />
+                </button>
               )}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row, r) => {
-              const cells =
-                row.length === headers.length
-                  ? row
-                  : headers.map((_, i) => row[i] ?? '');
-              return (
-                <tr key={r} style={{ height: rowHeights[r] }}>
-                  {cells.map((cell, c) => {
-                    const isFirst = c === 0;
-                    if (!editable) {
-                      return (
-                        <td key={c} className="table-cell table-cell-readonly">
-                          {formatCell(cell)}
-                        </td>
-                      );
-                    }
-                    return (
-                      <td
-                        key={c}
-                        className={
-                          isFirst ? 'table-cell table-cell-first' : 'table-cell'
-                        }
-                      >
-                        <div className="table-cell-inner">
-                          <PropertyItem
-                            type="text"
-                            value={cell}
-                            propId={c}
-                            updateValue={(_, value) => editCell(r, c, value)}
-                            blurStopPropagation={true}
-                          />
-                          {isFirst && (
+            </div>
+            {isFiltered && (
+              <span className="table-toolbar-count">
+                {displayRows.length} of {rows.length}{' '}
+                {rows.length === 1 ? 'row' : 'rows'}
+              </span>
+            )}
+            {isViewModified && canEdit && !locked && (
+              <span className="table-toolbar-notice">
+                Editing paused while sorted/filtered
+              </span>
+            )}
+            {isViewModified && (
+              <button
+                type="button"
+                className="table-toolbar-reset"
+                onClick={handleResetView}
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        )}
+        <div className="table-scroll">
+          <table
+            className="table-native"
+            style={{ tableLayout: 'fixed', width: totalWidth }}
+          >
+            <colgroup>
+              {colWidths.map((w, i) => (
+                <col key={i} style={{ width: w }} />
+              ))}
+              {editable && <col style={{ width: 24 }} />}
+            </colgroup>
+            <thead>
+              <tr>
+                {headers.map((h, c) => {
+                  const headerLabel = String(formatCell(h ?? ''));
+                  const isColSorted = activeSort.col === c;
+                  const columnTitle = headerLabel || `column ${c + 1}`;
+                  const sortLabel = `Sort by ${columnTitle}`;
+                  return (
+                    <th
+                      key={c}
+                      scope="col"
+                      aria-sort={ariaSort(activeSort, c)}
+                      className={
+                        isColSorted
+                          ? 'table-header-cell table-header-sorted'
+                          : 'table-header-cell'
+                      }
+                    >
+                      <div className="table-header-inner">
+                        {editable ? (
+                          <>
+                            <PropertyItem
+                              type="text"
+                              value={h}
+                              propId={c}
+                              updateValue={(_, value) => editHeader(c, value)}
+                              blurStopPropagation={true}
+                            />
                             <button
                               type="button"
-                              className="table-delete-row"
-                              title="Delete row"
-                              onClick={() => deleteRow(r)}
+                              className="table-sort-btn"
+                              title={sortLabel}
+                              aria-label={sortLabel}
+                              onClick={() => handleSort(c)}
+                            >
+                              <span
+                                className="table-sort-caret table-sort-caret-idle"
+                                aria-hidden="true"
+                              >
+                                {sortGlyph(null)}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="table-delete-col"
+                              title="Delete column"
+                              onClick={() => deleteCol(c)}
                             >
                               ×
                             </button>
-                          )}
-                        </div>
-                        {isFirst && (
-                          <div
-                            className="row-resize-handle"
-                            aria-hidden="true"
-                            onMouseDown={(ev) => startResize('row', r, ev)}
-                          />
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="table-sort-btn table-sort-btn-full"
+                            title={sortLabel}
+                            onClick={() => handleSort(c)}
+                          >
+                            <span className="table-header-text">
+                              {formatCell(h)}
+                            </span>
+                            <span
+                              className={
+                                'table-sort-caret ' +
+                                (isColSorted
+                                  ? 'table-sort-caret-active'
+                                  : 'table-sort-caret-idle')
+                              }
+                              aria-hidden="true"
+                            >
+                              {sortGlyph(isColSorted ? activeSort.dir : null)}
+                            </span>
+                          </button>
                         )}
-                      </td>
-                    );
-                  })}
-                  {editable && <td />}
-                </tr>
-              );
-            })}
-            {editable && (
-              <tr>
-                <td colSpan={headers.length + 1} className="table-add-row">
-                  <button type="button" onClick={addRow}>
-                    + Add row
-                  </button>
-                </td>
+                      </div>
+                      {editable && (
+                        <div
+                          className="col-resize-handle"
+                          aria-hidden="true"
+                          onMouseDown={(ev) => startResize('col', c, ev)}
+                        />
+                      )}
+                    </th>
+                  );
+                })}
+                {editable && (
+                  <th className="table-add-col">
+                    <button type="button" title="Add column" onClick={addCol}>
+                      +
+                    </button>
+                  </th>
+                )}
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {rows.length > 0 && displayRows.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={Math.max(headers.length, 1)}
+                    className="table-no-matches"
+                  >
+                    No matching rows.
+                  </td>
+                </tr>
+              ) : (
+                displayRows.map(({ cells, originalIndex }) => (
+                  <tr
+                    key={originalIndex}
+                    style={{ height: rowHeights[originalIndex] }}
+                  >
+                    {cells.map((cell, c) => {
+                      const isFirst = c === 0;
+                      if (!editable) {
+                        return (
+                          <td
+                            key={c}
+                            className="table-cell table-cell-readonly"
+                          >
+                            {formatCell(cell)}
+                          </td>
+                        );
+                      }
+                      return (
+                        <td
+                          key={c}
+                          className={
+                            isFirst
+                              ? 'table-cell table-cell-first'
+                              : 'table-cell'
+                          }
+                        >
+                          <div className="table-cell-inner">
+                            <PropertyItem
+                              type="text"
+                              value={cell}
+                              propId={c}
+                              updateValue={(_, value) =>
+                                editCell(originalIndex, c, value)
+                              }
+                              blurStopPropagation={true}
+                            />
+                            {isFirst && (
+                              <button
+                                type="button"
+                                className="table-delete-row"
+                                title="Delete row"
+                                onClick={() => deleteRow(originalIndex)}
+                              >
+                                ×
+                              </button>
+                            )}
+                          </div>
+                          {isFirst && (
+                            <div
+                              className="row-resize-handle"
+                              aria-hidden="true"
+                              onMouseDown={(ev) =>
+                                startResize('row', originalIndex, ev)
+                              }
+                            />
+                          )}
+                        </td>
+                      );
+                    })}
+                    {editable && <td />}
+                  </tr>
+                ))
+              )}
+              {editable && (
+                <tr>
+                  <td colSpan={headers.length + 1} className="table-add-row">
+                    <button type="button" onClick={addRow}>
+                      + Add row
+                    </button>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </Pane>
   );

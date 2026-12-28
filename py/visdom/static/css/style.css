@@ -716,9 +716,110 @@ button[title="export latex"].active {
 }
 
 .content-table {
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   height: 100%;
   background-color: #ffffff;
+}
+
+.table-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 8px;
+  background-color: #fafafa;
+  border-bottom: 1px solid #dedede;
+  font-size: 12px;
+  color: #555;
+}
+
+.table-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 180px;
+  min-width: 110px;
+}
+
+.table-search-icon {
+  position: absolute;
+  left: 6px;
+  color: #888;
+  pointer-events: none;
+}
+
+.table-search-input {
+  width: 100%;
+  padding: 2px 22px 2px 22px;
+  font-family: inherit;
+  font-size: 12px;
+  color: #333;
+  background-color: #fff;
+  border: 1px solid #dedede;
+  border-radius: 3px;
+}
+
+.table-search-input:focus {
+  outline: none;
+  border-color: #3b5998;
+}
+
+.table-search-clear {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #777;
+  cursor: pointer;
+}
+
+.table-search-clear:hover {
+  color: #333;
+}
+
+.table-toolbar-count {
+  color: #3b5998;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.table-toolbar-notice {
+  color: #666;
+  font-size: 11px;
+  font-style: italic;
+  white-space: nowrap;
+}
+
+.table-toolbar-reset {
+  margin-left: auto;
+  padding: 1px 6px;
+  font-family: inherit;
+  font-size: 11px;
+  color: #3b5998;
+  background-color: #fff;
+  border: 1px solid #dedede;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.table-toolbar-reset:hover {
+  border-color: #3b5998;
+  background-color: #f0f4fc;
+}
+
+.table-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 
 .table-native {
@@ -739,17 +840,83 @@ button[title="export latex"].active {
   font-weight: bold;
 }
 
+.table-native th.table-header-sorted {
+  background-color: #e6ecfa;
+}
+
 .table-header-inner {
   display: flex;
   align-items: center;
-  padding: 4px 8px;
+  gap: 2px;
+  padding: 4px 6px;
 }
 
 .table-header-text {
+  flex: 1 1 auto;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   display: block;
+}
+
+.table-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.table-sort-btn-full {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  justify-content: space-between;
+  padding: 0;
+  text-align: left;
+}
+
+.table-sort-btn:focus-visible {
+  outline: 2px solid #3b5998;
+  outline-offset: -2px;
+}
+
+.table-sort-caret {
+  flex: 0 0 auto;
+  width: 11px;
+  font-size: 9px;
+  line-height: 1;
+  text-align: center;
+}
+
+.table-sort-caret-idle {
+  color: #6b7280;
+}
+
+.table-sort-caret-active {
+  color: #3b5998;
+}
+
+.table-header-cell:hover .table-sort-btn,
+.table-header-cell:hover .table-sort-caret-idle {
+  color: #3b5998;
+}
+
+.table-header-sorted .table-sort-btn {
+  color: #3b5998;
+}
+
+.table-no-matches {
+  padding: 12px 8px;
+  text-align: center;
+  color: #666;
+  font-style: italic;
 }
 
 .table-cell-inner {
@@ -758,7 +925,16 @@ button[title="export latex"].active {
   height: 100%;
 }
 
-.table-native th input[type="text"],
+.table-native th input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  padding: 2px 2px;
+  background: transparent;
+  font-family: inherit;
+  font-size: inherit;
+}
+
 .table-native td input[type="text"] {
   flex: 1 1 auto;
   min-width: 0;
