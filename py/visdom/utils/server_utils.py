@@ -1064,10 +1064,11 @@ def label_named_traces(traces, name, legend):
         trace = traces[index]
         if trace.get("name") == label:
             continue
-        if label == name:
+        identity = trace.get(TRACE_NAME_KEY, name)
+        if label == identity:
             trace.pop(TRACE_NAME_KEY, None)
         else:
-            trace[TRACE_NAME_KEY] = name
+            trace[TRACE_NAME_KEY] = identity
         trace["name"] = label
 
 

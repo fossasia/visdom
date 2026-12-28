@@ -40,11 +40,12 @@ def trace_identity(trace):
 
 
 def trace_identity_indices(traces, name):
-    """Indices for ``name``, keeping explicit identities separate from labels.
+    """Indices for ``name``, preferring stored identity over visible label.
 
-    A visible label on one trace can equal another trace's original name. An
-    explicit Visdom identity takes precedence in that case; visible names are
-    fallbacks only for traces without an explicit identity.
+    If any trace carries ``TRACE_NAME_KEY == name``, only those traces match.
+    Otherwise, fall back to visible ``name`` matches, preferring traces without
+    an explicit identity so a colliding label does not shadow another trace's
+    original name.
     """
     explicit = [
         index
@@ -53,11 +54,14 @@ def trace_identity_indices(traces, name):
     ]
     if explicit:
         return explicit
-    return [
+    unkeyed = [
         index
         for index, trace in enumerate(traces)
         if TRACE_NAME_KEY not in trace and trace.get("name") == name
     ]
+    if unkeyed:
+        return unkeyed
+    return [index for index, trace in enumerate(traces) if trace.get("name") == name]
 
 
 def _reinit_warn_once_lock_after_fork():

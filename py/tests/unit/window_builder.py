@@ -661,15 +661,24 @@ def test_a_named_one_entry_legend_keeps_the_name_as_identity(two_trace_pane):
     assert UpdateHandler.resolve_trace_idxs(
         two_trace_pane["content"]["data"], "train"
     ) == [0]
-    assert (
-        UpdateHandler.resolve_trace_idxs(two_trace_pane["content"]["data"], "Loss")
-        == []
-    )
+    assert UpdateHandler.resolve_trace_idxs(
+        two_trace_pane["content"]["data"], "Loss"
+    ) == [0]
 
     # Addressed by the same name again, the relabelled trace is found and kept.
     update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["Loss 2"]}})
     assert trace_names(two_trace_pane) == ["Loss 2", "val"]
     assert trace_keys(two_trace_pane) == ["train", None]
+
+    # Addressed by the current visible label, the original identity stays intact.
+    update_window(two_trace_pane, {"name": "Loss 2", "opts": {"legend": ["Loss 3"]}})
+    assert trace_names(two_trace_pane) == ["Loss 3", "val"]
+    assert trace_keys(two_trace_pane) == ["train", None]
+
+    # Restoring the original name via the visible label drops the stored key.
+    update_window(two_trace_pane, {"name": "Loss 3", "opts": {"legend": ["train"]}})
+    assert trace_names(two_trace_pane) == ["train", "val"]
+    assert trace_keys(two_trace_pane) == [None, None]
 
 
 def test_relabelling_a_trace_back_to_its_name_drops_the_key(two_trace_pane):
@@ -690,6 +699,12 @@ def test_hidden_identity_is_not_confused_with_another_visible_name(two_trace_pan
     update_window(two_trace_pane, {"name": "train", "opts": {"legend": ["val"]}})
     assert trace_names(two_trace_pane) == ["val", "val"]
     assert trace_keys(two_trace_pane) == ["train", None]
+    assert UpdateHandler.resolve_trace_idxs(
+        two_trace_pane["content"]["data"], "train"
+    ) == [0]
+    assert UpdateHandler.resolve_trace_idxs(
+        two_trace_pane["content"]["data"], "val"
+    ) == [1]
 
 
 @pytest.mark.parametrize(

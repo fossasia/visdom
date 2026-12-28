@@ -1746,11 +1746,11 @@ def test_appends_to_a_relabelled_named_trace_take_the_fast_path():
 
 
 def test_a_relabelled_trace_resolves_next_to_an_unnamed_one():
-    """The kept name is matched without reading a label the other trace lacks."""
+    """Stored identity matches first; visible name is the fallback."""
     pdata = [{"type": "scatter"}, {"name": "Loss", "_visdom_trace_name": "train"}]
 
     assert UpdateHandler.resolve_trace_idxs(pdata, "train") == [1]
-    assert UpdateHandler.resolve_trace_idxs(pdata, "Loss") == []
+    assert UpdateHandler.resolve_trace_idxs(pdata, "Loss") == [1]
     assert UpdateHandler.resolve_trace_idxs(pdata, None) == [0, 1]
 
 
@@ -1773,6 +1773,28 @@ def test_explicit_identity_takes_precedence_over_another_traces_visible_name():
     UpdateHandler.update(pane, args, *CAPS)
     assert pane["content"]["data"][0]["x"][-1] == 9
     assert pane["content"]["data"][1]["x"] == untouched
+
+
+def test_append_and_remove_by_visible_name_after_legend_rename():
+    """When no stored identity matches, append and remove fall back to visible name."""
+    pane = legended_pane(["train", "val"])
+    relabel = trace_append_args(name="train", opts={"legend": ["Training loss"]})
+    pane, _ = UpdateHandler.update_packet(pane, relabel, *CAPS)
+
+    append_args = {
+        "data": [{"type": "scatter", "x": [9], "y": [9]}],
+        "name": "Training loss",
+        "append": True,
+    }
+    assert UpdateHandler.appendable(pane, append_args) is True
+    assert_patches_agree(pane, append_args)
+    pane, _ = UpdateHandler.update_packet(pane, append_args, *CAPS)
+    assert [d["name"] for d in pane["content"]["data"]] == ["Training loss", "val"]
+    assert pane["content"]["data"][0]["x"][-1] == 9
+
+    remove_args = {"name": "Training loss", "delete": True}
+    pane, _ = UpdateHandler.update_packet(pane, remove_args, *CAPS)
+    assert [d["name"] for d in pane["content"]["data"]] == ["val"]
 
 
 @pytest.mark.parametrize(

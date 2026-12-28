@@ -950,6 +950,52 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
         )
         self.assertNotIn("_visdom_trace_name", data[0])
 
+    def test_append_and_remove_by_visible_name_after_one_entry_legend_rename(self):
+        vis = self.client(True)
+        self.relabelled(vis, "visible_fallback")
+        vis.line(
+            X=np.array([1]),
+            Y=np.array([2.0]),
+            win="visible_fallback",
+            update="append",
+            name="Training loss",
+        )
+        self.assertEqual(
+            self.traces("visible_fallback"),
+            [("Training loss", [1.0, 2.0]), ("val", [1.0])],
+        )
+        vis.line(
+            X=None,
+            Y=None,
+            win="visible_fallback",
+            update="remove",
+            name="Training loss",
+        )
+        self.assertEqual(self.traces("visible_fallback"), [("val", [1.0])])
+
+    def test_repeated_rename_via_visible_name_preserves_original_identity(self):
+        vis = self.client(True)
+        self.relabelled(vis, "repeated_visible_rename")
+        vis.line(
+            X=np.array([1]),
+            Y=np.array([2.0]),
+            win="repeated_visible_rename",
+            update="append",
+            name="Training loss",
+            opts=dict(legend=["Final loss"]),
+        )
+        vis.line(
+            X=np.array([2]),
+            Y=np.array([3.0]),
+            win="repeated_visible_rename",
+            update="append",
+            name="train",
+        )
+        self.assertEqual(
+            self.traces("repeated_visible_rename"),
+            [("Final loss", [1.0, 2.0, 3.0]), ("val", [1.0])],
+        )
+
 
 class TestWindowOrdering(VisdomHTTPTestCase):
     def test_windows_are_indexed_in_creation_order(self):
