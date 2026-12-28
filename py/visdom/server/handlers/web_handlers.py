@@ -721,13 +721,28 @@ class UpdateHandler(BaseHandler):
             direction in ("appendRow", "prependRow", "appendColumn", "prependColumn")
             and new_data
             and not args.get("delete")
-            and new_data[0].get("type") == "heatmap"
         ):
-            targets = UpdateHandler.resolve_trace_idxs(pdata, args.get("name"))
-            if len(targets) == 1 and pdata[targets[0]]["type"] == "heatmap":
-                axis = "x" if direction.endswith("Row") else "y"
-                labels = new_data[0].get(axis)
-                if labels is not None and labels != pdata[targets[0]].get(axis):
+            name = args.get("name")
+            legend = args.get("opts", {}).get("legend")
+            targets = UpdateHandler.resolve_trace_idxs(pdata, name)
+            # update_window renames every matching named trace before the
+            # later lookup, so a renamed target becomes a new trace insertion.
+            if name is not None and is_legend(legend) and legend and legend[0] != name:
+                targets = []
+            axis = "x" if direction.endswith("Row") else "y"
+            for target, incoming in zip(targets, new_data):
+                existing = pdata[target]
+                if existing.get("type") != "heatmap":
+                    continue
+                labels = incoming.get(axis)
+                stored_labels = existing.get(axis)
+                # Compare JSON values so booleans are distinct from numbers.
+                if (
+                    labels is not None
+                    and stored_labels is not None
+                    and json.dumps(labels, sort_keys=True)
+                    != json.dumps(stored_labels, sort_keys=True)
+                ):
                     raise tornado.web.HTTPError(
                         400,
                         reason="heatmap update labels must match the existing {} axis".format(
