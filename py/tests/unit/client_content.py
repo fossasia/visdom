@@ -1757,6 +1757,110 @@ def test_the_constructor_still_builds_otherwise(raise_exceptions, status):
     assert client.raise_exceptions is raise_exceptions
 
 
+def test_the_constructor_error_leaves_out_a_password_in_the_url():
+    with pytest.raises(ConnectionError) as caught:
+        _construct(
+            (502, "Bad Gateway", "<html>"),
+            raise_exceptions=True,
+            server="http://user:secret@localhost",
+        )
+    assert str(caught.value) == (
+        "Could not connect to server at http://localhost:8097: "
+        "it answered 502 Bad Gateway."
+    )
+
+
+def test_the_status_is_kept_when_a_server_error_is_raised(offline_client):
+    offline_client.raise_exceptions = True
+    _answering(offline_client, (500, "why", "<html>"))
+    with pytest.raises(visdom.ServerError):
+        offline_client._handle_post("http://localhost:8097/x")
+    assert offline_client._last_post_status == 500
+
+
+def _answering_by_env(client, failing):
+    """Answer each POST by its eid: ``failing`` maps an eid to its error status.
+
+    Returns the list the eids are recorded in, in the order they were sent.
+    """
+    sent = []
+
+    def post(url, data=None, **kwargs):
+        eid = json.loads(data).get("eid")
+        sent.append(eid)
+        if eid in failing:
+            return Mock(status_code=failing[eid], reason="why", text="<%s>" % eid)
+        return Mock(status_code=200, reason="OK", text=eid)
+
+    client._session = Mock(post=Mock(side_effect=post))
+    client._pid = os.getpid()
+    client.__dict__.pop("_handle_post", None)
+    return sent
+
+
+def test_delete_envs_sends_every_delete_before_raising(offline_client):
+    offline_client.raise_exceptions = True
+    sent = _answering_by_env(offline_client, {"b": 500, "c": 404})
+    with patch.object(visdom.logger, "warning") as warning:
+        with pytest.raises(visdom.ServerError) as caught:
+            offline_client.delete_envs(["a", "b", "c", "d"])
+    assert sent == ["a", "b", "c", "d"]
+    assert (caught.value.status, caught.value.body) == (500, "<b>")
+    assert "2 environment deletes failed" in warning.call_args[0][0] % (
+        warning.call_args[0][1:]
+    )
+
+
+@pytest.mark.parametrize("raise_exceptions", [False, None])
+def test_delete_envs_returns_the_error_pages_otherwise(
+    offline_client, raise_exceptions
+):
+    offline_client.raise_exceptions = raise_exceptions
+    sent = _answering_by_env(offline_client, {"b": 500})
+    assert offline_client.delete_envs(["a", "b", "c"]) == ["a", "<b>", "c"]
+    assert sent == ["a", "b", "c"]
+
+
+def _write_log(tmp_path, eids):
+    path = tmp_path / "replay.log"
+    path.write_text(
+        "".join(json.dumps(["events", {"eid": e, "win": "w"}]) + "\n" for e in eids)
+    )
+    return str(path)
+
+
+def test_replay_log_sends_every_line_before_raising(offline_client, tmp_path):
+    offline_client.raise_exceptions = True
+    sent = _answering_by_env(offline_client, {"b": 409, "d": 500})
+    log = _write_log(tmp_path, ["a", "b", "c", "d", "e"])
+    with patch.object(visdom.logger, "warning"):
+        with pytest.raises(visdom.ServerError) as caught:
+            offline_client.replay_log(log)
+    assert sent == ["a", "b", "c", "d", "e"]
+    assert caught.value.status == 409
+
+
+def test_replay_log_with_one_failure_raises_it_without_a_count(
+    offline_client, tmp_path
+):
+    offline_client.raise_exceptions = True
+    _answering_by_env(offline_client, {"c": 500})
+    with patch.object(visdom.logger, "warning") as warning:
+        with pytest.raises(visdom.ServerError):
+            offline_client.replay_log(_write_log(tmp_path, ["a", "c"]))
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize("raise_exceptions", [True, False, None])
+def test_replay_log_without_failures_raises_nothing(
+    offline_client, tmp_path, raise_exceptions
+):
+    offline_client.raise_exceptions = raise_exceptions
+    sent = _answering_by_env(offline_client, {} if raise_exceptions else {"b": 500})
+    assert offline_client.replay_log(_write_log(tmp_path, ["a", "b"])) is None
+    assert sent == ["a", "b"]
+
+
 @pytest.mark.parametrize("status", [400, 404, 500, 502])
 def test_win_exists_raises_for_an_error_status(offline_client, status):
     """Only check_connection() turns a server error into an answer."""

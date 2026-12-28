@@ -259,6 +259,14 @@ def _raise_for_status(status, reason, body):
         raise ServerError(status, reason, body)
 
 
+def _raise_first(errors, what):
+    """Raise the first of ``errors``, once every call has been made."""
+    if len(errors) > 1:
+        logger.warning("%d %s failed; raising the first", len(errors), what)
+    if errors:
+        raise errors[0]
+
+
 def _json_object(text):
     """``text`` decoded as a JSON object, or None if it isn't one."""
     try:
@@ -2859,6 +2867,8 @@ class Visdom(object):
         """Delete a list of environments.
 
         Validate all environment ID types before sending any delete request.
+        A delete the server fails doesn't stop the others; with
+        raise_exceptions, the first ServerError is raised once all were sent.
         """
         if not isinstance(env_list, list):
             raise TypeError("env_list must be a list of strings")
@@ -2866,9 +2876,14 @@ class Visdom(object):
         for env in env_list:
             if not isinstance(env, str):
                 raise TypeError(f"Environment ID must be a string, got {type(env)}")
-        responses = []
+        responses, errors = [], []
         for env in env_list:
-            responses.append(self.delete_env(env))
+            try:
+                responses.append(self.delete_env(env))
+            except ServerError as e:
+                errors.append(e)
+                responses.append(e.body)
+        _raise_first(errors, "environment deletes")
         return responses
 
     def delete_env(self, env):
@@ -3015,12 +3030,20 @@ class Visdom(object):
         """
         This function takes the contents of a visdom log and replays them to
         the current server to restore the state or handle any missing entries.
+
+        A call the server fails doesn't stop the replay; with raise_exceptions,
+        the first ServerError is raised once every line was sent.
         """
         with open(log_filename) as f:
             log_entries = f.readlines()
+        errors = []
         for entry in log_entries:
             endpoint, msg = json.loads(entry)
-            self._send(msg, endpoint, from_log=True)
+            try:
+                self._send(msg, endpoint, from_log=True)
+            except ServerError as e:
+                errors.append(e)
+        _raise_first(errors, "replayed calls")
 
     def restore_run(self, json_path, env=None, delay=None):
         """Replay plots from a run recorded with ``record_data=True``.
