@@ -133,10 +133,6 @@ class ExistsHandler(BaseHandler):
         self.wrap_func(self, args)
 
 
-class HeatmapUpdateError(ValueError):
-    """A directional heatmap update that cannot safely be applied."""
-
-
 class UpdateHandler(BaseHandler):
     #: Trace types whose append is a plain push onto the end of each axis.
     #: ``heatmap`` is not one of them: its own branch rewrites ``z`` and the
@@ -291,68 +287,6 @@ class UpdateHandler(BaseHandler):
         if name is None:
             return list(range(len(pdata)))
         return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
-
-    @staticmethod
-    def heatmap_labels_match(left, right):
-        """Compare JSON category values without equating booleans and numbers."""
-        if isinstance(left, list) and isinstance(right, list):
-            return len(left) == len(right) and all(
-                UpdateHandler.heatmap_labels_match(a, b) for a, b in zip(left, right)
-            )
-        return left == right and isinstance(left, bool) == isinstance(right, bool)
-
-    @staticmethod
-    def heatmap_matrix_shape(matrix):
-        """Return the dimensions of a nonempty rectangular heatmap matrix."""
-        if (
-            not isinstance(matrix, list)
-            or not matrix
-            or not isinstance(matrix[0], list)
-            or not matrix[0]
-            or any(
-                not isinstance(row, list) or len(row) != len(matrix[0])
-                for row in matrix
-            )
-        ):
-            raise HeatmapUpdateError(
-                "matrix must contain nonempty rows of equal length"
-            )
-        return len(matrix), len(matrix[0])
-
-    @staticmethod
-    def validate_directional_heatmap(existing, incoming, axis):
-        """Check the matrix and the growing labels before changing the pane."""
-        height, width = UpdateHandler.heatmap_matrix_shape(existing.get("z"))
-        new_height, new_width = UpdateHandler.heatmap_matrix_shape(incoming.get("z"))
-        if axis == "x" and width != new_width:
-            raise HeatmapUpdateError("number of columns must match the existing matrix")
-        if axis == "y" and height != new_height:
-            raise HeatmapUpdateError("number of rows must match the existing matrix")
-
-        growing_axis = "y" if axis == "x" else "x"
-        old_labels = existing.get(growing_axis)
-        labels = incoming.get(growing_axis)
-        if (old_labels is None) != (labels is None):
-            raise HeatmapUpdateError(
-                "labels must be present on both or neither growing axis"
-            )
-        if labels is not None:
-            count = new_height if growing_axis == "y" else new_width
-            old_count = height if growing_axis == "y" else width
-            if (
-                not isinstance(old_labels, list)
-                or len(old_labels) != old_count
-                or not isinstance(labels, list)
-                or len(labels) != count
-            ):
-                raise HeatmapUpdateError(
-                    "growing axis labels must match the new matrix size"
-                )
-            if any(
-                label in old_labels or label in labels[:i]
-                for i, label in enumerate(labels)
-            ):
-                raise HeatmapUpdateError("growing axis labels must be unique")
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -777,50 +711,6 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        # A directional heatmap update grows one axis and keeps the other
-        # unchanged. If the client supplied labels for the unchanged axis,
-        # they must match its existing order; otherwise positional insertion
-        # would silently associate values with the wrong labels. Check before
-        # updating window options so a rejected request cannot alter the pane.
-        direction = args.get("updateDir")
-        if (
-            direction in ("appendRow", "prependRow", "appendColumn", "prependColumn")
-            and new_data
-            and not args.get("delete")
-        ):
-            name = args.get("name")
-            legend = args.get("opts", {}).get("legend")
-            targets = UpdateHandler.resolve_trace_idxs(pdata, name)
-            # update_window renames every matching named trace before the
-            # later lookup, so a renamed target becomes a new trace insertion.
-            if name is not None and is_legend(legend) and legend and legend[0] != name:
-                targets = []
-            # The directional heatmap path supports one target. Sending a
-            # multi-target heatmap update to the generic path changes labels
-            # without growing the matrix, so reject it before any mutation.
-            if len(targets) > 1 and any(
-                pdata[target].get("type") == "heatmap"
-                for target, _ in zip(targets, new_data)
-            ):
-                raise HeatmapUpdateError("directional updates require a single target")
-            axis = "x" if direction.endswith("Row") else "y"
-            for target, incoming in zip(targets, new_data):
-                existing = pdata[target]
-                if existing.get("type") != "heatmap":
-                    raise HeatmapUpdateError(
-                        "directional updates require a heatmap target"
-                    )
-                UpdateHandler.validate_directional_heatmap(existing, incoming, axis)
-                labels = incoming.get(axis)
-                stored_labels = existing.get(axis)
-                if (
-                    labels is not None
-                    and stored_labels is not None
-                    and not UpdateHandler.heatmap_labels_match(labels, stored_labels)
-                ):
-                    raise HeatmapUpdateError(
-                        "labels must match the existing {} axis".format(axis)
-                    )
         p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
@@ -858,20 +748,59 @@ class UpdateHandler(BaseHandler):
             new_data = new_data[0]
             dz = new_data["z"]
             updateDir = args["updateDir"]
-            # Older recorded and raw calls may omit the redundant append flag.
-            append = append or updateDir in (
-                "appendRow",
-                "prependRow",
-                "appendColumn",
-                "prependColumn",
-            )
 
-            # Directional matrix dimensions and labels were checked above,
-            # before updating the window's options or layout.
+            # first check if operation is valid
             if updateDir != "replace":
+                unchanged_axis = (
+                    "x" if updateDir in ["appendRow", "prependRow"] else "y"
+                )
+                if (
+                    plot.get(unchanged_axis) is not None
+                    and new_data.get(unchanged_axis) is not None
+                    and plot[unchanged_axis] != new_data[unchanged_axis]
+                ):
+                    logging.error(
+                        "ERROR: The unchanged heatmap axis labels must match."
+                    )
+                    return p
                 del new_data["z"]
-                checkdir = "y" if updateDir.endswith("Row") else "x"
-                updateNames = new_data.get(checkdir) is not None
+
+                if updateDir in ["appendRow", "prependRow"]:
+                    checkdir = "y"
+                    if len(plot["z"][0]) != len(dz[0]):
+                        logging.error(
+                            "ERROR: There is a mismatch between the number of columns in existing plot ('%i') and new data ('%i')."
+                            % (len(plot["z"][0]), len(dz[0]))
+                        )
+                        return p
+                else:
+                    checkdir = "x"
+                    if len(plot["z"]) != len(dz):
+                        logging.error(
+                            "ERROR: There is a mismatch between the number of rows in existing plot ('%i') and new data ('%i')."
+                            % (len(plot["z"]), len(dz))
+                        )
+                        return p
+                updateNames = False
+                if plot[checkdir] is not None and new_data[checkdir] is not None:
+                    updateNames = True
+                    if plot[checkdir] is not None and any(
+                        label in plot[checkdir] for label in new_data[checkdir]
+                    ):
+                        logging.error(
+                            "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
+                        )
+                        return p
+                elif plot[checkdir] is not None:
+                    logging.error(
+                        "ERROR: The column names have been specified in plot, however the requested update does not specify column names."
+                    )
+                    return p
+                elif new_data[checkdir] is not None:
+                    logging.error(
+                        "ERROR: The column names have been specified for update, however the plot to update does not specify column names."
+                    )
+                    return p
 
             # append according to direction
             if updateDir == "appendRow":
@@ -1194,10 +1123,6 @@ class UpdateHandler(BaseHandler):
                 handler.max_image_history,
                 handler.max_plot_history,
             )
-        except HeatmapUpdateError as exc:
-            handler.set_status(400)
-            handler.write_text("heatmap update rejected: {}".format(exc))
-            return
         except (TypeError, ValueError) as exc:
             if is_image_slider_update:
                 handler.set_status(400)
