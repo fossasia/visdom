@@ -276,15 +276,21 @@ def isndarray(n):
 
 def _frame_rate(fps):
     # PyAV wants an int or Fraction, but OpenCV and others give fps as a float.
+    if not fps:
+        return fps  # None or 0 keeps PyAV's default rate, as before
     if isinstance(fps, numbers.Rational):
-        return Fraction(int(fps.numerator), int(fps.denominator))
-    fps = float(fps)
-    if not math.isfinite(fps):
-        raise ValueError("fps should be a finite number, got %r" % fps)
-    # Up to 1001 keeps NTSC rates exact, e.g. 29.97002997 -> 30000/1001.
-    rate = Fraction(fps).limit_denominator(1001)
-    if rate <= 0:
-        raise ValueError("fps is too small to encode, got %r" % fps)
+        rate = Fraction(int(fps.numerator), int(fps.denominator))
+    else:
+        fps = float(fps)
+        if not math.isfinite(fps):
+            raise ValueError("fps should be a finite number, got %r" % fps)
+        # Up to 1001 keeps NTSC rates exact, e.g. 29.97002997 -> 30000/1001.
+        rate = Fraction(fps).limit_denominator(1001)
+        if rate <= 0:
+            raise ValueError("fps is too small to encode, got %r" % fps)
+    if max(rate.numerator, rate.denominator) > 2**31 - 1:
+        # the encoder keeps both in 32 bits
+        raise ValueError("fps is too large to encode, got %r" % fps)
     return rate
 
 
@@ -4050,6 +4056,9 @@ class Visdom(object):
         opts["autoplay"] = opts.get("autoplay", False)
         _title2str(opts)
         _assert_opts(opts)
+        fps = opts["fps"]
+        if isnum(fps) and not isinstance(fps, (int, float, np.number)):
+            opts["fps"] = float(fps)  # a Fraction or Decimal, which json can't send
         assert (
             tensor is not None or videofile is not None
         ), "should specify video tensor or file"
