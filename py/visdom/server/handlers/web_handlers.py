@@ -1980,16 +1980,16 @@ def _write_time(args):
     at = args.get("timestamp")
     if at is None:
         return None
-    if (
-        isinstance(at, bool)
-        or not isinstance(at, (int, float))
-        or not math.isfinite(at)
-        or at < 0
-    ):
+    if not isinstance(at, bool) and isinstance(at, (int, float)):
+        try:
+            at = float(at)
+        except OverflowError:
+            pass  # an int too big for a float
+    if not isinstance(at, float) or not math.isfinite(at) or at < 0:
         raise tornado.web.HTTPError(
             400, reason="'timestamp' must be a finite number of seconds >= 0"
         )
-    return float(at)
+    return at
 
 
 class ExperimentLogHandler(BaseHandler):

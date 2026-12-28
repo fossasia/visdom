@@ -151,8 +151,10 @@ class TestTagsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(store.get_experiment("main").created_at, 9.0)
 
     def test_a_bad_tags_timestamp_is_400(self):
-        body = {"action": "set", "eid": "main", "tags": {"a": "b"}, "timestamp": "9"}
-        self.assertEqual(self.post_json("/experiments/tags", body).code, 400)
+        body = {"action": "set", "eid": "main", "tags": {"a": "b"}}
+        for bad in ("9", 10**400):
+            resp = self.post_json("/experiments/tags", dict(body, timestamp=bad))
+            self.assertEqual(resp.code, 400, bad)
 
     def test_invalid_tag_mapping_and_append_flag_return_400(self):
         response = self.post_json(

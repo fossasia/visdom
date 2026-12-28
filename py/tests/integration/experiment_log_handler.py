@@ -217,13 +217,10 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         self.assertTrue(before <= exp.created_at <= exp.finished_at <= time.time())
 
     def test_a_bad_timestamp_is_400_and_writes_nothing(self):
-        for bad in (True, "100", -1, float("inf"), [1], {"t": 1}):
-            body = json.dumps(
-                {"eid": "main", "action": "metrics", "metrics": {"a": 1}}
-            )[:-1]
-            body += ', "timestamp": {}}}'.format(
-                "Infinity" if bad == float("inf") else json.dumps(bad)
-            )
+        msg = {"eid": "main", "action": "metrics", "metrics": {"a": 1}}
+        nan, inf = float("nan"), float("inf")
+        for bad in (True, "100", -1, inf, nan, 10**400, [1], {"t": 1}):
+            body = json.dumps(dict(msg, timestamp=bad))
             resp = self.fetch("/experiments/log", method="POST", body=body)
             self.assertEqual(resp.code, 400, bad)
         self.assertIsNone(self.read_experiment("main"))

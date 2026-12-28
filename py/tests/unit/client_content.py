@@ -1885,6 +1885,7 @@ def _replay_answering(client, answer, answer_others=None):
 
     def send(msg, endpoint="events", **_):
         sent.append((endpoint, msg.get("action")))
+        client._last_response_status = 200
         if endpoint == "experiments/log":
             return answer(msg)
         if answer_others is not None:
@@ -2104,12 +2105,12 @@ def test_replay_log_deletes_an_env_where_the_log_did(logging_client):
 def test_a_failure_before_an_env_was_deleted_does_not_hold_the_next_run(
     logging_client,
 ):
-    logging_client.log_metrics({"acc": 0.1}, step=1)
-    logging_client.finish_experiment()
-    logging_client.delete_env("main")
-    logging_client.log_metrics({"acc": 0.2}, step=2)
-    logging_client.finish_experiment()
-    first = iter([False, _ok({"eid": "main"})])
+    logging_client.log_metrics({"acc": 0.1}, step=1, env="run")
+    logging_client.finish_experiment(env="run")
+    logging_client.delete_env("run")
+    logging_client.log_metrics({"acc": 0.2}, step=2, env="run")
+    logging_client.finish_experiment(env="run")
+    first = iter([False, _ok({"eid": "run"})])
 
     def answer(msg):
         if msg["action"] == "metrics" and msg["step"] == 1:
@@ -2119,6 +2120,44 @@ def test_a_failure_before_an_env_was_deleted_does_not_hold_the_next_run(
     sent = _replay_answering(logging_client, answer)
     assert sent.count(("experiments/log", "finish")) == 1
     assert sent[-1] == ("experiments/log", "finish")
+
+
+def _replay_after_delete(client, env, reply, status):
+    """Replay a failed metric, a delete answered with ``reply``, then a finish."""
+    client.log_metrics({"acc": 0.1}, step=1, env=env)
+    client.delete_env(env)
+    client.finish_experiment(env=env)
+
+    def others(endpoint, msg):
+        if endpoint == "delete_env":
+            client._last_response_status = status
+            return reply
+        return _stored(endpoint, msg)
+
+    answer = lambda msg: False if msg["action"] == "metrics" else _ok(msg)  # noqa: E731
+    with patch("visdom.logger.warning") as warning:
+        sent = _replay_answering(client, answer, others)
+    return sent, _warnings(warning)
+
+
+def test_deleting_main_does_not_free_a_held_finish(logging_client):
+    """The server never deletes main, so the failed metric is still missing."""
+    sent, messages = _replay_after_delete(logging_client, "main", "", 200)
+    assert ("experiments/log", "finish") not in sent
+    assert any("not finishing the experiment for 'main'" in m for m in messages)
+
+
+@pytest.mark.parametrize(
+    "reply, status",
+    [('{"success": false, "error": "disabled in readonly mode"}', 403), (False, None)],
+    ids=["refused", "no_connection"],
+)
+def test_a_delete_that_failed_does_not_free_a_held_finish(
+    logging_client, reply, status
+):
+    sent, messages = _replay_after_delete(logging_client, "run", reply, status)
+    assert ("experiments/log", "finish") not in sent
+    assert any("not finishing the experiment for 'run'" in m for m in messages)
 
 
 def _replay_refused_as_finished(client):
@@ -2157,6 +2196,11 @@ def test_replay_log_leaves_a_run_the_server_has_finished(logging_client):
         '"events"',
         '["events", [1]]',
         "null",
+        pytest.param("[" * 200000, id="too_deep"),
+        '["experiments/log", {"eid": ["a"], "action": "metrics"}]',
+        '["experiments/log", {"eid": {"a": 1}, "action": "metrics"}]',
+        '["experiments/log", {"eid": 5, "action": "metrics"}]',
+        '["experiments/log", {"eid": true, "action": "finish"}]',
     ],
 )
 def test_replay_log_skips_a_line_it_cannot_read(logging_client, line):
@@ -2164,6 +2208,20 @@ def test_replay_log_skips_a_line_it_cannot_read(logging_client, line):
     logging_client.log_metrics({"acc": 0.9}, step=1)
     with open(logging_client.log_to_filename, "a") as f:
         f.write(line + "\n\n")
+    logging_client.finish_experiment()
+    with patch("visdom.logger.warning") as warning:
+        sent = _replay_answering(logging_client, _ok)
+    assert sent == [("experiments/log", "metrics"), ("experiments/log", "finish")]
+    assert _warnings(warning) == [
+        "replay_log: skipping line 2 of %s, which isn't a logged call"
+        % logging_client.log_to_filename
+    ]
+
+
+def test_replay_log_skips_a_line_that_is_not_utf8(logging_client):
+    logging_client.log_metrics({"acc": 0.9}, step=1)
+    with open(logging_client.log_to_filename, "ab") as f:
+        f.write(b"\xff\xfe\x00\x81garbage\n")
     logging_client.finish_experiment()
     with patch("visdom.logger.warning") as warning:
         sent = _replay_answering(logging_client, _ok)
