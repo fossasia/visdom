@@ -243,6 +243,15 @@ def isnum(n):
     return isinstance(n, numbers.Number) and not isinstance(n, bool)
 
 
+def _is_finite_real(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return True
+
+
 def _audio_sample_rate(rate, channels):
     """``rate`` as an int that fits the WAV header of 16-bit audio.
 
@@ -6346,12 +6355,10 @@ class Visdom(object):
         pad = opts.get("pad", 15)
         thickness = opts.get("thickness", 20)
         orientation = opts.get("orientation", "h")
-        assert (
-            isinstance(pad, numbers.Number) and pad >= 0
-        ), "opts.pad must be a non-negative number"
-        assert (
-            isinstance(thickness, numbers.Number) and thickness > 0
-        ), "opts.thickness must be a positive number"
+        if not (_is_finite_real(pad) and pad >= 0):
+            raise AssertionError("opts.pad must be a non-negative number")
+        if not (_is_finite_real(thickness) and thickness > 0):
+            raise AssertionError("opts.thickness must be a positive number")
         assert orientation in ("h", "v"), "opts.orientation must be 'h' or 'v'"
 
         node = {"pad": pad, "thickness": thickness}
