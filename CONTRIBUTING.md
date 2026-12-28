@@ -38,7 +38,14 @@ Note that the variables `$ANACONDA_FOLDER`, `$PYTHON_VERSION`, and
 if you are installing from source or using another method of installing
 dependencies, the folder to use may be different.
 
-* View the `download.sh` script and either execute it to automatically download the resources or manually download all the files that it requests.
+* Static assets are downloaded automatically when the server starts via
+  `py/visdom/server/build.py` (`download_scripts()`). You can trigger the
+  download directly with:
+  ```bash
+  python -c "from visdom.server.build import download_scripts; download_scripts()"
+  ```
+  or inspect `py/visdom/server/build.py` to download the listed files manually
+  into the installed `visdom/static/` directory.
 
 * Restart the visdom server, try again, and check the JavaScript Console to
 confirm all dependencies are found.
