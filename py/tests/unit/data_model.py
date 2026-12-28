@@ -244,6 +244,26 @@ def test_save_layouts_writes_expected_file(store, env_path):
         assert fn.read() == "[]"
 
 
+def test_load_layouts_invalid_encoding_returns_empty(store, monkeypatch):
+    """An unreadable layout file does not abort server startup."""
+    store.save_layouts("[]")
+    real_open = open
+
+    def strict_open(path, mode="r", *args, **kwargs):
+        if os.fspath(path).endswith(
+            os.path.join("view", "layouts.json")
+        ) and "b" not in mode:
+            raise UnicodeDecodeError(
+                "utf-8", b"\xff", 0, 1, "invalid start byte"
+            )
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(
+        json_store_module, "open", strict_open, raising=False
+    )
+
+    assert store.load_layouts() == ""
+
 def test_load_layouts_missing_returns_empty(store):
     """load_layouts returns '' when no layout file has been written."""
     assert store.load_layouts() == ""
