@@ -85,6 +85,24 @@ def test_sunburst_rejects_infinite_sector_value(offline_client):
         )
 
 
+@pytest.mark.parametrize("dtype", [np.complex128, object])
+def test_sunburst_rejects_complex_sector_values(offline_client, dtype):
+    values = np.array([np.complex128(2 + 8j), np.complex128(1 + 9j)], dtype=dtype)
+
+    with pytest.raises(AssertionError, match="values must be real numbers"):
+        offline_client.sunburst(["root", "child"], ["", "root"], values)
+
+
+def test_sunburst_preserves_real_weight_conversion_for_mixed_tuple(capture_send):
+    values = (True, np.float16(0.3333), "2")
+
+    sent = capture_send(
+        lambda v: v.sunburst(["root", "a", "b"], ["", "root", "root"], values)
+    )
+
+    assert trace(sent)["values"] == [1.0, 0.333251953125, 2.0]
+
+
 def test_sunburst_sends_validated_weight_snapshot(capture_send):
     weights = np.array([1.0, 2.0])
     real_any = np.any
