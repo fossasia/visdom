@@ -204,3 +204,82 @@ test('embedding hovers release GPU buffers and retain the shared texture', async
     await request.post('/delete_env', { data: { eid: env } });
   }
 });
+
+test('embedding pane handles global key events only while focused', async ({
+  page,
+  request,
+}) => {
+  await page.route('**/circle-sprite.png', (route) =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+        'base64'
+      ),
+    })
+  );
+
+  const env = `embedding-focus-${Date.now()}`;
+  const response = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'embedding-focus',
+      opts: { title: 'Embedding focus events' },
+      data: [
+        {
+          type: 'embeddings',
+          content: {
+            data: [
+              {
+                position: [0, 0],
+                group: 0,
+                name: 'Entity 0',
+                label: 0,
+                idx: 0,
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  expect(response.ok()).toBe(true);
+
+  try {
+    await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
+    const title = page.getByText('Embedding focus events', { exact: true });
+    await expect(title).toBeVisible();
+
+    const layoutWrapper = page.locator('.no-focus');
+    const keyDownPrevented = () =>
+      layoutWrapper.evaluate((element) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'x',
+          bubbles: true,
+          cancelable: true,
+        });
+        element.dispatchEvent(event);
+        return event.defaultPrevented;
+      });
+
+    // Unfocused initially: global.event is not subscribed.
+    expect(await keyDownPrevented()).toBe(false);
+
+    // Focusing subscribes and handles keydown.
+    await title.click();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+    expect(await keyDownPrevented()).toBe(true);
+
+    // Blurring unsubscribes again.
+    await layoutWrapper.blur();
+    await expect(page.locator('.window.focus')).toHaveCount(0);
+    expect(await keyDownPrevented()).toBe(false);
+
+    // Refocusing re-subscribes.
+    await title.click();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+    expect(await keyDownPrevented()).toBe(true);
+  } finally {
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
