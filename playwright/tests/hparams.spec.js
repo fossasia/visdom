@@ -140,6 +140,7 @@ test.describe('HParams Pane export', () => {
         .locator('.hparams-export')
         .getByRole('button', { name, exact: true })
         .boundingBox();
+      expect(button.x).toBeGreaterThanOrEqual(pane.x);
       expect(button.x + button.width).toBeLessThanOrEqual(pane.x + pane.width);
     }
   });
