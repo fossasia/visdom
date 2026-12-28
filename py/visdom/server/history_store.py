@@ -20,17 +20,15 @@ import threading
 
 
 def _to_scalar(value):
-    """Convert numeric (including NumPy) scalar *value* to finite int/float.
-
-    Raises ``ValueError`` for booleans, non-numeric values, or NaN/Infinity so
-    written JSONL records remain strictly RFC 8259 compliant.
-    """
+    """Preserve numeric coordinates and encode plot gaps as JSON null."""
+    if value is None:
+        return None
     if hasattr(value, "item") and not isinstance(value, (bytes, str)):
         value = value.item()
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("Scalar history only accepts numeric x and y values")
     if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("Scalar history only accepts finite numeric x and y values")
+        return None
     return value
 
 
@@ -72,11 +70,15 @@ class ScalarHistoryStore:
 
     @staticmethod
     def _is_valid_record(record):
-        """Require a string trace name and finite numeric coordinates."""
+        """Require a string trace name and two coordinates, including explicit gaps."""
         if not isinstance(record, dict) or not isinstance(record.get("t"), str):
             return False
         for key in ("x", "y"):
-            value = record.get(key)
+            if key not in record:
+                return False
+            value = record[key]
+            if value is None:
+                continue
             if (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
