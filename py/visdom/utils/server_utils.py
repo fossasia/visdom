@@ -292,15 +292,9 @@ class LazyEnvData(Mapping):
             return
         self.last_access = time.monotonic()
 
-        try:
-            raw = dict(env_data)
-            raw["jsons"] = env_data["jsons"]
-            raw["reload"] = env_data["reload"]
-        except (KeyError, TypeError) as e:
-            raise ValueError(
-                "Failed loading environment json: {} - {}".format(self._eid, repr(e))
-            )
-        self._raw_dict = raw
+        if not env_is_valid(env_data):
+            raise ValueError("Failed loading environment json: {}".format(self._eid))
+        self._raw_dict = dict(env_data)
 
     def __getitem__(self, key):
         self.lazy_load_data()
@@ -755,6 +749,23 @@ def fire_and_forget_save_all(handler):
 # ------- Environment management helpers ----- #
 
 
+def env_is_valid(env):
+    """Whether ``env`` has the shape every reader of an environment assumes.
+
+    That is ``{"jsons": {win_id: pane, ...}, "reload": {...}}``: ``jsons`` maps
+    window ids to pane objects and ``reload`` is an object. Anything else
+    decodes fine but fails later, on every open and compare of the env.
+    """
+    if not isinstance(env, Mapping):
+        return False
+    jsons = env.get("jsons")
+    return (
+        isinstance(jsons, Mapping)
+        and all(isinstance(pane, Mapping) for pane in jsons.values())
+        and isinstance(env.get("reload"), Mapping)
+    )
+
+
 def escape_eid(eid):
     """Replace forward slashes and other problematic characters
     with underscores and backslashes with hyphen, to avoid recognizing them as
@@ -1169,8 +1180,34 @@ def scene_update_is_noop(content, scene):
     )
 
 
+def _merge_layout_options(layout, updates):
+    """Ignore None-only dicts; an explicit empty dict resets that layout object."""
+    for name, value in updates.items():
+        if value is None:
+            continue
+        if isinstance(value, dict) and value:
+            nested_layout = layout.get(name)
+            if not isinstance(nested_layout, dict):
+                nested_layout = {}
+            if (
+                name.rstrip("0123456789") in _SCENE_AXES
+                and value.get("dtick") is not None
+            ):
+                # Stored custom ticks or tick mode would override the new step.
+                for setting in ("tickvals", "ticktext", "tickmode", "nticks"):
+                    nested_layout.pop(setting, None)
+            _merge_layout_options(nested_layout, value)
+            if nested_layout:
+                layout[name] = nested_layout
+        else:
+            layout[name] = value
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
+
+    Options-only updates merge nested layout fields. Content updates replace
+    top-level layout values and use the existing 3D scene merge.
 
     Does not touch ``p["version"]``. That counter sequences the incremental
     ``window_update`` broadcast, and only some updates reach this helper --
@@ -1182,10 +1219,19 @@ def update_window(p, args):
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
     layout_update = args.get("layout", {})
     if has_layout:
+        options_only = (
+            not args.get("data") and not args.get("delete") and args.get("name") is None
+        )
         for layout_name, layout_val in layout_update.items():
             if layout_val is None:
                 continue
-            if layout_name == "scene":
+            if options_only:
+                if layout_name == "scene" and (
+                    not isinstance(layout_val, dict) or _scene_of(content) is None
+                ):
+                    continue
+                _merge_layout_options(content["layout"], {layout_name: layout_val})
+            elif layout_name == "scene":
                 _merge_scene(content, layout_val)
             else:
                 content["layout"][layout_name] = layout_val
@@ -1380,6 +1426,10 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             if env:
                 state[eid] = env
                 envs[eid] = env
+
+    for eid, env in envs.items():
+        if not env_is_valid(env):
+            raise ValueError("environment {!r} is not a valid environment".format(eid))
 
     valid_eids = [eid for eid in eids if eid in envs]
     if not valid_eids:
@@ -1634,7 +1684,7 @@ def broadcast_tags(handler, eid, tags, target_subs=None):
         {"command": "tags_update", "data": {"eid": eid, "tags": tags}},
         cls=NanSafeEncoder,
     )
-    for sub in target_subs:
+    for sub in list(target_subs):
         sub.write_message(message)
 
 
@@ -1647,7 +1697,7 @@ def send_to_sources(handler, msg):
     unattended server from paying that encode for nobody -- the loop it replaces
     did not run when there were no sources.
     """
-    target_sources = handler.sources.values()
+    target_sources = list(handler.sources.values())
     if not target_sources:
         return
     message = json.dumps(msg, cls=NanSafeEncoder)
@@ -1673,6 +1723,10 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
         if loaded:
             env = loaded
             state[eid] = env
+
+    # ``{}`` is an env with nothing to load, not a malformed one.
+    if not env_is_valid(env) and env != {}:
+        raise ValueError("environment {!r} is not a valid environment".format(eid))
 
     if "reload" in env:
         socket.write_message(
@@ -1703,16 +1757,17 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
 
 def broadcast(self, msg, eid):
+    # A polling socket can close and unregister itself inside write_message.
+    # Snapshot recipients before the first write, as broadcast_envs does.
     sent = 0
-    for s in self.subs:
-        if isinstance(self.subs[s].eid, (list, dict, set)):
-            if eid in self.subs[s].eid:
-                self.subs[s].write_message(msg)
-                sent += 1
-        else:
-            if self.subs[s].eid == eid:
-                self.subs[s].write_message(msg)
-                sent += 1
+    for sub in list(self.subs.values()):
+        if isinstance(sub.eid, (list, dict, set)):
+            if eid not in sub.eid:
+                continue
+        elif sub.eid != eid:
+            continue
+        sub.write_message(msg)
+        sent += 1
     if sent:
         record_workspace_broadcast(self, sent, msg)
 
@@ -1898,16 +1953,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
     msg = json.dumps({"command": "notification", "data": payload}, cls=NanSafeEncoder)
 
-    if target_subs is not None:
-        for sub in target_subs:
-            sub.write_message(msg)
-        return
-
-    if eid is not None:
-        broadcast(handler, msg, eid)
-        return
-
-    for sub in handler.subs.values():
+    if target_subs is None:
+        if eid is not None:
+            broadcast(handler, msg, eid)
+            return
+        target_subs = handler.subs.values()
+    for sub in list(target_subs):
         sub.write_message(msg)
 
 
