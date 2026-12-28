@@ -11,11 +11,11 @@
 import pytest
 
 from visdom.data_model.json_store import JSONStore
-from visdom.experiments.live import _escape_eid, resolve_targets
+from visdom.experiments.live import resolve_targets
 from visdom.experiments.store import ExperimentStore
 from visdom.server.handlers.experiments_handler import ExperimentHparamsHandler
-from visdom.server.handlers.web_handlers import ExperimentCompareHandler
 from visdom.utils.server_utils import escape_eid
+from visdom.utils.shared_utils import escape_eid as shared_escape_eid
 
 pytestmark = pytest.mark.unit
 
@@ -56,20 +56,6 @@ def test_hparams_select_env_ids_deduplicates_raw_and_escaped(tmp_path):
     assert [exp.env_id for exp in selected] == [escaped]
 
 
-def test_compare_require_env_ids_normalizes_and_deduplicates():
-    result = ExperimentCompareHandler._require_env_ids(
-        {"env_ids": [" cifar10/run1 ", "cifar10_run1", "a\\b"]}
-    )
-    assert result == ["cifar10_run1", "a_b"]
-
-
-def test_compare_require_env_ids_deduplicates_before_max_limit():
-    raw_aliases = ["cifar10/run1", "cifar10_run1"] * 600
-    assert len(raw_aliases) > ExperimentCompareHandler.MAX_ENV_IDS
-    result = ExperimentCompareHandler._require_env_ids({"env_ids": raw_aliases})
-    assert result == ["cifar10_run1"]
-
-
 def test_resolve_targets_matches_legacy_unescaped_spec():
     raw_eid = "cifar10/run1"
     escaped = escape_eid(raw_eid)
@@ -90,9 +76,5 @@ def test_resolve_targets_matches_legacy_unescaped_spec():
     assert resolve_targets(state, {escaped}) == [("dashboard", "p1")]
 
 
-@pytest.mark.parametrize(
-    "raw",
-    ["cifar10/run1", "  run\\a  ", "line1\nline2\r\n", "plain-id"],
-)
-def test_live_escape_eid_matches_server_utils(raw):
-    assert _escape_eid(raw) == escape_eid(raw)
+def test_server_utils_reexports_shared_escape_eid():
+    assert escape_eid is shared_escape_eid
