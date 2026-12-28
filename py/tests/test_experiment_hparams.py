@@ -152,6 +152,27 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
     def _env_ids(self, resp):
         return [record["env_id"] for record in self._window(resp)["content"]["records"]]
 
+    def test_query_skips_an_unreadable_experiment(self):
+        self._app.storage.save_env(
+            "bad",
+            {"jsons": {}, "reload": {}, "experiment": {"env_id": "bad", "tags": None}},
+        )
+        resp = self.hparams({"query": "lr < 0.01"})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self._env_ids(resp), ["run-b"])
+
+    def test_query_ignores_unreadable_metric_entries(self):
+        env = self._app.storage.load_env("run-b")
+        series = env["experiment"]["metrics"]
+        series.extend([None, {"key": [], "value": 0}])
+        self._app.storage.save_env("run-b", env)
+
+        resp = self.hparams({"query": "lr < 0.01"})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self._env_ids(resp), ["run-b"])
+        record = self._window(resp)["content"]["records"][0]
+        self.assertEqual(record["metrics"]["acc"], 0.95)
+
     def test_query_creates_hparams_window(self):
         """A query registers an hparams window holding the matching runs."""
         resp = self.hparams({"query": "lr < 0.01"})

@@ -216,6 +216,69 @@ def test_log_experiment_persists_to_disk(experiments, env_path):
     assert exp.tags[0].value == "mnist"
 
 
+@pytest.mark.parametrize(
+    "blob",
+    [
+        {"name": "missing id"},
+        {"env_id": "bad", "status": "cancelled"},
+        {"env_id": "bad", "params": None},
+        {"env_id": "bad", "metrics": {}},
+        {"env_id": "bad", "tags": [{"value": "missing key"}]},
+        {"env_id": "bad", "params": [{"key": []}]},
+    ],
+)
+def test_unreadable_experiment_is_skipped_without_losing_healthy_runs(
+    experiments, store, caplog, blob
+):
+    experiments.log_experiment("good", params={"lr": 0.01})
+    store.save_env("bad", {"jsons": {}, "reload": {}, "experiment": blob})
+
+    assert experiments.get_experiment("bad") is None
+    assert "Unreadable experiment metadata for env 'bad'" in caplog.text
+    assert [exp.env_id for exp in experiments.search()] == ["good"]
+    assert [exp.env_id for exp in experiments.list_experiments()] == ["good"]
+    with pytest.raises(KeyError, match="bad"):
+        experiments.compare(["good", "bad"])
+
+
+@pytest.mark.parametrize("blob", [{"params": [{"key": "lr", "value": 0.1}]}, "broken"])
+def test_unreadable_experiment_cannot_be_overwritten(experiments, store, blob):
+    env = {"jsons": {"w": {"id": "w"}}, "reload": {"zoom": 1}, "experiment": blob}
+    store.save_env("bad", env)
+
+    with pytest.raises(ValueError, match="bad"):
+        experiments.log_experiment("bad", name="new")
+    with pytest.raises(ValueError, match="bad"):
+        experiments.log_metric("bad", "loss", 1)
+    with pytest.raises(ValueError, match="bad"):
+        experiments.finish_experiment("bad")
+    with pytest.raises(ValueError, match="bad"):
+        experiments.update_tags("bad", {"owner": "alice"}, env_data=env)
+    assert env["experiment"] == blob
+    assert store.load_env("bad") == env
+
+    assert experiments.delete_experiment("bad")
+    assert store.load_env("bad") == {"jsons": env["jsons"], "reload": env["reload"]}
+    assert not experiments.delete_experiment("bad")
+
+
+def test_store_cannot_write_unreadable_keys(experiments, store):
+    with pytest.raises(TypeError, match="key"):
+        experiments.log_experiment("new", params={1: "value"})
+    with pytest.raises(TypeError, match="key"):
+        experiments.log_experiment("new", tags={1: "value"})
+    with pytest.raises(TypeError, match="key"):
+        experiments.log_metrics("new", [("acc", 1), (1, 2)])
+    assert store.load_experiment("new") is None
+
+
+def test_unreadable_live_metadata_stays_untouched(live_experiments, live_state):
+    live_state["bad"] = {"experiment": {"name": "incomplete"}}
+    with pytest.raises(ValueError, match="bad"):
+        live_experiments.update_tags("bad", {"owner": "alice"})
+    assert live_state["bad"] == {"experiment": {"name": "incomplete"}}
+
+
 def test_get_missing_experiment_returns_none(experiments):
     """Envs with no experiment blob yield None (feature is opt-in)."""
     assert experiments.get_experiment("never_logged") is None
@@ -628,6 +691,11 @@ def test_scanning_experiments_builds_no_metric_objects(store, count, metric_buil
     assert page[0].latest_metric_values()["acc"] == float(count - 1)
 
 
+def test_log_metrics_consumes_each_pair_once(experiments):
+    experiments.log_metrics("run", [iter(("acc", 0.9))])
+    assert experiments.get_experiment("run").latest_metric_values() == {"acc": 0.9}
+
+
 def test_a_metric_batch_shares_one_read_and_one_write(store, monkeypatch):
     """Observations logged together are read and persisted once, not once each."""
     reads, writes = [], []
@@ -741,6 +809,14 @@ def test_an_observation_with_no_key_is_skipped_rather_than_fatal():
     assert build_record(exp)["env_id"] == "run"
     with pytest.raises(KeyError):
         exp.metrics[0]
+
+
+def test_unreadable_metric_entries_do_not_hide_an_earlier_value():
+    entries = [{"key": "loss", "value": 0.2}, None, {"key": [], "value": 1}]
+    exp = Experiment.from_dict({"env_id": "run", "metrics": entries})
+    assert exp.latest_metric("loss").value == 0.2
+    assert exp.latest_metric_values() == {"loss": 0.2}
+    assert exp.to_dict()["metrics"] == entries
 
 
 def test_a_series_that_is_not_a_list_parses_as_it_always_did():

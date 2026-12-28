@@ -30,6 +30,25 @@ class TestTagsEndpoint(VisdomHTTPTestCase):
         experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment(eid)
         return tags_to_mapping(experiment.tags)
 
+    def test_unreadable_live_experiment_does_not_restore_stale_tags(self):
+        for eid in ("main", "other"):
+            self.post_json("/experiments/tags", {"eid": eid, "tags": {"stage": "old"}})
+        broken = {"name": "missing id"}
+        self._app.state["main"]["experiment"] = broken
+
+        for path, expected in [
+            ("/experiments/tags?eid=main", {}),
+            ("/experiments/tags", {"other": {"stage": "old"}}),
+        ]:
+            response = self.fetch(path)
+            self.assertEqual(response.code, 200)
+            self.assertEqual(json.loads(response.body), expected)
+
+        response = self.post_json("/experiments/tags", {"eid": "main", "tags": {}})
+        self.assertEqual(response.code, 409)
+        self.assertIs(self._app.state["main"]["experiment"], broken)
+        self.assertEqual(self.read_tags(), {"stage": "old"})
+
     def test_set_and_get_preserve_tag_values(self):
         response = self.post_json(
             "/experiments/tags",

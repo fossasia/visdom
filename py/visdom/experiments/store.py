@@ -17,7 +17,9 @@ today — the feature is fully opt-in.
 """
 
 import heapq
+import logging
 import math
+from collections.abc import Mapping
 
 from visdom.data_model.base import DataStore
 from visdom.experiments.compare import build_comparison
@@ -29,6 +31,8 @@ from visdom.experiments.models import (
 from visdom.experiments.query import Query, build_record
 from visdom.experiments.tags import MAX_TAGS_PER_ENV, normalize_tags
 
+logger = logging.getLogger(__name__)
+
 METADATA_KEY = "experiment"
 
 DEFAULT_SORT_FIELD = "created_at"
@@ -36,6 +40,48 @@ DEFAULT_SORT_FIELD = "created_at"
 _MISSING = object()
 
 _MIN_TRIM_AT = 64
+
+
+class UnreadableExperimentError(ValueError):
+    """Stored metadata cannot be updated without risking data loss."""
+
+
+def _check_keys(keys):
+    if any(not isinstance(key, str) for key in keys):
+        raise TypeError("experiment keys must be strings")
+
+
+def _decode_experiment(env_id, blob):
+    """Decode a stored experiment without treating corrupt metadata as absent."""
+    if blob is _MISSING:
+        return None
+    try:
+        if not isinstance(blob, Mapping):
+            raise TypeError("expected an experiment object")
+        for field in ("params", "metrics", "tags"):
+            if field in blob and not isinstance(blob[field], list):
+                raise TypeError(f"expected a list of {field}")
+        experiment = Experiment.from_dict(blob)
+        # Query records and tag mappings need string keys. Metrics are lazy.
+        for entries in (experiment.params, experiment.tags):
+            _check_keys(entry.key for entry in entries)
+    except (KeyError, TypeError, ValueError) as error:
+        raise UnreadableExperimentError(
+            f"Unreadable experiment metadata for env {env_id!a}"
+        ) from error
+    experiment.env_id = env_id
+    return experiment
+
+
+def read_experiment_metadata(env_id, blob):
+    """Skip unreadable records on reads only. Writers must refuse to replace them."""
+    if blob is None:
+        return None
+    try:
+        return _decode_experiment(env_id, blob)
+    except UnreadableExperimentError as error:
+        logger.warning("%s", error)
+        return None
 
 
 def retarget_experiment(env, env_id):
@@ -173,16 +219,21 @@ class ExperimentStore:
         self.env_provider = env_provider
         self.persist = persist
 
+    def _load_env(self, env_id):
+        """Return the live or stored environment for a write.
+
+        Prefer the live mapping, including LazyEnvData, so writes update
+        the same object the server is serving. Do not modify it on a read.
+        """
+        env = self.env_provider(env_id) if self.env_provider is not None else None
+        if env is None:
+            env = self.datastore.load_env(env_id)
+            if not isinstance(env, dict):
+                env = {}
+        return env
+
     def _read(self, env_id):
         """Return ``(env, Experiment|None)`` for ``env_id``.
-
-        The live env is preferred when an ``env_provider`` serves it; only then
-        is the file read. The env always has ``jsons``/``reload`` keys so that
-        persisting it back never strips an environment of the fields the rest
-        of the server relies on, even for an env that did not exist before.
-        The env may be a ``LazyEnvData`` rather than a plain dict, so it is
-        mutated through the mapping interface and never copied — a write must
-        land in the same object the server is serving.
 
         The env an experiment is stored under is the authoritative one, so the
         loaded experiment is re-pointed at ``env_id`` rather than trusting the
@@ -191,20 +242,8 @@ class ExperimentStore:
         the env it was forked from; a comparison keyed by experiment env_id
         would then fold the fork and its parent into one column.
         """
-        env = self.env_provider(env_id) if self.env_provider is not None else None
-        if env is None:
-            env = self.datastore.load_env(env_id)
-            if not isinstance(env, dict):
-                env = {}
-        if "jsons" not in env:
-            env["jsons"] = {}
-        if "reload" not in env:
-            env["reload"] = {}
-        blob = env.get(METADATA_KEY)
-        experiment = Experiment.from_dict(blob) if isinstance(blob, dict) else None
-        if experiment is not None:
-            experiment.env_id = env_id
-        return env, experiment
+        env = self._load_env(env_id)
+        return env, _decode_experiment(env_id, env.get(METADATA_KEY, _MISSING))
 
     def _read_metadata(self, env_id):
         """Return ``env_id``'s :class:`Experiment` without materialising its env.
@@ -231,14 +270,14 @@ class ExperimentStore:
             blob = env.get(METADATA_KEY)
         else:
             blob = self.datastore.load_experiment(env_id)
-        if not isinstance(blob, dict):
-            return None
-        experiment = Experiment.from_dict(blob)
-        experiment.env_id = env_id
-        return experiment
+        return read_experiment_metadata(env_id, blob)
 
     def _write(self, env_id, env, experiment):
         """Attach ``experiment`` to ``env`` and persist it; return the experiment."""
+        if "jsons" not in env:
+            env["jsons"] = {}
+        if "reload" not in env:
+            env["reload"] = {}
         env[METADATA_KEY] = experiment.to_dict()
         if self.persist is None:
             self.datastore.save_env(env_id, env)
@@ -284,6 +323,8 @@ class ExperimentStore:
                 experiment.name = name
             if description is not None:
                 experiment.description = description
+        _check_keys(params or {})
+        _check_keys(tags or {})
         for key, value in (params or {}).items():
             experiment.set_param(key, value)
         for key, value in (tags or {}).items():
@@ -318,9 +359,9 @@ class ExperimentStore:
         search. A terminal experiment still refuses the call, because what is
         being refused is the attempt, not the observations it carried.
         """
-        items = list(
-            observations.items() if hasattr(observations, "items") else observations
-        )
+        if hasattr(observations, "items"):
+            observations = observations.items()
+        items = [tuple(pair) for pair in observations]
         env, experiment = self._read(env_id)
         if experiment is not None:
             self._reject_if_terminal(env_id, experiment)
@@ -328,6 +369,7 @@ class ExperimentStore:
             return experiment
         if experiment is None:
             experiment = Experiment(env_id=env_id, name=env_id)
+        _check_keys(key for key, _ in items)
         for key, value in items:
             experiment.add_metric(key, value, step)
         return self._write(env_id, env, experiment)
@@ -354,10 +396,7 @@ class ExperimentStore:
             env, experiment = self._read(env_id)
         else:
             env = env_data
-            blob = env.get(METADATA_KEY)
-            experiment = Experiment.from_dict(blob) if isinstance(blob, dict) else None
-            if experiment is not None:
-                experiment.env_id = env_id
+            experiment = _decode_experiment(env_id, env.get(METADATA_KEY, _MISSING))
         if experiment is None:
             experiment = Experiment(env_id=env_id, name=env_id)
         if append:
@@ -587,8 +626,9 @@ class ExperimentStore:
         Returns ``True`` if an experiment was removed, ``False`` if ``env_id``
         had none.
         """
-        env, experiment = self._read(env_id)
-        if experiment is None:
+        # Explicit deletion also works when the metadata cannot be decoded.
+        env = self._load_env(env_id)
+        if METADATA_KEY not in env:
             return False
         del env[METADATA_KEY]
         if self.persist is None:
