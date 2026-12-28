@@ -307,9 +307,6 @@ def _chw(values):
 
 _RNG = np.random.RandomState(7)
 _PIXELS = {
-    "uint16": _RNG.randint(0, 65536, (6, 9)).astype(np.uint16),
-    "int32": _RNG.randint(-50, 100000, (6, 9)).astype(np.int32),
-    "int32_bytes": _RNG.randint(0, 256, (6, 9)).astype(np.int32),
     "float32": _RNG.rand(6, 9).astype(np.float32),
     "float32_wide": (_RNG.rand(6, 9) * 1000).astype(np.float32),
     "gray": _RNG.randint(0, 256, (6, 9)).astype(np.uint8),
@@ -321,7 +318,7 @@ _PIXELS = {
 @pytest.mark.parametrize("normalize", [False, True], ids=["plain", "normalize"])
 @pytest.mark.parametrize("kind", sorted(_PIXELS))
 def test_a_pil_image_is_drawn_as_the_array_it_holds(capture_send, kind, normalize):
-    """Same pixels or same error, for image(), image_heatmap() and images()."""
+    """8-bit and float PIL images, for image(), image_heatmap() and images()."""
     values = _PIXELS[kind]
     img, array = Image.fromarray(values), _chw(values)
     opts = {"normalize": normalize}
@@ -330,7 +327,6 @@ def test_a_pil_image_is_drawn_as_the_array_it_holds(capture_send, kind, normaliz
         lambda v, x: v.image(x, opts=opts),
         lambda v, x: v.image_heatmap(x, heat, opts=opts),
         lambda v, x: v.images(x, opts=opts),
-        lambda v, x: v.images([x, x], padding=1, opts=opts),
     ):
         _same(
             _outcome(capture_send, lambda v: call(v, img)),
@@ -338,32 +334,102 @@ def test_a_pil_image_is_drawn_as_the_array_it_holds(capture_send, kind, normaliz
         )
 
 
-def test_a_16_bit_png_is_drawn_as_its_array(capture_send, tmp_path):
-    """Not scaled to 65535: a uint16 array isn't, so neither is its PNG.
+# Each side of a rounding step: 128 / 257 rounds down, 129 / 257 up.
+_DEPTH = np.array(
+    [[0, 1, 128, 129, 256, 257], [385, 386, 32767, 32768, 65278, 65535]], np.uint16
+)
 
-    Recent Pillow refuses uint16 as mode L, older Pillow truncates it; either
-    way the PIL image ends the same as the array.
-    """
-    depth = np.linspace(0, 65535, 54).reshape(6, 9).astype(np.uint16)
+
+def _scaled(values):
+    return np.round(np.clip(values, 0, 65535) / 257).astype(np.uint8)
+
+
+def _shown(capture_send, call):
+    return decode(capture_send(call))[1]
+
+
+def test_a_16_bit_png_is_scaled_by_its_bit_depth(capture_send, tmp_path):
+    """65535 is white, as in an image viewer, not wrapped or refused."""
     path = tmp_path / "depth.png"
-    Image.fromarray(depth).save(path)
+    Image.fromarray(_DEPTH).save(path)
     img = Image.open(path)
-    assert img.mode == "I;16"
-    _same(
-        _outcome(capture_send, lambda v: v.image(img)),
-        _outcome(capture_send, lambda v: v.image(depth)),
+    assert img.mode in ("I;16", "I")  # older Pillow opens it as I
+    expected = _scaled(_DEPTH)
+    shown = _shown(capture_send, lambda v: v.image(img))
+    np.testing.assert_array_equal(shown, expected)
+    heat = np.zeros(_DEPTH.shape)
+    blended = _shown(
+        capture_send, lambda v: v.image_heatmap(img, heat, opts={"alpha": 0.0})
     )
+    np.testing.assert_array_equal(blended[..., 0], expected)
 
 
-@pytest.mark.parametrize("mode", ["I;16", "I;16L", "I;16B"])
-def test_the_16_bit_byte_orders_give_the_native_array(capture_send, mode):
-    values = np.linspace(0, 60000, 54).reshape(6, 9).astype(np.uint16)
-    order = ">" if mode == "I;16B" else "<"
-    img = Image.frombytes(mode, (9, 6), values.astype(order + "u2").tobytes())
-    _same(
-        _outcome(capture_send, lambda v: v.images([img, img])),
-        _outcome(capture_send, lambda v: v.images([values[None], values[None]])),
-    )
+@pytest.mark.parametrize("mode", ["I;16", "I;16L", "I;16B", "I;16N"])
+def test_every_16_bit_byte_order_is_scaled_the_same(capture_send, mode):
+    order = {"I;16B": ">u2", "I;16N": "=u2"}.get(mode, "<u2")
+    img = Image.frombytes(mode, (6, 2), _DEPTH.astype(order).tobytes())
+    expected = _scaled(_DEPTH)
+    shown = _shown(capture_send, lambda v: v.image(img))
+    np.testing.assert_array_equal(shown, expected)
+    grid = _shown(capture_send, lambda v: v.images([img, img], padding=0))
+    np.testing.assert_array_equal(grid[..., 0], np.hstack([expected, expected]))
+
+
+def test_mode_i_is_clipped_to_16_bits_then_scaled(capture_send):
+    """Mode I is how Pillow opens some 16-bit files; it holds 32-bit ints."""
+    values = np.array([[-(2**31), -1, 0, 129, 65535, 65536, 2**31 - 1]], np.int32)
+    img = Image.fromarray(values)
+    assert img.mode == "I"
+    expected = _scaled(values.astype(np.int64))
+    assert expected.tolist() == [[0, 0, 0, 1, 255, 255, 255]]
+    shown = _shown(capture_send, lambda v: v.image(img))
+    np.testing.assert_array_equal(shown, expected)
+    grid = _shown(capture_send, lambda v: v.images([img], padding=0))
+    np.testing.assert_array_equal(grid[..., 0], expected)
+
+
+def _tiles(capture_send, tiles, opts):
+    """The tiles of an unpadded one-row images() grid."""
+    grid = _shown(capture_send, lambda v: v.images(tiles, padding=0, opts=opts))
+    return np.split(grid, len(tiles), axis=1)
+
+
+def _alone(capture_send, tile, opts):
+    """What image() draws for one tile, in the grid's three channels."""
+    shown = _shown(capture_send, lambda v: v.image(tile, opts=opts))
+    return np.repeat(shown[..., None], 3, axis=2) if shown.ndim == 2 else shown
+
+
+@pytest.mark.parametrize("normalize", [False, True], ids=["plain", "normalize"])
+def test_each_tile_of_a_pil_list_looks_as_it_does_alone(capture_send, normalize):
+    """Floats were scaled together with the PIL bytes next to them."""
+    rng = np.random.RandomState(3)
+    tiles = [
+        Image.fromarray(rng.randint(0, 256, (6, 9), dtype=np.uint8)),
+        rng.rand(1, 6, 9),
+        (rng.rand(1, 6, 9) * 2 - 1).astype(np.float32),
+        rng.rand(1, 6, 9) * 1000,
+        Image.fromarray(rng.randint(0, 65536, (6, 9)).astype(np.uint16)),
+        Image.fromarray((rng.rand(6, 9) * 3).astype(np.float32)),
+        rng.randint(0, 256, (1, 6, 9), dtype=np.uint8),
+    ]
+    opts = {"normalize": normalize}
+    for shown, tile in zip(_tiles(capture_send, tiles, opts), tiles):
+        np.testing.assert_array_equal(shown, _alone(capture_send, tile, opts))
+
+
+def test_a_float_pil_image_next_to_an_8_bit_one_is_not_black(capture_send):
+    values = np.random.RandomState(0).rand(6, 9).astype(np.float32)
+    tiles = [Image.fromarray(values), Image.new("L", (9, 6), 255)]
+    float_tile = _tiles(capture_send, tiles, None)[0]
+    np.testing.assert_array_equal(float_tile[..., 0], np.uint8(values * 255.0))
+
+
+def test_float_pil_tiles_are_normalized_one_by_one(capture_send):
+    bright, dim = (np.linspace(0, k, 54).reshape(6, 9) for k in (1000, 10))
+    tiles = [Image.fromarray(x.astype(np.float32)) for x in (bright, dim)]
+    for tile in _tiles(capture_send, tiles, {"normalize": True}):
+        assert tile.min() == 0 and tile.max() == 255
 
 
 def test_images_accepts_a_list_of_pil_images(capture_send):
@@ -489,10 +555,6 @@ def test_image_keeps_a_colour_key_transparency(capture_send, mode):
     assert not shown[..., 3].any()
 
 
-def _shown(capture_send, call):
-    return decode(capture_send(call))[1]
-
-
 @pytest.mark.parametrize("value", [0, 1, 2, 255])
 @pytest.mark.parametrize("mode", ["L", "RGB", "RGBA"])
 @pytest.mark.parametrize("count", [1, 3])
@@ -512,11 +574,33 @@ def test_images_accepts_a_pil_image_that_is_not_in_a_list(capture_send):
     np.testing.assert_array_equal(shown, np.asarray(img))
 
 
-def test_images_stretches_a_list_of_8_bit_pil_images_to_normalize(capture_send):
+def test_normalize_leaves_8_bit_pil_tiles_as_they_are(capture_send):
+    """normalize is for floats, so image() doesn't stretch these either."""
     tiles = [Image.new("L", (9, 6), value) for value in (100, 150, 200)]
     grid = _shown(capture_send, lambda v: v.images(tiles, opts={"normalize": True}))
     values = [grid[3, 3 + k * 13, 0] for k in range(3)]
-    assert values == [0, 127, 255]
+    assert values == [100, 150, 200]
+
+
+@pytest.mark.parametrize(
+    "tiles, opts, expected",
+    [
+        ([np.full((1, 6, 9), 0.5), np.full((1, 6, 9), 2.0)], None, [0, 2]),
+        ([np.full((1, 6, 9), 0.25), np.full((1, 6, 9), 1.0)], None, [63, 255]),
+        (
+            [np.full((1, 6, 9), 100, np.uint8), np.full((1, 6, 9), 200, np.uint8)],
+            {"normalize": True},
+            [0, 255],
+        ),
+    ],
+    ids=["float_clipped", "float_unit", "uint8_normalize"],
+)
+def test_a_list_without_pil_images_is_still_scaled_as_one(
+    capture_send, tiles, opts, expected
+):
+    """Only lists holding a PIL image are converted tile by tile."""
+    shown = [tile[0, 0, 0] for tile in _tiles(capture_send, tiles, opts)]
+    assert shown == expected
 
 
 # PIL images are the only new input: arrays are still drawn as before.

@@ -61,7 +61,8 @@ _ExperimentQueryReply = Optional[_ExperimentReply]
 # For now, we fall back to 'Any'.
 Tensor = Any
 
-# An image as image(), image_heatmap() and images() take it.
+# An image as image(), image_heatmap() and images() take it; PIL images
+# are scaled by bit depth (16-bit and mode I to 8 bits, mode F as floats).
 _ImageInput = Union[Tensor, _PILImage]
 
 # The return type of 'Visdom._send', which is turn is also the return type of most of the the plotting commands.

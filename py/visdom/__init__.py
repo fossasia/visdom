@@ -444,11 +444,18 @@ def _float_image_to_uint8(img, normalize):
 
 
 def _pil_to_chw(img):
-    """The pixels of a PIL image as a CxHxW array, drawn by the array rules."""
-    if img.mode in ("I", "F") or img.mode.startswith("I;"):
-        # 32-bit int, float and 16-bit modes, in native byte order
+    """A PIL image as a CxHxW array: uint8 scaled by its bit depth, or float for "F".
+
+    16-bit modes map [0, 65535] to [0, 255]. Mode "I" is what Pillow opens
+    16-bit PNG and TIFF files as, so it is clipped to [0, 65535] and scaled
+    the same way. Mode "F" stays float and follows the float array rules.
+    """
+    if img.mode == "F":
         arr = np.asarray(img)
         arr = arr.astype(arr.dtype.newbyteorder("="), copy=False)
+    elif img.mode == "I" or img.mode.startswith("I;"):
+        v = np.clip(np.asarray(img), 0, 65535).astype(np.uint32)
+        arr = ((v * 255 + 32767) // 65535).astype(np.uint8)  # rounded v / 257
     else:
         if img.mode not in ("L", "RGB", "RGBA") or "transparency" in img.info:
             # Read alpha from the mode, not band names: LAB has an "A" colour band.
@@ -462,6 +469,18 @@ def _pil_to_chw(img):
             img = img.convert("RGBA" if alpha else "L" if img.mode == "1" else "RGB")
         arr = np.asarray(img)
     return arr[None] if arr.ndim == 2 else arr.transpose(2, 0, 1)
+
+
+def _tile_to_uint8(img, normalize):
+    """One images() tile as uint8, the way it would be drawn alone."""
+    if isinstance(img, Image.Image):
+        img = _pil_to_chw(img)
+    img = np.asarray(_to_numpy(img))
+    if img.dtype == np.uint8:
+        return img
+    if not np.issubdtype(img.dtype, np.floating):
+        img = img.astype(np.float64)
+    return _float_image_to_uint8(img, normalize)
 
 
 def _json_strings(value):
@@ -3539,11 +3558,13 @@ class Visdom(object):
     def image(self, img, win=None, env=None, opts=None):
         """
         This function draws an img. It takes as input a `CxHxW` (where C is 1, 3, or 4)
-        or `HxW` tensor `img` that contains the image, or a PIL image, which is drawn
-        as its pixel array would be. The array values can be uint8 in
-        [0, 255] or float. Float arrays are converted as follows: images whose
-        full range is within [0, 1] are scaled to [0, 255]; images whose full
-        range is within [-1, 1] but includes negative values are mapped from
+        or `HxW` tensor `img` that contains the image, or a PIL image. A PIL
+        image is drawn scaled by its bit depth: 16-bit modes, and mode "I"
+        clipped to [0, 65535], map to [0, 255]; mode "F" follows the float
+        rules below. The array values can be uint8 in [0, 255] or float.
+        Float arrays are converted as follows: images whose full range is
+        within [0, 1] are scaled to [0, 255]; images whose full range is
+        within [-1, 1] but includes negative values are mapped from
         [-1, 1] to [0, 255]; all other float values are clipped to [0, 255].
         Pass `opts.normalize=True` to min-max scale the image to fill [0, 255]
         instead.
@@ -3644,13 +3665,13 @@ class Visdom(object):
         """
         Overlay a heatmap on an image.
 
-        `img` is a `CxHxW` or `HxW` tensor (uint8 or float, same rules as
-        `image()`). `heatmap` is an `HxW` float array. Values are expected in
-        [0, 1] but any finite range is accepted — values outside [0, 1] are
-        rescaled via min-max normalization before blending. NaN maps to 0;
-        infinite values are clamped to the [0, 1] boundary. The two are
-        blended in Python and sent as a single image, so no frontend changes
-        are required.
+        `img` is a `CxHxW` or `HxW` tensor (uint8 or float) or a PIL image,
+        by the same rules as `image()`. `heatmap` is an `HxW` float array.
+        Values are expected in [0, 1] but any finite range is accepted —
+        values outside [0, 1] are rescaled via min-max normalization before
+        blending. NaN maps to 0; infinite values are clamped to the [0, 1]
+        boundary. The two are blended in Python and sent as a single image,
+        so no frontend changes are required.
 
         The following `opts` are supported:
 
@@ -3819,7 +3840,9 @@ class Visdom(object):
         or a list of images all of the same size,
         makes a grid of images of size (B / nrow, nrow).
 
-        A PIL image, alone or in the list, is drawn as its CxHxW array would be.
+        A PIL image, alone or in the list, is drawn as `image()` draws it.
+        In a list holding a PIL image, each other item is also converted on
+        its own as `image()` would, so every tile looks as it does alone.
 
         This is a modified from `make_grid()`
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
@@ -3827,14 +3850,16 @@ class Visdom(object):
         # Before pytorch_wrap, which would stack a list of PIL images as HxWxC.
         if isinstance(tensor, Image.Image):
             tensor = _pil_to_chw(tensor)
-        elif isinstance(tensor, list):
-            tensor = [
-                _pil_to_chw(x) if isinstance(x, Image.Image) else x for x in tensor
-            ]
+        elif isinstance(tensor, list) and any(
+            isinstance(x, Image.Image) for x in tensor
+        ):
+            normalize = opts is not None and opts.get("normalize", False)
+            tensor = [_tile_to_uint8(x, normalize) for x in tensor]
+            return self._images(tensor, nrow, padding, win, env, opts, tiles=True)
         return self._images(tensor, nrow, padding, win, env, opts)
 
     @pytorch_wrap
-    def _images(self, tensor, nrow, padding, win, env, opts):
+    def _images(self, tensor, nrow, padding, win, env, opts, tiles=False):
         # If list of images, convert to a 4D tensor
         if isinstance(tensor, list):
             tensor = np.stack(tensor, 0)
@@ -3884,6 +3909,8 @@ class Visdom(object):
 
         offset = padding
         normalize = opts is not None and opts.get("normalize", False)
+        if tiles:
+            normalize = False  # each tile was converted on its own
         if tensor.dtype != np.uint8 or normalize:
             tensor = _float_image_to_uint8(tensor.astype(np.float64), normalize)
         grid = np.full(
