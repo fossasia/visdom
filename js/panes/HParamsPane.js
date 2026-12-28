@@ -30,6 +30,7 @@ import {
   downloadJson,
   exportCsv,
   exportJson,
+  exportMarkdown,
   filterRecords,
   HParamsMessage,
   useHParamsColumns,
@@ -183,6 +184,10 @@ var HParamsPane = (props) => {
       'visdom_hparams.json'
     );
   }, [exportRecords, paramKeys, metricKeys, tagKeys]);
+
+  const handleExportMarkdown = useCallback(() => {
+    exportMarkdown(exportRecords, columns, 'visdom_hparams.md');
+  }, [exportRecords, columns]);
 
   const handleDownload = useCallback(() => {
     downloadJson(content, 'visdom_hparams.json');
@@ -398,6 +403,17 @@ var HParamsPane = (props) => {
                   title={'Download the ' + exportScope + ' runs as JSON'}
                 >
                   JSON
+                </button>
+                <button
+                  type="button"
+                  className="hparams-export-btn"
+                  onClick={handleExportMarkdown}
+                  disabled={exportRecords.length === 0}
+                  title={
+                    'Download the ' + exportScope + ' runs as a Markdown table'
+                  }
+                >
+                  Markdown
                 </button>
               </span>
             </span>

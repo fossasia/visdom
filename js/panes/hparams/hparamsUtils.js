@@ -689,6 +689,7 @@ export const ColumnMultiSelect = ({
 
 const CSV_MIME = 'text/csv;charset=utf-8';
 const JSON_MIME = 'application/json';
+const MARKDOWN_MIME = 'text/markdown;charset=utf-8';
 const NEEDS_QUOTING = /[",\r\n]/;
 const FORMULA_START = /^[=+\-@\t\r]/;
 const NUMERIC = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
@@ -716,6 +717,29 @@ export function buildCsv(records, columns) {
     lines.push(row.map(csvCell).join(','));
   });
   return lines.join('\r\n');
+}
+
+// Backslash-escape what Markdown would read as table or inline syntax.
+function markdownCell(value) {
+  return formatValue(value)
+    .replace(/[\\`*_[\]<>|~$&]/g, '\\$&')
+    .replace(/\r\n|\r|\n/g, ' ');
+}
+
+export function buildMarkdown(records, columns) {
+  const cols = columns || [];
+  const header = ['run', 'env_id', 'status'].concat(
+    cols.map((col) => col.group + '.' + col.label)
+  );
+  const toLine = (cells) => '| ' + cells.map(markdownCell).join(' | ') + ' |';
+  const lines = [toLine(header), '|' + header.map(() => ' --- |').join('')];
+  (records || []).forEach((record) => {
+    const row = [runLabel(record), record.env_id, record.status].concat(
+      cols.map((col) => col.accessor(record))
+    );
+    lines.push(toLine(row));
+  });
+  return lines.join('\n') + '\n';
 }
 
 export function buildJson(records, paramKeys, metricKeys, tagKeys) {
@@ -749,6 +773,10 @@ export function downloadJson(value, filename) {
 
 export function exportCsv(records, columns, filename) {
   downloadText(buildCsv(records, columns), filename, CSV_MIME);
+}
+
+export function exportMarkdown(records, columns, filename) {
+  downloadText(buildMarkdown(records, columns), filename, MARKDOWN_MIME);
 }
 
 export function exportJson(records, keys, filename) {
