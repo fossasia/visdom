@@ -841,6 +841,43 @@ class UpdateHandler(BaseHandler):
             pdata.append(trace)
             return p
 
+        if append:
+            # A multicategory axis stores one row per level, not per sample.
+            # Reject incompatible levels before changing any of the traces.
+            for idx, new_trace in zip(idxs, new_data):
+                if not new_trace.get("x") or all(
+                    _is_missing_value(value) for value in new_trace["x"]
+                ):
+                    continue
+                axes = (
+                    ("x", "y", "z")
+                    if pdata[idx].get("type") == "scatter3d"
+                    else ("x", "y")
+                )
+                stored_counts = set()
+                incoming_counts = set()
+                multicategory = False
+                for axis in axes:
+                    stored = _coordinate_rows(pdata[idx], axis)
+                    incoming = _coordinate_rows(new_trace, axis)
+                    stored_nested = bool(stored and stored[0][0] != axis)
+                    incoming_nested = bool(incoming and incoming[0][0] != axis)
+                    multicategory |= stored_nested or incoming_nested
+                    stored_counts.update(len(values) for _, values in stored)
+                    incoming_counts.update(len(values) for _, values in incoming)
+                    if (stored_nested or incoming_nested) and (
+                        stored_nested != incoming_nested or len(stored) != len(incoming)
+                    ):
+                        raise tornado.web.HTTPError(
+                            400, reason="multicategory axis levels must match"
+                        )
+                if multicategory and (
+                    len(stored_counts) != 1 or len(incoming_counts) != 1
+                ):
+                    raise tornado.web.HTTPError(
+                        400, reason="multicategory coordinate sample counts must match"
+                    )
+
         # Update traces. An unnamed update may carry fewer entries than the plot
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
@@ -850,7 +887,8 @@ class UpdateHandler(BaseHandler):
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )
-            previous_points = len(pdata[idx]["x"]) if append else 0
+            previous_points = UpdateHandler.point_count(pdata[idx]) if append else 0
+            added_points = UpdateHandler.point_count(new_trace)
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -859,23 +897,27 @@ class UpdateHandler(BaseHandler):
                 if not append:
                     pdata[idx][axis] = new_trace[axis]
                     continue
-                series = pdata[idx][axis]
-                if record_ops is not None:
-                    path = "/content/data/%d/%s" % (idx, axis)
-                    for at, value in enumerate(new_trace[axis], len(series)):
-                        record_ops.append(
-                            {
-                                "op": "add",
-                                "path": "%s/%d" % (path, at),
-                                "value": value,
-                            }
-                        )
-                # ``series = series + new_trace[axis]`` reallocated the whole
-                # series and copied every existing point on every append, an
-                # O(n^2) of its own on top of the diff #1805 measured. ``+=``
-                # extends a list in place, and still rebinds anything else
-                # exactly as the concatenation did.
-                series += new_trace[axis]
+                rows = _coordinate_rows(pdata[idx], axis)
+                incoming_rows = _coordinate_rows(new_trace, axis)
+                if not rows or not incoming_rows:
+                    # Preserve the existing behavior for invalid/non-list axes.
+                    series = pdata[idx][axis]
+                    series += new_trace[axis]
+                    continue
+                for (row_path, series), (_, values) in zip(rows, incoming_rows):
+                    if record_ops is not None:
+                        path = "/content/data/%d/%s" % (idx, row_path)
+                        for at, value in enumerate(values, len(series)):
+                            record_ops.append(
+                                {
+                                    "op": "add",
+                                    "path": "%s/%d" % (path, at),
+                                    "value": value,
+                                }
+                            )
+                    # Extend in place so a normal append never copies the
+                    # existing coordinate history.
+                    series += values
 
             if append:
                 for key in ("error_x", "error_y", "error_z"):
@@ -901,7 +943,7 @@ class UpdateHandler(BaseHandler):
                         # excess values so they cannot shift a later batch.
                         additions = [None] * max(
                             0, previous_points - len(series)
-                        ) + values[: len(new_trace["x"])]
+                        ) + values[:added_points]
                         if record_ops is not None:
                             path = f"/content/data/{idx}/{key}/{prop}"
                             record_ops.extend(
