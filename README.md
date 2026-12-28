@@ -1240,7 +1240,7 @@ The following `opts` are supported:
 
 #### vis.sunburst
 This function draws a sunburst chart. It takes two input arrays: `labels` and `parents`.
-Values from the `labels` array define the sector's label or name. Values from the `parents` array define the hierarchical structure, indicating which parent sector a sector belongs to -- note that at least one entry in `parents` must be an empty string `""`, marking the root of the hierarchy. Keep in mind that the `labels` and `parents` arrays must be of equal length. There is an optional third array called `values`, which is used to display a numerical value when hovering over a sector. If provided, the `values` array must be the same length as `labels` and `parents`, and must contain only finite, non-negative numbers.
+Values from the `labels` array define the sector's label or name. Values from the `parents` array define the hierarchical structure, indicating which parent sector a sector belongs to -- note that at least one entry in `parents` must be an empty string `""`, marking the root of the hierarchy. Keep in mind that the `labels` and `parents` arrays must be of equal length. There is an optional third array called `values`, which is used to display a numerical value when hovering over a sector. If provided, the `values` array must be the same length as `labels` and `parents`, and must contain only finite, non-negative real numbers.
 
 Examples: `vis.sunburst(labels, parents, opts)` or `vis.sunburst(labels, parents, values, opts)`
 
@@ -1491,8 +1491,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
-This function draws a pie chart based on the `N` tensor `X`. The values in
-`X` must be non-negative and define the size of each slice.
+This function draws a pie chart based on the `N` tensor `X`. Unmasked values in
+`X` must be finite and non-negative and define the size of each slice. Masked
+entries are sent as JSON `null` values, regardless of the values they mask.
 
 The following plot-specific `opts` are currently supported:
 
