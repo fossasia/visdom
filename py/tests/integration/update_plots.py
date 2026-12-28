@@ -358,6 +358,59 @@ class TestHeatmapMismatch(PlotUpdateTestCase):
         self.assertEqual(resp.code, 400)
         self.assertEqual(self.get_win_data(win), before)
 
+    def test_directional_update_rejects_non_heatmap_target(self):
+        scatter = {"type": "scatter", "name": "scatter", "x": [1, 2], "y": [3, 4]}
+        heatmap = {
+            "type": "heatmap",
+            "name": "hm",
+            "z": [[1, 2], [3, 4]],
+            "x": ["a", "b"],
+            "y": ["c", "d"],
+        }
+        for traces in ([scatter], [scatter, heatmap]):
+            for name in (None, "scatter"):
+                with self.subTest(traces=len(traces), name=name):
+                    win = self.create_window(traces)
+                    before = self.get_win_data(win)
+                    resp = self.update(
+                        win,
+                        [
+                            {
+                                "type": "heatmap",
+                                "z": [[5, 6]],
+                                "x": ["a", "b"],
+                                "y": ["e"],
+                            }
+                        ],
+                        name=name,
+                        append=True,
+                        updateDir="appendRow",
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertEqual(self.get_win_data(win), before)
+
+    def test_named_heatmap_in_mixed_pane_can_still_be_updated(self):
+        scatter = {"type": "scatter", "name": "scatter", "x": [1, 2], "y": [3, 4]}
+        heatmap = {
+            "type": "heatmap",
+            "name": "hm",
+            "z": [[1, 2], [3, 4]],
+            "x": ["a", "b"],
+            "y": ["c", "d"],
+        }
+        win = self.create_window([scatter, heatmap])
+        before = self.traces(win)[0]
+        resp = self.update(
+            win,
+            [{"type": "heatmap", "z": [[5, 6]], "x": ["a", "b"], "y": ["e"]}],
+            name="hm",
+            append=True,
+            updateDir="appendRow",
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.traces(win)[0], before)
+        self.assertEqual(self.traces(win)[1]["z"], [[1, 2], [3, 4], [5, 6]])
+
     def test_client_rejection_returns_window_id_and_warns(self):
         win = self.create_heatmap()
         before = self.get_win_data(win)
