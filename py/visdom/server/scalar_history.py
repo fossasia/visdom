@@ -264,8 +264,8 @@ async def write_if_archived(handler, args, eid, *, update_handler=None):
             return True
 
 
-def _read(root, eid, key, offset, limit):
-    return _store(root).read(eid, key, offset=offset, limit=limit + 1)
+def _read(root, eid, key, offset, limit, step=0):
+    return _store(root).read_page_step(eid, key, offset, limit + 1, step=step)
 
 
 async def read_page(handler, eid, win, options):
@@ -287,9 +287,21 @@ async def read_page(handler, eid, win, options):
         or not handler.env_path
     ):
         raise HTTPError(400, reason="window does not have an archive")
-    points = await run_on_storage_executor(
-        handler, _read, handler.env_path, eid, pane["history_id"], offset, limit
-    )
+    # Let queued saves and appends run between chunks of a cold scan.
+    step = 0
+    points = None
+    while points is None:
+        points = await run_on_storage_executor(
+            handler,
+            _read,
+            handler.env_path,
+            eid,
+            pane["history_id"],
+            offset,
+            limit,
+            step,
+        )
+        step += 1
     handler.write_json(
         {"offset": offset, "points": points[:limit], "has_more": len(points) > limit}
     )
