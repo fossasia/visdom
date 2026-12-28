@@ -1316,15 +1316,18 @@ def test_stem_preserves_masked_x_and_y(capture_send):
     np.testing.assert_array_equal(Y.mask, Y_mask)
 
 
-def test_stem_all_masked_and_hidden_nonfinite(capture_send):
-    """All-masked inputs and masked NaN/inf values serialize as null."""
-    all_masked = np.ma.masked_all(3)
+def test_stem_all_masked_uses_finite_sentinels(capture_send):
+    """All-masked inputs with finite sentinels serialize masked tips as null."""
+    all_masked = np.ma.masked_array([999.0, 999.0, 999.0], mask=[True, True, True])
     sent_all = capture_send(lambda v: v.stem(X=all_masked))
     trace_all = json.loads(json.dumps(sent_all["payload"], cls=visdom.NanSafeEncoder))[
         "data"
     ][0]
     assert trace_all["y"] == [0.0, None, None, 0.0, None, None, 0.0, None, None]
 
+
+def test_stem_masked_nonfinite_values_serialize_as_null(capture_send):
+    """Masked NaN/inf values do not raise or leak and serialize as null."""
     hidden_nonfinite = np.ma.masked_array(
         [1.0, np.inf, np.nan], mask=[False, True, True]
     )
