@@ -21,12 +21,14 @@ import jsonpatch
 import logging
 import math
 import os
+import re
 import uuid
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
 
 import tornado.escape
+import tornado.web
 from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
@@ -1369,9 +1371,25 @@ class ForkEnvHandler(BaseHandler):
             # would raise, and forking whatever replaced it is not what was
             # asked for.
             raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        forked_env = retarget_experiment(snapshot_env(source), eid)
+        # Read only tags, and capture them before another write can replace
+        # the live metadata while the fork's own snapshot is being saved.
+        metadata = forked_env.get("experiment")
+        raw_tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+        tags = {}
+        if isinstance(raw_tags, list):
+            for tag in raw_tags:
+                if isinstance(tag, Mapping) and isinstance(tag.get("key"), str):
+                    value = tag.get("value", "")
+                    # The dashboard interpolates tag values into text labels.
+                    if value is None or isinstance(value, (str, int, float, bool)):
+                        tags[tag["key"]] = value
+        handler.state[eid] = forked_env
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
+        # A pending tag snapshot may still refer to the previous use of this ID.
+        if handler.state.get(eid) is forked_env:
+            broadcast_tags(handler, eid, tags)
 
         handler.write(eid)
 
@@ -1750,12 +1768,64 @@ class ErrorHandler(BaseHandler):
         raise tornado.web.HTTPError(status_code)
 
 
+#: Maximum serialized size (100 MiB) shared by ``/download_env`` and ``/upload_env``.
+MAX_ENV_JSON_BYTES = 100 * 1024 * 1024
+
+
+def _format_env_size_limit(max_bytes):
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)}MB"
+    return f"{max_bytes} bytes"
+
+
+class DownloadEnvHandler(BaseHandler):
+    @check_auth
+    async def get(self):
+        # Require the exact ID shown in the selector. Normalizing a missing ID
+        # could otherwise serve a different environment (e.g. a/b -> a_b).
+        requested = self.get_query_argument("eid", "", strip=False)
+        eid = escape_eid(requested)
+        if not eid or eid != requested:
+            raise tornado.web.HTTPError(404)
+
+        env = await ensure_env_loaded(self, eid)
+        if env is None:
+            raise tornado.web.HTTPError(404)
+
+        # Only export the two fields consumed by UploadEnvHandler.
+        payload = snapshot_env({"jsons": env["jsons"], "reload": env["reload"]})
+        body = await asyncio.to_thread(
+            json.dumps, payload, cls=NanSafeEncoder, separators=(",", ":")
+        )
+        max_bytes = MAX_ENV_JSON_BYTES
+        if len(body.encode("utf-8")) > max_bytes:
+            self.set_status(413)
+            self.set_header("Content-Type", "application/json; charset=UTF-8")
+            self.set_header("Cache-Control", "no-store")
+            self.write(
+                {
+                    "success": False,
+                    "error": (
+                        "Environment JSON is too large to restore via upload. "
+                        f"Max {_format_env_size_limit(max_bytes)}"
+                    ),
+                }
+            )
+            return
+        name = re.sub(r"[^a-zA-Z0-9_-]", "_", eid)[:200]
+        self.set_header("Content-Type", "application/json; charset=UTF-8")
+        self.set_header(
+            "Content-Disposition", f'attachment; filename="visdom-{name}.json"'
+        )
+        self.set_header("Cache-Control", "no-store")
+        self.write(body)
+
+
 class UploadEnvHandler(BaseHandler):
     @check_auth
     @check_readonly_message("Uploads are disabled while the server is in readonly mode")
     async def post(self):
-        # 100mb file size limit
-        MAX_SIZE = 100 * 1024 * 1024
+        max_bytes = MAX_ENV_JSON_BYTES
 
         if "file" not in self.request.files:
             self.set_status(400)
@@ -1766,12 +1836,14 @@ class UploadEnvHandler(BaseHandler):
         filename = file_info["filename"]
         body = file_info["body"]
 
-        if len(body) > MAX_SIZE:
+        if len(body) > max_bytes:
             self.set_status(413)
             self.write(
                 {
                     "success": False,
-                    "error": f"File is too large. Max {MAX_SIZE//(1024*1024)}MB",
+                    "error": (
+                        f"File is too large. Max {_format_env_size_limit(max_bytes)}"
+                    ),
                 }
             )
             return
@@ -1822,7 +1894,7 @@ def _no_write(eid, env):
 
 
 async def _write_experiment_metadata(handler, eid, mutate):
-    """Apply one metadata change to ``eid``'s env; return it and whether it is new.
+    """Return the experiment, whether the env is new, and whether it survived the save.
 
     Both trips to disk stay off the loop -- the env is read through
     ``ensure_env_present`` and written through ``save_env_off_loop`` -- but the
@@ -1860,12 +1932,12 @@ async def _write_experiment_metadata(handler, eid, mutate):
         )
     )
     if experiment is None:
-        return None, is_new_env
+        return None, is_new_env, False
 
     if eid not in handler.state:
         handler.state[eid] = env
     await save_env_off_loop(handler, eid)
-    return experiment, is_new_env
+    return experiment, is_new_env, handler.state.get(eid) is env
 
 
 # ---- Experiment reads, as they run on the storage worker ---- #
@@ -1948,6 +2020,12 @@ class ExperimentLogHandler(BaseHandler):
 
     All three actions write, so the endpoint is rejected with 403 while the
     server runs in readonly mode.
+
+    The body is decoded by the shared ``_decode_json_body``. Malformed JSON, a
+    non-object body, Unicode whitespace JSON does not permit, and JSON nested
+    past the decoder's recursion limit are a 400 and store nothing. An empty
+    body, including one that holds only JSON whitespace, is read as ``{}`` and
+    logs the default experiment on ``main``.
     """
 
     VALID_ACTIONS = ("log", "metrics", "finish")
@@ -1970,6 +2048,10 @@ class ExperimentLogHandler(BaseHandler):
                 400, reason="unknown action {0!r}".format(action)
             )
 
+        raw_eid = args.get("eid")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise tornado.web.HTTPError(400, reason="'eid' must be a string")
+
         eid = extract_eid(args)
 
         if action == "metrics":
@@ -1984,7 +2066,11 @@ class ExperimentLogHandler(BaseHandler):
 
         try:
             if action == "log":
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.log_experiment(
@@ -2022,13 +2108,19 @@ class ExperimentLogHandler(BaseHandler):
                         rejected.append(error)
                         return None
 
-                experiment, is_new_env = await _write_experiment_metadata(
-                    handler, eid, apply_metrics
-                )
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(handler, eid, apply_metrics)
                 if rejected:
                     raise rejected[0]
             else:
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.finish_experiment(
@@ -2050,6 +2142,8 @@ class ExperimentLogHandler(BaseHandler):
         handler.mark_dirty(eid)
         if is_new_env:
             broadcast_envs(handler)
+        if still_current and action == "log" and tags is not None:
+            broadcast_tags(handler, eid, tags_to_mapping(experiment.tags))
 
         live_updates = getattr(handler, "live_updates", None)
         if live_updates is not None:
@@ -2062,10 +2156,7 @@ class ExperimentLogHandler(BaseHandler):
         "Experiment logging is disabled while the server is in readonly mode"
     )
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentSearchHandler(BaseHandler):
@@ -2468,7 +2559,7 @@ class TagsHandler(BaseHandler):
             # and with every window in it, so setting one goes through the same
             # single writer as the rest: applied to the live env here, queued
             # onto the storage worker behind whatever the loop queued before it.
-            experiment, is_new_env = await _write_experiment_metadata(
+            experiment, is_new_env, still_current = await _write_experiment_metadata(
                 handler,
                 eid,
                 lambda store: store.update_tags(eid, args["tags"], append=append),
@@ -2479,7 +2570,8 @@ class TagsHandler(BaseHandler):
         tags = tags_to_mapping(experiment.tags)
         if is_new_env:
             broadcast_envs(handler)
-        broadcast_tags(handler, eid, tags)
+        if still_current:
+            broadcast_tags(handler, eid, tags)
         handler.write_json(tags)
 
     @check_auth
