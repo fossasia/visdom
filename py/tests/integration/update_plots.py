@@ -217,6 +217,85 @@ class TestHeatmapMismatch(PlotUpdateTestCase):
         self.assertEqual(resp.code, 400)
         self.assertEqual(self.get_win_data(win), before)
 
+    def test_multi_trace_update_rejects_conflicting_labels_on_second_trace(self):
+        trace = {
+            "type": "heatmap",
+            "z": [[1, 2], [3, 4]],
+            "x": ["a", "b"],
+            "y": ["c", "d"],
+        }
+        win = self.create_window([trace, trace])
+        before = self.get_win_data(win)
+        resp = self.update(
+            win,
+            [
+                {"type": "heatmap", "z": [[5, 6]], "x": ["a", "b"], "y": ["e"]},
+                {"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]},
+            ],
+            append=True,
+            updateDir="appendRow",
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
+
+    def test_boolean_labels_do_not_match_numeric_labels(self):
+        for stored, incoming in (([0, 1], [False, True]), ([False, True], [0, 1])):
+            with self.subTest(stored=stored, incoming=incoming):
+                win = self.create_heatmap(x=stored)
+                before = self.get_win_data(win)
+                resp = self.update_heatmap(
+                    win, [[5, 6]], "appendRow", x=incoming, y=["e"]
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_conflicting_labels_rejected_when_payload_omits_type(self):
+        win = self.create_heatmap()
+        before = self.get_win_data(win)
+        resp = self.update(
+            win,
+            [{"z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
+            append=True,
+            updateDir="appendRow",
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
+
+    def test_legend_rename_allows_new_named_heatmap(self):
+        win = self.create_window(
+            [
+                {
+                    "type": "heatmap",
+                    "name": "old",
+                    "z": [[1, 2]],
+                    "x": ["a", "b"],
+                    "y": ["c"],
+                }
+            ]
+        )
+        resp = self.update(
+            win,
+            [{"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
+            name="old",
+            append=True,
+            updateDir="appendRow",
+            opts={"legend": ["renamed"]},
+        )
+        self.assertEqual(resp.code, 200)
+        traces = self.traces(win)
+        self.assertEqual([t["name"] for t in traces], ["renamed", "old"])
+        self.assertEqual(traces[0]["z"], [[1, 2]])
+        self.assertEqual(traces[1]["x"], ["b", "a"])
+
+    def test_explicit_labels_on_unlabeled_unchanged_axis_are_ignored(self):
+        win = self.create_window(
+            [{"type": "heatmap", "z": [[1, 2], [3, 4]], "x": None, "y": ["c", "d"]}]
+        )
+        resp = self.update_heatmap(win, [[5, 6]], "appendRow", x=["a", "b"], y=["e"])
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4], [5, 6]])
+        self.assertIsNone(self.traces(win)[0]["x"])
+
 
 class TestTraceUpdates(PlotUpdateTestCase):
     """A ``name`` selects which traces the update applies to."""
