@@ -675,13 +675,24 @@ class JSONStore(DataStore):
         self._atomic_write(layout_path, escaped)
 
     def load_layouts(self):
-        """Read the saved-views layout string; return ``""`` if none is stored."""
+        """Read the saved-views layout string; return ``""`` if none is stored.
+
+        A file that cannot be read or decoded is treated like a missing one:
+        the server comes up with no saved views instead of failing on a broken
+        layouts file.
+        """
         if self.env_path is None:
             return ""
         layout_path = self._layout_path()
         if os.path.isfile(layout_path):
-            with open(layout_path, "r") as fn:
-                return fn.read()
+            try:
+                with open(layout_path, "r") as fn:
+                    return fn.read()
+            except (OSError, UnicodeDecodeError) as e:
+                logging.warning(
+                    f"Could not read saved layouts from {layout_path}; ignoring them: {e}"
+                )
+                return ""
         return ""
 
     def _undo_paths(self, eid):

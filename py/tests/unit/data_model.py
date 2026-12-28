@@ -281,6 +281,23 @@ def test_load_layouts_reads_a_file_with_unescaped_names(
     assert store.load_layouts() == blob
 
 
+def test_load_layouts_invalid_utf8_is_ignored(store, env_path, caplog):
+    """Undecodable layout bytes must not stop the server from starting."""
+    os.mkdir(os.path.join(env_path, "view"))
+    with open(os.path.join(env_path, "view", "layouts.json"), "wb") as fn:
+        fn.write(b"\xff\xfe not utf-8")
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    assert "Could not read saved layouts" in caplog.text
+
+
+def test_load_layouts_missing_is_silent(store, caplog):
+    """A missing layouts file is normal and must not log a warning."""
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    assert "Could not read saved layouts" not in caplog.text
+
+
 def test_undo_round_trip(store):
     """A saved undo stack reads back unchanged."""
     stack = [["win_0", {"id": "win_0"}], ["win_1", {"id": "win_1"}]]
