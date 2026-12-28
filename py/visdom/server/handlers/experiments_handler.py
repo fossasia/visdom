@@ -584,9 +584,17 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
                     reason="window {0!r} has no stored selection; "
                     "pass a query and/or env_ids".format(win),
                 )
-            spec = ExperimentHparamsHandler._resolve_spec(
-                spec.get("query"), spec.get("env_ids"), spec.get("mode")
-            )
+            if isinstance(spec.get("env_ids"), list):
+                spec = dict(
+                    spec,
+                    env_ids=list(
+                        dict.fromkeys(
+                            escape_eid(env_id)
+                            for env_id in spec["env_ids"]
+                            if isinstance(env_id, str)
+                        )
+                    ),
+                )
 
         rebuilt_from = existing.get("contentID")
         with hold_envs(handler, [eid]):
