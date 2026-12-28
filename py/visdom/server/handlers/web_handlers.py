@@ -133,6 +133,10 @@ class ExistsHandler(BaseHandler):
         self.wrap_func(self, args)
 
 
+class HeatmapUpdateError(ValueError):
+    """A directional heatmap update that cannot safely be applied."""
+
+
 class UpdateHandler(BaseHandler):
     #: Trace types whose append is a plain push onto the end of each axis.
     #: ``heatmap`` is not one of them: its own branch rewrites ``z`` and the
@@ -745,9 +749,7 @@ class UpdateHandler(BaseHandler):
                 pdata[target].get("type") == "heatmap"
                 for target, _ in zip(targets, new_data)
             ):
-                raise tornado.web.HTTPError(
-                    400, reason="directional heatmap updates require a single target"
-                )
+                raise HeatmapUpdateError("directional updates require a single target")
             axis = "x" if direction.endswith("Row") else "y"
             for target, incoming in zip(targets, new_data):
                 existing = pdata[target]
@@ -760,11 +762,8 @@ class UpdateHandler(BaseHandler):
                     and stored_labels is not None
                     and not UpdateHandler.heatmap_labels_match(labels, stored_labels)
                 ):
-                    raise tornado.web.HTTPError(
-                        400,
-                        reason="heatmap update labels must match the existing {} axis".format(
-                            axis
-                        ),
+                    raise HeatmapUpdateError(
+                        "labels must match the existing {} axis".format(axis)
                     )
         p = update_window(p, args)
         name = args.get("name")
@@ -803,6 +802,13 @@ class UpdateHandler(BaseHandler):
             new_data = new_data[0]
             dz = new_data["z"]
             updateDir = args["updateDir"]
+            # Older recorded and raw calls may omit the redundant append flag.
+            append = append or updateDir in (
+                "appendRow",
+                "prependRow",
+                "appendColumn",
+                "prependColumn",
+            )
 
             # first check if operation is valid
             if updateDir != "replace":
@@ -1166,6 +1172,10 @@ class UpdateHandler(BaseHandler):
                 handler.max_image_history,
                 handler.max_plot_history,
             )
+        except HeatmapUpdateError as exc:
+            handler.set_status(400)
+            handler.write_text("heatmap update rejected: {}".format(exc))
+            return
         except (TypeError, ValueError) as exc:
             if is_image_slider_update:
                 handler.set_status(400)
