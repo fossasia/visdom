@@ -57,6 +57,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     ensure_env_present,
     env_is_deleting,
+    escape_eid,
     extract_eid,
     hold_envs,
     register_window,
@@ -327,7 +328,9 @@ class ExperimentHparamsHandler(BaseHandler):
         return {
             "query": query if has_query else None,
             "env_ids": (
-                list(dict.fromkeys(env_ids)) if mode in ("env_ids", "both") else None
+                list(dict.fromkeys(escape_eid(env_id) for env_id in env_ids))
+                if mode in ("env_ids", "both")
+                else None
             ),
             "mode": mode,
         }

@@ -37,6 +37,17 @@ DEFAULT_DEBOUNCE_SECONDS = 0.25
 _DRAINS = set()
 
 
+def _escape_eid(eid):
+    """Match ``visdom.utils.server_utils.escape_eid`` without server imports."""
+    return (
+        eid.strip()
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace("\n", "-")
+        .replace("\r", "-")
+    )
+
+
 def _named_env_ids(spec):
     """Return the run ids a pane names explicitly, ignoring anything else.
 
@@ -50,7 +61,7 @@ def _named_env_ids(spec):
     env_ids = spec.get("env_ids")
     if not isinstance(env_ids, (list, tuple, set, frozenset)):
         return ()
-    return [env_id for env_id in env_ids if isinstance(env_id, str)]
+    return [_escape_eid(env_id) for env_id in env_ids if isinstance(env_id, str)]
 
 
 def resolve_targets(state, changed):
