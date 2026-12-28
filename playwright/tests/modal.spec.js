@@ -490,29 +490,27 @@ test.describe.serial('Test View Modal', () => {
 
     // create another saved layout
     await page.locator(viewbutton).click();
-    await page.locator(viewmodal + 'input').fill('saved_view');
-    await page.locator(viewmodal + 'button', { hasText: 'fork' }).click();
+    const section = page.locator(viewmodal);
+    const savedView = section.getByRole('combobox', { name: 'Saved view' });
+    const remove = section.getByRole('button', { name: 'Delete view' });
+    await page.locator(viewmodal + '#view-name').fill('saved_view');
+    await section.getByRole('button', { name: 'Fork' }).click();
     await expect(
-      page.locator(viewmodal + 'select option[value="saved_view"]')
+      savedView.getByRole('option', { name: 'saved_view' })
     ).toHaveCount(1);
 
-    // selecting 'current' disables Delete; selecting 'saved_view' enables Delete
-    const deleteSelect = page.locator(viewmodal + 'select');
-    const deleteButton = page.locator(viewmodal + 'button', {
-      hasText: 'Delete',
-    });
+    // selecting 'current' disables Delete view; selecting 'saved_view' enables it
+    await savedView.selectOption('current');
+    await expect(remove).toBeDisabled();
 
-    await deleteSelect.selectOption('current');
-    await expect(deleteButton).toBeDisabled();
-
-    await deleteSelect.selectOption('saved_view');
-    await expect(deleteButton).toBeEnabled();
+    await savedView.selectOption('saved_view');
+    await expect(remove).toBeEnabled();
 
     // confirm 'current' remains available
     await expect(
-      page.locator(viewmodal + 'select option[value="current"]')
+      savedView.getByRole('option', { name: 'current' })
     ).toHaveCount(1);
-    await page.locator(viewmodal).press('Escape');
+    await section.press('Escape');
   });
 
   test('Restores default layout current when missing from saved layouts', async ({
@@ -574,12 +572,18 @@ test.describe.serial('Test View Modal', () => {
     const originalLayouts = originalLayoutsRaw
       ? JSON.parse(originalLayoutsRaw)
       : {};
+    const unrelatedSavedViewFixture = { pane_1: [0, 10, 12] };
 
     try {
-      // Push a saved layout snapshot with 'current' missing for testEnv,
-      // while preserving all other environments' saved layouts
+      // Push a saved layout snapshot with 'current' missing for testEnv
+      // and an explicit main.unrelated_saved_view fixture, while preserving
+      // all other environments and layouts
       const updated = {
         ...originalLayouts,
+        main: {
+          ...(originalLayouts.main || {}),
+          unrelated_saved_view: unrelatedSavedViewFixture,
+        },
         [testEnv]: {
           saved_view: {},
         },
@@ -591,47 +595,43 @@ test.describe.serial('Test View Modal', () => {
       await closeEnvs(page);
       await openEnv(page, testEnv);
 
-      // Both 'current' and 'saved_view' should be available in the view modal
+      // Both 'current' and 'saved_view' should be available in the view section
       await page.locator(viewbutton).click();
+      const section = page.locator(viewmodal);
+      const savedView = section.getByRole('combobox', { name: 'Saved view' });
+      const remove = section.getByRole('button', { name: 'Delete view' });
       await expect(
-        page.locator(viewmodal + 'select option[value="current"]')
+        savedView.getByRole('option', { name: 'current' })
       ).toHaveCount(1);
       await expect(
-        page.locator(viewmodal + 'select option[value="saved_view"]')
+        savedView.getByRole('option', { name: 'saved_view' })
       ).toHaveCount(1);
 
       // 'current' cannot be deleted, while 'saved_view' can be deleted
-      const deleteSelect = page.locator(viewmodal + 'select');
-      const deleteButton = page.locator(viewmodal + 'button', {
-        hasText: 'Delete',
-      });
+      await savedView.selectOption('current');
+      await expect(remove).toBeDisabled();
 
-      await deleteSelect.selectOption('current');
-      await expect(deleteButton).toBeDisabled();
-
-      await deleteSelect.selectOption('saved_view');
-      await expect(deleteButton).toBeEnabled();
-      await deleteButton.click();
+      await savedView.selectOption('saved_view');
+      await expect(remove).toBeEnabled();
+      await remove.click();
 
       await expect(
-        page.locator(viewmodal + 'select option[value="saved_view"]')
+        savedView.getByRole('option', { name: 'saved_view' })
       ).toHaveCount(0);
       await expect(
-        page.locator(viewmodal + 'select option[value="current"]')
+        savedView.getByRole('option', { name: 'current' })
       ).toHaveCount(1);
-      await page.locator(viewmodal).press('Escape');
+      await section.press('Escape');
 
-      // Verify persisted server state still retains pre-existing layouts
+      // Verify persisted server state still retains main.unrelated_saved_view
       await page.reload();
       const persistedAfterDeleteRaw = await readServerLayouts();
       const persistedAfterDelete = persistedAfterDeleteRaw
         ? JSON.parse(persistedAfterDeleteRaw)
         : {};
-      if (originalLayouts.main && originalLayouts.main.unrelated_saved_view) {
-        expect(persistedAfterDelete.main?.unrelated_saved_view).toEqual(
-          originalLayouts.main.unrelated_saved_view
-        );
-      }
+      expect(persistedAfterDelete.main?.unrelated_saved_view).toEqual(
+        unrelatedSavedViewFixture
+      );
     } finally {
       await saveServerLayouts(originalLayoutsRaw);
     }
