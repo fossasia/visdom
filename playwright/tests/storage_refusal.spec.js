@@ -48,7 +48,12 @@ async function interceptStorageRefusal(
   page,
   testInfo,
   shouldRefuse,
-  { savedLayouts = null, gate = null, onServerMessage = null } = {}
+  {
+    savedLayouts = null,
+    getSavedLayouts = null,
+    gate = null,
+    onServerMessage = null,
+  } = {}
 ) {
   const refused = [];
   const isPolling =
@@ -76,7 +81,10 @@ async function interceptStorageRefusal(
         }
         if (shouldRefuse(msg)) {
           refused.push(msg);
-          const frames = buildRefusalFrames(msg, savedLayouts);
+          const frames = buildRefusalFrames(
+            msg,
+            getSavedLayouts ? getSavedLayouts() : savedLayouts
+          );
           if (gate) {
             gate.then(() => queued.push(...frames));
           } else {
@@ -132,7 +140,10 @@ async function interceptStorageRefusal(
       }
       if (shouldRefuse(msg)) {
         refused.push(msg);
-        const frames = buildRefusalFrames(msg, savedLayouts);
+        const frames = buildRefusalFrames(
+          msg,
+          getSavedLayouts ? getSavedLayouts() : savedLayouts
+        );
         const deliver = () => frames.forEach((f) => ws.send(f));
         if (gate) gate.then(deliver);
         else deliver();
@@ -559,5 +570,98 @@ test.describe('Storage refusal UI rollback', () => {
       envModal.locator('#env-tags-target option', { hasText: forkName })
     ).toHaveCount(0);
     expect(refused).toHaveLength(2);
+  });
+
+  test('preserves newer view selection when a delayed save_layouts refusal arrives', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-view-race-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'view race test' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = false;
+    let releaseRefusal;
+    const gate = new Promise((resolve) => {
+      releaseRefusal = resolve;
+    });
+    let savedLayoutSnapshot = null;
+    let markViewsSaved;
+    const viewsSaved = new Promise((resolve) => {
+      markViewsSaved = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'save_layouts',
+      {
+        gate,
+        getSavedLayouts: () => savedLayoutSnapshot,
+        onServerMessage: (raw) => {
+          if (typeof raw !== 'string') return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.command === 'layout_update') {
+              const layouts = JSON.parse(parsed.data || '{}');
+              if (layouts[eid] && layouts[eid].viewA && layouts[eid].viewC) {
+                savedLayoutSnapshot = parsed.data;
+                markViewsSaved();
+              }
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        },
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('viewA');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSection.locator('#view-name').fill('viewC');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewsSaved;
+
+    // Start from viewA so the refused fork of viewB records viewA as fallback.
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'viewA' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('viewA');
+
+    refuseEnabled = true;
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('viewB');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('viewB');
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+
+    // Switch to viewC before the delayed refusal + layout_update arrives.
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'viewC' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('viewC');
+
+    releaseRefusal();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(page.locator('#viewDropdown')).toContainText('viewC');
+    await page.locator('#viewDropdown').click();
+    await expect(
+      page.locator('.dropdown-menu li', { hasText: 'viewB' })
+    ).toHaveCount(0);
+    await expect(
+      page.locator('.dropdown-menu li', { hasText: 'viewA' })
+    ).toHaveCount(1);
+    expect(refused).toHaveLength(1);
   });
 });

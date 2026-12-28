@@ -1053,16 +1053,21 @@ const App = () => {
         layoutLists.set(envName, new Map([[DEFAULT_LAYOUT, new Map()]]));
       }
     }
-    let currList = layoutLists.get(selection.envIDs[0]);
+    const liveSelection = latestRef.current.selection;
+    let currList = layoutLists.get(liveSelection.envIDs[0]);
     const restore = restoreLayoutIdRef.current;
     restoreLayoutIdRef.current = null;
-    const currentEnvKey = selection.envIDs.join('\0');
+    const currentEnvKey = liveSelection.envIDs.join('\0');
     const restoreId =
-      restore && restore.envKey === currentEnvKey ? restore.layoutID : null;
+      restore &&
+      restore.envKey === currentEnvKey &&
+      liveSelection.layoutID === restore.expectedLayoutID
+        ? restore.layoutID
+        : null;
     let layoutID =
       restoreId && currList && currList.has(restoreId)
         ? restoreId
-        : selection.layoutID;
+        : liveSelection.layoutID;
     if (!currList || !currList.has(layoutID)) {
       // If the current view was deleted by someone else (eek)
       layoutID = DEFAULT_LAYOUT;
@@ -1079,6 +1084,10 @@ const App = () => {
         layoutLists: merged,
       };
     });
+    latestRef.current.selection = {
+      ...liveSelection,
+      layoutID: layoutID,
+    };
     setSelection((prev) => ({
       ...prev,
       layoutID: layoutID,
@@ -1107,6 +1116,7 @@ const App = () => {
     pendingLayoutIdRef.current = {
       envKey: prevSelection.envIDs.join('\0'),
       layoutID: prevSelection.layoutID,
+      expectedLayoutID: layoutName,
     };
     supersedePendingResizes();
     sendLayoutsSave(layoutLists);
@@ -1136,9 +1146,13 @@ const App = () => {
     const views = new Map(layoutLists.get(env) || []);
     if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
     layoutLists.set(env, views);
+    const nextLayoutID = !views.has(prevSelection.layoutID)
+      ? DEFAULT_LAYOUT
+      : prevSelection.layoutID;
     pendingLayoutIdRef.current = {
       envKey: prevSelection.envIDs.join('\0'),
       layoutID: prevSelection.layoutID,
+      expectedLayoutID: nextLayoutID,
     };
     supersedePendingResizes();
     sendLayoutsSave(layoutLists);
@@ -1147,12 +1161,12 @@ const App = () => {
       layoutLists,
     };
     setStoreMeta((prev) => ({ ...prev, layoutLists }));
-    if (!views.has(prevSelection.layoutID)) {
+    if (nextLayoutID !== prevSelection.layoutID) {
       latestRef.current.selection = {
         ...prevSelection,
-        layoutID: DEFAULT_LAYOUT,
+        layoutID: nextLayoutID,
       };
-      setSelection((prev) => ({ ...prev, layoutID: DEFAULT_LAYOUT }));
+      setSelection((prev) => ({ ...prev, layoutID: nextLayoutID }));
     }
   };
 
@@ -1434,15 +1448,6 @@ const App = () => {
   );
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
-  const onDisconnect = (_socket) => {
-    // check if is mounted. error can appear on unmounted component
-    if (mounted.current) {
-      callbacks.current.push(() => {
-        _socket.current = null;
-      });
-    }
-  };
-
   const onStorageRefused = (data) => {
     if (!data || typeof data !== 'object') return;
     const { cmd, eid, win, op, row, col, item, prev_eid: prevEid } = data;
@@ -1511,8 +1516,18 @@ const App = () => {
     }
 
     if (cmd === 'save_layouts') {
-      restoreLayoutIdRef.current = pendingLayoutIdRef.current;
+      const pending = pendingLayoutIdRef.current;
       pendingLayoutIdRef.current = null;
+      const liveEnvKey = activeSelection.envIDs.join('\0');
+      if (
+        pending &&
+        pending.envKey === liveEnvKey &&
+        activeSelection.layoutID === pending.expectedLayoutID
+      ) {
+        restoreLayoutIdRef.current = pending;
+      } else {
+        restoreLayoutIdRef.current = null;
+      }
       return;
     }
 
@@ -1629,7 +1644,6 @@ const App = () => {
     onCloseMessage,
     onUndoState,
     onStorageRefused,
-    onDisconnect,
   };
 
   return (
