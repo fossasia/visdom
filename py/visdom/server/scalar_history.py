@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from contextlib import AsyncExitStack
+from functools import lru_cache
 
 from tornado.web import HTTPError
 
@@ -26,12 +27,17 @@ from visdom.utils.server_utils import (
 from visdom.utils.shared_utils import copy_json_data, get_rand_id
 
 
+# Keep seek hints between requests, bounded across workspaces. Check the
+# history directory on every access, even when a store is already cached.
+_cached_store = lru_cache(maxsize=8)(ScalarHistoryStore)
+
+
 def _store(root):
     # Resolve paths only on the storage worker. The archive root itself must
     # stay under the current workspace, including when purging an environment.
     if os.path.islink(os.path.join(root, "history")):
         raise OSError("Refusing a symlinked history directory")
-    return ScalarHistoryStore(root)
+    return _cached_store(os.path.realpath(root))
 
 
 def delete_history(root, eid):
