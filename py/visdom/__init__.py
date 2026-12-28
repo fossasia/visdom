@@ -5552,7 +5552,8 @@ class Visdom(object):
         X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
         X = np.atleast_1d(X.squeeze())
         assert X.ndim == 1, "X should be one-dimensional"
-        X = X.compressed()
+        # compressed() copies even when nothing is masked
+        X = X.compressed() if np.ma.is_masked(X) else X.data
 
         opts = {} if opts is None else dict(opts)
         opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))
