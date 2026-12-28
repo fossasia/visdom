@@ -14,7 +14,7 @@ import pytest
 from tornado.testing import gen_test
 from tornado.websocket import websocket_connect
 
-from visdom.utils.server_utils import broadcast
+from visdom.utils.server_utils import broadcast, broadcast_tags
 
 from testutils.http import VisdomHTTPTestCase
 
@@ -49,9 +49,17 @@ class TestClosedSocketWrites(VisdomHTTPTestCase):
             assert closed_handler in self._app.subs.values()
 
             broadcast(closed_handler, json.dumps({"command": "probe"}), "main")
+            assert closed_handler in self._app.subs.values()
+            broadcast_tags(closed_handler, "main", {"stage": "fresh"})
 
             message = await asyncio.wait_for(healthy.read_message(), 5)
             assert json.loads(message)["command"] == "probe"
+
+            message = await asyncio.wait_for(healthy.read_message(), 5)
+            assert json.loads(message) == {
+                "command": "tags_update",
+                "data": {"eid": "main", "tags": {"stage": "fresh"}},
+            }
         finally:
             closed.close()
             healthy.close()
