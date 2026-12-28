@@ -8,6 +8,8 @@
 import datetime
 import warnings
 
+from visdom.utils.shared_utils import get_rand_id
+
 try:
     from tensorflow.keras.callbacks import Callback
 except ImportError:
@@ -65,9 +67,10 @@ class VisdomKerasLogger(Callback):
 
     Tracking finishes the env's experiment when fit() returns, and a
     finished experiment rejects further writes, so one env holds one
-    tracked run. Give each run in a sweep its own env; reusing an env
-    keeps plotting but leaves the later runs out of the experiment
-    record. Keras reports no exception to on_train_end, so a tracked run
+    tracked run. With the default client, create a new logger per run
+    to get a distinct environment automatically. If you set an env on
+    the logger or client, choose a different one for each tracked run.
+    Keras reports no exception to on_train_end, so a tracked run
     is always recorded as "finished" — call viz.finish_experiment(
     status="failed", env=...) directly to record a run that did not.
 
@@ -94,12 +97,16 @@ class VisdomKerasLogger(Callback):
     def __init__(self, viz, env=None, log_every=None, params=None):
         super().__init__()
         self.viz = viz
-        _viz_env = getattr(viz, "env", None)
-        self.env = (
-            env
-            or (_viz_env if _viz_env and _viz_env != "main" else None)
-            or "keras_{}".format(datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
-        )
+        client_env = getattr(viz, "env", None)
+        if env:
+            self.env = env
+        elif client_env and client_env != "main":
+            self.env = client_env
+        else:
+            self.env = datetime.datetime.now().strftime("keras_%Y%m%d_%H%M%S")
+            if params is not None:
+                # Runs created in the same second must not share an experiment.
+                self.env += f"_{get_rand_id()}"
         if log_every is not None:
             log_every = int(log_every)
             if log_every < 1:
@@ -109,6 +116,12 @@ class VisdomKerasLogger(Callback):
             raise TypeError("params must be a dict of {name: value}")
         self._params = params
         self._wins = {}
+        # Trace names ("train"/"val") drawn on each epoch window, so a new
+        # run can remove the ones its own epoch 0 does not redraw.
+        self._traces = {}
+        # (window, trace) pairs from a previous run that have not been
+        # redrawn or removed yet; retried on each epoch until they are.
+        self._pending_removals = set()
         self._step_wins = {}
         self._step = 0
 
@@ -152,6 +165,13 @@ class VisdomKerasLogger(Callback):
     def on_epoch_end(self, epoch, logs=None):
         if not logs:
             return
+        if epoch == 0:
+            # A new run. Every trace the previous run drew stays pending
+            # until this run redraws it (replace) or removes it, so the
+            # cleanup survives a send that fails or raises part way through.
+            for win_name, traces in self._traces.items():
+                self._pending_removals.update((win_name, t) for t in traces)
+        tried = set()
         try:
             for key, value in logs.items():
                 if key.startswith("val_"):
@@ -160,7 +180,20 @@ class VisdomKerasLogger(Callback):
                 else:
                     win_name = key
                     trace_name = "train"
+                pending = (win_name, trace_name)
+                tried.add(pending)
+                if (
+                    epoch != 0
+                    and pending in self._pending_removals
+                    and not self._remove_trace(win_name, trace_name)
+                ):
+                    # Appending now would extend the previous run's trace,
+                    # so skip this point until the removal gets through.
+                    continue
+                self._traces.setdefault(win_name, set()).add(trace_name)
                 if win_name not in self._wins:
+                    # No window, so nothing of an earlier run to clean up.
+                    self._pending_removals.discard(pending)
                     win = self.viz.line(
                         X=[epoch],
                         Y=[value],
@@ -179,7 +212,7 @@ class VisdomKerasLogger(Callback):
                     # New run reusing an old window, or a val_ trace
                     # appearing on a window its train_ counterpart just
                     # created this epoch — seed the trace, don't append.
-                    self.viz.line(
+                    reply = self.viz.line(
                         X=[epoch],
                         Y=[value],
                         win=self._wins[win_name],
@@ -187,6 +220,8 @@ class VisdomKerasLogger(Callback):
                         name=trace_name,
                         update="replace",
                     )
+                    if reply:
+                        self._pending_removals.discard(pending)
                 else:
                     self.viz.line(
                         X=[epoch],
@@ -196,6 +231,13 @@ class VisdomKerasLogger(Callback):
                         name=trace_name,
                         update="append",
                     )
+            # Remove what is still pending and was not tried above: the
+            # previous run's traces this run has not logged (e.g. "val" under
+            # validation_freq > 1 or with no validation data), and any
+            # earlier removal that failed. Retried on every epoch until it
+            # gets through; a later append recreates the trace.
+            for win_name, trace_name in sorted(self._pending_removals - tried):
+                self._remove_trace(win_name, trace_name)
         except Exception as e:
             warnings.warn(
                 "VisdomKerasLogger failed to log epoch {}: {}".format(epoch, e)
@@ -222,6 +264,33 @@ class VisdomKerasLogger(Callback):
                     "VisdomKerasLogger failed to finish experiment "
                     "tracking: {}".format(e)
                 )
+
+    def _remove_trace(self, win_name, trace_name):
+        """Remove a previous run's trace from its epoch window.
+
+        Returns True once the trace is gone, or when its window was never
+        created. A send that fails without raising returns False, and the
+        removal stays pending, so it is retried on the next epoch and
+        before the trace is appended to. A raising send also leaves it
+        pending.
+        """
+        pending = (win_name, trace_name)
+        self._pending_removals.add(pending)
+        win = self._wins.get(win_name)
+        if win:
+            reply = self.viz.line(
+                X=None,
+                Y=None,
+                win=win,
+                env=self.env,
+                name=trace_name,
+                update="remove",
+            )
+            if not reply:
+                return False
+        self._pending_removals.discard(pending)
+        self._traces.get(win_name, set()).discard(trace_name)
+        return True
 
     def _plot_step(self, win_name, value, replace):
         if win_name not in self._step_wins:

@@ -72,10 +72,16 @@ setup(
     # Package info
     packages=find_packages(where="py", exclude=["tests", "tests.*"]),
     package_dir={"": "py"},
-    package_data={"visdom": ["static/*.*", "static/**/*", "py.typed", "*.pyi"]},
+    package_data={
+        "visdom": ["static/*.*", "static/**/*", "py.typed", "*.pyi", "VERSION"]
+    },
     include_package_data=True,
     zip_safe=False,
     install_requires=requirements,
+    # Nothing in visdom imports IPython: the %visdom magic is registered
+    # against the shell IPython hands it. This extra is for installing a
+    # notebook alongside visdom in one command.
+    extras_require={"notebook": ["ipython"]},
     entry_points={
         "console_scripts": ["visdom=visdom.server.run_server:download_scripts_and_run"]
     },

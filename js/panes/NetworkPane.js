@@ -10,7 +10,7 @@
 // ignoring errors due to statically loaded d3 and saveSvgAsPng
 /* eslint-disable no-undef */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 
 import { showToast } from '../toasts/toastEvents';
 import Pane from './Pane';
@@ -35,6 +35,12 @@ var NetworkPane = function (props) {
   const timeoutRef = useRef(null);
   const forceRef = useRef(null);
   const [downloadError, setDownloadError] = useState(null);
+
+  // SVG references such as url(#id) are looked up in the whole page, so ids
+  // shared between panes would point into another graph.
+  const paneId = useId();
+  const arrowheadId = `${paneId}-arrowhead`;
+  const edgepathId = (i) => `${paneId}-edgepath${i}`;
 
   // private events
   // --------------
@@ -238,7 +244,7 @@ var NetworkPane = function (props) {
         .append('defs')
         .append('marker')
         .attrs({
-          id: 'arrowhead',
+          id: arrowheadId,
           viewBox: '-0 -5 10 10',
           refX: 13,
           refY: 0,
@@ -291,7 +297,7 @@ var NetworkPane = function (props) {
       .append('path')
       .attr('fill', 'none')
       .attr('class', 'link')
-      .attr('marker-end', 'url(#arrowhead)');
+      .attr('marker-end', directed ? `url(#${arrowheadId})` : null);
 
     link.append('title').text(function (d) {
       return d.type;
@@ -307,7 +313,7 @@ var NetworkPane = function (props) {
         'fill-opacity': 0,
         'stroke-opacity': 0,
         id: function (d, i) {
-          return 'edgepath' + i;
+          return edgepathId(i);
         },
       })
       .style('pointer-events', 'none');
@@ -320,16 +326,13 @@ var NetworkPane = function (props) {
       .style('pointer-events', 'none')
       .attrs({
         class: 'edgelabel',
-        id: function (d, i) {
-          return 'edgelabel' + i;
-        },
         'font-size': 10,
         fill: '#aaa',
       });
     if (showEdgeLabels) {
       edgelabels
         .append('textPath')
-        .attr('xlink:href', (d, i) => '#edgepath' + i)
+        .attr('xlink:href', (d, i) => `#${edgepathId(i)}`)
         .style('text-anchor', 'middle')
         .style('pointer-events', 'none')
         .attr('startOffset', '50%')

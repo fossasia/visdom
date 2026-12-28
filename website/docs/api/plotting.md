@@ -52,7 +52,7 @@ vis.scatter(X=np.random.rand(20, 2), win=win, update='append')
 | `opts.markercolor` | `nil` | Color per marker (`torch.*Tensor`) |
 | `opts.markerborderwidth` | `0.5` | Marker border line width (`float`) |
 | `opts.legend` | — | Table containing legend names |
-| `opts.textlabels` | `None` | Text label for each point (`list`) |
+| `opts.textlabels` | `None` | Text label for each point (`list` or `ndarray`) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 | `opts.traceopts` | — | Dict mapping trace names to additional trace options |
 | `opts.webgl` | `false` | Use WebGL for plotting (`boolean`) |
@@ -194,8 +194,8 @@ vis.heatmap(
 | `opts.colormap` | `'Viridis'` | Colormap (`string`) |
 | `opts.xmin` | `X:min()` | Clip minimum value (`number`) |
 | `opts.xmax` | `X:max()` | Clip maximum value (`number`) |
-| `opts.columnnames` | — | Table containing x-axis labels |
-| `opts.rownames` | — | Table containing y-axis labels |
+| `opts.columnnames` | — | `list` or `ndarray` containing x-axis labels |
+| `opts.rownames` | — | `list` or `ndarray` containing y-axis labels |
 | `opts.layoutopts` | — | Dict of additional layout options |
 | `opts.nancolor` | `None` | Color for plotting `NaN`s (`string`) |
 
@@ -232,7 +232,7 @@ vis.bar(
 
 | Option | Description |
 |--------|-------------|
-| `opts.rownames` | Table containing x-axis labels |
+| `opts.rownames` | `list` or `ndarray` containing x-axis labels |
 | `opts.stacked` | Stack multiple columns in `X` |
 | `opts.legend` | Table containing legend labels |
 | `opts.layoutopts` | Dict of additional layout options |
@@ -258,7 +258,7 @@ vis.histogram(
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.numbins` | `30` | Number of bins (`number`) |
+| `opts.numbins` | One bin per sample, capped at 30; one bin for empty input | Number of bins (`number`) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 
 ## vis.boxplot
@@ -372,7 +372,7 @@ vis.quiver(X=U, Y=V, opts=dict(title='Quiver Plot'))
 vis.mesh(X, Y=None, win=None, env=None, opts=None)
 ```
 
-This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`.
+This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two vertices; without `Y`, the vertices outline one filled polygon.
 
 **Supported opts:**
 
@@ -430,3 +430,4 @@ vis.dual_axis_lines(X=X, Y1=Y1, Y2=Y2, opts=dict(
 | `opts.bottom` | Set the bottom margin |
 | `opts.right` | Set the right margin |
 | `opts.left` | Set the left margin |
+| `opts.xtype` | Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`). Inferred automatically when `X` contains datetime (`'date'`) or string/categorical (`'category'`) values |
