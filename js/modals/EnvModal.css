@@ -110,6 +110,9 @@
 .env-manager section[hidden] {
   display: none;
 }
+.env-manager .view-delete-heading {
+  margin-top: 24px;
+}
 .env-field-hint {
   margin: 8px 0 0;
   font-size: 12px;
