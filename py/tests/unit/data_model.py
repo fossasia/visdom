@@ -16,6 +16,7 @@ import copy
 import errno
 import hashlib
 import json
+import logging
 import os
 import sys
 
@@ -300,7 +301,7 @@ def test_load_layouts_missing_is_silent(store, caplog):
     """A missing layouts file is normal and must not log a warning."""
     with caplog.at_level("WARNING", logger="visdom"):
         assert store.load_layouts() == ""
-    assert "Could not decode saved layouts" not in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 def test_undo_round_trip(store):

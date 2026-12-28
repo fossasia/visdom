@@ -685,16 +685,16 @@ class JSONStore(DataStore):
         if self.env_path is None:
             return ""
         layout_path = self._layout_path()
-        if os.path.isfile(layout_path):
-            try:
-                with open(layout_path, "r") as fn:
-                    return fn.read()
-            except UnicodeDecodeError as e:
-                logging.warning(
-                    f"Could not decode saved layouts in {layout_path}; ignoring them: {e}"
-                )
-                return ""
-        return ""
+        try:
+            with open(layout_path, "r") as fn:
+                return fn.read()
+        except FileNotFoundError:
+            return ""
+        except UnicodeDecodeError as e:
+            logging.warning(
+                f"Could not decode saved layouts in {layout_path}; ignoring them: {e}"
+            )
+            return ""
 
     def _undo_paths(self, eid):
         """Return ``(undo_dir, plain_path, hashed_path)`` for ``eid``'s undo file.
