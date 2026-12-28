@@ -1371,9 +1371,25 @@ class ForkEnvHandler(BaseHandler):
             # would raise, and forking whatever replaced it is not what was
             # asked for.
             raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        forked_env = retarget_experiment(snapshot_env(source), eid)
+        # Read only tags, and capture them before another write can replace
+        # the live metadata while the fork's own snapshot is being saved.
+        metadata = forked_env.get("experiment")
+        raw_tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+        tags = {}
+        if isinstance(raw_tags, list):
+            for tag in raw_tags:
+                if isinstance(tag, Mapping) and isinstance(tag.get("key"), str):
+                    value = tag.get("value", "")
+                    # The dashboard interpolates tag values into text labels.
+                    if value is None or isinstance(value, (str, int, float, bool)):
+                        tags[tag["key"]] = value
+        handler.state[eid] = forked_env
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
+        # A pending tag snapshot may still refer to the previous use of this ID.
+        if handler.state.get(eid) is forked_env:
+            broadcast_tags(handler, eid, tags)
 
         handler.write(eid)
 
@@ -1878,7 +1894,7 @@ def _no_write(eid, env):
 
 
 async def _write_experiment_metadata(handler, eid, mutate):
-    """Apply one metadata change to ``eid``'s env; return it and whether it is new.
+    """Return the experiment, whether the env is new, and whether it survived the save.
 
     Both trips to disk stay off the loop -- the env is read through
     ``ensure_env_present`` and written through ``save_env_off_loop`` -- but the
@@ -1916,12 +1932,12 @@ async def _write_experiment_metadata(handler, eid, mutate):
         )
     )
     if experiment is None:
-        return None, is_new_env
+        return None, is_new_env, False
 
     if eid not in handler.state:
         handler.state[eid] = env
     await save_env_off_loop(handler, eid)
-    return experiment, is_new_env
+    return experiment, is_new_env, handler.state.get(eid) is env
 
 
 # ---- Experiment reads, as they run on the storage worker ---- #
@@ -2058,7 +2074,11 @@ class ExperimentLogHandler(BaseHandler):
 
         try:
             if action == "log":
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.log_experiment(
@@ -2097,13 +2117,19 @@ class ExperimentLogHandler(BaseHandler):
                         rejected.append(error)
                         return None
 
-                experiment, is_new_env = await _write_experiment_metadata(
-                    handler, eid, apply_metrics
-                )
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(handler, eid, apply_metrics)
                 if rejected:
                     raise rejected[0]
             else:
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.finish_experiment(
@@ -2125,6 +2151,8 @@ class ExperimentLogHandler(BaseHandler):
         handler.mark_dirty(eid)
         if is_new_env:
             broadcast_envs(handler)
+        if still_current and action == "log" and tags is not None:
+            broadcast_tags(handler, eid, tags_to_mapping(experiment.tags))
 
         live_updates = getattr(handler, "live_updates", None)
         if live_updates is not None:
@@ -2544,7 +2572,7 @@ class TagsHandler(BaseHandler):
             # and with every window in it, so setting one goes through the same
             # single writer as the rest: applied to the live env here, queued
             # onto the storage worker behind whatever the loop queued before it.
-            experiment, is_new_env = await _write_experiment_metadata(
+            experiment, is_new_env, still_current = await _write_experiment_metadata(
                 handler,
                 eid,
                 lambda store: store.update_tags(
@@ -2557,7 +2585,8 @@ class TagsHandler(BaseHandler):
         tags = tags_to_mapping(experiment.tags)
         if is_new_env:
             broadcast_envs(handler)
-        broadcast_tags(handler, eid, tags)
+        if still_current:
+            broadcast_tags(handler, eid, tags)
         handler.write_json(tags)
 
     @check_auth
