@@ -405,6 +405,15 @@ class AsyncVisdom:
         env: _OptStr = ...,
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
+    async def gif(
+        self,
+        tensor: Optional[Tensor] = ...,
+        dim: Text = ...,
+        giffile: _OptPath = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
     async def update_window_opts(
         self, win: Text, opts: Mapping[Text, Any], env: _OptStr = ...
     ) -> _SendReturn: ...
@@ -592,8 +601,8 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def html_table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -628,8 +637,8 @@ class AsyncVisdom:
     ) -> _SendReturn: ...
     async def table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,

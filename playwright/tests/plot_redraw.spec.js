@@ -7,8 +7,13 @@
  *
  */
 
+const { spawnSync } = require('child_process');
 const { test, expect } = require('@playwright/test');
-const { runDemo, waitForPlotRender } = require('../support/helpers');
+const {
+  getPythonExecutable,
+  runDemo,
+  waitForPlotRender,
+} = require('../support/helpers');
 
 const plotSelector = '.layout .window .plotly-graph-div';
 
@@ -236,6 +241,55 @@ test.describe('plot redraws', () => {
   });
 });
 
+test('smoothed lines are hidden and shown with their line', async ({
+  page,
+  request,
+}) => {
+  const eid = 'smooth-legend-' + Date.now();
+  const x = [...Array(20).keys()];
+  const line = (name, x, y) => ({ type: 'scatter', mode: 'lines', name, x, y });
+  const post = async (route, data) => {
+    const response = await request.post(route, {
+      data: { eid, win: 'loss', ...data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const train = x.map((v) => v % 3);
+  const val = x.map((v) => 5 + (v % 4));
+  await post('/events', {
+    layout: { showlegend: true },
+    data: [line('train', x, train), line('val', x, val)],
+  });
+  await page.goto('/env/' + eid);
+  await waitForPlotRender(page);
+  await openSmoothing(page, '5');
+
+  // every line is there twice, the original and its smoothed copy
+  const graph = page.locator(plotSelector);
+  const visible = () =>
+    graph.evaluate((el) =>
+      el._fullData
+        .filter((trace) => trace.x?.length && trace.visible === true)
+        .map((trace) => trace.name)
+    );
+  const legend = graph.locator('.legendtoggle');
+  await expect.poll(visible).toEqual(['train', 'val', 'train', 'val']);
+
+  await legend.nth(1).click();
+  await expect.poll(visible).toEqual(['train', 'train']);
+
+  // still in step after a live update
+  await post('/update', { append: true, data: [line('train', [20], [1])] });
+  await expect.poll(() => graph.evaluate((el) => el.data[0].x.length)).toBe(21);
+  expect(await visible()).toEqual(['train', 'train']);
+  await legend.nth(1).click();
+  await expect.poll(visible).toEqual(['train', 'val', 'train', 'val']);
+
+  await page.waitForTimeout(600); // not a double click with the last one
+  await legend.nth(0).dblclick();
+  await expect.poll(visible).toEqual(['train', 'train']);
+});
+
 test('a 2D mesh keeps its opacity and offers no smoothing', async ({
   page,
 }) => {
@@ -249,6 +303,60 @@ test('a 2D mesh keeps its opacity and offers no smoothing', async ({
     )
     .toEqual([0.25, 0.25]);
   await expect(page.locator('button[title="smooth lines"]')).toHaveCount(0);
+});
+
+test('closing a 3D pane waits for its redraw and purges only that plot', async ({
+  page,
+  request,
+}) => {
+  const eid = 'plot-close-' + Date.now();
+  const plot = async (win) => {
+    const data = [{ type: 'scatter3d', name: win, x: [1], y: [2], z: [3] }];
+    const response = await request.post('/events', {
+      data: { eid, win, data, layout: {}, opts: { title: win } },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const pane = (win) => page.locator('.window').filter({ hasText: win });
+  const context = (win) =>
+    pane(win)
+      .locator('canvas')
+      .first()
+      .evaluateHandle(
+        (canvas) => canvas.getContext('webgl2') || canvas.getContext('webgl')
+      );
+  await plot('survivor');
+  await page.goto('/env/' + eid);
+  const survivor = await context('survivor');
+  await page.evaluate(() => {
+    window.purged = [];
+    const { purge, react } = Plotly;
+    Plotly.purge = (graph) => {
+      window.purged.push(graph.data[0].name);
+      return purge(graph);
+    };
+    Plotly.react = async (...args) => {
+      const graph = await react(...args);
+      if (graph.data[0].name === 'temporary') {
+        const redraw = Promise.withResolvers();
+        window.finishRedraw = redraw.resolve;
+        await redraw.promise;
+      }
+      return graph;
+    };
+  });
+  await plot('temporary');
+  await page.waitForFunction(() => Boolean(window.finishRedraw));
+  const closed = await context('temporary');
+  await pane('temporary').getByTitle('close', { exact: true }).click();
+  await expect(pane('temporary')).toHaveCount(0);
+  expect(await page.evaluate(() => window.purged)).toEqual([]);
+  await page.evaluate(() => window.finishRedraw());
+  await expect
+    .poll(() => page.evaluate(() => window.purged))
+    .toEqual(['temporary']);
+  expect(await closed.evaluate((gl) => gl.isContextLost())).toBe(true);
+  expect(await survivor.evaluate((gl) => gl.isContextLost())).toBe(false);
 });
 
 test('a live rolling trace keeps its newest samples', async ({
@@ -317,9 +425,7 @@ test('zoomed date or category plot resets x-axis type and range on numeric updat
       'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   await post(
     [{ type: 'scatter', name: 'y1', x: [10, 20, 30], y: [4, 5, 6] }],
@@ -350,9 +456,7 @@ test('zoomed date or category plot resets x-axis type and range on numeric updat
       'xaxis.range': [0.2, 1.5],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   await post(
     [{ type: 'scatter', name: 'y1', x: [100, 200, 300], y: [4, 5, 6] }],
@@ -413,9 +517,7 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
       'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   // Bar charts sent by vis.bar(..., opts={'rownames': [...]}) omit layout.xaxis
   await post(
@@ -444,9 +546,7 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
       'xaxis.range': [0.2, 1.5],
     })
   );
-  await expect
-    .poll(async () => (await readXAxis()).autorange)
-    .toBe(false);
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
 
   await post(
     [{ type: 'bar', x: ['train', 'val', 'test'], y: [12, 18, 22] }],
@@ -482,3 +582,106 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
     })
     .toBe(true);
 });
+
+test('confusion matrix labels stay on their cells when the categories are reordered', async ({
+  page,
+}) => {
+  const eid = 'reordered-' + Date.now();
+  const script = `
+import visdom
+vis = visdom.Visdom(port=8098, env='${eid}', use_incoming_socket=False)
+for win, axis in {
+    'array': {'categoryarray': ['7', '3']},
+    'descending': {'categoryorder': 'category descending'},
+    'total': {'categoryorder': 'total ascending'},
+}.items():
+    vis.confusion_matrix(
+        cm=[[11, 12], [21, 2]], labels=[3, 7], win=win,
+        opts={'layoutopts': {'plotly': {'xaxis': axis, 'yaxis': dict(axis)}}},
+    )
+# Plotly's median sorts the counts as text: of 2, 10 and 4 it takes 2
+median = {'categoryorder': 'median ascending'}
+vis.confusion_matrix(
+    cm=[[2, 3, 0], [10, 3, 0], [4, 3, 0]], labels=[3, 7, 9], win='median',
+    opts={'layoutopts': {'plotly': {'xaxis': median, 'yaxis': dict(median)}}},
+)
+`;
+  const run = spawnSync(getPythonExecutable(), ['-c', script], {
+    encoding: 'utf-8',
+  });
+  expect(run.status, run.stderr).toBe(0);
+
+  await page.goto('/env/' + eid);
+  const graphs = page.locator(plotSelector);
+  await expect(graphs).toHaveCount(4);
+  await expect(graphs.locator('.heatmap-label')).toHaveCount(21);
+  const mismatches = await graphs.evaluateAll((els) =>
+    els.flatMap((el) => {
+      const { xaxis, yaxis } = el._fullLayout;
+      const { x, y, z } = el.data[0];
+      const area = el.querySelector('.nsewdrag').getBoundingClientRect();
+      const category = (axis, at) => axis._categories[Math.round(axis.p2l(at))];
+      return [...el.querySelectorAll('.heatmap-label text')]
+        .filter((label) => {
+          const box = label.getBoundingClientRect();
+          const column = category(xaxis, box.x + box.width / 2 - area.x);
+          const row = category(yaxis, box.y + box.height / 2 - area.y);
+          const cell = z[y.indexOf(row)]?.[x.indexOf(column)];
+          return String(cell) !== label.textContent;
+        })
+        .map((label) => label.textContent);
+    })
+  );
+  expect(mismatches).toEqual([]);
+  const firstColumns = await graphs.evaluateAll((els) =>
+    els.map((el) => el._fullLayout.xaxis._categories[0])
+  );
+  // The windows need not be laid out in the order they were made
+  expect(firstColumns.sort()).toEqual(['7', '7', '7', '9']);
+});
+
+for (const append of [true, false]) {
+  test(`labels first given to a ${
+    append ? 'append' : 'replace'
+  } are drawn`, async ({ page, request }) => {
+    const eid = 'labels-' + append + '-' + Date.now();
+    const win = 'points';
+    const trace = (extra) => ({
+      type: 'scatter',
+      name: '1',
+      mode: 'markers',
+      x: [1, 2],
+      y: [1, 2],
+      marker: { size: 10 },
+      ...extra,
+    });
+    const post = async (route, data) => {
+      const response = await request.post(route, {
+        data: { eid, win, ...data },
+      });
+      expect(response.ok()).toBeTruthy();
+    };
+    await post('/events', { opts: {}, layout: {}, data: [trace()] });
+    await page.goto('/env/' + eid);
+    const graph = page.locator(plotSelector);
+    await expect(graph.locator('.scatterlayer .point')).toHaveCount(2);
+    await expect(graph.locator('.scatterlayer .textpoint')).toHaveCount(0);
+
+    await post('/update', {
+      append,
+      explicit_opts: ['markersize'],
+      data: [
+        trace({
+          mode: 'markers+text',
+          text: ['first', 'second'],
+          marker: { size: 30 },
+        }),
+      ],
+    });
+    await expect(graph.locator('.scatterlayer .textpoint')).toContainText(
+      append ? ['', '', 'first', 'second'] : ['first', 'second']
+    );
+    const sizes = await graph.evaluate((el) => el.data[0].marker.size);
+    expect(sizes).toEqual(append ? [10, 10, 30, 30] : 30);
+  });
+}

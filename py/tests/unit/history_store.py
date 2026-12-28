@@ -54,11 +54,29 @@ def test_append_validates_lengths_and_scalar_types(tmp_path):
     with pytest.raises(ValueError, match="numeric"):
         store.append("main", "loss", "train", [True], [1.0])
 
-    for bad in (float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(ValueError, match="finite"):
-            store.append("main", "loss", "train", [0], [bad])
-
     assert store.append("main", "loss", "train", [], []) == 0
+
+
+def test_gaps_keep_batch_order_and_page_offsets_after_reopening(tmp_path):
+    store = ScalarHistoryStore(tmp_path)
+    xs = [0, 1, 2, 3, None, 5]
+    ys = [1, float("nan"), np.float32("inf"), float("-inf"), 4, 5]
+    assert store.append("main", "loss", "train", xs, ys) == 6
+    raw = Path(store._window_path("main", "loss")).read_text()
+    assert raw.count("null") == 4
+    assert "NaN" not in raw and "Infinity" not in raw
+
+    reopened = ScalarHistoryStore(tmp_path)
+    assert reopened.count("main", "loss", "train") == 6
+    assert reopened.read("main", "loss", offset=1, limit=4) == [
+        {"trace": "train", "x": 1, "y": None},
+        {"trace": "train", "x": 2, "y": None},
+        {"trace": "train", "x": 3, "y": None},
+        {"trace": "train", "x": None, "y": 4},
+    ]
+    assert reopened.read("main", "loss", offset=5) == [
+        {"trace": "train", "x": 5, "y": 5}
+    ]
 
 
 def test_append_accepts_numpy_arrays_and_scalars(tmp_path):
