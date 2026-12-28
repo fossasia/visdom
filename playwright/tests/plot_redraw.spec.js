@@ -698,26 +698,22 @@ test.describe('the view a user picked', () => {
     const zoomed = await ranges();
     expect(zoomed[2]).not.toEqual(initial[2]);
 
-    // also when the script leaves out the settings of the right axis
+    // also when the script leaves out the right axis or sends new ranges
+    const range = [0, 200];
+    const newRanges = {
+      xaxis: { range },
+      yaxis: { range },
+      yaxis2: { ...layout.yaxis2, range },
+    };
     for (const [last, next] of [
       [9, layout],
       [8, {}],
+      [7, newRanges],
     ]) {
       await redraw(graph, () => post(request, lines(last), next));
       expect(await graph.evaluate((el) => el.data[0].y[3])).toBe(last);
       expect(await ranges()).toEqual(zoomed);
     }
-
-    // a range set by the script is used
-    const range = [0, 200];
-    await post(request, lines(7), { yaxis2: { ...layout.yaxis2, range } });
-    await expect.poll(async () => (await ranges())[2]).toEqual(range);
-
-    await drag(page, graph.locator('.nsewdrag').first());
-    await expect.poll(async () => (await ranges())[2]).not.toEqual(range);
-    const autorange = true;
-    await post(request, lines(4), { yaxis2: { ...layout.yaxis2, autorange } });
-    await expect.poll(async () => (await ranges())[2]).toEqual(initial[2]);
   });
 });
 

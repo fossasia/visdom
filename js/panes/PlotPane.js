@@ -128,10 +128,7 @@ const mergeAxisZoom = (
   axisID,
   renderedOldType
 ) => {
-  // extra axes like y2 also follow a range or autorange sent by the script
-  const newRangeSet =
-    newAxis?.autorange === false ||
-    (axisID.length > 1 && Boolean(newAxis?.range || newAxis?.autorange));
+  const newRangeSet = newAxis?.autorange === false;
   if (oldAxis === undefined || oldAxis.autorange !== false || newRangeSet) {
     return newAxis;
   }
