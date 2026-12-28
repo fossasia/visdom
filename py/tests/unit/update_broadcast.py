@@ -1517,6 +1517,89 @@ def test_multicategory_append_rejects_invalid_shape_before_mutating_traces(
     assert pane == before
 
 
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("general_path", [False, True])
+def test_append_rejects_mixed_coordinate_rows(axis, general_path):
+    pane = window(window_args(data=[plot_data(x=[1], y=[1])]))
+    before = copy.deepcopy(pane)
+    incoming = plot_data(x=[2, 3], y=[2, 3])
+    incoming[axis] = [["A"], "B"]
+    args = dict(append_args(), data=[incoming])
+    if general_path:
+        args["opts"] = {"title": "changed"}
+    with pytest.raises(HTTPError, match="multicategory"):
+        UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane == before
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("general_path", [False, True])
+def test_all_missing_multicategory_append_adds_no_points(axis, general_path):
+    trace = plot_data(x=[1], y=[1])
+    trace[axis] = [["A"], ["a"]]
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    incoming = plot_data(x=[2, 3], y=[2, 3])
+    incoming[axis] = [[None, None], [None, None]]
+    args = dict(append_args(), data=[incoming])
+    if general_path:
+        args["opts"] = {"title": "changed"}
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"] == before["content"]["data"]
+    assert jsonpatch.apply_patch(before, ops) == pane
+    if not general_path:
+        assert ops == []
+        assert pane == before
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("general_path", [False, True])
+def test_empty_trace_can_acquire_multicategory_levels(axis, general_path):
+    trace = plot_data(x=[], y=[])
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    incoming = plot_data(x=[2, 3], y=[2, 3])
+    incoming[axis] = [["A", "B"], ["a", "b"]]
+    args = dict(append_args(), data=[incoming])
+    if general_path:
+        args["opts"] = {"title": "changed"}
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0][axis] == incoming[axis]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("bad", [False, True])
+@pytest.mark.parametrize("stored_null", [False, True])
+@pytest.mark.parametrize("incoming_null", [False, True])
+def test_implicit_x_multicategory_y_append(bad, stored_null, incoming_null):
+    trace = plot_data(x=[1], y=[["A"], ["a"]])
+    del trace["x"]
+    if stored_null:
+        trace["x"] = None
+    trace.update(x0=10, dx=2)
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    incoming = plot_data(x=[2], y=[["B"], ["b"]])
+    del incoming["x"]
+    if incoming_null:
+        incoming["x"] = None
+    if bad:
+        incoming["y"] = [["B"], ["b", "extra"]]
+    args = dict(append_args(), data=[incoming])
+    if bad:
+        with pytest.raises(HTTPError, match="multicategory"):
+            UpdateHandler.update_packet(pane, args, *CAPS)
+        assert pane == before
+    else:
+        pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+        actual = pane["content"]["data"][0]
+        assert actual["y"] == [["A", "B"], ["a", "b"]]
+        assert actual.get("x") is None
+        assert ("x" in actual) is stored_null
+        assert (actual["x0"], actual["dx"]) == (10, 2)
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+
 def test_rolling_limit_trims_every_per_point_attribute():
     trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
     trace.update(
