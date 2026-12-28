@@ -2344,19 +2344,20 @@ class ExperimentCompareHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="'env_ids' must name at least one environment"
             )
-        if len(value) > ExperimentCompareHandler.MAX_ENV_IDS:
+        if not all(isinstance(env_id, str) for env_id in value):
+            raise tornado.web.HTTPError(400, reason="'env_ids' must contain strings")
+        env_ids = list(dict.fromkeys(escape_eid(env_id) for env_id in value))
+        if len(env_ids) > ExperimentCompareHandler.MAX_ENV_IDS:
             raise tornado.web.HTTPError(
                 400,
                 reason=(
                     "'env_ids' must not name more than {0} environments "
                     "(got {1}); compare them in batches".format(
-                        ExperimentCompareHandler.MAX_ENV_IDS, len(value)
+                        ExperimentCompareHandler.MAX_ENV_IDS, len(env_ids)
                     )
                 ),
             )
-        if not all(isinstance(env_id, str) for env_id in value):
-            raise tornado.web.HTTPError(400, reason="'env_ids' must contain strings")
-        return list(dict.fromkeys(escape_eid(env_id) for env_id in value))
+        return env_ids
 
     @staticmethod
     async def wrap_func(handler, args):
