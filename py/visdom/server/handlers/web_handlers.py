@@ -754,7 +754,9 @@ class UpdateHandler(BaseHandler):
             for target, incoming in zip(targets, new_data):
                 existing = pdata[target]
                 if existing.get("type") != "heatmap":
-                    continue
+                    raise HeatmapUpdateError(
+                        "directional updates require a heatmap target"
+                    )
                 labels = incoming.get(axis)
                 stored_labels = existing.get(axis)
                 if (
