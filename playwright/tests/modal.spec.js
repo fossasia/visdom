@@ -613,4 +613,229 @@ test.describe('Saved view when the environment changes', () => {
       await peer.close();
     }
   });
+
+  test('Rapid consecutive saves preserve selection when first response arrives', async ({
+    page,
+    context,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+    const tab = await context.newPage();
+    tab.on('pageerror', (err) => pageErrors.push(err));
+
+    // Classify server layout_update messages for `alpha` so we can hold the
+    // first save's response until after the second save is selected.
+    const classifyLayoutUpdate = (raw) => {
+      if (typeof raw !== 'string') return null;
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch (_err) {
+        return null;
+      }
+      if (msg.command !== 'layout_update' || !msg.data) return null;
+      let layouts;
+      try {
+        layouts = JSON.parse(msg.data);
+      } catch (_err) {
+        return null;
+      }
+      const envLayouts = layouts[alpha];
+      if (!envLayouts) return null;
+      const hasFirst = Object.prototype.hasOwnProperty.call(
+        envLayouts,
+        'first'
+      );
+      const hasSecond = Object.prototype.hasOwnProperty.call(
+        envLayouts,
+        'second'
+      );
+      if (hasFirst && !hasSecond) return 'first';
+      if (hasFirst && hasSecond) return 'second';
+      return null;
+    };
+
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const firstCaptured = deferred();
+    const secondCaptured = deferred();
+    const firstDelivered = deferred();
+    const secondDelivered = deferred();
+    let heldFirst = null;
+    let heldSecond = null;
+    let firstReleased = false;
+    let secondReleased = false;
+    let wsServer = null;
+    let wsClient = null;
+    const pollQueue = [];
+
+    const handleServerMessage = (raw, deliverNow) => {
+      const kind = classifyLayoutUpdate(raw);
+      if (kind === 'first' && !firstReleased) {
+        heldFirst = raw;
+        firstCaptured.resolve();
+        return false;
+      }
+      if (kind === 'second' && !secondReleased) {
+        heldSecond = raw;
+        secondCaptured.resolve();
+        return false;
+      }
+      if (deliverNow) deliverNow(raw);
+      return true;
+    };
+
+    const saveView = async (name) => {
+      await tab.locator(viewbutton).click();
+      await tab.locator(viewmodal + '#view-name').fill(name);
+      await tab
+        .locator(viewmodal)
+        .getByRole('button', { name: 'Fork' })
+        .click();
+      await tab.locator(viewmodal).press('Escape');
+      await expect(tab.locator(currentView)).toHaveText(name);
+    };
+
+    const waitForReactFlush = async () => {
+      await tab.evaluate(
+        () =>
+          new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))
+          )
+      );
+    };
+
+    try {
+      if (isPolling) {
+        await tab.route('**/socket_wrap', async (route) => {
+          const req = route.request();
+          if (req.method() !== 'POST') {
+            await route.continue();
+            return;
+          }
+          const postData = req.postDataJSON();
+          if (!postData || postData.message_type !== 'query') {
+            await route.continue();
+            return;
+          }
+          const response = await route.fetch();
+          const body = await response.json();
+          if (body.success && Array.isArray(body.messages)) {
+            const kept = [];
+            for (const raw of body.messages) {
+              if (handleServerMessage(raw)) {
+                kept.push(raw);
+              }
+            }
+            let deliveredFirstNow = false;
+            let deliveredSecondNow = false;
+            const queued = pollQueue.map((entry) => entry.raw);
+            for (const entry of pollQueue) {
+              if (entry.kind === 'first') deliveredFirstNow = true;
+              if (entry.kind === 'second') deliveredSecondNow = true;
+            }
+            pollQueue.length = 0;
+            body.messages = kept.concat(queued);
+            await route.fulfill({ response, json: body });
+            if (deliveredFirstNow) firstDelivered.resolve();
+            if (deliveredSecondNow) secondDelivered.resolve();
+            return;
+          }
+          await route.fulfill({ response, json: body });
+        });
+      } else {
+        await tab.routeWebSocket('**/socket', (ws) => {
+          wsClient = ws;
+          wsServer = ws.connectToServer();
+          ws.onMessage((msg) => wsServer.send(msg));
+          wsServer.onMessage((msg) => {
+            handleServerMessage(msg, (out) => ws.send(out));
+          });
+        });
+      }
+
+      await tab.goto(`/env/${alpha}`);
+      await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#myview']")).toHaveCount(
+        1
+      );
+      await tab.keyboard.press('Escape');
+
+      // save `first` and hold its broadcast until after `second` is saved
+      await saveView('first');
+      await firstCaptured.promise;
+
+      await saveView('second');
+      await secondCaptured.promise;
+
+      // deliver the stale `first`-only update first
+      firstReleased = true;
+      if (isPolling) {
+        pollQueue.push({ kind: 'first', raw: heldFirst });
+      } else {
+        wsClient.send(heldFirst);
+        firstDelivered.resolve();
+      }
+      await firstDelivered.promise;
+      await waitForReactFlush();
+
+      await expect(tab.locator(currentView)).toHaveText('second');
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#first']")).toHaveCount(1);
+      await expect(tab.locator(viewselect + "a[href='#second']")).toHaveCount(
+        1
+      );
+      await tab.keyboard.press('Escape');
+      await expectRepackKeepsPanes(tab, alpha);
+      await expect(tab.locator(currentView)).toHaveText('second');
+
+      // now deliver the `second` update so pending state clears
+      secondReleased = true;
+      if (isPolling) {
+        pollQueue.push({ kind: 'second', raw: heldSecond });
+      } else {
+        wsClient.send(heldSecond);
+        secondDelivered.resolve();
+      }
+      await secondDelivered.promise;
+      await waitForReactFlush();
+
+      await expect(tab.locator(currentView)).toHaveText('second');
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#first']")).toHaveCount(1);
+      await expect(tab.locator(viewselect + "a[href='#second']")).toHaveCount(
+        1
+      );
+      await tab.keyboard.press('Escape');
+
+      // after confirmation, deleting `second` remotely must still reset `tab`
+      await page.locator(viewbutton).click();
+      const section = page.locator(viewmodal);
+      const savedView = section.getByRole('combobox', { name: 'Saved view' });
+      await expect(
+        savedView.getByRole('option', { name: 'second' })
+      ).toHaveCount(1);
+      await savedView.selectOption('second');
+      await section.getByRole('button', { name: 'Delete view' }).click();
+      await section.press('Escape');
+
+      await expect(tab.locator(currentView)).toHaveText('current');
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#second']")).toHaveCount(
+        0
+      );
+      await tab.keyboard.press('Escape');
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await tab.close();
+    }
+  });
 });

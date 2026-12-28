@@ -411,7 +411,7 @@ const ApiProvider = ({ children }) => {
       }
     }
     let exportForm = JSON.stringify(objForm);
-    sendSocketMessage({
+    return sendSocketMessage({
       cmd: 'save_layouts',
       data: exportForm,
     });

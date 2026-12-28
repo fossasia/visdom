@@ -212,6 +212,7 @@ const App = () => {
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
+  const pendingLayoutSaves = useRef(new Map());
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
@@ -919,8 +920,37 @@ const App = () => {
       }
       layoutLists.set(envName, layoutList);
     }
+    // Reconcile optimistic saves that have now been echoed by the server, and
+    // snapshot any still in flight before state updaters run.
+    const pendingSaves = pendingLayoutSaves.current;
+    const pendingSnapshot = new Map();
+    for (const [envName, pendingForEnv] of pendingSaves) {
+      const incomingForEnv = layoutLists.get(envName);
+      for (const layoutName of Array.from(pendingForEnv.keys())) {
+        if (incomingForEnv && incomingForEnv.has(layoutName)) {
+          pendingForEnv.delete(layoutName);
+        }
+      }
+      if (pendingForEnv.size === 0) {
+        pendingSaves.delete(envName);
+      } else {
+        pendingSnapshot.set(envName, new Map(pendingForEnv));
+      }
+    }
     setStoreMeta((prev) => {
       const nextLayoutLists = new Map(layoutLists);
+      for (const [envName, pendingForEnv] of pendingSnapshot) {
+        const envLayouts = new Map(nextLayoutLists.get(envName));
+        for (const [layoutName, layoutMap] of pendingForEnv) {
+          if (!envLayouts.has(layoutName)) {
+            envLayouts.set(layoutName, layoutMap);
+          }
+        }
+        if (!envLayouts.has(DEFAULT_LAYOUT)) {
+          envLayouts.set(DEFAULT_LAYOUT, new Map());
+        }
+        nextLayoutLists.set(envName, envLayouts);
+      }
       prev.envList.forEach((env) => {
         if (!nextLayoutLists.has(env)) {
           nextLayoutLists.set(env, new Map([[DEFAULT_LAYOUT, new Map()]]));
@@ -932,9 +962,12 @@ const App = () => {
       };
     });
     setSelection((prev) => {
-      const currList = layoutLists.get(prev.envIDs[0]);
+      const currEnv = prev.envIDs[0];
+      const currList = layoutLists.get(currEnv);
+      const pendingForEnv = pendingSnapshot.get(currEnv);
+      const isPending = pendingForEnv && pendingForEnv.has(prev.layoutID);
       const layoutID =
-        currList && currList.has(prev.layoutID)
+        (currList && currList.has(prev.layoutID)) || isPending
           ? prev.layoutID
           : DEFAULT_LAYOUT;
       return prev.layoutID === layoutID ? prev : { ...prev, layoutID };
@@ -954,9 +987,17 @@ const App = () => {
       let currLayout = getLayoutItem(storeData.layout, pane.id);
       layoutMap.set(sorted[idx].i, [idx, currLayout.h, currLayout.w]);
     }
+    const env = selection.envIDs[0];
     let layoutLists = storeMeta.layoutLists;
-    layoutLists.get(selection.envIDs[0]).set(layoutName, layoutMap);
-    sendLayoutsSave(layoutLists);
+    layoutLists.get(env).set(layoutName, layoutMap);
+    if (sendLayoutsSave(layoutLists)) {
+      let pendingForEnv = pendingLayoutSaves.current.get(env);
+      if (!pendingForEnv) {
+        pendingForEnv = new Map();
+        pendingLayoutSaves.current.set(env, pendingForEnv);
+      }
+      pendingForEnv.set(layoutName, layoutMap);
+    }
     setStoreMeta((prev) => ({
       ...prev,
       layoutLists: layoutLists,
@@ -972,6 +1013,13 @@ const App = () => {
     const env = selection.envIDs[0];
     const views = new Map(layoutLists.get(env));
     if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
+    const pendingForEnv = pendingLayoutSaves.current.get(env);
+    if (pendingForEnv) {
+      pendingForEnv.delete(name);
+      if (pendingForEnv.size === 0) {
+        pendingLayoutSaves.current.delete(env);
+      }
+    }
     layoutLists.set(env, views);
     sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({ ...prev, layoutLists }));
@@ -1259,6 +1307,7 @@ const App = () => {
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
   const onDisconnect = (_socket) => {
+    pendingLayoutSaves.current.clear();
     // check if is mounted. error can appear on unmounted component
     if (mounted.current) {
       callbacks.current.push(() => {
