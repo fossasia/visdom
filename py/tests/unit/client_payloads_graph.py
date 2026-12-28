@@ -25,11 +25,14 @@ client: no server, no I/O.
 """
 
 import json
+import os
+import subprocess
 import sys
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+import visdom
 
 pytestmark = pytest.mark.unit
 
@@ -73,6 +76,62 @@ def test_sunburst_sends_values_when_given(capture_send):
         )
     )
     assert trace(sent)["values"] == [1, 2]
+
+
+def test_sunburst_rejects_infinite_sector_value(offline_client):
+    with pytest.raises(AssertionError, match="values must be finite"):
+        offline_client.sunburst(
+            labels=["root", "child"], parents=["", "root"], values=[1, np.inf]
+        )
+
+
+@pytest.mark.parametrize("dtype", [np.complex128, object])
+def test_sunburst_rejects_complex_sector_values(offline_client, dtype):
+    values = np.array([np.complex128(2 + 8j), np.complex128(1 + 9j)], dtype=dtype)
+
+    with pytest.raises(AssertionError, match="values must be real numbers"):
+        offline_client.sunburst(["root", "child"], ["", "root"], values)
+
+
+def test_sunburst_preserves_real_weight_conversion_for_mixed_tuple(capture_send):
+    values = (True, np.float16(0.3333), "2")
+
+    sent = capture_send(
+        lambda v: v.sunburst(["root", "a", "b"], ["", "root", "root"], values)
+    )
+
+    assert trace(sent)["values"] == [1.0, 0.333251953125, 2.0]
+
+
+def test_sunburst_sends_validated_weight_snapshot(capture_send):
+    weights = np.array([1.0, 2.0])
+    real_any = np.any
+    # Sunburst may check for a root first (assertions can be disabled), then
+    # checks for NaN and positive infinity. Mutate after the final weight check.
+    expected_checks = ["NaN", "infinity"]
+    root_checked = False
+
+    def mutate_after_finite_check(values, *args, **kwargs):
+        nonlocal root_checked
+        if values.tolist() == [True, False]:
+            assert not root_checked and expected_checks == ["NaN", "infinity"]
+            root_checked = True
+            return real_any(values, *args, **kwargs)
+        assert expected_checks, "unexpected call to np.any"
+        check = expected_checks.pop(0)
+        assert values.tolist() == [False, False], check
+        result = real_any(values, *args, **kwargs)
+        if check == "infinity":
+            weights[1] = np.inf
+        return result
+
+    with patch.object(np, "any", side_effect=mutate_after_finite_check):
+        sent = capture_send(
+            lambda v: v.sunburst(["root", "child"], ["", "root"], weights)
+        )
+    assert not expected_checks, "a validation check was skipped"
+    assert weights[1] == np.inf
+    assert trace(sent)["values"] == [1.0, 2.0]
 
 
 def test_sunburst_size_one_values_renders(capture_send):
@@ -148,6 +207,70 @@ def test_sankey_sends_links_as_parallel_index_arrays(capture_send):
     sent = capture_send(lambda v: v.sankey(source=[0, 1], target=[1, 2], value=[1, 2]))
     assert trace(sent)["type"] == "sankey"
     assert trace(sent)["link"] == {"source": [0, 1], "target": [1, 2], "value": [1, 2]}
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
+def test_sankey_rejects_infinite_link_value(offline_client, dtype):
+    values = np.array([1, np.inf], dtype=dtype)
+    with pytest.raises(AssertionError, match="link values must be finite"):
+        offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
+
+
+def test_sankey_sends_validated_weight_snapshot(capture_send):
+    weights = np.array([1.0, 2.0])
+    real_any = np.any
+
+    def mutate_after_finite_check(values, *args, **kwargs):
+        result = real_any(values, *args, **kwargs)
+        weights[1] = np.inf
+        return result
+
+    with patch.object(np, "any", side_effect=mutate_after_finite_check):
+        sent = capture_send(lambda v: v.sankey([0, 1], [1, 2], weights))
+    assert weights[1] == np.inf
+    assert trace(sent)["link"]["value"] == [1.0, 2.0]
+
+
+def test_sankey_accepts_finite_object_weights(capture_send):
+    values = np.array([0, 1.5], dtype=object)
+    sent = capture_send(lambda v: v.sankey(source=[0, 1], target=[1, 2], value=values))
+    assert trace(sent)["link"]["value"] == [0, 1.5]
+
+
+def test_infinite_chart_weights_rejected_with_python_optimization():
+    script = """
+from unittest.mock import patch
+from visdom import Visdom
+
+with patch.object(Visdom, '_handle_post', return_value=True):
+    with patch.object(Visdom, '_start_session_reaper'):
+        client = Visdom(use_incoming_socket=False)
+    calls = [
+        lambda: client.sunburst(['root', 'child'], ['', 'root'], [1, float('inf')]),
+        lambda: client.sankey([0, 1], [1, 2], [1, float('inf')]),
+    ]
+    for call in calls:
+        try:
+            call()
+        except AssertionError as error:
+            if 'must be finite' not in str(error):
+                raise
+        else:
+            raise RuntimeError('infinite chart weight reached the transport')
+"""
+    env = dict(os.environ)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_sankey_defaults_the_node_geometry(capture_send):
@@ -449,6 +572,21 @@ def test_violin_squeezes_higher_dimensional_input(capture_send):
     assert len(sent["payload"]["data"]) == 2
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (5.0, [5.0]),
+        (np.array(5.0), [5.0]),
+        (np.array([[[5.0]]]), [5.0]),
+        (np.ma.array([[[5.0]]], mask=[[[True]]]), []),
+    ],
+)
+def test_violin_handles_size_one_inputs(capture_send, values, expected):
+    sent = capture_send(lambda v: v.violin(X=values))
+    assert len(sent["payload"]["data"]) == 1
+    assert trace(sent)["y"] == expected
+
+
 def test_violin_defaults_to_a_boxed_vertical_violin(capture_send):
     sent = capture_send(lambda v: v.violin(X=np.array([1.0, 2.0])))
     assert trace(sent)["type"] == "violin"
@@ -514,7 +652,7 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        (dict(X=np.array(1.0)), "X should be one or two-dimensional"),
+        (dict(X=np.ones((2, 2, 2))), "X should be one or two-dimensional"),
         (
             dict(X=np.array([[1.0, 2.0]]), opts=dict(legend=["only-one"])),
             "number of legend labels must match",
@@ -637,6 +775,19 @@ def test_parallel_coordinates_keeps_the_top_experiments_by_y(capture_send):
     )
     assert trace(sent)["dimensions"][0]["values"] == [3.0, 5.0]
     assert trace(sent)["line"]["color"] == [0.9, 0.5]
+
+
+def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
+    """Missing (NaN) scores must not displace measured runs when capping."""
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+            Y=np.array([np.nan, 0.9, 0.8, 0.1]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0, 5.0]
+    assert trace(sent)["line"]["color"] == [0.9, 0.8]
 
 
 def test_parallel_coordinates_leaves_a_short_matrix_alone(capture_send):
@@ -775,6 +926,38 @@ def test_parallel_coordinates_reuses_opts_without_stale_dimensions_or_size(
                 opts=dict(tickvals={0: [1]}, ticktext={0: ["a", "b"]}),
             ),
             "must have the same length",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=0),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=-1),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=True),
+            ),
+            "must be a positive integer",
+        ),
+        (
+            dict(
+                X=np.ones((2, 2)),
+                Y=np.array([0.1, 0.2]),
+                opts=dict(max_experiments=1.5),
+            ),
+            "must be a positive integer",
         ),
     ],
 )
