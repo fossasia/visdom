@@ -42,7 +42,6 @@ function groupedTraces(groups, metric) {
     const band = {
       type: 'scatter',
       mode: 'lines',
-      x: group.x,
       line: { color, width: 0 },
       legendgroup: group.key,
       showlegend: false,
@@ -50,14 +49,30 @@ function groupedTraces(groups, metric) {
       connectgaps: false,
     };
 
+    // Plotly's tonexty fill can bridge null gaps, even with connectgaps off.
+    // Give each contiguous range of populated steps its own fill pair.
+    const bands = [];
+    let start = 0;
+    for (let end = 0; end <= group.x.length; end++) {
+      if (end < group.x.length && group.count[end] > 0) continue;
+      if (start < end) {
+        const x = group.x.slice(start, end);
+        bands.push(
+          { ...band, x, y: group.lower.slice(start, end) },
+          {
+            ...band,
+            x,
+            y: group.upper.slice(start, end),
+            fill: 'tonexty',
+            fillcolor: 'rgba(' + rgb.join(',') + ',0.18)',
+          }
+        );
+      }
+      start = end + 1;
+    }
+
     return [
-      { ...band, y: group.lower },
-      {
-        ...band,
-        y: group.upper,
-        fill: 'tonexty',
-        fillcolor: 'rgba(' + rgb.join(',') + ',0.18)',
-      },
+      ...bands,
       {
         type: 'scatter',
         mode: 'lines+markers',

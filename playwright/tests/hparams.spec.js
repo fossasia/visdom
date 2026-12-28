@@ -82,6 +82,7 @@ test.describe('HParams Pane', () => {
         [2, 4],
         [3, null],
         [4, 8],
+        [5, 10],
       ],
       [[1, 4]],
       [
@@ -89,6 +90,7 @@ test.describe('HParams Pane', () => {
         [2, 8],
         [3, null],
         [4, 16],
+        [5, 20],
       ],
       [
         [1, 10],
@@ -131,15 +133,45 @@ test.describe('HParams Pane', () => {
     await expect.poll(async () => (await traces()).length).toBe(5);
     await groupBy.selectOption('layers');
 
-    await expect.poll(async () => (await traces()).length).toBe(6);
+    await expect.poll(async () => (await traces()).length).toBe(8);
     expect(await traces()).toEqual([
-      { x: [1, 2, 3, 4], y: [3, 5, null, 10], count: [], fill: '' },
-      { x: [1, 2, 3, 4], y: [5, 7, null, 14], count: [], fill: 'tonexty' },
-      { x: [1, 2, 3, 4], y: [4, 6, null, 12], count: [3, 2, 0, 2], fill: '' },
+      { x: [1, 2], y: [3, 5], count: [], fill: '' },
+      { x: [1, 2], y: [5, 7], count: [], fill: 'tonexty' },
+      { x: [4, 5], y: [10, 12.5], count: [], fill: '' },
+      { x: [4, 5], y: [14, 17.5], count: [], fill: 'tonexty' },
+      {
+        x: [1, 2, 3, 4, 5],
+        y: [4, 6, null, 12, 15],
+        count: [3, 2, 0, 2, 2],
+        fill: '',
+      },
       { x: [1, 3], y: [10, 6], count: [], fill: '' },
       { x: [1, 3], y: [10, 6], count: [], fill: 'tonexty' },
       { x: [1, 3], y: [10, 6], count: [1, 1], fill: '' },
     ]);
+    // Inspect the actual SVG fill paths, not just the Plotly trace arrays:
+    // both segments for the first group must stop short of the NaN step.
+    await expect
+      .poll(() =>
+        chart.evaluate((el) => {
+          const fills = Array.from(
+            el.querySelectorAll('.scatterlayer .js-fill')
+          );
+          if (!fills.length) return false;
+          const color = fills[0].style.fill;
+          const boxes = fills
+            .filter((path) => path.style.fill === color)
+            .map((path) => path.getBBox());
+          const gapX = el._fullLayout.xaxis.d2p(3);
+          return (
+            boxes.length === 2 &&
+            boxes.every((box) => box.width > 0) &&
+            boxes.some((box) => box.x + box.width < gapX) &&
+            boxes.some((box) => box.x > gapX)
+          );
+        })
+      )
+      .toBe(true);
     await expect(page.locator('.hparams-plot-note')).toContainText(
       '1 without parameter or logged steps'
     );
@@ -147,7 +179,7 @@ test.describe('HParams Pane', () => {
     await page.getByRole('tab', { name: 'Table' }).click();
     await page.getByRole('tab', { name: 'Metrics' }).click();
     await expect(groupBy).toHaveValue('layers');
-    await expect.poll(async () => (await traces()).length).toBe(6);
+    await expect.poll(async () => (await traces()).length).toBe(8);
 
     await groupBy.selectOption('');
     await expect.poll(async () => (await traces()).length).toBe(5);
