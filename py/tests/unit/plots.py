@@ -418,6 +418,21 @@ def test_scatter_name_based_update_1d_x_1d_y(capture_send):
     assert data["y"] == [4.0, 5.0, 6.0]
 
 
+@pytest.mark.parametrize("update", ["append", "replace"])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_scatter_named_update_preserves_masked_coordinates(capture_send, update, axis):
+    masked = np.ma.array([4, 999, 6], mask=[False, True, False])
+    plain = np.arange(3)
+    x, y = (masked, plain) if axis == "x" else (plain, masked)
+    sent = capture_send(
+        lambda v: v.scatter(x, Y=y, win="w", name="loss", update=update),
+        win_exists=True,
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace[axis] == [4, None, 6]
+    assert trace["y" if axis == "x" else "x"] == [0, 1, 2]
+
+
 def test_scatter_3d_aspectmode_forwarded_to_scene(capture_send):
     """aspectmode opt reaches layout.scene for a 3D scatter."""
     X = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])

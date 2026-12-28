@@ -4456,7 +4456,9 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
-                    X = np.column_stack((X, Y))
+                    masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+                    column_stack = np.ma.column_stack if masked else np.column_stack
+                    X = column_stack((X, Y))
                     Y = None
 
         assert X.ndim == 2, "X should have two dims"
