@@ -3933,11 +3933,13 @@ class Visdom(object):
             # Widen integer inputs: np.abs(-32768) overflows in int16
             # and stays negative, which would scale clipped samples to the
             # opposite sign. Float64 represents every int32 sample exactly.
-            # Widen float16 too: it rounds 32767 up to 32768, which wraps.
+            # float16 rounds 32767 up to 32768, which wraps; float32 is exact.
             # Wider floats keep their dtype so extended-precision samples
             # that float64 would underflow or overflow stay intact.
-            if issubclass(tensor.dtype.type, (np.integer, np.float16)):
+            if np.issubdtype(tensor.dtype, np.integer):
                 work = tensor.astype(np.float64)
+            elif np.issubdtype(tensor.dtype, np.float16):
+                work = tensor.astype(np.float32)
             else:
                 work = tensor
             max_val = np.max(np.abs(work))
