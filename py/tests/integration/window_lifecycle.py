@@ -672,7 +672,7 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
         for args in updates[-2:]:
             self.assertTrue(UpdateHandler.appendable(pane, args), args["name"])
 
-    def test_a_single_entry_legend_still_renames_the_trace(self):
+    def test_named_append_with_mismatched_legend_does_not_split_trace(self):
         vis = self.client(True)
         vis.line(X=np.array([0, 1]), Y=np.array([1.0, 2.0]), win="r", name="first")
         vis.line(
@@ -683,7 +683,49 @@ class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
             name="first",
             opts=dict(legend=["renamed"]),
         )
-        self.assertEqual(self.traces("r"), [("first", [3.0]), ("renamed", [1.0, 2.0])])
+        self.assertEqual(self.traces("r"), [("first", [1.0, 2.0, 3.0])])
+
+    def test_named_append_loop_when_legend_omits_name(self):
+        for preflight in (True, False):
+            with self.subTest(preflight=preflight):
+                vis = self.client(preflight)
+                win = "loss_mismatch_{}".format(preflight)
+                opts = dict(title="Loss", legend=["Training loss"])
+                for epoch in range(5):
+                    vis.line(
+                        X=np.array([epoch]),
+                        Y=np.array([2.0 - 0.1 * epoch]),
+                        win=win,
+                        update="append",
+                        name="train",
+                        opts=opts,
+                    )
+                self.assertEqual(
+                    self.traces(win),
+                    [("train", [2.0, 1.9, 1.8, 1.7, 1.6])],
+                )
+                self.assertEqual(opts, dict(title="Loss", legend=["Training loss"]))
+                layout = self.get_win_data(win)["content"]["layout"]
+                self.assertTrue(layout.get("showlegend"))
+
+    def test_named_append_new_trace_reusing_existing_legend(self):
+        vis = self.client(True)
+        opts = dict(legend=["train", "val"])
+        vis.line(X=np.array([0]), Y=np.array([[1.0, 2.0]]), win="reused", opts=opts)
+        for step in (1, 2, 3):
+            vis.line(
+                X=np.array([step]),
+                Y=np.array([float(step)]),
+                win="reused",
+                update="append",
+                name="test",
+                opts=opts,
+            )
+        self.assertEqual(
+            self.traces("reused"),
+            [("test", [1.0, 2.0, 3.0]), ("train", [1.0]), ("val", [2.0])],
+        )
+        self.assertEqual(opts, dict(legend=["train", "val"]))
 
     def test_a_new_plot_keeps_the_legend_entry_of_its_label(self):
         vis = self.client(True)
