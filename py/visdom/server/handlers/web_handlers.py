@@ -74,6 +74,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     check_max_points,
     trim_plot_points,
+    with_default_colorscale,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
@@ -736,10 +737,12 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            trace = dict(new_data[0])
-            if name is not None:
-                trace["name"] = name
-            pdata.append(trace)
+            # ``opts.nancolor`` sends a background trace ahead of the values.
+            for trace in new_data:
+                trace = dict(with_default_colorscale(trace))
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
         # update heatmap
@@ -2815,7 +2818,7 @@ class RetireHandler(InternalHandler):
         older_than_days = payload.get("older_than_days")
         try:
             older_than_days = float(older_than_days)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.set_status(400)
             self.write({"error": "older_than_days must be a number"})
             return
@@ -2863,6 +2866,12 @@ class DropHandler(InternalHandler):
         if payload is None:
             return
 
+        workspace_id = payload.get("workspace_id")
+        if workspace_id is not None and not isinstance(workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+
         drop = getattr(self._app, "drop_workspace", None)
         if drop is None:
             self.set_status(503)
@@ -2870,7 +2879,7 @@ class DropHandler(InternalHandler):
             return
 
         try:
-            answer, pending = drop(payload.get("workspace_id"))
+            answer, pending = drop(workspace_id)
         except ValueError:
             self.set_status(400)
             self.write({"error": "workspace_id is not a workspace id"})
