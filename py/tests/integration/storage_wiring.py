@@ -178,6 +178,34 @@ def test_eager_preserves_extra_env_keys(store, app_factory):
     assert app.state["expt"]["experiment"] == experiment
 
 
+MALFORMED_FILES = pytest.mark.parametrize(
+    "content",
+    [
+        '{"jsons": [], "reload": {}}',
+        '{"jsons": {"w1": "not a pane"}, "reload": {}}',
+        "{",
+    ],
+    ids=["jsons_is_a_list", "a_pane_is_a_string", "unparseable"],
+)
+
+
+@MALFORMED_FILES
+def test_eager_leaves_a_malformed_env_unloaded(env_path, app_factory, content):
+    """Opening it reports a malformed env, and its file is never written over."""
+    path = os.path.join(env_path, "broken.json")
+    with open(path, "w") as fn:
+        fn.write(content)
+
+    app = app_factory(eager_data_loading=True)
+
+    assert isinstance(app.state["broken"], LazyEnvData)
+    with pytest.raises(ValueError, match="broken"):
+        app.state["broken"]["jsons"]
+    app.shutdown_storage()
+    with open(path) as fn:
+        assert fn.read() == content
+
+
 def test_load_state_routes_through_storage(store, app_factory):
     """Discovery lists through the store, and the read is deferred to access."""
     store.save_env("expt", env_payload())
@@ -358,6 +386,26 @@ def test_eager_workspace_load_keeps_extra_env_keys(app_factory, env_path):
 
     assert space.state["expt"]["experiment"] == experiment
     assert space.state["expt"]["jsons"] == env_payload("w1")["jsons"]
+
+
+@MALFORMED_FILES
+def test_eager_workspace_load_leaves_a_malformed_env_unloaded(
+    app_factory, env_path, content
+):
+    """A workspace loaded eagerly treats a malformed env as the server does."""
+    folder = os.path.join(env_path, "workspaces", "ws-a")
+    os.makedirs(folder)
+    path = os.path.join(folder, "broken.json")
+    with open(path, "w") as fn:
+        fn.write(content)
+
+    space = app_factory(eager_data_loading=True).workspace_env_manager.space("ws-a")
+
+    assert isinstance(space.state["broken"], LazyEnvData)
+    with pytest.raises(ValueError, match="broken"):
+        space.state["broken"]["jsons"]
+    with open(path) as fn:
+        assert fn.read() == content
 
 
 @pytest.mark.parametrize(
@@ -834,6 +882,23 @@ def test_http_close_of_a_whole_env_can_be_undone_pane_by_pane(spy_store, env_pat
     assert count_deleted(spy_store, "expt") == 2
     assert pop_deleted(spy_store, "expt")[0] == "win_1"
     assert pop_deleted(spy_store, "expt")[0] == "win_0"
+
+
+def test_http_close_reports_the_undo_count_and_the_closed_ids(spy_store, env_path):
+    """Browsers are not relied on to report a close back to the server."""
+    env = env_with("win_0", "win_1")
+    handler = close_handler(spy_store, env_path, {"expt": env})
+    sub = handler.add_sub(eid="expt")
+    source = handler.sources["py"] = FakeSocket()
+
+    close_over_http(handler, eid="expt", win=None)
+
+    assert sub.last()["command"] == "undo_state"
+    assert sub.last()["count"] == 2
+    events = source.sent
+    assert [event["event_type"] for event in events] == ["close", "close"]
+    assert [event["target"] for event in events] == ["win_0", "win_1"]
+    assert [event["pane_data"] for event in events] == [None, None]
 
 
 def test_http_close_of_a_pane_that_is_already_gone_writes_nothing(spy_store, env_path):
@@ -1313,6 +1378,21 @@ def race_close_with_rewrite(handler, store, eid, rewritten, **args):
             await close
 
     asyncio.run(main())
+
+
+def test_http_close_tells_sources_about_a_pane_written_again_behind_it(
+    spy_store, env_path, storage_worker
+):
+    """The first pane still closed, so callbacks get its event."""
+    handler = close_handler(spy_store, env_path, {"expt": env_with("win_0")})
+    handler.storage_executor = storage_worker
+    source = handler.sources["py"] = FakeSocket()
+
+    race_close_with_rewrite(handler, spy_store, "expt", "win_0", win="win_0")
+
+    assert [event["event_type"] for event in source.sent] == ["close"]
+    assert source.last()["target"] == "win_0"
+    assert "win_0" in handler.state["expt"]["jsons"]
 
 
 def test_http_close_does_not_announce_a_pane_written_again_behind_it(
