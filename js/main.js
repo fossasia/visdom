@@ -35,7 +35,6 @@ import ApiContext from './api/ApiContext';
 import ApiProvider from './api/ApiProvider';
 import EventSystem from './EventSystem';
 import EnvModal from './modals/EnvModal';
-import ViewModal from './modals/ViewModal';
 import PlotPane from './panes/PlotPane';
 import TextPane from './panes/TextPane';
 import {
@@ -202,8 +201,7 @@ const App = () => {
   const [undoCounts, setUndoCounts] = useState({});
 
   // user-changeable
-  const [showEnvModal, setShowEnvModal] = useState(false);
-  const [showViewModal, setShowViewModal] = useState(false);
+  const [envTask, setEnvTask] = useState(null);
   const [focusedPaneID, setFocusedPaneID] = useState(null);
   const [selection, setSelection] = useState({
     envIDs: use_envs,
@@ -978,20 +976,17 @@ const App = () => {
     }));
   };
 
-  const onLayoutDelete = (layoutName) => {
-    // Deletes the selected view, pushes to server
-    let layoutLists = storeMeta.layoutLists;
-    let layoutKeys = Array.from(layoutLists.get(selection.envIDs[0]).keys());
-    layoutLists.get(selection.envIDs[0]).delete(layoutName);
+  const onLayoutDelete = (name) => {
+    const layoutLists = new Map(storeMeta.layoutLists);
+    const env = selection.envIDs[0];
+    const views = new Map(layoutLists.get(env));
+    if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
+    layoutLists.set(env, views);
     sendLayoutsSave(layoutLists);
-    setStoreMeta((prev) => ({
-      ...prev,
-      layoutLists: layoutLists,
-    }));
-    setSelection((prev) => ({
-      ...prev,
-      layoutID: layoutKeys[0] == layoutName ? layoutKeys[1] : layoutKeys[0],
-    }));
+    setStoreMeta((prev) => ({ ...prev, layoutLists }));
+    if (!views.has(selection.layoutID)) {
+      setSelection((prev) => ({ ...prev, layoutID: DEFAULT_LAYOUT }));
+    }
   };
 
   // -------
@@ -1292,28 +1287,23 @@ const App = () => {
     }
   };
 
-  let modals = [
+  const envModal = (
     <EnvModal
-      key="EnvModal"
       activeEnv={selection.envIDs[0]}
       envList={storeMeta.envList}
       onEnvDelete={onEnvDelete}
       onEnvSave={onEnvSave}
       onTagsSave={onTagsSave}
       tags={storeMeta.tagsByEnv}
-      onModalClose={() => setShowEnvModal(false)}
-      show={showEnvModal}
-    />,
-    <ViewModal
-      key="ViewModal"
+      task={envTask}
+      onTaskChange={setEnvTask}
+      onModalClose={() => setEnvTask(null)}
       activeLayout={selection.layoutID}
       layoutList={getCurrLayoutList()}
-      onModalClose={() => setShowViewModal(false)}
-      onLayoutDelete={onLayoutDelete.bind(this)}
-      onLayoutSave={onLayoutSave.bind(this)}
-      show={showViewModal}
-    />,
-  ];
+      onLayoutDelete={onLayoutDelete}
+      onLayoutSave={onLayoutSave}
+    />
+  );
 
   let envControls = (
     <EnvControls
@@ -1325,7 +1315,7 @@ const App = () => {
         wordBreak: 'break-all',
       }}
       onEnvClear={closeAllPanes}
-      onEnvManageButton={() => setShowEnvModal(!showEnvModal)}
+      onEnvManageButton={() => setEnvTask('General')}
       onEnvSelect={onEnvSelect}
       showAllEnvWindows={showAllEnvWindows}
       onToggleShowAll={() => {
@@ -1348,7 +1338,7 @@ const App = () => {
         relayout();
       }}
       onViewChange={updateToLayout}
-      onViewManageButton={() => setShowViewModal(!showViewModal)}
+      onViewManageButton={() => setEnvTask('Views')}
       canUndo={
         selection.envIDs.length === 1 &&
         (undoCounts[selection.envIDs[0]] || 0) > 0
@@ -1403,7 +1393,7 @@ const App = () => {
   return (
     <div>
       <ToastContainer />
-      {modals}
+      {envModal}
       <div className="navbar-form navbar-default">
         <span className="navbar-brand visdom-title">visdom</span>
         <span className="topbar-divider" />
