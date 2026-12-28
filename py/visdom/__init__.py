@@ -5247,7 +5247,15 @@ class Visdom(object):
                 data_to_send["layout_create"] = _opts2layout(opts)
             endpoint = "update"
 
-        return self._send(data_to_send, endpoint=endpoint)
+        result = self._send(data_to_send, endpoint=endpoint)
+        if (
+            is_appending
+            and isinstance(result, str)
+            and result.startswith("heatmap update rejected: ")
+        ):
+            logger.warning("%s", result)
+            return data_to_send["win"]
+        return result
 
     @pytorch_wrap
     def confusion_matrix(
