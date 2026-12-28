@@ -37,7 +37,7 @@ import base64 as b64  # type: ignore
 from decimal import Decimal
 import numbers
 import operator
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote, unquote, urlparse, urlunparse
 import logging
 import warnings
 import time
@@ -479,6 +479,22 @@ def _scrub_dict(d):
     return d
 
 
+def _scrub_layout_update(layout):
+    """Drop unset fields without turning them into explicit empty-dict resets."""
+    if not isinstance(layout, dict):
+        return layout
+    result = {}
+    for name, value in layout.items():
+        if value is None:
+            continue
+        cleaned = _scrub_layout_update(value)
+        # A supplied {} resets an object; a dict emptied by scrubbing is omitted.
+        if isinstance(value, dict) and value and not cleaned:
+            continue
+        result[name] = cleaned
+    return result
+
+
 TICK_FIELD_SUFFIXES = (
     "type",
     "label",
@@ -560,7 +576,7 @@ def _axisformat3d(xyz, opts):
         }
 
 
-def _opts2layout(opts, is3d=False):
+def _opts2layout(opts, is3d=False, *, partial=False):
     tight = opts.get("tight_layout", False)
     layout = {
         "showlegend": opts.get("showlegend", opts.get("legend") is not None),
@@ -572,6 +588,24 @@ def _opts2layout(opts, is3d=False):
             "b": opts.get("marginbottom", 0 if (is3d or tight) else 60),
         },
     }
+
+    if partial:
+        # Creation defaults must not overwrite options omitted from an update.
+        if "legend" not in opts and "showlegend" not in opts:
+            del layout["showlegend"]
+        if "tight_layout" not in opts:
+            layout["margin"] = {
+                side: opts[option]
+                for side, option in (
+                    ("l", "marginleft"),
+                    ("r", "marginright"),
+                    ("t", "margintop"),
+                    ("b", "marginbottom"),
+                )
+                if option in opts
+            }
+            if not layout["margin"]:
+                del layout["margin"]
 
     if is3d:
         layout["scene"] = {
@@ -592,7 +626,19 @@ def _opts2layout(opts, is3d=False):
     if layout_opts is not None:
         if "plotly" in layout_opts:
             layout.update(layout_opts["plotly"])
-    return _scrub_dict(_normalize_title_strings(layout))
+    layout = _normalize_title_strings(layout)
+    if not partial:
+        return _scrub_dict(layout)
+
+    layout = _scrub_layout_update(layout)
+    if not is3d and opts.get("tight_layout") is not None:
+        for axis in ("xaxis", "yaxis"):
+            axis_options = layout.get(axis)
+            if axis_options is None:
+                layout[axis] = {"automargin": bool(tight)}
+            elif isinstance(axis_options, dict) and axis_options:
+                axis_options.setdefault("automargin", bool(tight))
+    return layout
 
 
 def _normalize_labels(Y, max_label=None):
@@ -713,10 +759,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 
@@ -877,6 +922,16 @@ def _to_numpy(a):
     if kinds and isinstance(a, kinds):
         return a.detach().cpu().numpy()
     return a
+
+
+def _plain_array(a):
+    """Return ``a`` as a plain array, keeping the mask of a masked array.
+
+    ``np.asarray`` alone drops the mask, so hidden values would be plotted.
+    """
+    if np.ma.isMaskedArray(a):
+        return np.ma.array(np.asarray(a), mask=np.ma.getmask(a))
+    return np.asarray(a)
 
 
 def _plain_scalar(value, what):
@@ -1338,6 +1393,10 @@ def _json_legend_label(label):
     return label
 
 
+class _LineMode(str):
+    """The display mode ``line`` fills in for ``scatter``, not one a caller chose."""
+
+
 def _trapz_area(y, x):
     """Compute trapezoidal area under curve, compatible with numpy >= 2.0."""
     # Boolean addition acts like OR, and float16 can round adjacent heights
@@ -1574,6 +1633,34 @@ class _NotebookEmbed:
         )
 
 
+_SOCKS_PROXY_SCHEMES = frozenset({"socks4", "socks4a", "socks5", "socks5h"})
+
+
+def _parse_proxy_url(proxy_url):
+    """Extract ``(host, port, auth, proxy_type)`` from a proxy URL or ``host:port``."""
+    if not isinstance(proxy_url, str):
+        return None, None, None, None
+    proxy_url = proxy_url.strip()
+    if not proxy_url:
+        return None, None, None, None
+    has_scheme = "://" in proxy_url
+    candidate = proxy_url if has_scheme else "http://{}".format(proxy_url)
+    try:
+        parsed = urlparse(candidate)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']") from None
+    if not host:
+        raise ValueError("Invalid HTTP proxy URL in proxies['http']: missing host")
+    auth = None
+    if parsed.username is not None or parsed.password is not None:
+        auth = (unquote(parsed.username or ""), unquote(parsed.password or ""))
+    scheme = parsed.scheme.lower()
+    proxy_type = None if (not has_scheme or scheme == "http") else scheme
+    return host, port, auth, proxy_type
+
+
 class Visdom(object):
     # A class attribute rather than a constructor argument: the constructor
     # POSTs before it returns, so there is no instance to set it on yet.
@@ -1664,11 +1751,26 @@ class Visdom(object):
         self._last_post_time = time.time()
         self.session_idle_timeout = session_idle_timeout
         self.session_idle_check_interval = session_idle_check_interval
-        self.proxies = proxies
+        self.proxies = (
+            {
+                k: v.strip()
+                for k, v in proxies.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+            if proxies is not None
+            else None
+        )
         self.http_proxy_host = None
         self.http_proxy_port = None
-        if proxies is not None and "http" in proxies:
-            self.http_proxy_host, self.http_proxy_port = proxies["http"].split(":")
+        self.http_proxy_auth = None
+        self.http_proxy_type = None
+        if self.proxies and "http" in self.proxies:
+            (
+                self.http_proxy_host,
+                self.http_proxy_port,
+                self.http_proxy_auth,
+                self.http_proxy_type,
+            ) = _parse_proxy_url(self.proxies["http"])
 
         if http_proxy_host is not None or http_proxy_port is not None:
             warnings.warn(
@@ -1677,6 +1779,8 @@ class Visdom(object):
             )
             self.http_proxy_host = http_proxy_host
             self.http_proxy_port = http_proxy_port
+            self.http_proxy_auth = None
+            self.http_proxy_type = None
 
         self.username = username
         if self.username:
@@ -1964,10 +2068,23 @@ class Visdom(object):
                     "Cookie": "user_password="
                     + self.session.cookies.get("user_password", "")
                 }
+                proxy_type = getattr(self, "http_proxy_type", None)
+                if proxy_type is not None and proxy_type not in _SOCKS_PROXY_SCHEMES:
+                    self.use_socket = False
+                    raise ValueError(
+                        "Unsupported WebSocket proxy scheme: {}".format(proxy_type)
+                    )
+                proxy_port = self.http_proxy_port
+                if self.http_proxy_host and not proxy_port:
+                    proxy_port = 1080 if proxy_type else 80
                 connect_kwargs = {
                     "http_proxy_host": self.http_proxy_host,
-                    "http_proxy_port": self.http_proxy_port,
+                    "http_proxy_port": proxy_port,
                 }
+                if getattr(self, "http_proxy_auth", None) is not None:
+                    connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
+                if self.http_proxy_host:
+                    connect_kwargs["proxy_type"] = proxy_type or "http"
                 if ws_scheme == "wss":
                     if isinstance(self.ssl_verify, str):
                         connect_kwargs["sslopt"] = {
@@ -2000,7 +2117,10 @@ class Visdom(object):
                     ws.run_forever(ping_timeout=100.0, **connect_kwargs)
                     ws.close()
             except Exception as e:
-                logger.error("Socket had error {}, attempting restart".format(e))
+                if self.use_socket:
+                    logger.error("Socket had error {}, attempting restart".format(e))
+                else:
+                    logger.error("Socket had error {}, disabling socket".format(e))
             if self.use_socket:
                 time.sleep(3)
 
@@ -4066,14 +4186,18 @@ class Visdom(object):
     def update_window_opts(self, win, opts, env=None):
         """
         This function allows pushing new options to an existing plot window
-        without updating the content
+        without updating the content. Options not supplied or set to None
+        are preserved. An empty dict in layoutopts["plotly"] explicitly resets
+        that layout object. Upgrade the Python client and server together to obtain
+        this behavior; older peers may retain the previous layout resets.
         """
-        layout = _opts2layout(opts)
+        opts = {key: value for key, value in opts.items() if value is not None}
+        layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D
         # window's scene and ignores them on a 2D one.
         # ``layoutopts`` can take the scene out with a ``None``.
-        scene = _opts2layout(opts, is3d=True).get("scene")
+        scene = _opts2layout(opts, is3d=True, partial=True).get("scene")
         if scene:
             layout["scene"] = scene
         data_to_send = {
@@ -4349,6 +4473,13 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         opts = {} if opts is None else dict(opts)
+        explicit_opts = [
+            opt
+            for opt in ("mode", "markersize")
+            if opts.get(opt) is not None
+            # ``line`` always fills in a mode, which the caller did not choose.
+            and not isinstance(opts[opt], _LineMode)
+        ]
         if opts.get("textlabels") is None:
             opts["mode"] = opts.get("mode", "markers")
         else:
@@ -4548,6 +4679,9 @@ class Visdom(object):
         if update:
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
+            if explicit_opts:
+                # The trace also carries defaults, which must not restyle a plot.
+                data_to_send["explicit_opts"] = explicit_opts
             if send_layout_create:
                 create_opts = dict(create_defaults or {}, **opts)
                 data_to_send["layout_create"] = _opts2layout(create_opts, is3d)
@@ -4642,11 +4776,11 @@ class Visdom(object):
 
         # An ``np.matrix`` is always 2D, and ``ravel`` on one keeps it 2D, so
         # convert to plain arrays before anything below flattens or stacks.
-        Y = np.asarray(Y)
+        Y = _plain_array(Y)
         if X is not None:
-            X = np.asarray(X)
+            X = _plain_array(X)
         if Z is not None:
-            Z = np.asarray(Z)
+            Z = _plain_array(Z)
 
         if Y.ndim == 2 and Y.shape[1] == 1:
             Y = Y.ravel()
@@ -4680,21 +4814,25 @@ class Visdom(object):
                 stacklevel=2,
             )
             opts["fillarea"] = False
-        opts["mode"] = "lines+markers" if opts.get("markers") else "lines"
+        opts["mode"] = _LineMode("lines+markers" if opts.get("markers") else "lines")
 
         _title2str(opts)
         _assert_opts(opts)
 
+        # np.column_stack drops masks, so masked input needs the np.ma version.
+        masked = any(np.ma.isMaskedArray(a) for a in (X, Y, Z))
+        column_stack = np.ma.column_stack if masked else np.column_stack
+
         if Y.ndim == 1:
             if Z is not None:
-                linedata = np.column_stack((X, Y, Z))
+                linedata = column_stack((X, Y, Z))
             else:
-                linedata = np.column_stack((X, Y))
+                linedata = column_stack((X, Y))
         else:
             cols = [X.ravel(order="F"), Y.ravel(order="F")]
             if Z is not None:
                 cols.append(Z.ravel(order="F"))
-            linedata = np.column_stack(cols)
+            linedata = column_stack(cols)
 
         labels = None
         if Y.ndim == 2:
@@ -5170,7 +5308,19 @@ class Visdom(object):
             y_true = np.asarray(y_true).ravel()
             y_pred = np.asarray(y_pred).ravel()
             if labels is None:
-                labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
+                if (
+                    y_true.dtype.kind in "iu"
+                    and y_pred.dtype.kind in "iu"
+                    and np.result_type(y_true, y_pred).kind == "f"
+                ):
+                    # Mixed signed and unsigned integers can be promoted to
+                    # float64, which cannot distinguish every 64-bit label.
+                    labels = sorted(
+                        set(np.unique(y_true).tolist())
+                        | set(np.unique(y_pred).tolist())
+                    )
+                else:
+                    labels = np.unique(np.concatenate([y_true, y_pred])).tolist()
         else:
             cm = np.asarray(cm)
             if cm.ndim != 2 or cm.shape[0] != cm.shape[1]:
@@ -5412,10 +5562,11 @@ class Visdom(object):
             minx, maxx = finite_range
         else:
             minx, maxx = 0.0, 1.0
-        bins = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))[0]
-        linrange = np.linspace(minx, maxx, opts["numbins"])
+        bins, edges = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))
+        edges = edges.astype(np.float64)
+        centers = edges[:-1] + np.diff(edges) / 2
 
-        return self.bar(X=bins, Y=linrange, opts=opts, win=win, env=env)
+        return self.bar(X=bins, Y=centers, opts=opts, win=win, env=env)
 
     @pytorch_wrap
     def histogram2d(self, X, Y, win=None, env=None, opts=None):
@@ -5771,16 +5922,49 @@ class Visdom(object):
         - `opts.legend`  : `list` containing legend names
         """
 
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
-        assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
-        if X.ndim == 1:
-            X = X[:, None]
+        X = np.asarray(X)
+        if X.ndim > 2:
+            X = np.squeeze(X)
+        assert (
+            X.ndim == 0 or X.ndim == 1 or X.ndim == 2
+        ), "X should be one or two-dimensional"
+        assert X.size > 0, "X should have at least one point"
+
+        # A (1, M) row matrix (M > 1) with a single-value Y specifies one
+        # timestamp across M series (#2051). Otherwise preserve legacy behavior
+        # and treat it as a 1D sequence of M points.
+        is_row_matrix = X.ndim == 2 and X.shape[0] == 1 and X.shape[1] > 1
+        single_ts_multi_series = (
+            is_row_matrix and Y is not None and np.asarray(Y).size == 1
+        )
+        if is_row_matrix and not single_ts_multi_series:
+            X = np.squeeze(X)
+
+        is_1d_x = X.ndim <= 1
+        if is_1d_x:
+            X = np.atleast_1d(X)[:, None]
 
         if Y is None:
-            Y = np.arange(1, X.shape[0] + 1)
-        Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
-        if Y.ndim == 1:
-            Y = Y[:, None]
+            Y = np.arange(1, X.shape[0] + 1)[:, None]
+        else:
+            Y = np.asarray(Y)
+            if Y.ndim > 2:
+                Y = np.squeeze(Y)
+            assert (
+                Y.ndim == 0 or Y.ndim == 1 or Y.ndim == 2
+            ), "Y should be one or two-dimensional"
+
+            if single_ts_multi_series:
+                Y = np.atleast_2d(Y)
+            else:
+                if (
+                    Y.ndim == 2
+                    and Y.shape[0] == 1
+                    and (is_1d_x or (X.shape[0] > 1 and Y.shape[1] == X.shape[0]))
+                ):
+                    Y = np.squeeze(Y)
+                if Y.ndim <= 1:
+                    Y = np.atleast_1d(Y)[:, None]
         assert Y.shape[0] == X.shape[0], "number of rows in X and Y must match"
         assert (
             Y.shape[1] == 1 or Y.shape[1] == X.shape[1]
