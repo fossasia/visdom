@@ -289,6 +289,15 @@ class UpdateHandler(BaseHandler):
         return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
+    def heatmap_labels_match(left, right):
+        """Compare JSON category values without equating booleans and numbers."""
+        if isinstance(left, list) and isinstance(right, list):
+            return len(left) == len(right) and all(
+                UpdateHandler.heatmap_labels_match(a, b) for a, b in zip(left, right)
+            )
+        return left == right and isinstance(left, bool) == isinstance(right, bool)
+
+    @staticmethod
     def window_args_are_noops(p, args):
         """Whether ``update_window`` would leave the pane exactly as it is.
 
@@ -729,6 +738,16 @@ class UpdateHandler(BaseHandler):
             # later lookup, so a renamed target becomes a new trace insertion.
             if name is not None and is_legend(legend) and legend and legend[0] != name:
                 targets = []
+            # The directional heatmap path supports one target. Sending a
+            # multi-target heatmap update to the generic path changes labels
+            # without growing the matrix, so reject it before any mutation.
+            if len(targets) > 1 and any(
+                pdata[target].get("type") == "heatmap"
+                for target, _ in zip(targets, new_data)
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason="directional heatmap updates require a single target"
+                )
             axis = "x" if direction.endswith("Row") else "y"
             for target, incoming in zip(targets, new_data):
                 existing = pdata[target]
@@ -736,12 +755,10 @@ class UpdateHandler(BaseHandler):
                     continue
                 labels = incoming.get(axis)
                 stored_labels = existing.get(axis)
-                # Compare JSON values so booleans are distinct from numbers.
                 if (
                     labels is not None
                     and stored_labels is not None
-                    and json.dumps(labels, sort_keys=True)
-                    != json.dumps(stored_labels, sort_keys=True)
+                    and not UpdateHandler.heatmap_labels_match(labels, stored_labels)
                 ):
                     raise tornado.web.HTTPError(
                         400,
