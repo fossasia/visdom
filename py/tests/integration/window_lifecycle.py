@@ -26,10 +26,12 @@ expense.
 """
 
 import asyncio
+import codecs
 import inspect
 import json
 import threading
 import unittest
+from types import MappingProxyType
 from unittest import mock
 
 import numpy as np
@@ -108,12 +110,13 @@ class TestWindowWrite(VisdomHTTPTestCase):
         port = self.get_http_port()
 
         def worker():
-            client = visdom.Visdom(
-                server="http://127.0.0.1",
-                port=port,
-                raise_exceptions=True,
-                use_incoming_socket=False,
-            )
+            with mock.patch.object(visdom.Visdom, "_start_session_reaper"):
+                client = visdom.Visdom(
+                    server="http://127.0.0.1",
+                    port=port,
+                    raise_exceptions=True,
+                    use_incoming_socket=False,
+                )
             try:
                 return fn(client)
             finally:
@@ -176,6 +179,24 @@ class TestWindowWrite(VisdomHTTPTestCase):
 
         win = await self._run_sync_client(round_trip)
         self.assertEqual(self.panes("main")[win]["content"], "from_json_str")
+
+    @gen_test
+    async def test_set_window_data_accepts_bom_bytes_and_nested_mapping_proxy(self):
+        def round_trip(client):
+            win = client.text("before", win="w1")
+            pane = json.loads(client.get_window_data(win))
+            pane["content"] = "bom_edited"
+            client.set_window_data(
+                codecs.BOM_UTF8 + json.dumps(pane).encode("utf-8"), win=win
+            )
+            env_map = MappingProxyType(
+                {win: MappingProxyType({**pane, "content": "nested_proxy"})}
+            )
+            client.set_window_data(env_map)
+            return win
+
+        win = await self._run_sync_client(round_trip)
+        self.assertEqual(self.panes("main")[win]["content"], "nested_proxy")
 
 
 class TestWindowClose(VisdomHTTPTestCase):

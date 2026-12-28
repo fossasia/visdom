@@ -32,6 +32,7 @@ Two behaviours pinned here are current, not desired:
   the common offline case the failing one.
 """
 
+import codecs
 import json
 import math
 from contextlib import contextmanager
@@ -1252,33 +1253,77 @@ def test_set_window_data_carries_the_payload(capture_send):
         '{"content": "raw"}',
         b'{"content": "bytes"}',
         bytearray(b'{"content": "bytearray"}'),
+        codecs.BOM_UTF8 + b'{"content": "bom_bytes"}',
+        bytearray(codecs.BOM_UTF8 + b'{"content": "bom_bytearray"}'),
     ],
-    ids=["str", "bytes", "bytearray"],
+    ids=["str", "bytes", "bytearray", "bom_bytes", "bom_bytearray"],
 )
 def test_set_window_data_passes_json_text_through_without_double_encoding(
     capture_send, raw
 ):
     sent = capture_send(lambda v: v.set_window_data(raw, win="w1", env="e1"))
     assert isinstance(sent["payload"]["data"], str)
-    assert json.loads(sent["payload"]["data"]) == json.loads(
-        raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    assert not sent["payload"]["data"].startswith("\ufeff")
+    expected_text = (
+        raw.decode("utf-8-sig") if isinstance(raw, (bytes, bytearray)) else raw
     )
+    assert json.loads(sent["payload"]["data"]) == json.loads(expected_text)
 
 
 @pytest.mark.parametrize(
-    "data, expected",
+    "data, win, expected",
     [
-        (MappingProxyType({"content": "proxy"}), {"content": "proxy"}),
-        ([1, 2, 3], [1, 2, 3]),
-        (5, 5),
-        (None, None),
+        (MappingProxyType({"content": "proxy"}), "w1", {"content": "proxy"}),
+        (
+            {
+                "content": "nested",
+                "opts": MappingProxyType({"title": "t"}),
+                "rows": [MappingProxyType({"x": 1})],
+            },
+            "w1",
+            {"content": "nested", "opts": {"title": "t"}, "rows": [{"x": 1}]},
+        ),
+        (
+            {"w1": MappingProxyType({"content": "whole_env", "id": "w1"})},
+            None,
+            {"w1": {"content": "whole_env", "id": "w1"}},
+        ),
     ],
-    ids=["mapping_proxy", "list", "int", "none"],
+    ids=["mapping_proxy", "nested_mapping_proxy", "whole_env_nested_mapping_proxy"],
 )
-def test_set_window_data_encodes_python_values_to_json(capture_send, data, expected):
-    sent = capture_send(lambda v: v.set_window_data(data, win="w1", env="e1"))
+def test_set_window_data_encodes_mappings_recursively(
+    capture_send, data, win, expected
+):
+    sent = capture_send(lambda v: v.set_window_data(data, win=win, env="e1"))
     assert isinstance(sent["payload"]["data"], str)
     assert json.loads(sent["payload"]["data"]) == expected
+
+
+@pytest.mark.parametrize(
+    "data, win",
+    [
+        ([1, 2, 3], "w1"),
+        (5, "w1"),
+        (None, "w1"),
+        ({"w1": 5}, None),
+        ([1, 2, 3], None),
+    ],
+    ids=["list", "int", "none", "whole_env_non_mapping_pane", "whole_env_list"],
+)
+def test_set_window_data_rejects_non_mapping_python_values_before_sending(
+    offline_client, data, win
+):
+    with patch.object(offline_client, "_send") as send, pytest.raises(TypeError):
+        offline_client.set_window_data(data, win=win, env="e1")
+    send.assert_not_called()
+
+
+def test_set_window_data_rejects_circular_mapping_before_sending(offline_client):
+    circular = {}
+    circular["self"] = circular
+    with patch.object(offline_client, "_send") as send, pytest.raises(ValueError):
+        offline_client.set_window_data(circular, win="w1", env="e1")
+    send.assert_not_called()
 
 
 def test_set_window_data_sanitizes_non_finite_and_numpy_values_without_mutating(

@@ -2570,20 +2570,49 @@ class Visdom(object):
             create=False,
         )
 
+    @classmethod
+    def _normalize_mappings(cls, value, _seen=None):
+        """Recursively convert non-dict Mappings so json.dumps can encode them."""
+        if not isinstance(value, (Mapping, list, tuple)):
+            return value
+        obj_id = id(value)
+        seen = set() if _seen is None else _seen
+        if obj_id in seen:
+            raise ValueError("Circular reference detected")
+        seen.add(obj_id)
+        try:
+            if isinstance(value, Mapping):
+                return {
+                    key: cls._normalize_mappings(item, seen)
+                    for key, item in value.items()
+                }
+            return [cls._normalize_mappings(item, seen) for item in value]
+        finally:
+            seen.remove(obj_id)
+
     def set_window_data(self, data, win=None, env=None):
         """
         This function sets all the window data for a specified window in
         an environment. Use `win=None` to set the data for all the windows in
         the given environment. Env defaults to main. `data` may be a JSON-encoded
-        string (as returned by `get_window_data`) or a Python mapping/object
-        such as the parsed result of `json.loads(get_window_data(...))`.
+        string (or UTF-8 bytes), a pane mapping when `win` is set, or a mapping
+        of pane mappings when `win` is `None` (such as the parsed result of
+        `json.loads(get_window_data(...))`).
         """
         if isinstance(data, (bytes, bytearray)):
-            data = data.decode("utf-8")
+            data = data.decode("utf-8-sig")
         elif not isinstance(data, str):
-            if isinstance(data, Mapping) and not isinstance(data, dict):
-                data = dict(data)
-            data = json.dumps(data, cls=NanSafeEncoder)
+            shape_ok = isinstance(data, Mapping) and (
+                win is not None
+                or all(isinstance(pane, Mapping) for pane in data.values())
+            )
+            if not shape_ok:
+                raise TypeError(
+                    "set_window_data requires a mapping"
+                    + (" of mappings when win is None" if win is None else "")
+                    + ", or a JSON-encoded string"
+                )
+            data = json.dumps(self._normalize_mappings(data), cls=NanSafeEncoder)
         return self._send(
             msg={"win": win, "eid": env, "data": data},
             endpoint="win_data",
