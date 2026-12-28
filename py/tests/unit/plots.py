@@ -1154,6 +1154,26 @@ def test_surface_masked_values_are_sent_as_gaps(capture_send, method):
     assert sent["payload"]["data"][0]["z"] == [[1.0, None], [3.0, 4.0]]
 
 
+class UnitArray(np.ndarray):
+    """Acts like an Astropy array, which refuses to drop its unit silently."""
+
+    def __float__(self):
+        raise TypeError("cannot drop the unit")
+
+    def tolist(self):
+        raise NotImplementedError("cannot drop the unit")
+
+
+@pytest.mark.parametrize("method", ["surf", "contour"])
+def test_surface_accepts_other_array_subclasses(capture_send, method):
+    """Only a mask is kept; any other subclass is sent as a plain array."""
+    X = np.array([[1.0, 2.0], [3.0, 4.0]]).view(UnitArray)
+    sent = capture_send(lambda v: getattr(v, method)(X, opts={"xmin": 0.0}))
+    trace = sent["payload"]["data"][0]
+    assert trace["z"] == [[1.0, 2.0], [3.0, 4.0]]
+    assert trace["cmax" if method == "surf" else "zmax"] == 4.0
+
+
 def test_surf_masked_values_ignored_in_range(capture_send):
     """Masked values do not leak into the default color range."""
     X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])

@@ -5716,9 +5716,7 @@ class Visdom(object):
         is supplied. A missing explicit limit then defaults to the data bound.
         """
 
-        # np.asanyarray keeps a masked array's mask, which np.asarray drops, so
-        # masked values are sent as gaps.
-        X = np.asanyarray(X)
+        X = _plain_array(X)  # keeps the mask, so masked values are sent as gaps
         if X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 2, (
