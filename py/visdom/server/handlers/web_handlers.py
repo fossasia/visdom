@@ -21,12 +21,14 @@ import jsonpatch
 import logging
 import math
 import os
+import re
 import uuid
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
 
 import tornado.escape
+import tornado.web
 from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
@@ -52,8 +54,10 @@ from visdom.utils.server_utils import (
     warm_env,
     window,
     register_window,
+    _coordinate_rows,
     broadcast_envs,
     broadcast_tags,
+    env_is_valid,
     broadcast_undo_state,
     escape_eid,
     compare_envs,
@@ -139,6 +143,138 @@ class UpdateHandler(BaseHandler):
     #: with ``appendable`` so the question it asks about them cannot drift from
     #: what the append actually does.
     APPENDABLE_MARKER_PROPS = ("color",)
+
+    #: Per-point properties as (parent key, property, value Plotly defaults to).
+    POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
+
+    @staticmethod
+    def point_prop(trace, parent, prop):
+        """Read a per-point property, or None when the trace does not have it."""
+        owner = trace if parent is None else trace.get(parent)
+        return owner.get(prop) if isinstance(owner, dict) else None
+
+    @staticmethod
+    def point_count(trace):
+        """Number of points in a trace, counting a multicategory axis by row."""
+        # A trace placed by ``x0``/``dx`` has no ``x`` of its own.
+        rows = _coordinate_rows(trace, "x") or _coordinate_rows(trace, "y")
+        return len(rows[0][1]) if rows else 0
+
+    @staticmethod
+    def is_explicit(args, opt):
+        """Whether the caller chose ``opt`` rather than getting its default.
+
+        Clients that don't send ``explicit_opts`` are taken to have chosen
+        nothing, so a default they filled in never restyles an existing trace.
+        """
+        explicit = args.get("explicit_opts")
+        return isinstance(explicit, list) and opt in explicit
+
+    @staticmethod
+    def updated_mode(trace, new_trace, args):
+        """The display mode ``trace`` should have once ``new_trace`` is applied."""
+        current, new = trace.get("mode"), new_trace.get("mode")
+        if not isinstance(new, str) or new == current:
+            return current
+        if UpdateHandler.is_explicit(args, "mode"):
+            return new
+        # First labels on a trace: show them without dropping its lines/markers.
+        if (
+            isinstance(new_trace.get("text"), list)
+            and trace.get("text") is None
+            and "text" in new.split("+")
+        ):
+            if not isinstance(current, str) or current in ("", "none"):
+                return new
+            if "text" not in current.split("+"):
+                return current + "+text"
+        return current
+
+    @staticmethod
+    def point_props_are_appendable(target, new_trace, args):
+        """Whether the labels and sizes are lists already in step, or not lists."""
+        mode = UpdateHandler.updated_mode(target, new_trace, args)
+        if mode != target.get("mode"):
+            return False
+        plotted = UpdateHandler.point_count(target)
+        resized = UpdateHandler.is_explicit(args, "markersize")
+        for parent, prop, _ in UpdateHandler.POINT_PROPS:
+            current = UpdateHandler.point_prop(target, parent, prop)
+            new = UpdateHandler.point_prop(new_trace, parent, prop)
+            if isinstance(current, list):
+                if len(current) != plotted:
+                    return False
+            elif isinstance(new, list):
+                return False
+            elif prop == "size" and resized and new != current:
+                return False
+        return True
+
+    @staticmethod
+    def coordinates_are_appendable(target, new_trace):
+        """Whether every axis is a list on both sides, so extending cannot fail."""
+        axes = ("x", "y", "z") if target.get("type") == "scatter3d" else ("x", "y")
+        return all(
+            isinstance(trace.get(axis), list)
+            for trace in (target, new_trace)
+            for axis in axes
+        )
+
+    @staticmethod
+    def update_point_props(trace, idx, new_trace, args, record_ops=None):
+        """Carry labels and sizes over, called before the coordinates change."""
+        append = args.get("append")
+        mode = UpdateHandler.updated_mode(trace, new_trace, args)
+        if mode != trace.get("mode"):
+            trace["mode"] = mode
+        resized = UpdateHandler.is_explicit(args, "markersize")
+        plotted = UpdateHandler.point_count(trace)
+        added = UpdateHandler.point_count(new_trace)
+        for parent, prop, default in UpdateHandler.POINT_PROPS:
+            new = UpdateHandler.point_prop(new_trace, parent, prop)
+            current = UpdateHandler.point_prop(trace, parent, prop)
+            chosen = prop == "size" and resized and new is not None
+            if not isinstance(new, list) and not isinstance(current, list):
+                if not chosen or new == current:
+                    continue
+            owner = trace if parent is None else trace.setdefault(parent, {})
+            if isinstance(new, list):
+                values = new[:added]
+                values += [default] * (added - len(values))
+            elif append:
+                values = [default if new is None else new] * added
+            elif chosen:
+                owner[prop] = new
+                continue
+            elif plotted != added:
+                # The old values no longer line up with the points.
+                owner.pop(prop)
+                if new is not None:
+                    owner[prop] = new
+                continue
+            else:
+                # Kept, but a plot saved out of step is brought back in line.
+                values = current[:added] + [default] * (added - len(current))
+            if not append:
+                owner[prop] = values
+                continue
+            if not isinstance(current, list):
+                # Points already plotted keep the value they were sharing.
+                current = [default if current is None else current] * plotted
+                owner[prop] = current
+            # A plot saved before labels were carried over can be out of step.
+            del current[plotted:]
+            current += [default] * (plotted - len(current))
+            if record_ops is not None:
+                path = "/content/data/%d/%s" % (
+                    idx,
+                    prop if parent is None else parent + "/" + prop,
+                )
+                for at, value in enumerate(values, plotted):
+                    record_ops.append(
+                        {"op": "add", "path": "%s/%d" % (path, at), "value": value}
+                    )
+            current += values
 
     @staticmethod
     def resolve_trace_idxs(pdata, name):
@@ -272,6 +408,10 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
                 return False
+            if not UpdateHandler.coordinates_are_appendable(target, new_trace):
+                return False
+            if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
+                return False
             for key in ("error_x", "error_y", "error_z"):
                 incoming = new_trace.get(key)
                 if not isinstance(incoming, dict):
@@ -309,7 +449,8 @@ class UpdateHandler(BaseHandler):
         if not isinstance(new_marker, dict) or not isinstance(target_marker, dict):
             return False
         return all(
-            prop in target_marker
+            isinstance(target_marker.get(prop), list)
+            and isinstance(new_marker[prop], list)
             for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
             if prop in new_marker
         )
@@ -405,14 +546,20 @@ class UpdateHandler(BaseHandler):
         if "old_content" in p:
             old_p["old_content"] = copy_json_data(p["old_content"])
 
-        p = UpdateHandler.update(
-            p,
-            args,
-            max_text_lines,
-            max_old_content,
-            max_image_history,
-            max_plot_history,
-        )
+        try:
+            p = UpdateHandler.update(
+                p,
+                args,
+                max_text_lines,
+                max_old_content,
+                max_image_history,
+                max_plot_history,
+            )
+        except Exception:
+            # Undo a half-applied update, since browsers are never told about it.
+            p.clear()
+            p.update(old_p)
+            raise
         # ``update()`` hands the pane straight back when it turns an update
         # down: a ``/update`` aimed at a table, an image slider move on a pane
         # holding no frames, a heatmap append whose shape does not line up with
@@ -700,6 +847,9 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            UpdateHandler.update_point_props(
+                pdata[idx], idx, new_trace, args, record_ops
+            )
             previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
@@ -1221,9 +1371,25 @@ class ForkEnvHandler(BaseHandler):
             # would raise, and forking whatever replaced it is not what was
             # asked for.
             raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        forked_env = retarget_experiment(snapshot_env(source), eid)
+        # Read only tags, and capture them before another write can replace
+        # the live metadata while the fork's own snapshot is being saved.
+        metadata = forked_env.get("experiment")
+        raw_tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+        tags = {}
+        if isinstance(raw_tags, list):
+            for tag in raw_tags:
+                if isinstance(tag, Mapping) and isinstance(tag.get("key"), str):
+                    value = tag.get("value", "")
+                    # The dashboard interpolates tag values into text labels.
+                    if value is None or isinstance(value, (str, int, float, bool)):
+                        tags[tag["key"]] = value
+        handler.state[eid] = forked_env
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
+        # A pending tag snapshot may still refer to the previous use of this ID.
+        if handler.state.get(eid) is forked_env:
+            broadcast_tags(handler, eid, tags)
 
         handler.write(eid)
 
@@ -1602,12 +1768,64 @@ class ErrorHandler(BaseHandler):
         raise tornado.web.HTTPError(status_code)
 
 
+#: Maximum serialized size (100 MiB) shared by ``/download_env`` and ``/upload_env``.
+MAX_ENV_JSON_BYTES = 100 * 1024 * 1024
+
+
+def _format_env_size_limit(max_bytes):
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)}MB"
+    return f"{max_bytes} bytes"
+
+
+class DownloadEnvHandler(BaseHandler):
+    @check_auth
+    async def get(self):
+        # Require the exact ID shown in the selector. Normalizing a missing ID
+        # could otherwise serve a different environment (e.g. a/b -> a_b).
+        requested = self.get_query_argument("eid", "", strip=False)
+        eid = escape_eid(requested)
+        if not eid or eid != requested:
+            raise tornado.web.HTTPError(404)
+
+        env = await ensure_env_loaded(self, eid)
+        if env is None:
+            raise tornado.web.HTTPError(404)
+
+        # Only export the two fields consumed by UploadEnvHandler.
+        payload = snapshot_env({"jsons": env["jsons"], "reload": env["reload"]})
+        body = await asyncio.to_thread(
+            json.dumps, payload, cls=NanSafeEncoder, separators=(",", ":")
+        )
+        max_bytes = MAX_ENV_JSON_BYTES
+        if len(body.encode("utf-8")) > max_bytes:
+            self.set_status(413)
+            self.set_header("Content-Type", "application/json; charset=UTF-8")
+            self.set_header("Cache-Control", "no-store")
+            self.write(
+                {
+                    "success": False,
+                    "error": (
+                        "Environment JSON is too large to restore via upload. "
+                        f"Max {_format_env_size_limit(max_bytes)}"
+                    ),
+                }
+            )
+            return
+        name = re.sub(r"[^a-zA-Z0-9_-]", "_", eid)[:200]
+        self.set_header("Content-Type", "application/json; charset=UTF-8")
+        self.set_header(
+            "Content-Disposition", f'attachment; filename="visdom-{name}.json"'
+        )
+        self.set_header("Cache-Control", "no-store")
+        self.write(body)
+
+
 class UploadEnvHandler(BaseHandler):
     @check_auth
     @check_readonly_message("Uploads are disabled while the server is in readonly mode")
     async def post(self):
-        # 100mb file size limit
-        MAX_SIZE = 100 * 1024 * 1024
+        max_bytes = MAX_ENV_JSON_BYTES
 
         if "file" not in self.request.files:
             self.set_status(400)
@@ -1618,12 +1836,14 @@ class UploadEnvHandler(BaseHandler):
         filename = file_info["filename"]
         body = file_info["body"]
 
-        if len(body) > MAX_SIZE:
+        if len(body) > max_bytes:
             self.set_status(413)
             self.write(
                 {
                     "success": False,
-                    "error": f"File is too large. Max {MAX_SIZE//(1024*1024)}MB",
+                    "error": (
+                        f"File is too large. Max {_format_env_size_limit(max_bytes)}"
+                    ),
                 }
             )
             return
@@ -1635,7 +1855,7 @@ class UploadEnvHandler(BaseHandler):
             self.write({"success": False, "error": "Invalid JSON file"})
             return
 
-        if not (isinstance(data, dict) and "jsons" in data and "reload" in data):
+        if not env_is_valid(data):
             self.set_status(400)
             self.write({"success": False, "error": "This is not a valid Visdom JSON"})
             return
@@ -1674,7 +1894,7 @@ def _no_write(eid, env):
 
 
 async def _write_experiment_metadata(handler, eid, mutate):
-    """Apply one metadata change to ``eid``'s env; return it and whether it is new.
+    """Return the experiment, whether the env is new, and whether it survived the save.
 
     Both trips to disk stay off the loop -- the env is read through
     ``ensure_env_present`` and written through ``save_env_off_loop`` -- but the
@@ -1712,12 +1932,12 @@ async def _write_experiment_metadata(handler, eid, mutate):
         )
     )
     if experiment is None:
-        return None, is_new_env
+        return None, is_new_env, False
 
     if eid not in handler.state:
         handler.state[eid] = env
     await save_env_off_loop(handler, eid)
-    return experiment, is_new_env
+    return experiment, is_new_env, handler.state.get(eid) is env
 
 
 # ---- Experiment reads, as they run on the storage worker ---- #
@@ -1836,7 +2056,11 @@ class ExperimentLogHandler(BaseHandler):
 
         try:
             if action == "log":
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.log_experiment(
@@ -1874,13 +2098,19 @@ class ExperimentLogHandler(BaseHandler):
                         rejected.append(error)
                         return None
 
-                experiment, is_new_env = await _write_experiment_metadata(
-                    handler, eid, apply_metrics
-                )
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(handler, eid, apply_metrics)
                 if rejected:
                     raise rejected[0]
             else:
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.finish_experiment(
@@ -1902,6 +2132,8 @@ class ExperimentLogHandler(BaseHandler):
         handler.mark_dirty(eid)
         if is_new_env:
             broadcast_envs(handler)
+        if still_current and action == "log" and tags is not None:
+            broadcast_tags(handler, eid, tags_to_mapping(experiment.tags))
 
         live_updates = getattr(handler, "live_updates", None)
         if live_updates is not None:
@@ -2320,7 +2552,7 @@ class TagsHandler(BaseHandler):
             # and with every window in it, so setting one goes through the same
             # single writer as the rest: applied to the live env here, queued
             # onto the storage worker behind whatever the loop queued before it.
-            experiment, is_new_env = await _write_experiment_metadata(
+            experiment, is_new_env, still_current = await _write_experiment_metadata(
                 handler,
                 eid,
                 lambda store: store.update_tags(eid, args["tags"], append=append),
@@ -2331,7 +2563,8 @@ class TagsHandler(BaseHandler):
         tags = tags_to_mapping(experiment.tags)
         if is_new_env:
             broadcast_envs(handler)
-        broadcast_tags(handler, eid, tags)
+        if still_current:
+            broadcast_tags(handler, eid, tags)
         handler.write_json(tags)
 
     @check_auth
