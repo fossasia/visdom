@@ -646,6 +646,8 @@ async def warm_env(handler, eid):
 
     A malformed env still raises ``ValueError`` here, as reading it through
     ``LazyEnvData`` did, so callers keep reporting it the way they always have.
+    A cold ``LazyEnvData`` deleted or replaced while the read is in flight is
+    not primed, matching ``ensure_env_loaded``.
     """
     env = handler.state.get(eid)
     cold = env is None or (isinstance(env, LazyEnvData) and not env.is_loaded)
@@ -657,7 +659,7 @@ async def warm_env(handler, eid):
     if env is None:
         if raw and not env_is_deleting(handler, eid):
             handler.state[eid] = raw
-    else:
+    elif handler.state.get(eid) is env:
         env.prime(raw)
     return undo_count
 
