@@ -6392,6 +6392,7 @@ class Visdom(object):
         )
 
     @pytorch_wrap
+    @pytorch_wrap
     def violin(self, X, win=None, env=None, opts=None):
         """
         This function draws violin plots of the specified data. It takes
@@ -6460,11 +6461,11 @@ class Visdom(object):
         )
         if jitter is not None:
             assert (
-                isnum(jitter) and 0 <= jitter <= 1
+                isnum(jitter) and math.isfinite(jitter) and 0 <= jitter <= 1
             ), "opts.jitter must be a float between 0 and 1"
         if bandwidth is not None:
             assert (
-                isnum(bandwidth) and bandwidth > 0
+                isnum(bandwidth) and math.isfinite(bandwidth) and bandwidth > 0
             ), "opts.bandwidth must be a positive number"
 
         data = []
