@@ -253,22 +253,27 @@ test('a 2D mesh keeps its opacity and offers no smoothing', async ({
 
 test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
   const eid = 'smooth-gaps-' + Date.now();
-  const x = [...Array(12).keys()];
-  // smoothing a flat or a straight line gives the same line back
-  const lines = {
-    noX: x.map((v) => (v === 5 ? null : 100)),
-    middle: x.map((v) => (v === 5 ? null : 100)),
-    start: x.map((v) => (v < 3 ? null : 100 + v)),
-    end: x.map((v) => (v > 7 ? null : 100 + v)),
-    tooShort: x.map((v) => (v > 4 ? null : 100 + v * v)),
-  };
-  const noisy = x.map((v) => (v === 5 ? null : 100 + 4 * (v % 2)));
-  const data = Object.entries({ ...lines, noisy }).map(([name, y]) => {
+  const steps = [...Array(12).keys()];
+  const slope = steps.map((v) => 100 + 10 * v);
+  const replace = (list, at, value) =>
+    list.map((v, i) => (at.includes(i) ? value : v));
+  const last = [8, 9, 10, 11];
+  const noisy = steps.map((v) => (v === 5 ? null : 100 + 4 * (v % 2)));
+  const curve = steps.map((v) => (v > 4 ? null : 100 + v * v));
+
+  const trace = (name, y, x = steps) => {
     return { type: 'scatter', mode: 'lines', name, x, y };
-  });
-  // a point without an x is not drawn, so its y must not count either
-  data[0].x = x.map((v) => (v === 5 ? null : v));
-  data[0].y = x.map((v) => (v === 5 ? 999 : 100));
+  };
+  const data = [
+    trace('middle', replace(slope, [5], null)),
+    trace('start', replace(slope, [0, 1, 2], null)),
+    trace('end', replace(slope, last, null)),
+    // points without an x are not drawn, so their y must not count either
+    trace('noX', replace(slope, [5], 999), replace(steps, [5], null)),
+    trace('shortX', replace(slope, last, 999), steps.slice(0, 8)),
+    trace('tooShort', curve),
+    trace('noisy', noisy),
+  ];
   const response = await request.post('/events', {
     data: { eid, win: 'loss', layout: {}, data },
   });
@@ -289,7 +294,15 @@ test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
         ])
     );
   const { noisy: smoothed, ...unchanged } = Object.fromEntries(drawn);
-  expect(unchanged).toEqual(lines);
+  // smoothing a straight line gives the same line back
+  expect(unchanged).toEqual({
+    middle: replace(slope, [5], null),
+    start: replace(slope, [0, 1, 2], null),
+    end: replace(slope, last, null),
+    noX: replace(slope, [5], null),
+    shortX: slope.slice(0, 8),
+    tooShort: curve,
+  });
   expect(smoothed).not.toEqual(noisy);
   expect(smoothed.indexOf(null)).toBe(5);
   expect(smoothed.lastIndexOf(null)).toBe(5);
