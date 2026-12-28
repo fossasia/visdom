@@ -418,6 +418,21 @@ def test_scatter_name_based_update_1d_x_1d_y(capture_send):
     assert data["y"] == [4.0, 5.0, 6.0]
 
 
+@pytest.mark.parametrize("update", ["append", "replace"])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_scatter_named_update_preserves_masked_coordinates(capture_send, update, axis):
+    masked = np.ma.array([4, 999, 6], mask=[False, True, False])
+    plain = np.arange(3)
+    x, y = (masked, plain) if axis == "x" else (plain, masked)
+    sent = capture_send(
+        lambda v: v.scatter(x, Y=y, win="w", name="loss", update=update),
+        win_exists=True,
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace[axis] == [4, None, 6]
+    assert trace["y" if axis == "x" else "x"] == [0, 1, 2]
+
+
 def test_scatter_3d_aspectmode_forwarded_to_scene(capture_send):
     """aspectmode opt reaches layout.scene for a 3D scatter."""
     X = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
@@ -1560,6 +1575,30 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
     assert first["x"] == [0.0, 1.0, 2.0]
     assert first["y"] == [0.0, 1.0, 2.0]
     assert second["y"] == [0.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_keeps_independent_gaps_for_masked_values(capture_send, shape):
+    X = np.arange(3).reshape(shape)
+    Y1 = np.ma.array([1, 999, 3], mask=[False, True, False]).reshape(shape)
+    Y2 = np.ma.array([888, 5, 6], mask=[True, False, False]).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y1, Y2=Y2))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == [0.0, 1.0, 2.0]
+    assert first["y"] == [1.0, None, 3.0]
+    assert second["y"] == [None, 5.0, 6.0]
+
+
+def test_dual_axis_lines_skips_conversion_of_masked_sample(capture_send):
+    Y1 = np.ma.array(["1", "missing", "3"], mask=[False, True, False])
+
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(X=np.arange(3), Y1=Y1, Y2=[4, 5, 6])
+    )
+
+    assert sent["payload"]["data"][0]["y"] == [1.0, None, 3.0]
 
 
 def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):

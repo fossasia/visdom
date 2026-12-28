@@ -4456,7 +4456,9 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
-                    X = np.column_stack((X, Y))
+                    masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+                    column_stack = np.ma.column_stack if masked else np.column_stack
+                    X = column_stack((X, Y))
                     Y = None
 
         assert X.ndim == 2, "X should have two dims"
@@ -6388,6 +6390,8 @@ class Visdom(object):
 
         `Y2` = A numpy array of the same count as `X`.
 
+        Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+
         The following `opts` are supported:
 
         - `opts.height` : Height of the plot
@@ -6428,8 +6432,10 @@ class Visdom(object):
         # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
         raw_X = X
         X = np.asarray(_to_numpy(X))
-        Y1 = np.asarray(_to_numpy(Y1))
-        Y2 = np.asarray(_to_numpy(Y2))
+        Y1 = _to_numpy(Y1)
+        Y2 = _to_numpy(Y2)
+        Y1 = np.ma.array(np.asarray(Y1), mask=np.ma.getmask(Y1), copy=False)
+        Y2 = np.ma.array(np.asarray(Y2), mask=np.ma.getmask(Y2), copy=False)
 
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
@@ -6492,8 +6498,9 @@ class Visdom(object):
                 "values of X must be numeric, datetime, or string categories"
             )
 
-        Y1 = Y1.astype(float).tolist()
-        Y2 = Y2.astype(float).tolist()
+        # Skip conversion of hidden values while serializing their gaps as nulls.
+        Y1 = np.ma.array(Y1.filled(0), mask=Y1.mask, dtype=float).tolist()
+        Y2 = np.ma.array(Y2.filled(0), mask=Y2.mask, dtype=float).tolist()
         trace1 = {
             "x": X,
             "y": Y1,
