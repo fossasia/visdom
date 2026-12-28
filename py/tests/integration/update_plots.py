@@ -167,6 +167,56 @@ class TestHeatmapMismatch(PlotUpdateTestCase):
         self.update_heatmap(win, [[5, 6]], "appendRow", y=None)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
 
+    def test_row_updates_reject_conflicting_column_labels(self):
+        for direction in ("appendRow", "prependRow"):
+            with self.subTest(direction=direction):
+                win = self.create_heatmap()
+                before = self.get_win_data(win)
+                resp = self.update_heatmap(
+                    win, [[90, 10]], direction, x=["b", "a"], y=["e"]
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_column_updates_reject_conflicting_row_labels(self):
+        for direction in ("appendColumn", "prependColumn"):
+            with self.subTest(direction=direction):
+                win = self.create_heatmap()
+                before = self.get_win_data(win)
+                resp = self.update_heatmap(
+                    win, [[90], [10]], direction, x=["e"], y=["d", "c"]
+                )
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_matching_column_labels_allow_row_update(self):
+        win = self.create_heatmap()
+        resp = self.update_heatmap(win, [[5, 6]], "appendRow", x=["a", "b"], y=["e"])
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4], [5, 6]])
+
+    def test_matching_row_labels_allow_column_update(self):
+        win = self.create_heatmap()
+        resp = self.update_heatmap(
+            win, [[5], [6]], "appendColumn", x=["e"], y=["c", "d"]
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.heatmap_z(win), [[1, 2, 5], [3, 4, 6]])
+
+    def test_rejected_update_does_not_change_layout_or_options(self):
+        win = self.create_heatmap()
+        before = self.get_win_data(win)
+        resp = self.update(
+            win,
+            [{"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
+            updateDir="appendRow",
+            append=True,
+            layout={"title": "new title"},
+            opts={"caption": "new caption"},
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
+
 
 class TestTraceUpdates(PlotUpdateTestCase):
     """A ``name`` selects which traces the update applies to."""
