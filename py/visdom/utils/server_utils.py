@@ -45,6 +45,7 @@ from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
     get_new_window_id,
+    log_axis_range,
     NanSafeEncoder,
 )
 
@@ -969,7 +970,27 @@ def _scene_of(content):
     return None
 
 
-def _merged_scene_entry(current, key, val):
+def _place_log_limits(merged, val, limits):
+    """Fit the tick ``limits`` of the update ``val`` to the log axis ``merged``.
+
+    Without a ``type`` the client cannot tell that the axis is log, so it sends
+    the limits as they are. With one, it leaves out a range it had to refuse.
+    """
+    if "type" not in val and val.get("range") == limits:
+        exponents = log_axis_range(limits)
+        if exponents is not None:
+            merged["range"] = exponents
+            step = val.get("dtick")
+            if "nticks" in val and isinstance(step, (int, float)) and step:
+                merged["nticks"] = (exponents[1] - exponents[0]) / step
+            return
+    elif "range" in val:
+        return
+    merged.pop("range", None)
+    merged.pop("nticks", None)
+
+
+def _merged_scene_entry(current, key, val, opts):
     """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
     old = current.get(key)
     if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
@@ -977,11 +998,14 @@ def _merged_scene_entry(current, key, val):
         # ``nticks`` is worked out from the step, so it goes when the step does.
         if "dtick" in val and "nticks" not in val:
             merged.pop("nticks", None)
+        limits = [(opts or {}).get(key[0] + end) for end in ("tickmin", "tickmax")]
+        if merged.get("type") == "log" and None not in limits:
+            _place_log_limits(merged, val, limits)
         return merged
     return val
 
 
-def _merge_scene(content, scene):
+def _merge_scene(content, scene, opts=None):
     """Merge a ``scene`` update into a 3D window one key at a time.
 
     ``update_window_opts`` cannot know whether its window is 3D, so it sends
@@ -994,19 +1018,19 @@ def _merge_scene(content, scene):
     current = _scene_of(content)
     if current is not None and isinstance(scene, dict):
         for key, val in scene.items():
-            current[key] = _merged_scene_entry(current, key, val)
+            current[key] = _merged_scene_entry(current, key, val, opts)
         content["layout"]["scene"] = current
 
 
-def scene_update_is_noop(content, scene):
-    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+def scene_update_is_noop(content, scene, opts=None):
+    """Whether ``_merge_scene(content, scene, opts)`` would leave ``content`` as it is."""
     current = _scene_of(content)
     if current is None or not isinstance(scene, dict):
         return True
     if "scene" not in content["layout"]:
         return False
     return all(
-        key in current and current[key] == _merged_scene_entry(current, key, val)
+        key in current and current[key] == _merged_scene_entry(current, key, val, opts)
         for key, val in scene.items()
     )
 
@@ -1028,7 +1052,7 @@ def update_window(p, args):
             if layout_val is None:
                 continue
             if layout_name == "scene":
-                _merge_scene(content, layout_val)
+                _merge_scene(content, layout_val, args.get("opts"))
             else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})

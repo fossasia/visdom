@@ -12,6 +12,7 @@ from visdom.utils.shared_utils import (
     _coerce_image_slider_index,
     _normalize_table_data,
     _resolve_torch_types,
+    log_axis_range,
 )
 from visdom import server
 import os
@@ -504,14 +505,8 @@ def _axis_range(axis, opts):
         return None
     if opts.get(axis + "type") != "log":
         return limits
-    exponents = None
-    # A bool would pass for 0 or 1.
-    if not any(isinstance(limit, (bool, np.bool_)) for limit in limits):
-        try:
-            exponents = [math.log10(limit) for limit in limits]
-        except (TypeError, ValueError):
-            pass
-    if exponents is None or not all(math.isfinite(e) for e in exponents):
+    exponents = log_axis_range(limits)
+    if exponents is None:
         warnings.warn(
             "{0}tickmin and {0}tickmax should be finite positive numbers on a "
             "log axis, got {1!r} and {2!r}; ignoring them".format(axis, *limits),
@@ -724,10 +719,9 @@ def _lineColorCheck(lc, K):
     assert (lc >= 0).all(), "line colors have to be >= 0"
     assert (lc <= 255).all(), "line colors have to be <= 255"
     assert (lc == np.floor(lc)).all(), "line colors are assumed to be ints"
-    
+
     # Safe to truncate: the checks above guarantee integer-valued entries in [0, 255].
     lc = np.uint8(lc)
-    
 
     return ["#%02x%02x%02x" % (i[0], i[1], i[2]) for i in lc.tolist()]
 

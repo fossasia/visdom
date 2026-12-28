@@ -40,6 +40,9 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from visdom.server.handlers.web_handlers import UpdateHandler
+from visdom.utils.server_utils import update_window, window
+
 pytestmark = pytest.mark.unit
 
 requires_assertions = pytest.mark.skipif(
@@ -1849,3 +1852,51 @@ def test_embeddings_reuses_groups_when_registering_events(offline_client, labels
     ), patch.object(offline_client, "_send", return_value="w"):
         offline_client.embeddings(FEATURES, labels, env="e")
     normalize.assert_called_once_with(labels)
+
+
+def updated_scene_axis(capture_send, axis, created, updated):
+    """The scene axis after a client update went through the server's merge."""
+    created = {axis + key: value for key, value in created.items()}
+    updated = {axis + key: value for key, value in updated.items()}
+    points = np.arange(1.0, 7.0).reshape(2, 3)
+    sent = capture_send(lambda v: v.scatter(points, opts=created))
+    pane = window(json.loads(json.dumps(sent["payload"])))
+    sent = capture_send(lambda v: v.update_window_opts("w1", updated))
+    args = json.loads(json.dumps(sent["payload"]))
+    update_window(pane, args)
+    assert UpdateHandler.window_args_are_noops(pane, args)
+    return pane["content"]["layout"]["scene"][axis + "axis"]
+
+
+LOG_LIMITS = {"type": "log", "tickmin": 1, "tickmax": 100}
+
+
+@pytest.mark.parametrize("axis", ["x", "y", "z"])
+@pytest.mark.parametrize("retyped", [{}, {"type": "log"}])
+def test_new_limits_on_a_3d_log_axis_become_exponents(capture_send, axis, retyped):
+    updated = dict(retyped, tickmin=1, tickmax=1000, tickstep=1)
+    merged = updated_scene_axis(capture_send, axis, LOG_LIMITS, updated)
+    assert merged["type"] == "log"
+    assert merged["range"] == pytest.approx([0, 3])
+    assert merged["nticks"] == pytest.approx(3)
+
+
+@pytest.mark.parametrize("axis", ["x", "y", "z"])
+@pytest.mark.parametrize("retyped", [{}, {"type": "log"}])
+@pytest.mark.filterwarnings("ignore:.*tickmin and:UserWarning")
+def test_limits_a_3d_log_axis_cannot_show_reset_its_range(capture_send, axis, retyped):
+    updated = dict(retyped, tickmin=0, tickmax=1000)
+    merged = updated_scene_axis(capture_send, axis, LOG_LIMITS, updated)
+    assert merged["type"] == "log"
+    assert "range" not in merged
+
+
+def test_an_update_without_limits_keeps_a_3d_log_range(capture_send):
+    merged = updated_scene_axis(capture_send, "z", LOG_LIMITS, {"label": "depth"})
+    assert merged["range"] == [0, 2]
+
+
+def test_new_limits_on_a_3d_linear_axis_stay_as_given(capture_send):
+    limits = {"tickmin": 1, "tickmax": 100}
+    merged = updated_scene_axis(capture_send, "z", limits, dict(limits, tickmax=1000))
+    assert merged["range"] == [1, 1000]
