@@ -302,6 +302,59 @@ class UpdateHandler(BaseHandler):
         return left == right and isinstance(left, bool) == isinstance(right, bool)
 
     @staticmethod
+    def heatmap_matrix_shape(matrix):
+        """Return the dimensions of a nonempty rectangular heatmap matrix."""
+        if (
+            not isinstance(matrix, list)
+            or not matrix
+            or not isinstance(matrix[0], list)
+            or not matrix[0]
+            or any(
+                not isinstance(row, list) or len(row) != len(matrix[0])
+                for row in matrix
+            )
+        ):
+            raise HeatmapUpdateError(
+                "matrix must contain nonempty rows of equal length"
+            )
+        return len(matrix), len(matrix[0])
+
+    @staticmethod
+    def validate_directional_heatmap(existing, incoming, axis):
+        """Check the matrix and the growing labels before changing the pane."""
+        height, width = UpdateHandler.heatmap_matrix_shape(existing.get("z"))
+        new_height, new_width = UpdateHandler.heatmap_matrix_shape(incoming.get("z"))
+        if axis == "x" and width != new_width:
+            raise HeatmapUpdateError("number of columns must match the existing matrix")
+        if axis == "y" and height != new_height:
+            raise HeatmapUpdateError("number of rows must match the existing matrix")
+
+        growing_axis = "y" if axis == "x" else "x"
+        old_labels = existing.get(growing_axis)
+        labels = incoming.get(growing_axis)
+        if (old_labels is None) != (labels is None):
+            raise HeatmapUpdateError(
+                "labels must be present on both or neither growing axis"
+            )
+        if labels is not None:
+            count = new_height if growing_axis == "y" else new_width
+            old_count = height if growing_axis == "y" else width
+            if (
+                not isinstance(old_labels, list)
+                or len(old_labels) != old_count
+                or not isinstance(labels, list)
+                or len(labels) != count
+            ):
+                raise HeatmapUpdateError(
+                    "growing axis labels must match the new matrix size"
+                )
+            if any(
+                label in old_labels or label in labels[:i]
+                for i, label in enumerate(labels)
+            ):
+                raise HeatmapUpdateError("growing axis labels must be unique")
+
+    @staticmethod
     def window_args_are_noops(p, args):
         """Whether ``update_window`` would leave the pane exactly as it is.
 
@@ -757,6 +810,7 @@ class UpdateHandler(BaseHandler):
                     raise HeatmapUpdateError(
                         "directional updates require a heatmap target"
                     )
+                UpdateHandler.validate_directional_heatmap(existing, incoming, axis)
                 labels = incoming.get(axis)
                 stored_labels = existing.get(axis)
                 if (
@@ -812,46 +866,12 @@ class UpdateHandler(BaseHandler):
                 "prependColumn",
             )
 
-            # first check if operation is valid
+            # Directional matrix dimensions and labels were checked above,
+            # before updating the window's options or layout.
             if updateDir != "replace":
                 del new_data["z"]
-
-                if updateDir in ["appendRow", "prependRow"]:
-                    checkdir = "y"
-                    if len(plot["z"][0]) != len(dz[0]):
-                        logging.error(
-                            "ERROR: There is a mismatch between the number of columns in existing plot ('%i') and new data ('%i')."
-                            % (len(plot["z"][0]), len(dz[0]))
-                        )
-                        return p
-                else:
-                    checkdir = "x"
-                    if len(plot["z"]) != len(dz):
-                        logging.error(
-                            "ERROR: There is a mismatch between the number of rows in existing plot ('%i') and new data ('%i')."
-                            % (len(plot["z"]), len(dz))
-                        )
-                        return p
-                updateNames = False
-                if plot[checkdir] is not None and new_data[checkdir] is not None:
-                    updateNames = True
-                    if plot[checkdir] is not None and any(
-                        label in plot[checkdir] for label in new_data[checkdir]
-                    ):
-                        logging.error(
-                            "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
-                        )
-                        return p
-                elif plot[checkdir] is not None:
-                    logging.error(
-                        "ERROR: The column names have been specified in plot, however the requested update does not specify column names."
-                    )
-                    return p
-                elif new_data[checkdir] is not None:
-                    logging.error(
-                        "ERROR: The column names have been specified for update, however the plot to update does not specify column names."
-                    )
-                    return p
+                checkdir = "y" if updateDir.endswith("Row") else "x"
+                updateNames = new_data.get(checkdir) is not None
 
             # append according to direction
             if updateDir == "appendRow":
