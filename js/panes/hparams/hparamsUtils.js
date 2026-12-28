@@ -719,11 +719,24 @@ export function buildCsv(records, columns) {
   return lines.join('\r\n');
 }
 
-// Backslash-escape what Markdown would read as table or inline syntax.
+const MARKDOWN_SYNTAX = /[\\`*_[\]<>|~$&]/g;
+// Captures a URL, leaving trailing sentence punctuation outside it.
+const MARKDOWN_URL = /((?:(?:https?|ftp):\/\/|www\.)[^\s<>"]*[^\s<>".,;:!?])/i;
+
+// Escaping inside a URL breaks the link, so URLs only escape the cell's |.
+function markdownUrl(url) {
+  const safe = url.replace(/\|/g, '\\|');
+  return /^www\./i.test(url) ? safe : '<' + safe + '>';
+}
+
 function markdownCell(value) {
   return formatValue(value)
-    .replace(/[\\`*_[\]<>|~$&]/g, '\\$&')
-    .replace(/\r\n|\r|\n/g, ' ');
+    .replace(/\r\n|\r|\n/g, ' ')
+    .split(MARKDOWN_URL)
+    .map((part, i) =>
+      i % 2 ? markdownUrl(part) : part.replace(MARKDOWN_SYNTAX, '\\$&')
+    )
+    .join('');
 }
 
 export function buildMarkdown(records, columns) {

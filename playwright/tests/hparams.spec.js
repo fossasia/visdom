@@ -75,6 +75,8 @@ test.describe('HParams Pane', () => {
   });
 });
 
+const LINK = 'https://example.com/model_v1?rev=main&step=2';
+
 test.describe('HParams Pane export', () => {
   let eid;
   let envs;
@@ -88,7 +90,11 @@ test.describe('HParams Pane export', () => {
     };
     await post('/experiments/log', {
       eid: envs[0],
-      params: { lr: 0.001, note: 'a|b' },
+      params: {
+        lr: 0.001,
+        note: 'a|b',
+        link: LINK,
+      },
     });
     await post('/experiments/log', {
       eid: envs[0],
@@ -110,7 +116,7 @@ test.describe('HParams Pane export', () => {
     }
   });
 
-  test('Markdown export escapes cells and marks missing values', async ({
+  test('Markdown export escapes cells but keeps URLs intact', async ({
     page,
   }) => {
     const downloadPromise = page.waitForEvent('download');
@@ -119,14 +125,23 @@ test.describe('HParams Pane export', () => {
 
     expect(download.suggestedFilename()).toBe('visdom_hparams.md');
     const md = fs.readFileSync(await download.path(), 'utf8');
+    const header = [
+      'run',
+      'env\\_id',
+      'status',
+      'param.link',
+      'param.lr',
+      'param.note',
+      'metric.acc',
+    ];
+    const rows = [
+      header,
+      header.map(() => '---'),
+      [envs[0], envs[0], 'running', `<${LINK}>`, '0.001', 'a\\|b', '0.9877'],
+      [envs[1], envs[1], 'running', '—', '0.01235', '\\*bold\\* line', '—'],
+    ];
     expect(md).toBe(
-      [
-        '| run | env\\_id | status | param.lr | param.note | metric.acc |',
-        '| --- | --- | --- | --- | --- | --- |',
-        `| ${envs[0]} | ${envs[0]} | running | 0.001 | a\\|b | 0.9877 |`,
-        `| ${envs[1]} | ${envs[1]} | running | 0.01235 | \\*bold\\* line | — |`,
-        '',
-      ].join('\n')
+      rows.map((cells) => '| ' + cells.join(' | ') + ' |\n').join('')
     );
   });
 
