@@ -896,7 +896,7 @@ This function draws an `img`. It takes as input an `CxHxW` tensor `img` that con
 or a PIL image (e.g. `Image.open("photo.png")`).
 Most other Python image libraries (e.g. OpenCV, matplotlib) return arrays in `HxWxC` format.
 Passing arrays in that format will raise errors or lead to incorrect rendering.
-A PIL image is drawn scaled by its bit depth: 16-bit images (and mode `I`, clipped to [0, 65535]) map to [0, 255], and mode `F` follows the float rules.
+A PIL image is drawn as its pixel array would be.
 
 For example:
 
@@ -959,7 +959,7 @@ The following `opts` are supported:
 
 #### vis.images
 
-This function draws a list of `images`. It takes an input `B x C x H x W` tensor or a `list of images` (arrays or PIL images) all of the same size. It makes a grid of images of size (B / nrow, nrow). In a list holding a PIL image, each tile is drawn as `vis.image` would draw it alone.
+This function draws a list of `images`. It takes an input `B x C x H x W` tensor or a `list of images` (arrays or PIL images) all of the same size. It makes a grid of images of size (B / nrow, nrow).
 
 The following arguments and `opts` are supported:
 

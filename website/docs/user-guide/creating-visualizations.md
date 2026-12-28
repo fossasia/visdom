@@ -43,7 +43,7 @@ import numpy as np
 # Random RGB image
 vis.image(np.random.rand(3, 256, 256), opts=dict(title='Random'))
 
-# A PIL image can be passed as it is; 16-bit ones are scaled to 8 bits
+# A PIL image can be passed as it is
 from PIL import Image
 vis.image(Image.open('photo.jpg'), opts=dict(title='Photo'))
 ```
