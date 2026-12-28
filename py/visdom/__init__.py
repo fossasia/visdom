@@ -6294,7 +6294,7 @@ class Visdom(object):
 
         - `source`: source node index of each link (`N` array of ints)
         - `target`: target node index of each link (`N` array of ints)
-        - `value` : magnitude of each link (`N` array of finite, non-negative numbers)
+        - `value` : magnitude of each link (`N` array of finite, non-negative real numbers)
 
         `labels` is an optional list of node names. If omitted, nodes are
         referenced by their index alone.
@@ -6339,6 +6339,13 @@ class Visdom(object):
         assert (
             target == target.astype(int)
         ).all(), "sankey target indices must be integers"
+        if np.iscomplexobj(value) or (
+            value.dtype == object
+            and any(
+                isinstance(weight, (complex, np.complexfloating)) for weight in value
+            )
+        ):
+            raise AssertionError("sankey link values must be real numbers")
         if not (value >= 0).all():
             raise AssertionError("sankey link values must be non-negative")
         if np.any(value == np.inf):

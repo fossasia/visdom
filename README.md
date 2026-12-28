@@ -1559,7 +1559,7 @@ equal-length arrays:
 
 - `source`: source node index of each link (`N` array of ints)
 - `target`: target node index of each link (`N` array of ints)
-- `value` : magnitude of each link (`N` array of finite, non-negative numbers)
+- `value` : magnitude of each link (`N` array of finite, non-negative real numbers)
 
 `labels` is an optional list of node names. If omitted, nodes are referenced
 by their index alone.

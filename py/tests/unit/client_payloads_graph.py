@@ -218,6 +218,14 @@ def test_sankey_rejects_infinite_link_value(offline_client, dtype):
         offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
 
 
+@pytest.mark.parametrize("dtype", [np.complex128, object])
+def test_sankey_rejects_complex_link_values(offline_client, dtype):
+    values = np.array([1, np.complex128(2 + 3j)], dtype=dtype)
+
+    with pytest.raises(AssertionError, match="sankey link values must be real numbers"):
+        offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
+
+
 def test_sankey_sends_validated_weight_snapshot(capture_send):
     weights = np.array([1.0, 2.0])
     real_any = np.any
