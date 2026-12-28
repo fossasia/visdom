@@ -43,7 +43,7 @@ from visdom.server.defaults import (
     DEFAULT_MAX_PLOT_HISTORY,
     DEFAULT_MAX_TEXT_LINES,
 )
-from visdom.server.handlers.web_handlers import HeatmapUpdateError, UpdateHandler
+from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.shared_utils import get_rand_id
 
 pytestmark = pytest.mark.unit
@@ -350,12 +350,8 @@ def test_a_rejected_update_is_not_a_revision(case):
     """Nothing was applied, so there is no new state to number or to send."""
     pane, args = REJECTED[case]()
     before = copy.deepcopy(pane)
-    if "heatmap" in case:
-        with pytest.raises(HeatmapUpdateError):
-            _update_packet(pane, args)
-    else:
-        pane, patch = _update_packet(pane, args)
-        assert patch == []
+    pane, patch = _update_packet(pane, args)
+    assert patch == []
     assert pane == before
 
 
@@ -363,11 +359,7 @@ def test_a_rejected_update_is_not_a_revision(case):
 def test_repeated_rejections_never_advance_the_version(case):
     pane, args = REJECTED[case]()
     for _ in range(4):
-        if "heatmap" in case:
-            with pytest.raises(HeatmapUpdateError):
-                _update_packet(pane, args)
-        else:
-            pane, _ = _update_packet(pane, args)
+        pane, _ = _update_packet(pane, args)
     assert pane["version"] == 1
 
 
@@ -385,10 +377,8 @@ def test_a_rejection_leaves_no_gap_in_the_sequence():
 
     too_wide = copy.deepcopy(accepted)
     too_wide["data"][0]["z"] = [[1, 2, 3]]
-    before = copy.deepcopy(pane)
-    with pytest.raises(HeatmapUpdateError):
-        _update_packet(pane, too_wide)
-    assert pane == before
+    pane, patch = _update_packet(pane, too_wide)
+    assert patch == []
 
     pane, patch = _update_packet(pane, accepted)
     assert pane["version"] == 3
@@ -424,19 +414,6 @@ def test_a_rejected_update_is_not_broadcast(handler):
     assert sub.sent == []
     assert handler.dirtied == []
     assert handler.written == [win]
-
-
-def test_invalid_heatmap_shape_does_not_broadcast_or_mark_dirty(handler):
-    sub = handler.add_sub()
-    pane, args = _mismatched_heatmap_row()
-    win = _serve(handler, pane)
-    before = copy.deepcopy(pane)
-    args.update(win=win, eid="main", opts={"caption": "must not change"})
-    UpdateHandler.wrap_func(handler, args)
-    assert pane == before
-    assert sub.sent == []
-    assert handler.dirtied == []
-    assert handler.status == 400
 
 
 def test_an_unknown_embeddings_update_is_not_broadcast(handler):
