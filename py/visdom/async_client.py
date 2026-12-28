@@ -884,10 +884,13 @@ class _BridgedVisdom(Visdom):
         self._last_post_time = time.time()
         call = getattr(self._calls, "current", None)
         transport = self.transport
-        has_status = hasattr(transport, "_post_response")
+        use_status_path = (
+            isinstance(transport, _AsyncTransport)
+            and type(transport).post is _AsyncTransport.post
+        )
         coro = (
             transport._post_response(url, data)
-            if has_status
+            if use_status_path
             else transport.post(url, data)
         )
         future = asyncio.run_coroutine_threadsafe(coro, self._aloop)
@@ -898,10 +901,13 @@ class _BridgedVisdom(Visdom):
         finally:
             if call is not None:
                 call.detach()
-        if has_status:
+        if use_status_path:
             status, text = result
             self._last_post_status = status
             self._note_refusal(status, text)
+            on_refusal = transport.on_refusal
+            if on_refusal is not None and on_refusal != self._note_refusal:
+                on_refusal(status, text)
             return text
         return result
 

@@ -488,19 +488,28 @@ class TestAsyncVisdomConstruction(tornado.testing.AsyncTestCase):
         thread that ran the call, and logs each distinct refusal only once."""
 
         class _FakeResponse:
-            code = 403
-            body = b'{"success": false, "error": "readonly"}'
+            def __init__(self, code, body):
+                self.code = code
+                self.body = body
 
+        responses = iter(
+            [
+                _FakeResponse(200, b"ok"),
+                _FakeResponse(403, b'{"success": false, "error": "readonly"}'),
+            ]
+        )
         transport = _AsyncTransport("http://localhost", 8097)
 
         async def _fake_fetch(_request):
-            return _FakeResponse()
+            return next(responses)
 
         transport._fetch = _fake_fetch
         seen_on_worker = []
 
         client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
         try:
+            assert client.client._env_registered is True
+            assert client.client._last_post_status == 200
             orig_send = client.client._send
 
             def _capture_status(*args, **kwargs):
@@ -517,8 +526,6 @@ class TestAsyncVisdomConstruction(tornado.testing.AsyncTestCase):
             client.client._send = _capture_status
             loop_tid = threading.current_thread().ident
             with patch("visdom.logger.warning") as warn:
-                # Reset refusal dedup set so we verify this single call warns once.
-                client.client._refusals_seen.clear()
                 await client.text("hello", win="w1")
             assert len(seen_on_worker) == 1
             worker_tid, resp_status, post_status = seen_on_worker[0]
@@ -526,6 +533,46 @@ class TestAsyncVisdomConstruction(tornado.testing.AsyncTestCase):
             assert resp_status == 403
             assert post_status == 403
             assert warn.call_count == 1
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_transport_subclass_post_override_is_preserved(self):
+        """A custom ``_AsyncTransport`` subclass overriding ``post()`` keeps
+        running its override instead of being bypassed by ``_post_response``."""
+
+        class _CustomTransport(_AsyncTransport):
+            async def post(self, url, data=None):
+                return "custom-body"
+
+        transport = _CustomTransport("http://localhost", 8097)
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert await client.text("hello", win="w1") == "custom-body"
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_custom_on_refusal_callback_runs_on_status_path(self):
+        """An injected ``_AsyncTransport`` with a custom ``on_refusal``
+        callback still receives status and body on bridged POSTs."""
+
+        class _FakeResponse:
+            code = 403
+            body = b'{"success": false, "error": "readonly"}'
+
+        recorded = []
+        transport = _AsyncTransport("http://localhost", 8097)
+        transport.on_refusal = lambda code, body: recorded.append((code, body))
+
+        async def _fake_fetch(_request):
+            return _FakeResponse()
+
+        transport._fetch = _fake_fetch
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert recorded == [(403, '{"success": false, "error": "readonly"}')]
+            assert client.client._env_registered is False
         finally:
             await client.shutdown()
 
