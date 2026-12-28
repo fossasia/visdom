@@ -278,10 +278,13 @@ def _reason_phrase(text):
 
     A reason can name what the client sent: an env id, a window, a query.
     Depending on its version, Tornado sends other characters than ASCII as
-    UTF-8 or replaces the whole phrase with "Unknown". So a line break becomes
-    a space, and anything else outside printable ASCII is escaped.
+    UTF-8 or replaces the whole phrase with "Unknown". So whitespace with a line
+    break or a tab in it becomes one space, and anything else outside printable
+    ASCII is escaped.
     """
-    text = re.sub(r"\s*[\t\n\v\f\r]\s*", " ", text)
+    text = re.sub(
+        r"\s+", lambda run: " " if re.search(r"[\t\n\v\f\r]", run[0]) else run[0], text
+    )
     return re.sub(
         r"[^ -~]", lambda c: c[0].encode("unicode_escape").decode("ascii"), text
     )

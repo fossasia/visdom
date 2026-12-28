@@ -223,6 +223,7 @@ class TestRenderedPages(VisdomHTTPTestCase):
         for eid, shown in (
             ("missing_env", "missing_env"),
             ("two  spaces", "two  spaces"),
+            ("tab \t and  spaces", "tab and  spaces"),
             ("测试", r"\u6d4b\u8bd5"),
             ("🚀", r"\U0001f680"),
             ("éàü", r"\xe9\xe0\xfc"),
