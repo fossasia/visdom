@@ -727,6 +727,7 @@ def test_line_color_check_returns_hex_strings():
         "#0000ff",
     ]
 
+
 def test_line_color_check_accepts_integer_valued_floats():
     """Integer-valued floats are converted with np.uint8, like the marker colours."""
     assert _lineColorCheck(np.array([[255.0, 0.0, 0.0]]), 1) == ["#ff0000"]
@@ -734,6 +735,8 @@ def test_line_color_check_accepts_integer_valued_floats():
         "#0080ff",
         "#010203",
     ]
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "lc, K, message",

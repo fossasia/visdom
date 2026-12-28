@@ -1059,6 +1059,75 @@ def test_update_window_opts_routes_env(capture_send):
     assert sent["payload"]["eid"] == "e1"
 
 
+@pytest.mark.parametrize(
+    "opts,expected",
+    [
+        ({}, {}),
+        ({"legend": None}, {}),
+        ({"tight_layout": None}, {}),
+        ({"legend": None, "showlegend": False}, {"showlegend": False}),
+        ({"tight_layout": None, "marginleft": 5}, {"margin": {"l": 5}}),
+        ({"title": "Loss"}, {"title": {"text": "Loss"}}),
+        (
+            {"xlabel": "epoch"},
+            {
+                "xaxis": {"title": {"text": "epoch"}},
+                "scene": {"xaxis": {"title": {"text": "epoch"}}},
+            },
+        ),
+        ({"marginleft": 5}, {"margin": {"l": 5}}),
+        ({"showlegend": False}, {"showlegend": False}),
+        ({"legend": ["train", "val"]}, {"showlegend": True}),
+        (
+            {"tight_layout": True, "marginleft": 5},
+            {
+                "margin": {"l": 5, "r": 0, "t": 30, "b": 0},
+                "xaxis": {"automargin": True},
+                "yaxis": {"automargin": True},
+            },
+        ),
+        (
+            {"tight_layout": False},
+            {
+                "margin": {"l": 60, "r": 60, "t": 60, "b": 60},
+                "xaxis": {"automargin": False},
+                "yaxis": {"automargin": False},
+            },
+        ),
+        (
+            {"tight_layout": False, "xlabel": "epoch"},
+            {
+                "margin": {"l": 60, "r": 60, "t": 60, "b": 60},
+                "xaxis": {"title": {"text": "epoch"}, "automargin": False},
+                "yaxis": {"automargin": False},
+                "scene": {"xaxis": {"title": {"text": "epoch"}}},
+            },
+        ),
+        ({"layoutopts": {"plotly": {"xaxis": {}}}}, {"xaxis": {}}),
+        ({"layoutopts": {"plotly": {"xaxis": {"range": None}}}}, {}),
+        ({"xtickmin": 3}, {}),
+        (
+            {"layoutopts": {"plotly": {"showlegend": True, "margin": {"r": 7}}}},
+            {"showlegend": True, "margin": {"r": 7}},
+        ),
+    ],
+)
+def test_update_window_opts_only_sends_requested_layout(capture_send, opts, expected):
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"] == expected
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{}, {"automargin": True}, {"automargin": "left+right"}],
+)
+def test_tight_layout_keeps_explicit_plotly_axis_settings(capture_send, override):
+    opts = {"tight_layout": False, "layoutopts": {"plotly": {"xaxis": override}}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"]["xaxis"] == override
+    assert sent["payload"]["layout"]["yaxis"] == {"automargin": False}
+
+
 # ------------------------------------------------------------ embeddings ----
 
 FEATURES = np.array([[0.0, 1.0], [1.0, 0.0], [0.5, 0.5]])
@@ -1854,49 +1923,80 @@ def test_embeddings_reuses_groups_when_registering_events(offline_client, labels
     normalize.assert_called_once_with(labels)
 
 
-def updated_scene_axis(capture_send, axis, created, updated):
-    """The scene axis after a client update went through the server's merge."""
+def updated_axis(capture_send, dims, axis, created, updated):
+    """The axis after a client update went through the server's merge."""
     created = {axis + key: value for key, value in created.items()}
     updated = {axis + key: value for key, value in updated.items()}
-    points = np.arange(1.0, 7.0).reshape(2, 3)
+    points = np.arange(1.0, 1 + 2 * dims).reshape(2, dims)
     sent = capture_send(lambda v: v.scatter(points, opts=created))
     pane = window(json.loads(json.dumps(sent["payload"])))
     sent = capture_send(lambda v: v.update_window_opts("w1", updated))
-    args = json.loads(json.dumps(sent["payload"]))
-    update_window(pane, args)
-    assert UpdateHandler.window_args_are_noops(pane, args)
-    return pane["content"]["layout"]["scene"][axis + "axis"]
+    update_window(pane, json.loads(json.dumps(sent["payload"])))
+    layout = pane["content"]["layout"]
+    return (layout["scene"] if dims == 3 else layout)[axis + "axis"]
 
 
 LOG_LIMITS = {"type": "log", "tickmin": 1, "tickmax": 100}
+every_axis = pytest.mark.parametrize(
+    "dims, axis", [(2, "x"), (2, "y"), (3, "x"), (3, "y"), (3, "z")]
+)
+with_and_without_type = pytest.mark.parametrize("retyped", [{}, {"type": "log"}])
 
 
-@pytest.mark.parametrize("axis", ["x", "y", "z"])
-@pytest.mark.parametrize("retyped", [{}, {"type": "log"}])
-def test_new_limits_on_a_3d_log_axis_become_exponents(capture_send, axis, retyped):
+@every_axis
+@with_and_without_type
+def test_new_limits_on_a_log_axis_become_exponents(capture_send, dims, axis, retyped):
     updated = dict(retyped, tickmin=1, tickmax=1000, tickstep=1)
-    merged = updated_scene_axis(capture_send, axis, LOG_LIMITS, updated)
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated)
     assert merged["type"] == "log"
     assert merged["range"] == pytest.approx([0, 3])
-    assert merged["nticks"] == pytest.approx(3)
+    if dims == 3:
+        assert merged["nticks"] == pytest.approx(3)
 
 
-@pytest.mark.parametrize("axis", ["x", "y", "z"])
-@pytest.mark.parametrize("retyped", [{}, {"type": "log"}])
+@every_axis
+@with_and_without_type
 @pytest.mark.filterwarnings("ignore:.*tickmin and:UserWarning")
-def test_limits_a_3d_log_axis_cannot_show_reset_its_range(capture_send, axis, retyped):
+def test_limits_a_log_axis_cannot_show_reset_its_range(
+    capture_send, dims, axis, retyped
+):
     updated = dict(retyped, tickmin=0, tickmax=1000)
-    merged = updated_scene_axis(capture_send, axis, LOG_LIMITS, updated)
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated)
     assert merged["type"] == "log"
     assert "range" not in merged
 
 
-def test_an_update_without_limits_keeps_a_3d_log_range(capture_send):
-    merged = updated_scene_axis(capture_send, "z", LOG_LIMITS, {"label": "depth"})
+@every_axis
+def test_an_update_without_limits_keeps_a_log_range(capture_send, dims, axis):
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, {"label": "depth"})
     assert merged["range"] == [0, 2]
 
 
-def test_new_limits_on_a_3d_linear_axis_stay_as_given(capture_send):
+@every_axis
+def test_new_limits_on_a_linear_axis_stay_as_given(capture_send, dims, axis):
     limits = {"tickmin": 1, "tickmax": 100}
-    merged = updated_scene_axis(capture_send, "z", limits, dict(limits, tickmax=1000))
+    updated = dict(limits, tickmax=1000)
+    merged = updated_axis(capture_send, dims, axis, limits, updated)
     assert merged["range"] == [1, 1000]
+
+
+def test_a_content_update_fits_its_limits_to_the_3d_log_axis():
+    axis = {"type": "log", "range": [0, 2]}
+    data = [{"type": "scatter3d", "x": [1], "y": [1], "z": [1]}]
+    pane = window({"data": data, "layout": {"scene": {"zaxis": axis}}, "opts": {}})
+    args = {
+        "data": data,
+        "layout": {"scene": {"zaxis": {"range": [1, 1000]}}},
+        "opts": {"ztickmin": 1, "ztickmax": 1000},
+    }
+    update_window(pane, args)
+    merged = pane["content"]["layout"]["scene"]["zaxis"]
+    assert merged["range"] == pytest.approx([0, 3])
+    assert UpdateHandler.window_args_are_noops(pane, args)
+
+
+def test_a_scene_update_with_nothing_set_adds_no_scene():
+    data = [{"type": "scatter3d", "x": [1], "y": [1], "z": [1]}]
+    pane = window({"data": data, "layout": {}, "opts": {}})
+    update_window(pane, {"layout": {"scene": {"zaxis": {"range": None}}}})
+    assert "scene" not in pane["content"]["layout"]
