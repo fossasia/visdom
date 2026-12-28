@@ -89,6 +89,33 @@ class RestoreRunCase(VisdomHTTPTestCase):
 
 
 class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
+    def test_legacy_heatmap_updates_replay_with_labels_intact(self):
+        def trace(z, x, y):
+            return {"type": "heatmap", "z": z, "x": x, "y": y}
+
+        def call(endpoint, data, **extra):
+            return {
+                "endpoint": endpoint,
+                "msg": {"win": "w1", "eid": "orig", "data": [data], **extra},
+            }
+
+        calls = [
+            call("events", trace([[1, 2], [3, 4]], [0, 1], ["c", "d"]), layout={}),
+            call("update", trace([[9, 9]], [1, 0], ["bad"]), updateDir="appendRow"),
+            call("update", trace([[5, 6]], [0.0, 1.0], ["e"]), updateDir="appendRow"),
+        ]
+        rel_path = self.write_run("legacy_heatmap", calls)
+        resp = self.post_json("/restore_run", {"path": rel_path, "eid": "replayed"})
+        self.assertEqual(resp.code, 200, resp.body)
+        body = json.loads(resp.body)
+        self.assertEqual(body["replayed"], 2)
+        self.assertEqual(body["failed"], 1)
+        self.assertIn("labels must match", body["errors"][0])
+        restored = self.get_win_data("w1", eid="replayed")["content"]["data"][0]
+        self.assertEqual(
+            restored, trace([[1, 2], [3, 4], [5, 6]], [0, 1], ["c", "d", "e"])
+        )
+
     def test_a_create_and_an_append_replay_into_a_fresh_env(self):
         calls = [
             {

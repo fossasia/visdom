@@ -16,8 +16,11 @@ update. Every one of those branches is driven here over HTTP.
 """
 
 import unittest
+from unittest.mock import patch
 
+import numpy as np
 import pytest
+from visdom import Visdom
 
 from testutils.http import VisdomHTTPTestCase
 
@@ -54,12 +57,7 @@ class PlotUpdateTestCase(VisdomHTTPTestCase):
         )
 
     def update_heatmap(self, win, z, update_dir, x=None, y=None):
-        """Mirror the client: ``append`` is set for every directional update.
-
-        ``Visdom.heatmap`` derives it from ``updateDir`` (``__init__.py:3006``)
-        and it is load-bearing -- without it the opts loop at the end of the
-        heatmap branch overwrites the labels it just extended.
-        """
+        """Mirror the client: ``append`` is set for every directional update."""
         return self.update(
             win,
             [{"type": "heatmap", "z": z, "x": x, "y": y}],
@@ -140,6 +138,61 @@ class TestHeatmapReplace(PlotUpdateTestCase):
         trace = self.traces(win)[0]
         self.assertEqual(trace["x"], ["only"])
         self.assertEqual(trace["y"], ["one"])
+
+
+class TestHeatmapLegacyUpdates(PlotUpdateTestCase):
+    def test_directional_updates_keep_labels_without_append_flag(self):
+        for direction, z, x, y, expected_z, expected_x, expected_y in (
+            (
+                "appendRow",
+                [[5, 6]],
+                ["a", "b"],
+                ["e"],
+                [[1, 2], [3, 4], [5, 6]],
+                ["a", "b"],
+                ["c", "d", "e"],
+            ),
+            (
+                "prependRow",
+                [[5, 6]],
+                ["a", "b"],
+                ["e"],
+                [[5, 6], [1, 2], [3, 4]],
+                ["a", "b"],
+                ["e", "c", "d"],
+            ),
+            (
+                "appendColumn",
+                [[5], [6]],
+                ["e"],
+                ["c", "d"],
+                [[1, 2, 5], [3, 4, 6]],
+                ["a", "b", "e"],
+                ["c", "d"],
+            ),
+            (
+                "prependColumn",
+                [[5], [6]],
+                ["e"],
+                ["c", "d"],
+                [[5, 1, 2], [6, 3, 4]],
+                ["e", "a", "b"],
+                ["c", "d"],
+            ),
+        ):
+            with self.subTest(direction=direction):
+                win = self.create_heatmap()
+                resp = self.update(
+                    win,
+                    [{"type": "heatmap", "z": z, "x": x, "y": y}],
+                    updateDir=direction,
+                )
+                self.assertEqual(resp.code, 200)
+                trace = self.traces(win)[0]
+                self.assertEqual(
+                    (trace["z"], trace["x"], trace["y"]),
+                    (expected_z, expected_x, expected_y),
+                )
 
 
 class TestHeatmapMismatch(PlotUpdateTestCase):
@@ -286,9 +339,57 @@ class TestHeatmapMismatch(PlotUpdateTestCase):
         self.assertEqual(self.traces(win)[0]["z"], [[1, 2], [3, 4]])
         self.assertEqual(self.traces(win)[1]["z"], [[1, 2], [3, 4], [5, 6]])
 
+    def test_named_second_trace_rejects_conflicting_labels(self):
+        trace = {"type": "heatmap", "z": [[1, 2], [3, 4]], "y": ["c", "d"]}
+        win = self.create_window(
+            [
+                dict(trace, name="one", x=["b", "a"]),
+                dict(trace, name="two", x=["a", "b"]),
+            ]
+        )
+        before = self.get_win_data(win)
+        resp = self.update(
+            win,
+            [{"type": "heatmap", "z": [[5, 6]], "x": ["b", "a"], "y": ["e"]}],
+            name="two",
+            append=True,
+            updateDir="appendRow",
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
+
+    def test_client_rejection_returns_window_id_and_warns(self):
+        win = self.create_heatmap()
+        before = self.get_win_data(win)
+        with patch.object(Visdom, "_handle_post", return_value=True), patch.object(
+            Visdom, "_start_session_reaper"
+        ):
+            vis = Visdom(use_incoming_socket=False, raise_exceptions=True)
+
+        def post(url, data=None):
+            resp = self.fetch("/update", method="POST", body=data)
+            self.assertEqual(resp.code, 400)
+            self.assertEqual(
+                resp.body,
+                b"heatmap update rejected: labels must match the existing x axis",
+            )
+            return resp.body.decode()
+
+        vis._handle_post = post
+        with self.assertLogs("visdom", level="WARNING") as logs:
+            result = vis.heatmap(
+                np.array([[5, 6]]),
+                win=win,
+                update="appendRow",
+                opts={"columnnames": ["b", "a"], "rownames": ["e"]},
+            )
+        self.assertEqual(result, win)
+        self.assertIn("heatmap update rejected", logs.output[0])
+        self.assertEqual(self.get_win_data(win), before)
+
     def test_equivalent_integer_and_float_labels_match(self):
         for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
-            for stored, incoming in (([1.0, 2.0], [1, 2]), ([1, 2], [1.0, 2.0])):
+            for stored, incoming in (([0.0, 1.0], [0, 1]), ([0, 1], [0.0, 1.0])):
                 with self.subTest(direction=direction, stored=stored):
                     if direction.endswith("Row"):
                         win = self.create_heatmap(x=stored)
