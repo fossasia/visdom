@@ -9,7 +9,7 @@
 
 const { test, expect } = require('@playwright/test');
 
-function buildRefusalFrames(msg, savedLayouts) {
+function buildRefusalFrames(msg, savedLayouts, extra = {}) {
   const data = {
     cmd: msg.cmd,
     eid: msg.eid !== undefined ? msg.eid : null,
@@ -18,6 +18,12 @@ function buildRefusalFrames(msg, savedLayouts) {
   };
   if (msg.cmd === 'save') {
     data.prev_eid = msg.prev_eid !== undefined ? msg.prev_eid : null;
+    if (extra.envExists !== undefined) {
+      data.env_exists = extra.envExists;
+    }
+  }
+  if (msg.cmd === 'layout_item_update' && extra.item !== undefined) {
+    data.item = extra.item;
   }
   if (msg.cmd === 'table_edit' && msg.data && typeof msg.data === 'object') {
     if ('row' in msg.data) data.row = msg.data.row;
@@ -51,6 +57,7 @@ async function interceptStorageRefusal(
   {
     savedLayouts = null,
     getSavedLayouts = null,
+    getRefusalExtra = null,
     gate = null,
     onServerMessage = null,
   } = {}
@@ -83,7 +90,8 @@ async function interceptStorageRefusal(
           refused.push(msg);
           const frames = buildRefusalFrames(
             msg,
-            getSavedLayouts ? getSavedLayouts() : savedLayouts
+            getSavedLayouts ? getSavedLayouts() : savedLayouts,
+            getRefusalExtra ? getRefusalExtra(msg) : {}
           );
           if (gate) {
             gate.then(() => queued.push(...frames));
@@ -142,7 +150,8 @@ async function interceptStorageRefusal(
         refused.push(msg);
         const frames = buildRefusalFrames(
           msg,
-          getSavedLayouts ? getSavedLayouts() : savedLayouts
+          getSavedLayouts ? getSavedLayouts() : savedLayouts,
+          getRefusalExtra ? getRefusalExtra(msg) : {}
         );
         const deliver = () => frames.forEach((f) => ws.send(f));
         if (gate) gate.then(deliver);
@@ -661,6 +670,326 @@ test.describe('Storage refusal UI rollback', () => {
     ).toHaveCount(0);
     await expect(
       page.locator('.dropdown-menu li', { hasText: 'viewA' })
+    ).toHaveCount(1);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('preserves accepted resize and view on subsequent refused resize after view save', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-resize-seq-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'resize sequence test' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = false;
+    let savedItem = null;
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        getRefusalExtra: () => (savedItem ? { item: savedItem } : {}),
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    const initialBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+          eid + '_txt'
+        )
+      )
+      .not.toBeNull();
+    const initialItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+    const handle = gridItem.locator('.react-resizable-handle');
+
+    // Step 1: accepted resize (initial -> mid). Wait for persisted mid item.
+    const h1 = await handle.boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 120, h1.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(initialBox.width + 40);
+    const midBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate((key) => {
+          const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+          return parsed ? parsed.w : 0;
+        }, eid + '_txt')
+      )
+      .toBeGreaterThan(initialItem.w);
+    savedItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+    expect(savedItem).toBeTruthy();
+
+    // Step 2: save a view (supersedes queued entry) and resize again (refused).
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('midview');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+
+    refuseEnabled = true;
+    const h2 = await handle.boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 180, h2.y + 80, { steps: 5 });
+    await page.mouse.up();
+
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(page.locator('#viewDropdown')).toContainText('midview');
+    await expect
+      .poll(async () => {
+        const after = await gridItem.boundingBox();
+        return (
+          Math.abs(after.width - midBox.width) < 10 &&
+          Math.abs(after.height - midBox.height) < 10
+        );
+      })
+      .toBe(true);
+    expect(
+      Math.abs((await gridItem.boundingBox()).width - initialBox.width)
+    ).toBeGreaterThan(30);
+
+    // Reload confirms mid size persisted, not initial and not refused wide.
+    await page.goto('/env/' + eid);
+    await expect(gridItem).toBeVisible();
+    await expect
+      .poll(async () =>
+        Math.abs((await gridItem.boundingBox()).width - midBox.width)
+      )
+      .toBeLessThan(10);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('rolls back refused resize using server item after switching env and back', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-resize-envswitch-' + Date.now();
+    const otherEid = 'refusal-resize-other-' + Date.now();
+    for (const target of [eid, otherEid]) {
+      const res = await request.post('/events', {
+        data: {
+          eid: target,
+          win: 'txt',
+          data: [{ type: 'text', content: 'env switch ' + target }],
+        },
+      });
+      expect(res.ok()).toBeTruthy();
+    }
+
+    let refuseEnabled = false;
+    let savedItem = null;
+    let releaseRefusal;
+    const gate = new Promise((resolve) => {
+      releaseRefusal = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        gate,
+        getRefusalExtra: () => (savedItem ? { item: savedItem } : {}),
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    const initialBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+          eid + '_txt'
+        )
+      )
+      .not.toBeNull();
+    const initialItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+    const handle = gridItem.locator('.react-resizable-handle');
+
+    // Accepted resize to mid first.
+    const h1 = await handle.boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 120, h1.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(initialBox.width + 40);
+    const midBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate((key) => {
+          const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+          return parsed ? parsed.w : 0;
+        }, eid + '_txt')
+      )
+      .toBeGreaterThan(initialItem.w);
+    savedItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+
+    // Trigger refused resize (gated), then switch env via UI and back so
+    // pendingResizesRef retains the superseded entry on the same React mount.
+    // Set savedItem to initialItem (distinct from reloaded mid) BEFORE the drag
+    // so buildRefusalFrames captures it when intercepting the resize.
+    savedItem = initialItem;
+    refuseEnabled = true;
+    const h2 = await handle.boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 180, h2.y + 80, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(midBox.width + 60);
+
+    // Switch to otherEid via Next/Previous or env tree select.
+    const selectEnv = async (targetEid) => {
+      const clearBtn = page.locator('.navbar-form .rc-tree-select-clear');
+      if ((await clearBtn.count()) > 0) {
+        await clearBtn.first().click({ force: true });
+      }
+      await page
+        .locator('.navbar-form .rc-tree-select')
+        .first()
+        .click({ position: { x: 5, y: 10 }, force: true });
+      const tree = page.locator('.rc-tree-select-tree');
+      const switcher = tree.locator('.rc-tree-select-tree-switcher_close');
+      while ((await switcher.count()) > 0) {
+        await switcher.first().click({ force: true });
+      }
+      await tree
+        .getByText(targetEid, { exact: true })
+        .first()
+        .click({ force: true });
+      await page.keyboard.press('Escape');
+    };
+
+    await selectEnv(otherEid);
+    await expect(page.locator('.layout .window').first()).toContainText(
+      'env switch ' + otherEid
+    );
+    await selectEnv(eid);
+    await expect(page.locator('.layout .window').first()).toContainText(
+      'env switch ' + eid
+    );
+
+    // Deliver the distinct authoritative serverItem (initialItem) that differs
+    // from the currently rendered mid size (restored on env reload) so this
+    // test fails if superseded entries drop serverItem.
+    releaseRefusal();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect
+      .poll(async () => {
+        const after = await gridItem.boundingBox();
+        return (
+          Math.abs(after.width - initialBox.width) < 10 &&
+          Math.abs(after.height - initialBox.height) < 10
+        );
+      })
+      .toBe(true);
+    expect(
+      Math.abs((await gridItem.boundingBox()).width - midBox.width)
+    ).toBeGreaterThan(30);
+    await expect
+      .poll(() =>
+        page.evaluate((key) => {
+          const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+          return parsed ? parsed.w : -1;
+        }, eid + '_txt')
+      )
+      .toBe(initialItem.w);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('keeps an accepted forked env when a subsequent save to it is refused', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-fork-seq-' + Date.now();
+    const forkName = eid + '-fork';
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'forked content' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = false;
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'save',
+      {
+        getRefusalExtra: () => ({ envExists: true }),
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const pane = page.locator('.layout .window').first();
+    await expect(pane).toContainText('forked content');
+
+    // Step 1: accepted fork to forkName.
+    await page.locator('button[title="Manage Environments"]').click();
+    const envModal = page.locator('.env-manager');
+    const saveRow = envModal.locator('#env-save-name').locator('..');
+    await envModal.locator('#env-save-name').fill(forkName);
+    await saveRow.getByRole('button').click();
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText([forkName]);
+    await expect(
+      envModal.locator('#env-tags-target option', { hasText: forkName })
+    ).toHaveCount(1);
+    await expect
+      .poll(async () => {
+        const r = await request.post('/env_state', { data: { eid: forkName } });
+        return r.status();
+      })
+      .toBe(200);
+
+    // Step 2: subsequent save to that already-accepted fork is refused.
+    refuseEnabled = true;
+    await envModal.locator('#env-save-name').fill(forkName);
+    await saveRow.getByRole('button').click();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText([forkName]);
+    await expect(
+      envModal.locator('#env-tags-target option', { hasText: forkName })
     ).toHaveCount(1);
     expect(refused).toHaveLength(1);
   });

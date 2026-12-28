@@ -24,6 +24,7 @@ from visdom.server.handlers.socket_handlers import (
     VisSocketWrapper,
 )
 from visdom.server.workspace_manager import WorkspaceAuthError
+from visdom.utils.server_utils import LazyEnvData
 
 from testutils.http import VisdomHTTPTestCase
 from testutils.sockets import socket_double
@@ -923,3 +924,79 @@ def test_a_full_workspace_still_allows_table_deletes(
         assert content["rows"] == []
     else:
         assert content["headers"] == ["c2"]
+
+
+@pytest.mark.parametrize(
+    "eid,present,expected_exists",
+    [
+        ("new_fork", False, False),
+        ("main", True, True),
+        ("a/b", True, True),
+        ("", False, False),
+        (123, False, False),
+    ],
+)
+def test_a_full_workspace_refuses_save_and_reports_env_exists(
+    gated_app, inline_executor, eid, present, expected_exists
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {"jsons": {}, "reload": {}}
+    if present and eid != "main":
+        space.state["a_b"] = {"jsons": {}, "reload": {}}
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps({"cmd": "save", "eid": eid, "prev_eid": "main", "data": {}})
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "save",
+            "eid": eid,
+            "win": None,
+            "op": None,
+            "prev_eid": "main",
+            "env_exists": expected_exists,
+        }
+    ]
+
+
+def test_a_full_workspace_save_refusal_reports_cold_lazy_env_exists(
+    gated_app, inline_executor
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["cold_env"] = LazyEnvData(space.storage, "cold_env")
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    asyncio.run(
+        sub.on_message(
+            json.dumps(
+                {"cmd": "save", "eid": "cold_env", "prev_eid": "main", "data": {}}
+            )
+        )
+    )
+
+    msgs = [json.loads(m) for m in sub.messages]
+    assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
+        {
+            "cmd": "save",
+            "eid": "cold_env",
+            "win": None,
+            "op": None,
+            "prev_eid": "main",
+            "env_exists": True,
+        }
+    ]

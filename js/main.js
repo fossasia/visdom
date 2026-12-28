@@ -1454,19 +1454,27 @@ const App = () => {
     const activeSelection = latestRef.current.selection;
 
     if (cmd === 'save') {
+      const { env_exists: envExists } = data;
       const pending = pendingEnvSavesRef.current.get(eid);
       pendingEnvSavesRef.current.delete(eid);
+      if (envExists === true) {
+        refusedEnvSavesRef.current.delete(eid);
+        return;
+      }
+      const shouldRemove =
+        envExists === false
+          ? eid != null
+          : Boolean(pending && pending.addedEnv);
       const parentEid = (pending && pending.prevEid) || prevEid || null;
-      if (pending && pending.addedEnv) {
+      if (shouldRemove && eid != null) {
         refusedEnvSavesRef.current.set(eid, parentEid);
       }
       const currStoreMeta = latestRef.current.storeMeta;
       const currEnvList = currStoreMeta.envList;
-      const nextEnvList =
-        pending && pending.addedEnv
-          ? currEnvList.filter((name) => name !== eid)
-          : currEnvList;
-      if (pending && pending.addedEnv) {
+      const nextEnvList = shouldRemove
+        ? currEnvList.filter((name) => name !== eid)
+        : currEnvList;
+      if (shouldRemove) {
         const nextLayoutLists = new Map(currStoreMeta.layoutLists);
         nextLayoutLists.delete(eid);
         latestRef.current.storeMeta = {
@@ -1504,13 +1512,17 @@ const App = () => {
           : nextEnvList.includes('main')
             ? 'main'
             : nextEnvList[0];
-      if (
-        fallbackEid &&
-        fallbackEid !== eid &&
-        activeSelection.envIDs.length === 1 &&
-        activeSelection.envIDs[0] === eid
-      ) {
-        onEnvSelect([fallbackEid], { deferQuery: true });
+      if (shouldRemove && activeSelection.envIDs.includes(eid)) {
+        const remaining = activeSelection.envIDs.filter((name) => name !== eid);
+        const nextSelected =
+          remaining.length > 0
+            ? remaining
+            : fallbackEid && fallbackEid !== eid
+              ? [fallbackEid]
+              : [];
+        if (nextSelected.length > 0) {
+          onEnvSelect(nextSelected, { deferQuery: true });
+        }
       }
       return;
     }
@@ -1539,38 +1551,67 @@ const App = () => {
       const queue = pendingResizesRef.current.get(win);
       let matchingPending = null;
       if (queue) {
-        const matchIdx = queue.findIndex((entry) => entry.eid === eid);
+        let matchIdx = queue.findIndex(
+          (entry) => entry.eid === eid && !entry.superseded
+        );
+        if (matchIdx === -1) {
+          matchIdx = queue.findIndex((entry) => entry.eid === eid);
+        }
         if (matchIdx !== -1) {
           matchingPending = queue.splice(matchIdx, 1)[0];
           if (queue.length === 0) {
             pendingResizesRef.current.delete(win);
           }
-          if (matchingPending.superseded) {
-            return;
-          }
         }
       }
-      const source = matchingPending
-        ? matchingPending.item
-        : item && typeof item === 'object'
-          ? item
+      const serverItem = item && typeof item === 'object' ? item : null;
+      if (matchingPending && matchingPending.superseded && !serverItem) {
+        return;
+      }
+      const source = serverItem
+        ? serverItem
+        : matchingPending
+          ? matchingPending.item
           : null;
       if (
         source &&
         typeof source.w === 'number' &&
         typeof source.h === 'number'
       ) {
-        const storageKey = keyLS(win, activeSelection.envIDs[0]);
-        setStoreData((prev) => ({
-          ...prev,
-          layout: prev.layout.map((entry) => {
-            if (entry.i !== win) return entry;
-            const restored = { ...entry, w: source.w, h: source.h };
-            localStorage.setItem(storageKey, JSON.stringify(restored));
-            return restored;
-          }),
-        }));
-        if (matchingPending && matchingPending.layoutID) {
+        const storageKey = keyLS(
+          win,
+          eid != null ? eid : activeSelection.envIDs[0]
+        );
+        const shouldUpdateVisibleLayout =
+          activeSelection.layoutID === DEFAULT_LAYOUT ||
+          (matchingPending && !matchingPending.superseded);
+        if (shouldUpdateVisibleLayout) {
+          setStoreData((prev) => ({
+            ...prev,
+            layout: prev.layout.map((entry) => {
+              if (entry.i !== win) return entry;
+              const restored = { ...entry, w: source.w, h: source.h };
+              localStorage.setItem(storageKey, JSON.stringify(restored));
+              return restored;
+            }),
+          }));
+        } else {
+          const existing = safeJsonParse(
+            localStorage.getItem(storageKey),
+            null
+          );
+          if (existing && typeof existing === 'object') {
+            localStorage.setItem(
+              storageKey,
+              JSON.stringify({ ...existing, w: source.w, h: source.h })
+            );
+          }
+        }
+        if (
+          matchingPending &&
+          !matchingPending.superseded &&
+          matchingPending.layoutID
+        ) {
           const envLayouts = latestRef.current.storeMeta.layoutLists.get(eid);
           const nextLayoutID =
             matchingPending.layoutID === DEFAULT_LAYOUT ||

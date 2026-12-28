@@ -195,6 +195,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             }
             if cmd == "save":
                 refused_data["prev_eid"] = msg.get("prev_eid")
+                raw_eid = msg.get("eid")
+                escaped_eid = escape_eid(raw_eid) if isinstance(raw_eid, str) else None
+                refused_data["env_exists"] = bool(
+                    escaped_eid and escaped_eid in self.state
+                )
             elif cmd == "table_edit":
                 payload = msg.get("data")
                 if isinstance(payload, dict):
