@@ -1187,6 +1187,11 @@ def _compute_calibration_curve(
     the ``pos_label`` rules are the same as
     ``sklearn.calibration.calibration_curve``.
     """
+    # Check before _squeeze_vector drops masks via np.asarray.
+    for name, values in (("y_true", y_true), ("y_prob", y_prob)):
+        if np.ma.is_masked(values):
+            raise ValueError(f"{name} must not contain masked values")
+
     y_true = _label_vector(y_true)
     y_prob = _squeeze_vector(y_prob)
     if y_prob.dtype == object and y_prob.ndim == 1:
@@ -5078,6 +5083,7 @@ class Visdom(object):
         are skipped, and `n_bins` can be up to 1,000,000. The title shows the
         expected calibration error (ECE).
 
+        Masked entries in either NumPy input raise `ValueError`.
         `y_true` and `y_prob` are 1-D, or `(n, 1)` columns. Labels are numbers
         or strings. `pos_label` is the positive class (default 1, as in
         `roc_curve`). `None` infers it as sklearn does, for {0, 1} or {-1, 1}
