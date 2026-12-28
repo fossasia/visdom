@@ -990,7 +990,7 @@ class UpdateHandler(BaseHandler):
             )
             return
 
-        if p["type"] == "embeddings" and args.get("data"):
+        if p["type"] == "embeddings" and args.get("data") is not None:
             diff_packet = UpdateHandler.update_embeddings_packet(
                 p, args, handler.max_old_content
             )
