@@ -273,6 +273,8 @@ test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
     trace('shortX', replace(slope, last, 999), steps.slice(0, 8)),
     trace('tooShort', curve),
     trace('noisy', noisy),
+    // the difference between these two is too large for a number
+    trace('huge', [1e308, -1e308, ...slope.slice(2)]),
   ];
   const response = await request.post('/events', {
     data: { eid, win: 'loss', layout: {}, data },
@@ -293,7 +295,8 @@ test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
           points.map(({ y }) => (y === undefined ? null : +y.toFixed(6))),
         ])
     );
-  const { noisy: smoothed, ...unchanged } = Object.fromEntries(drawn);
+  const { noisy: smoothed, huge, ...unchanged } = Object.fromEntries(drawn);
+  expect(huge).not.toContain(null);
   // smoothing a straight line gives the same line back
   expect(unchanged).toEqual({
     middle: replace(slope, [5], null),

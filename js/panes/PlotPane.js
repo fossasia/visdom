@@ -68,9 +68,11 @@ const fillGaps = (y, drawn) => {
   for (let k = 1; k < drawn.length; k++) {
     const from = drawn[k - 1];
     const to = drawn[k];
-    const start = Number(y[from]);
-    const step = (y[to] - start) / (to - from);
-    for (let i = from; i < to; i++) filled.push(start + step * (i - from));
+    filled.push(Number(y[from]));
+    for (let i = from + 1; i < to; i++) {
+      const part = (i - from) / (to - from);
+      filled.push(y[from] * (1 - part) + y[to] * part);
+    }
   }
   filled.push(Number(y[drawn[drawn.length - 1]]));
   return filled;
