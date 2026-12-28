@@ -30,8 +30,9 @@ import pytest
 
 from visdom.server.defaults import MAX_SOCKET_WAIT
 from visdom.server.handlers.socket_handlers import SocketWrapper, VisSocketWrapper
+from visdom.utils.server_utils import broadcast_tags, notify
 
-from testutils import socket_double
+from testutils import open_sub, socket_double
 from testutils.http import VisdomHTTPTestCase
 
 pytestmark = pytest.mark.integration
@@ -204,6 +205,144 @@ class TestPollingProtocolErrors(PollingTestCase):
         self._assert_failure(self.poll("/socket_wrap", sid, "query"), "closed")
 
 
+class TestPollingRequestValidation(PollingTestCase):
+    """Malformed or badly typed polling payloads answer 400, not 500."""
+
+    ROUTES = ("/socket_wrap", "/vis_socket_wrap")
+
+    def _post_raw(self, route, body):
+        return self.fetch(
+            route,
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def test_malformed_json_body_returns_400(self):
+        for route in self.ROUTES:
+            for raw in (
+                b"",
+                b"   ",
+                b"\xc2\xa0",
+                "\u200b",
+                b"\x0b{}",
+                b"{bad json",
+                b"\xff\xfe",
+                "[" * 100000,
+            ):
+                with self.subTest(route=route, raw=raw[:20]):
+                    resp = self._post_raw(route, raw)
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn("request body must be valid JSON", resp.reason)
+        self.assertEqual(self._app.sources, {})
+
+    def test_non_object_json_body_returns_400(self):
+        for route in self.ROUTES:
+            for raw in (b"[1, 2]", b'"hello"', b"123", b"null", b"true"):
+                with self.subTest(route=route, raw=raw):
+                    resp = self._post_raw(route, raw)
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn("request body must be an object", resp.reason)
+        self.assertEqual(self._app.sources, {})
+
+    def test_non_string_sid_returns_400(self):
+        for route in self.ROUTES:
+            for bad_sid in (["bad"], {"nested": 1}, 123, True):
+                with self.subTest(route=route, sid=bad_sid):
+                    resp = self.post_json(
+                        route, {"sid": bad_sid, "message_type": "query"}
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn("invalid field: 'sid'", resp.reason)
+        self.assertEqual(self._app.sources, {})
+
+    def test_non_string_send_message_returns_400(self):
+        sids = {
+            "/socket_wrap": self.sub_sid(),
+            "/vis_socket_wrap": self.source_sid(),
+        }
+        for route, sid in sids.items():
+            for bad_msg in (None, 123, ["x"], {"cmd": "echo"}, True):
+                with self.subTest(route=route, message=bad_msg):
+                    resp = self.post_json(
+                        route,
+                        {"sid": sid, "message_type": "send", "message": bad_msg},
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn(
+                        "'message' must be a JSON-encoded string", resp.reason
+                    )
+
+    def test_send_without_sid_does_not_mint_source_and_validates_message(self):
+        for bad_msg in (None, 123, "{bad json", "[1, 2]"):
+            with self.subTest(message=bad_msg):
+                resp = self.post_json(
+                    "/vis_socket_wrap",
+                    {"sid": None, "message_type": "send", "message": bad_msg},
+                )
+                self.assertEqual(resp.code, 400)
+
+        missing_msg = self.post_json(
+            "/vis_socket_wrap", {"sid": None, "message_type": "send"}
+        )
+        self.assertEqual(missing_msg.code, 200)
+        self.assertEqual(json.loads(missing_msg.body)["reason"], "closed")
+        self.assertEqual(self._app.sources, {})
+
+    def test_malformed_or_non_object_send_message_returns_400(self):
+        sids = {
+            "/socket_wrap": self.sub_sid(),
+            "/vis_socket_wrap": self.source_sid(),
+        }
+        self.query(sids["/vis_socket_wrap"], route="/vis_socket_wrap")
+        bad_payloads = (
+            ("", "'message' must be valid JSON"),
+            ("   ", "'message' must be valid JSON"),
+            ("\x0b{}", "'message' must be valid JSON"),
+            ("{bad json", "'message' must be valid JSON"),
+            ("[1, 2]", "'message' must be an object"),
+            ('"hello"', "'message' must be an object"),
+            ("123", "'message' must be an object"),
+            ("null", "'message' must be an object"),
+            ("true", "'message' must be an object"),
+        )
+        for route, sid in sids.items():
+            for bad_msg, expected_reason in bad_payloads:
+                with self.subTest(route=route, message=bad_msg):
+                    resp = self.post_json(
+                        route,
+                        {"sid": sid, "message_type": "send", "message": bad_msg},
+                    )
+                    self.assertEqual(resp.code, 400)
+                    self.assertIn(expected_reason, resp.reason)
+
+        # Rejected sends must leave the polling connection usable afterwards.
+        ok = self.send(
+            sids["/vis_socket_wrap"],
+            {"cmd": "echo", "data": "still-alive"},
+            "/vis_socket_wrap",
+        )
+        self.assertTrue(json.loads(ok.body)["success"])
+        self.assertEqual(
+            self.query(sids["/vis_socket_wrap"], route="/vis_socket_wrap"),
+            [{"cmd": "echo", "data": "still-alive"}],
+        )
+
+    def test_non_string_message_type_returns_invalid_not_500(self):
+        sids = {
+            "/socket_wrap": self.sub_sid(),
+            "/vis_socket_wrap": self.source_sid(),
+        }
+        for route, sid in sids.items():
+            for bad_type in (123, ["query"], {"type": "query"}):
+                with self.subTest(route=route, message_type=bad_type):
+                    resp = self.post_json(route, {"sid": sid, "message_type": bad_type})
+                    self.assertEqual(resp.code, 200)
+                    body = json.loads(resp.body)
+                    self.assertFalse(body["success"])
+                    self.assertEqual(body["reason"], "invalid")
+
+
 # -- Commands over the polling transport -------------------------------------
 
 
@@ -257,6 +396,19 @@ class TestPollingCommandParity(PollingTestCase):
 
         self.assertTrue(json.loads(resp.body)["success"])
         self.assertTrue(self._app.storage.env_exists("copy"))
+
+    def test_save_with_a_layout_that_is_not_an_object_is_refused(self):
+        self.create_text_window(eid="expt", content="polled")
+        sid = self.sub_sid()
+        self.query(sid)  # drain the handshake
+
+        self.send(
+            sid, {"cmd": "save", "eid": "copy", "prev_eid": "expt", "data": "wide"}
+        )
+
+        self.assertNotIn("copy", self._app.state)
+        notes = [m for m in self.query(sid) if m.get("command") == "notification"]
+        self.assertEqual([n["data"]["type"] for n in notes], ["error"])
 
     def test_delete_env_removes_the_environment(self):
         self.create_text_window(eid="expt", content="polled")
@@ -339,6 +491,44 @@ class TestPollingCommandParity(PollingTestCase):
         self.assertEqual(len(self.query(first)), 1)
         self.assertEqual(len(self.query(second)), 1)
 
+    def test_viewer_closing_during_write_does_not_abort_the_post(self):
+        first, second, other = self.sub_sid(), self.sub_sid(), self.sub_sid()
+        slow = self._app.subs[first]
+        self._app.subs[second].eid = ["main", "other"]
+        self._app.subs[other].eid = "main-copy"
+        self.query(second)
+        self.query(other)
+
+        # Model a queue limit closing the socket synchronously on enqueue.
+        with mock.patch.object(
+            slow, "write_message", side_effect=lambda msg: slow.close()
+        ):
+            win = self.create_text_window(win="loss", content="latest")
+
+        self.assertEqual(win, "loss")
+        self.assertNotIn(first, self._app.subs)
+        self.assertEqual([m["content"] for m in self.query(second)], ["latest"])
+        self.assertEqual(self.query(other), [])
+
+    def test_source_closing_during_write_does_not_interrupt_forwarding(self):
+        win = self.create_text_window()
+        first, second = self.source_sid(), self.source_sid()
+        sid = self.sub_sid()
+        self.query(second, route="/vis_socket_wrap")
+        slow = self._app.sources[first]
+
+        with mock.patch.object(
+            slow, "write_message", side_effect=lambda msg: slow.close()
+        ):
+            resp = self.send(sid, {"cmd": "close", "eid": "main", "data": win})
+
+        self.assertTrue(json.loads(resp.body)["success"])
+        self.assertNotIn(first, self._app.sources)
+        events = self.query(second, route="/vis_socket_wrap")
+        self.assertEqual(
+            [(e["event_type"], e["target"]) for e in events], [("close", win)]
+        )
+
     def test_an_env_update_reaches_every_polling_subscriber_identically(self):
         """``broadcast_envs`` encodes once and hands the same string to each.
 
@@ -387,6 +577,26 @@ class TestPollingUnderReadonly(PollingTestCase):
 
         self.assertTrue(json.loads(resp.body)["success"])
         self.assertIn("expt", self._app.state)
+
+
+@pytest.mark.parametrize("command", ["tags_update", "notification"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_closing_during_a_write_preserves_other_recipients(app, command, explicit):
+    slow, active, other = open_sub(app), open_sub(app), open_sub(app)
+    active.get_messages()
+    other.get_messages()
+    targets = (s for s in app.subs.values() if s is not other) if explicit else None
+    with mock.patch.object(slow, "write_message", side_effect=lambda msg: slow.close()):
+        if command == "tags_update":
+            broadcast_tags(app, "main", {"run": "1"}, target_subs=targets)
+        else:
+            notify(app, "saved", target_subs=targets)
+
+    assert slow.sid not in app.subs
+    assert [json.loads(m)["command"] for m in active.get_messages()] == [command]
+    assert [json.loads(m)["command"] for m in other.get_messages()] == (
+        [] if explicit else [command]
+    )
 
 
 # -- The idle reaper ---------------------------------------------------------
