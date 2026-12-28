@@ -25,6 +25,9 @@ import sys
 
 import numpy as np
 
+# The colormap a heatmap is created with when ``opts.colormap`` is not given.
+DEFAULT_HEATMAP_COLORMAP = "Viridis"
+
 _seen_warnings = set()
 _seen_warnings_lock = threading.Lock()
 
