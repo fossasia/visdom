@@ -1493,11 +1493,16 @@ def _normalize_title_strings(layout):
     list of dicts such as layout['annotations'] -- so handing it a trace makes
     one call per plotted coordinate, and a list of numbers can hold no title to
     find. Normalize whatever a caller merges into a trace, not the trace.
+
+    ``meta`` and ``customdata`` contain arbitrary user data, so their keys are
+    not Plotly attributes and must not be normalized.
     """
     if isinstance(layout, dict):
         fixed = {}
         for key, value in layout.items():
-            if key == "title" and isinstance(value, str):
+            if key in ("meta", "customdata"):
+                fixed[key] = value
+            elif key == "title" and isinstance(value, str):
                 fixed[key] = {"text": value}
             else:
                 fixed[key] = _normalize_title_strings(value)
@@ -2887,7 +2892,9 @@ class Visdom(object):
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
         parsed = self._parse_json_reply(response, dict)
-        if parsed is None or "error" in parsed:
+        # A missing environment returns an error string, but a window named
+        # "error" is a pane object in a successful environment snapshot.
+        if parsed is None or isinstance(parsed.get("error"), str):
             return None
         return parsed
 
@@ -5385,15 +5392,32 @@ class Visdom(object):
             }
         ]
 
-        annotations = []
-        max_val = float(cm.max()) if cm.size > 0 else 1.0
-        threshold = max_val / 2.0
+        layout = _opts2layout(opts)
+        layout["xaxis"] = layout.get("xaxis", {})
+        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
+        layout["xaxis"]["side"] = "bottom"
+        # Plotly reads numeric strings such as "3" as numbers, so class ids
+        # would land on a linear axis with uneven cells. A range given for the
+        # x axis is in label values, though, and a category axis would read it
+        # as positions, so there the type is left to Plotly. The y axis needs
+        # no such care: being reversed, it is always drawn in full.
+        # ``layoutopts`` replaces a whole axis, so the type option is read again.
+        if opts.get("xtype") is not None:
+            layout["xaxis"].setdefault("type", opts["xtype"])
+        elif layout["xaxis"].get("range") is None:
+            layout["xaxis"].setdefault("type", "category")
+        layout["yaxis"] = layout.get("yaxis", {})
+        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
+        layout["yaxis"]["autorange"] = "reversed"
+        layout["yaxis"].setdefault("type", opts.get("ytype") or "category")
+
         raw_total = float(raw_cm.sum(dtype=float))
         raw_is_integer = np.issubdtype(raw_cm.dtype, np.integer)
 
+        cell_text = []
         for i in range(cm.shape[0]):
+            row_text = []
             for j in range(cm.shape[1]):
-                cell_val = cm[i, j]
                 parts = []
                 if show_counts:
                     raw_val = raw_cm[i, j]
@@ -5403,32 +5427,17 @@ class Visdom(object):
                         parts.append("{:.3g}".format(float(raw_val)))
                 if show_percent:
                     if normalize is not None:
-                        parts.append("{:.1%}".format(cell_val))
+                        parts.append("{:.1%}".format(cm[i, j]))
                     else:
                         pct = float(raw_cm[i, j]) / raw_total if raw_total > 0 else 0
                         parts.append("{:.1%}".format(pct))
-                text = "<br>".join(parts) if parts else ""
-
-                font_color = "white" if cell_val > threshold else "black"
-
-                annotations.append(
-                    {
-                        "x": str_labels[j],
-                        "y": str_labels[i],
-                        "text": text,
-                        "showarrow": False,
-                        "font": {"color": font_color},
-                    }
-                )
-
-        layout = _opts2layout(opts)
-        layout["annotations"] = annotations
-        layout["xaxis"] = layout.get("xaxis", {})
-        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
-        layout["xaxis"]["side"] = "bottom"
-        layout["yaxis"] = layout.get("yaxis", {})
-        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
-        layout["yaxis"]["autorange"] = "reversed"
+                row_text.append("<br>".join(parts))
+            cell_text.append(row_text)
+        # Drawn by the heatmap itself, so each label stays on its cell in any
+        # category order, in a color that reads on it.
+        data[0]["text"] = cell_text
+        data[0]["texttemplate"] = "%{text}"
+        data[0]["hoverinfo"] = "x+y+z"
 
         data_to_send = {
             "data": data,
@@ -6006,7 +6015,7 @@ class Visdom(object):
         third array called `values`, which is used to display a numerical
         value when hovering over a sector. If provided, the `values` array
         must be the same length as `labels` and `parents`, and every entry
-        must be a finite, non-negative number -- omit `values` entirely if
+        must be a finite, non-negative real number. Omit `values` entirely if
         some sectors don't have a known value, rather than passing NaN.
 
 
@@ -6078,6 +6087,20 @@ class Visdom(object):
 
         if values is not None:
             try:
+                # Inspect mixed sequences without coercing their elements.
+                raw_values = (
+                    values
+                    if isinstance(values, np.ndarray)
+                    else np.asarray(values, dtype=object)
+                )
+                if np.iscomplexobj(raw_values) or (
+                    raw_values.dtype == object
+                    and any(
+                        isinstance(value, (complex, np.complexfloating))
+                        for value in raw_values.flat
+                    )
+                ):
+                    raise AssertionError("values must be real numbers")
                 values = np.array(values, dtype=np.float64, copy=True)
             except (TypeError, ValueError):
                 raise AssertionError("values must be numeric")
@@ -6110,15 +6133,21 @@ class Visdom(object):
     def pie(self, X, win=None, env=None, opts=None):
         """
         This function draws a pie chart based on the `N` tensor `X`.
+        Unmasked slice values must be finite and non-negative.
+        Masked entries are sent as JSON null values, regardless of the values they mask.
 
         The following `opts` are supported:
 
         - `opts.legend`: `list` containing legend names, one per slice
         """
 
-        X = np.atleast_1d(np.squeeze(X))
+        X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
-        assert np.all(np.greater_equal(X, 0)), "X cannot contain negative values"
+        unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if not np.all(np.greater_equal(unmasked, 0)):
+            raise AssertionError("X cannot contain negative values")
+        if np.any(unmasked == np.inf):
+            raise AssertionError("X must contain finite values")
 
         opts = {} if opts is None else opts
         _title2str(opts)
