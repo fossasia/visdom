@@ -7,6 +7,8 @@
  *
  */
 
+import './PlotPane.css';
+
 import React, {
   useCallback,
   useContext,
@@ -42,6 +44,12 @@ const smoothingCopy = (trace) => {
   }
   return copy;
 };
+
+// A 2D mesh is drawn with lines too, but it is a shape, not a series to smooth.
+const isLinePlot = (trace) =>
+  trace['type'] == 'scatter' &&
+  trace['mode'] == 'lines' &&
+  trace['meta'] !== 'mesh';
 
 const AXIS_ATTR = { x: 'xaxis', y: 'yaxis' };
 
@@ -143,6 +151,26 @@ const mergeAxisZoom = (
     : oldAxis;
 };
 
+function disposePlot(plotElement) {
+  // Purge removes the canvases. Keep their contexts so rapid closes can
+  // release the WebGL slots without waiting for garbage collection.
+  const contexts = Array.from(
+    plotElement.querySelectorAll('canvas'),
+    (canvas) => {
+      // An unused canvas accepts a 2D context. Avoid allocating a WebGL slot
+      // during cleanup, which could evict another pane's context.
+      if (canvas.getContext('2d')) return null;
+      return canvas.getContext('webgl2') || canvas.getContext('webgl');
+    }
+  );
+  Plotly.purge(plotElement);
+  for (const context of contexts) {
+    if (context && !context.isContextLost()) {
+      context.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+  }
+}
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -161,6 +189,15 @@ var PlotPane = (props) => {
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
   const redrawn = useRef(Promise.resolve(true));
+  const pendingOperations = useRef(new Set());
+  const plotGeneration = useRef(0);
+
+  const trackOperation = (operation) => {
+    const pending = pendingOperations.current;
+    pending.add(operation);
+    const done = () => pending.delete(operation);
+    operation.then(done, done);
+  };
 
   const content = isHistory
     ? props.content[Math.min(actualSelected, props.content.length - 1)]
@@ -176,6 +213,7 @@ var PlotPane = (props) => {
 
   const annotations = useAnnotations({
     plotlyRef,
+    trackOperation,
     content,
     envID: props.envID,
     paneID: props.id,
@@ -311,21 +349,32 @@ var PlotPane = (props) => {
   useEffect(() => {
     const plotElement = plotlyRef.current;
     if (!plotElement) return;
+    const generation = ++plotGeneration.current;
 
     const resizeObserver = new ResizeObserver(() => {
       redrawn.current.then((redrawSucceeded) => {
         if (
+          generation === plotGeneration.current &&
+          plotlyRef.current === plotElement &&
           redrawSucceeded &&
           plotElement._fullLayout &&
           isDisplayed(plotElement)
         ) {
-          Plotly.Plots.resize(plotElement);
+          trackOperation(Plotly.Plots.resize(plotElement));
         }
       });
     });
 
     resizeObserver.observe(plotElement);
-    return () => resizeObserver.disconnect();
+    return () => {
+      resizeObserver.disconnect();
+      // Redraws, resizes and annotation edits can finish out of order.
+      // Use the captured element since React clears the ref on unmount.
+      Promise.allSettled([...pendingOperations.current]).then(() => {
+        // A replayed mount effect must keep its live plot intact.
+        if (generation === plotGeneration.current) disposePlot(plotElement);
+      });
+    };
   }, []);
   useEffect(() => {
     if (previousContent && content) {
@@ -427,6 +476,19 @@ var PlotPane = (props) => {
     };
   }, [props.envID, props.id, actualSelected, content]);
 
+  useEffect(() => {
+    const plotElement = plotlyRef.current;
+    if (!plotElement || !smoothWidgetActive) return;
+
+    // The legend only toggles the original line, redraw its smoothed copy too
+    const handleRestyle = ([changes]) => {
+      if ('visible' in changes) newPlot();
+    };
+
+    plotElement.on('plotly_restyle', handleRestyle);
+    return () => plotElement.removeListener('plotly_restyle', handleRestyle);
+  });
+
   // rendering
   // ---------
 
@@ -437,40 +499,38 @@ var PlotPane = (props) => {
     // add smoothed line plots for existing line plots
     var smooth_data = [];
     if (smoothWidgetActive) {
-      smooth_data = data
-        .filter((d) => d['type'] == 'scatter' && d['mode'] == 'lines')
-        .map((d) => {
-          var smooth_d = smoothingCopy(d);
-          var windowSize = 2 * smoothvalue + 1;
+      smooth_data = data.filter(isLinePlot).map((d) => {
+        var smooth_d = smoothingCopy(d);
+        var windowSize = 2 * smoothvalue + 1;
 
-          // remove legend of smoothed plot
-          smooth_d.showlegend = false;
+        // remove legend of smoothed plot
+        smooth_d.showlegend = false;
 
-          // turn off smoothing for smoothvalue of 3 or too small arrays
-          if (windowSize < 5 || !smooth_d.x || smooth_d.x.length <= 5) {
-            d.opacity = 1.0;
-
-            return smooth_d;
-          }
-
-          // savitzky golay requires the window size to be ≥ 5
-          windowSize = Math.max(windowSize, 5);
-
-          // window size needs to be odd
-          if (smooth_d.x.length % 2 == 0)
-            windowSize = Math.min(windowSize, smooth_d.x.length - 1);
-          else windowSize = Math.min(windowSize, smooth_d.x.length);
-          smooth_d.y = sgg(smooth_d.y, smooth_d.x, {
-            windowSize: windowSize,
-          });
-
-          // adapt color & transparency
-          d.opacity = 0.35;
-          smooth_d.opacity = 1.0;
-          if (smooth_d.marker?.line) smooth_d.marker.line.color = 0;
+        // turn off smoothing for smoothvalue of 3 or too small arrays
+        if (windowSize < 5 || !smooth_d.x || smooth_d.x.length <= 5) {
+          d.opacity = 1.0;
 
           return smooth_d;
+        }
+
+        // savitzky golay requires the window size to be ≥ 5
+        windowSize = Math.max(windowSize, 5);
+
+        // window size needs to be odd
+        if (smooth_d.x.length % 2 == 0)
+          windowSize = Math.min(windowSize, smooth_d.x.length - 1);
+        else windowSize = Math.min(windowSize, smooth_d.x.length);
+        smooth_d.y = sgg(smooth_d.y, smooth_d.x, {
+          windowSize: windowSize,
         });
+
+        // adapt color & transparency
+        d.opacity = 0.35;
+        smooth_d.opacity = 1.0;
+        if (smooth_d.marker?.line) smooth_d.marker.line.color = 0;
+
+        return smooth_d;
+      });
 
       // pad data in case we have some smoothed lines
       // (lets plotly use the same colors if no colors are given by the user)
@@ -480,11 +540,9 @@ var PlotPane = (props) => {
         for (let i = 0; i < num_to_fill; i++) data.push({});
       }
     } else
-      content.data
-        .filter((data) => data['type'] == 'scatter' && data['mode'] == 'lines')
-        .map((d) => {
-          d.opacity = 1.0;
-        });
+      content.data.filter(isLinePlot).map((d) => {
+        d.opacity = 1.0;
+      });
 
     // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
@@ -533,15 +591,12 @@ var PlotPane = (props) => {
         return false;
       }
     );
+    trackOperation(redrawn.current);
   };
 
   // check if data can be smoothed
   var contains_line_plots =
-    content &&
-    content.data &&
-    content.data.some((data) => {
-      return data['type'] == 'scatter' && data['mode'] == 'lines';
-    });
+    content && content.data && content.data.some(isLinePlot);
 
   var smooth_widget_button = '';
   var smooth_widget = '';

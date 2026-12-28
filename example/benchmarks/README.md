@@ -20,6 +20,7 @@ them. A number produced here can be re-run on any two commits.
 | `payload_build.py` | What does the Python client spend building one payload? |
 | `encode.py` | What do `NanSafeEncoder` and `stringify` cost over `json.dumps`? |
 | `experiment_scan.py` | What does a search over every environment on disk cost? |
+| `server_memory.py` | How does server RSS change as traces, visited dashboards, or polling queues grow? |
 | `env_snapshot.py` | What does the copy an environment save starts from cost? |
 | `media_encode.py` | What does sending an image cost, and what does the PNG level trade? |
 
@@ -134,3 +135,39 @@ the one lever over it. Noise would make that table unreadable -- an
 incompressible image takes the same time and the same bytes at every level --
 so the fixture is a smooth, correlated-channel picture, like a photograph or a
 rendered plot.
+
+## Live server memory
+
+On macOS or Linux, run the three independent workloads with:
+
+```sh
+python example/benchmarks/server_memory.py
+```
+
+Each workload starts a fresh loopback-only server from the checkout on an
+OS-assigned port with temporary storage. The benchmark uses the HTTP and
+polling endpoints directly, so it needs no browser or downloaded frontend
+assets.
+
+- `trace` appends batches to one live line without viewers. Check
+  `retained_points` alongside RSS as you vary `--updates` or `--batch-size`.
+- `dashboards` seeds saved environments, restarts the server, then visits each
+  dashboard and drains its messages before moving on. Vary `--dashboards` and
+  `--points-per-trace`. Try `--env-idle-seconds 10 --settle-seconds 25` to measure
+  the existing idle eviction setting against the default, which disables it.
+- `polling` replaces points in a fixed-size trace while one viewer stops
+  polling. It measures RSS before draining and verifies the backlog afterward.
+  Keep this run short enough for the server's stale-viewer timeout. A reaped
+  viewer fails the benchmark instead of reporting an empty backlog.
+
+Pass one workload name as the positional argument to run it alone. JSON output
+includes settings, RSS before and after the requests, RSS after the optional
+settle period, the highest observed RSS, and p50/p95 HTTP latency in
+milliseconds. Dashboard latency covers the environment-load request. Polling
+drains and final verification reads are excluded from latency. The final reads
+for the trace and polling workloads happen after the last RSS sample.
+
+RSS measures the server process, including its allocator and runtime.
+`sampled_peak_rss_kib` can miss spikes between samples. Use the same workload
+settings and sample interval when comparing commits, and repeat runs before
+drawing conclusions from small changes.
