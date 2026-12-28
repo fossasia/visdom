@@ -1448,6 +1448,75 @@ def test_rolling_limit_trims_multicategory_samples_within_rows():
     assert jsonpatch.apply_patch(before, ops) == pane
 
 
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("general_path", [False, True])
+@pytest.mark.parametrize("limit", [None, 3])
+def test_multicategory_append_keeps_levels_and_per_point_values(
+    axis, general_path, limit
+):
+    other_axis = "y" if axis == "x" else "x"
+    trace = plot_data(x=[10, 11, 12], y=[10, 11, 12])
+    trace[axis] = [["A", "A", "B"], ["a", "b", "c"]]
+    trace["text"] = ["first", "second", "third"]
+    trace["error_" + other_axis] = {"type": "data", "array": [1, 2, 3]}
+    pane = window(window_args(data=[trace], opts={"max_points": limit}))
+    before = copy.deepcopy(pane)
+    incoming = plot_data(x=[13, 14], y=[13, 14])
+    incoming[axis] = [["B", "C"], ["d", "e"]]
+    incoming["text"] = ["fourth", "fifth"]
+    incoming["error_" + other_axis] = {"array": [4, 5]}
+    args = dict(append_args(), data=[incoming])
+    if general_path:
+        args["opts"] = {"title": "new title"}
+    assert UpdateHandler.appendable(pane, args) is (not general_path)
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    actual = pane["content"]["data"][0]
+    expected = [["A", "A", "B", "B", "C"], ["a", "b", "c", "d", "e"]]
+    expected_values = [10, 11, 12, 13, 14]
+    expected_text = ["first", "second", "third", "fourth", "fifth"]
+    expected_errors = [1, 2, 3, 4, 5]
+    if limit:
+        expected = [row[-limit:] for row in expected]
+        expected_values = expected_values[-limit:]
+        expected_text = expected_text[-limit:]
+        expected_errors = expected_errors[-limit:]
+    assert actual[axis] == expected
+    assert actual[other_axis] == expected_values
+    assert actual["text"] == expected_text
+    assert actual["error_" + other_axis]["array"] == expected_errors
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize(
+    "bad_axis",
+    [
+        ["single", "level"],
+        [["one"], ["two"], ["three"]],
+        [["one"], ["two", "extra"]],
+        [["one", "extra"], ["two", "extra"]],
+    ],
+)
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("general_path", [False, True])
+def test_multicategory_append_rejects_invalid_shape_before_mutating_traces(
+    bad_axis, axis, general_path
+):
+    trace = plot_data(x=[1], y=[1])
+    trace[axis] = [["A"], ["a"]]
+    pane = window(window_args(data=[copy.deepcopy(trace), copy.deepcopy(trace)]))
+    before = copy.deepcopy(pane)
+    valid = plot_data(x=[2], y=[2])
+    valid[axis] = [["B"], ["b"]]
+    invalid = plot_data(x=[3], y=[3])
+    invalid[axis] = bad_axis
+    args = dict(append_args(), data=[valid, invalid])
+    if general_path:
+        args["opts"] = {"title": "new title"}
+    with pytest.raises(HTTPError, match="multicategory"):
+        UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane == before
+
+
 def test_rolling_limit_trims_every_per_point_attribute():
     trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
     trace.update(
