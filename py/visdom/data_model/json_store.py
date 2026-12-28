@@ -674,36 +674,43 @@ class JSONStore(DataStore):
         escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
         self._atomic_write(layout_path, escaped)
 
+    @staticmethod
+    def _free_corrupt_path(layout_path):
+        """Return the first unused ``layouts.json.corrupt*`` name next to it."""
+        aside = layout_path + ".corrupt"
+        index = 1
+        while os.path.exists(aside):
+            aside = f"{layout_path}.corrupt.{index}"
+            index += 1
+        return aside
+
     def load_layouts(self):
         """Read the saved-views layout string; return ``""`` if none is stored.
 
-        A path that is not a regular file, or whose bytes cannot be decoded, is
-        treated like missing saved views so the server still starts. An
-        undecodable file is moved aside to ``layouts.json.corrupt`` first, so
-        the next save cannot overwrite the views it still holds.
+        A path that is not a regular file (missing, a directory, or a special
+        file such as a FIFO) means there are no saved views to read. Bytes that
+        cannot be decoded are moved aside to a free ``layouts.json.corrupt*``
+        name first, so the next save cannot overwrite the views they hold; if
+        that move fails, the error is raised rather than hiding the file.
         """
         if self.env_path is None:
             return ""
         layout_path = self._layout_path()
+        if not os.path.isfile(layout_path):
+            if os.path.exists(layout_path):
+                logging.warning(
+                    f"Saved layouts path {layout_path} is not a regular file; ignoring it"
+                )
+            return ""
         try:
             with open(layout_path, "r") as fn:
                 return fn.read()
-        except FileNotFoundError:
-            return ""
-        except IsADirectoryError:
-            logging.warning(
-                f"Saved layouts path {layout_path} is a directory; ignoring it"
-            )
-            return ""
         except UnicodeDecodeError as e:
-            aside = layout_path + ".corrupt"
+            aside = self._free_corrupt_path(layout_path)
             logging.warning(
                 f"Could not decode saved layouts in {layout_path}; moving it to {aside}: {e}"
             )
-            try:
-                os.replace(layout_path, aside)
-            except OSError as move_error:
-                logging.warning(f"Could not move {layout_path} aside: {move_error}")
+            os.replace(layout_path, aside)
             return ""
 
     def _undo_paths(self, eid):

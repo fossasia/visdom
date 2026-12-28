@@ -307,7 +307,28 @@ def test_load_layouts_directory_is_ignored(store, env_path, caplog):
     os.mkdir(os.path.join(env_path, "view", "layouts.json"))
     with caplog.at_level("WARNING", logger="visdom"):
         assert store.load_layouts() == ""
-    assert "is a directory" in caplog.text
+    assert "is not a regular file" in caplog.text
+
+
+def test_load_layouts_keeps_every_corrupt_file(store, env_path, caplog, monkeypatch):
+    """A second bad file must not overwrite the first corruption backup."""
+
+    def utf8_open(path, mode="r"):
+        return open(path, mode, encoding="utf-8")
+
+    monkeypatch.setattr(json_store_module, "open", utf8_open, raising=False)
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    with open(layout_path, "wb") as fn:
+        fn.write(b"\xff first")
+    assert store.load_layouts() == ""
+    with open(layout_path, "wb") as fn:
+        fn.write(b"\xff second")
+    assert store.load_layouts() == ""
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == b"\xff first"
+    with open(layout_path + ".corrupt.1", "rb") as fn:
+        assert fn.read() == b"\xff second"
 
 
 def test_load_layouts_missing_is_silent(store, caplog):
