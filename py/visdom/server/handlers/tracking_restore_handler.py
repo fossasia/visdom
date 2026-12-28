@@ -44,6 +44,7 @@ from visdom.utils.server_utils import (
     check_readonly_message,
     ensure_env_loaded,
     escape_eid,
+    hold_envs,
     register_window,
     run_on_storage_executor,
     save_env_off_loop,
@@ -110,15 +111,14 @@ class _CaptureHandler:
         self.written.clear()
 
 
-async def _replay_calls_paced(calls, send, delay=None, *, delete_watch):
+async def _replay_calls_paced(calls, send, delay=None, *, check_target):
     """Replay calls with async delays so the Tornado loop stays responsive."""
     delay = validate_delay(delay)
     errors = []
     replayed = 0
     last_index = len(calls) - 1
     for index, call in enumerate(calls):
-        if delete_watch.deleted:
-            raise _RunTargetDeletedError("target environment was deleted during replay")
+        check_target()
         error = _replay_one(call, send)
         if error is None:
             replayed += 1
@@ -142,8 +142,8 @@ class _RunWorkspaceMismatchError(RunRestoreError):
     """Raised when a run belongs to a different workspace."""
 
 
-class _RunTargetDeletedError(RunRestoreError):
-    """Raised when the target environment is deleted during a replay."""
+class _RunTargetChangedError(RunRestoreError):
+    """Raised when the target environment is deleted or replaced during replay."""
 
 
 def _check_run_workspace_ownership(
@@ -387,23 +387,42 @@ class RestoreRunHandler(BaseHandler):
         try:
             # A paced replay yields to other requests. Keep the watch even
             # after a delete completes so subsequent calls cannot resurrect it.
-            with watch_env_deletes(self, eid) as delete_watch:
+            with watch_env_deletes(self, eid) as delete_watch, hold_envs(self, [eid]):
+                target = self.state.get(eid)
+
+                def check_target():
+                    if delete_watch.deleted:
+                        raise _RunTargetChangedError(
+                            "target environment was deleted during replay"
+                        )
+                    if self.state.get(eid) is not target:
+                        raise _RunTargetChangedError(
+                            "target environment was replaced during replay"
+                        )
+
+                def dispatch(msg, endpoint):
+                    nonlocal target
+                    try:
+                        return self._dispatch_call(capture, msg, endpoint, eid)
+                    finally:
+                        # A replay can create its own target synchronously.
+                        # Only that dispatch may establish a previously absent target.
+                        if target is None:
+                            target = self.state.get(eid)
+
                 await ensure_env_loaded(self, eid)
                 capture = _CaptureHandler(self)
                 summary = await _replay_calls_paced(
                     calls,
-                    lambda msg, endpoint: self._dispatch_call(
-                        capture, msg, endpoint, eid
-                    ),
+                    dispatch,
                     delay=delay,
-                    delete_watch=delete_watch,
+                    check_target=check_target,
                 )
-                await save_env_off_loop(self, eid)
-                if delete_watch.deleted:
-                    raise _RunTargetDeletedError(
-                        "target environment was deleted during replay"
-                    )
-        except _RunTargetDeletedError as e:
+                check_target()
+                if target is not None:
+                    await save_env_off_loop(self, eid)
+                    check_target()
+        except _RunTargetChangedError as e:
             self.set_status(409)
             self.write_json({"error": str(e), "eid": eid})
             return
