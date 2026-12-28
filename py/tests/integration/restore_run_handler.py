@@ -293,7 +293,20 @@ class TestRestoreRunDelay(RestoreRunCase):
     async def test_old_replay_does_not_write_into_recreated_target(self):
         await self._check_delete_during_replay(recreate=True)
 
-    async def _check_delete_during_replay(self, recreate):
+    @gen_test
+    async def test_old_replay_does_not_write_into_forked_target(self):
+        await self._check_delete_during_replay(recreate=False, fork=True)
+
+    async def _post_async(self, path, body):
+        return await self.http_client.fetch(
+            self.get_url(path),
+            method="POST",
+            body=json.dumps(body),
+            headers={"Content-Type": "application/json"},
+            raise_error=False,
+        )
+
+    async def _check_delete_during_replay(self, recreate, fork=False):
         rel_path = self.write_run("run_deleted", self._calls(3))
         paused = asyncio.Event()
         resume = asyncio.Event()
@@ -302,14 +315,12 @@ class TestRestoreRunDelay(RestoreRunCase):
             paused.set()
             await resume.wait()
 
-        async def post(path, body):
-            return await self.http_client.fetch(
-                self.get_url(path),
-                method="POST",
-                body=json.dumps(body),
-                headers={"Content-Type": "application/json"},
-                raise_error=False,
+        post = self._post_async
+        if fork:
+            created = await post(
+                "/events", content_args("text", "new", win="new", eid="source")
             )
+            self.assertEqual(created.code, 200)
 
         with patch.object(tracking_restore_handler, "asyncio") as pacing:
             pacing.sleep.side_effect = pause_between_calls
@@ -319,9 +330,15 @@ class TestRestoreRunDelay(RestoreRunCase):
             try:
                 await paused.wait()
                 self.assertIn("w0", self.panes("removed"))
-                deletion = await post("/delete_env", {"eid": "removed"})
-                self.assertEqual(deletion.code, 200)
-                self.assertNotIn("removed", self._app.state)
+                if fork:
+                    replacement = await post(
+                        "/fork_env", {"prev_eid": "source", "eid": "removed"}
+                    )
+                    self.assertEqual(replacement.code, 200)
+                else:
+                    deletion = await post("/delete_env", {"eid": "removed"})
+                    self.assertEqual(deletion.code, 200)
+                    self.assertNotIn("removed", self._app.state)
                 if recreate:
                     creation = await post(
                         "/events", content_args("text", "new", win="new", eid="removed")
@@ -334,9 +351,13 @@ class TestRestoreRunDelay(RestoreRunCase):
                 response = await replay
 
         self.assertEqual(response.code, 409, response.body)
-        self.assertIn("deleted during replay", json.loads(response.body)["error"])
+        expected_reason = "replaced" if fork else "deleted"
+        self.assertIn(
+            expected_reason + " during replay", json.loads(response.body)["error"]
+        )
         self.assertNotIn("removed", self._app.server_state.env_delete_watches)
-        if recreate:
+        self.assertNotIn("removed", self._app.server_state.held_envs)
+        if recreate or fork:
             self.assertEqual(set(self.panes("removed")), {"new"})
             self.assertEqual(
                 set(self._app.storage.load_env("removed")["jsons"]), {"new"}
@@ -344,6 +365,80 @@ class TestRestoreRunDelay(RestoreRunCase):
         else:
             self.assertNotIn("removed", self._app.state)
             self.assertNotIn("removed", self._app.storage.list_envs())
+
+    @gen_test
+    async def test_delete_while_target_is_loading(self):
+        await self._check_delete_at_io_boundary("ensure_env_loaded")
+
+    @gen_test
+    async def test_delete_while_target_is_saving(self):
+        await self._check_delete_at_io_boundary("save_env_off_loop")
+
+    @gen_test
+    async def test_replace_while_target_is_loading(self):
+        await self._check_delete_at_io_boundary("ensure_env_loaded", fork=True)
+
+    @gen_test
+    async def test_replace_while_target_is_saving(self):
+        await self._check_delete_at_io_boundary("save_env_off_loop", fork=True)
+
+    async def _check_delete_at_io_boundary(self, boundary, fork=False):
+        post = self._post_async
+        created = await post(
+            "/events", content_args("text", "existing", win="existing", eid="removed")
+        )
+        self.assertEqual(created.code, 200)
+        if fork:
+            created = await post(
+                "/events", content_args("text", "new", win="new", eid="source")
+            )
+            self.assertEqual(created.code, 200)
+        rel_path = self.write_run("run_boundary", self._calls(2))
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        original = getattr(tracking_restore_handler, boundary)
+
+        async def pause_io(handler, eid):
+            pending = original(handler, eid)
+            paused.set()
+            await resume.wait()
+            return await pending
+
+        with patch.object(tracking_restore_handler, boundary, side_effect=pause_io):
+            replay = asyncio.ensure_future(
+                post("/restore_run", {"path": rel_path, "eid": "removed"})
+            )
+            try:
+                await paused.wait()
+                if boundary == "ensure_env_loaded":
+                    self.assertEqual(set(self.panes("removed")), {"existing"})
+                else:
+                    self.assertIn("w1", self.panes("removed"))
+                if fork:
+                    replacement = await post(
+                        "/fork_env", {"prev_eid": "source", "eid": "removed"}
+                    )
+                    self.assertEqual(replacement.code, 200)
+                else:
+                    deletion = await post("/delete_env", {"eid": "removed"})
+                    self.assertEqual(deletion.code, 200)
+            finally:
+                resume.set()
+                response = await replay
+
+        self.assertEqual(response.code, 409, response.body)
+        reason = "replaced" if fork else "deleted"
+        self.assertIn(reason + " during replay", json.loads(response.body)["error"])
+        if fork:
+            self.assertEqual(set(self.panes("removed")), {"new"})
+            self.assertEqual(
+                set(self._app.storage.load_env("removed")["jsons"]), {"new"}
+            )
+        else:
+            self.assertNotIn("removed", self._app.state)
+            self.assertNotIn("removed", self._app.storage.list_envs())
+        self.assertNotIn("removed", self._app.server_state.env_delete_watches)
+        self.assertNotIn("removed", self._app.server_state.held_envs)
 
     def test_no_delay_replays_immediately(self):
         rel_path = self.write_run("run_fast", self._calls(3))
