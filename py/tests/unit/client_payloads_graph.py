@@ -757,8 +757,11 @@ def test_parallel_coordinates_clamps_range_padding_on_extreme_floats(capture_sen
 
 
 def test_parallel_coordinates_skips_range_scan_when_explicit_range_given(capture_send):
-    """Explicit opts.ranges on an all-NaN column must not trigger All-NaN warnings."""
-    with warnings.catch_warnings(record=True) as caught:
+    """Explicit opts.ranges on a column skips _finite_range and avoids All-NaN warnings."""
+    with (
+        warnings.catch_warnings(record=True) as caught,
+        patch("visdom._finite_range", wraps=visdom._finite_range) as finite_range,
+    ):
         warnings.simplefilter("always")
         sent = capture_send(
             lambda v: v.parallel_coordinates(
@@ -767,6 +770,8 @@ def test_parallel_coordinates_skips_range_scan_when_explicit_range_given(capture
             )
         )
     assert not caught
+    assert finite_range.call_count == 1
+    assert np.array_equal(finite_range.call_args.args[0], np.array([1.0, 2.0]))
     assert trace(sent)["dimensions"][0]["range"] == [0.0, 1.0]
 
 

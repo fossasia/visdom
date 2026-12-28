@@ -6755,23 +6755,12 @@ class Visdom(object):
                 col_range = _finite_range(col)
                 if col_range is not None:
                     col_min, col_max = col_range
-                    span = col_max - col_min
-                    if span > 0:
-                        if math.isfinite(span):
-                            pad = span * 0.05
-                            lo, hi = col_min - pad, col_max + pad
-                            dim["range"] = [
-                                lo if math.isfinite(lo) else col_min,
-                                hi if math.isfinite(hi) else col_max,
-                            ]
-                        else:
-                            dim["range"] = [col_min, col_max]
-                    else:
-                        lo, hi = col_min - 0.5, col_max + 0.5
-                        dim["range"] = [
-                            lo if math.isfinite(lo) else col_min,
-                            hi if math.isfinite(hi) else col_max,
-                        ]
+                    pad = (col_max - col_min) * 0.05 if col_max > col_min else 0.5
+                    lo, hi = col_min - pad, col_max + pad
+                    dim["range"] = [
+                        lo if math.isfinite(lo) else col_min,
+                        hi if math.isfinite(hi) else col_max,
+                    ]
             if i in opt_constraints:
                 dim["constraintrange"] = opt_constraints[i]
             if i in opt_tickvals:
