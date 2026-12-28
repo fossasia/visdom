@@ -711,6 +711,29 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
+        # A directional heatmap update grows one axis and keeps the other
+        # unchanged. If the client supplied labels for the unchanged axis,
+        # they must match its existing order; otherwise positional insertion
+        # would silently associate values with the wrong labels. Check before
+        # updating window options so a rejected request cannot alter the pane.
+        direction = args.get("updateDir")
+        if (
+            direction in ("appendRow", "prependRow", "appendColumn", "prependColumn")
+            and new_data
+            and not args.get("delete")
+            and new_data[0].get("type") == "heatmap"
+        ):
+            targets = UpdateHandler.resolve_trace_idxs(pdata, args.get("name"))
+            if len(targets) == 1 and pdata[targets[0]]["type"] == "heatmap":
+                axis = "x" if direction.endswith("Row") else "y"
+                labels = new_data[0].get(axis)
+                if labels is not None and labels != pdata[targets[0]].get(axis):
+                    raise tornado.web.HTTPError(
+                        400,
+                        reason="heatmap update labels must match the existing {} axis".format(
+                            axis
+                        ),
+                    )
         p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
