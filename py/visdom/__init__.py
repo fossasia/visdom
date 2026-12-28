@@ -6217,27 +6217,29 @@ class Visdom(object):
             Y = np.asarray(Y)
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
+            with np.errstate(invalid="ignore"):
+                indices = Y.astype(int)
+            assert np.all(indices == Y), "Y must hold whole vertex indices"
+            assert np.all(
+                (indices >= 0) & (indices < len(X))
+            ), "Y indexes a missing vertex"
 
         if is3d:
             trace = {
                 "x": X[:, 0].tolist(),
                 "y": X[:, 1].tolist(),
                 "z": X[:, 2].tolist(),
-                "i": Y[:, 0].tolist() if ispoly else None,
-                "j": Y[:, 1].tolist() if ispoly else None,
-                "k": Y[:, 2].tolist() if ispoly else None,
+                "i": indices[:, 0].tolist() if ispoly else None,
+                "j": indices[:, 1].tolist() if ispoly else None,
+                "k": indices[:, 2].tolist() if ispoly else None,
                 "color": opts.get("color"),
                 "type": "mesh3d",
             }
         elif ispoly:
             # Plotly has no 2D mesh trace, so each row of Y is drawn as an edge.
-            with np.errstate(invalid="ignore"):
-                edges = Y.astype(int)
-            assert np.all(edges == Y), "Y must hold whole vertex indices"
-            assert np.all((edges >= 0) & (edges < len(X))), "Y indexes a missing vertex"
             points = X.tolist()
             x, y = [], []
-            for a, b in edges.tolist():
+            for a, b in indices.tolist():
                 x += [points[a][0], points[b][0], None]
                 y += [points[a][1], points[b][1], None]
             trace = {"x": x, "y": y, "type": "scatter", "mode": "lines"}
