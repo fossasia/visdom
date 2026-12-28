@@ -247,6 +247,32 @@ class ScalarHistoryStore:
                     break
         return results
 
+    def read_page_step(self, eid, win_id, offset, limit, *, step=0):
+        """Read one page, or return None after advancing a cold index.
+
+        Resubmit between steps so a deep first read after a restart does
+        not monopolize the storage worker. No file or lock stays open.
+        """
+        with self._lock:
+            path = self._window_path(eid, win_id)
+            if not os.path.exists(path):
+                return []
+            index = self._index(path)
+            with open(path, "rb") as handle:
+                index.check(handle)
+            start, _ = index.start(offset)
+            # If competing readers evicted the hints between steps, finish
+            # in one pass instead of retrying the same prefix forever.
+            if offset - start <= index.stride or start < step * index.stride:
+                return self.read(eid, win_id, offset=offset, limit=limit)
+            # Read through the next checkpoint. A very old page may have
+            # fallen out of the bounded index. Rebuild from the beginning.
+            if index.positions and offset < index.positions[0][0]:
+                index.positions.clear()
+            if next(self._iter_records(path, start + index.stride), None) is None:
+                return []
+            return None
+
     def count(self, eid, win_id, trace_name=None):
         """Return the number of archived points matching ``(eid, win_id, trace_name)``."""
         target_trace = None if trace_name is None else str(trace_name)
