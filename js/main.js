@@ -892,6 +892,38 @@ const App = () => {
     }
   };
 
+  const layoutMapsEqual = (a, b) => {
+    if (!a || !b || a.size !== b.size) return false;
+    for (const [paneID, aVals] of a) {
+      if (!b.has(paneID)) return false;
+      const bVals = b.get(paneID);
+      if (!Array.isArray(aVals) || !Array.isArray(bVals)) {
+        if (aVals !== bVals) return false;
+      } else if (
+        aVals.length !== bVals.length ||
+        aVals.some((val, i) => val !== bVals[i])
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const applyPendingLayouts = (baseLayoutLists, pending) => {
+    const nextLayoutLists = new Map(baseLayoutLists);
+    for (const [envName, pendingForEnv] of pending) {
+      const envLayouts = new Map(nextLayoutLists.get(envName));
+      for (const [layoutName, layoutMap] of pendingForEnv) {
+        envLayouts.set(layoutName, layoutMap);
+      }
+      if (!envLayouts.has(DEFAULT_LAYOUT)) {
+        envLayouts.set(DEFAULT_LAYOUT, new Map());
+      }
+      nextLayoutLists.set(envName, envLayouts);
+    }
+    return nextLayoutLists;
+  };
+
   const parseLayoutsFromServer = (layoutJSON) => {
     // Handles syncing layout state from the server
     if (layoutJSON.length == 0) {
@@ -926,8 +958,14 @@ const App = () => {
     const pendingSnapshot = new Map();
     for (const [envName, pendingForEnv] of pendingSaves) {
       const incomingForEnv = layoutLists.get(envName);
-      for (const layoutName of Array.from(pendingForEnv.keys())) {
-        if (incomingForEnv && incomingForEnv.has(layoutName)) {
+      for (const [layoutName, pendingMap] of Array.from(
+        pendingForEnv.entries()
+      )) {
+        if (
+          incomingForEnv &&
+          incomingForEnv.has(layoutName) &&
+          layoutMapsEqual(incomingForEnv.get(layoutName), pendingMap)
+        ) {
           pendingForEnv.delete(layoutName);
         }
       }
@@ -938,19 +976,7 @@ const App = () => {
       }
     }
     setStoreMeta((prev) => {
-      const nextLayoutLists = new Map(layoutLists);
-      for (const [envName, pendingForEnv] of pendingSnapshot) {
-        const envLayouts = new Map(nextLayoutLists.get(envName));
-        for (const [layoutName, layoutMap] of pendingForEnv) {
-          if (!envLayouts.has(layoutName)) {
-            envLayouts.set(layoutName, layoutMap);
-          }
-        }
-        if (!envLayouts.has(DEFAULT_LAYOUT)) {
-          envLayouts.set(DEFAULT_LAYOUT, new Map());
-        }
-        nextLayoutLists.set(envName, envLayouts);
-      }
+      const nextLayoutLists = applyPendingLayouts(layoutLists, pendingSnapshot);
       prev.envList.forEach((env) => {
         if (!nextLayoutLists.has(env)) {
           nextLayoutLists.set(env, new Map([[DEFAULT_LAYOUT, new Map()]]));
@@ -988,19 +1014,29 @@ const App = () => {
       layoutMap.set(sorted[idx].i, [idx, currLayout.h, currLayout.w]);
     }
     const env = selection.envIDs[0];
-    let layoutLists = storeMeta.layoutLists;
-    layoutLists.get(env).set(layoutName, layoutMap);
-    if (sendLayoutsSave(layoutLists)) {
-      let pendingForEnv = pendingLayoutSaves.current.get(env);
-      if (!pendingForEnv) {
-        pendingForEnv = new Map();
-        pendingLayoutSaves.current.set(env, pendingForEnv);
-      }
-      pendingForEnv.set(layoutName, layoutMap);
+    const nextLayoutLists = applyPendingLayouts(
+      storeMeta.layoutLists,
+      pendingLayoutSaves.current
+    );
+    const nextEnvLayouts = new Map(nextLayoutLists.get(env));
+    nextEnvLayouts.set(layoutName, layoutMap);
+    nextLayoutLists.set(env, nextEnvLayouts);
+    if (!sendLayoutsSave(nextLayoutLists)) {
+      showToast(
+        'Unable to save view because the server connection is unavailable.',
+        'error'
+      );
+      return;
     }
+    let pendingForEnv = pendingLayoutSaves.current.get(env);
+    if (!pendingForEnv) {
+      pendingForEnv = new Map();
+      pendingLayoutSaves.current.set(env, pendingForEnv);
+    }
+    pendingForEnv.set(layoutName, layoutMap);
     setStoreMeta((prev) => ({
       ...prev,
-      layoutLists: layoutLists,
+      layoutLists: nextLayoutLists,
     }));
     setSelection((prev) => ({
       ...prev,
@@ -1031,6 +1067,12 @@ const App = () => {
   // -------
   // effects
   // -------
+
+  useEffect(() => {
+    if (!connected) {
+      pendingLayoutSaves.current.clear();
+    }
+  }, [connected]);
 
   useEffect(() => {
     if (recoveredInvalidStateAtStartup) {
@@ -1306,16 +1348,6 @@ const App = () => {
   );
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
-  const onDisconnect = (_socket) => {
-    pendingLayoutSaves.current.clear();
-    // check if is mounted. error can appear on unmounted component
-    if (mounted.current) {
-      callbacks.current.push(() => {
-        _socket.current = null;
-      });
-    }
-  };
-
   // Sending the close back would delete a pane that a script has already
   // created again under the same id.
   const onCloseMessage = (paneID) => closePane(paneID, false, true, false);
@@ -1328,7 +1360,6 @@ const App = () => {
     onTagsSync,
     onCloseMessage,
     onUndoState,
-    onDisconnect,
   };
 
   return (

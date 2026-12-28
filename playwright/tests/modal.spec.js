@@ -838,4 +838,197 @@ test.describe('Saved view when the environment changes', () => {
       await tab.close();
     }
   });
+
+  test('Older same-name echo does not overwrite newer pending layout', async ({
+    context,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    const pageErrors = [];
+    const tab = await context.newPage();
+    tab.on('pageerror', (err) => pageErrors.push(err));
+
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const firstCaptured = deferred();
+    const secondCaptured = deferred();
+    const firstDelivered = deferred();
+    const secondDelivered = deferred();
+    let firstSig = null;
+    let heldFirst = null;
+    let heldSecond = null;
+    let firstReleased = false;
+    let secondReleased = false;
+    let wsClient = null;
+    let wsServer = null;
+    const pollQueue = [];
+
+    const readOverwriteSig = (raw) => {
+      if (typeof raw !== 'string') return null;
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch (_err) {
+        return null;
+      }
+      if (msg.command !== 'layout_update' || !msg.data) return null;
+      let layouts;
+      try {
+        layouts = JSON.parse(msg.data);
+      } catch (_err) {
+        return null;
+      }
+      const entry = layouts[alpha]?.overwrite_test;
+      return entry ? JSON.stringify(entry) : null;
+    };
+
+    const handleServerMessage = (raw, deliverNow) => {
+      const sig = readOverwriteSig(raw);
+      if (sig !== null) {
+        if (!firstReleased && firstSig === null) {
+          firstSig = sig;
+          heldFirst = raw;
+          firstCaptured.resolve();
+          return false;
+        }
+        if (!firstReleased && sig === firstSig) {
+          heldFirst = raw;
+          return false;
+        }
+        if (!secondReleased && sig !== firstSig) {
+          heldSecond = raw;
+          secondCaptured.resolve();
+          return false;
+        }
+      }
+      if (deliverNow) deliverNow(raw);
+      return true;
+    };
+
+    const saveView = async (name) => {
+      await tab.locator(viewbutton).click();
+      await tab.locator(viewmodal + '#view-name').fill(name);
+      const saveBtn = tab
+        .locator(viewmodal)
+        .getByRole('button', { name: /^(Fork|Save)$/ });
+      await saveBtn.click();
+      await tab.locator(viewmodal).press('Escape');
+      await expect(tab.locator(currentView)).toHaveText(name);
+    };
+
+    const waitForReactFlush = async () => {
+      await tab.evaluate(
+        () =>
+          new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))
+          )
+      );
+    };
+
+    try {
+      if (isPolling) {
+        await tab.route('**/socket_wrap', async (route) => {
+          const req = route.request();
+          if (req.method() !== 'POST') {
+            await route.continue();
+            return;
+          }
+          const postData = req.postDataJSON();
+          if (!postData || postData.message_type !== 'query') {
+            await route.continue();
+            return;
+          }
+          const response = await route.fetch();
+          const body = await response.json();
+          if (body.success && Array.isArray(body.messages)) {
+            const kept = [];
+            for (const raw of body.messages) {
+              if (handleServerMessage(raw)) {
+                kept.push(raw);
+              }
+            }
+            let deliveredFirstNow = false;
+            let deliveredSecondNow = false;
+            const queued = pollQueue.map((entry) => entry.raw);
+            for (const entry of pollQueue) {
+              if (entry.kind === 'first') deliveredFirstNow = true;
+              if (entry.kind === 'second') deliveredSecondNow = true;
+            }
+            pollQueue.length = 0;
+            body.messages = kept.concat(queued);
+            await route.fulfill({ response, json: body });
+            if (deliveredFirstNow) firstDelivered.resolve();
+            if (deliveredSecondNow) secondDelivered.resolve();
+            return;
+          }
+          await route.fulfill({ response, json: body });
+        });
+      } else {
+        await tab.routeWebSocket('**/socket', (ws) => {
+          wsClient = ws;
+          wsServer = ws.connectToServer();
+          ws.onMessage((msg) => wsServer.send(msg));
+          wsServer.onMessage((msg) => {
+            handleServerMessage(msg, (out) => ws.send(out));
+          });
+        });
+      }
+
+      await tab.goto(`/env/${alpha}`);
+      await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
+
+      // Save layout X under `overwrite_test` and hold its echo.
+      await saveView('overwrite_test');
+      await firstCaptured.promise;
+
+      // Reorder panes so layout Y differs from layout X, then overwrite.
+      const paneOne = paneByTitle(tab, 'one');
+      const initialTransform = await paneOne.evaluate(
+        (el) => getComputedStyle(el).transform
+      );
+      await dragMouse(tab, paneOne.locator('.bar'), 1000, 300);
+      await expect(paneOne).not.toHaveCSS('transform', initialTransform);
+
+      await saveView('overwrite_test');
+      await secondCaptured.promise;
+
+      // Deliver the stale layout X echo first; layout Y must remain active.
+      firstReleased = true;
+      if (isPolling) {
+        pollQueue.push({ kind: 'first', raw: heldFirst });
+      } else {
+        wsClient.send(heldFirst);
+        firstDelivered.resolve();
+      }
+      await firstDelivered.promise;
+      await waitForReactFlush();
+
+      await expect(tab.locator(currentView)).toHaveText('overwrite_test');
+      await tab.getByTitle('Repack', { exact: true }).click();
+      await expect(paneOne).not.toHaveCSS('transform', initialTransform);
+
+      // Deliver layout Y echo so pending state clears cleanly.
+      secondReleased = true;
+      if (isPolling) {
+        pollQueue.push({ kind: 'second', raw: heldSecond });
+      } else {
+        wsClient.send(heldSecond);
+        secondDelivered.resolve();
+      }
+      await secondDelivered.promise;
+      await waitForReactFlush();
+
+      await expect(tab.locator(currentView)).toHaveText('overwrite_test');
+      await tab.getByTitle('Repack', { exact: true }).click();
+      await expect(paneOne).not.toHaveCSS('transform', initialTransform);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await tab.close();
+    }
+  });
 });

@@ -449,30 +449,38 @@ class BaseHandler(
             )
 
 
+# JSON permits only space, tab, line feed, and carriage return (RFC 8259).
+# ``str.strip()`` also drops a non-breaking space and other Unicode spaces,
+# which would turn a body of those into ``{}`` and let a write proceed.
+_JSON_WHITESPACE = " \t\r\n"
+
+
 def _decode_json_body(body, blank_body_reason=None, *, label="request body"):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
     as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
+    it needs are missing. Only JSON whitespace is trimmed, so a non-breaking
+    space or any other Unicode space stays in the text and is rejected.
+    Anything else that is not a JSON object is the caller's error: without
+    this check, malformed JSON, a bare list, or nesting past the decoder's
+    recursion limit would surface as an unhandled exception and a 500 rather
+    than a 400 naming what was wrong with the request.
 
     ``blank_body_reason`` names the reason a blank body -- empty, or nothing
-    but whitespace once decoded, which is wider than what byte-wise whitespace
-    covers -- is refused instead of read as an empty object. Routes such as
-    ``/close`` and ``/socket_wrap`` pass it so an empty body is not accepted.
-    Refusing the body here, where it is decoded, is what keeps what the guard
-    refuses from ever differing from what the decoder would read.
+    but JSON whitespace once decoded -- is refused instead of read as an empty
+    object. Routes such as ``/close`` and ``/socket_wrap`` pass it so an empty
+    body is not accepted. Refusing the body here, where it is decoded, is what
+    keeps what the guard refuses from ever differing from what the decoder
+    would read.
     """
     if body is None:
         if blank_body_reason is not None:
             raise tornado.web.HTTPError(400, reason=blank_body_reason)
         return {}
     try:
-        text = tornado.escape.to_basestring(body)
-        if not text.strip():
+        text = tornado.escape.to_basestring(body).strip(_JSON_WHITESPACE)
+        if not text:
             if blank_body_reason is not None:
                 raise tornado.web.HTTPError(400, reason=blank_body_reason)
             return {}
