@@ -146,6 +146,7 @@ class JSONStore(DataStore):
         test can set a budget small enough to evict in a handful of reads.
         """
         self.env_path = env_path
+        self._layouts_read_failed = False
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
         # entry to the end, and eviction takes from the front. See
@@ -659,33 +660,40 @@ class JSONStore(DataStore):
         return os.path.join(self.env_path, "view", LAYOUT_FILE)
 
     def save_layouts(self, layouts):
-        """Write the saved-views layout string; no-op when persistence is off.
-
-        The string names every environment, so it can hold characters the
-        system encoding cannot. They are written as JSON escapes, as
-        ``json.dumps`` does for the environments, which any encoding can store.
-        The write is atomic (see :meth:`_atomic_write`), so a failed save keeps
-        the views already on disk.
-        """
+        """Write saved layouts unless an existing layout file is unreadable."""
         if self.env_path is None:
             return
+
+        if self._layouts_read_failed:
+            logging.warning(
+                "Skipping saved-layout write because the existing layout file "
+                "could not be read: %s",
+                self._layout_path(),
+            )
+            return
+
         layout_path = self._layout_path()
         ensure_dir_exists(os.path.dirname(layout_path))
-        escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
+        escaped = NON_ASCII_RE.sub(
+            lambda char: json.dumps(char[0])[1:-1], layouts
+        )
         self._atomic_write(layout_path, escaped)
 
+
     def load_layouts(self):
-        """Read saved layouts, returning an empty string for an unreadable file."""
+        """Read saved layouts, returning an empty string if unavailable."""
         if self.env_path is None:
             return ""
 
         layout_path = self._layout_path()
+        self._layouts_read_failed = False
 
         if os.path.isfile(layout_path):
             try:
                 with open(layout_path, "r") as fn:
                     return fn.read()
             except (OSError, UnicodeError) as error:
+                self._layouts_read_failed = True
                 logging.warning(
                     "Could not read saved layouts from %s: %s",
                     layout_path,

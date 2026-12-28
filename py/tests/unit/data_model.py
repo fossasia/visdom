@@ -245,14 +245,17 @@ def test_save_layouts_writes_expected_file(store, env_path):
 
 
 def test_load_layouts_invalid_encoding_returns_empty(store, monkeypatch):
-    """An unreadable layout file does not abort server startup."""
+    """Unreadable layouts do not crash or overwrite the existing file."""
     store.save_layouts("[]")
+    layout_path = store._layout_path()
+
+    with open(layout_path, "wb") as fn:
+        fn.write(b"\xff[]")
+
     real_open = open
 
     def strict_open(path, mode="r", *args, **kwargs):
-        if os.fspath(path).endswith(
-            os.path.join("view", "layouts.json")
-        ) and "b" not in mode:
+        if os.fspath(path) == layout_path and "b" not in mode:
             raise UnicodeDecodeError(
                 "utf-8", b"\xff", 0, 1, "invalid start byte"
             )
@@ -263,6 +266,11 @@ def test_load_layouts_invalid_encoding_returns_empty(store, monkeypatch):
     )
 
     assert store.load_layouts() == ""
+
+    store.save_layouts('[{"id": "new-layout"}]')
+
+    with open(layout_path, "rb") as fn:
+        assert fn.read() == b"\xff[]"
 
 def test_load_layouts_missing_returns_empty(store):
     """load_layouts returns '' when no layout file has been written."""
