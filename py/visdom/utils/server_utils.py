@@ -41,6 +41,7 @@ from visdom.server.defaults import (
     DEFAULT_PORT,
 )
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
     warn_once,
     copy_json_data,
     get_rand_id,
@@ -1138,14 +1139,36 @@ def create_args_for_append(args):
     which must not change an existing window (``UpdateHandler`` drops them
     from ``opts`` when the window is there). ``opts`` wins over them, as on
     the call that creates a window.
+
+    A heatmap append likewise sends a null ``colorscale`` when the caller named
+    no colormap, so that an existing plot keeps its own. A new window has none
+    to keep, so it gets the default one.
     """
     layout = args.get("layout")
     if not layout:
         layout = args.get("layout_create")
     created = dict(args, layout=layout if isinstance(layout, dict) else {})
+    if isinstance(args.get("data"), list):
+        created["data"] = [with_default_colorscale(t) for t in args["data"]]
     if isinstance(args.get("opts_create"), dict):
         created["opts"] = dict(args["opts_create"], **(args.get("opts") or {}))
     return created
+
+
+def with_default_colorscale(trace):
+    """Fill in the null ``colorscale`` of a heatmap trace.
+
+    A trace without the key is left alone: that is a client that never set one,
+    not one that deferred to the existing plot.
+    """
+    if (
+        isinstance(trace, dict)
+        and trace.get("type") == "heatmap"
+        and "colorscale" in trace
+        and trace["colorscale"] is None
+    ):
+        return dict(trace, colorscale=DEFAULT_HEATMAP_COLORMAP)
+    return trace
 
 
 def window(args):
@@ -1513,7 +1536,7 @@ def broadcast_tags(handler, eid, tags, target_subs=None):
         {"command": "tags_update", "data": {"eid": eid, "tags": tags}},
         cls=NanSafeEncoder,
     )
-    for sub in target_subs:
+    for sub in list(target_subs):
         sub.write_message(message)
 
 
@@ -1526,7 +1549,7 @@ def send_to_sources(handler, msg):
     unattended server from paying that encode for nobody -- the loop it replaces
     did not run when there were no sources.
     """
-    target_sources = handler.sources.values()
+    target_sources = list(handler.sources.values())
     if not target_sources:
         return
     message = json.dumps(msg, cls=NanSafeEncoder)
@@ -1586,16 +1609,17 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
 
 def broadcast(self, msg, eid):
+    # A polling socket can close and unregister itself inside write_message.
+    # Snapshot recipients before the first write, as broadcast_envs does.
     sent = 0
-    for s in self.subs:
-        if isinstance(self.subs[s].eid, (list, dict, set)):
-            if eid in self.subs[s].eid:
-                self.subs[s].write_message(msg)
-                sent += 1
-        else:
-            if self.subs[s].eid == eid:
-                self.subs[s].write_message(msg)
-                sent += 1
+    for sub in list(self.subs.values()):
+        if isinstance(sub.eid, (list, dict, set)):
+            if eid not in sub.eid:
+                continue
+        elif sub.eid != eid:
+            continue
+        sub.write_message(msg)
+        sent += 1
     if sent:
         record_workspace_broadcast(self, sent, msg)
 
@@ -1781,16 +1805,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
     msg = json.dumps({"command": "notification", "data": payload}, cls=NanSafeEncoder)
 
-    if target_subs is not None:
-        for sub in target_subs:
-            sub.write_message(msg)
-        return
-
-    if eid is not None:
-        broadcast(handler, msg, eid)
-        return
-
-    for sub in handler.subs.values():
+    if target_subs is None:
+        if eid is not None:
+            broadcast(handler, msg, eid)
+            return
+        target_subs = handler.subs.values()
+    for sub in list(target_subs):
         sub.write_message(msg)
 
 

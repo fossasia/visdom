@@ -7,6 +7,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
     get_new_window_id,
     get_rand_id,
     _coerce_image_slider_index,
@@ -240,6 +241,15 @@ def isstr(s):
 
 def isnum(n):
     return isinstance(n, numbers.Number) and not isinstance(n, bool)
+
+
+def _is_finite_real(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return True
 
 
 def _audio_sample_rate(rate, channels):
@@ -1493,11 +1503,16 @@ def _normalize_title_strings(layout):
     list of dicts such as layout['annotations'] -- so handing it a trace makes
     one call per plotted coordinate, and a list of numbers can hold no title to
     find. Normalize whatever a caller merges into a trace, not the trace.
+
+    ``meta`` and ``customdata`` contain arbitrary user data, so their keys are
+    not Plotly attributes and must not be normalized.
     """
     if isinstance(layout, dict):
         fixed = {}
         for key, value in layout.items():
-            if key == "title" and isinstance(value, str):
+            if key in ("meta", "customdata"):
+                fixed[key] = value
+            elif key == "title" and isinstance(value, str):
                 fixed[key] = {"text": value}
             else:
                 fixed[key] = _normalize_title_strings(value)
@@ -2315,8 +2330,10 @@ class Visdom(object):
         if not from_log:
             self._log(msg, endpoint)
 
-        if self._on_send is not None:
-            self._on_send(msg, endpoint)
+        # A tracked plot in another thread can restore the hook during a send.
+        on_send = self._on_send
+        if on_send is not None:
+            on_send(msg, endpoint)
 
         if self.offline:
             # If offline, don't even try to post
@@ -2885,7 +2902,9 @@ class Visdom(object):
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
         parsed = self._parse_json_reply(response, dict)
-        if parsed is None or "error" in parsed:
+        # A missing environment returns an error string, but a window named
+        # "error" is a pane object in a successful environment snapshot.
+        if parsed is None or isinstance(parsed.get("error"), str):
             return None
         return parsed
 
@@ -4447,7 +4466,9 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
-                    X = np.column_stack((X, Y))
+                    masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+                    column_stack = np.ma.column_stack if masked else np.column_stack
+                    X = column_stack((X, Y))
                     Y = None
 
         assert X.ndim == 2, "X should have two dims"
@@ -5152,7 +5173,8 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
+        - `opts.colormap`: colormap (`string`; default = `'Viridis'`, or the
+                           existing colormap when appending or prepending)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
         - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
@@ -5187,8 +5209,13 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = _list_name_opts(opts)
-        opts["colormap"] = opts.get("colormap", "Viridis")
+        # Copied so a filled-in default cannot reach a later append that reuses
+        # the caller's dict, where it would pass for a colormap they chose.
+        opts = dict(_list_name_opts(opts))
+        if not is_appending:
+            # An append leaves the colormap out unless it was asked for: the
+            # server ignores a missing one, so the plot keeps its own.
+            opts["colormap"] = opts.get("colormap", DEFAULT_HEATMAP_COLORMAP)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5383,15 +5410,32 @@ class Visdom(object):
             }
         ]
 
-        annotations = []
-        max_val = float(cm.max()) if cm.size > 0 else 1.0
-        threshold = max_val / 2.0
+        layout = _opts2layout(opts)
+        layout["xaxis"] = layout.get("xaxis", {})
+        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
+        layout["xaxis"]["side"] = "bottom"
+        # Plotly reads numeric strings such as "3" as numbers, so class ids
+        # would land on a linear axis with uneven cells. A range given for the
+        # x axis is in label values, though, and a category axis would read it
+        # as positions, so there the type is left to Plotly. The y axis needs
+        # no such care: being reversed, it is always drawn in full.
+        # ``layoutopts`` replaces a whole axis, so the type option is read again.
+        if opts.get("xtype") is not None:
+            layout["xaxis"].setdefault("type", opts["xtype"])
+        elif layout["xaxis"].get("range") is None:
+            layout["xaxis"].setdefault("type", "category")
+        layout["yaxis"] = layout.get("yaxis", {})
+        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
+        layout["yaxis"]["autorange"] = "reversed"
+        layout["yaxis"].setdefault("type", opts.get("ytype") or "category")
+
         raw_total = float(raw_cm.sum(dtype=float))
         raw_is_integer = np.issubdtype(raw_cm.dtype, np.integer)
 
+        cell_text = []
         for i in range(cm.shape[0]):
+            row_text = []
             for j in range(cm.shape[1]):
-                cell_val = cm[i, j]
                 parts = []
                 if show_counts:
                     raw_val = raw_cm[i, j]
@@ -5401,32 +5445,17 @@ class Visdom(object):
                         parts.append("{:.3g}".format(float(raw_val)))
                 if show_percent:
                     if normalize is not None:
-                        parts.append("{:.1%}".format(cell_val))
+                        parts.append("{:.1%}".format(cm[i, j]))
                     else:
                         pct = float(raw_cm[i, j]) / raw_total if raw_total > 0 else 0
                         parts.append("{:.1%}".format(pct))
-                text = "<br>".join(parts) if parts else ""
-
-                font_color = "white" if cell_val > threshold else "black"
-
-                annotations.append(
-                    {
-                        "x": str_labels[j],
-                        "y": str_labels[i],
-                        "text": text,
-                        "showarrow": False,
-                        "font": {"color": font_color},
-                    }
-                )
-
-        layout = _opts2layout(opts)
-        layout["annotations"] = annotations
-        layout["xaxis"] = layout.get("xaxis", {})
-        layout["xaxis"]["title"] = {"text": opts["xlabel"]}
-        layout["xaxis"]["side"] = "bottom"
-        layout["yaxis"] = layout.get("yaxis", {})
-        layout["yaxis"]["title"] = {"text": opts["ylabel"]}
-        layout["yaxis"]["autorange"] = "reversed"
+                row_text.append("<br>".join(parts))
+            cell_text.append(row_text)
+        # Drawn by the heatmap itself, so each label stays on its cell in any
+        # category order, in a color that reads on it.
+        data[0]["text"] = cell_text
+        data[0]["texttemplate"] = "%{text}"
+        data[0]["hoverinfo"] = "x+y+z"
 
         data_to_send = {
             "data": data,
@@ -5562,10 +5591,11 @@ class Visdom(object):
             minx, maxx = finite_range
         else:
             minx, maxx = 0.0, 1.0
-        bins = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))[0]
-        linrange = np.linspace(minx, maxx, opts["numbins"])
+        bins, edges = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))
+        edges = edges.astype(np.float64)
+        centers = edges[:-1] + np.diff(edges) / 2
 
-        return self.bar(X=bins, Y=linrange, opts=opts, win=win, env=env)
+        return self.bar(X=bins, Y=centers, opts=opts, win=win, env=env)
 
     @pytorch_wrap
     def histogram2d(self, X, Y, win=None, env=None, opts=None):
@@ -6003,7 +6033,7 @@ class Visdom(object):
         third array called `values`, which is used to display a numerical
         value when hovering over a sector. If provided, the `values` array
         must be the same length as `labels` and `parents`, and every entry
-        must be a finite, non-negative number -- omit `values` entirely if
+        must be a finite, non-negative real number. Omit `values` entirely if
         some sectors don't have a known value, rather than passing NaN.
 
 
@@ -6075,6 +6105,20 @@ class Visdom(object):
 
         if values is not None:
             try:
+                # Inspect mixed sequences without coercing their elements.
+                raw_values = (
+                    values
+                    if isinstance(values, np.ndarray)
+                    else np.asarray(values, dtype=object)
+                )
+                if np.iscomplexobj(raw_values) or (
+                    raw_values.dtype == object
+                    and any(
+                        isinstance(value, (complex, np.complexfloating))
+                        for value in raw_values.flat
+                    )
+                ):
+                    raise AssertionError("values must be real numbers")
                 values = np.array(values, dtype=np.float64, copy=True)
             except (TypeError, ValueError):
                 raise AssertionError("values must be numeric")
@@ -6107,15 +6151,21 @@ class Visdom(object):
     def pie(self, X, win=None, env=None, opts=None):
         """
         This function draws a pie chart based on the `N` tensor `X`.
+        Unmasked slice values must be finite and non-negative.
+        Masked entries are sent as JSON null values, regardless of the values they mask.
 
         The following `opts` are supported:
 
         - `opts.legend`: `list` containing legend names, one per slice
         """
 
-        X = np.atleast_1d(np.squeeze(X))
+        X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
-        assert np.all(np.greater_equal(X, 0)), "X cannot contain negative values"
+        unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if not np.all(np.greater_equal(unmasked, 0)):
+            raise AssertionError("X cannot contain negative values")
+        if np.any(unmasked == np.inf):
+            raise AssertionError("X must contain finite values")
 
         opts = {} if opts is None else opts
         _title2str(opts)
@@ -6305,12 +6355,10 @@ class Visdom(object):
         pad = opts.get("pad", 15)
         thickness = opts.get("thickness", 20)
         orientation = opts.get("orientation", "h")
-        assert (
-            isinstance(pad, numbers.Number) and pad >= 0
-        ), "opts.pad must be a non-negative number"
-        assert (
-            isinstance(thickness, numbers.Number) and thickness > 0
-        ), "opts.thickness must be a positive number"
+        if not (_is_finite_real(pad) and pad >= 0):
+            raise AssertionError("opts.pad must be a non-negative number")
+        if not (_is_finite_real(thickness) and thickness > 0):
+            raise AssertionError("opts.thickness must be a positive number")
         assert orientation in ("h", "v"), "opts.orientation must be 'h' or 'v'"
 
         node = {"pad": pad, "thickness": thickness}
@@ -6356,6 +6404,8 @@ class Visdom(object):
 
         `Y2` = A numpy array of the same count as `X`.
 
+        Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+
         The following `opts` are supported:
 
         - `opts.height` : Height of the plot
@@ -6396,8 +6446,10 @@ class Visdom(object):
         # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
         raw_X = X
         X = np.asarray(_to_numpy(X))
-        Y1 = np.asarray(_to_numpy(Y1))
-        Y2 = np.asarray(_to_numpy(Y2))
+        Y1 = _to_numpy(Y1)
+        Y2 = _to_numpy(Y2)
+        Y1 = np.ma.array(np.asarray(Y1), mask=np.ma.getmask(Y1), copy=False)
+        Y2 = np.ma.array(np.asarray(Y2), mask=np.ma.getmask(Y2), copy=False)
 
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
@@ -6460,8 +6512,9 @@ class Visdom(object):
                 "values of X must be numeric, datetime, or string categories"
             )
 
-        Y1 = Y1.astype(float).tolist()
-        Y2 = Y2.astype(float).tolist()
+        # Skip conversion of hidden values while serializing their gaps as nulls.
+        Y1 = np.ma.array(Y1.filled(0), mask=Y1.mask, dtype=float).tolist()
+        Y2 = np.ma.array(Y2.filled(0), mask=Y2.mask, dtype=float).tolist()
         trace1 = {
             "x": X,
             "y": Y1,
@@ -6817,7 +6870,9 @@ class Visdom(object):
 
         # Strip matrix semantics so each column yields a flat sample list.
         X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
-        if X.ndim > 2:
+        if X.size == 1:
+            X = X.reshape(1)
+        elif X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:
