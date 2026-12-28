@@ -91,9 +91,7 @@ def test_feature_importance_sort_by_value_and_none(capture_send):
     assert by_val["payload"]["data"][0]["x"] == [-0.9, 0.2, 0.5]
 
     keep = capture_send(
-        lambda v: v.feature_importance(
-            ["a", "b", "c"], [0.2, 0.9, 0.5], sort_by="none"
-        )
+        lambda v: v.feature_importance(["a", "b", "c"], [0.2, 0.9, 0.5], sort_by="none")
     )
     assert keep["payload"]["data"][0]["y"] == ["c", "b", "a"]
     assert keep["payload"]["data"][0]["x"] == [0.5, 0.9, 0.2]
