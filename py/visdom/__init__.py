@@ -237,6 +237,17 @@ def isnum(n):
     return isinstance(n, numbers.Number) and not isinstance(n, bool)
 
 
+def _is_finite_num(n):
+    if not isnum(n) or isinstance(n, complex):
+        return False
+    if isinstance(n, numbers.Integral):
+        return True
+    try:
+        return math.isfinite(n)
+    except OverflowError:
+        return False
+
+
 def _audio_sample_rate(rate, channels):
     """``rate`` as an int that fits the WAV header of 16-bit audio.
 
@@ -6392,13 +6403,14 @@ class Visdom(object):
         )
 
     @pytorch_wrap
-    @pytorch_wrap
     def violin(self, X, win=None, env=None, opts=None):
         """
         This function draws violin plots of the specified data. It takes
         input `N` or `NxM` tensor `X` that specifies the `N` data values
         of which to construct the `M` violin plots.
-        Masked entries in a NumPy masked array are excluded from each violin.
+        PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached
+        and moved to CPU automatically), and masked entries in a NumPy
+        masked array are excluded from each violin.
 
         The following plot-specific `opts` are currently supported:
 
@@ -6461,11 +6473,11 @@ class Visdom(object):
         )
         if jitter is not None:
             assert (
-                isnum(jitter) and math.isfinite(jitter) and 0 <= jitter <= 1
+                _is_finite_num(jitter) and 0 <= jitter <= 1
             ), "opts.jitter must be a float between 0 and 1"
         if bandwidth is not None:
             assert (
-                isnum(bandwidth) and math.isfinite(bandwidth) and bandwidth > 0
+                _is_finite_num(bandwidth) and bandwidth > 0
             ), "opts.bandwidth must be a positive number"
 
         data = []

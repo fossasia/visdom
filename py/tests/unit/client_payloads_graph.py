@@ -531,11 +531,23 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
         ),
         (dict(X=np.array([1.0]), opts=dict(jitter=2)), "opts.jitter must be a float"),
         (
+            dict(X=np.array([1.0]), opts=dict(jitter=10**309)),
+            "opts.jitter must be a float",
+        ),
+        (
             dict(X=np.array([1.0]), opts=dict(jitter=float("nan"))),
             "opts.jitter must be a float",
         ),
         (
+            dict(X=np.array([1.0]), opts=dict(jitter=1 + 0j)),
+            "opts.jitter must be a float",
+        ),
+        (
             dict(X=np.array([1.0]), opts=dict(bandwidth=0)),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=-(10**309))),
             "opts.bandwidth must be a positive number",
         ),
         (
@@ -546,11 +558,23 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
             dict(X=np.array([1.0]), opts=dict(bandwidth=float("nan"))),
             "opts.bandwidth must be a positive number",
         ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=1 + 0j)),
+            "opts.bandwidth must be a positive number",
+        ),
     ],
 )
 def test_violin_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.violin(**kwargs)
+
+
+def test_violin_accepts_large_finite_int_bandwidth(capture_send):
+    big_bandwidth = 10**309
+    sent = capture_send(
+        lambda v: v.violin(np.array([1.0, 2.0]), opts=dict(bandwidth=big_bandwidth))
+    )
+    assert trace(sent)["bandwidth"] == big_bandwidth
 
 
 def test_violin_accepts_pytorch_tensor_and_parameter(capture_send, monkeypatch):
