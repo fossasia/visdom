@@ -1879,7 +1879,10 @@ def test_svg_reads_an_inkscape_style_file(capture_send, tmp_path):
         '<svg\n   width="2"\n   xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg>'
     )
     path = tmp_path / "drawing.svg"
-    path.write_text('<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup)
+    path.write_text(
+        '<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup,
+        newline="\n",
+    )
     sent = capture_send(lambda v: v.svg(svgfile=str(path)))
     assert content(sent) == markup
 
