@@ -336,6 +336,34 @@ test.describe('Test Pane Filter', () => {
     await expect(filterAlert).toBeVisible();
     await expect(visibleWindows).toHaveCount(3);
 
+    // Long unbroken invalid patterns wrap inside the tooltip without overflowing
+    const longInvalid = `${'a'.repeat(150)}[`;
+    await filter.fill(longInvalid, { force: true });
+    await expect(filter).toHaveAttribute('aria-invalid', 'true');
+    await expect(filterAlert).toBeVisible();
+    await expect(filterAlert).toContainText(/Invalid regular expression/i);
+    const overflowMetrics = await filterAlert.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const textSpan = el.querySelector('span');
+      return {
+        tooltipOverflows: el.scrollWidth > el.clientWidth,
+        spanOverflows: textSpan
+          ? textSpan.scrollWidth > textSpan.clientWidth
+          : false,
+        pageOverflows: document.documentElement.scrollWidth > window.innerWidth,
+        left: rect.left,
+        right: rect.right,
+        viewportWidth: window.innerWidth,
+      };
+    });
+    expect(overflowMetrics.tooltipOverflows).toBe(false);
+    expect(overflowMetrics.spanOverflows).toBe(false);
+    expect(overflowMetrics.pageOverflows).toBe(false);
+    expect(overflowMetrics.left).toBeGreaterThanOrEqual(0);
+    expect(overflowMetrics.right).toBeLessThanOrEqual(
+      overflowMetrics.viewportWidth
+    );
+
     await clearButton.click();
     await expect(filter).toHaveValue('');
     await expect(filter).toHaveAttribute('aria-invalid', 'false');

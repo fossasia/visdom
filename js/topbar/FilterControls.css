@@ -50,3 +50,8 @@
   flex: 0 0 auto;
   margin-top: 2px;
 }
+
+.filter-error-tooltip > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
