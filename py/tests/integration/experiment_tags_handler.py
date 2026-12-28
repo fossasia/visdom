@@ -144,6 +144,16 @@ class TestTagsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(websocket.last("tags_update"), expected)
         self.assertEqual(polling.last("tags_update"), expected)
 
+    def test_tags_create_a_run_at_their_time(self):
+        body = {"action": "set", "eid": "main", "tags": {"a": "b"}, "timestamp": 9}
+        self.assertEqual(self.post_json("/experiments/tags", body).code, 200)
+        store = ExperimentStore(JSONStore(self.env_path))
+        self.assertEqual(store.get_experiment("main").created_at, 9.0)
+
+    def test_a_bad_tags_timestamp_is_400(self):
+        body = {"action": "set", "eid": "main", "tags": {"a": "b"}, "timestamp": "9"}
+        self.assertEqual(self.post_json("/experiments/tags", body).code, 400)
+
     def test_invalid_tag_mapping_and_append_flag_return_400(self):
         response = self.post_json(
             "/experiments/tags", {"eid": "main", "tags": ["stable"]}

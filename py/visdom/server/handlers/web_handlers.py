@@ -1975,6 +1975,23 @@ def _stored_experiment_map(store):
     return {exp.env_id: exp for exp in ExperimentStore(store).list_experiments()}
 
 
+def _write_time(args):
+    """When a replayed write was made (its ``timestamp``), or None for now."""
+    at = args.get("timestamp")
+    if at is None:
+        return None
+    if (
+        isinstance(at, bool)
+        or not isinstance(at, (int, float))
+        or not math.isfinite(at)
+        or at < 0
+    ):
+        raise tornado.web.HTTPError(
+            400, reason="'timestamp' must be a finite number of seconds >= 0"
+        )
+    return float(at)
+
+
 class ExperimentLogHandler(BaseHandler):
     """POST ``/experiments/log`` — record experiment metadata for an environment.
 
@@ -2027,6 +2044,7 @@ class ExperimentLogHandler(BaseHandler):
             )
 
         eid = extract_eid(args)
+        at = _write_time(args)
 
         if action == "metrics":
             metrics = ExperimentLogHandler._require_mapping(args, "metrics")
@@ -2049,6 +2067,7 @@ class ExperimentLogHandler(BaseHandler):
                         params=params,
                         tags=tags,
                         description=args.get("description"),
+                        timestamp=at,
                     ),
                 )
             elif action == "metrics":
@@ -2069,7 +2088,7 @@ class ExperimentLogHandler(BaseHandler):
                     and answered from the one place that chooses a status.
                     """
                     try:
-                        return store.log_metrics(eid, metrics, args.get("step"))
+                        return store.log_metrics(eid, metrics, args.get("step"), at)
                     except (
                         ExperimentFinishedError,
                         TypeError,
@@ -2088,7 +2107,7 @@ class ExperimentLogHandler(BaseHandler):
                     handler,
                     eid,
                     lambda store: store.finish_experiment(
-                        eid, args.get("status", STATUS_FINISHED)
+                        eid, args.get("status", STATUS_FINISHED), at
                     ),
                 )
         except ExperimentFinishedError as e:
@@ -2519,6 +2538,7 @@ class TagsHandler(BaseHandler):
 
         eid = extract_eid(args)
         append = args.get("append", False)
+        at = _write_time(args)
         try:
             # tags share the environment file with the experiment they organise
             # and with every window in it, so setting one goes through the same
@@ -2527,7 +2547,9 @@ class TagsHandler(BaseHandler):
             experiment, is_new_env = await _write_experiment_metadata(
                 handler,
                 eid,
-                lambda store: store.update_tags(eid, args["tags"], append=append),
+                lambda store: store.update_tags(
+                    eid, args["tags"], append=append, timestamp=at
+                ),
             )
         except (TypeError, ValueError) as error:
             raise tornado.web.HTTPError(400, reason=str(error))

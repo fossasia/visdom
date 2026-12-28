@@ -2062,6 +2062,118 @@ def test_replay_log_sends_a_later_finish_after_one_that_failed(logging_client):
     ]
 
 
+def test_offline_log_stamps_experiment_writes_with_their_time(logging_client):
+    """A replay stamps them when they were made, not when it runs."""
+    with patch("visdom.time.time", return_value=1234.5):
+        with posted(logging_client) as sent:
+            logging_client.offline = False
+            logging_client.log_metrics({"acc": 0.9}, step=1)
+    logging_client.offline = True
+    logging_client.set_tags({"dataset": "cifar10"})
+    logging_client.hparams(win="hp")
+    logged = _logged(logging_client)
+    assert logged[0][1]["timestamp"] == 1234.5
+    assert isinstance(logged[1][1]["timestamp"], float)
+    assert "timestamp" not in logged[2][1]
+    # the live call isn't changed
+    assert "timestamp" not in sent
+
+
+def test_offline_log_keeps_a_deleted_env(logging_client):
+    logging_client.delete_env("old")
+    assert _logged(logging_client) == [["delete_env", {"eid": "old"}]]
+
+
+def test_replay_log_deletes_an_env_where_the_log_did(logging_client):
+    """A run started again in a deleted env begins afresh, as it did live."""
+    logging_client.log_metrics({"acc": 0.1}, step=1)
+    logging_client.finish_experiment()
+    logging_client.delete_env("main")
+    logging_client.log_metrics({"acc": 0.2}, step=1)
+    logging_client.finish_experiment()
+    sent = _replay_answering(logging_client, _ok)
+    assert sent == [
+        ("experiments/log", "metrics"),
+        ("experiments/log", "finish"),
+        ("delete_env", None),
+        ("experiments/log", "metrics"),
+        ("experiments/log", "finish"),
+    ]
+
+
+def test_a_failure_before_an_env_was_deleted_does_not_hold_the_next_run(
+    logging_client,
+):
+    logging_client.log_metrics({"acc": 0.1}, step=1)
+    logging_client.finish_experiment()
+    logging_client.delete_env("main")
+    logging_client.log_metrics({"acc": 0.2}, step=2)
+    logging_client.finish_experiment()
+    first = iter([False, _ok({"eid": "main"})])
+
+    def answer(msg):
+        if msg["action"] == "metrics" and msg["step"] == 1:
+            return next(first)
+        return _ok(msg)
+
+    sent = _replay_answering(logging_client, answer)
+    assert sent.count(("experiments/log", "finish")) == 1
+    assert sent[-1] == ("experiments/log", "finish")
+
+
+def _replay_refused_as_finished(client):
+    """Replay the log to a server that already has the run finished."""
+
+    def send(msg, endpoint="events", **_):
+        client._last_response_status = 409
+        return "<html><title>409: Conflict</title></html>"
+
+    client.offline = False
+    with patch.object(client, "_send", side_effect=send) as sent:
+        with patch("visdom.logger.warning") as warning:
+            client.replay_log(client.log_to_filename)
+    return sent, _warnings(warning)
+
+
+def test_replay_log_leaves_a_run_the_server_has_finished(logging_client):
+    """Replaying a log again: the refused calls lose nothing."""
+    logging_client.log_metrics({"acc": 0.9}, step=1)
+    logging_client.finish_experiment()
+    sent, messages = _replay_refused_as_finished(logging_client)
+    assert sent.call_count == 2
+    assert messages == [
+        "replay_log: the experiment for 'main' is already finished on the"
+        " server, so the logged calls it refused were not applied again"
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '["experiments/log", {"eid": "main", "act',
+        "not json",
+        "[1, 2]",
+        '["events"]',
+        '"events"',
+        '["events", [1]]',
+        "null",
+    ],
+)
+def test_replay_log_skips_a_line_it_cannot_read(logging_client, line):
+    """A crash mid-write cuts the last line short; the rest still replays."""
+    logging_client.log_metrics({"acc": 0.9}, step=1)
+    with open(logging_client.log_to_filename, "a") as f:
+        f.write(line + "\n\n")
+    logging_client.finish_experiment()
+    with patch("visdom.logger.warning") as warning:
+        sent = _replay_answering(logging_client, _ok)
+    assert sent == [("experiments/log", "metrics"), ("experiments/log", "finish")]
+    assert _warnings(warning) == [
+        "replay_log: skipping line 2 of %s, which isn't a logged call"
+        % logging_client.log_to_filename
+    ]
+
+
 def test_offline_replay_sends_the_finish(logging_client):
     """Offline, _send says nothing about whether a call went through."""
     logging_client.log_metrics({"acc": 0.5}, step=1)

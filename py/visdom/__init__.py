@@ -213,6 +213,7 @@ LOGGED_ENDPOINTS = frozenset(
     {
         "events",
         "update",
+        "delete_env",
         "experiments/log",
         "experiments/tags",
         "experiments/hparams",
@@ -2210,6 +2211,9 @@ class Visdom(object):
         # get_tags shares its endpoint with set_tags; only the write is kept.
         if endpoint == "experiments/tags" and msg.get("action") == "get":
             return
+        if endpoint in ("experiments/log", "experiments/tags"):
+            # when it was made, so a replay stamps it then rather than at replay
+            msg = dict(msg, timestamp=time.time())
         with open(self.log_to_filename, "a+") as log_file:
             log_file.write(
                 json.dumps(
@@ -2975,19 +2979,42 @@ class Visdom(object):
         This function takes the contents of a visdom log and replays them to
         the current server to restore the state or handle any missing entries.
 
-        Experiment calls are replayed too. Metrics are appended, so a log
-        replayed twice records them twice. If a metric, log or tag call fails,
-        the experiment's logged finish is not sent and it stays running, with a
-        warning: finished, a run missing some of its calls would look complete.
-        An hparams pane that can't be written is warned about too; it shows
-        runs rather than recording one, so it doesn't hold a finish back.
+        Experiment calls are replayed too, stamped with the time they were
+        made. An env deleted in the log is deleted at the same point, so a run
+        started in it again begins afresh. Metrics are appended, so a run
+        still running gets them again if the log is replayed twice; a run the
+        server already has finished keeps its metrics and status (its tags are
+        set again, since tags can change after a finish). If a metric, log or tag
+        call fails, the run's logged finish is not sent and it stays running,
+        with a warning: finished, a run missing some of its calls would look
+        complete. An hparams pane that can't be written is warned about too;
+        it shows runs rather than recording one, so it doesn't hold a finish
+        back. A line that can't be read, such as one cut short by a crash, is
+        skipped with a warning.
         """
         with open(log_filename) as f:
             log_entries = f.readlines()
         failed = Counter()
-        for entry in log_entries:
-            endpoint, msg = json.loads(entry)
+        finished = set()
+        for number, entry in enumerate(log_entries, 1):
+            try:
+                endpoint, msg = json.loads(entry)
+            except (ValueError, TypeError):
+                endpoint = msg = None
+            if not isstr(endpoint) or not isinstance(msg, dict):
+                if entry.strip():
+                    logger.warning(
+                        "replay_log: skipping line %d of %s, which isn't a logged"
+                        " call",
+                        number,
+                        log_filename,
+                    )
+                continue
             if not endpoint.startswith("experiments/"):
+                if endpoint == "delete_env":
+                    # what the log does in this env next is a new run
+                    failed.pop(msg.get("eid"), None)
+                    finished.discard(msg.get("eid"))
                 self._send(msg, endpoint, from_log=True)
                 continue
             eid = msg.get("eid")
@@ -3000,10 +3027,14 @@ class Visdom(object):
                     failed[eid],
                 )
                 continue
+            self._last_response_status = None
             reply = self._send(msg, endpoint, from_log=True)
             if self.offline or _replay_recorded(endpoint, msg, reply):
                 continue
-            if finish:
+            if self._last_response_status == 409:
+                # the server has this run finished already, so nothing is lost
+                finished.add(eid)
+            elif finish:
                 # Nothing is lost: a finish later in the log can still go through.
                 logger.warning(
                     "replay_log: finishing the experiment for %r failed; it stays"
@@ -3018,6 +3049,12 @@ class Visdom(object):
                 )
             else:
                 failed[eid] += 1
+        for eid in finished:
+            logger.warning(
+                "replay_log: the experiment for %r is already finished on the"
+                " server, so the logged calls it refused were not applied again",
+                eid,
+            )
         for eid, count in failed.items():
             logger.warning(
                 "replay_log: %d logged experiment call(s) for %r failed", count, eid
