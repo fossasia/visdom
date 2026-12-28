@@ -309,8 +309,8 @@ class _AsyncTransport(object):
 
     # -- Public surface -------------------------------------------------------
 
-    async def post(self, url, data=None):
-        """POST ``data`` to ``url`` and return the response body as text.
+    async def _post_response(self, url, data=None):
+        """POST ``data`` to ``url`` and return ``(status_code, body_text)``.
 
         Raises the ``requests`` exception the synchronous ``_send`` expects, so
         callers cannot tell which transport produced the failure.
@@ -333,8 +333,17 @@ class _AsyncTransport(object):
                 raise _as_requests_error(retry_error) from e
         self._connected = True
         text = response.body.decode("utf-8") if response.body else ""
+        return response.code, text
+
+    async def post(self, url, data=None):
+        """POST ``data`` to ``url`` and return the response body as text.
+
+        Raises the ``requests`` exception the synchronous ``_send`` expects, so
+        callers cannot tell which transport produced the failure.
+        """
+        status, text = await self._post_response(url, data)
         if self.on_refusal is not None:
-            self.on_refusal(response.code, text)
+            self.on_refusal(status, text)
         return text
 
     def close(self):
@@ -874,16 +883,27 @@ class _BridgedVisdom(Visdom):
         """
         self._last_post_time = time.time()
         call = getattr(self._calls, "current", None)
-        future = asyncio.run_coroutine_threadsafe(
-            self.transport.post(url, data), self._aloop
+        transport = self.transport
+        has_status = hasattr(transport, "_post_response")
+        coro = (
+            transport._post_response(url, data)
+            if has_status
+            else transport.post(url, data)
         )
+        future = asyncio.run_coroutine_threadsafe(coro, self._aloop)
         if call is not None and call.attach(future):
             future.cancel()
         try:
-            return future.result()
+            result = future.result()
         finally:
             if call is not None:
                 call.detach()
+        if has_status:
+            status, text = result
+            self._last_post_status = status
+            self._note_refusal(status, text)
+            return text
+        return result
 
     def _start_session_reaper(self):
         """No-op: there is no ``requests`` session to reap."""

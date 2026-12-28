@@ -460,6 +460,75 @@ class TestAsyncVisdomConstruction(tornado.testing.AsyncTestCase):
         client, _ = await make_client()
         assert not hasattr(client.client, "session_reaper_thread")
 
+    @gen_test
+    async def test_create_records_rejected_env_registration_status(self):
+        """A 4xx response to the opening ``/env/<eid>`` POST must leave
+        ``_env_registered`` False, matching the synchronous client."""
+
+        class _FakeResponse:
+            code = 403
+            body = b'{"success": false, "error": "readonly"}'
+
+        transport = _AsyncTransport("http://localhost", 8097)
+
+        async def _fake_fetch(_request):
+            return _FakeResponse()
+
+        transport._fetch = _fake_fetch
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert client.client._env_registered is False
+            assert client.client._last_post_status == 403
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_worker_thread_sees_response_status_and_logs_refusal_once(self):
+        """``_handle_post`` records ``_last_response_status`` on the worker
+        thread that ran the call, and logs each distinct refusal only once."""
+
+        class _FakeResponse:
+            code = 403
+            body = b'{"success": false, "error": "readonly"}'
+
+        transport = _AsyncTransport("http://localhost", 8097)
+
+        async def _fake_fetch(_request):
+            return _FakeResponse()
+
+        transport._fetch = _fake_fetch
+        seen_on_worker = []
+
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            orig_send = client.client._send
+
+            def _capture_status(*args, **kwargs):
+                result = orig_send(*args, **kwargs)
+                seen_on_worker.append(
+                    (
+                        threading.current_thread().ident,
+                        client.client._last_response_status,
+                        client.client._last_post_status,
+                    )
+                )
+                return result
+
+            client.client._send = _capture_status
+            loop_tid = threading.current_thread().ident
+            with patch("visdom.logger.warning") as warn:
+                # Reset refusal dedup set so we verify this single call warns once.
+                client.client._refusals_seen.clear()
+                await client.text("hello", win="w1")
+            assert len(seen_on_worker) == 1
+            worker_tid, resp_status, post_status = seen_on_worker[0]
+            assert worker_tid != loop_tid
+            assert resp_status == 403
+            assert post_status == 403
+            assert warn.call_count == 1
+        finally:
+            await client.shutdown()
+
 
 class TestTransportHTTPClient(tornado.testing.AsyncTestCase):
     @gen_test
