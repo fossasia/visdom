@@ -17,6 +17,8 @@ import math
 import os
 import shutil
 import threading
+from collections import deque
+from functools import lru_cache
 
 
 def _to_scalar(value):
@@ -42,6 +44,49 @@ def _check_not_symlink(path, label):
         raise ValueError(f"Refusing to follow symlink for {label}")
 
 
+def _stamp(handle):
+    info = os.fstat(handle.fileno())
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class _PageIndex:
+    """Sparse seek hints for one file. Offsets count valid, unfiltered records."""
+
+    stride = 4096
+
+    def __init__(self):
+        self.stamp = None
+        self.positions = deque(maxlen=1024)
+        self.count = None
+
+    def check(self, handle):
+        stamp = _stamp(handle)
+        if stamp != self.stamp:
+            # A replacement, external edit or interrupted append invalidates
+            # both the byte offsets and the number of valid records.
+            self.positions.clear()
+            self.count = 0 if stamp[2] == 0 else None
+            self.stamp = stamp
+
+    def start(self, offset):
+        for point, position in reversed(self.positions):
+            if point <= offset:
+                return point, position
+        return 0, 0
+
+    def appended(self, handle, start, lines):
+        handle.flush()
+        self.stamp = _stamp(handle)
+        if self.count is None:
+            return  # An existing file is indexed as it is read.
+        # json.dumps uses ASCII escapes, so each character takes one byte.
+        for line in lines:
+            if self.count % self.stride == 0:
+                self.positions.append((self.count, start))
+            self.count += 1
+            start += len(line) + len(os.linesep)
+
+
 class ScalarHistoryStore:
     """Append-only JSONL archive for scalar plot points.
 
@@ -52,6 +97,7 @@ class ScalarHistoryStore:
     def __init__(self, root_dir):
         self.root_dir = os.path.realpath(os.path.join(os.fspath(root_dir), "history"))
         self._lock = threading.RLock()
+        self._index = lru_cache(maxsize=32)(lambda path: _PageIndex())
 
     def _env_dir(self, eid):
         if not isinstance(eid, str) or not eid:
@@ -100,10 +146,13 @@ class ScalarHistoryStore:
             raise ValueError("Invalid record in history file")
         return record
 
-    @staticmethod
-    def _iter_records(path):
-        """Yield valid points in file order, skipping malformed records."""
+    def _iter_records(self, path, offset=0):
+        """Seek near an unfiltered offset, counting only valid records."""
         with open(path, "rb") as handle:
+            index = self._index(path)
+            index.check(handle)
+            point, position = index.start(offset)
+            handle.seek(position)
             for line in handle:
                 stripped = line.strip()
                 if not stripped:
@@ -114,7 +163,14 @@ class ScalarHistoryStore:
                     # A partial tail ends the iteration naturally. A damaged
                     # line in the middle must not hide later valid appends.
                     continue
-                yield record
+                if point % index.stride == 0 and (
+                    not index.positions or point > index.positions[-1][0]
+                ):
+                    index.positions.append((point, handle.tell() - len(line)))
+                point += 1
+                if point > offset:
+                    yield record
+            index.count = point
 
     def append(self, eid, win_id, trace_name, xs, ys):
         """Append scalar ``(x, y)`` pairs for *trace_name* and return the count written.
@@ -144,12 +200,16 @@ class ScalarHistoryStore:
             # Keep damaged bytes intact. A missing newline must never join
             # the next batch to a torn write or to a valid final record.
             with open(path, "a+b") as handle:
+                index = self._index(path)
+                index.check(handle)
                 handle.seek(0, os.SEEK_END)
                 if handle.tell():
                     handle.seek(-1, os.SEEK_END)
                     if handle.read(1) != b"\n":
                         handle.write(b"\n")
+                start = handle.tell()
                 handle.write((os.linesep.join(lines) + os.linesep).encode("utf-8"))
+                index.appended(handle, start, lines)
         return len(lines)
 
     def read(self, eid, win_id, trace_name=None, offset=0, limit=None):
@@ -167,12 +227,15 @@ class ScalarHistoryStore:
             path = self._window_path(eid, win_id)
             if not os.path.exists(path):
                 return []
-            for record in self._iter_records(path):
-                if target_trace is not None and record["t"] != target_trace:
-                    continue
-                if matched < offset:
-                    matched += 1
-                    continue
+            # A trace filter changes what the offset counts.
+            start = offset if target_trace is None else 0
+            for record in self._iter_records(path, start):
+                if target_trace is not None:
+                    if record["t"] != target_trace:
+                        continue
+                    if matched < offset:
+                        matched += 1
+                        continue
                 results.append(
                     {
                         "trace": record["t"],
@@ -180,10 +243,35 @@ class ScalarHistoryStore:
                         "y": record["y"],
                     }
                 )
-                matched += 1
                 if limit is not None and len(results) >= limit:
                     break
         return results
+
+    def read_page_step(self, eid, win_id, offset, limit, *, step=0):
+        """Read one page, or return None after advancing a cold index.
+
+        Resubmit between steps so a deep first read after a restart does
+        not monopolize the storage worker. No file or lock stays open.
+        """
+        with self._lock:
+            path = self._window_path(eid, win_id)
+            if not os.path.exists(path):
+                return []
+            index = self._index(path)
+            with open(path, "rb") as handle:
+                index.check(handle)
+            start, _ = index.start(offset)
+            # If competing readers evicted the hints between steps, finish
+            # in one pass instead of retrying the same prefix forever.
+            if offset - start <= index.stride or start < step * index.stride:
+                return self.read(eid, win_id, offset=offset, limit=limit)
+            # Read through the next checkpoint. A very old page may have
+            # fallen out of the bounded index. Rebuild from the beginning.
+            if index.positions and offset < index.positions[0][0]:
+                index.positions.clear()
+            if next(self._iter_records(path, start + index.stride), None) is None:
+                return []
+            return None
 
     def count(self, eid, win_id, trace_name=None):
         """Return the number of archived points matching ``(eid, win_id, trace_name)``."""

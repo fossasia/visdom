@@ -164,6 +164,31 @@ class TestScalarHistory(VisdomHTTPTestCase):
         for axis in ("x", "y"):
             assert live[axis] == [p[axis] for p in points[-2:]]
 
+    def test_cold_page_allows_a_save_between_chunks_and_reuses_offsets(self):
+        xs = list(range(9000))
+        self.archive(plot_data(x=xs, y=xs))
+        scalar_history._cached_store.cache_clear()
+        submit = scalar_history.run_on_storage_executor
+        steps = []
+
+        async def save_during_scan(*args):
+            result = await submit(*args)
+            steps.append(args[-1])
+            if len(steps) == 1:
+                assert result is None
+                saved = await self.http_client.fetch(
+                    self.get_url("/save"), method="POST", body='{"data": ["main"]}'
+                )
+                assert saved.code == 200
+            return result
+
+        with patch.object(scalar_history, "run_on_storage_executor", save_during_scan):
+            page = self.page(8998, 2)
+            assert [p["x"] for p in page["points"]] == [8998, 8999]
+            assert steps == [0, 1, 2]
+            assert self.page(8998, 2) == page
+            assert steps[-1] == 0 and len(steps) == 4
+
     def test_delete_during_archive_write_does_not_recreate_environment(self):
         self.archive(plot_data(), eid="other")
         submit = scalar_history.run_on_storage_executor

@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from contextlib import AsyncExitStack
+from functools import lru_cache
 
 from tornado.web import HTTPError
 
@@ -26,12 +27,17 @@ from visdom.utils.server_utils import (
 from visdom.utils.shared_utils import copy_json_data, get_rand_id
 
 
+# Keep seek hints between requests, bounded across workspaces. Check the
+# history directory on every access, even when a store is already cached.
+_cached_store = lru_cache(maxsize=8)(ScalarHistoryStore)
+
+
 def _store(root):
     # Resolve paths only on the storage worker. The archive root itself must
     # stay under the current workspace, including when purging an environment.
     if os.path.islink(os.path.join(root, "history")):
         raise OSError("Refusing a symlinked history directory")
-    return ScalarHistoryStore(root)
+    return _cached_store(os.path.realpath(root))
 
 
 def delete_history(root, eid):
@@ -258,8 +264,8 @@ async def write_if_archived(handler, args, eid, *, update_handler=None):
             return True
 
 
-def _read(root, eid, key, offset, limit):
-    return _store(root).read(eid, key, offset=offset, limit=limit + 1)
+def _read(root, eid, key, offset, limit, step=0):
+    return _store(root).read_page_step(eid, key, offset, limit + 1, step=step)
 
 
 async def read_page(handler, eid, win, options):
@@ -281,9 +287,21 @@ async def read_page(handler, eid, win, options):
         or not handler.env_path
     ):
         raise HTTPError(400, reason="window does not have an archive")
-    points = await run_on_storage_executor(
-        handler, _read, handler.env_path, eid, pane["history_id"], offset, limit
-    )
+    # Let queued saves and appends run between chunks of a cold scan.
+    step = 0
+    points = None
+    while points is None:
+        points = await run_on_storage_executor(
+            handler,
+            _read,
+            handler.env_path,
+            eid,
+            pane["history_id"],
+            offset,
+            limit,
+            step,
+        )
+        step += 1
     handler.write_json(
         {"offset": offset, "points": points[:limit], "has_more": len(points) > limit}
     )
