@@ -717,6 +717,17 @@ def test_mesh_edges_accept_object_dtype_vertices(capture_send):
     assert trace(sent)["y"] == [0, 2.5, None]
 
 
+def test_mesh_accepts_whole_decimal_and_fraction_object_indices(capture_send):
+    from decimal import Decimal
+    from fractions import Fraction
+
+    X = np.array([[0, 0], [1, 0], [1, 1]])
+    for values in ([[Decimal(0), Decimal(1)]], [[Fraction(0), Fraction(1)]]):
+        sent = capture_send(lambda v: v.mesh(X=X, Y=np.array(values, dtype=object)))
+        assert trace(sent)["x"] == [0, 1, None]
+        assert trace(sent)["y"] == [0, 0, None]
+
+
 def test_mesh_reads_color_and_opacity_from_opts(capture_send):
     sent = capture_send(
         lambda v: v.mesh(

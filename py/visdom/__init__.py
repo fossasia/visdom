@@ -6222,7 +6222,7 @@ class Visdom(object):
                     if isinstance(value, (bool, np.bool_)):
                         raise AssertionError("Y must hold whole vertex indices")
                     try:
-                        if not np.isfinite(value):
+                        if not math.isfinite(value):
                             raise AssertionError("Y must hold whole vertex indices")
                     except TypeError:
                         raise AssertionError("Y must hold whole vertex indices")
