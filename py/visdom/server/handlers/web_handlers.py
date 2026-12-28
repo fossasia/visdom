@@ -2020,6 +2020,12 @@ class ExperimentLogHandler(BaseHandler):
 
     All three actions write, so the endpoint is rejected with 403 while the
     server runs in readonly mode.
+
+    The body is decoded by the shared ``_decode_json_body``. Malformed JSON, a
+    non-object body, Unicode whitespace JSON does not permit, and JSON nested
+    past the decoder's recursion limit are a 400 and store nothing. An empty
+    body, including one that holds only JSON whitespace, is read as ``{}`` and
+    logs the default experiment on ``main``.
     """
 
     VALID_ACTIONS = ("log", "metrics", "finish")
@@ -2041,6 +2047,10 @@ class ExperimentLogHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="unknown action {0!r}".format(action)
             )
+
+        raw_eid = args.get("eid")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise tornado.web.HTTPError(400, reason="'eid' must be a string")
 
         eid = extract_eid(args)
 
@@ -2146,10 +2156,7 @@ class ExperimentLogHandler(BaseHandler):
         "Experiment logging is disabled while the server is in readonly mode"
     )
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentSearchHandler(BaseHandler):
