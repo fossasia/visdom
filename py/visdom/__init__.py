@@ -5868,6 +5868,10 @@ class Visdom(object):
                     with np.errstate(over="ignore", under="ignore"):
                         scale = max_mag / opts["normalize"]
                     nonzero_vectors = finite_mask & ((X != 0) | (Y != 0))
+                    # NumPy 1.x can narrow a scalar divisor to the array dtype.
+                    # Keep the components in the magnitude's working precision.
+                    X = X.astype(magnitude.dtype, copy=False)
+                    Y = Y.astype(magnitude.dtype, copy=False)
                     X = np.where(np.isfinite(X), X, np.nan)
                     Y = np.where(np.isfinite(Y), Y, np.nan)
                     if scale >= np.finfo(magnitude.dtype).tiny and np.isfinite(scale):
