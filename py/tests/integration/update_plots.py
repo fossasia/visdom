@@ -238,6 +238,84 @@ class TestHeatmapMismatch(PlotUpdateTestCase):
         self.assertEqual(resp.code, 400)
         self.assertEqual(self.get_win_data(win), before)
 
+    def test_multi_heatmap_directional_updates_rejected_even_with_matching_labels(self):
+        trace = {
+            "type": "heatmap",
+            "z": [[1, 2], [3, 4]],
+            "x": ["a", "b"],
+            "y": ["c", "d"],
+        }
+        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
+            with self.subTest(direction=direction):
+                win = self.create_window([trace, trace])
+                before = self.get_win_data(win)
+                if direction.endswith("Row"):
+                    data = {
+                        "type": "heatmap",
+                        "z": [[5, 6]],
+                        "x": ["a", "b"],
+                        "y": ["e"],
+                    }
+                else:
+                    data = {
+                        "type": "heatmap",
+                        "z": [[5], [6]],
+                        "x": ["e"],
+                        "y": ["c", "d"],
+                    }
+                resp = self.update(win, [data, data], append=True, updateDir=direction)
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_named_heatmap_update_in_multi_trace_pane_remains_supported(self):
+        trace = {
+            "type": "heatmap",
+            "z": [[1, 2], [3, 4]],
+            "x": ["a", "b"],
+            "y": ["c", "d"],
+        }
+        win = self.create_window([dict(trace, name="one"), dict(trace, name="two")])
+        resp = self.update(
+            win,
+            [{"type": "heatmap", "z": [[5, 6]], "x": ["a", "b"], "y": ["e"]}],
+            name="two",
+            append=True,
+            updateDir="appendRow",
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.traces(win)[0]["z"], [[1, 2], [3, 4]])
+        self.assertEqual(self.traces(win)[1]["z"], [[1, 2], [3, 4], [5, 6]])
+
+    def test_equivalent_integer_and_float_labels_match(self):
+        for direction in ("appendRow", "prependRow", "appendColumn", "prependColumn"):
+            for stored, incoming in (([1.0, 2.0], [1, 2]), ([1, 2], [1.0, 2.0])):
+                with self.subTest(direction=direction, stored=stored):
+                    if direction.endswith("Row"):
+                        win = self.create_heatmap(x=stored)
+                        resp = self.update_heatmap(
+                            win, [[5, 6]], direction, x=incoming, y=["e"]
+                        )
+                        expected = (
+                            [[1, 2], [3, 4], [5, 6]]
+                            if direction.startswith("append")
+                            else [[5, 6], [1, 2], [3, 4]]
+                        )
+                        axis = "x"
+                    else:
+                        win = self.create_heatmap(y=stored)
+                        resp = self.update_heatmap(
+                            win, [[5], [6]], direction, x=["e"], y=incoming
+                        )
+                        expected = (
+                            [[1, 2, 5], [3, 4, 6]]
+                            if direction.startswith("append")
+                            else [[5, 1, 2], [6, 3, 4]]
+                        )
+                        axis = "y"
+                    self.assertEqual(resp.code, 200)
+                    self.assertEqual(self.heatmap_z(win), expected)
+                    self.assertEqual(self.traces(win)[0][axis], stored)
+
     def test_boolean_labels_do_not_match_numeric_labels(self):
         for stored, incoming in (([0, 1], [False, True]), ([False, True], [0, 1])):
             with self.subTest(stored=stored, incoming=incoming):
