@@ -18,13 +18,19 @@ import logging
 import time
 import types
 from collections import deque
+from collections.abc import Mapping
 from enum import Enum
 
 import tornado.ioloop
 import tornado.escape
-from visdom.server.handlers.base_handlers import BaseWebSocketHandler, BaseHandler
+import tornado.web
+from visdom.server.handlers.base_handlers import (
+    BaseWebSocketHandler,
+    BaseHandler,
+    _decode_json_body,
+)
 from visdom.server.workspace_manager import WorkspaceAuthError
-from visdom.utils.shared_utils import get_rand_id, NanSafeEncoder
+from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
     check_auth,
     broadcast_envs,
@@ -34,6 +40,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     escape_eid,
+    hold_envs,
     push_deleted_off_loop,
     pop_deleted_off_loop,
     broadcast_undo_state,
@@ -49,6 +56,17 @@ from visdom.experiments import retarget_experiment
 WS_POLICY_VIOLATION = 1008
 WS_TRY_AGAIN_LATER = 1013
 WS_REASON_BYTES = 123
+
+STORAGE_LIMITED_CMDS = (
+    "save",
+    "save_all",
+    "save_layouts",
+    "undo",
+    "layout_item_update",
+    "update_plot_layout",
+    "update_comment",
+)
+STORAGE_LIMITED_TABLE_OPS = ("edit_cell", "edit_header", "add_row", "add_col")
 
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
@@ -74,6 +92,18 @@ WS_REASON_BYTES = 123
 
 def close_reason(message):
     return message.encode("utf-8")[:WS_REASON_BYTES].decode("utf-8", "ignore")
+
+
+def _decode_socket_message(message):
+    try:
+        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError):
+        logging.warning("ignoring malformed socket message")
+        return None
+    if not isinstance(msg, dict):
+        logging.warning("ignoring non-object socket message")
+        return None
+    return msg
 
 
 class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
@@ -140,12 +170,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         yields the loop to everyone else while the file is being written.
         """
         logging.info(f"from visdom client: {message}")
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
 
         cmd = msg.get("cmd")
         if self.readonly:
             return
-        refusal = self.storage_refusal() if cmd in ("save", "save_layouts") else None
+        refusal = (
+            self.storage_refusal()
+            if (
+                cmd in STORAGE_LIMITED_CMDS
+                or (cmd == "table_edit" and msg.get("op") in STORAGE_LIMITED_TABLE_OPS)
+            )
+            else None
+        )
         if refusal:
             notify(self, refusal, type="error", target_subs=[self])
             return
@@ -154,24 +193,25 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             if "data" in msg and "eid" in msg:
                 logging.info(f"closing window {msg['data']}")
                 eid = escape_eid(msg["eid"])
-                if eid not in self.state:
-                    return
                 # One pop, under the escaped id. Popping a second time under the
                 # raw id used to blank out p_data before the event was built, so
                 # sources always saw pane_data: None -- and when the raw id was
                 # not itself a key in state, the lookup returned None and the
                 # close was never announced at all.
-                env = self.state[eid]
-                p_data = env["jsons"].pop(msg["data"], None)
-                if p_data is not None:
-                    undo_count = await push_deleted_off_loop(
-                        self, eid, msg["data"], p_data
-                    )
-                else:
-                    # Closing a pane that is already gone still reports the
-                    # depth, and reading it here would put the file back on the
-                    # loop the push it replaces was just taken off.
-                    undo_count = await count_deleted_off_loop(self, eid)
+                env = await ensure_env_loaded(self, eid)
+                if env is None:
+                    return
+                with hold_envs(self, [eid]):
+                    p_data = env["jsons"].pop(msg["data"], None)
+                    if p_data is not None:
+                        undo_count = await push_deleted_off_loop(
+                            self, eid, msg["data"], p_data
+                        )
+                    else:
+                        # Closing a pane that is already gone still reports the
+                        # depth, and reading it here would put the file back on the
+                        # loop the push it replaces was just taken off.
+                        undo_count = await count_deleted_off_loop(self, eid)
                 if self.state.get(eid) is not env:
                     # A delete_env landed while the undo stack was being
                     # written. The env this close belongs to is gone -- along
@@ -192,10 +232,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         elif cmd == "undo":
             if "eid" in msg:
                 eid = escape_eid(msg["eid"])
-                if eid not in self.state:
+                env_before = await ensure_env_loaded(self, eid)
+                if env_before is None:
                     return
-                env_before = self.state[eid]
-                popped, undo_count = await pop_deleted_off_loop(self, eid)
+                with hold_envs(self, [eid]):
+                    popped, undo_count = await pop_deleted_off_loop(self, eid)
                 if self.state.get(eid) is not env_before:
                     # delete_env ran while the stack was being popped; putting
                     # the pane back would have raised on an env that is no
@@ -204,6 +245,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 if popped:
                     win_id, p_data = popped
                     env = self.state[eid]["jsons"]
+                    if win_id in env:
+                        # A window was created under this id since the close,
+                        # usually by an append to it. Restoring over it would
+                        # lose that window, so the pane comes back under a new id.
+                        win_id = p_data["id"] = get_new_window_id()
                     max_i = max((p.get("i", -1) for p in env.values()), default=-1)
                     p_data["i"] = max_i + 1
                     env[win_id] = p_data
@@ -221,6 +267,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             # save localStorage window metadata
             if "data" in msg and "eid" in msg:
                 msg["eid"] = escape_eid(msg["eid"])
+                if not isinstance(msg["data"], Mapping):
+                    # Saved as the env's ``reload``, which every reader of the
+                    # env assumes is an object.
+                    logging.warning(
+                        f"save: layout for env {msg['eid']!r} is not an object,"
+                        " dropping save"
+                    )
+                    notify(
+                        self,
+                        f"Environment '{msg['eid']}' was not saved: its layout"
+                        " is not an object.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
                 prev_eid = escape_eid(msg["prev_eid"]) if msg.get("prev_eid") else None
                 if prev_eid not in self.state:
                     return
@@ -230,9 +291,8 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # copying a cold env carries its source's id rather than its
                 # data, and the retarget below would then reach for the file
                 # from here, on the loop.
-                source = self.state[prev_eid]
-                await ensure_env_loaded(self, prev_eid)
-                if self.state.get(prev_eid) is not source:
+                source = await ensure_env_loaded(self, prev_eid)
+                if source is None:
                     # the env being saved under a new id was deleted while it
                     # was being read; there is nothing left to copy.
                     return
@@ -295,6 +355,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
             if packet.get("pane_data") is not False:
+                environment = await ensure_env_loaded(self, eid)
+                if environment is None:
+                    return
                 pane = environment["jsons"].get(target)
                 if pane is None:
                     logging.warning(
@@ -320,7 +383,10 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     f" not found, dropping event"
                 )
                 return
-            self.state[eid]["reload"][win] = msg.get("data")
+            environment = await ensure_env_loaded(self, eid)
+            if environment is None:
+                return
+            environment["reload"][win] = msg.get("data")
             self.mark_dirty(eid)
 
         elif cmd == "update_plot_layout":
@@ -341,7 +407,10 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            env = self.state[eid]["jsons"]
+            environment = await ensure_env_loaded(self, eid)
+            if environment is None:
+                return
+            env = environment["jsons"]
             if win not in env:
                 logging.warning(
                     f"update_plot_layout: pane {win!r} not found"
@@ -423,7 +492,10 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            env = self.state[eid]["jsons"]
+            environment = await ensure_env_loaded(self, eid)
+            if environment is None:
+                return
+            env = environment["jsons"]
             if win not in env:
                 logging.warning(
                     f"update_comment: pane {win!r} not found"
@@ -471,7 +543,10 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            env = self.state[eid]["jsons"]
+            environment = await ensure_env_loaded(self, eid)
+            if environment is None:
+                return
+            env = environment["jsons"]
             p = env.get(win)
             if p is None or p.get("type") != "table":
                 logging.warning(
@@ -658,7 +733,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     f" (eid={eid!r}, target={win!r}), dropping event"
                 )
                 return
-            env = self.state.get(eid)
+            env = await ensure_env_loaded(self, eid)
             if env is None:
                 logging.warning(
                     f"pop_embeddings_pane: env {eid!r} not found, dropping event"
@@ -747,7 +822,9 @@ class VisSocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
             self.sources.pop(self.sid, None)
 
     async def on_message(self, message):
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
         cmd = msg.get("cmd")
 
         if cmd == "echo":
@@ -862,10 +939,12 @@ class SocketFailureReason(Enum):
         return resp
 
 
-def _spawn_socket(cls, server_state, request):
+def _spawn_socket(cls, server_state, request, application):
     """Construct a polling socket wrapper using shared server state."""
     wrapper = cls()
     wrapper.request = request
+    # Signed-cookie verification needs the application before open() runs.
+    wrapper.application = application
     wrapper.initialize(server_state)
     return wrapper
 
@@ -887,19 +966,36 @@ def WrapSocketWrapper(BaseWrapper):
             here the way the WebSocket edge awaits it: the response still goes
             out only once the command has been carried out.
             """
-            args = tornado.escape.json_decode(
-                tornado.escape.to_basestring(self.request.body)
+            args = _decode_json_body(
+                self.request.body, blank_body_reason="request body must be valid JSON"
             )
             msg_type = args.get("message_type")
             sid = args.get("sid")
+            if sid is not None and not isinstance(sid, str):
+                raise tornado.web.HTTPError(400, reason="invalid field: 'sid'")
 
-            if BaseWrapper == VisSocketWrapper and sid is None:
+            if msg_type == "send" and "message" in args:
+                msg = args["message"]
+                if not isinstance(msg, str):
+                    raise tornado.web.HTTPError(
+                        400, reason="'message' must be a JSON-encoded string"
+                    )
+                _decode_json_body(
+                    msg,
+                    blank_body_reason="'message' must be valid JSON",
+                    label="'message'",
+                )
+
+            if BaseWrapper == VisSocketWrapper and sid is None and msg_type != "send":
                 # open() logs the peer it is mocking a socket for, so the
                 # wrapper needs a request the same way the subscriber path
                 # below gives it one. Without it every polling client raised
                 # AttributeError here and never got a sid back.
                 new_sub = _spawn_socket(
-                    VisSocketWrapper, self.server_state, self.request
+                    VisSocketWrapper,
+                    self.server_state,
+                    self.request,
+                    self.application,
                 )
                 self.write(json.dumps(_spawned(new_sub)))
                 return
@@ -922,15 +1018,14 @@ def WrapSocketWrapper(BaseWrapper):
                 messages = socket_wrap.get_messages()
                 self.write(json.dumps({"success": True, "messages": messages}))
             elif msg_type == "send":
-                msg = args.get("message")
-                if msg is None:
+                if "message" not in args:
                     self.write(
                         json.dumps(
                             SocketFailureReason.MISSING_MESSAGE.to_failure_response()
                         )
                     )
                 else:
-                    await socket_wrap.on_message(msg)
+                    await socket_wrap.on_message(args["message"])
                     self.write(json.dumps({"success": True}))
             else:
                 self.write(
@@ -946,10 +1041,14 @@ def WrapSocketWrapper(BaseWrapper):
         @check_auth
         def _get(self):
             """Create a new socket wrapper for this requester, return the id"""
-            new_sub = _spawn_socket(SocketWrapper, self.server_state, self.request)
+            new_sub = _spawn_socket(
+                SocketWrapper, self.server_state, self.request, self.application
+            )
             self.write(json.dumps(_spawned(new_sub)))
 
         WrappedSocketWrap.get = _get
+        # Each GET registers a new polling subscriber.
+        WrappedSocketWrap.get_changes_state = True
 
     return WrappedSocketWrap
 

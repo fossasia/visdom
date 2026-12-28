@@ -13,6 +13,7 @@ handlers that remembered to apply it.
 """
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -23,6 +24,8 @@ import tornado.testing
 from visdom.data_model import JSONStore
 from visdom.experiments import ExperimentStore
 from visdom.server.app import Application
+
+from testutils.fakes import FakeSocket
 
 pytestmark = pytest.mark.integration
 
@@ -154,6 +157,31 @@ class TestReadonlyRefusesUpload(ReadonlyEndpointCase):
         self.assertIn("Uploads", json.loads(response.body)["error"])
 
 
+class TestReadonlyRefusesEnvCreation(ReadonlyEndpointCase):
+    """``POST /env/<id>`` reads an environment with a ``sid`` and creates one with
+    an ``eid``. Only the second is a write."""
+
+    def test_creating_an_environment_is_refused(self):
+        self.assertRefused(self.post_json("/env/anything", {"eid": "new-env"}))
+
+    def test_the_refusal_creates_no_environment(self):
+        self.post_json("/env/anything", {"eid": "new-env"})
+        self.assertNotIn("new-env", self._app.state)
+
+    def test_the_refusal_tells_no_one(self):
+        socket = FakeSocket(sid="sub_0", eid="main")
+        self._app.subs["sub_0"] = socket
+        self.post_json("/env/anything", {"eid": "new-env"})
+        self.assertNotIn("env_update", socket.commands())
+
+    def test_reading_an_environment_is_still_allowed(self):
+        socket = FakeSocket(sid="sub_0", eid="main")
+        self._app.subs["sub_0"] = socket
+        response = self.post_json("/env/main", {"sid": "sub_0"})
+        self.assertEqual(response.code, 200)
+        self.assertIn("layout", socket.commands())
+
+
 class TestReadonlyAllowsReads(ReadonlyEndpointCase):
     """Readonly disables writing, not reading: the query endpoints still answer."""
 
@@ -167,6 +195,30 @@ class TestReadonlyAllowsReads(ReadonlyEndpointCase):
     def test_compare_is_allowed(self):
         response = self.post_json("/experiments/compare", {"env_ids": ["run-a"]})
         self.assertEqual(response.code, 200)
+
+
+class TestReadonlyShutdown(ReadonlyEndpointCase):
+    """Shutting down a readonly server must not write anything to disk."""
+
+    def test_shutdown_storage_skips_saving(self):
+        self._app.state["ephemeral"] = {"jsons": {}, "reload": {}}
+        before = set(os.listdir(self._tmp_dir))
+        self._app.shutdown_storage()
+        after = set(os.listdir(self._tmp_dir))
+        self.assertEqual(before, after)
+        self.assertNotIn("ephemeral.json", after)
+
+    def test_shutdown_storage_skips_saving_workspaces(self):
+        space = self._app.workspace_env_manager.space("ws-readonly")
+        space.state["ws-ephemeral"] = {"jsons": {}, "reload": {}}
+        space.dirty_envs["ws-ephemeral"] = 1
+        ws_dir = space.env_path
+        before = set(os.listdir(ws_dir)) if os.path.isdir(ws_dir) else set()
+        self._app.shutdown_storage()
+        after = set(os.listdir(ws_dir)) if os.path.isdir(ws_dir) else set()
+        self.assertEqual(before, after)
+        self.assertNotIn("ws-ephemeral.json", after)
+        self.assertFalse(space.dirty_envs)
 
 
 class TestWritableServerStillWrites(ReadonlyEndpointCase):
@@ -186,6 +238,22 @@ class TestWritableServerStillWrites(ReadonlyEndpointCase):
             "/experiments/hparams", {"eid": "main", "query": "lr = 0.1"}
         )
         self.assertEqual(response.code, 200)
+
+    def test_creating_an_environment_is_accepted(self):
+        response = self.post_json("/env/anything", {"eid": "new-env"})
+        self.assertEqual(response.code, 200)
+        self.assertIn("new-env", self._app.state)
+
+    def test_shutdown_storage_saves_environments(self):
+        self._app.state["saved-on-stop"] = {"jsons": {}, "reload": {}}
+        self._app.shutdown_storage()
+        self.assertIn("saved-on-stop.json", os.listdir(self._tmp_dir))
+
+    def test_shutdown_storage_saves_workspaces(self):
+        space = self._app.workspace_env_manager.space("ws-writable")
+        space.state["ws-saved"] = {"jsons": {}, "reload": {}}
+        self._app.shutdown_storage()
+        self.assertIn("ws-saved.json", os.listdir(space.env_path))
 
 
 if __name__ == "__main__":

@@ -58,6 +58,34 @@ test.describe('plot redraws', () => {
     await waitForPlotRender(page);
   });
 
+  test('draws an open freeform path and switches back to zoom', async ({
+    page,
+  }) => {
+    const graph = page.locator(plotSelector).first();
+    await graph.hover();
+    await graph.getByRole('button', { name: 'Draw open freeform' }).click();
+    await expect
+      .poll(() => graph.evaluate((el) => el._fullLayout.dragmode))
+      .toBe('drawopenpath');
+
+    const area = await graph.locator('.nsewdrag').first().boundingBox();
+    const x = area.x + area.width / 2;
+    const y = area.y + area.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 15, y + 10, { steps: 3 });
+    await page.mouse.move(x + 30, y, { steps: 3 });
+    await page.mouse.up();
+    await expect
+      .poll(() => graph.evaluate((el) => el.layout.shapes?.[0]?.path))
+      .toMatch(/^M/);
+
+    await graph.getByRole('button', { name: 'Zoom', exact: true }).click();
+    await expect
+      .poll(() => graph.evaluate((el) => el._fullLayout.dragmode))
+      .toBe('zoom');
+  });
+
   test('a redraw does not also resize the plot', async ({ page }) => {
     await openSmoothing(page, '20');
     await countPlotCalls(page);
@@ -207,3 +235,342 @@ test.describe('plot redraws', () => {
     expect(shared.sourceY).toEqual(before);
   });
 });
+
+test('a 2D mesh keeps its opacity and offers no smoothing', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await runDemo(page, 'plot_special_mesh_2d');
+  const graphs = page.locator(plotSelector);
+  await expect(graphs).toHaveCount(2);
+  await expect
+    .poll(() =>
+      graphs.evaluateAll((els) => els.map((el) => el.data?.[0]?.opacity))
+    )
+    .toEqual([0.25, 0.25]);
+  await expect(page.locator('button[title="smooth lines"]')).toHaveCount(0);
+});
+
+test('closing a 3D pane waits for its redraw and purges only that plot', async ({
+  page,
+  request,
+}) => {
+  const eid = 'plot-close-' + Date.now();
+  const plot = async (win) => {
+    const data = [{ type: 'scatter3d', name: win, x: [1], y: [2], z: [3] }];
+    const response = await request.post('/events', {
+      data: { eid, win, data, layout: {}, opts: { title: win } },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const pane = (win) => page.locator('.window').filter({ hasText: win });
+  const context = (win) =>
+    pane(win)
+      .locator('canvas')
+      .first()
+      .evaluateHandle(
+        (canvas) => canvas.getContext('webgl2') || canvas.getContext('webgl')
+      );
+  await plot('survivor');
+  await page.goto('/env/' + eid);
+  const survivor = await context('survivor');
+  await page.evaluate(() => {
+    window.purged = [];
+    const { purge, react } = Plotly;
+    Plotly.purge = (graph) => {
+      window.purged.push(graph.data[0].name);
+      return purge(graph);
+    };
+    Plotly.react = async (...args) => {
+      const graph = await react(...args);
+      if (graph.data[0].name === 'temporary') {
+        const redraw = Promise.withResolvers();
+        window.finishRedraw = redraw.resolve;
+        await redraw.promise;
+      }
+      return graph;
+    };
+  });
+  await plot('temporary');
+  await page.waitForFunction(() => Boolean(window.finishRedraw));
+  const closed = await context('temporary');
+  await pane('temporary').getByTitle('close', { exact: true }).click();
+  await expect(pane('temporary')).toHaveCount(0);
+  expect(await page.evaluate(() => window.purged)).toEqual([]);
+  await page.evaluate(() => window.finishRedraw());
+  await expect
+    .poll(() => page.evaluate(() => window.purged))
+    .toEqual(['temporary']);
+  expect(await closed.evaluate((gl) => gl.isContextLost())).toBe(true);
+  expect(await survivor.evaluate((gl) => gl.isContextLost())).toBe(false);
+});
+
+test('a live rolling trace keeps its newest samples', async ({
+  page,
+  request,
+}) => {
+  const eid = 'rolling-' + Date.now();
+  const trace = (x) => ({ type: 'scatter', name: 'loss', x, y: x });
+  const win = 'loss';
+  const post = async (route, data) => {
+    const response = await request.post(route, { data: { eid, win, ...data } });
+    expect(response.ok()).toBeTruthy();
+  };
+  await post('/events', {
+    opts: { max_points: 3 },
+    layout: {},
+    data: [trace([0, 1, 2, 3])],
+  });
+  await page.goto('/env/' + eid);
+  const xs = () =>
+    page.locator(plotSelector).evaluate((graph) => graph.data[0].x);
+  await expect.poll(xs).toEqual([1, 2, 3]);
+  await post('/update', { append: true, data: [trace([4, 5])] });
+  await expect.poll(xs).toEqual([3, 4, 5]);
+  await page.reload();
+  await expect.poll(xs).toEqual([3, 4, 5]);
+});
+
+test('zoomed date or category plot resets x-axis type and range on numeric update', async ({
+  page,
+  request,
+}) => {
+  const eid = 'xaxis-reset-' + Date.now();
+  const win = 'dual-axis-transition';
+  const post = async (data, layout) => {
+    const response = await request.post('/events', {
+      data: { eid, win, layout, data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const graph = page.locator(plotSelector);
+  const readXAxis = () =>
+    graph.evaluate((el) => ({
+      type: el._fullLayout?.xaxis?.type,
+      autorange: el._fullLayout?.xaxis?.autorange,
+      range: el._fullLayout?.xaxis?.range,
+    }));
+
+  await post(
+    [
+      {
+        type: 'scatter',
+        name: 'y1',
+        x: ['2023-01-01', '2023-01-02', '2023-01-03'],
+        y: [1, 2, 3],
+      },
+    ],
+    { xaxis: { type: 'date' } }
+  );
+  await page.goto('/env/' + eid);
+  await expect.poll(async () => (await readXAxis()).type).toBe('date');
+
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
+    })
+  );
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
+
+  await post(
+    [{ type: 'scatter', name: 'y1', x: [10, 20, 30], y: [4, 5, 6] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.type === 'linear' &&
+        axis.autorange === true &&
+        Array.isArray(axis.range) &&
+        axis.range[0] <= 10 &&
+        axis.range[1] >= 30
+      );
+    })
+    .toBe(true);
+
+  await post(
+    [{ type: 'scatter', name: 'y1', x: ['A', 'B', 'C'], y: [1, 2, 3] }],
+    { xaxis: { type: 'category' } }
+  );
+  await expect.poll(async () => (await readXAxis()).type).toBe('category');
+
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': [0.2, 1.5],
+    })
+  );
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
+
+  await post(
+    [{ type: 'scatter', name: 'y1', x: [100, 200, 300], y: [4, 5, 6] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.type === 'linear' &&
+        axis.autorange === true &&
+        Array.isArray(axis.range) &&
+        axis.range[0] <= 100 &&
+        axis.range[1] >= 300
+      );
+    })
+    .toBe(true);
+});
+
+test('zoomed date chart resets x-axis type and range when replaced by a categorical bar chart', async ({
+  page,
+  request,
+}) => {
+  const eid = 'xaxis-bar-reset-' + Date.now();
+  const win = 'date-to-bar-transition';
+  const post = async (data, layout) => {
+    const response = await request.post('/events', {
+      data: { eid, win, layout, data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const graph = page.locator(plotSelector);
+  const readXAxis = () =>
+    graph.evaluate((el) => ({
+      traceType: el._fullData?.[0]?.type,
+      type: el._fullLayout?.xaxis?.type,
+      autorange: el._fullLayout?.xaxis?.autorange,
+      range: el._fullLayout?.xaxis?.range,
+    }));
+
+  await post(
+    [
+      {
+        type: 'scatter',
+        name: 'y1',
+        x: ['2023-01-01', '2023-01-02', '2023-01-03'],
+        y: [1, 2, 3],
+      },
+    ],
+    { xaxis: { type: 'date' } }
+  );
+  await page.goto('/env/' + eid);
+  await expect.poll(async () => (await readXAxis()).type).toBe('date');
+
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': ['2023-01-01 12:00', '2023-01-02 12:00'],
+    })
+  );
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
+
+  // Bar charts sent by vis.bar(..., opts={'rownames': [...]}) omit layout.xaxis
+  await post(
+    [{ type: 'bar', x: ['train', 'val', 'test'], y: [10, 20, 15] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.traceType === 'bar' &&
+        axis.type === 'category' &&
+        axis.autorange === true &&
+        Array.isArray(axis.range) &&
+        typeof axis.range[0] === 'number' &&
+        axis.range[0] <= 0 &&
+        axis.range[1] >= 2
+      );
+    })
+    .toBe(true);
+
+  // Updating with the same categorical axis type should preserve user zoom
+  await graph.evaluate((el) =>
+    Plotly.relayout(el, {
+      'xaxis.autorange': false,
+      'xaxis.range': [0.2, 1.5],
+    })
+  );
+  await expect.poll(async () => (await readXAxis()).autorange).toBe(false);
+
+  await post(
+    [{ type: 'bar', x: ['train', 'val', 'test'], y: [12, 18, 22] }],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return axis.type === 'category' && axis.autorange === false;
+    })
+    .toBe(true);
+
+  // Replacing the zoomed categorical bar chart with date data resets zoom again
+  await post(
+    [
+      {
+        type: 'scatter',
+        name: 'y1',
+        x: ['2023-01-01', '2023-01-02', '2023-01-03'],
+        y: [1, 2, 3],
+      },
+    ],
+    {}
+  );
+  await expect
+    .poll(async () => {
+      const axis = await readXAxis();
+      return (
+        axis.traceType === 'scatter' &&
+        axis.type === 'date' &&
+        axis.autorange === true
+      );
+    })
+    .toBe(true);
+});
+
+for (const append of [true, false]) {
+  test(`labels first given to a ${
+    append ? 'append' : 'replace'
+  } are drawn`, async ({ page, request }) => {
+    const eid = 'labels-' + append + '-' + Date.now();
+    const win = 'points';
+    const trace = (extra) => ({
+      type: 'scatter',
+      name: '1',
+      mode: 'markers',
+      x: [1, 2],
+      y: [1, 2],
+      marker: { size: 10 },
+      ...extra,
+    });
+    const post = async (route, data) => {
+      const response = await request.post(route, {
+        data: { eid, win, ...data },
+      });
+      expect(response.ok()).toBeTruthy();
+    };
+    await post('/events', { opts: {}, layout: {}, data: [trace()] });
+    await page.goto('/env/' + eid);
+    const graph = page.locator(plotSelector);
+    await expect(graph.locator('.scatterlayer .point')).toHaveCount(2);
+    await expect(graph.locator('.scatterlayer .textpoint')).toHaveCount(0);
+
+    await post('/update', {
+      append,
+      explicit_opts: ['markersize'],
+      data: [
+        trace({
+          mode: 'markers+text',
+          text: ['first', 'second'],
+          marker: { size: 30 },
+        }),
+      ],
+    });
+    await expect(graph.locator('.scatterlayer .textpoint')).toContainText(
+      append ? ['', '', 'first', 'second'] : ['first', 'second']
+    );
+    const sizes = await graph.evaluate((el) => el.data[0].marker.size);
+    expect(sizes).toEqual(append ? [10, 10, 30, 30] : 30);
+  });
+}

@@ -21,12 +21,14 @@ import jsonpatch
 import logging
 import math
 import os
+import re
 import uuid
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
 
 import tornado.escape
+import tornado.web
 from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
@@ -41,6 +43,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     ensure_env_present,
+    hold_envs,
     check_readonly_message,
     reject_readonly,
     extract_eid,
@@ -51,21 +54,29 @@ from visdom.utils.server_utils import (
     warm_env,
     window,
     register_window,
+    _coordinate_rows,
     broadcast_envs,
     broadcast_tags,
+    env_is_valid,
+    broadcast_undo_state,
     escape_eid,
     compare_envs,
     load_env,
     broadcast,
+    is_legend,
     update_window,
+    scene_update_is_noop,
     hash_password_off_loop,
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
+    send_to_sources,
     LazyEnvData,
+    check_max_points,
+    trim_plot_points,
 )
 from visdom.server import internal, metrics
-from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
     Experiment,
@@ -108,20 +119,17 @@ class PostHandler(BaseHandler):
 class ExistsHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
-        if "win" not in args:
-            raise tornado.web.HTTPError(400, reason="missing required field: win")
+        win = _validated_win(args, required=True)
         eid = extract_eid(args)
-        if eid in handler.state and args["win"] in handler.state[eid]["jsons"]:
+        if eid in handler.state and win in handler.state[eid]["jsons"]:
             handler.write("true")
         else:
             handler.write("false")
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
@@ -136,6 +144,138 @@ class UpdateHandler(BaseHandler):
     #: what the append actually does.
     APPENDABLE_MARKER_PROPS = ("color",)
 
+    #: Per-point properties as (parent key, property, value Plotly defaults to).
+    POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
+
+    @staticmethod
+    def point_prop(trace, parent, prop):
+        """Read a per-point property, or None when the trace does not have it."""
+        owner = trace if parent is None else trace.get(parent)
+        return owner.get(prop) if isinstance(owner, dict) else None
+
+    @staticmethod
+    def point_count(trace):
+        """Number of points in a trace, counting a multicategory axis by row."""
+        # A trace placed by ``x0``/``dx`` has no ``x`` of its own.
+        rows = _coordinate_rows(trace, "x") or _coordinate_rows(trace, "y")
+        return len(rows[0][1]) if rows else 0
+
+    @staticmethod
+    def is_explicit(args, opt):
+        """Whether the caller chose ``opt`` rather than getting its default.
+
+        Clients that don't send ``explicit_opts`` are taken to have chosen
+        nothing, so a default they filled in never restyles an existing trace.
+        """
+        explicit = args.get("explicit_opts")
+        return isinstance(explicit, list) and opt in explicit
+
+    @staticmethod
+    def updated_mode(trace, new_trace, args):
+        """The display mode ``trace`` should have once ``new_trace`` is applied."""
+        current, new = trace.get("mode"), new_trace.get("mode")
+        if not isinstance(new, str) or new == current:
+            return current
+        if UpdateHandler.is_explicit(args, "mode"):
+            return new
+        # First labels on a trace: show them without dropping its lines/markers.
+        if (
+            isinstance(new_trace.get("text"), list)
+            and trace.get("text") is None
+            and "text" in new.split("+")
+        ):
+            if not isinstance(current, str) or current in ("", "none"):
+                return new
+            if "text" not in current.split("+"):
+                return current + "+text"
+        return current
+
+    @staticmethod
+    def point_props_are_appendable(target, new_trace, args):
+        """Whether the labels and sizes are lists already in step, or not lists."""
+        mode = UpdateHandler.updated_mode(target, new_trace, args)
+        if mode != target.get("mode"):
+            return False
+        plotted = UpdateHandler.point_count(target)
+        resized = UpdateHandler.is_explicit(args, "markersize")
+        for parent, prop, _ in UpdateHandler.POINT_PROPS:
+            current = UpdateHandler.point_prop(target, parent, prop)
+            new = UpdateHandler.point_prop(new_trace, parent, prop)
+            if isinstance(current, list):
+                if len(current) != plotted:
+                    return False
+            elif isinstance(new, list):
+                return False
+            elif prop == "size" and resized and new != current:
+                return False
+        return True
+
+    @staticmethod
+    def coordinates_are_appendable(target, new_trace):
+        """Whether every axis is a list on both sides, so extending cannot fail."""
+        axes = ("x", "y", "z") if target.get("type") == "scatter3d" else ("x", "y")
+        return all(
+            isinstance(trace.get(axis), list)
+            for trace in (target, new_trace)
+            for axis in axes
+        )
+
+    @staticmethod
+    def update_point_props(trace, idx, new_trace, args, record_ops=None):
+        """Carry labels and sizes over, called before the coordinates change."""
+        append = args.get("append")
+        mode = UpdateHandler.updated_mode(trace, new_trace, args)
+        if mode != trace.get("mode"):
+            trace["mode"] = mode
+        resized = UpdateHandler.is_explicit(args, "markersize")
+        plotted = UpdateHandler.point_count(trace)
+        added = UpdateHandler.point_count(new_trace)
+        for parent, prop, default in UpdateHandler.POINT_PROPS:
+            new = UpdateHandler.point_prop(new_trace, parent, prop)
+            current = UpdateHandler.point_prop(trace, parent, prop)
+            chosen = prop == "size" and resized and new is not None
+            if not isinstance(new, list) and not isinstance(current, list):
+                if not chosen or new == current:
+                    continue
+            owner = trace if parent is None else trace.setdefault(parent, {})
+            if isinstance(new, list):
+                values = new[:added]
+                values += [default] * (added - len(values))
+            elif append:
+                values = [default if new is None else new] * added
+            elif chosen:
+                owner[prop] = new
+                continue
+            elif plotted != added:
+                # The old values no longer line up with the points.
+                owner.pop(prop)
+                if new is not None:
+                    owner[prop] = new
+                continue
+            else:
+                # Kept, but a plot saved out of step is brought back in line.
+                values = current[:added] + [default] * (added - len(current))
+            if not append:
+                owner[prop] = values
+                continue
+            if not isinstance(current, list):
+                # Points already plotted keep the value they were sharing.
+                current = [default if current is None else current] * plotted
+                owner[prop] = current
+            # A plot saved before labels were carried over can be out of step.
+            del current[plotted:]
+            current += [default] * (plotted - len(current))
+            if record_ops is not None:
+                path = "/content/data/%d/%s" % (
+                    idx,
+                    prop if parent is None else parent + "/" + prop,
+                )
+                for at, value in enumerate(values, plotted):
+                    record_ops.append(
+                        {"op": "add", "path": "%s/%d" % (path, at), "value": value}
+                    )
+            current += values
+
     @staticmethod
     def resolve_trace_idxs(pdata, name):
         """Which traces of ``pdata`` an update naming ``name`` applies to.
@@ -146,7 +286,7 @@ class UpdateHandler(BaseHandler):
         """
         if name is None:
             return list(range(len(pdata)))
-        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+        return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -164,10 +304,17 @@ class UpdateHandler(BaseHandler):
         if isinstance(content, dict) and isinstance(content.get("layout"), dict):
             current = content["layout"]
             for key, val in (args.get("layout") or {}).items():
-                if val is not None and current.get(key) != val:
+                if val is None:
+                    continue
+                if key == "scene":
+                    if not scene_update_is_noop(content, val):
+                        return False
+                elif current.get(key) != val:
                     return False
         for key, val in (args.get("opts") or {}).items():
             if val is None:
+                continue
+            if key == "legend" and not is_legend(val):
                 continue
             if key == "caption":
                 if not isinstance(content, dict) or content.get("caption") != val:
@@ -201,6 +348,8 @@ class UpdateHandler(BaseHandler):
         if not isinstance(pdata, list):
             return True
         legend = args["opts"]["legend"]
+        if not is_legend(legend):
+            return True
         name = args.get("name")
         if name is not None:
             if not legend:
@@ -259,6 +408,23 @@ class UpdateHandler(BaseHandler):
                 return False
             if not UpdateHandler.marker_is_appendable(target, new_trace):
                 return False
+            if not UpdateHandler.coordinates_are_appendable(target, new_trace):
+                return False
+            if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
+                return False
+            for key in ("error_x", "error_y", "error_z"):
+                incoming = new_trace.get(key)
+                if not isinstance(incoming, dict):
+                    continue
+                existing = target.get(key)
+                for prop in ("array", "arrayminus"):
+                    if isinstance(incoming.get(prop), list) and (
+                        not isinstance(existing, dict)
+                        or not isinstance(existing.get(prop), list)
+                    ):
+                        # Creating error containers/arrays needs parent add ops
+                        # from the general path, as with new marker properties.
+                        return False
         return True
 
     @staticmethod
@@ -283,7 +449,8 @@ class UpdateHandler(BaseHandler):
         if not isinstance(new_marker, dict) or not isinstance(target_marker, dict):
             return False
         return all(
-            prop in target_marker
+            isinstance(target_marker.get(prop), list)
+            and isinstance(new_marker[prop], list)
             for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
             if prop in new_marker
         )
@@ -321,6 +488,7 @@ class UpdateHandler(BaseHandler):
         # directly skips both the deepcopy of the pane and the diff of the two
         # copies, which are the two costs in #1805 that grow with the data
         # already plotted. Everything else keeps the general path below.
+        check_max_points(args.get("opts") or {})
         if UpdateHandler.appendable(p, args):
             ops = []
             p = UpdateHandler.update(
@@ -341,6 +509,7 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
+            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -377,14 +546,20 @@ class UpdateHandler(BaseHandler):
         if "old_content" in p:
             old_p["old_content"] = copy_json_data(p["old_content"])
 
-        p = UpdateHandler.update(
-            p,
-            args,
-            max_text_lines,
-            max_old_content,
-            max_image_history,
-            max_plot_history,
-        )
+        try:
+            p = UpdateHandler.update(
+                p,
+                args,
+                max_text_lines,
+                max_old_content,
+                max_image_history,
+                max_plot_history,
+            )
+        except Exception:
+            # Undo a half-applied update, since browsers are never told about it.
+            p.clear()
+            p.update(old_p)
+            raise
         # ``update()`` hands the pane straight back when it turns an update
         # down: a ``/update`` aimed at a table, an image slider move on a pane
         # holding no frames, a heatmap append whose shape does not line up with
@@ -394,6 +569,7 @@ class UpdateHandler(BaseHandler):
         # a version on a patch that carries no change and rerolls ``contentID``
         # to make the frontend redraw the pane it already has. Leave both alone
         # and hand back an empty patch, which ``wrap_func`` declines to send.
+        trim_plot_points(p)
         if p == old_p:
             return p, []
 
@@ -560,7 +736,10 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            pdata.append(new_data[0])
+            trace = dict(new_data[0])
+            if name is not None:
+                trace["name"] = name
+            pdata.append(trace)
             return p
 
         # update heatmap
@@ -644,6 +823,11 @@ class UpdateHandler(BaseHandler):
             for k in new_data:
                 if new_data[k] is not None or not append:
                     plot[k] = new_data[k]
+            # The loop above copies the payload's own "name" too, which would
+            # drop the requested name and make the next named update add a
+            # duplicate heatmap. Keep the trace under the name it was asked by.
+            if name is not None:
+                plot["name"] = name
 
             return p
 
@@ -663,6 +847,10 @@ class UpdateHandler(BaseHandler):
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            UpdateHandler.update_point_props(
+                pdata[idx], idx, new_trace, args, record_ops
+            )
+            previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -688,6 +876,39 @@ class UpdateHandler(BaseHandler):
                 # extends a list in place, and still rebinds anything else
                 # exactly as the concatenation did.
                 series += new_trace[axis]
+
+            if append:
+                for key in ("error_x", "error_y", "error_z"):
+                    incoming = new_trace.get(key)
+                    if not isinstance(incoming, dict):
+                        continue
+                    for prop in ("array", "arrayminus"):
+                        values = incoming.get(prop)
+                        if not isinstance(values, list):
+                            continue
+                        errors = pdata[idx].get(key)
+                        if not isinstance(errors, dict):
+                            errors = pdata[idx][key] = {
+                                k: v
+                                for k, v in incoming.items()
+                                if k not in ("array", "arrayminus")
+                            }
+                        if not isinstance(errors.get(prop), list):
+                            errors[prop] = []
+                        series = errors[prop]
+                        # Missing earlier errors must not shift this batch's
+                        # values onto points from before the append. Ignore
+                        # excess values so they cannot shift a later batch.
+                        additions = [None] * max(
+                            0, previous_points - len(series)
+                        ) + values[: len(new_trace["x"])]
+                        if record_ops is not None:
+                            path = f"/content/data/{idx}/{key}/{prop}"
+                            record_ops.extend(
+                                {"op": "add", "path": f"{path}/{at}", "value": value}
+                                for at, value in enumerate(additions, len(series))
+                            )
+                        series.extend(additions)
 
             # handle marker properties
             if "marker" not in new_trace:
@@ -797,6 +1018,8 @@ class UpdateHandler(BaseHandler):
             )
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
+        if not isinstance(args.get("opts_create", {}), dict):
+            raise tornado.web.HTTPError(400, reason="opts_create must be an object")
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -814,6 +1037,12 @@ class UpdateHandler(BaseHandler):
             return
 
         p = handler.state[eid]["jsons"][args["win"]]
+        create_only = args.get("opts_create")
+        if create_only and isinstance(args.get("opts"), dict):
+            # Defaults for creating the window; it exists, so they must not
+            # rename it. A client also sends them in opts for older servers.
+            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
+            args = dict(args, opts=opts)
         data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
@@ -951,9 +1180,9 @@ class CloseHandler(BaseHandler):
         client while the server still holds it.
         """
         eid = extract_eid(args)
+        win = _validated_win(args, required=False)
         if eid not in handler.state:
             return
-        win = args.get("win")
 
         env = handler.state[eid]
         keys = list(env["jsons"].keys()) if win is None else [win]
@@ -967,7 +1196,8 @@ class CloseHandler(BaseHandler):
         panes = [(key, p_data) for key, p_data in closed if p_data is not None]
         if panes:
             try:
-                await push_deleted_many_off_loop(handler, eid, panes)
+                with hold_envs(handler, [eid]):
+                    undo_count = await push_deleted_many_off_loop(handler, eid, panes)
             except BaseException:
                 # ``BaseException`` because a cancelled request loses the panes
                 # exactly as a failed write does: the await is where the close
@@ -1011,21 +1241,38 @@ class CloseHandler(BaseHandler):
                 # just written, so there is nothing left to announce.
                 return
 
-        for key, _p_data in closed:
+        for key, p_data in closed:
+            if p_data is not None:
+                event = {
+                    "event_type": "close",
+                    "target": key,
+                    "eid": eid,
+                    # A script can close a whole env, and encoding every pane
+                    # here would block the loop.
+                    "pane_data": None,
+                }
+                send_to_sources(handler, event)
             if key in env["jsons"]:
                 # A pane was written back under this id while the undo stack
                 # was: the window there now is a new one, not the one this
                 # close popped, and it is not this close's to announce.
                 continue
             broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
+        if panes:
+            broadcast_undo_state(handler, eid, handler.storage, undo_count)
 
     @check_auth
     @check_readonly
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
+        # A blank body is not a close. Decoded as an empty object it would
+        # name the default env and no window, which every close reads as
+        # "every pane", and the request would take them all with it. The
+        # refusal is made where the body is decoded, so nothing can differ
+        # between the bodies the guard refuses and the ones the decoder reads.
+        args = _decode_json_body(
+            self.request.body, blank_body_reason="request body must be valid JSON"
         )
-        await ensure_env_loaded(self, extract_eid(args))
+        await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
 
@@ -1117,9 +1364,8 @@ class ForkEnvHandler(BaseHandler):
         # env it was forked from held. The copy also carries the source env's
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
-        source = handler.state[prev_eid]
-        await ensure_env_loaded(handler, prev_eid)
-        if handler.state.get(prev_eid) is not source:
+        source = await ensure_env_loaded(handler, prev_eid)
+        if source is None:
             # the source was deleted while it was being read off the worker,
             # so answer as though it had never been there -- indexing it here
             # would raise, and forking whatever replaced it is not what was
@@ -1148,6 +1394,7 @@ class ForkEnvHandler(BaseHandler):
 class EnvHandler(BaseHandler):
     @check_auth
     def get(self, eid):
+        eid = escape_eid(eid)
         if eid not in self.state:
             raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
         self.render(
@@ -1165,7 +1412,8 @@ class EnvHandler(BaseHandler):
             if sid in self.subs:
                 eid = escape_eid(args)
                 try:
-                    undo_count = await warm_env(self, eid)
+                    with hold_envs(self, [eid]):
+                        undo_count = await warm_env(self, eid)
                     load_env(
                         self.state,
                         eid,
@@ -1187,6 +1435,11 @@ class EnvHandler(BaseHandler):
             if eid not in self.state:
                 if self.readonly:
                     reject_readonly(self)
+                    return
+                refusal = self.storage_refusal()
+                if refusal:
+                    self.set_status(402)
+                    self.finish({"error": refusal})
                     return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
@@ -1241,16 +1494,17 @@ class CompareHandler(BaseHandler):
                 # comparison reads every named env in full, and reads it from
                 # state -- so each one is brought into memory here, where the
                 # read costs a worker thread rather than the loop.
-                for eid in eids:
-                    await ensure_env_present(self, eid)
-                compare_envs(
-                    self.state,
-                    eids,
-                    self.subs[sid],
-                    self.storage,
-                    show_all=show_all,
-                    warmed=True,
-                )
+                with hold_envs(self, eids):
+                    for eid in eids:
+                        await ensure_env_present(self, eid)
+                    compare_envs(
+                        self.state,
+                        eids,
+                        self.subs[sid],
+                        self.storage,
+                        show_all=show_all,
+                        warmed=True,
+                    )
             except ValueError:
                 notify(
                     self,
@@ -1261,36 +1515,44 @@ class CompareHandler(BaseHandler):
                 return
 
 
-# JSON permits only space, tab, line feed, and carriage return (RFC 8259).
-# ``str.strip()`` also drops a non-breaking space and other Unicode spaces,
-# which would turn a body of those into ``{}`` and let a write proceed.
-_JSON_WHITESPACE = " \t\r\n"
+def _validated_eid(args):
+    """Return the eid a request names, or ``main`` when it names none.
 
-
-def _decode_json_body(body):
-    """Return a request body decoded into a dict of arguments.
-
-    Shared by handlers whose bodies are JSON objects, so an empty body is read
-    as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Only JSON whitespace is trimmed, so a non-breaking
-    space or any other Unicode space stays in the text and is rejected.
-    Anything else that is not a JSON object is the caller's error: without
-    this check, malformed JSON, a bare list, or nesting past the decoder's
-    recursion limit would surface as an unhandled exception and a 500 rather
-    than a 400 naming what was wrong with the request.
+    ``extract_eid`` hands whatever it finds to ``escape_eid``, which is written
+    for strings; an ``eid`` of any other type used to surface as an
+    ``AttributeError`` and a 500 rather than a request the client could read.
+    ``None`` stays the default env: the Python client sends it whenever the
+    caller did not name one.
     """
+    eid = args.get("eid")
+    if eid is not None and not isinstance(eid, str):
+        raise tornado.web.HTTPError(400, reason="invalid required field: eid")
+    return extract_eid(args)
+
+
+def _validated_win(args, required):
+    """Return the window id a request names, or ``None`` when it names none.
+
+    Window ids are dict keys in ``state``, so one that cannot be hashed cannot
+    even be looked up -- the ``TypeError`` that followed was a 500 rather than
+    a request the client could read. ``None`` is not that: every route reading
+    a window takes it to mean the environment as a whole, and the Python
+    client sends exactly that to close or read every window at once.
+
+    ``required`` marks the routes that name a window on every call; ``/close``
+    is the exception, where a missing ``win`` has always meant the same thing
+    as ``None``.
+    """
+    if required and "win" not in args:
+        raise tornado.web.HTTPError(400, reason="missing required field: win")
+    win = args.get("win")
     try:
-        text = tornado.escape.to_basestring(body).strip(_JSON_WHITESPACE)
-        if not text:
-            return {}
-        args = tornado.escape.json_decode(text)
-    except (ValueError, RecursionError) as error:
+        hash(win)
+    except TypeError as error:
         raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
+            400, reason="invalid required field: win"
         ) from error
-    if not isinstance(args, Mapping):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    return args
+    return win
 
 
 class SaveHandler(BaseHandler):
@@ -1322,6 +1584,7 @@ class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = extract_eid(args)
+        win = _validated_win(args, required=True)
 
         if "data" in args:
             # Load data from client. This is the one write behind an endpoint
@@ -1330,49 +1593,74 @@ class DataHandler(BaseHandler):
                 reject_readonly(handler)
                 return
 
-            data = json.loads(args["data"])
+            refusal = handler.storage_refusal()
+            if refusal:
+                handler.set_status(402)
+                handler.finish({"error": refusal})
+                return
+
+            # The pane arrives as a JSON-encoded string. Everything that can be
+            # wrong with it is wrong before anything is written, so the env
+            # below is never created by a request that fails here.
+            try:
+                data = json.loads(args["data"])
+            except (TypeError, ValueError, RecursionError) as error:
+                raise tornado.web.HTTPError(
+                    400, reason="invalid required field: data"
+                ) from error
+
+            # A pane is a mapping of its fields, and a whole-env write is a
+            # mapping of panes. Anything else decodes fine but corrupts
+            # ``jsons``, where every reader -- update, close, the frontend
+            # reload -- assumes each pane is a dict.
+            if win is None:
+                pane_shape = isinstance(data, Mapping) and all(
+                    isinstance(pane, Mapping) for pane in data.values()
+                )
+            else:
+                pane_shape = isinstance(data, Mapping)
+            if not pane_shape:
+                raise tornado.web.HTTPError(400, reason="invalid required field: data")
 
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
 
-            if "win" in args and args["win"] is None:
+            if win is None:
                 handler.state[eid]["jsons"] = data
             else:
-                handler.state[eid]["jsons"][args["win"]] = data
+                handler.state[eid]["jsons"][win] = data
 
             handler.mark_dirty(eid)
             broadcast_envs(handler)
         else:
             # Dump data to client
             if eid not in handler.state:
-                if "win" in args and args["win"] is None:
+                if win is None:
                     handler.write(json.dumps({}, cls=NanSafeEncoder))
                     return
+                # Keep eid out of reason: status reason must be ASCII-safe,
+                # and eids are free-form unicode
                 raise tornado.web.HTTPError(
-                    404, reason=f"environment '{eid}' not found"
+                    404,
+                    reason="environment not found",
                 )
-
-            if "win" in args and args["win"] is None:
+            if win is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
                 )
             else:
-                if args["win"] not in handler.state[eid]["jsons"]:
+                if win not in handler.state[eid]["jsons"]:
                     raise tornado.web.HTTPError(
                         400, reason="window doesn't exist in this env"
                     )
                 handler.write(
-                    json.dumps(
-                        handler.state[eid]["jsons"][args["win"]], cls=NanSafeEncoder
-                    )
+                    json.dumps(handler.state[eid]["jsons"][win], cls=NanSafeEncoder)
                 )
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
+        args = _decode_json_body(self.request.body)
+        await ensure_env_loaded(self, _validated_eid(args))
         self.wrap_func(self, args)
 
 
@@ -1427,7 +1715,18 @@ class IndexHandler(BaseHandler):
         )
 
         if username_ok and password_ok:
-            self.set_secure_cookie("user_password", username + password)
+            # Secure only over https; a direct TLS connection ignores the header.
+            scheme = self.request.protocol
+            if scheme != "https":
+                forwarded = self.request.headers.get("X-Forwarded-Proto", "")
+                scheme = forwarded.split(",")[0].strip().lower() or scheme
+            self.set_secure_cookie(
+                "user_password",
+                self.application.session_token,
+                httponly=True,
+                samesite="Lax",
+                secure=scheme == "https",
+            )
         else:
             self.set_status(400)
 
@@ -1453,12 +1752,64 @@ class ErrorHandler(BaseHandler):
         raise tornado.web.HTTPError(status_code)
 
 
+#: Maximum serialized size (100 MiB) shared by ``/download_env`` and ``/upload_env``.
+MAX_ENV_JSON_BYTES = 100 * 1024 * 1024
+
+
+def _format_env_size_limit(max_bytes):
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)}MB"
+    return f"{max_bytes} bytes"
+
+
+class DownloadEnvHandler(BaseHandler):
+    @check_auth
+    async def get(self):
+        # Require the exact ID shown in the selector. Normalizing a missing ID
+        # could otherwise serve a different environment (e.g. a/b -> a_b).
+        requested = self.get_query_argument("eid", "", strip=False)
+        eid = escape_eid(requested)
+        if not eid or eid != requested:
+            raise tornado.web.HTTPError(404)
+
+        env = await ensure_env_loaded(self, eid)
+        if env is None:
+            raise tornado.web.HTTPError(404)
+
+        # Only export the two fields consumed by UploadEnvHandler.
+        payload = snapshot_env({"jsons": env["jsons"], "reload": env["reload"]})
+        body = await asyncio.to_thread(
+            json.dumps, payload, cls=NanSafeEncoder, separators=(",", ":")
+        )
+        max_bytes = MAX_ENV_JSON_BYTES
+        if len(body.encode("utf-8")) > max_bytes:
+            self.set_status(413)
+            self.set_header("Content-Type", "application/json; charset=UTF-8")
+            self.set_header("Cache-Control", "no-store")
+            self.write(
+                {
+                    "success": False,
+                    "error": (
+                        "Environment JSON is too large to restore via upload. "
+                        f"Max {_format_env_size_limit(max_bytes)}"
+                    ),
+                }
+            )
+            return
+        name = re.sub(r"[^a-zA-Z0-9_-]", "_", eid)[:200]
+        self.set_header("Content-Type", "application/json; charset=UTF-8")
+        self.set_header(
+            "Content-Disposition", f'attachment; filename="visdom-{name}.json"'
+        )
+        self.set_header("Cache-Control", "no-store")
+        self.write(body)
+
+
 class UploadEnvHandler(BaseHandler):
     @check_auth
     @check_readonly_message("Uploads are disabled while the server is in readonly mode")
     async def post(self):
-        # 100mb file size limit
-        MAX_SIZE = 100 * 1024 * 1024
+        max_bytes = MAX_ENV_JSON_BYTES
 
         if "file" not in self.request.files:
             self.set_status(400)
@@ -1469,12 +1820,14 @@ class UploadEnvHandler(BaseHandler):
         filename = file_info["filename"]
         body = file_info["body"]
 
-        if len(body) > MAX_SIZE:
+        if len(body) > max_bytes:
             self.set_status(413)
             self.write(
                 {
                     "success": False,
-                    "error": f"File is too large. Max {MAX_SIZE//(1024*1024)}MB",
+                    "error": (
+                        f"File is too large. Max {_format_env_size_limit(max_bytes)}"
+                    ),
                 }
             )
             return
@@ -1486,7 +1839,7 @@ class UploadEnvHandler(BaseHandler):
             self.write({"success": False, "error": "Invalid JSON file"})
             return
 
-        if not (isinstance(data, dict) and "jsons" in data and "reload" in data):
+        if not env_is_valid(data):
             self.set_status(400)
             self.write({"success": False, "error": "This is not a valid Visdom JSON"})
             return
@@ -2162,6 +2515,12 @@ class TagsHandler(BaseHandler):
             )
             return
 
+        refusal = handler.storage_refusal()
+        if refusal:
+            handler.set_status(402)
+            handler.finish({"error": refusal})
+            return
+
         if "tags" not in args:
             raise tornado.web.HTTPError(400, reason="'tags' is required for set action")
 
@@ -2211,6 +2570,20 @@ class InternalHandler(BaseHandler):
         if not self.allowed():
             self.set_status(401)
             self.finish({"error": "This endpoint needs a signed request."})
+
+    def _decode_json_object(self):
+        """Decode request body as a JSON object; write 400 and return None on error."""
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except (ValueError, RecursionError):
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return None
+        if not isinstance(payload, Mapping):
+            self.set_status(400)
+            self.write({"error": "body must be a JSON object"})
+            return None
+        return payload
 
 
 class ActivityHandler(InternalHandler):
@@ -2335,20 +2708,33 @@ class EvictHandler(InternalHandler):
         self._app = app
 
     def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        slug = (payload.get("workspace_slug") or "").strip()
+        raw_slug = payload.get("workspace_slug")
+        if raw_slug is None:
+            slug = ""
+        elif not isinstance(raw_slug, str):
+            self.set_status(400)
+            self.write({"error": "workspace_slug must be a string"})
+            return
+        else:
+            slug = raw_slug.strip()
         if not slug:
             self.set_status(400)
             self.write({"error": "workspace_slug is required"})
             return
 
-        reason = (payload.get("reason") or "").strip() or None
+        raw_reason = payload.get("reason")
+        if raw_reason is None:
+            reason = None
+        elif not isinstance(raw_reason, str):
+            self.set_status(400)
+            self.write({"error": "reason must be a string"})
+            return
+        else:
+            reason = raw_reason.strip() or None
         evict = getattr(self._app, "evict_workspace", None)
         if evict is None:
             self.set_status(503)
@@ -2379,14 +2765,19 @@ class RetireHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
-        workspace_id = (str(payload.get("workspace_id") or "")).strip()
+        raw_workspace_id = payload.get("workspace_id")
+        if raw_workspace_id is None:
+            workspace_id = ""
+        elif not isinstance(raw_workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+        else:
+            workspace_id = raw_workspace_id.strip()
         if not workspace_id:
             self.set_status(400)
             self.write({"error": "workspace_id is required"})
@@ -2439,11 +2830,8 @@ class DropHandler(InternalHandler):
         self._app = app
 
     async def post(self):
-        try:
-            payload = tornado.escape.json_decode(self.request.body or b"{}")
-        except ValueError:
-            self.set_status(400)
-            self.write({"error": "body must be JSON"})
+        payload = self._decode_json_object()
+        if payload is None:
             return
 
         drop = getattr(self._app, "drop_workspace", None)
