@@ -548,6 +548,126 @@ test.describe('Saved view when the environment changes', () => {
     await expect(page.getByText(`two ${eid}`, { exact: true })).toBeVisible();
   }
 
+  function createDeferred() {
+    let resolve;
+    const promise = new Promise((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  async function waitForReactFlush(targetPage) {
+    await targetPage.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+  }
+
+  async function saveViewInTab(targetPage, name) {
+    await targetPage.locator(viewbutton).click();
+    await targetPage.locator(viewmodal + '#view-name').fill(name);
+    await targetPage
+      .locator(viewmodal)
+      .getByRole('button', { name: /^(Fork|Save)$/ })
+      .click();
+    await targetPage.locator(viewmodal).press('Escape');
+    await expect(targetPage.locator(currentView)).toHaveText(name);
+  }
+
+  async function interceptLayoutUpdates(tab, isPolling, onServerMessage) {
+    let wsClient = null;
+    let wsServer = null;
+    const pollQueue = [];
+
+    if (isPolling) {
+      await tab.route('**/socket_wrap', async (route) => {
+        const req = route.request();
+        if (req.method() !== 'POST') {
+          await route.continue();
+          return;
+        }
+        const postData = req.postDataJSON();
+        if (!postData || postData.message_type !== 'query') {
+          await route.continue();
+          return;
+        }
+        let response;
+        try {
+          response = await route.fetch();
+        } catch (_err) {
+          // Request aborted while closing the tab during teardown.
+          return;
+        }
+        const body = await response.json();
+        if (body.success && Array.isArray(body.messages)) {
+          const kept = [];
+          for (const raw of body.messages) {
+            if (onServerMessage(raw)) {
+              kept.push(raw);
+            }
+          }
+          const delivered = pollQueue.splice(0);
+          body.messages = kept.concat(delivered.map((entry) => entry.raw));
+          try {
+            await route.fulfill({ response, json: body });
+          } catch (_err) {
+            return;
+          }
+          delivered.forEach((entry) => entry.onDelivered());
+          return;
+        }
+        try {
+          await route.fulfill({ response, json: body });
+        } catch (_err) {
+          return;
+        }
+      });
+    } else {
+      await tab.routeWebSocket('**/socket', (ws) => {
+        wsClient = ws;
+        wsServer = ws.connectToServer();
+        ws.onMessage((msg) => wsServer.send(msg));
+        wsServer.onMessage((msg) => {
+          onServerMessage(msg, (out) => ws.send(out));
+        });
+      });
+    }
+
+    return {
+      deliver(raw) {
+        const delivered = createDeferred();
+        if (isPolling) {
+          pollQueue.push({ raw, onDelivered: delivered.resolve });
+        } else {
+          wsClient.send(raw);
+          delivered.resolve();
+        }
+        return delivered.promise;
+      },
+      async cleanup() {
+        await tab.unrouteAll({ behavior: 'ignoreErrors' });
+      },
+    };
+  }
+
+  function parseLayoutUpdateForEnv(raw, envID) {
+    if (typeof raw !== 'string') return null;
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch (_err) {
+      return null;
+    }
+    if (msg.command !== 'layout_update' || !msg.data) return null;
+    try {
+      return JSON.parse(msg.data)[envID] || null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
   test('Switching env resets the selected view', async ({ page }) => {
     await page.getByTitle('Next Environment').click();
     await expect(page.getByText(`two ${beta}`, { exact: true })).toBeVisible();
@@ -624,143 +744,44 @@ test.describe('Saved view when the environment changes', () => {
     const tab = await context.newPage();
     tab.on('pageerror', (err) => pageErrors.push(err));
 
-    // Classify server layout_update messages for `alpha` so we can hold the
-    // first save's response until after the second save is selected.
-    const classifyLayoutUpdate = (raw) => {
-      if (typeof raw !== 'string') return null;
-      let msg;
-      try {
-        msg = JSON.parse(raw);
-      } catch (_err) {
-        return null;
-      }
-      if (msg.command !== 'layout_update' || !msg.data) return null;
-      let layouts;
-      try {
-        layouts = JSON.parse(msg.data);
-      } catch (_err) {
-        return null;
-      }
-      const envLayouts = layouts[alpha];
-      if (!envLayouts) return null;
-      const hasFirst = Object.prototype.hasOwnProperty.call(
-        envLayouts,
-        'first'
-      );
-      const hasSecond = Object.prototype.hasOwnProperty.call(
-        envLayouts,
-        'second'
-      );
-      if (hasFirst && !hasSecond) return 'first';
-      if (hasFirst && hasSecond) return 'second';
-      return null;
-    };
-
-    const deferred = () => {
-      let resolve;
-      const promise = new Promise((r) => {
-        resolve = r;
-      });
-      return { promise, resolve };
-    };
-
-    const firstCaptured = deferred();
-    const secondCaptured = deferred();
-    const firstDelivered = deferred();
-    const secondDelivered = deferred();
+    const firstCaptured = createDeferred();
+    const secondCaptured = createDeferred();
     let heldFirst = null;
     let heldSecond = null;
     let firstReleased = false;
     let secondReleased = false;
-    let wsServer = null;
-    let wsClient = null;
-    const pollQueue = [];
 
-    const handleServerMessage = (raw, deliverNow) => {
-      const kind = classifyLayoutUpdate(raw);
-      if (kind === 'first' && !firstReleased) {
-        heldFirst = raw;
-        firstCaptured.resolve();
-        return false;
+    const interceptor = await interceptLayoutUpdates(
+      tab,
+      isPolling,
+      (raw, deliverNow) => {
+        const envLayouts = parseLayoutUpdateForEnv(raw, alpha);
+        if (envLayouts) {
+          const hasFirst = Object.prototype.hasOwnProperty.call(
+            envLayouts,
+            'first'
+          );
+          const hasSecond = Object.prototype.hasOwnProperty.call(
+            envLayouts,
+            'second'
+          );
+          if (hasFirst && !hasSecond && !firstReleased) {
+            heldFirst = raw;
+            firstCaptured.resolve();
+            return false;
+          }
+          if (hasFirst && hasSecond && !secondReleased) {
+            heldSecond = raw;
+            secondCaptured.resolve();
+            return false;
+          }
+        }
+        if (deliverNow) deliverNow(raw);
+        return true;
       }
-      if (kind === 'second' && !secondReleased) {
-        heldSecond = raw;
-        secondCaptured.resolve();
-        return false;
-      }
-      if (deliverNow) deliverNow(raw);
-      return true;
-    };
-
-    const saveView = async (name) => {
-      await tab.locator(viewbutton).click();
-      await tab.locator(viewmodal + '#view-name').fill(name);
-      await tab
-        .locator(viewmodal)
-        .getByRole('button', { name: 'Fork' })
-        .click();
-      await tab.locator(viewmodal).press('Escape');
-      await expect(tab.locator(currentView)).toHaveText(name);
-    };
-
-    const waitForReactFlush = async () => {
-      await tab.evaluate(
-        () =>
-          new Promise((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(resolve))
-          )
-      );
-    };
+    );
 
     try {
-      if (isPolling) {
-        await tab.route('**/socket_wrap', async (route) => {
-          const req = route.request();
-          if (req.method() !== 'POST') {
-            await route.continue();
-            return;
-          }
-          const postData = req.postDataJSON();
-          if (!postData || postData.message_type !== 'query') {
-            await route.continue();
-            return;
-          }
-          const response = await route.fetch();
-          const body = await response.json();
-          if (body.success && Array.isArray(body.messages)) {
-            const kept = [];
-            for (const raw of body.messages) {
-              if (handleServerMessage(raw)) {
-                kept.push(raw);
-              }
-            }
-            let deliveredFirstNow = false;
-            let deliveredSecondNow = false;
-            const queued = pollQueue.map((entry) => entry.raw);
-            for (const entry of pollQueue) {
-              if (entry.kind === 'first') deliveredFirstNow = true;
-              if (entry.kind === 'second') deliveredSecondNow = true;
-            }
-            pollQueue.length = 0;
-            body.messages = kept.concat(queued);
-            await route.fulfill({ response, json: body });
-            if (deliveredFirstNow) firstDelivered.resolve();
-            if (deliveredSecondNow) secondDelivered.resolve();
-            return;
-          }
-          await route.fulfill({ response, json: body });
-        });
-      } else {
-        await tab.routeWebSocket('**/socket', (ws) => {
-          wsClient = ws;
-          wsServer = ws.connectToServer();
-          ws.onMessage((msg) => wsServer.send(msg));
-          wsServer.onMessage((msg) => {
-            handleServerMessage(msg, (out) => ws.send(out));
-          });
-        });
-      }
-
       await tab.goto(`/env/${alpha}`);
       await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
       await tab.locator(currentView).click();
@@ -770,22 +791,16 @@ test.describe('Saved view when the environment changes', () => {
       await tab.keyboard.press('Escape');
 
       // save `first` and hold its broadcast until after `second` is saved
-      await saveView('first');
+      await saveViewInTab(tab, 'first');
       await firstCaptured.promise;
 
-      await saveView('second');
+      await saveViewInTab(tab, 'second');
       await secondCaptured.promise;
 
       // deliver the stale `first`-only update first
       firstReleased = true;
-      if (isPolling) {
-        pollQueue.push({ kind: 'first', raw: heldFirst });
-      } else {
-        wsClient.send(heldFirst);
-        firstDelivered.resolve();
-      }
-      await firstDelivered.promise;
-      await waitForReactFlush();
+      await interceptor.deliver(heldFirst);
+      await waitForReactFlush(tab);
 
       await expect(tab.locator(currentView)).toHaveText('second');
       await tab.locator(currentView).click();
@@ -799,14 +814,8 @@ test.describe('Saved view when the environment changes', () => {
 
       // now deliver the `second` update so pending state clears
       secondReleased = true;
-      if (isPolling) {
-        pollQueue.push({ kind: 'second', raw: heldSecond });
-      } else {
-        wsClient.send(heldSecond);
-        secondDelivered.resolve();
-      }
-      await secondDelivered.promise;
-      await waitForReactFlush();
+      await interceptor.deliver(heldSecond);
+      await waitForReactFlush(tab);
 
       await expect(tab.locator(currentView)).toHaveText('second');
       await tab.locator(currentView).click();
@@ -835,200 +844,149 @@ test.describe('Saved view when the environment changes', () => {
       await tab.keyboard.press('Escape');
       expect(pageErrors).toEqual([]);
     } finally {
+      await interceptor.cleanup();
       await tab.close();
     }
   });
 
   test('Older same-name echo does not overwrite newer pending layout', async ({
+    page,
     context,
   }, testInfo) => {
     const isPolling = testInfo.config.metadata.transport === 'polling';
     const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
     const tab = await context.newPage();
     tab.on('pageerror', (err) => pageErrors.push(err));
 
-    const deferred = () => {
-      let resolve;
-      const promise = new Promise((r) => {
-        resolve = r;
-      });
-      return { promise, resolve };
-    };
-
-    const firstCaptured = deferred();
-    const secondCaptured = deferred();
-    const firstDelivered = deferred();
-    const secondDelivered = deferred();
+    const firstCaptured = createDeferred();
+    const secondCaptured = createDeferred();
     let firstSig = null;
     let heldFirst = null;
     let heldSecond = null;
     let firstReleased = false;
     let secondReleased = false;
-    let wsClient = null;
-    let wsServer = null;
-    const pollQueue = [];
 
-    const readOverwriteSig = (raw) => {
-      if (typeof raw !== 'string') return null;
-      let msg;
-      try {
-        msg = JSON.parse(raw);
-      } catch (_err) {
-        return null;
-      }
-      if (msg.command !== 'layout_update' || !msg.data) return null;
-      let layouts;
-      try {
-        layouts = JSON.parse(msg.data);
-      } catch (_err) {
-        return null;
-      }
-      const entry = layouts[alpha]?.overwrite_test;
-      return entry ? JSON.stringify(entry) : null;
-    };
-
-    const handleServerMessage = (raw, deliverNow) => {
-      const sig = readOverwriteSig(raw);
-      if (sig !== null) {
-        if (!firstReleased && firstSig === null) {
-          firstSig = sig;
-          heldFirst = raw;
-          firstCaptured.resolve();
-          return false;
+    const interceptor = await interceptLayoutUpdates(
+      tab,
+      isPolling,
+      (raw, deliverNow) => {
+        const entry = parseLayoutUpdateForEnv(raw, alpha)?.overwrite_test;
+        if (entry) {
+          const sig = JSON.stringify(entry);
+          if (!firstReleased && firstSig === null) {
+            firstSig = sig;
+            heldFirst = raw;
+            firstCaptured.resolve();
+            return false;
+          }
+          if (!firstReleased && sig === firstSig) {
+            heldFirst = raw;
+            return false;
+          }
+          if (!secondReleased && sig !== firstSig) {
+            heldSecond = raw;
+            secondCaptured.resolve();
+            return false;
+          }
         }
-        if (!firstReleased && sig === firstSig) {
-          heldFirst = raw;
-          return false;
-        }
-        if (!secondReleased && sig !== firstSig) {
-          heldSecond = raw;
-          secondCaptured.resolve();
-          return false;
-        }
+        if (deliverNow) deliverNow(raw);
+        return true;
       }
-      if (deliverNow) deliverNow(raw);
-      return true;
-    };
-
-    const saveView = async (name) => {
-      await tab.locator(viewbutton).click();
-      await tab.locator(viewmodal + '#view-name').fill(name);
-      const saveBtn = tab
-        .locator(viewmodal)
-        .getByRole('button', { name: /^(Fork|Save)$/ });
-      await saveBtn.click();
-      await tab.locator(viewmodal).press('Escape');
-      await expect(tab.locator(currentView)).toHaveText(name);
-    };
-
-    const waitForReactFlush = async () => {
-      await tab.evaluate(
-        () =>
-          new Promise((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(resolve))
-          )
-      );
-    };
+    );
 
     try {
-      if (isPolling) {
-        await tab.route('**/socket_wrap', async (route) => {
-          const req = route.request();
-          if (req.method() !== 'POST') {
-            await route.continue();
-            return;
-          }
-          const postData = req.postDataJSON();
-          if (!postData || postData.message_type !== 'query') {
-            await route.continue();
-            return;
-          }
-          const response = await route.fetch();
-          const body = await response.json();
-          if (body.success && Array.isArray(body.messages)) {
-            const kept = [];
-            for (const raw of body.messages) {
-              if (handleServerMessage(raw)) {
-                kept.push(raw);
-              }
-            }
-            let deliveredFirstNow = false;
-            let deliveredSecondNow = false;
-            const queued = pollQueue.map((entry) => entry.raw);
-            for (const entry of pollQueue) {
-              if (entry.kind === 'first') deliveredFirstNow = true;
-              if (entry.kind === 'second') deliveredSecondNow = true;
-            }
-            pollQueue.length = 0;
-            body.messages = kept.concat(queued);
-            await route.fulfill({ response, json: body });
-            if (deliveredFirstNow) firstDelivered.resolve();
-            if (deliveredSecondNow) secondDelivered.resolve();
-            return;
-          }
-          await route.fulfill({ response, json: body });
-        });
-      } else {
-        await tab.routeWebSocket('**/socket', (ws) => {
-          wsClient = ws;
-          wsServer = ws.connectToServer();
-          ws.onMessage((msg) => wsServer.send(msg));
-          wsServer.onMessage((msg) => {
-            handleServerMessage(msg, (out) => ws.send(out));
-          });
-        });
-      }
-
       await tab.goto(`/env/${alpha}`);
       await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
+      // Wait until beforeEach's `myview` save has reached the server.
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#myview']")).toHaveCount(
+        1
+      );
+      await tab.keyboard.press('Escape');
 
       // Save layout X under `overwrite_test` and hold its echo.
-      await saveView('overwrite_test');
+      await saveViewInTab(tab, 'overwrite_test');
       await firstCaptured.promise;
 
       // Reorder panes so layout Y differs from layout X, then overwrite.
       const paneOne = paneByTitle(tab, 'one');
-      const initialTransform = await paneOne.evaluate(
+      const paneTwo = paneByTitle(tab, 'two');
+      const firstSlotTransform = await paneOne.evaluate(
+        (el) => getComputedStyle(el).transform
+      );
+      const secondSlotTransform = await paneTwo.evaluate(
         (el) => getComputedStyle(el).transform
       );
       await dragMouse(tab, paneOne.locator('.bar'), 1000, 300);
-      await expect(paneOne).not.toHaveCSS('transform', initialTransform);
+      await expect(paneOne).not.toHaveCSS('transform', firstSlotTransform);
 
-      await saveView('overwrite_test');
+      await saveViewInTab(tab, 'overwrite_test');
       await secondCaptured.promise;
 
-      // Deliver the stale layout X echo first; layout Y must remain active.
+      // Deliver the stale layout X echo first; exact layout Y order must remain active.
       firstReleased = true;
-      if (isPolling) {
-        pollQueue.push({ kind: 'first', raw: heldFirst });
-      } else {
-        wsClient.send(heldFirst);
-        firstDelivered.resolve();
-      }
-      await firstDelivered.promise;
-      await waitForReactFlush();
+      await interceptor.deliver(heldFirst);
+      await waitForReactFlush(tab);
 
       await expect(tab.locator(currentView)).toHaveText('overwrite_test');
       await tab.getByTitle('Repack', { exact: true }).click();
-      await expect(paneOne).not.toHaveCSS('transform', initialTransform);
+      await expect(paneTwo).toHaveCSS('transform', firstSlotTransform);
+      await expect(paneOne).toHaveCSS('transform', secondSlotTransform);
 
       // Deliver layout Y echo so pending state clears cleanly.
       secondReleased = true;
-      if (isPolling) {
-        pollQueue.push({ kind: 'second', raw: heldSecond });
-      } else {
-        wsClient.send(heldSecond);
-        secondDelivered.resolve();
-      }
-      await secondDelivered.promise;
-      await waitForReactFlush();
+      await interceptor.deliver(heldSecond);
+      await waitForReactFlush(tab);
 
       await expect(tab.locator(currentView)).toHaveText('overwrite_test');
       await tab.getByTitle('Repack', { exact: true }).click();
-      await expect(paneOne).not.toHaveCSS('transform', initialTransform);
+      await expect(paneTwo).toHaveCSS('transform', firstSlotTransform);
+      await expect(paneOne).toHaveCSS('transform', secondSlotTransform);
       expect(pageErrors).toEqual([]);
     } finally {
+      await interceptor.cleanup();
       await tab.close();
     }
+  });
+
+  test('Failed layout save leaves view list and selection unchanged', async ({
+    page,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    if (isPolling) {
+      test.skip(true, 'Synchronous send failure only occurs on WebSocket');
+    }
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+
+    await page.evaluate(() => {
+      const origSend = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        if (typeof data === 'string' && data.includes('"save_layouts"')) {
+          WebSocket.prototype.send = origSend;
+          throw new Error('simulated send failure');
+        }
+        return origSend.call(this, data);
+      };
+    });
+
+    await page.locator(viewbutton).click();
+    await page.locator(viewmodal + '#view-name').fill('unsent');
+    await page.locator(viewmodal).getByRole('button', { name: 'Fork' }).click();
+
+    await expect(
+      page.locator('.visdom-toast-error', {
+        hasText:
+          'Unable to save view because the server connection is unavailable.',
+      })
+    ).toBeVisible();
+    await page.locator(viewmodal).press('Escape');
+    await expect(page.locator(currentView)).toHaveText('myview');
+    await page.locator(currentView).click();
+    await expect(page.locator(viewselect + "a[href='#unsent']")).toHaveCount(0);
+    await expect(page.locator(viewselect + "a[href='#myview']")).toHaveCount(1);
+    await page.keyboard.press('Escape');
+    expect(pageErrors).toEqual([]);
   });
 });
