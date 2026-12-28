@@ -174,6 +174,16 @@ def test_feature_importance_validation_errors(tmp_path):
             client.feature_importance(["a", "b"], [1.0, 2.0], top_k=bad_k)
 
 
+def test_feature_importance_preserves_int_precision_when_ranking(capture_send):
+    sent = capture_send(
+        lambda v: v.feature_importance(
+            ["a", "b"], (9007199254740992, 9007199254740993), top_k=1
+        )
+    )
+    assert sent["payload"]["data"][0]["y"] == ["b"]
+    assert isinstance(sent["payload"]["data"][0]["x"][0], float)
+
+
 def test_async_visdom_exposes_feature_importance():
     from visdom.async_client import _PROXIED
 

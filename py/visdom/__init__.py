@@ -5485,10 +5485,13 @@ class Visdom(object):
                 s = _plain_scalar(s, "scores entry")
             if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, float)):
                 raise ValueError("scores must contain only numeric values")
-            s_float = float(s)
-            if not math.isfinite(s_float):
+            try:
+                is_finite = math.isfinite(float(s))
+            except OverflowError:
+                is_finite = False
+            if not is_finite:
                 raise ValueError("scores must contain only finite numeric values")
-            score_vals.append(s_float)
+            score_vals.append(s)
 
         error_vals = None
         if errors is not None:
@@ -5544,7 +5547,7 @@ class Visdom(object):
         # Reverse so the highest-ranked feature sits at the top of the h-bar chart.
         ordered = list(reversed(indices))
         y_labels = [feature_names[i] for i in ordered]
-        x_values = [score_vals[i] for i in ordered]
+        x_values = [float(score_vals[i]) for i in ordered]
 
         has_negative = any(v < 0 for v in x_values)
         if has_negative:
