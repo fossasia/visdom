@@ -770,6 +770,18 @@ def test_mesh_3d_reads_color_and_opacity_from_opts(capture_send):
             dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.nan]])),
             "whole vertex indices",
         ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.nan]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.inf]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 2**64 - 1]], dtype=np.uint64)),
+            "Y indexes a missing vertex",
+        ),
     ],
 )
 def test_mesh_rejects_malformed_input(offline_client, kwargs, message):
