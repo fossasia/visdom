@@ -6745,13 +6745,33 @@ class Visdom(object):
         dimensions = []
         for i in range(M):
             col = X[:, i]
-            col_min, col_max = float(np.nanmin(col)), float(np.nanmax(col))
-            pad = (col_max - col_min) * 0.05 if col_max > col_min else 0.5
             dim = {
                 "values": col.tolist(),
                 "label": str(dim_labels[i]),
-                "range": opt_ranges.get(i, [col_min - pad, col_max + pad]),
             }
+            if i in opt_ranges:
+                dim["range"] = opt_ranges[i]
+            else:
+                col_range = _finite_range(col)
+                if col_range is not None:
+                    col_min, col_max = col_range
+                    span = col_max - col_min
+                    if span > 0:
+                        if math.isfinite(span):
+                            pad = span * 0.05
+                            lo, hi = col_min - pad, col_max + pad
+                            dim["range"] = [
+                                lo if math.isfinite(lo) else col_min,
+                                hi if math.isfinite(hi) else col_max,
+                            ]
+                        else:
+                            dim["range"] = [col_min, col_max]
+                    else:
+                        lo, hi = col_min - 0.5, col_max + 0.5
+                        dim["range"] = [
+                            lo if math.isfinite(lo) else col_min,
+                            hi if math.isfinite(hi) else col_max,
+                        ]
             if i in opt_constraints:
                 dim["constraintrange"] = opt_constraints[i]
             if i in opt_tickvals:
@@ -6773,9 +6793,10 @@ class Visdom(object):
                 "color": Y.tolist(),
                 "colorscale": opts.get("colormap", "Electric"),
                 "showscale": True,
-                "cmin": float(np.nanmin(Y)),
-                "cmax": float(np.nanmax(Y)),
             }
+            y_range = _finite_range(Y)
+            if y_range is not None:
+                line_config["cmin"], line_config["cmax"] = y_range
             if opts.get("reversescale"):
                 line_config["reversescale"] = True
 

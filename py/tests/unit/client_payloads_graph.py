@@ -28,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -705,6 +706,68 @@ def test_parallel_coordinates_gives_a_constant_column_a_fixed_range(capture_send
         lambda v: v.parallel_coordinates(X=np.array([[1.0, 1.0], [1.0, 2.0]]))
     )
     assert trace(sent)["dimensions"][0]["range"] == [0.5, 1.5]
+
+
+def test_parallel_coordinates_omits_range_and_color_bounds_when_all_non_finite(
+    capture_send,
+):
+    """All-NaN or all-Inf columns/scores must not emit warnings or non-finite bounds."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sent = capture_send(
+            lambda v: v.parallel_coordinates(
+                X=np.array([[np.nan, np.inf, 1.0], [np.nan, -np.inf, 3.0]]),
+                Y=np.array([np.nan, np.nan]),
+            )
+        )
+    assert not caught
+    dims = trace(sent)["dimensions"]
+    assert "range" not in dims[0]
+    assert "range" not in dims[1]
+    assert dims[2]["range"] == [0.9, 3.1]
+    line = trace(sent)["line"]
+    assert "cmin" not in line
+    assert "cmax" not in line
+
+
+def test_parallel_coordinates_uses_finite_bounds_when_mixed_with_infinities(
+    capture_send,
+):
+    """Infinite entries must not blow out axis ranges or colorscale bounds."""
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[0.0, 1.0], [10.0, np.inf], [-np.inf, np.nan]]),
+            Y=np.array([0.2, np.inf, 0.8]),
+        )
+    )
+    dims = trace(sent)["dimensions"]
+    assert dims[0]["range"] == [-0.5, 10.5]
+    assert dims[1]["range"] == [0.5, 1.5]
+    line = trace(sent)["line"]
+    assert line["cmin"] == 0.2
+    assert line["cmax"] == 0.8
+
+
+def test_parallel_coordinates_clamps_range_padding_on_extreme_floats(capture_send):
+    """Padding extreme finite float64 bounds must not overflow the range to Inf."""
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(X=np.array([[-1e308, 1.0], [1e308, 2.0]]))
+    )
+    assert trace(sent)["dimensions"][0]["range"] == [-1e308, 1e308]
+
+
+def test_parallel_coordinates_skips_range_scan_when_explicit_range_given(capture_send):
+    """Explicit opts.ranges on an all-NaN column must not trigger All-NaN warnings."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sent = capture_send(
+            lambda v: v.parallel_coordinates(
+                X=np.array([[np.nan, 1.0], [np.nan, 2.0]]),
+                opts=dict(ranges={0: [0.0, 1.0]}),
+            )
+        )
+    assert not caught
+    assert trace(sent)["dimensions"][0]["range"] == [0.0, 1.0]
 
 
 def test_parallel_coordinates_colors_the_lines_by_y(capture_send):
