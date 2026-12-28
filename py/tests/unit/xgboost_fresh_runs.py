@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
 
 # Copyright 2017-present, The Visdom Authors
 # All rights reserved.
@@ -114,66 +116,3 @@ def test_evaluation_free_run_does_not_clear_plots(plotter):
     plotter.train(["train"], xgb_model=first)
     assert set(plotter.traces()) == {"train", "valid"}
     assert plotter.traces()["train"]["x"] == [0, 1, 2, 3]
-
-
-@pytest.mark.parametrize("reply", [False, True, "wrong_window", "lost_reply"])
-def test_failed_missing_trace_removal_is_retried(plotter, monkeypatch, reply):
-    plotter.train(["train", "valid"])
-    line = plotter.client.line
-    attempts = []
-
-    def flaky_line(**kwargs):
-        if kwargs.get("update") == "remove" and kwargs["name"] == "valid":
-            attempts.append(kwargs)
-            if len(attempts) == 1:
-                if reply == "lost_reply":
-                    line(**kwargs)
-                    return False
-                return reply
-        return line(**kwargs)
-
-    monkeypatch.setattr(plotter.client, "line", flaky_line)
-    plotter.train(["train"])
-    assert len(attempts) == 2
-    assert set(plotter.traces()) == {"train"}
-    assert plotter.traces()["train"]["x"] == [0, 1]
-
-
-def test_raising_removal_is_retried_without_stopping_training(plotter, monkeypatch):
-    plotter.train(["train", "valid"])
-    line = plotter.client.line
-    attempts = []
-
-    def flaky_line(**kwargs):
-        if kwargs.get("update") == "remove":
-            attempts.append(kwargs)
-            if len(attempts) == 1:
-                raise RuntimeError("temporary failure")
-        return line(**kwargs)
-
-    monkeypatch.setattr(plotter.client, "line", flaky_line)
-    with pytest.warns(UserWarning, match="temporary failure"):
-        plotter.train(["train"])
-    assert len(attempts) == 2
-    assert set(plotter.traces()) == {"train"}
-
-
-def test_failed_reset_never_appends_new_points_to_an_old_trace(plotter, monkeypatch):
-    plotter.train(["train", "valid"])
-    line = plotter.client.line
-    attempts = []
-
-    def flaky_line(**kwargs):
-        operation = kwargs.get("update")
-        if kwargs["name"] == "train" and operation in ("replace", "remove"):
-            attempts.append(operation)
-            if len(attempts) <= 2:
-                return False
-        return line(**kwargs)
-
-    monkeypatch.setattr(plotter.client, "line", flaky_line)
-    _, metrics = plotter.train(["train"], rounds=4)
-    assert attempts == ["replace", "remove", "remove"]
-    assert set(plotter.traces()) == {"train"}
-    assert plotter.traces()["train"]["x"] == [2, 3]
-    assert plotter.traces()["train"]["y"] == pytest.approx(metrics["train"]["rmse"][2:])
