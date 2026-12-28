@@ -7,7 +7,7 @@
  *
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 
 import {
   buildGroupedMetricSeries,
@@ -79,9 +79,16 @@ function groupedTraces(groups, metric) {
 }
 
 var HParamsMetrics = (props) => {
-  const { records, columnRecords, metric, onMetric, cacheRef, paramKeys } =
-    props;
-  const [groupBy, setGroupBy] = useState('');
+  const {
+    records,
+    columnRecords,
+    metric,
+    onMetric,
+    cacheRef,
+    paramKeys,
+    groupBy,
+    onGroupBy,
+  } = props;
   const plotRef = useRef(null);
   const { status, error, runs, metricKeys, refresh } = useExperimentMetrics(
     records,
@@ -235,7 +242,7 @@ var HParamsMetrics = (props) => {
           <select
             className="hparams-metric-select"
             value={activeGroup}
-            onChange={(e) => setGroupBy(e.target.value)}
+            onChange={(e) => onGroupBy(e.target.value)}
             disabled={!paramKeys || paramKeys.length === 0}
             aria-label="Group metrics by parameter"
           >

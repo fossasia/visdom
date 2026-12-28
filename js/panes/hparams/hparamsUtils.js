@@ -649,16 +649,17 @@ export function buildGroupedMetricSeries(plotted, records, paramKey) {
       byValue.set(key, {
         key,
         label: paramKey + '=' + valueKey(value),
-        colorIndex: run.colorIndex,
+        colorIndex: byValue.size,
         byStep: new Map(),
       });
     }
     const group = byValue.get(key);
     run.x.forEach((step, i) => {
       const observation = run.y[i];
-      if (!isNumeric(step) || !isNumeric(observation)) return;
+      if (!isNumeric(step)) return;
+      // Keep logged steps even when every run has a non-finite value.
       if (!group.byStep.has(step)) group.byStep.set(step, []);
-      group.byStep.get(step).push(observation);
+      if (isNumeric(observation)) group.byStep.get(step).push(observation);
     });
   });
 
@@ -672,9 +673,9 @@ export function buildGroupedMetricSeries(plotted, records, paramKey) {
 
     x.forEach((step) => {
       const values = byStep.get(step).sort((a, b) => a - b);
-      median.push(metricQuantile(values, 0.5));
-      lower.push(metricQuantile(values, 0.25));
-      upper.push(metricQuantile(values, 0.75));
+      median.push(values.length ? metricQuantile(values, 0.5) : null);
+      lower.push(values.length ? metricQuantile(values, 0.25) : null);
+      upper.push(values.length ? metricQuantile(values, 0.75) : null);
       count.push(values.length);
     });
 

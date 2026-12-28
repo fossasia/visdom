@@ -80,12 +80,14 @@ test.describe('HParams Pane', () => {
       [
         [1, 2],
         [2, 4],
+        [3, null],
         [4, 8],
       ],
       [[1, 4]],
       [
         [1, 6],
         [2, 8],
+        [3, null],
         [4, 16],
       ],
       [
@@ -131,9 +133,9 @@ test.describe('HParams Pane', () => {
 
     await expect.poll(async () => (await traces()).length).toBe(6);
     expect(await traces()).toEqual([
-      { x: [1, 2, 4], y: [3, 5, 10], count: [], fill: '' },
-      { x: [1, 2, 4], y: [5, 7, 14], count: [], fill: 'tonexty' },
-      { x: [1, 2, 4], y: [4, 6, 12], count: [3, 2, 2], fill: '' },
+      { x: [1, 2, 3, 4], y: [3, 5, null, 10], count: [], fill: '' },
+      { x: [1, 2, 3, 4], y: [5, 7, null, 14], count: [], fill: 'tonexty' },
+      { x: [1, 2, 3, 4], y: [4, 6, null, 12], count: [3, 2, 0, 2], fill: '' },
       { x: [1, 3], y: [10, 6], count: [], fill: '' },
       { x: [1, 3], y: [10, 6], count: [], fill: 'tonexty' },
       { x: [1, 3], y: [10, 6], count: [1, 1], fill: '' },
@@ -142,7 +144,60 @@ test.describe('HParams Pane', () => {
       '1 without parameter or logged steps'
     );
 
+    await page.getByRole('tab', { name: 'Table' }).click();
+    await page.getByRole('tab', { name: 'Metrics' }).click();
+    await expect(groupBy).toHaveValue('layers');
+    await expect.poll(async () => (await traces()).length).toBe(6);
+
     await groupBy.selectOption('');
     await expect.poll(async () => (await traces()).length).toBe(5);
   });
+});
+
+test('group colors use the group order rather than run positions', async ({
+  page,
+  request,
+}) => {
+  const eid = 'hparams-colors-' + Date.now();
+  const envs = Array.from({ length: 11 }, (_, i) => eid + '-run' + i);
+  const post = async (route, data) => {
+    const response = await request.post(route, { data });
+    expect(response.ok()).toBeTruthy();
+  };
+  try {
+    // The two groups start at run indices 0 and 10, which previously
+    // selected the same color from the ten-color run palette.
+    for (const [i, env] of envs.entries()) {
+      await post('/experiments/log', {
+        eid: env,
+        params: { lr: i < 10 ? 0.01 : 0.1 },
+      });
+      await post('/experiments/log', {
+        eid: env,
+        action: 'metrics',
+        step: 1,
+        metrics: { loss: i + 1 },
+      });
+    }
+    await post('/experiments/hparams', { eid, env_ids: envs });
+    await page.goto('/env/' + eid);
+    await expect(page.locator('.content-hparams')).toBeVisible();
+    await page.getByLabel('Select all runs').check();
+    await page.getByRole('tab', { name: 'Metrics' }).click();
+    await page.getByLabel('Group metrics by parameter').selectOption('lr');
+    const colors = () =>
+      page
+        .locator('.hparams-metrics-plot')
+        .evaluate((el) =>
+          (el.data || [])
+            .filter((trace) => trace.customdata)
+            .map((trace) => trace.line.color)
+        );
+    await expect.poll(async () => (await colors()).length).toBe(2);
+    expect(new Set(await colors()).size).toBe(2);
+  } finally {
+    for (const env of [eid, ...envs]) {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  }
 });
