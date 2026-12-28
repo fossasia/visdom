@@ -2885,7 +2885,9 @@ class Visdom(object):
             return None
         response = self._send({"eid": env}, endpoint="env_state", quiet=True)
         parsed = self._parse_json_reply(response, dict)
-        if parsed is None or "error" in parsed:
+        # A missing environment returns an error string, but a window named
+        # "error" is a pane object in a successful environment snapshot.
+        if parsed is None or isinstance(parsed.get("error"), str):
             return None
         return parsed
 
