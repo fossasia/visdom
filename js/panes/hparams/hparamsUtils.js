@@ -719,11 +719,8 @@ export function buildCsv(records, columns) {
 }
 
 const HISTORY_BATCH_SIZE = 25;
-const HISTORY_RESPONSE_LIMIT = 16 * 1024 * 1024;
-const HISTORY_ROW_LIMIT = 100000;
-const HISTORY_CHAR_LIMIT = 10000000;
 
-export function buildMetricHistoryCsv(experiments, budget) {
+export function buildMetricHistoryCsv(experiments) {
   const lines = [];
   (experiments || []).forEach((experiment) => {
     (experiment.metrics || []).forEach((metric) => {
@@ -738,14 +735,6 @@ export function buildMetricHistoryCsv(experiments, budget) {
       ]
         .map(csvCell)
         .join(',');
-      budget.rows += 1;
-      budget.chars += line.length + 2;
-      if (
-        budget.rows > HISTORY_ROW_LIMIT ||
-        budget.chars > HISTORY_CHAR_LIMIT
-      ) {
-        throw new Error('History export is too large. Select fewer runs.');
-      }
       lines.push(line);
     });
   });
@@ -760,14 +749,9 @@ export async function loadMetricHistoryCsv(records, signal) {
     throw new Error('A selected run has no environment ID.');
   }
   const chunks = ['env_id,run,metric,step,value,timestamp'];
-  const budget = { rows: 0, chars: 0 };
   for (let i = 0; i < ids.length; i += HISTORY_BATCH_SIZE) {
     const batch = ids.slice(i, i + HISTORY_BATCH_SIZE);
-    const reply = await fetchExperimentComparison(
-      batch,
-      signal,
-      HISTORY_RESPONSE_LIMIT
-    );
+    const reply = await fetchExperimentComparison(batch, signal);
     const loaded = (reply && reply.experiments) || [];
     const byId = new Map(
       loaded.map((experiment) => [experiment.env_id, experiment])
@@ -778,7 +762,7 @@ export async function loadMetricHistoryCsv(records, signal) {
       }
       return byId.get(id);
     });
-    const chunk = buildMetricHistoryCsv(experiments, budget);
+    const chunk = buildMetricHistoryCsv(experiments);
     if (chunk) chunks.push(chunk);
   }
   return chunks.join('\r\n');

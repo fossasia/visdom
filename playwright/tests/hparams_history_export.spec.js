@@ -106,15 +106,21 @@ v.hparams(env_ids=ids, env='${prefix}')
   await page.route('**/experiments/compare', (route) =>
     route.fulfill({
       json: {
-        experiments: ids.map((id) => ({
-          env_id: id,
-          metrics: Array(100001).fill({ key: 'loss', value: 1 }),
-        })),
+        experiments: [
+          {
+            env_id: ids[0],
+            metrics: Array(100001).fill({ key: 'loss', value: 1 }),
+          },
+          { env_id: ids[1], metrics: [] },
+        ],
       },
     })
   );
+  const largeDownloadPromise = page.waitForEvent('download');
   await button.click();
-  await expect(page.getByRole('alert')).toContainText('too large');
+  const largeDownload = await largeDownloadPromise;
+  const largeCsv = fs.readFileSync(await largeDownload.path(), 'utf8');
+  expect(largeCsv.split('\r\n')).toHaveLength(100002);
   await page.unroute('**/experiments/compare');
   await page.clock.install();
   await page.route('**/experiments/compare', () => {});
