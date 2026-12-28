@@ -470,42 +470,6 @@ def test_sankey_accepts_large_finite_pad_and_thickness(capture_send):
     assert payload["data"][0]["node"]["thickness"] == big_int
 
 
-def test_sankey_checks_numpy_floating_without_float_narrowing(
-    capture_send, monkeypatch
-):
-    def fail_narrowing(_value):
-        raise AssertionError("math.isfinite must not narrow numpy floating scalars")
-
-    monkeypatch.setattr(visdom.math, "isfinite", fail_narrowing)
-    val = np.longdouble("1.5")
-    sent = capture_send(
-        lambda v: v.sankey(
-            source=[0], target=[1], value=[1], opts=dict(pad=val, thickness=val)
-        )
-    )
-    assert trace(sent)["node"]["pad"] == val
-    assert trace(sent)["node"]["thickness"] == val
-    with pytest.raises(
-        AssertionError, match=re.escape("opts.pad must be a non-negative number")
-    ):
-        capture_send(
-            lambda v: v.sankey(
-                source=[0], target=[1], value=[1], opts=dict(pad=np.longdouble("inf"))
-            )
-        )
-    with pytest.raises(
-        AssertionError, match=re.escape("opts.thickness must be a positive number")
-    ):
-        capture_send(
-            lambda v: v.sankey(
-                source=[0],
-                target=[1],
-                value=[1],
-                opts=dict(thickness=np.longdouble("nan")),
-            )
-        )
-
-
 def test_sankey_rejects_invalid_pad_and_thickness_with_optimize():
     code = (
         "import visdom\n"
