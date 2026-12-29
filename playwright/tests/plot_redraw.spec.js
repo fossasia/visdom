@@ -330,11 +330,19 @@ test('a line keeps its own opacity, also after smoothing', async ({
     name: 'raw',
     data: [{ ...line, name: 'raw', x: [20], y: [1] }],
   });
-  await expect.poll(() => graph.evaluate((el) => el.data[0].x.length)).toBe(21);
+  await expect
+    .poll(() => graph.evaluate((el) => el._fullData[0].x.length))
+    .toBe(21);
   expect(await opacities()).toEqual(smoothed);
 
   await page.locator('.layout .window button[title="smooth lines"]').click();
   await expect.poll(opacities).toEqual([0.2, 1]);
+
+  // an edit is kept, also when it's the value the line was faded to
+  const opacity = await openProperty(page, 'opacity');
+  await opacity.fill(String(0.35 * 0.2));
+  await opacity.press('Enter');
+  await expect.poll(opacities).toEqual([0.07, 1]);
 });
 
 test('a 2D mesh keeps its opacity and offers no smoothing', async ({
