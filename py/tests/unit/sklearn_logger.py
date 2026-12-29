@@ -466,6 +466,44 @@ class TestLogCv(unittest.TestCase):
         self.assertIn("refit=False", body)
         self.assertNotIn(">best_score<", body)
 
+    def test_callable_refit_shows_best_params(self):
+        """A callable refit sets best_params_ but not best_score_."""
+        gs = GridSearchCV(
+            LogisticRegression(), {"C": [0.1, 1.0]}, cv=2, refit=lambda results: 1
+        ).fit(self.X, self.y)
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn(self.logger._row("C", 1.0), body)
+        self.assertIn("callable refit: best_score_ unavailable", body)
+        self.assertNotIn("refit=False", body)
+
+    def test_callable_refit_hides_a_stale_best_score(self):
+        """sklearn keeps best_score_ from an earlier refit=True fit."""
+        gs = GridSearchCV(LogisticRegression(), {"C": [0.1, 1.0]}, cv=2).fit(
+            self.X, self.y
+        )
+        gs.set_params(refit=lambda results: 0).fit(self.X, self.y)
+        self.assertTrue(hasattr(gs, "best_score_"))
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertIn(self.logger._row("C", 0.1), body)
+        self.assertNotIn(">best_score<", body)
+
+    def test_refit_false_hides_params_of_an_earlier_callable_refit(self):
+        """sklearn keeps best_params_ from the earlier fit."""
+        gs = GridSearchCV(
+            LogisticRegression(),
+            {"C": [0.1, 1.0]},
+            cv=2,
+            scoring=["accuracy", "f1_macro"],
+            refit=lambda results: 1,
+        ).fit(self.X, self.y)
+        gs.set_params(refit=False).fit(self.X, self.y)
+        self.assertTrue(hasattr(gs, "best_params_"))
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertNotIn(self.logger._row("C", 1.0), body)
+
     def test_multi_metric_uses_refit_metric_score_key(self):
         gs = GridSearchCV(
             LogisticRegression(),

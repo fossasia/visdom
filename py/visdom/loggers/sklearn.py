@@ -371,17 +371,25 @@ class VisdomSklearnLogger:
                 "rownames": ["combo_{}".format(i) for i in range(n)],
             },
         )
-        if hasattr(est, "best_score_"):
+        # A callable refit picks the params itself, so sklearn sets best_params_
+        # but not best_score_, and keeps the best_score_ of an earlier fit.
+        params = getattr(est, "best_params_", {})
+        if callable(refit):
+            summary_rows = "".join(
+                [
+                    self._row("fit_time", "{:.2f}s".format(duration)),
+                    self._row("note", "callable refit: best_score_ unavailable"),
+                ]
+            )
+        elif hasattr(est, "best_score_"):
             summary_rows = "".join(
                 [
                     self._row("best_score", "{:.4f}".format(est.best_score_)),
                     self._row("fit_time", "{:.2f}s".format(duration)),
                 ]
             )
-            param_rows = "".join(
-                self._row(k, v) for k, v in sorted(est.best_params_.items())
-            )
         else:
+            params = {}
             summary_rows = "".join(
                 [
                     self._row("fit_time", "{:.2f}s".format(duration)),
@@ -391,7 +399,7 @@ class VisdomSklearnLogger:
                     ),
                 ]
             )
-            param_rows = ""
+        param_rows = "".join(self._row(k, v) for k, v in sorted(params.items()))
         body = (
             "<div {wrap}>"
             "<div {title}>{name}</div>"
