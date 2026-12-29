@@ -7,6 +7,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
     get_new_window_id,
     get_rand_id,
     _coerce_image_slider_index,
@@ -240,6 +241,15 @@ def isstr(s):
 
 def isnum(n):
     return isinstance(n, numbers.Number) and not isinstance(n, bool)
+
+
+def _is_finite_real(value):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return True
 
 
 def _audio_sample_rate(rate, channels):
@@ -2320,8 +2330,10 @@ class Visdom(object):
         if not from_log:
             self._log(msg, endpoint)
 
-        if self._on_send is not None:
-            self._on_send(msg, endpoint)
+        # A tracked plot in another thread can restore the hook during a send.
+        on_send = self._on_send
+        if on_send is not None:
+            on_send(msg, endpoint)
 
         if self.offline:
             # If offline, don't even try to post
@@ -4454,7 +4466,9 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
-                    X = np.column_stack((X, Y))
+                    masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+                    column_stack = np.ma.column_stack if masked else np.column_stack
+                    X = column_stack((X, Y))
                     Y = None
 
         assert X.ndim == 2, "X should have two dims"
@@ -5159,7 +5173,8 @@ class Visdom(object):
 
         The following `opts` are supported:
 
-        - `opts.colormap`: colormap (`string`; default = `'Viridis'`)
+        - `opts.colormap`: colormap (`string`; default = `'Viridis'`, or the
+                           existing colormap when appending or prepending)
         - `opts.xmin`    : clip minimum value (`number`; default = `X:min()`)
         - `opts.xmax`    : clip maximum value (`number`; default = `X:max()`)
         - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
@@ -5194,8 +5209,13 @@ class Visdom(object):
             return self._send(data_to_send, endpoint="update")
 
         assert X.ndim == 2, "data should be two-dimensional"
-        opts = _list_name_opts(opts)
-        opts["colormap"] = opts.get("colormap", "Viridis")
+        # Copied so a filled-in default cannot reach a later append that reuses
+        # the caller's dict, where it would pass for a colormap they chose.
+        opts = dict(_list_name_opts(opts))
+        if not is_appending:
+            # An append leaves the colormap out unless it was asked for: the
+            # server ignores a missing one, so the plot keeps its own.
+            opts["colormap"] = opts.get("colormap", DEFAULT_HEATMAP_COLORMAP)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5864,6 +5884,10 @@ class Visdom(object):
                     with np.errstate(over="ignore", under="ignore"):
                         scale = max_mag / opts["normalize"]
                     nonzero_vectors = finite_mask & ((X != 0) | (Y != 0))
+                    # NumPy 1.x can narrow a scalar divisor to the array dtype.
+                    # Keep the components in the magnitude's working precision.
+                    X = X.astype(magnitude.dtype, copy=False)
+                    Y = Y.astype(magnitude.dtype, copy=False)
                     X = np.where(np.isfinite(X), X, np.nan)
                     Y = np.where(np.isfinite(Y), Y, np.nan)
                     if scale >= np.finfo(magnitude.dtype).tiny and np.isfinite(scale):
@@ -6335,12 +6359,10 @@ class Visdom(object):
         pad = opts.get("pad", 15)
         thickness = opts.get("thickness", 20)
         orientation = opts.get("orientation", "h")
-        assert (
-            isinstance(pad, numbers.Number) and pad >= 0
-        ), "opts.pad must be a non-negative number"
-        assert (
-            isinstance(thickness, numbers.Number) and thickness > 0
-        ), "opts.thickness must be a positive number"
+        if not (_is_finite_real(pad) and pad >= 0):
+            raise AssertionError("opts.pad must be a non-negative number")
+        if not (_is_finite_real(thickness) and thickness > 0):
+            raise AssertionError("opts.thickness must be a positive number")
         assert orientation in ("h", "v"), "opts.orientation must be 'h' or 'v'"
 
         node = {"pad": pad, "thickness": thickness}
@@ -6386,6 +6408,8 @@ class Visdom(object):
 
         `Y2` = A numpy array of the same count as `X`.
 
+        Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+
         The following `opts` are supported:
 
         - `opts.height` : Height of the plot
@@ -6426,8 +6450,10 @@ class Visdom(object):
         # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
         raw_X = X
         X = np.asarray(_to_numpy(X))
-        Y1 = np.asarray(_to_numpy(Y1))
-        Y2 = np.asarray(_to_numpy(Y2))
+        Y1 = _to_numpy(Y1)
+        Y2 = _to_numpy(Y2)
+        Y1 = np.ma.array(np.asarray(Y1), mask=np.ma.getmask(Y1), copy=False)
+        Y2 = np.ma.array(np.asarray(Y2), mask=np.ma.getmask(Y2), copy=False)
 
         assert X.shape == Y1.shape, "values of X and Y1 are not in proper shape"
         assert X.shape == Y2.shape, "values of X and Y2 are not in proper shape"
@@ -6490,8 +6516,9 @@ class Visdom(object):
                 "values of X must be numeric, datetime, or string categories"
             )
 
-        Y1 = Y1.astype(float).tolist()
-        Y2 = Y2.astype(float).tolist()
+        # Skip conversion of hidden values while serializing their gaps as nulls.
+        Y1 = np.ma.array(Y1.filled(0), mask=Y1.mask, dtype=float).tolist()
+        Y2 = np.ma.array(Y2.filled(0), mask=Y2.mask, dtype=float).tolist()
         trace1 = {
             "x": X,
             "y": Y1,
@@ -6847,7 +6874,9 @@ class Visdom(object):
 
         # Strip matrix semantics so each column yields a flat sample list.
         X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
-        if X.ndim > 2:
+        if X.size == 1:
+            X = X.reshape(1)
+        elif X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 1 or X.ndim == 2, "X should be one or two-dimensional"
         if X.ndim == 1:

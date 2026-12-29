@@ -74,6 +74,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     check_max_points,
     trim_plot_points,
+    with_default_colorscale,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
@@ -737,10 +738,12 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            trace = dict(new_data[0])
-            if name is not None:
-                trace["name"] = name
-            pdata.append(trace)
+            # ``opts.nancolor`` sends a background trace ahead of the values.
+            for trace in new_data:
+                trace = dict(with_default_colorscale(trace))
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
         # update heatmap
@@ -2021,6 +2024,12 @@ class ExperimentLogHandler(BaseHandler):
 
     All three actions write, so the endpoint is rejected with 403 while the
     server runs in readonly mode.
+
+    The body is decoded by the shared ``_decode_json_body``. Malformed JSON, a
+    non-object body, Unicode whitespace JSON does not permit, and JSON nested
+    past the decoder's recursion limit are a 400 and store nothing. An empty
+    body, including one that holds only JSON whitespace, is read as ``{}`` and
+    logs the default experiment on ``main``.
     """
 
     VALID_ACTIONS = ("log", "metrics", "finish")
@@ -2042,6 +2051,10 @@ class ExperimentLogHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="unknown action {0!r}".format(action)
             )
+
+        raw_eid = args.get("eid")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise tornado.web.HTTPError(400, reason="'eid' must be a string")
 
         eid = extract_eid(args)
 
@@ -2147,10 +2160,7 @@ class ExperimentLogHandler(BaseHandler):
         "Experiment logging is disabled while the server is in readonly mode"
     )
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentSearchHandler(BaseHandler):
@@ -2809,7 +2819,7 @@ class RetireHandler(InternalHandler):
         older_than_days = payload.get("older_than_days")
         try:
             older_than_days = float(older_than_days)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.set_status(400)
             self.write({"error": "older_than_days must be a number"})
             return
@@ -2857,6 +2867,12 @@ class DropHandler(InternalHandler):
         if payload is None:
             return
 
+        workspace_id = payload.get("workspace_id")
+        if workspace_id is not None and not isinstance(workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+
         drop = getattr(self._app, "drop_workspace", None)
         if drop is None:
             self.set_status(503)
@@ -2864,7 +2880,7 @@ class DropHandler(InternalHandler):
             return
 
         try:
-            answer, pending = drop(payload.get("workspace_id"))
+            answer, pending = drop(workspace_id)
         except ValueError:
             self.set_status(400)
             self.write({"error": "workspace_id is not a workspace id"})
