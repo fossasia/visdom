@@ -211,6 +211,9 @@ const App = () => {
   const _timeoutID = useRef(null);
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
+  // ids of the panes the server sent since it was last asked for all of them
+  // after a (re)connect, or null once they have all arrived
+  const _panesSinceConnect = useRef(null);
   const _envReloadInFlight = useRef(false);
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
@@ -457,8 +460,27 @@ const App = () => {
       updateWindow(cmd);
     } else {
       _envReloadInFlight.current = false;
+      if (_panesSinceConnect.current) _panesSinceConnect.current.add(cmd.id);
       addPaneBatched(cmd);
     }
+  };
+
+  // Drop the panes that were closed while this page was disconnected: the
+  // server only sends the ones that still exist.
+  const dropPanesClosedOffline = () => {
+    const received = _panesSinceConnect.current;
+    _panesSinceConnect.current = null;
+    const known = Object.keys(latestRef.current.storeData.panes);
+    if (!received || known.every((id) => received.has(id))) return;
+
+    setStoreData((prev) => ({
+      ...prev,
+      panes: Object.fromEntries(
+        Object.entries(prev.panes).filter(([id]) => received.has(id))
+      ),
+      layout: prev.layout.filter((item) => received.has(item.i)),
+    }));
+    setFocusedPaneID((id) => (received.has(id) ? id : null));
   };
 
   const onReloadMessage = (cmd) => {
@@ -468,8 +490,13 @@ const App = () => {
   };
 
   const onLayoutMessage = ({ data, update }) => {
-    if (update) parseLayoutsFromServer(data);
-    else relayout();
+    if (update) {
+      parseLayoutsFromServer(data);
+    } else {
+      // sent once all panes of an environment were sent
+      dropPanesClosedOffline();
+      relayout();
+    }
   };
 
   const onUndoState = ({ eid, count }) => {
@@ -991,6 +1018,7 @@ const App = () => {
 
   // ask server for envs after registration succeeded
   useEffect(() => {
+    _panesSinceConnect.current = new Set();
     sendEnvQuery(selection.envIDs, showAllEnvWindows);
   }, [sessionInfo]);
 
