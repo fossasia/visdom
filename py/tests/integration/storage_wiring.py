@@ -1416,6 +1416,35 @@ def test_http_close_does_not_announce_a_pane_written_again_behind_it(
     assert "close" not in sub.commands()
 
 
+def test_socket_close_does_not_announce_a_pane_written_again_behind_it(
+    spy_store, env_path, storage_worker
+):
+    """The pane that took the id over stays open in every browser."""
+    handler = socket_handler(spy_store, env_path, {"expt": env_payload()})
+    handler.storage_executor = storage_worker
+    sub = handler.add_sub(eid="expt")
+
+    async def main():
+        with call_held_open(spy_store, "load_undo", "expt") as (running, finish):
+            close = asyncio.ensure_future(
+                AnySocketHandlerOrWrapper.on_message(
+                    handler,
+                    json.dumps({"cmd": "close", "eid": "expt", "data": "win_0"}),
+                )
+            )
+            assert await asyncio.to_thread(
+                running.wait, 10
+            ), "the close never reached the disk"
+            register_window(handler, {"id": "win_0", "type": "text"}, "expt")
+            finish.set()
+            await close
+
+    asyncio.run(main())
+
+    assert "win_0" in handler.state["expt"]["jsons"]
+    assert "close" not in sub.commands()
+
+
 def test_http_close_still_announces_the_panes_that_stayed_closed(
     spy_store, env_path, storage_worker
 ):
