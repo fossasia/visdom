@@ -56,7 +56,11 @@ const drawnPoints = ({ x, y }) => {
   const drawn = [];
   if (!x || !y) return drawn;
   for (let i = 0; i < Math.min(x.length, y.length); i++) {
-    if (x[i] !== null && isNumericValue(y[i])) drawn.push(i);
+    // x can also be a date or a category, so only rule out missing values
+    const hasX = x[i] != null && !Number.isNaN(x[i]);
+    // isNumericValue accepts Infinity, which Plotly does not draw
+    if (hasX && isNumericValue(y[i]) && Number.isFinite(Number(y[i])))
+      drawn.push(i);
   }
   return drawn;
 };

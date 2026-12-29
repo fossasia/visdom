@@ -271,6 +271,9 @@ test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
     // points without an x are not drawn, so their y must not count either
     trace('noX', replace(slope, [5], 999), replace(steps, [5], null)),
     trace('shortX', replace(slope, last, 999), steps.slice(0, 8)),
+    trace('nanX', replace(slope, [5], 999), replace(steps, [5], '<NaN>')),
+    trace('undefX', replace(slope, [5], 999), replace(steps, [5], '<undef>')),
+    trace('infiniteY', replace(slope, [5], '<Infinity>')),
     trace('tooShort', curve),
     trace('noisy', noisy),
     // the difference between these two is too large for a number
@@ -280,6 +283,19 @@ test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
     data: { eid, win: 'loss', layout: {}, data },
   });
   expect(response.ok()).toBeTruthy();
+  // JSON cannot hold these values, so put them in when the page reads it
+  await page.addInitScript(() => {
+    const special = new Map([
+      ['<NaN>', NaN],
+      ['<undef>', undefined],
+      ['<Infinity>', Infinity],
+    ]);
+    const parse = JSON.parse;
+    JSON.parse = (text) =>
+      parse(text, (_, value) =>
+        special.has(value) ? special.get(value) : value
+      );
+  });
   await page.goto('/env/' + eid);
   await waitForPlotRender(page);
   await openSmoothing(page, '5');
@@ -304,6 +320,9 @@ test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
     end: replace(slope, last, null),
     noX: replace(slope, [5], null),
     shortX: slope.slice(0, 8),
+    nanX: replace(slope, [5], null),
+    undefX: replace(slope, [5], null),
+    infiniteY: replace(slope, [5], null),
     tooShort: curve,
   });
   expect(smoothed).not.toEqual(noisy);
