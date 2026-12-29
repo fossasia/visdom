@@ -47,10 +47,12 @@ def _named_env_ids(spec):
     cannot hash, which would otherwise fail the whole resolve over one bad
     pane.
     """
+    from visdom.utils.server_utils import escape_eid
+
     env_ids = spec.get("env_ids")
     if not isinstance(env_ids, (list, tuple, set, frozenset)):
         return ()
-    return [env_id for env_id in env_ids if isinstance(env_id, str)]
+    return [escape_eid(env_id) for env_id in env_ids if isinstance(env_id, str)]
 
 
 def resolve_targets(state, changed):

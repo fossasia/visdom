@@ -769,6 +769,20 @@ class TestSelectHparams(unittest.TestCase):
 
         self.assertEqual(caught.exception.status_code, 404)
 
+    def test_env_ids_are_escaped_and_deduplicated_in_spec(self):
+        spec = ExperimentHparamsHandler._resolve_spec(
+            "lr < 1", ["exp/run1", "exp_run1", " exp/run2 "], "both"
+        )
+        self.assertEqual(spec["env_ids"], ["exp_run1", "exp_run2"])
+
+    def test_select_matches_escaped_env_ids_in_both_modes(self):
+        store = ExperimentStore(self.store)
+        store.log_experiment("exp_run1", params={"lr": 0.01})
+        for query, mode in ((None, "env_ids"), ("lr < 0.1", "both")):
+            spec = ExperimentHparamsHandler._resolve_spec(query, ["exp/run1"], mode)
+            content = _select_hparams(self.store, spec, {})
+            self.assertEqual([r["env_id"] for r in content["records"]], ["exp_run1"])
+
 
 class TestResidentExperiments(unittest.TestCase):
     """What the loop hands the worker about the envs it is holding."""

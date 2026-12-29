@@ -2395,7 +2395,7 @@ class ExperimentCompareHandler(BaseHandler):
             )
         if not all(isinstance(env_id, str) for env_id in value):
             raise tornado.web.HTTPError(400, reason="'env_ids' must contain strings")
-        return value
+        return list(dict.fromkeys(escape_eid(env_id) for env_id in value))
 
     @staticmethod
     async def wrap_func(handler, args):

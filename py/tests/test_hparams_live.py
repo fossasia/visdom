@@ -565,6 +565,23 @@ class TestLiveHparamsPanes(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(self._env_ids("hp1"), ["run-a"])
         self.assertEqual(self._window("hp1")["contentID"], content_id)
 
+    def test_live_refresh_matches_legacy_unescaped_env_ids(self):
+        """A pane persisted with raw slash/whitespace ids still refreshes on log."""
+        self.log({"eid": "exp/run1", "params": {"lr": 0.01}})
+        self.create({"env_ids": ["exp_run1"], "win": "hp1"})
+        self._window("hp1")["hparams"] = {
+            "query": None,
+            "env_ids": [" exp/run1 "],
+            "mode": "env_ids",
+        }
+        self.log({"eid": "exp/run1", "action": "metrics", "metrics": {"acc": 0.88}})
+        self.settle()
+
+        records = self._window("hp1")["content"]["records"]
+        self.assertEqual([r["env_id"] for r in records], ["exp_run1"])
+        self.assertEqual(records[0]["metrics"]["acc"], 0.88)
+        self.assertEqual(self._window("hp1")["hparams"]["env_ids"], ["exp_run1"])
+
 
 if __name__ == "__main__":
     unittest.main()

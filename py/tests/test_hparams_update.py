@@ -740,6 +740,25 @@ class TestHparamsUpdateValidation(tornado.testing.AsyncHTTPTestCase):
             sorted(record["env_id"] for record in records), ["run-a", "run-b"]
         )
 
+    def test_refresh_normalizes_legacy_unescaped_env_ids(self):
+        """A bare refresh normalizes stored raw slash/whitespace ids."""
+        self.fetch(
+            "/experiments/log",
+            method="POST",
+            body=json.dumps({"eid": "exp/run1", "params": {"lr": 0.01}}),
+            headers={"Content-Type": "application/json"},
+        )
+        self._window("hp1")["hparams"] = {
+            "query": None,
+            "env_ids": [" exp/run1 ", "exp_run1"],
+            "mode": "env_ids",
+        }
+        resp = self.update_raw(json.dumps({"win": "hp1"}))
+        self.assertEqual(resp.code, 200)
+        records = self._window("hp1")["content"]["records"]
+        self.assertEqual([r["env_id"] for r in records], ["exp_run1"])
+        self.assertEqual(self._window("hp1")["hparams"]["env_ids"], ["exp_run1"])
+
 
 if __name__ == "__main__":
     unittest.main()

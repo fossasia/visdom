@@ -990,6 +990,15 @@ export function useHParamsAxes({
 const NO_EXPERIMENTS = [];
 const COMPARE_BATCH_SIZE = 1000;
 
+export function escapeEid(eid) {
+  return String(eid)
+    .trim()
+    .replace(/\//g, '_')
+    .replace(/\\/g, '_')
+    .replace(/\n/g, '-')
+    .replace(/\r/g, '-');
+}
+
 function batchIds(ids) {
   const batches = [];
   for (let i = 0; i < ids.length; i += COMPARE_BATCH_SIZE) {
@@ -1013,7 +1022,12 @@ export function useExperimentMetrics(records, cacheRef) {
 
   const refresh = useCallback(() => {
     const cache = cacheRef.current;
-    if (cache) envIds.forEach((id) => cache.delete(id));
+    if (cache) {
+      envIds.forEach((id) => {
+        cache.delete(id);
+        cache.delete(escapeEid(id));
+      });
+    }
     setNonce((n) => n + 1);
   }, [cacheRef, envIds]);
 
@@ -1024,8 +1038,13 @@ export function useExperimentMetrics(records, cacheRef) {
       return undefined;
     }
 
-    const readCache = () => envIds.map((id) => cache.get(id)).filter(Boolean);
-    const wanted = envIds.filter((id) => !cache.has(id));
+    const readCache = () =>
+      envIds
+        .map((id) => cache.get(id) || cache.get(escapeEid(id)))
+        .filter(Boolean);
+    const wanted = envIds.filter(
+      (id) => !cache.has(id) && !cache.has(escapeEid(id))
+    );
     if (wanted.length === 0) {
       setState({ status: 'ready', error: null, experiments: readCache() });
       return undefined;

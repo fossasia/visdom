@@ -606,6 +606,33 @@ class TestCompareEndpoint(tornado.testing.AsyncHTTPTestCase):
         body = self.compare_ok({"env_ids": ["run-a", "run-e"]})
         self.assertEqual(body["params"]["shared"], {"lr": 0.1})
 
+    def test_compare_escapes_env_ids_matching_logged_env(self):
+        """Raw ids with slashes or whitespace resolve to the escaped env logged via HTTP."""
+        self.fetch(
+            "/experiments/log",
+            method="POST",
+            body=json.dumps(
+                {"eid": "exp/run1", "action": "log", "params": {"lr": 0.1}}
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        body = self.compare_ok({"env_ids": ["run-a", " exp/run1 "]})
+        self.assertEqual(body["env_ids"], ["run-a", "exp_run1"])
+        self.assertEqual(body["params"]["shared"], {"lr": 0.1})
+
+    def test_compare_deduplicates_ids_that_escape_to_same_env(self):
+        """Distinct raw ids normalizing to the same escaped id are loaded once."""
+        self.fetch(
+            "/experiments/log",
+            method="POST",
+            body=json.dumps(
+                {"eid": "exp/run1", "action": "log", "params": {"lr": 0.1}}
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        body = self.compare_ok({"env_ids": ["exp/run1", "exp_run1", " exp/run1 "]})
+        self.assertEqual(body["env_ids"], ["exp_run1"])
+
 
 class TestCompareForkedEnv(tornado.testing.AsyncHTTPTestCase):
     """A forked env compares as a run of its own, not as its parent.

@@ -10,6 +10,7 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 
 import {
+  escapeEid,
   HParamsMessage,
   plotAxisStyle,
   plotBaseLayout,
@@ -42,7 +43,10 @@ var HParamsMetrics = (props) => {
   const colorIndex = useMemo(() => {
     const index = new Map();
     (columnRecords || []).forEach((record, i) => {
-      if (record && record.env_id) index.set(record.env_id, i);
+      if (record && record.env_id) {
+        index.set(record.env_id, i);
+        index.set(escapeEid(record.env_id), i);
+      }
     });
     return index;
   }, [columnRecords]);
