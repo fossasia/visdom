@@ -28,7 +28,9 @@ from tornado.testing import gen_test
 
 from visdom.server.handlers import tracking_restore_handler
 from visdom.server.workspace_manager import WorkspaceAuthError
+from visdom.utils import server_utils
 
+from testutils import open_sub
 from testutils.http import VisdomHTTPTestCase
 from testutils.payloads import content_args
 
@@ -297,6 +299,48 @@ class TestRestoreRunDelay(RestoreRunCase):
     async def test_old_replay_does_not_write_into_forked_target(self):
         await self._check_delete_during_replay(recreate=False, fork=True)
 
+    @gen_test
+    async def test_saving_current_environment_during_replay_preserves_identity(self):
+        rel_path = self.write_run("run_saved", self._calls(3))
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def pause_between_calls(delay):
+            paused.set()
+            await resume.wait()
+
+        with patch.object(tracking_restore_handler, "asyncio") as pacing:
+            pacing.sleep.side_effect = pause_between_calls
+            replay = asyncio.ensure_future(
+                self._post_async(
+                    "/restore_run", {"path": rel_path, "eid": "saved", "delay": 1}
+                )
+            )
+            try:
+                await paused.wait()
+                target = self._app.state["saved"]
+                layout = {"w0": [0, 0, 3, 3]}
+                await open_sub(self._app).on_message(
+                    json.dumps(
+                        {
+                            "cmd": "save",
+                            "eid": "saved",
+                            "prev_eid": "saved",
+                            "data": layout,
+                        }
+                    )
+                )
+            finally:
+                resume.set()
+                response = await replay
+
+        self.assertEqual(response.code, 200, response.body)
+        self.assertEqual(json.loads(response.body)["replayed"], 3)
+        self.assertIs(self._app.state["saved"], target)
+        stored = self._app.storage.load_env("saved")
+        self.assertEqual(set(stored["jsons"]), {"w0", "w1", "w2"})
+        self.assertEqual(stored["reload"], layout)
+
     async def _post_async(self, path, body):
         return await self.http_client.fetch(
             self.get_url(path),
@@ -396,22 +440,36 @@ class TestRestoreRunDelay(RestoreRunCase):
         rel_path = self.write_run("run_boundary", self._calls(2))
         paused = asyncio.Event()
         resume = asyncio.Event()
-        original = getattr(tracking_restore_handler, boundary)
+        loading = boundary == "ensure_env_loaded"
+        if loading:
+            saved = await post("/save", {"data": ["removed"]})
+            self.assertEqual(saved.code, 200)
+            self._app.state["removed"] = server_utils.LazyEnvData(
+                self._app.storage, "removed"
+            )
+        module = server_utils if loading else tracking_restore_handler
+        method = "load_env_off_loop" if loading else boundary
+        original = getattr(module, method)
 
         async def pause_io(handler, eid):
             pending = original(handler, eid)
+            if loading:
+                raw = await pending
+                paused.set()
+                await resume.wait()
+                return raw
             paused.set()
             await resume.wait()
             return await pending
 
-        with patch.object(tracking_restore_handler, boundary, side_effect=pause_io):
+        with patch.object(module, method, side_effect=pause_io):
             replay = asyncio.ensure_future(
                 post("/restore_run", {"path": rel_path, "eid": "removed"})
             )
             try:
                 await paused.wait()
-                if boundary == "ensure_env_loaded":
-                    self.assertEqual(set(self.panes("removed")), {"existing"})
+                if loading:
+                    self.assertFalse(self._app.state["removed"].is_loaded)
                 else:
                     self.assertIn("w1", self.panes("removed"))
                 if fork:
