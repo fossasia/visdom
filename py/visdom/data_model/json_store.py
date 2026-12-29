@@ -672,21 +672,50 @@ class JSONStore(DataStore):
         if self.env_path is None:
             return
         layout_path = self._layout_path()
+        aside = None
         if self._layouts_unreadable is not None:
-            self._stash_unreadable_layouts(layout_path)
+            aside = self._stash_unreadable_layouts(layout_path)
             self._layouts_unreadable = None
         ensure_dir_exists(os.path.dirname(layout_path))
         escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
-        self._atomic_write(layout_path, escaped)
+        try:
+            self._atomic_write(layout_path, escaped)
+        except OSError:
+            if aside is not None:
+                os.replace(aside, layout_path)
+            raise
 
     @staticmethod
-    def _free_aside_path(layout_path, suffix):
-        """Return the first unused ``layouts.json.<suffix>*`` name next to it."""
-        aside = f"{layout_path}.{suffix}"
+    def _reserve_aside_path(layout_path, suffix):
+        """Reserve the first unused ``layouts.json.<suffix>*`` name next to it.
+
+        The name is created exclusively, so a second process cannot pick the
+        same backup and overwrite it.
+        """
+        base = f"{layout_path}.{suffix}"
+        candidate = base
         index = 1
-        while os.path.exists(aside):
-            aside = f"{layout_path}.{suffix}.{index}"
-            index += 1
+        while True:
+            try:
+                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                candidate = f"{base}.{index}"
+                index += 1
+                continue
+            os.close(fd)
+            return candidate
+
+    def _move_aside(self, layout_path, suffix):
+        """Move ``layout_path`` to a reserved backup name and return it."""
+        aside = self._reserve_aside_path(layout_path, suffix)
+        try:
+            os.replace(layout_path, aside)
+        except OSError:
+            try:
+                os.remove(aside)
+            except OSError:
+                pass
+            raise
         return aside
 
     def _stash_unreadable_layouts(self, layout_path):
@@ -694,15 +723,16 @@ class JSONStore(DataStore):
 
         The file is moved under a ``layouts.json.unreadable*`` name even if it
         reads again, and an error is raised when that cannot be done, so a save
-        never destroys views that were not loaded.
+        never destroys views that were not loaded. Returns the backup name, or
+        ``None`` when there was nothing to move.
         """
         if not os.path.exists(layout_path):
-            return
-        aside = self._free_aside_path(layout_path, "unreadable")
+            return None
+        aside = self._move_aside(layout_path, "unreadable")
         logging.warning(
             f"Saved layouts in {layout_path} could not be read; moving them to {aside}"
         )
-        os.replace(layout_path, aside)
+        return aside
 
     def load_layouts(self):
         """Read the saved-views layout string; return ``""`` if none is stored.
@@ -739,25 +769,48 @@ class JSONStore(DataStore):
 
         A fallback encoding is only trusted when it also yields layout JSON:
         most byte strings decode as cp1252, and keeping arbitrary bytes would
-        let a corrupt file skip the backup path.
+        let a corrupt file skip the backup path. The file is only moved aside
+        when it is still the same file that failed to decode, so a layouts
+        file another process saved meanwhile is left alone.
         """
+        try:
+            rejected = os.stat(layout_path)
+        except OSError:
+            return ""
         for encoding in ("utf-8", locale.getpreferredencoding(False), "cp1252"):
             try:
                 with open(layout_path, "r", encoding=encoding) as fn:
                     text = fn.read()
             except (UnicodeDecodeError, LookupError):
                 continue
+            except OSError as e:
+                logging.warning(f"Could not read saved layouts from {layout_path}: {e}")
+                self._layouts_unreadable = layout_path
+                return ""
             try:
                 json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             return text
 
-        aside = self._free_aside_path(layout_path, "corrupt")
+        try:
+            current = os.stat(layout_path)
+        except OSError:
+            return ""
+        if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
+            rejected.st_dev,
+            rejected.st_ino,
+            rejected.st_mtime_ns,
+            rejected.st_size,
+        ):
+            logging.warning(
+                f"Saved layouts in {layout_path} changed while reading; leaving them"
+            )
+            return ""
+        aside = self._move_aside(layout_path, "corrupt")
         logging.warning(
             f"Could not decode saved layouts in {layout_path}; moving it to {aside}"
         )
-        os.replace(layout_path, aside)
         return ""
 
     def _undo_paths(self, eid):

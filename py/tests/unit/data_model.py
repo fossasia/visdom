@@ -397,6 +397,36 @@ def test_save_layouts_keeps_views_it_could_not_read(
         assert fn.read() == '{"main": {"view B": {}}}'
 
 
+def test_failed_save_restores_views_it_could_not_read(store, env_path, monkeypatch):
+    """A save that fails after stashing the old views puts them back."""
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    original = b'{"main": {"view A": {}}}'
+    with open(layout_path, "wb") as fn:
+        fn.write(original)
+
+    real_open = open
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        if os.fspath(path) == layout_path:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(json_store_module, "open", failing_open, raising=False)
+    assert store.load_layouts() == ""
+    monkeypatch.setattr(json_store_module, "open", real_open, raising=False)
+
+    def broken_write(self, path, text):
+        raise OSError(errno.ENOSPC, "No space left on device", path)
+
+    monkeypatch.setattr(type(store), "_atomic_write", broken_write)
+    with pytest.raises(OSError):
+        store.save_layouts('{"main": {"view B": {}}}')
+    with open(layout_path, "rb") as fn:
+        assert fn.read() == original
+    assert not os.path.exists(layout_path + ".unreadable")
+
+
 def test_load_layouts_missing_is_silent(store, caplog):
     """A missing layouts file is normal and must not log a warning."""
     with caplog.at_level("WARNING", logger="visdom"):
