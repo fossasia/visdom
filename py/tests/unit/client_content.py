@@ -773,6 +773,30 @@ def test_learning_curve_sends_one_named_update_per_metric(offline_client):
 
 
 @pytest.mark.parametrize("update", ["append", "replace"])
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"linecolor": np.array([[0, 0, 255], [255, 0, 0]])},
+        {"dash": np.array(["solid", "dash"])},
+    ],
+    ids=["linecolor", "dash"],
+)
+def test_learning_curve_updates_keep_line_styles(offline_client, update, opts):
+    metrics = {"train": 0.8, "val": 0.9}
+    with patch.object(offline_client, "_send", return_value="loss") as send:
+        offline_client.learning_curve(metrics, step=1, win="loss", opts=opts)
+        offline_client.learning_curve(
+            metrics, step=2, win="loss", opts=opts, update=update
+        )
+
+    (created,) = sends_to(send, "events")
+    updates = sends_to(send, "update")
+    assert [(msg["name"], msg["data"][0]["line"]) for msg in updates] == [
+        (trace["name"], trace["line"]) for trace in created["data"]
+    ]
+
+
+@pytest.mark.parametrize("update", ["append", "replace"])
 def test_learning_curve_update_keeps_the_window_title_and_labels(
     offline_client, update
 ):
