@@ -153,3 +153,133 @@ def test_failed_window_creation_does_not_register_a_trace(
 
     assert not plotter.panes
     assert not plotter.logger._traces
+
+
+@pytest.fixture
+def fail_one_removal(plotter, monkeypatch):
+    def install(failure=False):
+        send = plotter.client._send
+        attempts = []
+
+        def fail_once(msg, endpoint="events", **kwargs):
+            if (
+                endpoint == "update"
+                and msg.get("delete")
+                and msg.get("name") == "valid"
+            ):
+                attempts.append((msg["win"], msg["name"]))
+                if len(attempts) == 1:
+                    if failure == "raise":
+                        raise RuntimeError("removal failed")
+                    return failure
+            return send(msg, endpoint, **kwargs)
+
+        monkeypatch.setattr(plotter.client, "_send", fail_once)
+        return attempts
+
+    return install
+
+
+@pytest.mark.parametrize("failure", [False, None, "other_window", "raise"])
+def test_failed_removal_is_retried_on_the_next_round(
+    plotter, fail_one_removal, failure
+):
+    plotter.train(["train", "valid"])
+    attempts = fail_one_removal(failure)
+
+    if failure == "raise":
+        with pytest.warns(UserWarning, match="failed to remove trace"):
+            plotter.train(["train"], rounds=3)
+    else:
+        plotter.train(["train"], rounds=3)
+
+    assert set(plotter.traces()) == {"train"}
+    assert len(attempts) == 2
+    assert plotter.traces()["train"]["x"] == [0, 1, 2]
+    assert not plotter.logger._pending_removals
+
+
+def test_reactivated_trace_stays_tracked_when_another_send_fails(
+    plotter, fail_one_removal, monkeypatch
+):
+    plotter.train(["train", "valid"])
+    attempts = fail_one_removal()
+    plotter.train(["train"], rounds=1)
+    send = plotter.client._send
+
+    def fail_train(msg, endpoint="events", **kwargs):
+        if (
+            endpoint == "update"
+            and msg.get("name") == "train"
+            and not msg.get("delete")
+        ):
+            raise RuntimeError("train update failed")
+        return send(msg, endpoint, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(plotter.client, "_send", fail_train)
+        with pytest.warns(UserWarning, match="failed to log round"):
+            plotter.train(["train", "valid"], rounds=1)
+
+    assert len(attempts) == 1
+    assert "valid" in plotter.traces()
+    plotter.train(["train"], rounds=1)
+    assert set(plotter.traces()) == {"train"}
+    assert len(attempts) == 2
+
+
+def test_failed_removal_survives_another_fresh_run(plotter, fail_one_removal):
+    plotter.train(["train", "valid"])
+    attempts = fail_one_removal()
+    plotter.train(["train"], rounds=1)
+    assert "valid" in plotter.traces()
+
+    plotter.train(["train"], rounds=1)
+
+    assert set(plotter.traces()) == {"train"}
+    assert len(attempts) == 2
+
+
+def test_reactivated_trace_cancels_pending_removal(plotter, fail_one_removal):
+    plotter.train(["train", "valid"], rounds=3)
+    attempts = fail_one_removal()
+    plotter.train(["train"], rounds=1)
+    assert "valid" in plotter.traces()
+
+    _, metrics = plotter.train(["train", "valid"])
+
+    assert len(attempts) == 1
+    assert not plotter.logger._pending_removals
+    assert plotter.traces()["valid"]["x"] == [0, 1]
+    assert plotter.traces()["valid"]["y"] == pytest.approx(metrics["valid"]["rmse"])
+
+
+def test_new_windows_discard_old_pending_removals(plotter, fail_one_removal):
+    plotter.train(["train", "valid"])
+    attempts = fail_one_removal()
+    plotter.train(["train"], rounds=1)
+    old_win = plotter.logger._wins["rmse"]
+    old_pane = json.loads(json.dumps(plotter.panes[old_win]))
+    plotter.logger._new_windows = True
+
+    plotter.train(["train"])
+
+    assert plotter.logger._wins["rmse"] != old_win
+    assert plotter.panes[old_win] == old_pane
+    assert len(attempts) == 1
+    assert not plotter.logger._pending_removals
+
+
+def test_evaluation_free_run_does_not_retry_pending_removals(plotter, fail_one_removal):
+    plotter.train(["train", "valid"])
+    attempts = fail_one_removal()
+    plotter.train(["train"], rounds=1)
+    before = json.loads(json.dumps(plotter.panes))
+
+    plotter.train([])
+
+    assert plotter.panes == before
+    assert len(attempts) == 1
+    plotter.train(["train"], rounds=1)
+    assert set(plotter.traces()) == {"train"}
+    assert len(attempts) == 2
