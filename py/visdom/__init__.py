@@ -5293,7 +5293,8 @@ class Visdom(object):
         Draw a confusion matrix for classification evaluation.
 
         You can either provide raw label vectors (`y_true`, `y_pred`) or a
-        precomputed confusion matrix (`cm`).
+        precomputed confusion matrix (`cm`). If either label is masked in a
+        NumPy array, the pair is omitted.
 
         The following `opts` are supported:
 
@@ -5332,8 +5333,19 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_pred is None:
                 raise ValueError("both y_true and y_pred are required")
-            y_true = np.asarray(y_true).ravel()
-            y_pred = np.asarray(y_pred).ravel()
+            y_true_raw = np.asanyarray(y_true).ravel()
+            y_pred_raw = np.asanyarray(y_pred).ravel()
+            if y_true_raw.shape[0] != y_pred_raw.shape[0]:
+                raise ValueError("y_true and y_pred must have the same length")
+            if np.ma.is_masked(y_true_raw) or np.ma.is_masked(y_pred_raw):
+                valid = ~(
+                    np.ma.getmaskarray(y_true_raw) | np.ma.getmaskarray(y_pred_raw)
+                )
+                y_true = np.asarray(y_true_raw)[valid]
+                y_pred = np.asarray(y_pred_raw)[valid]
+            else:
+                y_true = np.asarray(y_true_raw)
+                y_pred = np.asarray(y_pred_raw)
             if labels is None:
                 if (
                     y_true.dtype.kind in "iu"
