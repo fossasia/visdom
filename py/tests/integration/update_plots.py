@@ -585,6 +585,46 @@ class TestNamedNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
             self.assertEqual(trace["x"], ["a", "b"])
             self.assertEqual(trace["y"], ["c", "d"])
 
+    def test_new_named_pair_defaults_and_preserves_colorscale(self):
+        """An append with no colormap uses the default only for a new trace."""
+        win = self.create_heatmap()
+        for row, scale, expected in (
+            ([1, 2], None, "Viridis"),
+            ([3, 4], "Plasma", "Plasma"),
+            ([5, 6], None, "Plasma"),
+        ):
+            response = self.update(
+                win,
+                [
+                    {
+                        "type": "heatmap",
+                        "z": [[0, 0]],
+                        "x": None,
+                        "y": None,
+                        "showscale": False,
+                        "colorscale": [[0, "gray"], [1, "gray"]],
+                    },
+                    {
+                        "type": "heatmap",
+                        "z": [row],
+                        "x": None,
+                        "y": None,
+                        "colorscale": scale,
+                    },
+                ],
+                name="named",
+                updateDir="appendRow",
+                append=True,
+            )
+            self.assertEqual(response.code, 200, response.body)
+            _, background, data = self.traces(win)
+            self.assertEqual(data["name"], "named")
+            self.assertEqual(data["colorscale"], expected)
+            self.assertEqual(background["name"], "named")
+            self.assertEqual(background["colorscale"], [[0, "gray"], [1, "gray"]])
+        self.assertEqual(data["z"], [[1, 2], [3, 4], [5, 6]])
+        self.assertEqual(background["z"], [[0, 0], [0, 0], [0, 0]])
+
     def test_unnamed_updates_keep_new_background_in_existing_named_group(self):
         win = self.create_window(
             [
@@ -840,6 +880,22 @@ class TestNamedUpdateWithUnnamedTraces(PlotUpdateTestCase):
         names = [t.get("name") for t in traces]
         self.assertEqual(names, [None, "b"])
         self.assertEqual(traces[1]["z"], [[2, 2], [2, 2]])
+
+    def test_a_named_heatmap_recreated_by_an_append_keeps_its_name(self):
+        """Every trace was removed, so the append draws the heatmap again. A
+        second append under the name has to find it."""
+        values = {"type": "heatmap", "x": None, "y": None, "colorscale": None}
+        win = self.create_heatmap()
+        self.update(win, [], delete=True)
+        self.assertEqual(self.traces(win), [])
+        for z in ([[1, 2]], [[3, 4]]):
+            data = [dict(values, z=z)]
+            resp = self.update(win, data, name="b", updateDir="appendRow", append=True)
+            self.assertEqual(resp.code, 200)
+        [trace] = self.traces(win)
+        self.assertEqual(trace["name"], "b")
+        self.assertEqual(trace["z"], [[1, 2], [3, 4]])
+        self.assertEqual(trace["colorscale"], "Viridis")
 
     def test_a_named_append_without_opts_takes_the_fast_path(self):
         """With no ``opts`` the append is checked by ``appendable`` first."""
