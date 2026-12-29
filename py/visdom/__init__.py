@@ -11,7 +11,9 @@ from visdom.utils.shared_utils import (
     get_new_window_id,
     get_rand_id,
     _coerce_image_slider_index,
+    _is_torch_tensor,
     _normalize_table_data,
+    _prepare_tensor,
     _resolve_torch_types,
 )
 from visdom import server
@@ -930,7 +932,14 @@ def _to_numpy(a):
     if torch_types:
         kinds = tuple(torch_types) + kinds
     if kinds and isinstance(a, kinds):
-        return a.detach().cpu().numpy()
+        a = a.detach().cpu()
+        if _is_torch_tensor(a):
+            a = _prepare_tensor(a)
+            torch = sys.modules.get("torch")
+            bfloat16 = getattr(torch, "bfloat16", None)
+            if bfloat16 is not None and getattr(a, "dtype", None) == bfloat16:
+                a = a.float()
+        return a.numpy()
     return a
 
 
@@ -3773,7 +3782,6 @@ class Visdom(object):
             endpoint="events",
         )
 
-    @pytorch_wrap
     def update_image_slider(self, win, index, env=None):
         """
         Set the displayed frame of an ``image_history`` window.
@@ -3781,12 +3789,16 @@ class Visdom(object):
         Args:
             win (str): Window ID of an existing image_history pane.
             index: Frame index to display (0-based). Accepts Python integers,
-                integral floats, and NumPy integer scalars or 0-d arrays.
-                Fractional or non-finite values raise an error. Clamped to
-                the valid range by the server.
+                integral floats, NumPy integer scalars or single-element
+                arrays, and single-element PyTorch tensors (including
+                bfloat16, quantized, and sparse tensors). Fractional or
+                non-finite values raise an error. Clamped to the valid range
+                by the server.
             env (str, optional): Environment ID. Defaults to ``self.env``.
         """
         assert win is not None, "update_image_slider requires a window id"
+        if isinstance(index, list):
+            index = np.array(index)
         index = _coerce_image_slider_index(index)
         return self._send(
             {
@@ -4585,7 +4597,7 @@ class Visdom(object):
         for position, k in enumerate(labels):
             ind = runs[position]
             if run_lengths[position]:
-                if named_update and name in (opts.get("legend") or ()):
+                if named_update:
                     trace_name = name
                 elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
@@ -4684,7 +4696,7 @@ class Visdom(object):
             return self._send(data_to_send, endpoint=endpoint)
 
         sent_opts = opts
-        if update and name is not None and name in (opts.get("legend") or ()):
+        if update and name is not None:
             sent_opts = {key: val for key, val in opts.items() if key != "legend"}
 
         # Only send updates to the layout on the first plot, future updates
@@ -5571,15 +5583,17 @@ class Visdom(object):
         """
         This function draws a histogram of the specified data. It takes as input
         an `N` tensor `X` that specifies the data of which to construct the
-        histogram.
+        histogram. Masked entries in a NumPy masked array are not counted.
 
         The following plot-specific `opts` are currently supported:
 
         - `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
           sample, up to 30 bins. Empty input defaults to one bin.
         """
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
+        X = np.atleast_1d(np.squeeze(_plain_array(X)))
         assert X.ndim == 1, "X should be one-dimensional"
+        if np.ma.isMaskedArray(X):
+            X = X.compressed()
 
         opts = {} if opts is None else dict(opts)
         opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))
@@ -5884,6 +5898,10 @@ class Visdom(object):
                     with np.errstate(over="ignore", under="ignore"):
                         scale = max_mag / opts["normalize"]
                     nonzero_vectors = finite_mask & ((X != 0) | (Y != 0))
+                    # NumPy 1.x can narrow a scalar divisor to the array dtype.
+                    # Keep the components in the magnitude's working precision.
+                    X = X.astype(magnitude.dtype, copy=False)
+                    Y = Y.astype(magnitude.dtype, copy=False)
                     X = np.where(np.isfinite(X), X, np.nan)
                     Y = np.where(np.isfinite(Y), Y, np.nan)
                     if scale >= np.finfo(magnitude.dtype).tiny and np.isfinite(scale):
@@ -6189,9 +6207,11 @@ class Visdom(object):
             # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
             labels = [
-                label.decode("utf-8", errors="replace")
-                if isinstance(label, bytes)
-                else label
+                (
+                    label.decode("utf-8", errors="replace")
+                    if isinstance(label, bytes)
+                    else label
+                )
                 for label in labels
             ]
             assert len(labels) == len(
@@ -6246,27 +6266,34 @@ class Visdom(object):
             Y = np.asarray(Y)
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
+            if np.issubdtype(Y.dtype, np.unsignedinteger) and np.any(Y >= len(X)):
+                raise AssertionError("Y indexes a missing vertex")
+            try:
+                with np.errstate(invalid="ignore"):
+                    indices = Y.astype(int)
+            except (TypeError, ValueError, OverflowError):
+                raise AssertionError("Y must hold whole vertex indices")
+            if not np.all(indices == Y):
+                raise AssertionError("Y must hold whole vertex indices")
+            if not np.all((indices >= 0) & (indices < len(X))):
+                raise AssertionError("Y indexes a missing vertex")
 
         if is3d:
             trace = {
                 "x": X[:, 0].tolist(),
                 "y": X[:, 1].tolist(),
                 "z": X[:, 2].tolist(),
-                "i": Y[:, 0].tolist() if ispoly else None,
-                "j": Y[:, 1].tolist() if ispoly else None,
-                "k": Y[:, 2].tolist() if ispoly else None,
+                "i": indices[:, 0].tolist() if ispoly else None,
+                "j": indices[:, 1].tolist() if ispoly else None,
+                "k": indices[:, 2].tolist() if ispoly else None,
                 "color": opts.get("color"),
                 "type": "mesh3d",
             }
         elif ispoly:
             # Plotly has no 2D mesh trace, so each row of Y is drawn as an edge.
-            with np.errstate(invalid="ignore"):
-                edges = Y.astype(int)
-            assert np.all(edges == Y), "Y must hold whole vertex indices"
-            assert np.all((edges >= 0) & (edges < len(X))), "Y indexes a missing vertex"
             points = X.tolist()
             x, y = [], []
-            for a, b in edges.tolist():
+            for a, b in indices.tolist():
                 x += [points[a][0], points[b][0], None]
                 y += [points[a][1], points[b][1], None]
             trace = {"x": x, "y": y, "type": "scatter", "mode": "lines"}
@@ -6775,13 +6802,24 @@ class Visdom(object):
         dimensions = []
         for i in range(M):
             col = X[:, i]
-            col_min, col_max = float(np.nanmin(col)), float(np.nanmax(col))
-            pad = (col_max - col_min) * 0.05 if col_max > col_min else 0.5
             dim = {
                 "values": col.tolist(),
                 "label": str(dim_labels[i]),
-                "range": opt_ranges.get(i, [col_min - pad, col_max + pad]),
             }
+            if i in opt_ranges:
+                dim["range"] = opt_ranges[i]
+            else:
+                col_range = _finite_range(col)
+                if col_range is not None:
+                    col_min, col_max = col_range
+                    pad = (col_max - col_min) * 0.05 if col_max > col_min else 0.5
+                    lo, hi = col_min - pad, col_max + pad
+                    dim["range"] = [
+                        lo if math.isfinite(lo) else col_min,
+                        hi if math.isfinite(hi) else col_max,
+                    ]
+                else:
+                    dim["range"] = [0.0, 1.0]
             if i in opt_constraints:
                 dim["constraintrange"] = opt_constraints[i]
             if i in opt_tickvals:
@@ -6803,9 +6841,10 @@ class Visdom(object):
                 "color": Y.tolist(),
                 "colorscale": opts.get("colormap", "Electric"),
                 "showscale": True,
-                "cmin": float(np.nanmin(Y)),
-                "cmax": float(np.nanmax(Y)),
             }
+            y_range = _finite_range(Y)
+            if y_range is not None:
+                line_config["cmin"], line_config["cmax"] = y_range
             if opts.get("reversescale"):
                 line_config["reversescale"] = True
 

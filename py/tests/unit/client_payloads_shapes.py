@@ -770,6 +770,17 @@ def test_mesh_edges_accept_object_dtype_vertices(capture_send):
     assert trace(sent)["y"] == [0, 2.5, None]
 
 
+def test_mesh_accepts_whole_decimal_and_fraction_object_indices(capture_send):
+    from decimal import Decimal
+    from fractions import Fraction
+
+    X = np.array([[0, 0], [1, 0], [1, 1]])
+    for values in ([[Decimal(0), Decimal(1)]], [[Fraction(0), Fraction(1)]]):
+        sent = capture_send(lambda v: v.mesh(X=X, Y=np.array(values, dtype=object)))
+        assert trace(sent)["x"] == [0, 1, None]
+        assert trace(sent)["y"] == [0, 0, None]
+
+
 def test_mesh_reads_color_and_opacity_from_opts(capture_send):
     sent = capture_send(
         lambda v: v.mesh(
@@ -807,6 +818,38 @@ def test_mesh_3d_reads_color_and_opacity_from_opts(capture_send):
         (dict(X=np.ones((3, 2)), Y=np.array([[-1, 0]])), "Y indexes a missing vertex"),
         (dict(X=np.ones((3, 2)), Y=np.array([[-0.5, 1.9]])), "whole vertex indices"),
         (dict(X=np.ones((3, 2)), Y=np.array([[0, np.nan]])), "whole vertex indices"),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 3]])),
+            "Y indexes a missing vertex",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[-1, 0, 1]])),
+            "Y indexes a missing vertex",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0.5, 1, 2]])),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.nan]])),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.nan]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.inf]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 10**400]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 2**64 - 1]], dtype=np.uint64)),
+            "Y indexes a missing vertex",
+        ),
     ],
 )
 def test_mesh_rejects_malformed_input(offline_client, kwargs, message):
