@@ -910,6 +910,16 @@ def test_histogram_numbins_opt_sets_bin_count(capture_send):
     assert len(sent["payload"]["data"][0]["y"]) == 10
 
 
+@pytest.mark.parametrize("count,expected", [(0, 1), (5, 5), (100, 30)])
+def test_histogram_none_numbins_uses_default(capture_send, count, expected):
+    """numbins=None is treated as unset and uses the default bin count."""
+    opts = {"numbins": None}
+    sent = capture_send(lambda v: v.histogram(np.arange(float(count)), opts=opts))
+    assert len(sent["payload"]["data"][0]["y"]) == expected
+    assert sent["payload"]["opts"]["numbins"] == expected
+    assert opts == {"numbins": None}
+
+
 def test_histogram_counts_sum_to_sample_count(capture_send):
     """Every sample lands in exactly one bin."""
     sent = capture_send(lambda v: v.histogram(np.arange(100.0), opts={"numbins": 10}))
