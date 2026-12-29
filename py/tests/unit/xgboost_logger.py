@@ -759,17 +759,21 @@ class TestContinuedTraining(unittest.TestCase):
                 callbacks=[logger],
             )
         calls = [
-            (call.kwargs.get("name"), call.kwargs.get("update"))
+            (
+                call.kwargs.get("win"),
+                call.kwargs.get("name"),
+                call.kwargs.get("update"),
+            )
             for call in line.call_args_list
         ]
-        self.assertIn(("valid", "remove"), calls)
-        self.assertIn(("train", "replace"), calls)
-        self.assertEqual(calls[-1], ("train", "append"))
+        self.assertIn(("win1", "valid", "remove"), calls)
+        self.assertIn(("win1", "train", "replace"), calls)
+        self.assertEqual(calls[-1], ("win1", "train", "append"))
 
     def test_stale_trace_cleanup_failure_does_not_fall_back_to_append(self):
         viz = _unconnected_visdom()
         logger = VisdomXGBLogger(viz, env="xgb_test")
-        model = Mock(num_boosted_rounds=Mock(side_effect=[1, 1, 2]))
+        model = Mock(num_boosted_rounds=Mock(side_effect=[0, 1, 0, 1, 2]))
         with patch.object(viz, "line", return_value="win1"):
             logger.before_training(model)
             logger.after_iteration(

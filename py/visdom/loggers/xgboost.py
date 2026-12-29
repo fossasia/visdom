@@ -95,6 +95,7 @@ class VisdomXGBLogger(TrainingCallback):
         )
         self._wins = {}
         self._traces = {}
+        self._pending_replace = {}
         self._depth = 0
         self._next_round = 0  # round after the last one plotted
         self._fresh = None  # whether this run starts a new curve
@@ -349,6 +350,13 @@ class VisdomXGBLogger(TrainingCallback):
         if not continues and (self._new_windows or resumes):
             self._wins = {}
             self._traces = {}
+            self._pending_replace = {}
+        elif self._fresh:
+            self._pending_replace = {
+                win_name: set(traces) for win_name, traces in self._traces.items()
+            }
+        else:
+            self._pending_replace = {}
         self._new_windows = False
 
     def after_iteration(self, model, epoch, evals_log):
@@ -402,12 +410,15 @@ class VisdomXGBLogger(TrainingCallback):
                 elif fresh:
                     # New run reusing an old window (nested fit, or a
                     # manually reused callback) — remove stale traces, then
-                    # replace current ones.
+                    # replace traces not yet updated in this fresh run.
+                    pending = self._pending_replace.setdefault(
+                        win_name, set(self._traces.get(win_name, set()))
+                    )
                     stale_traces = sorted(
                         self._traces.get(win_name, set()) - current_traces
                     )
                     for stale_trace in stale_traces:
-                        self.viz.line(
+                        res = self.viz.line(
                             X=None,
                             Y=None,
                             win=self._wins[win_name],
@@ -415,16 +426,28 @@ class VisdomXGBLogger(TrainingCallback):
                             name=stale_trace,
                             update="remove",
                         )
+                        if res is False:
+                            raise RuntimeError(
+                                f"Failed to remove stale trace '{stale_trace}'"
+                            )
+                        self._traces.get(win_name, set()).discard(stale_trace)
+                        pending.discard(stale_trace)
                     for trace_name, value in entries:
-                        self.viz.line(
+                        update_mode = "replace" if trace_name in pending else "append"
+                        res = self.viz.line(
                             X=[step],
                             Y=[value],
                             win=self._wins[win_name],
                             env=self.env,
                             name=trace_name,
-                            update="replace",
+                            update=update_mode,
                         )
-                    self._traces[win_name] = current_traces
+                        if res is False:
+                            raise RuntimeError(
+                                f"Failed to update trace '{trace_name}'"
+                            )
+                        pending.discard(trace_name)
+                        self._traces.setdefault(win_name, set()).add(trace_name)
                 else:
                     for trace_name, value in entries:
                         self.viz.line(
