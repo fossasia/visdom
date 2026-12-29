@@ -351,6 +351,52 @@ def test_load_layouts_keeps_every_corrupt_file(store, env_path, caplog, monkeypa
         assert fn.read() == b"\x81 second"
 
 
+def test_load_layouts_fallback_text_must_be_json(store, env_path, caplog, monkeypatch):
+    """Bytes that decode as cp1252 but are not layout JSON still get backed up."""
+
+    def utf8_open(path, mode="r", encoding=None):
+        return open(path, mode, encoding=encoding or "utf-8")
+
+    monkeypatch.setattr(json_store_module, "open", utf8_open, raising=False)
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    with open(layout_path, "wb") as fn:
+        fn.write(b"not layout json \x93")
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    assert not os.path.exists(layout_path)
+    with open(layout_path + ".corrupt", "rb") as fn:
+        assert fn.read() == b"not layout json \x93"
+
+
+def test_save_layouts_keeps_views_it_could_not_read(
+    store, env_path, caplog, monkeypatch
+):
+    """A transient read failure must not let the next save drop the saved views."""
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    original = b'{"main": {"view A": {}}}'
+    with open(layout_path, "wb") as fn:
+        fn.write(original)
+
+    real_open = open
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        if os.fspath(path) == layout_path:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(json_store_module, "open", failing_open, raising=False)
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == ""
+    monkeypatch.setattr(json_store_module, "open", real_open, raising=False)
+    store.save_layouts('{"main": {"view B": {}}}')
+    with open(layout_path + ".unreadable", "rb") as fn:
+        assert fn.read() == original
+    with open(layout_path) as fn:
+        assert fn.read() == '{"main": {"view B": {}}}'
+
+
 def test_load_layouts_missing_is_silent(store, caplog):
     """A missing layouts file is normal and must not log a warning."""
     with caplog.at_level("WARNING", logger="visdom"):
