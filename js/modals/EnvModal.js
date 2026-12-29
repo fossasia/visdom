@@ -10,7 +10,7 @@
 import './EnvModal.css';
 
 import { Folder, LayoutGrid, Tags, Trash2 } from 'lucide-react';
-import React, { useContext, useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import ReactModal from 'react-modal';
 
 import ApiContext from '../api/ApiContext';
@@ -67,7 +67,9 @@ function EnvModal(props) {
   const [tagSaveStatus, setTagSaveStatus] = useState('idle');
   const [tagSaveError, setTagSaveError] = useState('');
   const [selectedEnvs, setSelectedEnvs] = useState([]);
+  const tagSaveRequestRef = useRef(0);
   useEffect(() => {
+    tagSaveRequestRef.current += 1;
     setInputText(activeEnv);
     setTagEnv(activeEnv || envList[0] || '');
     setTagSaveStatus('idle');
@@ -125,17 +127,22 @@ function EnvModal(props) {
       }
     });
 
+    const requestID = ++tagSaveRequestRef.current;
     setTagSaveStatus('saving');
     setTagSaveError('');
     onTagsSave(tagEnv, nextTags)
       .done(() => {
-        setTagSaveStatus('saved');
+        if (tagSaveRequestRef.current === requestID) {
+          setTagSaveStatus('saved');
+        }
       })
       .fail((xhr) => {
-        setTagSaveStatus('error');
-        setTagSaveError(
-          xhr.statusText || 'The server rejected the environment tags.'
-        );
+        if (tagSaveRequestRef.current === requestID) {
+          setTagSaveStatus('error');
+          setTagSaveError(
+            xhr.statusText || 'The server rejected the environment tags.'
+          );
+        }
       });
   };
 
@@ -215,6 +222,7 @@ function EnvModal(props) {
               disabled={!connected || tagSaveStatus === 'saving'}
               value={tagEnv || ''}
               onChange={(ev) => {
+                tagSaveRequestRef.current += 1;
                 setTagEnv(ev.target.value);
                 setTagSaveStatus('idle');
                 setTagSaveError('');

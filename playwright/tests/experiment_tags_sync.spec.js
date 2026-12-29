@@ -391,3 +391,84 @@ for (const scenario of scenarios) {
     }
   });
 }
+
+test('stale EnvModal tag save does not overwrite status for another environment', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const envA = `tagmodal-a-${stamp}`;
+  const envB = `tagmodal-b-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  for (const eid of [envA, envB]) {
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'w',
+        opts: { title: eid },
+        data: [{ type: 'text', content: eid }],
+      },
+    });
+    expect(res.ok()).toBe(true);
+  }
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${envA}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Close and reopen the modal, then switch to envB before envA's save completes.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByLabel('Tag environment').selectOption(envB);
+
+    const saveResponse = page.waitForResponse(
+      (res) =>
+        res.url().includes('/experiments/tags') &&
+        (res.request().method() === 'POST' ||
+          res.request().method() === 'PUT')
+    );
+    releaseSave();
+    await (await saveResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    await expect(page.locator('.env-tag-actions button')).toHaveText(
+      'Update Tags'
+    );
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: envA } });
+    await request.post('/delete_env', { data: { eid: envB } });
+  }
+});
