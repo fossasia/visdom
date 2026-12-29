@@ -41,6 +41,7 @@ from visdom.server.handlers.socket_handlers import AnySocketHandlerOrWrapper
 from visdom.server.handlers.web_handlers import (
     CloseHandler,
     DeleteEnvHandler,
+    EnvHandler,
     ForkEnvHandler,
     SaveHandler,
 )
@@ -1711,6 +1712,36 @@ def test_warming_a_cold_env_replaced_mid_read_leaves_the_replacement(
 
     assert not cold.is_loaded
     assert handler.state["expt"] is replacement
+
+
+def test_env_post_with_sid_and_eid_does_not_recreate_env_deleted_mid_read(
+    spy_store, env_path
+):
+    """A POST with both sid and eid must not recreate an env deleted mid-read."""
+    spy_store.save_env("expt", env_payload("w1"))
+    cold = LazyEnvData(spy_store, "expt")
+    handler = FakeHandler(state={"expt": cold}, storage=spy_store, env_path=env_path)
+    handler.is_authorized = lambda: True
+    sub = handler.add_sub(sid="sub_0", eid="expt")
+    handler.request = mock.Mock(
+        body=json.dumps({"sid": sub.sid, "eid": "expt"}).encode()
+    )
+
+    async def main():
+        with read_held_open(spy_store, "expt") as (reading, finish):
+            posting = asyncio.ensure_future(EnvHandler.post(handler, "expt"))
+            assert await asyncio.to_thread(reading.wait, 10)
+            removal = DeleteEnvHandler.wrap_func(handler, {"eid": "expt"})
+            if removal is not None:
+                await removal
+            finish.set()
+            await posting
+
+    asyncio.run(main())
+
+    assert not cold.is_loaded
+    assert "expt" not in handler.state
+    assert spy_store.list_envs() == []
 
 
 def test_a_warmed_send_does_not_read_the_env_again(spy_store, env_path):

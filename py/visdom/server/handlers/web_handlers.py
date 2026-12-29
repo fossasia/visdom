@@ -52,6 +52,7 @@ from visdom.utils.server_utils import (
     save_envs_off_loop,
     snapshot_env,
     warm_env,
+    watch_env_deletes,
     window,
     register_window,
     _coordinate_rows,
@@ -1407,13 +1408,20 @@ class EnvHandler(BaseHandler):
         msg_args = tornado.escape.json_decode(
             tornado.escape.to_basestring(self.request.body)
         )
+        sid_eid = None
+        deleted_during_warm = False
         if "sid" in msg_args:
             sid = msg_args["sid"]
             if sid in self.subs:
                 eid = escape_eid(args)
+                sid_eid = eid
                 try:
-                    with hold_envs(self, [eid]):
+                    with (
+                        hold_envs(self, [eid]),
+                        watch_env_deletes(self, eid) as watch,
+                    ):
                         undo_count = await warm_env(self, eid)
+                        deleted_during_warm = watch.deleted
                     load_env(
                         self.state,
                         eid,
@@ -1433,6 +1441,8 @@ class EnvHandler(BaseHandler):
         if "eid" in msg_args:
             eid = escape_eid(msg_args["eid"])
             if eid not in self.state:
+                if deleted_during_warm and eid == sid_eid:
+                    return
                 if self.readonly:
                     reject_readonly(self)
                     return
