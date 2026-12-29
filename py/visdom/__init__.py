@@ -4379,7 +4379,7 @@ class Visdom(object):
         series = []
         for metric_name, metric_values in metric_items:
             name = str(metric_name)
-            values = np.asarray(_to_numpy(metric_values))
+            values = _plain_array(_to_numpy(metric_values))
             values = np.squeeze(values)
             if values.ndim == 0:
                 values = values.reshape(1)
@@ -4402,7 +4402,7 @@ class Visdom(object):
             assert update != "append", "must specify step when update='append'"
             X = np.arange(num_steps)
         else:
-            X = np.asarray(_to_numpy(step))
+            X = _plain_array(_to_numpy(step))
             X = np.squeeze(X)
             if X.ndim == 0:
                 X = X.reshape(1)
@@ -4475,7 +4475,8 @@ class Visdom(object):
                 )
             return result
 
-        Y = np.column_stack(series)
+        masked = any(np.ma.isMaskedArray(values) for values in series)
+        Y = np.ma.column_stack(series) if masked else np.column_stack(series)
 
         return self.line(
             X=X,
