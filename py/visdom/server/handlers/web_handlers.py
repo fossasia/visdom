@@ -74,6 +74,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     check_max_points,
     trim_plot_points,
+    with_default_colorscale,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
@@ -736,10 +737,12 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            trace = dict(new_data[0])
-            if name is not None:
-                trace["name"] = name
-            pdata.append(trace)
+            # ``opts.nancolor`` sends a background trace ahead of the values.
+            for trace in new_data:
+                trace = dict(with_default_colorscale(trace))
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
         # update heatmap
@@ -1371,9 +1374,25 @@ class ForkEnvHandler(BaseHandler):
             # would raise, and forking whatever replaced it is not what was
             # asked for.
             raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        forked_env = retarget_experiment(snapshot_env(source), eid)
+        # Read only tags, and capture them before another write can replace
+        # the live metadata while the fork's own snapshot is being saved.
+        metadata = forked_env.get("experiment")
+        raw_tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+        tags = {}
+        if isinstance(raw_tags, list):
+            for tag in raw_tags:
+                if isinstance(tag, Mapping) and isinstance(tag.get("key"), str):
+                    value = tag.get("value", "")
+                    # The dashboard interpolates tag values into text labels.
+                    if value is None or isinstance(value, (str, int, float, bool)):
+                        tags[tag["key"]] = value
+        handler.state[eid] = forked_env
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
+        # A pending tag snapshot may still refer to the previous use of this ID.
+        if handler.state.get(eid) is forked_env:
+            broadcast_tags(handler, eid, tags)
 
         handler.write(eid)
 
@@ -1880,7 +1899,7 @@ def _no_write(eid, env):
 
 
 async def _write_experiment_metadata(handler, eid, mutate):
-    """Apply one metadata change to ``eid``'s env; return it and whether it is new.
+    """Return the experiment, whether the env is new, and whether it survived the save.
 
     Both trips to disk stay off the loop -- the env is read through
     ``ensure_env_present`` and written through ``save_env_off_loop`` -- but the
@@ -1918,12 +1937,12 @@ async def _write_experiment_metadata(handler, eid, mutate):
         )
     )
     if experiment is None:
-        return None, is_new_env
+        return None, is_new_env, False
 
     if eid not in handler.state:
         handler.state[eid] = env
     await save_env_off_loop(handler, eid)
-    return experiment, is_new_env
+    return experiment, is_new_env, handler.state.get(eid) is env
 
 
 # ---- Experiment reads, as they run on the storage worker ---- #
@@ -2006,6 +2025,12 @@ class ExperimentLogHandler(BaseHandler):
 
     All three actions write, so the endpoint is rejected with 403 while the
     server runs in readonly mode.
+
+    The body is decoded by the shared ``_decode_json_body``. Malformed JSON, a
+    non-object body, Unicode whitespace JSON does not permit, and JSON nested
+    past the decoder's recursion limit are a 400 and store nothing. An empty
+    body, including one that holds only JSON whitespace, is read as ``{}`` and
+    logs the default experiment on ``main``.
     """
 
     VALID_ACTIONS = ("log", "metrics", "finish")
@@ -2028,6 +2053,10 @@ class ExperimentLogHandler(BaseHandler):
                 400, reason="unknown action {0!r}".format(action)
             )
 
+        raw_eid = args.get("eid")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise tornado.web.HTTPError(400, reason="'eid' must be a string")
+
         eid = extract_eid(args)
 
         if action == "metrics":
@@ -2042,7 +2071,11 @@ class ExperimentLogHandler(BaseHandler):
 
         try:
             if action == "log":
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.log_experiment(
@@ -2080,13 +2113,19 @@ class ExperimentLogHandler(BaseHandler):
                         rejected.append(error)
                         return None
 
-                experiment, is_new_env = await _write_experiment_metadata(
-                    handler, eid, apply_metrics
-                )
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(handler, eid, apply_metrics)
                 if rejected:
                     raise rejected[0]
             else:
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.finish_experiment(
@@ -2108,6 +2147,8 @@ class ExperimentLogHandler(BaseHandler):
         handler.mark_dirty(eid)
         if is_new_env:
             broadcast_envs(handler)
+        if still_current and action == "log" and tags is not None:
+            broadcast_tags(handler, eid, tags_to_mapping(experiment.tags))
 
         live_updates = getattr(handler, "live_updates", None)
         if live_updates is not None:
@@ -2120,10 +2161,7 @@ class ExperimentLogHandler(BaseHandler):
         "Experiment logging is disabled while the server is in readonly mode"
     )
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentSearchHandler(BaseHandler):
@@ -2526,7 +2564,7 @@ class TagsHandler(BaseHandler):
             # and with every window in it, so setting one goes through the same
             # single writer as the rest: applied to the live env here, queued
             # onto the storage worker behind whatever the loop queued before it.
-            experiment, is_new_env = await _write_experiment_metadata(
+            experiment, is_new_env, still_current = await _write_experiment_metadata(
                 handler,
                 eid,
                 lambda store: store.update_tags(eid, args["tags"], append=append),
@@ -2537,7 +2575,8 @@ class TagsHandler(BaseHandler):
         tags = tags_to_mapping(experiment.tags)
         if is_new_env:
             broadcast_envs(handler)
-        broadcast_tags(handler, eid, tags)
+        if still_current:
+            broadcast_tags(handler, eid, tags)
         handler.write_json(tags)
 
     @check_auth
@@ -2781,7 +2820,7 @@ class RetireHandler(InternalHandler):
         older_than_days = payload.get("older_than_days")
         try:
             older_than_days = float(older_than_days)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.set_status(400)
             self.write({"error": "older_than_days must be a number"})
             return
@@ -2829,6 +2868,12 @@ class DropHandler(InternalHandler):
         if payload is None:
             return
 
+        workspace_id = payload.get("workspace_id")
+        if workspace_id is not None and not isinstance(workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+
         drop = getattr(self._app, "drop_workspace", None)
         if drop is None:
             self.set_status(503)
@@ -2836,7 +2881,7 @@ class DropHandler(InternalHandler):
             return
 
         try:
-            answer, pending = drop(payload.get("workspace_id"))
+            answer, pending = drop(workspace_id)
         except ValueError:
             self.set_status(400)
             self.write({"error": "workspace_id is not a workspace id"})

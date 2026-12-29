@@ -51,6 +51,37 @@ const isLinePlot = (trace) =>
   trace['mode'] == 'lines' &&
   trace['meta'] !== 'mesh';
 
+// Indices of the points Plotly draws; a missing value is a gap in the line.
+const drawnPoints = ({ x, y }) => {
+  const drawn = [];
+  if (!x || !y) return drawn;
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    // x can also be a date or a category, so only rule out missing values
+    const hasX = x[i] != null && !Number.isNaN(x[i]);
+    // isNumericValue accepts Infinity, which Plotly does not draw
+    if (hasX && isNumericValue(y[i]) && Number.isFinite(Number(y[i])))
+      drawn.push(i);
+  }
+  return drawn;
+};
+
+// The y values from the first to the last drawn point, with a straight line
+// across each gap.
+const fillGaps = (y, drawn) => {
+  const filled = [];
+  for (let k = 1; k < drawn.length; k++) {
+    const from = drawn[k - 1];
+    const to = drawn[k];
+    filled.push(Number(y[from]));
+    for (let i = from + 1; i < to; i++) {
+      const part = (i - from) / (to - from);
+      filled.push(y[from] * (1 - part) + y[to] * part);
+    }
+  }
+  filled.push(Number(y[drawn[drawn.length - 1]]));
+  return filled;
+};
+
 const AXIS_ATTR = { x: 'xaxis', y: 'yaxis' };
 
 // Match Plotly ISO date strings (requiring at least YYYY-MM) so bare numbers
@@ -476,6 +507,19 @@ var PlotPane = (props) => {
     };
   }, [props.envID, props.id, actualSelected, content]);
 
+  useEffect(() => {
+    const plotElement = plotlyRef.current;
+    if (!plotElement || !smoothWidgetActive) return;
+
+    // The legend only toggles the original line, redraw its smoothed copy too
+    const handleRestyle = ([changes]) => {
+      if ('visible' in changes) newPlot();
+    };
+
+    plotElement.on('plotly_restyle', handleRestyle);
+    return () => plotElement.removeListener('plotly_restyle', handleRestyle);
+  });
+
   // rendering
   // ---------
 
@@ -490,11 +534,13 @@ var PlotPane = (props) => {
         var smooth_d = smoothingCopy(d);
         var windowSize = 2 * smoothvalue + 1;
 
+        const drawn = drawnPoints(d);
+
         // remove legend of smoothed plot
         smooth_d.showlegend = false;
 
         // turn off smoothing for smoothvalue of 3 or too small arrays
-        if (windowSize < 5 || !smooth_d.x || smooth_d.x.length <= 5) {
+        if (windowSize < 5 || drawn.length <= 5) {
           d.opacity = 1.0;
 
           return smooth_d;
@@ -503,12 +549,20 @@ var PlotPane = (props) => {
         // savitzky golay requires the window size to be ≥ 5
         windowSize = Math.max(windowSize, 5);
 
+        // the filter reads a gap (null) as 0, so fill the gaps for it
+        const filled = fillGaps(d.y, drawn);
+
         // window size needs to be odd
-        if (smooth_d.x.length % 2 == 0)
-          windowSize = Math.min(windowSize, smooth_d.x.length - 1);
-        else windowSize = Math.min(windowSize, smooth_d.x.length);
-        smooth_d.y = sgg(smooth_d.y, smooth_d.x, {
-          windowSize: windowSize,
+        if (filled.length % 2 == 0)
+          windowSize = Math.min(windowSize, filled.length - 1);
+        else windowSize = Math.min(windowSize, filled.length);
+        const smoothed = sgg(filled, 1, { windowSize: windowSize });
+
+        // keep only the drawn points, so the gaps are empty (NaN) again
+        // Plotly would not redraw a plain array: datarevision is unchanged
+        smooth_d.y = new Float64Array(d.y.length).fill(NaN);
+        drawn.forEach((i) => {
+          smooth_d.y[i] = smoothed[i - drawn[0]];
         });
 
         // adapt color & transparency
