@@ -818,10 +818,10 @@ def test_parallel_coordinates_gives_a_constant_column_a_fixed_range(capture_send
     assert trace(sent)["dimensions"][0]["range"] == [0.5, 1.5]
 
 
-def test_parallel_coordinates_omits_range_and_color_bounds_when_all_non_finite(
+def test_parallel_coordinates_uses_fallback_range_and_omits_color_bounds_when_all_non_finite(
     capture_send,
 ):
-    """All-NaN or all-Inf columns/scores must not emit warnings or non-finite bounds."""
+    """All-NaN or all-Inf columns fall back to [0.0, 1.0] without warnings; Y omits cmin/cmax."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         sent = capture_send(
@@ -832,8 +832,8 @@ def test_parallel_coordinates_omits_range_and_color_bounds_when_all_non_finite(
         )
     assert not caught
     dims = trace(sent)["dimensions"]
-    assert "range" not in dims[0]
-    assert "range" not in dims[1]
+    assert dims[0]["range"] == [0.0, 1.0]
+    assert dims[1]["range"] == [0.0, 1.0]
     assert dims[2]["range"] == [0.9, 3.1]
     line = trace(sent)["line"]
     assert "cmin" not in line

@@ -6780,6 +6780,8 @@ class Visdom(object):
                         lo if math.isfinite(lo) else col_min,
                         hi if math.isfinite(hi) else col_max,
                     ]
+                else:
+                    dim["range"] = [0.0, 1.0]
             if i in opt_constraints:
                 dim["constraintrange"] = opt_constraints[i]
             if i in opt_tickvals:
