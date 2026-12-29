@@ -279,6 +279,28 @@ test('embedding pane handles global key events only while focused', async ({
     await title.click();
     await expect(page.locator('.window.focus')).toHaveCount(1);
     expect(await keyDownPrevented()).toBe(true);
+
+    // Tab and modifier shortcuts are not prevented while onEvent is subscribed.
+    const dispatchKeyDown = (eventInit) =>
+      layoutWrapper.evaluate((el, init) => {
+        const event = new KeyboardEvent('keydown', {
+          ...init,
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(event);
+        return event.defaultPrevented;
+      }, eventInit);
+
+    for (const init of [
+      { key: 'Tab' },
+      { key: 'r', ctrlKey: true },
+      { key: 'l', metaKey: true },
+      { key: 'ArrowLeft', altKey: true },
+    ]) {
+      await expect(page.locator('.window.focus')).toHaveCount(1);
+      expect(await dispatchKeyDown(init)).toBe(false);
+    }
   } finally {
     await request.post('/delete_env', { data: { eid: env } });
   }
@@ -357,15 +379,10 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
       'Selection mode: Drag a selection around points to re-run embeddings on'
     );
 
-    const title = pane.getByText('Embedding keyboard controls', { exact: true });
-    await expect(title).toBeVisible();
-    await title.click();
-    await expect(page.locator('.window.focus')).toHaveCount(1);
-
     await expect(backButton).toBeVisible();
     await expect(selectionButton).toBeVisible();
 
-    // Tab and Shift+Tab move focus away from both buttons even while the pane is focused.
+    // Tab and Shift+Tab move focus away from both buttons.
     await backButton.focus();
     await expect(backButton).toBeFocused();
     await page.keyboard.press('Tab');
@@ -377,26 +394,6 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
 
     // Back button has an accurate tooltip.
     await expect(backButton).toHaveAttribute('title', 'Go back');
-
-    // Tab and modifier shortcuts are not prevented while the pane is focused.
-    const layoutWrapper = page.locator('.no-focus');
-    for (const init of [
-      { key: 'Tab' },
-      { key: 'r', ctrlKey: true },
-      { key: 'l', metaKey: true },
-      { key: 'ArrowLeft', altKey: true },
-    ]) {
-      const prevented = await layoutWrapper.evaluate((el, eventInit) => {
-        const event = new KeyboardEvent('keydown', {
-          ...eventInit,
-          bubbles: true,
-          cancelable: true,
-        });
-        el.dispatchEvent(event);
-        return event.defaultPrevented;
-      }, init);
-      expect(prevented).toBe(false);
-    }
 
     // Space and Enter toggle selection mode.
     await page.keyboard.press('Space');
