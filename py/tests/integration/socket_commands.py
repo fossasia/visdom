@@ -481,6 +481,63 @@ def test_save_layouts_without_data_is_a_noop(env):
     assert env.layouts == before
 
 
+@pytest.mark.parametrize("bad_data", [None, {}, [], 123, True])
+def test_save_layouts_drops_non_string_data(env, bad_data):
+    """Non-string payloads must not poison in-memory layouts or raise."""
+    sub = open_sub(env)
+    sub.messages.clear()
+    env.layouts = '[["keep me", {}]]'
+    env.storage.save_layouts(env.layouts)
+
+    send(sub, cmd="save_layouts", data=bad_data)
+
+    assert env.layouts == '[["keep me", {}]]'
+    assert env.storage.load_layouts() == '[["keep me", {}]]'
+    assert "layout_update" not in commands(sub)
+    note = last(sub, "notification")["data"]
+    assert note["type"] == "error"
+    assert "string" in note["message"]
+
+
+def test_save_layouts_rolls_back_on_storage_failure(env):
+    """A failed disk write restores the previous in-memory layouts."""
+    sub = open_sub(env)
+    sub.messages.clear()
+    env.layouts = '[["before", {}]]'
+
+    with mock.patch.object(
+        env.storage, "save_layouts", side_effect=OSError("disk full")
+    ):
+        with pytest.raises(OSError, match="disk full"):
+            send(sub, cmd="save_layouts", data='[["after", {}]]')
+
+    assert env.layouts == '[["before", {}]]'
+    assert "layout_update" not in commands(sub)
+
+
+def test_save_layouts_failure_keeps_newer_write(env):
+    """Rolling back a failed save must not clobber a newer write."""
+    first_sub = open_sub(env)
+    second_sub = open_sub(env)
+    second_sub.messages.clear()
+    env.layouts = '[["initial", {}]]'
+    calls = []
+
+    def fake_save_layouts(layouts):
+        calls.append(layouts)
+        if layouts == '[["older", {}]]':
+            # Simulate a newer save overwriting server_state before failure returns.
+            env.layouts = '[["newer", {}]]'
+            raise OSError("disk full")
+
+    with mock.patch.object(env.storage, "save_layouts", side_effect=fake_save_layouts):
+        with pytest.raises(OSError, match="disk full"):
+            send(first_sub, cmd="save_layouts", data='[["older", {}]]')
+
+    assert env.layouts == '[["newer", {}]]'
+    assert "layout_update" not in commands(second_sub)
+
+
 # -- layout_item_update ------------------------------------------------------
 
 
