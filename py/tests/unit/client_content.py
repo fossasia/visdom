@@ -774,14 +774,20 @@ def test_learning_curve_sends_one_named_update_per_metric(offline_client):
 
 @pytest.mark.parametrize("update", ["append", "replace"])
 @pytest.mark.parametrize(
-    "opts",
+    "opts, key, expected",
     [
-        {"linecolor": np.array([[0, 0, 255], [255, 0, 0]])},
-        {"dash": np.array(["solid", "dash"])},
+        (
+            {"linecolor": np.array([[0, 0, 255], [255, 0, 0]])},
+            "color",
+            ["#0000ff", "#ff0000"],
+        ),
+        ({"dash": np.array(["solid", "dash"])}, "dash", ["solid", "dash"]),
     ],
     ids=["linecolor", "dash"],
 )
-def test_learning_curve_updates_keep_line_styles(offline_client, update, opts):
+def test_learning_curve_updates_keep_line_styles(
+    offline_client, update, opts, key, expected
+):
     metrics = {"train": 0.8, "val": 0.9}
     with patch.object(offline_client, "_send", return_value="loss") as send:
         offline_client.learning_curve(metrics, step=1, win="loss", opts=opts)
@@ -791,9 +797,9 @@ def test_learning_curve_updates_keep_line_styles(offline_client, update, opts):
 
     (created,) = sends_to(send, "events")
     updates = sends_to(send, "update")
-    assert [(msg["name"], msg["data"][0]["line"]) for msg in updates] == [
-        (trace["name"], trace["line"]) for trace in created["data"]
-    ]
+    assert [msg["name"] for msg in updates] == ["train", "val"]
+    assert [trace["line"][key] for trace in created["data"]] == expected
+    assert [msg["data"][0]["line"][key] for msg in updates] == expected
 
 
 @pytest.mark.parametrize("update", ["append", "replace"])

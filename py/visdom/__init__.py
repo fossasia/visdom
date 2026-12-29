@@ -4256,6 +4256,9 @@ class Visdom(object):
         cannot match another metric's mapped label. List/tuple legends are
         positional at creation. Updates use metric names and warn if the supplied
         labels differ from the current metric names.
+
+        `opts.linecolor` and `opts.dash` hold one row per metric, in the same order
+        as `metrics`. When a subset is updated, pass only the rows of that subset.
         """
         _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
