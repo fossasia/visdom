@@ -305,6 +305,85 @@ test('a 2D mesh keeps its opacity and offers no smoothing', async ({
   await expect(page.locator('button[title="smooth lines"]')).toHaveCount(0);
 });
 
+test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
+  const eid = 'smooth-gaps-' + Date.now();
+  const steps = [...Array(12).keys()];
+  const slope = steps.map((v) => 100 + 10 * v);
+  const replace = (list, at, value) =>
+    list.map((v, i) => (at.includes(i) ? value : v));
+  const last = [8, 9, 10, 11];
+  const noisy = steps.map((v) => (v === 5 ? null : 100 + 4 * (v % 2)));
+  const curve = steps.map((v) => (v > 4 ? null : 100 + v * v));
+
+  const trace = (name, y, x = steps) => {
+    return { type: 'scatter', mode: 'lines', name, x, y };
+  };
+  const data = [
+    trace('middle', replace(slope, [5], null)),
+    trace('start', replace(slope, [0, 1, 2], null)),
+    trace('end', replace(slope, last, null)),
+    // points without an x are not drawn, so their y must not count either
+    trace('noX', replace(slope, [5], 999), replace(steps, [5], null)),
+    trace('shortX', replace(slope, last, 999), steps.slice(0, 8)),
+    trace('nanX', replace(slope, [5], 999), replace(steps, [5], '<NaN>')),
+    trace('undefX', replace(slope, [5], 999), replace(steps, [5], '<undef>')),
+    trace('infiniteY', replace(slope, [5], '<Infinity>')),
+    trace('tooShort', curve),
+    trace('noisy', noisy),
+    // the difference between these two is too large for a number
+    trace('huge', [1e308, -1e308, ...slope.slice(2)]),
+  ];
+  const response = await request.post('/events', {
+    data: { eid, win: 'loss', layout: {}, data },
+  });
+  expect(response.ok()).toBeTruthy();
+  // JSON cannot hold these values, so put them in when the page reads it
+  await page.addInitScript(() => {
+    const special = new Map([
+      ['<NaN>', NaN],
+      ['<undef>', undefined],
+      ['<Infinity>', Infinity],
+    ]);
+    const parse = JSON.parse;
+    JSON.parse = (text) =>
+      parse(text, (_, value) =>
+        special.has(value) ? special.get(value) : value
+      );
+  });
+  await page.goto('/env/' + eid);
+  await waitForPlotRender(page);
+  await openSmoothing(page, '5');
+
+  // calcdata holds the points Plotly has drawn, a gap has no y there
+  const drawn = await page
+    .locator(plotSelector)
+    .evaluate((graph) =>
+      graph.calcdata
+        .filter(([{ trace }]) => trace.name && trace.showlegend === false)
+        .map((points) => [
+          points[0].trace.name,
+          points.map(({ y }) => (y === undefined ? null : +y.toFixed(6))),
+        ])
+    );
+  const { noisy: smoothed, huge, ...unchanged } = Object.fromEntries(drawn);
+  expect(huge).not.toContain(null);
+  // smoothing a straight line gives the same line back
+  expect(unchanged).toEqual({
+    middle: replace(slope, [5], null),
+    start: replace(slope, [0, 1, 2], null),
+    end: replace(slope, last, null),
+    noX: replace(slope, [5], null),
+    shortX: slope.slice(0, 8),
+    nanX: replace(slope, [5], null),
+    undefX: replace(slope, [5], null),
+    infiniteY: replace(slope, [5], null),
+    tooShort: curve,
+  });
+  expect(smoothed).not.toEqual(noisy);
+  expect(smoothed.indexOf(null)).toBe(5);
+  expect(smoothed.lastIndexOf(null)).toBe(5);
+});
+
 test('closing a 3D pane waits for its redraw and purges only that plot', async ({
   page,
   request,

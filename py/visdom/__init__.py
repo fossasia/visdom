@@ -5577,15 +5577,17 @@ class Visdom(object):
         """
         This function draws a histogram of the specified data. It takes as input
         an `N` tensor `X` that specifies the data of which to construct the
-        histogram.
+        histogram. Masked entries in a NumPy masked array are not counted.
 
         The following plot-specific `opts` are currently supported:
 
         - `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
           sample, up to 30 bins. Empty input defaults to one bin.
         """
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
+        X = np.atleast_1d(np.squeeze(_plain_array(X)))
         assert X.ndim == 1, "X should be one-dimensional"
+        if np.ma.isMaskedArray(X):
+            X = X.compressed()
 
         opts = {} if opts is None else dict(opts)
         opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))
@@ -5890,6 +5892,10 @@ class Visdom(object):
                     with np.errstate(over="ignore", under="ignore"):
                         scale = max_mag / opts["normalize"]
                     nonzero_vectors = finite_mask & ((X != 0) | (Y != 0))
+                    # NumPy 1.x can narrow a scalar divisor to the array dtype.
+                    # Keep the components in the magnitude's working precision.
+                    X = X.astype(magnitude.dtype, copy=False)
+                    Y = Y.astype(magnitude.dtype, copy=False)
                     X = np.where(np.isfinite(X), X, np.nan)
                     Y = np.where(np.isfinite(Y), Y, np.nan)
                     if scale >= np.finfo(magnitude.dtype).tiny and np.isfinite(scale):
@@ -6184,9 +6190,11 @@ class Visdom(object):
             # neither are byte-string labels, so those are decoded to text.
             labels = labels.tolist() if isndarray(labels) else list(labels)
             labels = [
-                label.decode("utf-8", errors="replace")
-                if isinstance(label, bytes)
-                else label
+                (
+                    label.decode("utf-8", errors="replace")
+                    if isinstance(label, bytes)
+                    else label
+                )
                 for label in labels
             ]
             assert len(labels) == len(
