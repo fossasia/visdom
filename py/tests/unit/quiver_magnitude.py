@@ -182,3 +182,31 @@ def test_underflow_warning_identifies_each_call_site(offline_client, monkeypatch
         first_call.__code__.co_firstlineno + 1,
         second_call.__code__.co_firstlineno + 1,
     ]
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_tiny_low_precision_vectors_normalize_in_the_magnitude_dtype(
+    capture_send, dtype
+):
+    smallest = np.nextafter(dtype(0), dtype(1))
+    x = np.array([[smallest]], dtype=dtype)
+    y = x.copy()
+    original_x, original_y = x.copy(), y.copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        sent = capture_send(
+            lambda client: client.quiver(
+                x,
+                y,
+                gridX=np.zeros((1, 1)),
+                gridY=np.zeros((1, 1)),
+                opts={"normalize": 1, "arrowheads": False},
+            )
+        )
+    trace = sent["payload"]["data"][0]
+    expected = float(smallest) / np.hypot(float(smallest), float(smallest))
+    np.testing.assert_allclose(
+        [trace["x"][1], trace["y"][1]], [expected, expected], rtol=1e-12
+    )
+    np.testing.assert_array_equal(x, original_x)
+    np.testing.assert_array_equal(y, original_y)
