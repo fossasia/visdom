@@ -1420,24 +1420,18 @@ class EnvHandler(BaseHandler):
         original_eid = eid
         eid = escape_eid(eid)
         if eid not in self.state:
-            raise tornado.web.HTTPError(
-                404, reason=f"Environment '{eid}' not found"
-            )
+            raise tornado.web.HTTPError(404, reason=f"Environment '{eid}' not found")
 
         if original_eid != eid and eid not in {".", ".."}:
             if self.workspace_slug in {".", ".."}:
-                raise tornado.web.HTTPError(
-                    400, reason="Invalid workspace redirect"
-                )
+                raise tornado.web.HTTPError(400, reason="Invalid workspace redirect")
 
             workspace_prefix = (
                 f"/vis/w/{quote(self.workspace_slug, safe='')}"
                 if self.workspace_slug
                 else ""
             )
-            target_path = (
-                f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
-            )
+            target_path = f"{workspace_prefix}{self.base_url}/env/{quote(eid, safe='')}"
             target = target_path
             if self.request.query:
                 target = f"{target}?{self.request.query}"
@@ -1452,9 +1446,7 @@ class EnvHandler(BaseHandler):
                 or parsed_target.path.startswith("//")
                 or "\\" in parsed_target.path
             ):
-                raise tornado.web.HTTPError(
-                    400, reason="Invalid environment redirect"
-                )
+                raise tornado.web.HTTPError(400, reason="Invalid environment redirect")
             self.redirect(target)
             return
 
