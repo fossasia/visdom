@@ -745,6 +745,23 @@ class UpdateHandler(BaseHandler):
                 pdata.append(trace)
             return p
 
+        # A full nancolor replacement sends its background before the values.
+        if (
+            name is None
+            and args.get("updateDir") == "replace"
+            and (args.get("opts") or {}).get("nancolor") is not None
+            and len(new_data) == 2
+            and new_data[0].get("showscale") is False
+            and len(pdata) in (1, 2)
+            and (len(pdata) == 1 or pdata[0].get("showscale") is False)
+            and all(trace["type"] == "heatmap" for trace in (*pdata, *new_data))
+        ):
+            background, values = new_data
+            plot = pdata[-1]
+            plot.update(values)
+            pdata[:] = [dict(background), plot]
+            return p
+
         # update heatmap
         if len(idxs) == 1 and pdata[idxs[0]]["type"] == "heatmap":
             plot = pdata[idxs[0]]

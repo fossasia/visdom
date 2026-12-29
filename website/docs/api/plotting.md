@@ -197,7 +197,7 @@ vis.heatmap(
 | `opts.columnnames` | — | `list` or `ndarray` containing x-axis labels |
 | `opts.rownames` | — | `list` or `ndarray` containing y-axis labels |
 | `opts.layoutopts` | — | Dict of additional layout options |
-| `opts.nancolor` | `None` | Color for plotting `NaN`s (`string`) |
+| `opts.nancolor` | `None` | Color for `NaN` and masked cells (`string`). Missing cells are transparent when unset. |
 
 ## vis.bar
 
