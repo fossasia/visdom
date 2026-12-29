@@ -993,4 +993,334 @@ test.describe('Storage refusal UI rollback', () => {
     ).toHaveCount(1);
     expect(refused).toHaveLength(1);
   });
+
+  test('restores source env panes and subscription when cross-env save to existing env is refused', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const envA = 'refusal-cross-save-a-' + Date.now();
+    const envB = 'refusal-cross-save-b-' + Date.now();
+    for (const [target, content] of [
+      [envA, 'source env A'],
+      [envB, 'target env B'],
+    ]) {
+      const res = await request.post('/events', {
+        data: {
+          eid: target,
+          win: 'txt',
+          data: [{ type: 'text', content }],
+        },
+      });
+      expect(res.ok()).toBeTruthy();
+    }
+
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'save',
+      {
+        getRefusalExtra: () => ({ envExists: true }),
+      }
+    );
+
+    await page.goto('/env/' + envA);
+    const pane = page.locator('.layout .window').first();
+    await expect(pane).toContainText('source env A');
+
+    const reloadPromise = page.waitForResponse(
+      (resp) =>
+        resp.request().method() === 'POST' && resp.url().endsWith('/env/' + envA)
+    );
+    await page.locator('button[title="Manage Environments"]').click();
+    const envModal = page.locator('.env-manager');
+    const saveRow = envModal.locator('#env-save-name').locator('..');
+    await envModal.locator('#env-save-name').fill(envB);
+    await expect(saveRow.getByRole('button')).toHaveText('Save');
+    await saveRow.getByRole('button').click();
+
+    const reloadResp = await reloadPromise;
+    expect(reloadResp.ok()).toBeTruthy();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText([envA]);
+    await expect
+      .poll(() =>
+        page.evaluate(() => JSON.parse(localStorage.getItem('envIDs') || '[]'))
+      )
+      .toEqual([envA]);
+    await expect(pane).toContainText('source env A');
+    await expect(
+      envModal.locator('#env-tags-target option', { hasText: envB })
+    ).toHaveCount(1);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('preserves saved-view width on refused resize when server reload item differs', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-view-dims-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'saved view width test' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = false;
+    let wideItem = null;
+    let markNarrowSaved;
+    const narrowSaved = new Promise((resolve) => {
+      markNarrowSaved = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        getRefusalExtra: () => (wideItem ? { item: wideItem } : {}),
+        onServerMessage: (raw) => {
+          if (typeof raw !== 'string') return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.command === 'layout_update') {
+              const layouts = JSON.parse(parsed.data || '{}');
+              if (layouts[eid] && layouts[eid].narrow) {
+                markNarrowSaved();
+              }
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        },
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    const narrowBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+          eid + '_txt'
+        )
+      )
+      .not.toBeNull();
+    const narrowItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+
+    // Save the narrow view while current layout is narrow.
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('narrow');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await narrowSaved;
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+
+    // Switch to current and accept a wider resize so server reload is wide.
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'current' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('current');
+    const handle = gridItem.locator('.react-resizable-handle');
+    const h1 = await handle.boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 120, h1.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(narrowBox.width + 40);
+    const wideBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate((key) => {
+          const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+          return parsed ? parsed.w : 0;
+        }, eid + '_txt')
+      )
+      .toBeGreaterThan(narrowItem.w);
+    wideItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+    await expect
+      .poll(async () => {
+        const r = await request.get(
+          '/download_env?eid=' + encodeURIComponent(eid)
+        );
+        if (!r.ok()) return -1;
+        const body = await r.json();
+        return body.reload && body.reload.txt ? body.reload.txt.w : -1;
+      })
+      .toBe(wideItem.w);
+
+    // Reload so server reload is wide, then select narrow (displays narrowBox).
+    await page.goto('/env/' + eid);
+    await expect(gridItem).toBeVisible();
+    await expect
+      .poll(async () =>
+        Math.abs((await gridItem.boundingBox()).width - wideBox.width)
+      )
+      .toBeLessThan(10);
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'narrow' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('narrow');
+    await expect
+      .poll(async () =>
+        Math.abs((await gridItem.boundingBox()).width - narrowBox.width)
+      )
+      .toBeLessThan(10);
+
+    // Resize from narrow while refusal carries server's wider reload item.
+    refuseEnabled = true;
+    const h2 = await handle.boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 240, h2.y + 80, { steps: 5 });
+    await page.mouse.up();
+
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(page.locator('#viewDropdown')).toContainText('narrow');
+    await expect
+      .poll(async () => {
+        const after = await gridItem.boundingBox();
+        return (
+          Math.abs(after.width - narrowBox.width) < 10 &&
+          Math.abs(after.height - narrowBox.height) < 10
+        );
+      })
+      .toBe(true);
+    expect(
+      Math.abs((await gridItem.boundingBox()).width - wideBox.width)
+    ).toBeGreaterThan(40);
+    await expect
+      .poll(() =>
+        page.evaluate((key) => {
+          const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+          return parsed ? parsed.w : -1;
+        }, eid + '_txt')
+      )
+      .toBe(narrowItem.w);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('keeps accepted resize from saved view on subsequent refused resize', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-view-accept-refuse-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'accepted then refused from view' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = false;
+    let midItem = null;
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        getRefusalExtra: () => (midItem ? { item: midItem } : {}),
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    const narrowBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+          eid + '_txt'
+        )
+      )
+      .not.toBeNull();
+    const narrowItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+
+    // Save narrow view so first drag starts from a saved view.
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('narrow');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+    await expect(page.locator('#viewDropdown')).toContainText('narrow');
+
+    // Step 1: accepted resize from narrow -> mid (view flips to current).
+    const handle = gridItem.locator('.react-resizable-handle');
+    const h1 = await handle.boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 120, h1.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(narrowBox.width + 40);
+    const midBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate((key) => {
+          const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+          return parsed ? parsed.w : 0;
+        }, eid + '_txt')
+      )
+      .toBeGreaterThan(narrowItem.w);
+    midItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+
+    // Step 2: refused resize from mid -> wide carrying serverItem = midItem.
+    refuseEnabled = true;
+    const h2 = await handle.boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 180, h2.y + 80, { steps: 5 });
+    await page.mouse.up();
+
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(page.locator('#viewDropdown')).toContainText('current');
+    await expect
+      .poll(async () => {
+        const after = await gridItem.boundingBox();
+        return (
+          Math.abs(after.width - midBox.width) < 10 &&
+          Math.abs(after.height - midBox.height) < 10
+        );
+      })
+      .toBe(true);
+    expect(
+      Math.abs((await gridItem.boundingBox()).width - narrowBox.width)
+    ).toBeGreaterThan(30);
+    await expect
+      .poll(() =>
+        page.evaluate((key) => {
+          const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+          return parsed ? parsed.w : -1;
+        }, eid + '_txt')
+      )
+      .toBe(midItem.w);
+    expect(refused).toHaveLength(1);
+  });
 });

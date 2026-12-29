@@ -801,14 +801,19 @@ const App = () => {
     if (latestRef.current.focusedPaneID != null) setFocusedPaneID(null);
   };
 
-  const recordPendingResize = (envID, win, baseline) => {
+  const recordPendingResize = (envID, win, baseline, target) => {
     const queue = pendingResizesRef.current.get(win) || [];
     const last = queue[queue.length - 1];
+    const targetDims =
+      target && typeof target.w === 'number' && typeof target.h === 'number'
+        ? { w: target.w, h: target.h }
+        : null;
     if (last && last.eid === envID && !last.superseded) {
       queue.push({
         eid: envID,
         item: last.item,
         layoutID: last.layoutID,
+        target: targetDims,
         superseded: false,
       });
     } else {
@@ -816,6 +821,7 @@ const App = () => {
         eid: envID,
         item: { ...baseline },
         layoutID: latestRef.current.selection.layoutID,
+        target: targetDims,
         superseded: false,
       });
     }
@@ -824,7 +830,7 @@ const App = () => {
 
   const resizePane = (layout, oldLayoutItem, layoutItem) => {
     const envID = latestRef.current.selection.envIDs[0];
-    recordPendingResize(envID, layoutItem.i, oldLayoutItem);
+    recordPendingResize(envID, layoutItem.i, oldLayoutItem, layoutItem);
     // update layout according to user interaction
     latestRef.current.selection = {
       ...latestRef.current.selection,
@@ -847,7 +853,6 @@ const App = () => {
     ) {
       const envID = latestRef.current.selection.envIDs[0];
       let pane = storeData.panes[panelayout.i];
-      recordPendingResize(envID, panelayout.i, panelayout);
 
       const nextItem = { ...panelayout };
       // resets to default layout (same as during pane creation)
@@ -856,6 +861,7 @@ const App = () => {
         ? Math.ceil(p2h(pane.height + PANE_TITLE_BAR_HEIGHT))
         : PANE_SIZE[pane.type][1];
       if (pane.content && pane.content.caption) nextItem.h += 1;
+      recordPendingResize(envID, panelayout.i, panelayout, nextItem);
 
       latestRef.current.selection = {
         ...latestRef.current.selection,
@@ -1459,13 +1465,19 @@ const App = () => {
       pendingEnvSavesRef.current.delete(eid);
       if (envExists === true) {
         refusedEnvSavesRef.current.delete(eid);
-        return;
       }
       const shouldRemove =
-        envExists === false
-          ? eid != null
-          : Boolean(pending && pending.addedEnv);
-      const parentEid = (pending && pending.prevEid) || prevEid || null;
+        envExists === true
+          ? false
+          : envExists === false
+            ? eid != null
+            : Boolean(pending && pending.addedEnv);
+      const parentEid =
+        envExists === true
+          ? prevEid || null
+          : (pending && pending.prevEid) || prevEid || null;
+      const shouldRestoreSelection =
+        shouldRemove || (parentEid != null && parentEid !== eid);
       if (shouldRemove && eid != null) {
         refusedEnvSavesRef.current.set(eid, parentEid);
       }
@@ -1512,7 +1524,11 @@ const App = () => {
           : nextEnvList.includes('main')
             ? 'main'
             : nextEnvList[0];
-      if (shouldRemove && activeSelection.envIDs.includes(eid)) {
+      const isActiveTarget = shouldRemove
+        ? activeSelection.envIDs.includes(eid)
+        : activeSelection.envIDs.length === 1 &&
+          activeSelection.envIDs[0] === eid;
+      if (shouldRestoreSelection && isActiveTarget) {
         const remaining = activeSelection.envIDs.filter((name) => name !== eid);
         const nextSelected =
           remaining.length > 0
@@ -1548,9 +1564,53 @@ const App = () => {
     }
 
     if (cmd === 'layout_item_update' && win !== undefined) {
+      const hasValidDims = (obj) =>
+        Boolean(
+          obj && typeof obj.w === 'number' && typeof obj.h === 'number'
+        );
+      const serverItem = item && typeof item === 'object' ? item : null;
+      const validServerItem = hasValidDims(serverItem) ? serverItem : null;
       const queue = pendingResizesRef.current.get(win);
       let matchingPending = null;
+      let acceptedPriorResize = false;
       if (queue) {
+        if (validServerItem) {
+          let lastActiveIdx = -1;
+          for (let i = queue.length - 1; i >= 0; i--) {
+            if (queue[i].eid === eid && !queue[i].superseded) {
+              lastActiveIdx = i;
+              break;
+            }
+          }
+          let acceptedIdx = -1;
+          for (let i = lastActiveIdx - 1; i >= 0; i--) {
+            const entry = queue[i];
+            if (
+              entry.eid === eid &&
+              !entry.superseded &&
+              entry.target &&
+              entry.target.w === validServerItem.w &&
+              entry.target.h === validServerItem.h
+            ) {
+              acceptedIdx = i;
+              break;
+            }
+          }
+          if (acceptedIdx !== -1) {
+            acceptedPriorResize = true;
+            for (let i = acceptedIdx; i >= 0; i--) {
+              if (queue[i].eid === eid && !queue[i].superseded) {
+                queue.splice(i, 1);
+              }
+            }
+            queue.forEach((entry) => {
+              if (entry.eid === eid && !entry.superseded) {
+                entry.item = { ...validServerItem };
+                entry.layoutID = DEFAULT_LAYOUT;
+              }
+            });
+          }
+        }
         let matchIdx = queue.findIndex(
           (entry) => entry.eid === eid && !entry.superseded
         );
@@ -1564,20 +1624,42 @@ const App = () => {
           }
         }
       }
-      const serverItem = item && typeof item === 'object' ? item : null;
-      if (matchingPending && matchingPending.superseded && !serverItem) {
+      if (matchingPending && matchingPending.superseded && !validServerItem) {
         return;
       }
-      const source = serverItem
-        ? serverItem
-        : matchingPending
-          ? matchingPending.item
-          : null;
+      let nextLayoutID = null;
       if (
-        source &&
-        typeof source.w === 'number' &&
-        typeof source.h === 'number'
+        matchingPending &&
+        !matchingPending.superseded &&
+        matchingPending.layoutID
       ) {
+        if (acceptedPriorResize) {
+          nextLayoutID = DEFAULT_LAYOUT;
+        } else {
+          const envLayouts = latestRef.current.storeMeta.layoutLists.get(eid);
+          nextLayoutID =
+            matchingPending.layoutID === DEFAULT_LAYOUT ||
+            (envLayouts && envLayouts.has(matchingPending.layoutID))
+              ? matchingPending.layoutID
+              : DEFAULT_LAYOUT;
+        }
+      }
+      const isRestoringSavedView =
+        nextLayoutID != null && nextLayoutID !== DEFAULT_LAYOUT;
+      let source = null;
+      if (isRestoringSavedView && hasValidDims(matchingPending.item)) {
+        source = matchingPending.item;
+      } else {
+        source =
+          validServerItem ||
+          (matchingPending && hasValidDims(matchingPending.item)
+            ? matchingPending.item
+            : null);
+        if (isRestoringSavedView) {
+          nextLayoutID = DEFAULT_LAYOUT;
+        }
+      }
+      if (hasValidDims(source)) {
         const storageKey = keyLS(
           win,
           eid != null ? eid : activeSelection.envIDs[0]
@@ -1607,17 +1689,7 @@ const App = () => {
             );
           }
         }
-        if (
-          matchingPending &&
-          !matchingPending.superseded &&
-          matchingPending.layoutID
-        ) {
-          const envLayouts = latestRef.current.storeMeta.layoutLists.get(eid);
-          const nextLayoutID =
-            matchingPending.layoutID === DEFAULT_LAYOUT ||
-            (envLayouts && envLayouts.has(matchingPending.layoutID))
-              ? matchingPending.layoutID
-              : DEFAULT_LAYOUT;
+        if (nextLayoutID) {
           latestRef.current.selection = {
             ...latestRef.current.selection,
             layoutID: nextLayoutID,
