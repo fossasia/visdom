@@ -296,6 +296,20 @@ const App = () => {
     ] = pane.version;
   };
 
+  // Forget what is queued for a pane, or for all of them. A queued patch has
+  // nothing to apply to once its pane is gone, and would fail the whole batch.
+  const dropPendingPanes = (paneID = null) => {
+    if (paneID === null) {
+      _pendingPanes.current = [];
+      _pendingPanesVersions.current = {};
+      return;
+    }
+    _pendingPanes.current = _pendingPanes.current.filter(
+      (pane) => (pane.win ?? pane.id) !== paneID
+    );
+    delete _pendingPanesVersions.current[paneID];
+  };
+
   // run processing on queue
   const processBatchedPanes = () => {
     // wait until app is mounted
@@ -530,6 +544,7 @@ const App = () => {
     if (latestRef.current.sessionInfo.readonly) {
       return;
     }
+    dropPendingPanes(paneID);
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
       if (tellServer) {
@@ -578,6 +593,7 @@ const App = () => {
         }
       }
     }
+    if (!isSameEnv) dropPendingPanes();
     setSelection((prev) => ({
       ...prev,
       envIDs: selectedNodes,
@@ -611,6 +627,7 @@ const App = () => {
     const selectionChanged = remainingEnvIDs.length !== selection.envIDs.length;
 
     if (selectionChanged) {
+      dropPendingPanes();
       setSelection((prev) => ({
         ...prev,
         envIDs: nextEnvIDs,

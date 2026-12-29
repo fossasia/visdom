@@ -40,6 +40,16 @@ for i in range(count):
     time.sleep(gap)
 `;
 
+const appendAndCloseScript = `
+import sys, numpy as np, visdom
+env = sys.argv[1]
+viz = visdom.Visdom(port=8098, env=env, raise_exceptions=True)
+for i in range(2):
+    for win in ('pane0', 'pane1'):
+        viz.line(X=np.array([20.0 + i]), Y=np.array([0.0]), win=win, update='append')
+viz.close('pane0')
+`;
+
 const resizeScript = `
 import sys, numpy as np, visdom
 env, win, height = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -303,4 +313,37 @@ test('a pane closed while updates stream stays closed', async ({ page }) => {
 
   await page.waitForTimeout(1600);
   await expect(page.locator(gridItem)).toHaveCount(2);
+});
+
+test('closing a pane keeps the updates queued for the others', async ({
+  page,
+}) => {
+  const env = newEnv();
+  await openThreePanes(page, env);
+
+  const before = await plottedPoints(page, 'batching 1');
+  runPython(appendAndCloseScript, [env]);
+
+  await expect(page.locator(gridItem)).toHaveCount(2);
+  await expect.poll(() => plottedPoints(page, 'batching 1')).toBe(before + 2);
+  await expect(page.locator(gridItem)).toHaveCount(2);
+});
+
+test('switching environments while updates stream shows the new one', async ({
+  page,
+}) => {
+  const env = newEnv();
+  runPython(createScript, [`${env}b`]);
+  await openThreePanes(page, `${env}a`);
+
+  const before = await plottedPoints(page, 'batching 0');
+  streamPython(appendScript, [`${env}a`, 'pane0', '160', '0.01']);
+  await expect
+    .poll(() => plottedPoints(page, 'batching 0'))
+    .toBeGreaterThan(before);
+
+  await page.locator('button[title="Next Environment"]').click();
+
+  await expect(page.locator(gridItem)).toHaveCount(3);
+  expect(await plottedPoints(page, 'batching 0')).toBe(before);
 });
