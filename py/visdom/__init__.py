@@ -1679,14 +1679,20 @@ def _embed_size(value):
                 value
             )
         )
-    if not isinstance(value, numbers.Number):
+    if not isinstance(value, numbers.Real):
+        if isinstance(value, numbers.Number):
+            raise ValueError(
+                "iframe dimensions must be a real number or a CSS length, got {0!r}".format(
+                    value
+                )
+            )
         text = str(value).strip()
         if not text or ";" in text:
             raise ValueError(
                 "iframe dimensions must be a CSS length, got {0!r}".format(value)
             )
         return text
-    if not math.isfinite(value):
+    if not _is_finite_real(value):
         # nan and inf are Numbers that survive the comparison below -- nan
         # fails every comparison, inf passes -- and would format into a
         # 'nanpx' / 'infpx' length the browser drops on the floor.

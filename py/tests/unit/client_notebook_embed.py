@@ -118,6 +118,18 @@ class TestShow:
         with pytest.raises(ValueError, match="number or a CSS length"):
             _client().show(width=value)
 
+    @pytest.mark.parametrize("value", [1 + 2j, complex(5, 0)], ids=str)
+    def test_a_complex_dimension_is_refused(self, value):
+        with pytest.raises(ValueError, match="real number or a CSS length"):
+            _client().show(height=value)
+
+    def test_large_finite_int_dimensions(self):
+        big = 10**400
+        html = _client().show(height=big)._repr_html_()
+        assert "height:{0}px;".format(big) in html
+        with pytest.raises(ValueError, match="must be positive"):
+            _client().show(width=-big)
+
     @pytest.mark.parametrize(
         "value", ["600px", "40VH", "calc(100vh - 200px)", "auto", "fit-content"]
     )
