@@ -175,11 +175,22 @@ def test_image_normalize_of_a_flat_image_is_black(capture_send):
     assert set(np.unique(pixels)) == {0}
 
 
-def test_image_encodes_as_jpeg_when_a_quality_is_given(capture_send):
+@pytest.mark.parametrize("quality", [1, 80.0, np.int64(80), 100])
+def test_image_encodes_as_jpeg_when_a_quality_is_given(capture_send, quality):
     sent = capture_send(
-        lambda v: v.image(np.zeros((3, 4, 4), dtype=np.uint8), opts=dict(jpgquality=80))
+        lambda v: v.image(
+            np.zeros((3, 4, 4), dtype=np.uint8), opts=dict(jpgquality=quality)
+        )
     )
     assert decode(sent)[0] == "data:image/jpeg;base64"
+
+
+@pytest.mark.parametrize("quality", [0, 80.5, 101])
+def test_image_rejects_invalid_jpeg_quality(offline_client, quality):
+    with pytest.raises(AssertionError, match="JPG quality must be an integer"):
+        offline_client.image(
+            np.zeros((2, 2), dtype=np.uint8), opts={"jpgquality": quality}
+        )
 
 
 def test_image_keeps_rgba_as_png_despite_a_jpeg_quality(capture_send):
@@ -929,10 +940,13 @@ def test_image_heatmap_replaces_non_finite_heatmap_values(capture_send):
     assert pixels[0, 1].tolist() == pixels[1, 1].tolist()
 
 
-def test_image_heatmap_encodes_as_jpeg_when_a_quality_is_given(capture_send):
+@pytest.mark.parametrize("quality", [80, 80.0, np.int64(80)])
+def test_image_heatmap_encodes_as_jpeg_when_a_quality_is_given(capture_send, quality):
     sent = capture_send(
         lambda v: v.image_heatmap(
-            np.zeros((4, 4), dtype=np.uint8), np.ones((4, 4)), opts=dict(jpgquality=80)
+            np.zeros((4, 4), dtype=np.uint8),
+            np.ones((4, 4)),
+            opts=dict(jpgquality=quality),
         )
     )
     assert decode(sent)[0] == "data:image/jpeg;base64"
