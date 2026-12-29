@@ -854,6 +854,37 @@ def _coordinate_rows(trace, axis):
     return [(axis, values)]
 
 
+MULTICATEGORY_TRACE_TYPES = frozenset(
+    ("scatter", "scattergl", "scatter3d", "bar", "custom")
+)
+
+
+def validate_multicategory_coordinates(trace, axes):
+    """Validate category rows and their companion coordinate sample counts."""
+    counts = set()
+    multicategory = False
+    invalid_axis = False
+    for axis in axes:
+        values = trace.get(axis)
+        if not isinstance(values, list):
+            if values is not None or len(axes) == 3:
+                invalid_axis = True
+            continue
+        if any(isinstance(value, list) for value in values):
+            if not all(isinstance(value, list) for value in values):
+                raise tornado.web.HTTPError(
+                    400, reason="multicategory coordinates cannot mix rows and values"
+                )
+            multicategory = True
+            counts.update(len(row) for row in values)
+        else:
+            counts.add(len(values))
+    if multicategory and (invalid_axis or len(counts) != 1):
+        raise tornado.web.HTTPError(
+            400, reason="multicategory coordinate sample counts must match"
+        )
+
+
 def _point_array(trace, path):
     node = trace
     for key in path:
@@ -1210,6 +1241,10 @@ def window(args):
         )
         p["content"]["has_previous"] = False
     else:
+        for trace in args["data"]:
+            if trace.get("type") in MULTICATEGORY_TRACE_TYPES:
+                axes = ("x", "y", "z") if trace["type"] == "scatter3d" else ("x", "y")
+                validate_multicategory_coordinates(trace, axes)
         p["content"] = {
             "data": args["data"],
             "layout": args["layout"],
