@@ -1758,6 +1758,18 @@ def _parse_proxy_url(proxy_url):
     return host, port, auth, proxy_type
 
 
+class _EmbeddingEventHandler:
+    """A replaceable embedding callback in the window's normal dispatch order."""
+
+    def __init__(self, eid, callback):
+        self.eid = eid
+        self.callback = callback
+
+    def __call__(self, event):
+        if event.get("eid") is None or event["eid"] == _url_eid(self.eid):
+            self.callback(event)
+
+
 class Visdom(object):
     # A class attribute rather than a constructor argument: the constructor
     # POSTs before it returns, so there is no instance to set it on yet.
@@ -3498,7 +3510,25 @@ class Visdom(object):
                 endpoint="update",
             )
 
-        self.register_event_handler(embedding_event_handler, win, env=env)
+        self._set_embedding_handler(win, env, embedding_event_handler)
+
+    def _set_embedding_handler(self, win, env, callback):
+        eid = self.env if env is None else env
+        # An omitted env and an explicit default env address the same pane,
+        # but register_event_handler and clear_event_handlers distinguish them.
+        for registered_scope in (None, eid):
+            handlers = self.event_handlers.get((registered_scope, win), ())
+            for handler in handlers:
+                if isinstance(handler, _EmbeddingEventHandler) and handler.eid == eid:
+                    if callback is not None and registered_scope == env:
+                        handler.callback = callback
+                        return
+                    handlers.remove(handler)
+                    break
+        if callback is not None:
+            self.register_event_handler(
+                _EmbeddingEventHandler(eid, callback), win, env=env
+            )
 
     def embeddings(
         self,
@@ -3585,6 +3615,13 @@ class Visdom(object):
                 opts,
                 label_groups=label_groups,
             )
+        else:
+            self._set_embedding_handler(win, env, None)
+            previous = self.win_data.get(win)
+            if previous is not None:
+                previous_env = self.env if previous["env"] is None else previous["env"]
+                if previous_env == (self.env if env is None else env):
+                    del self.win_data[win]
         return win
 
     def _send_image_payload(self, b64encoded, image_type, win, env, opts):

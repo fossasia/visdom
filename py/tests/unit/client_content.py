@@ -35,7 +35,7 @@ Two behaviours pinned here are current, not desired:
 import json
 import math
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -1210,6 +1210,85 @@ def test_embeddings_registers_events_by_default_and_needs_a_socket(offline_clien
     ):
         with pytest.raises(AssertionError):
             offline_client.embeddings(FEATURES, LABELS)
+
+
+@pytest.mark.parametrize(
+    "first_env,refresh_env",
+    [("train", "train"), (None, "train"), ("train", None), (None, None)],
+)
+def test_refresh_embeddings_dispatches_only_the_latest_preview(
+    offline_client, first_env, refresh_env
+):
+    offline_client.use_socket = True
+    offline_client.env = "train"
+    previous = Mock(return_value="old preview")
+    latest = Mock(return_value="new preview")
+    user_handler = Mock()
+    event = {
+        "target": "features",
+        "eid": "train",
+        "event_type": "EntitySelected",
+        "entityId": 1,
+        "idx": 1,
+    }
+    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(
+        offline_client, "features"
+    ) as send:
+        plot = dict(win="features", data_type="html")
+        offline_client.embeddings(
+            FEATURES, LABELS, data_getter=previous, env=first_env, **plot
+        )
+        offline_client.register_event_handler(user_handler, "features", env="train")
+        wildcard_handler = Mock()
+        offline_client.register_event_handler(wildcard_handler, "features")
+        offline_client.embeddings(
+            FEATURES, LABELS, data_getter=latest, env=refresh_env, **plot
+        )
+        send.reset_mock()
+        offline_client._handle_incoming_message(json.dumps(event))
+
+    previous.assert_not_called()
+    latest.assert_called_once_with(1)
+    user_handler.assert_called_once_with(event)
+    wildcard_handler.assert_called_once_with(event)
+    send.assert_called_once()
+    assert send.call_args.args[0]["data"]["selected"]["html"] == "new preview"
+
+
+def test_disable_embedding_events_preserves_other_callbacks(offline_client):
+    offline_client.use_socket = True
+    offline_client.env = "train"
+    train_preview, validation_preview, user_handler = (
+        Mock(),
+        Mock(return_value="val"),
+        Mock(),
+    )
+    event = dict(target="features", event_type="EntitySelected", idx=0, entityId=0)
+    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(
+        offline_client, "features"
+    ):
+        plot = dict(win="features", data_type="html")
+        offline_client.embeddings(FEATURES, LABELS, data_getter=train_preview, **plot)
+        offline_client.register_event_handler(user_handler, "features")
+        offline_client.embeddings(
+            FEATURES, LABELS, env="validation", data_getter=validation_preview, **plot
+        )
+        offline_client.embeddings(
+            FEATURES,
+            LABELS,
+            env="train",
+            opts={"register_embedding_events": False},
+            **plot,
+        )
+        for eid in ("train", "validation"):
+            offline_client._handle_incoming_message(json.dumps(dict(event, eid=eid)))
+
+    train_preview.assert_not_called()
+    validation_preview.assert_called_once_with(0)
+    assert [call.args[0]["eid"] for call in user_handler.call_args_list] == [
+        "train",
+        "validation",
+    ]
 
 
 def test_register_embeddings_stores_the_window_state(offline_client):
