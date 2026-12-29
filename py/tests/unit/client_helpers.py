@@ -448,6 +448,38 @@ def test_opts2layout_merges_plotly_layoutopts():
     assert layout["title"] == {"text": "raw"}
 
 
+def test_opts2layout_keeps_opts_given_beside_layoutopts():
+    """A raw axis or margin setting adds to the named options, not replaces them."""
+    plotly = {"xaxis": {"tickangle": 45}, "margin": {"l": 100}}
+    layout = _opts2layout({"xlabel": "epoch", "layoutopts": {"plotly": plotly}})
+    assert layout["xaxis"] == {"title": {"text": "epoch"}, "tickangle": 45}
+    assert layout["margin"] == {"l": 100, "r": 60, "t": 60, "b": 60}
+
+
+def test_opts2layout_keeps_3d_axis_labels_beside_a_camera():
+    camera = {"eye": {"x": 2, "y": 2, "z": 1}}
+    opts = {"xlabel": "lr", "layoutopts": {"plotly": {"scene": {"camera": camera}}}}
+    scene = _opts2layout(opts, is3d=True)["scene"]
+    assert scene == {"xaxis": {"title": {"text": "lr"}}, "camera": camera}
+
+
+def test_opts2layout_lets_layoutopts_win_over_the_same_option():
+    plotly = {"xaxis": {"title": "raw"}, "yaxis": {}}
+    opts = {"xlabel": "x", "ylabel": "y", "layoutopts": {"plotly": plotly}}
+    layout = _opts2layout(opts)
+    assert layout["xaxis"] == {"title": {"text": "raw"}}
+    assert layout["yaxis"] == {}
+
+
+def test_opts2layout_does_not_merge_layoutopts_into_the_caller_opts():
+    font = {"size": 10}
+    plotly = {"xaxis": {"tickfont": {"color": "red"}}}
+    layout = _opts2layout({"xtickfont": font, "layoutopts": {"plotly": plotly}})
+    assert layout["xaxis"]["tickfont"] == {"size": 10, "color": "red"}
+    assert font == {"size": 10}
+    assert plotly == {"xaxis": {"tickfont": {"color": "red"}}}
+
+
 def test_opts2layout_ignores_layoutopts_for_another_backend():
     """Only the plotly key is read; anything else is left for its own backend."""
     layout = _opts2layout({"layoutopts": {"matplotlib": {"hovermode": "x"}}})

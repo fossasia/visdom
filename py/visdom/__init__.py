@@ -588,6 +588,19 @@ def _axisformat3d(xyz, opts):
         }
 
 
+def _merge_layoutopts(layout, extra):
+    """Add raw Plotly settings to ``layout``, field by field inside its objects.
+
+    Anything but a nonempty dict replaces the current value, so an explicit
+    ``{}`` or ``None`` still clears it.
+    """
+    for name, value in extra.items():
+        if value and isinstance(value, dict) and isinstance(layout.get(name), dict):
+            _merge_layoutopts(layout[name], value)
+        else:
+            layout[name] = value
+
+
 def _opts2layout(opts, is3d=False, *, partial=False):
     tight = opts.get("tight_layout", False)
     layout = {
@@ -634,11 +647,12 @@ def _opts2layout(opts, is3d=False, *, partial=False):
     if opts.get("stacked"):
         layout["barmode"] = "stack" if opts.get("stacked") else "group"
 
+    # This copies the nested dicts, so the merge below never edits the caller's.
+    layout = _normalize_title_strings(layout)
     layout_opts = opts.get("layoutopts")
     if layout_opts is not None:
         if "plotly" in layout_opts:
-            layout.update(layout_opts["plotly"])
-    layout = _normalize_title_strings(layout)
+            _merge_layoutopts(layout, _normalize_title_strings(layout_opts["plotly"]))
     if not partial:
         return _scrub_dict(layout)
 
@@ -5551,7 +5565,7 @@ class Visdom(object):
         # x axis is in label values, though, and a category axis would read it
         # as positions, so there the type is left to Plotly. The y axis needs
         # no such care: being reversed, it is always drawn in full.
-        # ``layoutopts`` replaces a whole axis, so the type option is read again.
+        # ``layoutopts`` can clear a whole axis, so the type option is read again.
         if opts.get("xtype") is not None:
             layout["xaxis"].setdefault("type", opts["xtype"])
         elif layout["xaxis"].get("range") is None:

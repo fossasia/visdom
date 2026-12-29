@@ -1133,6 +1133,16 @@ def test_update_window_opts_routes_env(capture_send):
             {"layoutopts": {"plotly": {"showlegend": True, "margin": {"r": 7}}}},
             {"showlegend": True, "margin": {"r": 7}},
         ),
+        (
+            {
+                "xlabel": "epoch",
+                "layoutopts": {"plotly": {"xaxis": {"tickangle": 45}}},
+            },
+            {
+                "xaxis": {"title": {"text": "epoch"}, "tickangle": 45},
+                "scene": {"xaxis": {"title": {"text": "epoch"}}},
+            },
+        ),
     ],
 )
 def test_update_window_opts_only_sends_requested_layout(capture_send, opts, expected):
