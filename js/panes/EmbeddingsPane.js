@@ -77,13 +77,14 @@ class EmbeddingsPane extends React.Component {
     }
   };
 
-  onEntitySelection = (e) => {
+  onEntitySelection = (e, generation) => {
     if (this.props.isFocused)
       this.context.sendPaneMessage(
         {
           event_type: 'EntitySelected',
           entityId: e.name,
           idx: e.idx,
+          generation,
           pane_data: false, // No need to send the full data for this
         },
         this.props.id,
@@ -91,12 +92,13 @@ class EmbeddingsPane extends React.Component {
       );
   };
 
-  onRegionSelection = (pointIdxs) => {
+  onRegionSelection = (pointIdxs, generation) => {
     this.props.onFocus(this.props.id);
     this.context.sendPaneMessage(
       {
         event_type: 'RegionSelected',
         selectedIdxs: pointIdxs,
+        generation,
         pane_data: false, // No need to send the full data for this
       },
       this.props.id,
@@ -239,6 +241,7 @@ class EmbeddingsPane extends React.Component {
   };
 
   render() {
+    const { generation } = this.props.content;
     return (
       <Pane
         {...this.props}
@@ -292,13 +295,17 @@ class EmbeddingsPane extends React.Component {
               '===' +
               this.props.width +
               '===' +
-              this.props.content.data.length
+              this.props.content.data.length +
+              '===' +
+              (generation || '')
             }
             content={this.props.content}
             height={this.props.height}
             width={this.props.width}
-            onSelect={this.onEntitySelection}
-            onRegionSelection={this.onRegionSelection}
+            onSelect={(point) => this.onEntitySelection(point, generation)}
+            onRegionSelection={(indices) =>
+              this.onRegionSelection(indices, generation)
+            }
             onGoBack={this.onGoBack}
             interactive={this.props.isFocused}
           />

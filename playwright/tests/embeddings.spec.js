@@ -10,6 +10,95 @@
 const { test, expect } = require('@playwright/test');
 const { Buffer } = require('buffer');
 
+test('hover and lasso identify the displayed embedding after a same-size refresh', async ({
+  page,
+  request,
+}) => {
+  const env = `embedding-generation-${Date.now()}`;
+  const win = 'features';
+  const points = Array.from({ length: 24 }, (_, idx) => ({
+    position: [0, 0],
+    group: 0,
+    name: `Entity ${idx}`,
+    label: idx,
+    idx,
+  }));
+  const publish = async (generation) => {
+    const response = await request.post('/events', {
+      data: {
+        eid: env,
+        win,
+        opts: { title: 'Embedding generations' },
+        data: [{ type: 'embeddings', content: { data: points, generation } }],
+      },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  try {
+    await publish('first');
+    await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
+    await page.getByText('Embedding generations', { exact: true }).click();
+    // Observe the messages as a Python source would, across either browser transport.
+    await page.evaluate(
+      () =>
+        new Promise((resolve, reject) => {
+          window.embeddingSelections = [];
+          const source = new WebSocket(
+            new URL('/vis_socket', location.href.replace(/^http/, 'ws'))
+          );
+          source.onmessage = ({ data }) => {
+            const msg = JSON.parse(data);
+            if (msg.command === 'alive') resolve();
+            else if (msg.event_type) window.embeddingSelections.push(msg);
+          };
+          source.onerror = reject;
+        })
+    );
+    const canvas = page.locator('.content canvas');
+    const checkSelection = async (type, generation) => {
+      await expect
+        .poll(() =>
+          page.evaluate(
+            ({ type, env }) =>
+              window.embeddingSelections
+                .filter((msg) => msg.eid === env && msg.event_type === type)
+                .at(-1)?.generation,
+            { type, env }
+          )
+        )
+        .toBe(generation);
+    };
+    await canvas.hover();
+    await checkSelection('EntitySelected', 'first');
+    const oldCanvas = await canvas.elementHandle();
+    await publish('second');
+    await expect
+      .poll(() => oldCanvas.evaluate((el) => el.isConnected))
+      .toBe(false);
+    await page.mouse.move(0, 0);
+    await canvas.hover();
+    await checkSelection('EntitySelected', 'second');
+    await page.getByTitle('Selection mode').click();
+    const box = await page.locator('.lasso-group rect').boundingBox();
+    const x = box.x + box.width / 2,
+      y = box.y + box.height / 2;
+    await page.mouse.move(x - 25, y - 25);
+    await page.mouse.down();
+    for (const [dx, dy] of [
+      [25, -25],
+      [25, 25],
+      [-25, 25],
+      [-25, -25],
+    ]) {
+      await page.mouse.move(x + dx, y + dy, { steps: 3 });
+    }
+    await page.mouse.up();
+    await checkSelection('RegionSelected', 'second');
+  } finally {
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
 test('embedding hovers release GPU buffers and retain the shared texture', async ({
   page,
   request,

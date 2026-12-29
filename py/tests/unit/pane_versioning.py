@@ -291,6 +291,27 @@ def test_the_embeddings_patch_carries_the_new_version(args):
     assert _versions_in(patch) == [pane["version"]]
 
 
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"update_type": "EntitySelected", "selected": 1},
+        {"update_type": "RegionSelected", "points": [[5, 6]]},
+    ],
+)
+def test_late_embedding_reply_leaves_refreshed_pane_unchanged(update):
+    pane = _embeddings_pane()
+    pane["content"]["generation"] = "new"
+    before = copy.deepcopy(pane)
+    args = {"data": dict(update, generation="old")}
+    assert (
+        UpdateHandler.update_embeddings_packet(pane, args, DEFAULT_MAX_OLD_CONTENT)
+        == []
+    )
+    assert pane == before
+    args["data"]["generation"] = "new"
+    assert UpdateHandler.update_embeddings_packet(pane, args, DEFAULT_MAX_OLD_CONTENT)
+
+
 def test_an_unknown_embeddings_update_leaves_the_version_alone():
     """Nothing was applied, so there is no revision to announce."""
     pane = _embeddings_pane()
