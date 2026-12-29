@@ -101,6 +101,15 @@ can affect how environments appear hierarchically in the UI.
 
 From the main page it is possible to toggle between different environments using the environment selector. Selecting a new environment will query the server for the plots that exist in that environment. The environment selector allows for searching and filtering for the new environment.
 
+#### Downloading an Environment
+
+Select one environment and click **Download Environment JSON** to back up its
+panes and layout, even in read-only mode. The authenticated endpoint
+`GET /download_env?eid=main` returns the same JSON file for `main`. Use the
+exact environment ID from the selector; unknown IDs return 404. Upload the
+file on a writable server with `/upload_env` to restore it under a new ID
+without overwriting the original.
+
 #### Comparing Environments
 
 From the main page it is possible to compare different environments using the environment selector. Selecting multiple environments in the check box will query the server for the plots with the same titles in all environments and plot them in a single plot. An additional compare legend pane is created with a number corresponding to each selected environment. Individual plots are updated with legends corresponding to "x_name" where `x` is a number corresponding with the compare legend pane and `name` is the original name in the legend.
@@ -1161,6 +1170,32 @@ The function accepts the following arguments:
 We currently assume that there are no more than 10 unique labels, in the future we hope to provide a colormap in opts for other cases.
 
 From the UI you can also draw a lasso around a subset of features. This will rerun the t-SNE visualization on the selected subset.
+
+#### vis.update_window_opts
+
+Updates the supplied options of an existing window without replacing its plot data.
+Omitted options and options set to `None` are left unchanged. For example, changing
+only a title preserves the legend, axis ranges and custom margins:
+
+```python
+vis.update_window_opts("loss", {"title": "Loss: epoch 5"})
+```
+
+To explicitly clear a layout object, pass an empty dictionary through
+`layoutopts["plotly"]`. For example, this removes the existing x-axis settings
+(including its range and title) while leaving the y-axis and margins unchanged:
+
+```python
+vis.update_window_opts("loss", {"layoutopts": {"plotly": {"xaxis": {}}}})
+```
+
+Nonempty layout dictionaries merge with existing settings; `None` fields remain
+unchanged. Setting `tight_layout=False` restores the normal margins and disables
+automatic margin expansion on both 2D axes, preserving their other settings.
+
+Upgrade the Python client and server together to obtain all layout-preservation
+behavior. With an older client or server, the previous legend/margin resets or
+replacement of nested axis settings can still occur.
 
 #### vis.save
 This function saves the `envs` that are alive on the visdom server. It takes input a list of env ids to be saved.
