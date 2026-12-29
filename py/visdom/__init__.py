@@ -877,6 +877,27 @@ def _assert_opts(opts):
         assert isstr(opts.get("title")), "title should be a string"
 
 
+def _check_sunburst_weights(f):
+    """Check weights before pytorch_wrap converts lists and loses nested masks."""
+
+    def checked(value):
+        if isinstance(value, list):
+            return [checked(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(checked(item) for item in value)
+        if np.ma.isMaskedArray(value):
+            value = value.copy()
+            if np.ma.is_masked(value):
+                raise AssertionError("values cannot contain masked entries")
+        return value
+
+    @wraps(f)
+    def wrapped(self, labels, parents, values=None, *args, **kwargs):
+        return f(self, labels, parents, checked(values), *args, **kwargs)
+
+    return wrapped
+
+
 def _assert_sunburst_opts(opts):
     """
     Validation for opts that are specific for sunburst charts.
@@ -6019,6 +6040,7 @@ class Visdom(object):
 
         return self.scatter(X=data, Y=labels, opts=opts, win=win, env=env)
 
+    @_check_sunburst_weights
     @pytorch_wrap
     def sunburst(self, labels, parents, values=None, win=None, env=None, opts=None):
         """
@@ -6105,8 +6127,6 @@ class Visdom(object):
             data_dict[0]["maxdepth"] = opts.get("maxdepth")
 
         if values is not None:
-            if np.ma.is_masked(values):
-                raise AssertionError("values cannot contain masked entries")
             try:
                 # Inspect mixed sequences without coercing their elements.
                 raw_values = (
