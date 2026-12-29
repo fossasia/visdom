@@ -1442,6 +1442,8 @@ class EnvHandler(BaseHandler):
             if self.request.query:
                 target = f"{target}?{self.request.query}"
 
+            # The app prefix is configuration; untrusted values are encoded as single path components.
+            # Validate the assembled reference before issuing an origin-relative redirect.
             parsed_target = urlsplit(target)
             if (
                 parsed_target.scheme
