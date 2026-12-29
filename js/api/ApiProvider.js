@@ -26,10 +26,12 @@ const ApiProvider = ({ children }) => {
   // Send a low-level message to the server
   const sendSocketMessage = useCallback((data) => {
     const socket = _socket.current;
-    if (
-      !socket ||
-      (socket.readyState !== undefined && socket.readyState !== WebSocket.OPEN)
-    ) {
+    const isReady =
+      socket &&
+      (socket.readyState !== undefined
+        ? socket.readyState === WebSocket.OPEN
+        : socket.sid !== undefined);
+    if (!isReady) {
       // eslint-disable-next-line no-console
       console.error(
         '[Visdom API] Cannot send message: WebSocket is not connected.',
@@ -186,7 +188,17 @@ const ApiProvider = ({ children }) => {
   };
 
   const handleMessage = (evt) => {
-    var cmd = JSON.parse(evt.data);
+    var cmd;
+    try {
+      cmd = JSON.parse(evt.data);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('[Visdom API] Failed to parse WebSocket message:', e);
+      return;
+    }
+    if (!cmd || typeof cmd !== 'object') {
+      return;
+    }
     switch (cmd.command) {
       case 'register':
         setSessionInfo((prev) => ({

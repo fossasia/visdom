@@ -114,3 +114,38 @@ test('preserves literal NaN and Infinity text and window IDs', async ({
     await request.post('/delete_env', { data: { eid } });
   }
 });
+
+test('ignores malformed WebSocket JSON frames without throwing', async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    testInfo.config.metadata.transport !== 'websocket',
+    'WebSocket transport only'
+  );
+  const pageErrors = [];
+  const consoleErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  await page.routeWebSocket(/\/socket/, (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => ws.send(msg));
+    setTimeout(() => {
+      ws.send('{not valid json');
+      ws.send('null');
+    }, 500);
+  });
+
+  await page.goto('/');
+  await expect(page.getByText('online').first()).toBeVisible();
+  await expect
+    .poll(() =>
+      consoleErrors.some((text) =>
+        text.includes('Failed to parse WebSocket message:')
+      )
+    )
+    .toBe(true);
+  expect(pageErrors).toHaveLength(0);
+});
