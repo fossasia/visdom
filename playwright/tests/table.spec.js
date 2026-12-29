@@ -99,10 +99,22 @@ test.describe('Table Pane', () => {
       'charlie',
     ]);
 
-    // Third click clears sort and restores inline editing
+    // Third click clears sort and restores inline editing & original order
     await scoreHeader.locator('.table-sort-btn').click();
     await expect(scoreHeader).toHaveAttribute('aria-sort', 'none');
     await expect(pane.locator('.table-add-row')).toBeVisible();
+    await expect(
+      pane.locator('tbody tr:not(:last-child) td:nth-child(1) input')
+    ).toHaveCount(3);
+    await expect(
+      pane.locator('tbody tr:nth-child(1) td:nth-child(1) input')
+    ).toHaveValue('alpha');
+    await expect(
+      pane.locator('tbody tr:nth-child(2) td:nth-child(1) input')
+    ).toHaveValue('beta');
+    await expect(
+      pane.locator('tbody tr:nth-child(3) td:nth-child(1) input')
+    ).toHaveValue('charlie');
 
     // Sort City lexicographically (asc then desc)
     await cityHeader.locator('.table-sort-btn').click();
@@ -194,5 +206,41 @@ test.describe('Table Pane', () => {
         '"delta","7.","\'\n=1+1"',
       ].join('\n')
     );
+  });
+
+  test('adding and deleting rows refreshes immediately with accurate indices', async ({
+    page,
+  }) => {
+    await runDemo(page, 'table');
+
+    const pane = page.locator('.layout .react-grid-item').first();
+    const firstColInputs = pane.locator(
+      'tbody tr:not(:last-child) td:nth-child(1) input'
+    );
+
+    await expect(firstColInputs).toHaveCount(3);
+
+    // Add a row and verify it renders immediately
+    await pane.locator('.table-add-row button').click();
+    await expect(firstColInputs).toHaveCount(4);
+
+    // Delete the first row (alpha)
+    await pane
+      .locator('tbody tr')
+      .nth(0)
+      .locator('.table-delete-row')
+      .click({ force: true });
+    await expect(firstColInputs).toHaveCount(3);
+    await expect(firstColInputs.nth(0)).toHaveValue('beta');
+    await expect(firstColInputs.nth(1)).toHaveValue('charlie');
+
+    // Delete the new first row (beta) — verifies server index is not stale
+    await pane
+      .locator('tbody tr')
+      .nth(0)
+      .locator('.table-delete-row')
+      .click({ force: true });
+    await expect(firstColInputs).toHaveCount(2);
+    await expect(firstColInputs.nth(0)).toHaveValue('charlie');
   });
 });

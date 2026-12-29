@@ -1033,7 +1033,10 @@ This function renders a native, structured, editable table pane. Cells
 (including the column headers) are editable in place, rows/columns can
 be added or removed via `+`/`×` controls, and columns/rows can be
 resized by dragging -- purely a client-side visual convenience, not
-persisted server-side.
+persisted server-side. Columns can also be sorted by clicking their
+headers (ascending, descending, or unsorted) and rows can be filtered
+via the search bar; inline editing pauses while a sort or search filter
+is active and resumes once cleared.
 
 It takes as input `data`, either:
  - a 2D list of rows (lists, tuples, 1-D numpy arrays, or 1-D PyTorch

@@ -7,6 +7,8 @@
  *
  */
 
+import './TablePane.css';
+
 import { Pencil, Search, X } from 'lucide-react';
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -20,13 +22,15 @@ const DEFAULT_COL_WIDTH = 120;
 const DEFAULT_ROW_HEIGHT = 28;
 const MIN_COL_WIDTH = 40;
 const MIN_ROW_HEIGHT = 18;
-const NO_SORT = { col: null, dir: null };
+const NO_SORT = { col: null, dir: null, headerKey: null };
 
 // React renders nothing for a boolean child, so a read-only `true` or
 // `false` cell would show up blank. Spell it out the way the editable
 // input and the CSV export already do.
 const formatCell = (value) =>
   typeof value === 'boolean' ? String(value) : value;
+
+const headerText = (value) => String(formatCell(value ?? ''));
 
 // A cell starting with one of these is read as a formula by spreadsheets,
 // so the CSV export prefixes it with a quote. A plain number such as -0.5
@@ -49,9 +53,9 @@ const sortGlyph = (dir) => {
   return '⇅';
 };
 
-const nextSort = (current, col) => {
-  if (current.col !== col) return { col, dir: 'asc' };
-  if (current.dir === 'asc') return { col, dir: 'desc' };
+const nextSort = (current, col, key) => {
+  if (current.col !== col) return { col, dir: 'asc', headerKey: key };
+  if (current.dir === 'asc') return { col, dir: 'desc', headerKey: key };
   return NO_SORT;
 };
 
@@ -66,20 +70,62 @@ const isMissingCell = (value) =>
   (typeof value === 'number' && Number.isNaN(value)) ||
   (typeof value === 'string' && value.trim() === '');
 
-const parseNumericCell = (value) => {
+const parseExactNumeric = (value) => {
+  let raw = null;
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === 'string') {
+    raw = String(value);
+  } else if (typeof value === 'string') {
     const trimmed = value.trim();
     if (trimmed !== '' && NUMERIC.test(trimmed)) {
-      const parsed = Number(trimmed);
-      if (Number.isFinite(parsed)) {
-        return parsed;
-      }
+      raw = trimmed;
     }
   }
-  return null;
+  if (raw === null) return null;
+
+  let negative = false;
+  let body = raw;
+  if (body[0] === '-') {
+    negative = true;
+    body = body.slice(1);
+  } else if (body[0] === '+') {
+    body = body.slice(1);
+  }
+
+  let exp = 0;
+  const eIdx = body.search(/[eE]/);
+  if (eIdx !== -1) {
+    exp = parseInt(body.slice(eIdx + 1), 10);
+    body = body.slice(0, eIdx);
+  }
+
+  const dotIdx = body.indexOf('.');
+  let intPart = dotIdx === -1 ? body : body.slice(0, dotIdx);
+  let fracPart = dotIdx === -1 ? '' : body.slice(dotIdx + 1);
+
+  const combined = intPart + fracPart;
+  const firstNonZero = combined.search(/[1-9]/);
+  if (firstNonZero === -1) {
+    return { zero: true, negative: false, digits: '0', exponent: 0 };
+  }
+
+  const exponent = intPart.length - firstNonZero - 1 + exp;
+  const digits = combined.slice(firstNonZero).replace(/0+$/, '');
+  return { zero: false, negative, digits, exponent };
+};
+
+const compareExactNumbers = (a, b) => {
+  if (a.zero && b.zero) return 0;
+  if (a.zero) return b.negative ? 1 : -1;
+  if (b.zero) return a.negative ? -1 : 1;
+  if (a.negative !== b.negative) return a.negative ? -1 : 1;
+
+  let magCmp = 0;
+  if (a.exponent !== b.exponent) {
+    magCmp = a.exponent < b.exponent ? -1 : 1;
+  } else if (a.digits !== b.digits) {
+    magCmp = a.digits < b.digits ? -1 : 1;
+  }
+  return a.negative ? -magCmp : magCmp;
 };
 
 const compareCells = (a, b, dir) => {
@@ -89,11 +135,11 @@ const compareCells = (a, b, dir) => {
   if (ma) return 1;
   if (mb) return -1;
 
-  const na = parseNumericCell(a);
-  const nb = parseNumericCell(b);
+  const na = parseExactNumeric(a);
+  const nb = parseExactNumeric(b);
   let cmp = 0;
   if (na !== null && nb !== null) {
-    cmp = na < nb ? -1 : na > nb ? 1 : 0;
+    cmp = compareExactNumbers(na, nb);
   } else if (na !== null) {
     cmp = -1;
   } else if (nb !== null) {
@@ -125,6 +171,37 @@ var TablePane = function (props) {
   const [locked, setLocked] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [sort, setSort] = useState(NO_SORT);
+  const pendingFocusColRef = useRef(null);
+
+  const headersKey = headers.map(headerText).join('\0');
+
+  useEffect(() => {
+    setSearchQuery('');
+    setSort(NO_SORT);
+  }, [id, contentID]);
+
+  useEffect(() => {
+    setSort((prev) => {
+      if (prev.col === null) return prev;
+      if (
+        prev.col >= 0 &&
+        prev.col < headers.length &&
+        headerText(headers[prev.col]) === prev.headerKey
+      ) {
+        return prev;
+      }
+      const matches = [];
+      for (let i = 0; i < headers.length; i++) {
+        if (headerText(headers[i]) === prev.headerKey) {
+          matches.push(i);
+        }
+      }
+      if (matches.length === 1) {
+        return { ...prev, col: matches[0] };
+      }
+      return NO_SORT;
+    });
+  }, [headersKey]);
 
   const activeSort =
     sort.col !== null && sort.col >= 0 && sort.col < headers.length
@@ -272,6 +349,8 @@ var TablePane = function (props) {
     if (
       tableRef.current &&
       active &&
+      active.tagName === 'INPUT' &&
+      !active.classList.contains('table-search-input') &&
       tableRef.current.contains(active) &&
       typeof active.blur === 'function'
     ) {
@@ -279,14 +358,37 @@ var TablePane = function (props) {
     }
   };
 
+  useEffect(() => {
+    const colToFocus = pendingFocusColRef.current;
+    if (colToFocus === null || !tableRef.current) return;
+    pendingFocusColRef.current = null;
+    const btn = tableRef.current.querySelector(
+      `th.table-header-cell[data-col-index="${colToFocus}"] .table-sort-btn`
+    );
+    if (btn && typeof btn.focus === 'function') {
+      btn.focus();
+    }
+  }, [editable, activeSort.col, activeSort.dir]);
+
   const handleSort = (col) => {
+    const active = document.activeElement;
+    const sortBtnWasFocused = Boolean(
+      tableRef.current &&
+      active &&
+      tableRef.current.contains(active) &&
+      active.classList.contains('table-sort-btn')
+    );
     blurActiveCell();
+    if (sortBtnWasFocused) {
+      pendingFocusColRef.current = col;
+    }
+    const key = headerText(headers[col]);
     setSort((prev) => {
       const current =
         prev.col !== null && prev.col >= 0 && prev.col < headers.length
           ? prev
           : NO_SORT;
-      return nextSort(current, col);
+      return nextSort(current, col, key);
     });
   };
 
@@ -315,7 +417,16 @@ var TablePane = function (props) {
       );
       return cmp !== 0 ? cmp : a.originalIndex - b.originalIndex;
     });
-  }, [rows, headers, isFiltered, normalizedQuery, isSorted, activeSort]);
+  }, [
+    content,
+    contentID,
+    rows,
+    headers,
+    isFiltered,
+    normalizedQuery,
+    isSorted,
+    activeSort,
+  ]);
 
   // rendering
   // ---------
@@ -433,6 +544,7 @@ var TablePane = function (props) {
                     <th
                       key={c}
                       scope="col"
+                      data-col-index={c}
                       aria-sort={ariaSort(activeSort, c)}
                       className={
                         isColSorted
@@ -517,7 +629,7 @@ var TablePane = function (props) {
               </tr>
             </thead>
             <tbody>
-              {rows.length > 0 && displayRows.length === 0 ? (
+              {isFiltered && displayRows.length === 0 ? (
                 <tr>
                   <td
                     colSpan={Math.max(headers.length, 1)}
