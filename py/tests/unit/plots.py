@@ -933,6 +933,19 @@ def test_surf_nan_ignored_in_range(capture_send):
     assert sent["payload"]["data"][0]["cmax"] == 9.0
 
 
+def test_surf_masked_values_are_missing(capture_send):
+    """Regression: np.asarray() dropped the mask, so masked values were
+    serialized as real data and widened the default color range."""
+    X = np.ma.masked_array(
+        [[1.0, 100.0], [3.0, 4.0]], mask=[[False, True], [False, False]]
+    )
+    sent = capture_send(lambda v: v.surf(X))
+    trace = sent["payload"]["data"][0]
+    assert trace["z"] == [[1.0, None], [3.0, 4.0]]
+    assert trace["cmin"] == 1.0
+    assert trace["cmax"] == 4.0
+
+
 def test_surf_layout_is_3d(capture_send):
     """surf builds a 3D scene layout."""
     sent = capture_send(lambda v: v.surf(np.ones((2, 2))))
@@ -975,6 +988,17 @@ def test_contour_type_is_contour(capture_send):
     """contour produces a contour trace."""
     sent = capture_send(lambda v: v.contour(np.ones((3, 3))))
     assert sent["payload"]["data"][0]["type"] == "contour"
+
+
+def test_contour_masked_values_are_missing(capture_send):
+    """Masked contour values are missing data, not their hidden values."""
+    X = np.ma.masked_array(
+        [[1.0, 100.0], [3.0, 4.0]], mask=[[False, True], [False, False]]
+    )
+    sent = capture_send(lambda v: v.contour(X, opts={"xmin": 0.0}))
+    trace = sent["payload"]["data"][0]
+    assert trace["z"] == [[1.0, None], [3.0, 4.0]]
+    assert trace["zmax"] == 4.0
 
 
 def test_contour_layout_is_flat(capture_send):
