@@ -192,16 +192,10 @@ test('does not send Poller messages before a valid SID is available', async ({
     'Polling transport only'
   );
   const eid = `transport-poller-sid-${Date.now()}`;
-  const sendRequestsBeforeSid = [];
-  let sidReleased = false;
-  let releaseSid;
-  const heldSid = new Promise((resolve) => {
-    releaseSid = resolve;
-  });
-  let markSidRequested;
-  const sidRequested = new Promise((resolve) => {
-    markSidRequested = resolve;
-  });
+  const sendRequestsWithEmptySid = [];
+  const sendRequestsWithValidSid = [];
+  const consoleErrors = [];
+  let returnEmptySid = true;
 
   const created = await request.post('/events', {
     data: {
@@ -213,16 +207,30 @@ test('does not send Poller messages before a valid SID is available', async ({
   });
   expect(created.ok()).toBe(true);
 
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
   try {
     await page.route('**/socket_wrap', async (route) => {
       const req = route.request();
-      if (req.method() === 'GET') {
-        markSidRequested();
-        await heldSid;
-      } else if (req.method() === 'POST' && !sidReleased) {
+      if (req.method() === 'GET' && returnEmptySid) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, sid: '' }),
+        });
+        return;
+      }
+      if (req.method() === 'POST') {
         try {
-          if (req.postDataJSON().message_type === 'send') {
-            sendRequestsBeforeSid.push(req.postDataJSON());
+          const body = req.postDataJSON();
+          if (body && body.message_type === 'send') {
+            if (body.sid) {
+              sendRequestsWithValidSid.push(body);
+            } else {
+              sendRequestsWithEmptySid.push(body);
+            }
           }
         } catch (_err) {
           // ignore non-JSON test payloads
@@ -232,19 +240,28 @@ test('does not send Poller messages before a valid SID is available', async ({
     });
 
     await page.goto(`/env/${eid}`);
-    await sidRequested;
-
-    // Trigger a socket send attempt while GET /socket_wrap has not returned a SID yet.
-    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
-    await page.waitForTimeout(250);
-    expect(sendRequestsBeforeSid).toHaveLength(0);
-
-    sidReleased = true;
-    releaseSid();
     await expect(page.getByText('online').first()).toBeVisible();
+
+    // With an empty SID, sendSocketMessage must block the send and log an error.
+    await page.locator('button[title="Save All Environments"]').click();
+    await expect
+      .poll(() =>
+        consoleErrors.some((text) =>
+          text.includes('Cannot send message: WebSocket is not connected.')
+        )
+      )
+      .toBe(true);
+    expect(sendRequestsWithEmptySid).toHaveLength(0);
+
+    // After reconnecting with a real SID, sending the command posts normally.
+    returnEmptySid = false;
+    await page.goto(`/env/${eid}`);
+    await expect(page.getByText('online').first()).toBeVisible();
+    await page.locator('button[title="Save All Environments"]').click();
+    await expect.poll(() => sendRequestsWithValidSid.length).toBeGreaterThan(0);
+    expect(sendRequestsWithEmptySid).toHaveLength(0);
   } finally {
-    sidReleased = true;
-    releaseSid();
+    returnEmptySid = false;
     await page.unrouteAll({ behavior: 'wait' });
     await request.post('/delete_env', { data: { eid } });
   }
