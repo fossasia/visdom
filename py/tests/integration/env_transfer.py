@@ -25,6 +25,7 @@ import os
 import uuid
 from unittest import mock
 
+import jsonpatch
 import pytest
 import tornado.escape
 
@@ -377,6 +378,50 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         self.create_text_window(win="old")
         self._set({"w1": {"id": "w1", "type": "text", "content": "x"}})
         self.assertEqual(list(self.get_win_data().keys()), ["w1"])
+
+    def _open_page(self, eid="main"):
+        socket = self._app.subs["page"] = FakeSocket(sid="page", eid=eid)
+        return socket
+
+    def test_an_open_page_receives_the_written_pane(self):
+        page, other = self._open_page(), FakeSocket(sid="other", eid="other")
+        self._app.subs["other"] = other
+        pane = {"command": "window", "id": "w1", "type": "text", "content": "set"}
+        self._set(pane, win="w1")
+        self.assertEqual(page.last("window"), dict(pane, eid="main"))
+        self.assertNotIn("window", other.commands())
+        self.assertNotIn("eid", self.get_win_data("w1"))
+
+    def test_an_open_page_follows_a_whole_environment_write(self):
+        for win in ("old", "kept"):
+            self.create_text_window(win=win, content="before")
+        page = self._open_page()
+        panes = self.get_win_data()
+        del panes["old"]
+        panes["kept"]["content"] = "after"
+        self._set(panes)
+        closed = [m["data"] for m in page.sent if m["command"] == "close"]
+        self.assertEqual(closed, ["old"])
+        self.assertEqual(page.last("window")["content"], "after")
+
+    def test_a_page_stays_in_step_when_a_written_plot_is_appended_to(self):
+        """An append is sent as a patch, which only fits the pane it was made for."""
+        # large enough for the append to be sent as a patch, not a whole pane
+        x = list(range(100))
+        trace = {"type": "scatter", "x": x, "y": x, "name": "a"}
+        win = self.create_window([trace])
+        page = self._open_page()
+        pane = self.get_win_data(win)
+        pane["content"]["data"][0].update(x=x[50:], y=x[50:])
+        self._set(pane, win=win)
+        self.update(win, [{"type": "scatter", "x": [100], "y": [1]}], append=True)
+
+        shown = page.last("window")
+        patch = page.last("window_update")
+        self.assertEqual(patch["version"], shown["version"] + 1)
+        shown = jsonpatch.apply_patch(shown, patch["content"])
+        self.assertEqual(shown["content"]["data"][0]["x"], x[50:] + [100])
+        self.assertEqual(shown["content"], self.get_win_data(win)["content"])
 
     def test_reading_an_unknown_pane_is_a_bad_request(self):
         resp = self.post_json("/win_data", {"eid": "main", "win": "ghost"})
