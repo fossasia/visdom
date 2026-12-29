@@ -979,6 +979,40 @@ def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
     assert trace(sent)["line"]["color"] == [0.9, 0.8]
 
 
+def test_parallel_coordinates_ranks_known_scores_ahead_of_masked(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array([0.82, 999, 0.91], mask=[False, True, False]),
+            opts=dict(max_experiments=1),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0]
+    assert trace(sent)["line"]["color"] == [0.91]
+
+
+def test_parallel_coordinates_excludes_masked_integer_scores_from_colors(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array([8, 999, 9], mask=[False, True, False]),
+        )
+    )
+    line = trace(sent)["line"]
+    np.testing.assert_equal(line["color"], [8.0, np.nan, 9.0])
+    assert (line["cmin"], line["cmax"]) == (8.0, 9.0)
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+def test_parallel_coordinates_accepts_row_matrix_scores(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20]]), Y=np.matrix([[8, 9]])
+        )
+    )
+    assert trace(sent)["line"]["color"] == [8.0, 9.0]
+
+
 def test_parallel_coordinates_leaves_a_short_matrix_alone(capture_send):
     """A cap above the row count must not reorder the experiments."""
     sent = capture_send(
