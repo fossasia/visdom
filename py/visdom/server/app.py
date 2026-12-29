@@ -28,6 +28,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     broadcast_envs,
     delete_env_off_loop,
+    env_is_valid,
     purge_env,
     session_token,
 )
@@ -78,6 +79,7 @@ from visdom.server.handlers.web_handlers import (
     SaveHandler,
     TagsHandler,
     UpdateHandler,
+    DownloadEnvHandler,
     UploadEnvHandler,
     UserSettingsHandler,
 )
@@ -108,7 +110,6 @@ tornado_settings = {
     "debug": "/dbg/" in __file__,
     "static_path": get_visdom_path("static"),
     "template_path": get_visdom_path("static"),
-    "compiled_template_cache": False,
 }
 
 
@@ -288,6 +289,7 @@ class Application(tornado.web.Application):
             (r"%s/compare/(.*)" % self.base_url, CompareHandler, server_state_args),
             (r"%s/save" % self.base_url, SaveHandler, server_state_args),
             (r"%s/upload_env" % self.base_url, UploadEnvHandler, server_state_args),
+            (r"%s/download_env" % self.base_url, DownloadEnvHandler, server_state_args),
             (r"%s/error/(.*)" % self.base_url, ErrorHandler, server_state_args),
             (r"%s/win_exists" % self.base_url, ExistsHandler, server_state_args),
             (r"%s/win_data" % self.base_url, DataHandler, server_state_args),
@@ -775,24 +777,17 @@ class Application(tornado.web.Application):
         for eid in self.storage.list_envs():
             if self.eager_data_loading:
                 env_data = self.storage.load_env(eid)
-                if not isinstance(env_data, dict):
-                    env_data = {}
-
-                if "jsons" not in env_data or "reload" not in env_data:
-                    logging.warning(
-                        "Environment '%s' is malformed or missing expected fields.",
-                        eid,
-                    )
-
-                # Copy the whole env rather than picking out jsons/reload, so
-                # keys the server does not read itself (such as the experiment
-                # metadata blob) survive the load and are still there when the
-                # env is saved back. LazyEnvData keeps them for the lazy path.
-                state[eid] = dict(env_data)
-                state[eid].setdefault("jsons", {})
-                state[eid].setdefault("reload", {})
-            else:
-                state[eid] = LazyEnvData(self.storage, eid)
+                if env_is_valid(env_data):
+                    # Copy the whole env rather than picking out jsons/reload,
+                    # so keys the server does not read itself (such as the
+                    # experiment metadata blob) survive the load and are still
+                    # there when the env is saved back. LazyEnvData keeps them
+                    # for the lazy path.
+                    state[eid] = dict(env_data)
+                    continue
+                # A malformed env is left lazy, as on the lazy path: opening it
+                # reports it, and nothing is written over its file.
+            state[eid] = LazyEnvData(self.storage, eid)
 
         if "main" not in state:
             state["main"] = {"jsons": {}, "reload": {}}
