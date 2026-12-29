@@ -981,15 +981,27 @@ def _scene_of(content):
     return None
 
 
-def _fit_log_limits(axis, merged, val, opts):
+def _generated_opts(opts, name):
+    """``opts``, or nothing if ``layoutopts`` replaced the layout's ``name``."""
+    opts = opts or {}
+    layoutopts = opts.get("layoutopts")
+    plotly = layoutopts.get("plotly") if isinstance(layoutopts, dict) else None
+    return {} if isinstance(plotly, dict) and name in plotly else opts
+
+
+def _fit_log_limits(axis, merged, val, opts, null_is_rejected=False):
     """Fit the tick limits in ``opts`` to ``merged``, if that is a log axis.
 
     ``val`` is the update of the axis. Without a ``type`` the client cannot tell
     that the axis is log, so it sends the limits as they are. With one, it
-    leaves out a range it had to refuse.
+    leaves out a range it had to refuse. ``null_is_rejected`` tells a NaN or Inf
+    limit, which arrives as null, from one that was not given.
     """
-    limits = [(opts or {}).get(axis[0] + end) for end in ("tickmin", "tickmax")]
-    if merged.get("type") != "log" or None in limits:
+    names = [axis[0] + end for end in ("tickmin", "tickmax")]
+    if merged.get("type") != "log" or any(name not in opts for name in names):
+        return
+    limits = [opts[name] for name in names]
+    if None in limits and not null_is_rejected:
         return
     if "type" not in val and val.get("range") == limits:
         exponents = log_axis_range(limits)
@@ -1013,7 +1025,7 @@ def _merged_scene_entry(current, key, val, opts):
         # ``nticks`` is worked out from the step, so it goes when the step does.
         if "dtick" in val and "nticks" not in val:
             merged.pop("nticks", None)
-        _fit_log_limits(key, merged, val, opts)
+        _fit_log_limits(key, merged, val, _generated_opts(opts, "scene"))
         return merged
     return val
 
@@ -1073,6 +1085,7 @@ def _merge_layout_options(layout, updates):
 
 def _fit_merged_axes(layout, name, val, args):
     """Fit the log axes an options-only update has just merged into ``layout``."""
+    opts = _generated_opts(args.get("opts"), name)
     if name == "scene":
         layout, updates = layout.get("scene") or {}, val
     else:
@@ -1080,7 +1093,8 @@ def _fit_merged_axes(layout, name, val, args):
     for axis in _SCENE_AXES:
         merged, update = layout.get(axis), updates.get(axis)
         if isinstance(merged, dict) and isinstance(update, dict):
-            _fit_log_limits(axis, merged, update, args.get("opts"))
+            # update_window_opts drops None, so a null here was NaN or Inf.
+            _fit_log_limits(axis, merged, update, opts, null_is_rejected=True)
 
 
 def update_window(p, args):

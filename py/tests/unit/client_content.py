@@ -42,6 +42,7 @@ import pytest
 
 from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.server_utils import update_window, window
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -1923,15 +1924,16 @@ def test_embeddings_reuses_groups_when_registering_events(offline_client, labels
     normalize.assert_called_once_with(labels)
 
 
-def updated_axis(capture_send, dims, axis, created, updated):
+def updated_axis(capture_send, dims, axis, created, updated, prefix=None):
     """The axis after a client update went through the server's merge."""
     created = {axis + key: value for key, value in created.items()}
-    updated = {axis + key: value for key, value in updated.items()}
+    prefix = axis if prefix is None else prefix
+    updated = {prefix + key: value for key, value in updated.items()}
     points = np.arange(1.0, 1 + 2 * dims).reshape(2, dims)
     sent = capture_send(lambda v: v.scatter(points, opts=created))
     pane = window(json.loads(json.dumps(sent["payload"])))
     sent = capture_send(lambda v: v.update_window_opts("w1", updated))
-    update_window(pane, json.loads(json.dumps(sent["payload"])))
+    update_window(pane, json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder)))
     layout = pane["content"]["layout"]
     return (layout["scene"] if dims == 3 else layout)[axis + "axis"]
 
@@ -1967,6 +1969,35 @@ def test_limits_a_log_axis_cannot_show_reset_its_range(
 
 
 @every_axis
+@with_and_without_type
+@pytest.mark.parametrize("low", [float("nan"), float("inf")])
+@pytest.mark.filterwarnings("ignore:.*tickmin and:UserWarning")
+def test_non_finite_limits_reset_a_log_range(capture_send, dims, axis, retyped, low):
+    updated = dict(retyped, tickmin=low, tickmax=1000)
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated)
+    assert merged["type"] == "log"
+    assert "range" not in merged
+
+
+@every_axis
+@pytest.mark.parametrize(
+    "override, expected",
+    [({"range": [1, 3]}, [1, 3]), ({"title": {"text": "new"}}, [0, 2])],
+)
+def test_an_explicit_plotly_axis_is_not_fitted(
+    capture_send, dims, axis, override, expected
+):
+    plotly = {axis + "axis": override}
+    updated = {
+        axis + "tickmin": 1,
+        axis + "tickmax": 3,
+        "layoutopts": {"plotly": {"scene": plotly} if dims == 3 else plotly},
+    }
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated, prefix="")
+    assert merged["range"] == expected
+
+
+@every_axis
 def test_an_update_without_limits_keeps_a_log_range(capture_send, dims, axis):
     merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, {"label": "depth"})
     assert merged["range"] == [0, 2]
@@ -1993,6 +2024,16 @@ def test_a_content_update_fits_its_limits_to_the_3d_log_axis():
     merged = pane["content"]["layout"]["scene"]["zaxis"]
     assert merged["range"] == pytest.approx([0, 3])
     assert UpdateHandler.window_args_are_noops(pane, args)
+
+
+def test_a_content_update_keeps_an_explicit_scene_range():
+    axis = {"type": "log", "range": [0, 2]}
+    data = [{"type": "scatter3d", "x": [1], "y": [1], "z": [1]}]
+    pane = window({"data": data, "layout": {"scene": {"zaxis": axis}}, "opts": {}})
+    scene = {"zaxis": {"range": [1, 3]}}
+    opts = {"ztickmin": 1, "ztickmax": 3, "layoutopts": {"plotly": {"scene": scene}}}
+    update_window(pane, {"data": data, "layout": {"scene": scene}, "opts": opts})
+    assert pane["content"]["layout"]["scene"]["zaxis"]["range"] == [1, 3]
 
 
 def test_a_scene_update_with_nothing_set_adds_no_scene():
