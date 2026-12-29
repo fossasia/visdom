@@ -5549,11 +5549,10 @@ class Visdom(object):
         - `opts.numbins`: number of bins (`number`). By default, Visdom uses one bin per
           sample, up to 30 bins. Empty input defaults to one bin.
         """
-        X = np.ma.array(np.asarray(X), mask=np.ma.getmask(X), copy=False)
-        X = np.atleast_1d(X.squeeze())
+        X = np.atleast_1d(np.squeeze(_plain_array(X)))
         assert X.ndim == 1, "X should be one-dimensional"
-        # compressed() copies even when nothing is masked
-        X = X.compressed() if np.ma.is_masked(X) else X.data
+        if np.ma.isMaskedArray(X):
+            X = X.compressed()
 
         opts = {} if opts is None else dict(opts)
         opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))
