@@ -69,15 +69,22 @@ def test_sunburst_omits_values_when_none_are_given(capture_send):
     assert "values" not in trace(sent)
 
 
-def test_sunburst_sends_values_when_given(capture_send):
+@pytest.mark.parametrize("values", [np.array([1, 2]), np.ma.array([1, 2], mask=False)])
+def test_sunburst_sends_values_when_given(capture_send, values):
     sent = capture_send(
         lambda v: v.sunburst(
             labels=np.array(["a", "b"]),
             parents=np.array(["", "a"]),
-            values=np.array([1, 2]),
+            values=values,
         )
     )
     assert trace(sent)["values"] == [1, 2]
+
+
+def test_sunburst_rejects_masked_sector_values(capture_send):
+    values = np.ma.array([1, 42], mask=[False, True])
+    with pytest.raises(AssertionError, match="values cannot contain masked entries"):
+        capture_send(lambda v: v.sunburst(["root", "child"], ["", "root"], values))
 
 
 def test_sunburst_rejects_infinite_sector_value(offline_client):

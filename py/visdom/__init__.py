@@ -6034,7 +6034,8 @@ class Visdom(object):
         value when hovering over a sector. If provided, the `values` array
         must be the same length as `labels` and `parents`, and every entry
         must be a finite, non-negative real number. Omit `values` entirely if
-        some sectors don't have a known value, rather than passing NaN.
+        some sectors don't have a known value. NaN and masked entries
+        are not supported.
 
 
         Examples: `vis.sunburst(labels, parents, opts)` or
@@ -6104,6 +6105,8 @@ class Visdom(object):
             data_dict[0]["maxdepth"] = opts.get("maxdepth")
 
         if values is not None:
+            if np.ma.is_masked(values):
+                raise AssertionError("values cannot contain masked entries")
             try:
                 # Inspect mixed sequences without coercing their elements.
                 raw_values = (
