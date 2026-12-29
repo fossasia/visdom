@@ -5333,8 +5333,8 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_pred is None:
                 raise ValueError("both y_true and y_pred are required")
-            y_true_raw = np.asanyarray(y_true).ravel()
-            y_pred_raw = np.asanyarray(y_pred).ravel()
+            y_true_raw = _plain_array(y_true).ravel()
+            y_pred_raw = _plain_array(y_pred).ravel()
             if y_true_raw.shape[0] != y_pred_raw.shape[0]:
                 raise ValueError("y_true and y_pred must have the same length")
             if np.ma.is_masked(y_true_raw) or np.ma.is_masked(y_pred_raw):

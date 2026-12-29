@@ -897,6 +897,16 @@ def test_confusion_matrix_all_masked_inputs_raise_non_empty_error(offline_client
         offline_client.confusion_matrix(y_true=y_true, y_pred=y_pred)
 
 
+def test_confusion_matrix_flattens_matrix_backed_labels(capture_send):
+    """np.matrix inputs are flattened to 1-D arrays before length checks."""
+    y_true = np.matrix([[0, 1]])
+    y_pred = np.array([0, 1])
+    sent = capture_send(lambda v: v.confusion_matrix(y_true=y_true, y_pred=y_pred))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == ["0", "1"] and trace["y"] == ["0", "1"]
+    assert trace["z"] == [[1, 0], [0, 1]]
+
+
 @pytest.mark.parametrize(
     "true_dtype,pred_dtype", [(np.int64, np.uint64), (np.uint64, np.int64)]
 )
