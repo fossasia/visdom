@@ -266,6 +266,75 @@ class TestDeeplyNestedBodies(VisdomHTTPTestCase):
             self.assertIn("request body must be an object", resp.reason)
 
 
+class TestEventsValidation(VisdomHTTPTestCase):
+    """POST ``/events`` answers 400 for invalid visualization payloads."""
+
+    def test_a_body_that_is_not_json_is_a_bad_request(self):
+        for body in ("", "{not json", b"\xff\xfe"):
+            resp = post_raw(self, "/events", body)
+            self.assertEqual(resp.code, 400)
+            self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_body_that_is_not_an_object_is_a_bad_request(self):
+        resp = post_raw(self, "/events", "[1, 2, 3]")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be an object", resp.reason)
+
+    def test_a_non_string_eid_creates_no_environment(self):
+        resp = self.post_json(
+            "/events", {"eid": 5, "data": [{"type": "text", "content": "hi"}]}
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertIn("invalid required field: eid", resp.reason)
+
+    def test_invalid_data_shapes_create_no_environment(self):
+        bad_payloads = [
+            {"eid": "never_seen"},
+            {"eid": "never_seen", "data": []},
+            {"eid": "never_seen", "data": "not-a-list"},
+            {"eid": "never_seen", "data": [123]},
+            {"eid": "never_seen", "data": [{}]},
+            {"eid": "never_seen", "data": [{"type": []}]},
+        ]
+        for payload in bad_payloads:
+            resp = self.post_json("/events", payload)
+            self.assertEqual(resp.code, 400)
+            self.assertIn("invalid required field: data", resp.reason)
+            self.assertNotIn("never_seen", self._app.state)
+
+    def test_non_mapping_opts_is_a_bad_request(self):
+        for opts in (None, [], "bad"):
+            resp = self.post_json(
+                "/events",
+                {
+                    "eid": "never_seen",
+                    "data": [{"type": "text", "content": "hi"}],
+                    "opts": opts,
+                },
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("invalid field: opts", resp.reason)
+            self.assertNotIn("never_seen", self._app.state)
+
+    def test_non_mapping_embeddings_content_is_a_bad_request(self):
+        resp = self.post_json(
+            "/events",
+            {"eid": "never_seen", "data": [{"type": "embeddings", "content": "bad"}]},
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertIn("invalid required field: content", resp.reason)
+        self.assertNotIn("never_seen", self._app.state)
+
+    def test_plot_without_layout_is_a_bad_request(self):
+        resp = self.post_json(
+            "/events",
+            {"eid": "never_seen", "data": [{"type": "scatter", "x": [1], "y": [2]}]},
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertIn("missing required field: layout", resp.reason)
+        self.assertNotIn("never_seen", self._app.state)
+
+
 class TestValidationLeavesNoDamage(VisdomHTTPTestCase):
     def test_the_server_survives_every_refused_body(self):
         for path in ("/win_exists", "/close", "/win_data"):
