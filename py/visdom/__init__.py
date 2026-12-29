@@ -4585,7 +4585,7 @@ class Visdom(object):
         for position, k in enumerate(labels):
             ind = runs[position]
             if run_lengths[position]:
-                if named_update and name in (opts.get("legend") or ()):
+                if named_update:
                     trace_name = name
                 elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
@@ -4684,7 +4684,7 @@ class Visdom(object):
             return self._send(data_to_send, endpoint=endpoint)
 
         sent_opts = opts
-        if update and name is not None and name in (opts.get("legend") or ()):
+        if update and name is not None:
             sent_opts = {key: val for key, val in opts.items() if key != "legend"}
 
         # Only send updates to the layout on the first plot, future updates
