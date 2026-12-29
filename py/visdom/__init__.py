@@ -5886,6 +5886,8 @@ class Visdom(object):
             "X should be two-dimensional; got ndim=%d after squeeze. "
             "Only singleton dimensions are removed — pass a 2D matrix." % X.ndim
         )
+        if X.size == 0:
+            raise AssertionError("X must not be empty")
 
         opts = {} if opts is None else opts.copy()
         explicit_bounds = "xmin" in opts or "xmax" in opts
