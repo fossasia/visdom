@@ -887,6 +887,17 @@ def test_parallel_coordinates_keeps_the_top_experiments_by_y(capture_send):
     assert trace(sent)["line"]["color"] == [0.9, 0.5]
 
 
+def test_parallel_coordinates_keeps_input_order_for_ties_at_the_cutoff(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+            Y=np.array([0.5, 0.5, 0.5]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [1.0, 3.0]
+
+
 def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
     """Missing (NaN) scores must not displace measured runs when capping."""
     sent = capture_send(
