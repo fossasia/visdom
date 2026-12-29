@@ -290,6 +290,53 @@ test('smoothed lines are hidden and shown with their line', async ({
   await expect.poll(visible).toEqual(['train', 'train']);
 });
 
+test('a line keeps its own opacity, also after smoothing', async ({
+  page,
+  request,
+}) => {
+  const eid = 'line-opacity-' + Date.now();
+  const x = [...Array(20).keys()];
+  const y = x.map((v) => v % 3);
+  const line = { type: 'scatter', mode: 'lines', x, y };
+  const post = async (route, data) => {
+    const response = await request.post(route, {
+      data: { eid, win: 'loss', ...data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const data = [
+    { ...line, name: 'raw', opacity: 0.2 },
+    { ...line, name: 'average' },
+  ];
+  await post('/events', { data, layout: {} });
+  await page.goto('/env/' + eid);
+  await waitForPlotRender(page);
+
+  const graph = page.locator(plotSelector);
+  const opacities = () =>
+    graph.evaluate((el) =>
+      el._fullData
+        .filter((trace) => trace.x?.length)
+        .map((trace) => Number(trace.opacity.toFixed(3)))
+    );
+  expect(await opacities()).toEqual([0.2, 1]);
+
+  // the lines are faded and their smoothed copies are not
+  await openSmoothing(page, '5');
+  const smoothed = [0.07, 0.35, 0.2, 1];
+  await expect.poll(opacities).toEqual(smoothed);
+  await post('/update', {
+    append: true,
+    name: 'raw',
+    data: [{ ...line, name: 'raw', x: [20], y: [1] }],
+  });
+  await expect.poll(() => graph.evaluate((el) => el.data[0].x.length)).toBe(21);
+  expect(await opacities()).toEqual(smoothed);
+
+  await page.locator('.layout .window button[title="smooth lines"]').click();
+  await expect.poll(opacities).toEqual([0.2, 1]);
+});
+
 test('a 2D mesh keeps its opacity and offers no smoothing', async ({
   page,
 }) => {

@@ -248,6 +248,7 @@ var PlotPane = (props) => {
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
+  const fadedLines = useRef(new WeakMap());
 
   const trackOperation = (operation) => {
     const pending = pendingOperations.current;
@@ -558,6 +559,14 @@ var PlotPane = (props) => {
   // rendering
   // ---------
 
+  // Smoothing fades the trace itself, so its own opacity is the one from before
+  // that, unless something else has changed it since.
+  const ownOpacity = (trace) => {
+    const faded = fadedLines.current.get(trace);
+    if (faded && trace.opacity === faded.to) return faded.from;
+    return trace.opacity ?? 1.0;
+  };
+
   const newPlot = () => {
     if (!content || !content.data) return;
     var data = content.data;
@@ -570,13 +579,16 @@ var PlotPane = (props) => {
         var windowSize = 2 * smoothvalue + 1;
 
         const drawn = drawnPoints(d);
+        const opacity = ownOpacity(d);
 
         // remove legend of smoothed plot
         smooth_d.showlegend = false;
 
         // turn off smoothing for smoothvalue of 3 or too small arrays
         if (windowSize < 5 || drawn.length <= 5) {
-          d.opacity = 1.0;
+          d.opacity = opacity;
+          // it is the same line, a second one would make a faded line darker
+          smooth_d.opacity = 0;
 
           return smooth_d;
         }
@@ -601,8 +613,9 @@ var PlotPane = (props) => {
         });
 
         // adapt color & transparency
-        d.opacity = 0.35;
-        smooth_d.opacity = 1.0;
+        d.opacity = 0.35 * opacity;
+        fadedLines.current.set(d, { from: opacity, to: d.opacity });
+        smooth_d.opacity = opacity;
         if (smooth_d.marker?.line) smooth_d.marker.line.color = 0;
 
         return smooth_d;
@@ -617,7 +630,7 @@ var PlotPane = (props) => {
       }
     } else
       content.data.filter(isLinePlot).map((d) => {
-        d.opacity = 1.0;
+        d.opacity = ownOpacity(d);
       });
 
     // required for Plotly.react to register the update
