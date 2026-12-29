@@ -367,6 +367,33 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
   expect(drilldown.ok()).toBe(true);
 
   try {
+    let popCount = 0;
+    const recordCommand = (raw) => {
+      try {
+        const msg = JSON.parse(raw);
+        if (msg.cmd === 'pop_embeddings_pane') {
+          popCount += 1;
+        }
+      } catch (_err) {
+        // ignore non-JSON frames
+      }
+    };
+    page.on('websocket', (ws) => {
+      ws.on('framesent', (frame) => recordCommand(frame.payload));
+    });
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/socket_wrap')) {
+        try {
+          const body = req.postDataJSON();
+          if (body && body.message_type === 'send') {
+            recordCommand(body.message);
+          }
+        } catch (_err) {
+          // ignore non-JSON bodies
+        }
+      }
+    });
+
     await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
     const pane = page.locator('.window').filter({
       has: page.getByText('Embedding keyboard controls', { exact: true }),
@@ -404,6 +431,17 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await expect(selectionHint).toBeVisible();
     await page.keyboard.press('Enter');
     await expect(selectionHint).toBeHidden();
+
+    // Enter and Space activate the Back button and send pop_embeddings_pane.
+    await backButton.focus();
+    await expect(backButton).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => popCount).toBe(1);
+    await expect(backButton).toBeVisible();
+    await backButton.focus();
+    await expect(backButton).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect.poll(() => popCount).toBe(2);
 
     // Mouse click still activates selection mode.
     await selectionButton.click();
