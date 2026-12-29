@@ -170,6 +170,18 @@ class TestContains(unittest.TestCase):
         self.assertTrue(match("name contains true", {"name": "true-baseline"}))
         self.assertTrue(match("name contains False", {"name": "False-start"}))
 
+    def test_unquoted_true_still_finds_the_text_True(self):
+        self.assertTrue(match("amp contains true", {"amp": "True"}))
+        self.assertFalse(match("amp contains true", {"amp": "False"}))
+
+    def test_unquoted_false_still_finds_the_text_False(self):
+        self.assertTrue(match("amp contains false", {"amp": "False"}))
+        self.assertFalse(match("amp contains false", {"amp": "True"}))
+
+    def test_a_quoted_bool_is_searched_literally(self):
+        self.assertFalse(match('amp contains "true"', {"amp": "True"}))
+        self.assertFalse(match('amp contains "false"', {"amp": "False"}))
+
     def test_other_values_are_still_searched_for_the_parsed_literal(self):
         """A stored number has no spelling, so ``1e-4`` still finds ``0.0001``."""
         self.assertTrue(match("lr contains 1e-4", {"lr": 0.0001}))

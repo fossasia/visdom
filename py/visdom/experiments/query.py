@@ -35,7 +35,8 @@ The grammar (lowest-to-highest precedence)::
 (unquoted) parse as booleans. Anything else on the value side is a string —
 quote it (``"..."`` or ``'...'``) if it contains spaces or a reserved word.
 ``contains`` searches text for the value as it was typed, so
-``name contains 1e-4`` looks for those characters rather than ``0.0001``.
+``name contains 1e-4`` looks for those characters rather than ``0.0001``. An
+unquoted ``true`` or ``false`` also finds the text ``True`` or ``False``.
 
 A field name is quoted the same way when it is not a plain identifier, so a
 metric logged as ``Train Loss`` or ``val/loss`` is reached with
@@ -267,6 +268,9 @@ class Comparison(Node):
         if actual is _MISSING:
             return False
         if self.op == "contains" and isinstance(actual, str):
+            # str(True) is "True", so an unquoted bool also finds a stored "True".
+            if isinstance(self.value, bool) and str(self.value) in actual:
+                return True
             return self.text in actual
         return _compare(actual, self.op, self.value)
 
