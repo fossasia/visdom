@@ -7,6 +7,7 @@
  *
  */
 
+const fs = require('fs');
 const { test, expect } = require('@playwright/test');
 const { runDemo, openEnv, closeEnvs } = require('../support/helpers');
 
@@ -295,6 +296,212 @@ test.describe('Image Pane', () => {
     expect(newSrc).not.toBe(initialSrc);
   });
 
+  test('image_history with missing, malformed, out-of-range or empty selection', async ({
+    page,
+    request,
+  }) => {
+    // Regression test for #1770: a stored image_history pane may omit
+    // `selected`, hold a malformed (non-numeric) value, point past the
+    // end of a truncated history, or hold no frames. ImagePane must
+    // clamp/default the index instead of crashing the whole grid on
+    // content.caption. A throwing valueOf cannot be serialized through
+    // /win_data, so object/array/boolean selections stand in for it.
+    const env = `image_history_bad_selected_${Math.floor(Math.random() * 1e6)}`;
+    const frame = (caption) => ({
+      src:
+        'data:image/png;base64,' +
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk' +
+        '+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      caption,
+    });
+    const pane = (id, title, content, extra = {}) => ({
+      command: 'window',
+      version: 1,
+      id,
+      contentID: `${id}-content`,
+      title,
+      type: 'image_history',
+      content,
+      show_slider: true,
+      width: 300,
+      height: 400,
+      ...extra,
+    });
+    const panes = [
+      // No `selected` at all: defaults to the last frame.
+      pane('missing-selected', 'Missing selected', [
+        frame('Missing frame 0'),
+        frame('Missing frame 1'),
+      ]),
+      // `selected` past the end: clamps to the last frame.
+      pane(
+        'out-of-range',
+        'Out of range',
+        [frame('Clamped frame 0'), frame('Clamped frame 1')],
+        { selected: 99 }
+      ),
+      // Malformed `selected` values: default to the last frame instead
+      // of throwing or coercing (true -> 1, [1] -> 1, '' -> 0).
+      pane(
+        'object-selected',
+        'Object selected',
+        [frame('Object frame 0'), frame('Object frame 1')],
+        { selected: {} }
+      ),
+      pane(
+        'array-selected',
+        'Array selected',
+        [frame('Array frame 0'), frame('Array frame 1')],
+        { selected: [1] }
+      ),
+      pane(
+        'boolean-selected',
+        'Boolean selected',
+        [frame('Boolean frame 0'), frame('Boolean frame 1')],
+        { selected: true }
+      ),
+      pane(
+        'blank-selected',
+        'Blank selected',
+        [frame('Blank frame 0'), frame('Blank frame 1')],
+        { selected: '' }
+      ),
+      pane(
+        'space-selected',
+        'Space selected',
+        [frame('Space frame 0'), frame('Space frame 1')],
+        { selected: ' ' }
+      ),
+      // No frames: renders an empty pane, no slider, no crash.
+      pane('empty-history', 'Empty history', [], { selected: 0 }),
+    ];
+
+    const pageErrors = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+
+    try {
+      for (const stored of panes) {
+        const response = await request.post('/win_data', {
+          data: {
+            eid: env,
+            win: stored.id,
+            data: JSON.stringify(stored),
+          },
+        });
+        expect(response.ok()).toBe(true);
+      }
+
+      await page.goto(`/env/${env}`);
+
+      // All eight panes render; missing/malformed selections (blank
+      // strings included) show the last frame.
+      await expect(page.locator(WIN_SEL)).toHaveCount(8);
+      await expect(page.getByText('Missing frame 1')).toBeVisible();
+      await expect(page.getByText('Clamped frame 1')).toBeVisible();
+      await expect(page.getByText('Object frame 1')).toBeVisible();
+      await expect(page.getByText('Array frame 1')).toBeVisible();
+      await expect(page.getByText('Boolean frame 1')).toBeVisible();
+      await expect(page.getByText('Blank frame 1')).toBeVisible();
+      await expect(page.getByText('Space frame 1')).toBeVisible();
+      await expect(page.locator(`${WIN_SEL} img.content-image`)).toHaveCount(8);
+
+      // Sliders only for the seven non-empty histories, clamped in range.
+      const sliders = page.locator(`${WIN_SEL} .widget input[type="range"]`);
+      await expect(sliders).toHaveCount(7);
+      const sliderValues = await sliders.evaluateAll((inputs) =>
+        inputs.map((input) => input.value).sort()
+      );
+      expect(sliderValues).toEqual(['1', '1', '1', '1', '1', '1', '1']);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  });
+
+  test('image_history appends to an initially out-of-range selection', async ({
+    page,
+    request,
+  }) => {
+    // Regression test: with two frames and selected=2 the pane shows
+    // frame 1, but the raw index must be kept. Appending a third frame
+    // sets selected to 2 again (unchanged), so a selection clamped into
+    // state early would stay stuck on frame 1.
+    const env = `image_history_append_${Math.floor(Math.random() * 1e6)}`;
+    const frame = (caption) => ({
+      src:
+        'data:image/png;base64,' +
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk' +
+        '+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      caption,
+    });
+    const stored = {
+      command: 'window',
+      version: 1,
+      id: 'append-selected',
+      contentID: 'append-selected-content',
+      title: 'Append selected',
+      type: 'image_history',
+      content: [frame('Append frame 0'), frame('Append frame 1')],
+      selected: 2,
+      show_slider: true,
+      width: 300,
+      height: 400,
+    };
+
+    try {
+      const seeded = await request.post('/win_data', {
+        data: { eid: env, win: stored.id, data: JSON.stringify(stored) },
+      });
+      expect(seeded.ok()).toBe(true);
+
+      await page.goto(`/env/${env}`);
+      const slider = page.locator(`${WIN_SEL} .widget input[type="range"]`);
+      await expect(page.getByText('Append frame 1')).toBeVisible();
+      await expect(slider).toHaveValue('1');
+
+      // Append frame 2; the server sets selected to 2, the same value
+      // the pane already had, so only render-time clamping can move it.
+      const appended = await request.post('/update', {
+        data: {
+          eid: env,
+          win: stored.id,
+          data: [{ type: 'image_history', content: frame('Append frame 2') }],
+        },
+      });
+      expect(appended.ok()).toBe(true);
+      await expect(page.getByText('Append frame 2')).toBeVisible();
+      await expect(slider).toHaveValue('2');
+
+      // A manual slider selection survives an unrelated rerender (here
+      // an opts-only title update with selected unchanged).
+      await slider.evaluate((range) => {
+        const nativeSet = Object.getOwnPropertyDescriptor(
+          window.HTMLInputElement.prototype,
+          'value'
+        ).set;
+        nativeSet.call(range, 0);
+        range.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await expect(page.getByText('Append frame 0')).toBeVisible();
+      await expect(slider).toHaveValue('0');
+
+      const retitled = await request.post('/update', {
+        data: {
+          eid: env,
+          win: stored.id,
+          opts: { title: 'Append selected renamed' },
+        },
+      });
+      expect(retitled.ok()).toBe(true);
+      await expect(page.getByText('Append selected renamed')).toBeVisible();
+      await expect(page.getByText('Append frame 0')).toBeVisible();
+      await expect(slider).toHaveValue('0');
+    } finally {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  });
+
   test('image_grid', async ({ page }) => {
     await runDemo(page, 'image_grid', { asyncrun: true });
     const img = page.locator(IMG_SEL).first();
@@ -396,11 +603,127 @@ test.describe('Image Pane', () => {
     await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
 
     const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
-    expect(filenames).toContain('Random!_1.jpg');
-    expect(filenames).toContain('Random!_2.jpg');
+    expect(filenames).toEqual(['Random!_1.png', 'Random!_2.png']);
     for (const dl of downloads) {
-      expect(await dl.path()).toBeTruthy();
+      const bytes = fs.readFileSync(await dl.path());
+      expect(bytes.subarray(0, 4).toString('hex')).toBe('89504e47');
     }
+  });
+
+  test('Image Compare Mode: jpeg images download as jpg', async ({ page }) => {
+    const envA = `compare_jpeg_env_A_${Math.floor(Math.random() * 1e6)}`;
+    const envB = `compare_jpeg_env_B_${Math.floor(Math.random() * 1e6)}`;
+
+    await closeEnvs(page);
+
+    await runDemo(page, 'image_save_jpeg', { env: envA, open: false });
+    await runDemo(page, 'image_save_jpeg', { env: envB, open: false });
+
+    await openEnv(page, envA);
+    await openEnv(page, envB);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'Random image as jpg!' })
+      .first();
+
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    const downloads = [];
+    page.on('download', (dl) => downloads.push(dl));
+
+    await comparePane.locator("button[title='save']").click();
+
+    await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
+
+    const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
+    expect(filenames).toEqual([
+      'Random image as jpg!_1.jpg',
+      'Random image as jpg!_2.jpg',
+    ]);
+    for (const dl of downloads) {
+      const bytes = fs.readFileSync(await dl.path());
+      expect(bytes.subarray(0, 3).toString('hex')).toBe('ffd8ff');
+    }
+  });
+
+  test('Image Compare Mode: png and jpeg images each keep their extension', async ({
+    page,
+  }) => {
+    const baseEnv = `compare_mixed_${Math.floor(Math.random() * 1e6)}`;
+
+    await runDemo(page, 'image_compare_mixed_formats', {
+      env: baseEnv,
+      open: false,
+    });
+
+    await closeEnvs(page);
+    await openEnv(page, baseEnv);
+    await openEnv(page, `${baseEnv}_compare`);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'CompareMixed' })
+      .first();
+
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    const downloads = [];
+    page.on('download', (dl) => downloads.push(dl));
+
+    await comparePane.locator("button[title='save']").click();
+
+    await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
+
+    const magic = {};
+    for (const dl of downloads) {
+      const bytes = fs.readFileSync(await dl.path());
+      magic[dl.suggestedFilename()] = bytes.subarray(0, 3).toString('hex');
+    }
+    expect(magic).toEqual({
+      'CompareMixed_1.png': '89504e',
+      'CompareMixed_2.jpg': 'ffd8ff',
+    });
+  });
+
+  test('Image Compare Mode: an image linked by URL gets no guessed extension', async ({
+    page,
+    request,
+  }) => {
+    const envs = ['A', 'B'].map((s) => `compare_url_${s}_${Date.now()}`);
+    for (const eid of envs) {
+      const response = await request.post('/events', {
+        data: {
+          eid,
+          win: 'linked',
+          opts: { title: 'Linked' },
+          data: [{ type: 'image', content: { src: '/static/favicon.png' } }],
+        },
+      });
+      expect(response.ok()).toBeTruthy();
+    }
+
+    await closeEnvs(page);
+    await openEnv(page, envs[0]);
+    await openEnv(page, envs[1]);
+
+    const comparePane = page
+      .locator(WIN_SEL)
+      .filter({ hasText: 'Linked' })
+      .first();
+    await expect(comparePane.locator('img.content-image')).toHaveCount(2);
+
+    // Read the attribute itself: the browser may add its own extension.
+    await page.evaluate(() => {
+      window.__downloadNames = [];
+      HTMLAnchorElement.prototype.click = function () {
+        window.__downloadNames.push(this.download);
+      };
+    });
+    await comparePane.locator("button[title='save']").click();
+    await expect
+      .poll(() => page.evaluate(() => window.__downloadNames))
+      .toEqual(['Linked_1', 'Linked_2']);
   });
 
   test('image_compare_basic: captions are visible and do not overlap images', async ({
@@ -488,6 +811,6 @@ test.describe('Image Pane', () => {
     await expect.poll(() => downloads.length, { timeout: 10000 }).toBe(2);
 
     const filenames = downloads.map((dl) => dl.suggestedFilename()).sort();
-    expect(filenames).toEqual(['CompareTest_1.jpg', 'CompareTest_2.jpg']);
+    expect(filenames).toEqual(['CompareTest_1.png', 'CompareTest_2.png']);
   });
 });

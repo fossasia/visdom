@@ -23,7 +23,7 @@ import pytest
 
 from visdom.data_model import JSONStore, DataStore
 from visdom.data_model import base as data_model_base
-from visdom.data_model.base import read_json_file, UNREADABLE_JSON
+from visdom.data_model.base import EnvSaveError, read_json_file, UNREADABLE_JSON
 from visdom.data_model import json_store as json_store_module
 from visdom.utils.server_utils import LazyEnvData, extract_eid
 
@@ -107,6 +107,55 @@ def test_save_envs_saves_named_subset(store):
 def test_save_envs_drops_unknown_ids(store):
     """save_envs ignores ids that aren't present in state."""
     assert store.save_envs({"main": _env()}, ["main", "ghost"]) == ["main"]
+
+
+def test_save_envs_keeps_going_past_an_env_it_cannot_write(store):
+    bad = "bad\x00name"
+    state = {"alpha": _env("a"), bad: _env("b"), "zeta": _env("z")}
+    with pytest.raises(EnvSaveError) as caught:
+        store.save_envs(state, ["alpha", bad, "zeta"])
+    assert caught.value.written == ["alpha", "zeta"]
+    assert list(caught.value.failed) == [bad]
+    assert isinstance(caught.value.failed[bad], ValueError)
+    assert store.load_env("alpha") == _env("a")
+    assert store.load_env("zeta") == _env("z")
+    state = {"alpha": _env("a2"), bad: _env("b"), "zeta": _env("z2")}
+    with pytest.raises(EnvSaveError) as caught:
+        store.save_all(state)
+    assert caught.value.written == ["alpha", "zeta"]
+    assert store.load_env("alpha") == _env("a2")
+    assert store.load_env("zeta") == _env("z2")
+    with pytest.raises(ValueError):
+        store.save_env(bad, _env("b"))
+
+
+def test_save_envs_reports_every_failure_the_same_way(store):
+    first, second = "bad\x00one", "bad\x00two"
+    state = {first: _env("a"), second: _env("b")}
+
+    with pytest.raises(EnvSaveError) as caught:
+        store.save_envs(state, [first])
+    assert caught.value.written == []
+    assert list(caught.value.failed) == [first]
+
+    with pytest.raises(EnvSaveError) as caught:
+        store.save_envs(state, [first, second])
+    assert caught.value.written == []
+    assert list(caught.value.failed) == [first, second]
+    assert all(isinstance(e, ValueError) for e in caught.value.failed.values())
+    assert repr(first) in str(caught.value) and repr(second) in str(caught.value)
+
+
+def test_save_env_raises_the_original_error(store, monkeypatch):
+    error = OSError(errno.EIO, "disk failed")
+
+    def fail(path, payload):
+        raise error
+
+    monkeypatch.setattr(store, "_atomic_write", fail)
+    with pytest.raises(OSError) as caught:
+        store.save_env("main", _env())
+    assert caught.value is error
 
 
 def test_save_all_saves_everything(store):
@@ -198,6 +247,38 @@ def test_save_layouts_writes_expected_file(store, env_path):
 def test_load_layouts_missing_returns_empty(store):
     """load_layouts returns '' when no layout file has been written."""
     assert store.load_layouts() == ""
+
+
+@pytest.fixture
+def cp1252_default(monkeypatch):
+    """Make ``open`` default to cp1252 in the store, as it does on Windows."""
+
+    def windows_open(path, mode="r"):
+        return open(path, mode, encoding="cp1252")
+
+    monkeypatch.setattr(json_store_module, "open", windows_open, raising=False)
+
+
+@pytest.mark.parametrize("eid", ["\u03bb=0.1", "\u8bad\u7ec3", "run \U0001f680"])
+def test_layouts_keep_any_env_name_on_windows(store, env_path, cp1252_default, eid):
+    """The blob names every env, so one non-ASCII name must not stop a save."""
+    blob = json.dumps({eid: {"view A": {}}}, ensure_ascii=False)
+    store.save_layouts(blob)
+    assert json.loads(store.load_layouts()) == json.loads(blob)
+    with open(os.path.join(env_path, "view", "layouts.json"), "rb") as fn:
+        assert fn.read().isascii()
+
+
+@pytest.mark.parametrize("eid", ["caf\u00e9", "\u00c2\u00a3"])
+def test_load_layouts_reads_a_file_with_unescaped_names(
+    store, env_path, cp1252_default, eid
+):
+    """Files from older versions keep their names, even ones that look like UTF-8."""
+    blob = json.dumps({eid: {"view A": {}}}, ensure_ascii=False)
+    os.mkdir(os.path.join(env_path, "view"))
+    with open(os.path.join(env_path, "view", "layouts.json"), "wb") as fn:
+        fn.write(blob.encode("cp1252"))
+    assert store.load_layouts() == blob
 
 
 def test_undo_round_trip(store):
@@ -303,6 +384,25 @@ def test_list_recovers_hash_file_unusable_name_field(store, env_path):
     store.save_env("main", _env())
 
     assert store.list_envs() == sorted(["main", stem])
+
+
+@pytest.mark.parametrize("stem", ["exp ", " exp", "win\\run", "a\nb"])
+def test_list_skips_unescaped_filenames(store, env_path, stem):
+    """A file whose stem escapes to another id is not listed as an env."""
+    with open(os.path.join(env_path, stem + ".json"), "w") as fn:
+        json.dump(_env(), fn)
+    store.save_env(stem, _env())
+
+    assert store.list_envs() == [extract_eid({"eid": stem})]
+
+
+def test_list_skips_hash_file_with_unescaped_name(store, env_path):
+    """A hash_<64>.json whose "name" escapes to another id is not listed."""
+    with open(os.path.join(env_path, "hash_" + "d" * 64 + ".json"), "w") as fn:
+        json.dump(dict(_env(), name="exp "), fn)
+    store.save_env("exp", _env())
+
+    assert store.list_envs() == ["exp"]
 
 
 def test_list_skips_unreadable_hash_files(store, env_path):
@@ -477,6 +577,17 @@ def test_interrupted_undo_save_keeps_the_previous_stack(store, monkeypatch):
         store.save_undo("main", [["win_1", {"id": "win_1"}]])
 
     assert store.load_undo("main") == [["win_0", {"id": "win_0"}]]
+
+
+def test_interrupted_layout_save_keeps_the_previous_views(store, monkeypatch):
+    """The saved views get the same guarantee as the environments."""
+    store.save_layouts('{"main": {"view A": {}}}')
+
+    _fail_after(monkeypatch, prefix_bytes=4)
+    with pytest.raises(OSError):
+        store.save_layouts('{"main": {"view B": {}}}')
+
+    assert store.load_layouts() == '{"main": {"view A": {}}}'
 
 
 # -- Name collisions ---------------------------------------------------------
