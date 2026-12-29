@@ -230,14 +230,24 @@ const keepCameras = (fullLayout, newContent, isUserCamera) => {
 // Pairs the old and new items with the same key. A key can repeat, traces may
 // share a name or have none, so the first goes with the first and so on.
 const matchItems = (oldItems, newItems, keyOf) => {
-  const byKey = {};
-  (oldItems || []).forEach((item, i) =>
-    (byKey[keyOf(item, i)] ??= []).push(item)
-  );
+  const byKey = new Map();
+  for (const item of oldItems || []) {
+    const key = keyOf(item);
+    byKey.set(key, [...(byKey.get(key) || []), item]);
+  }
   return (newItems || [])
-    .map((item, i) => [byKey[keyOf(item, i)]?.shift(), item])
+    .map((item) => [byKey.get(keyOf(item))?.shift(), item])
     .filter(([oldItem, item]) => oldItem && oldItem !== item);
 };
+
+// The entries of a dropdown, a row of buttons or a slider
+const menuLabels = (menu) =>
+  (menu.buttons || menu.steps || []).map((entry, i) => entry.label ?? i);
+
+const menusOf = (content) => [
+  ...(content?.layout?.updatemenus || []),
+  ...(content?.layout?.sliders || []),
+];
 
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
@@ -257,7 +267,8 @@ var PlotPane = (props) => {
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
   const userCameras = useRef({});
-  const sentValues = useRef(new WeakMap());
+  const drawnValues = useRef(new WeakMap());
+  const pickedValues = useRef(new WeakMap());
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -446,42 +457,39 @@ var PlotPane = (props) => {
       });
     };
   }, []);
-  // Plotly writes what the user picks to the same objects the script sent, so
-  // remember the sent values to tell the two apart
-  const rememberSent = (items, key) => {
-    for (const item of items || []) {
-      const sent = sentValues.current;
-      if (!sent.has(item)) sent.set(item, item[key]);
-    }
-  };
-  const keepPicked = (pairs, key) => {
-    for (const [oldItem, item] of pairs) {
-      const picked = oldItem[key] !== sentValues.current.get(oldItem);
-      const value = picked ? oldItem[key] : sentValues.current.get(item);
-      if (item[key] !== value) item[key] = value;
-    }
+  // What the user can pick: which traces are shown, and the entry of a menu.
+  // Plotly writes it to the same objects the script sent.
+  const forEachPick = (visit) => {
+    for (const trace of content?.data || []) visit(trace, 'visible');
+    for (const menu of menusOf(content)) visit(menu, 'active');
   };
 
   useEffect(() => {
-    // the legend, a menu or a slider can show and hide traces
-    const menus = ['updatemenus', 'sliders'];
-    rememberSent(content?.data, 'visible');
-    for (const menu of menus) rememberSent(content?.layout?.[menu], 'active');
-
     if (previousContent && content) {
-      keepPicked(
-        matchItems(previousContent.data, content.data, (trace) => trace.name),
-        'visible'
-      );
-      for (const menu of menus) {
-        keepPicked(
-          matchItems(
-            previousContent.layout?.[menu],
-            content.layout?.[menu],
-            (_, i) => i
-          ),
-          'active'
-        );
+      // Copy what the user picked, unless the script has changed it since
+      const picked = pickedValues.current;
+      const keepPicked = (oldItem, item, key, value) => {
+        if (picked.has(oldItem) && picked.get(oldItem) === oldItem[key]) {
+          item[key] = value;
+          picked.set(item, value);
+        }
+      };
+      for (const [oldTrace, trace] of matchItems(
+        previousContent.data,
+        content.data,
+        ({ name }) => name
+      )) {
+        keepPicked(oldTrace, trace, 'visible', oldTrace.visible);
+      }
+      // the script may have added or removed menus and entries
+      for (const [oldMenu, menu] of matchItems(
+        menusOf(previousContent),
+        menusOf(content),
+        (menu) => menuLabels(menu)[0]
+      )) {
+        const label = menuLabels(oldMenu)[oldMenu.active];
+        const active = menuLabels(menu).indexOf(label);
+        if (active >= 0) keepPicked(oldMenu, menu, 'active', active);
       }
 
       // Copy user modified zooms only when the axis type has not changed
@@ -515,6 +523,7 @@ var PlotPane = (props) => {
       );
     }
 
+    forEachPick((item, key) => drawnValues.current.set(item, item[key]));
     newPlot();
   }, [
     content,
@@ -578,6 +587,31 @@ var PlotPane = (props) => {
       clearTimeout(layoutUpdateTimeout.current);
     };
   }, [props.envID, props.id, actualSelected, content]);
+
+  useEffect(() => {
+    const plotElement = plotlyRef.current;
+    if (!plotElement) return;
+
+    const rememberPicks = () =>
+      forEachPick((item, key) => {
+        if (item[key] === drawnValues.current.get(item)) return;
+        drawnValues.current.set(item, item[key]);
+        pickedValues.current.set(item, item[key]);
+      });
+
+    const events = [
+      'plotly_restyle',
+      'plotly_update',
+      'plotly_buttonclicked',
+      'plotly_sliderchange',
+    ];
+    for (const event of events) plotElement.on(event, rememberPicks);
+    return () => {
+      for (const event of events) {
+        plotElement.removeListener(event, rememberPicks);
+      }
+    };
+  }, [content]);
 
   useEffect(() => {
     const plotElement = plotlyRef.current;

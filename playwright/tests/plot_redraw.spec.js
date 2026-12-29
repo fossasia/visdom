@@ -870,7 +870,8 @@ test.describe('the view a user picked', () => {
       method: 'update',
       args: [{ visible: only(k) }],
     }));
-    const send = () => post(request, traces, { updatemenus: [{ buttons }] });
+    const layout = { updatemenus: [{ buttons }] };
+    const send = () => post(request, traces, layout);
     const graph = page.locator(plotSelector);
 
     await send();
@@ -884,7 +885,18 @@ test.describe('the view a user picked', () => {
     await expect.poll(() => shown(graph)).toEqual(only(2));
     await redraw(graph, send);
     expect(await shown(graph)).toEqual(only(2));
-    await expect(graph.locator('.updatemenu-header')).toContainText('layer 2');
+    const header = graph.locator('.updatemenu-header');
+    await expect(header).toContainText('layer 2');
+
+    // a menu that is added in front does not get the choice of the other one
+    const scales = ['linear', 'log'].map((type) => ({
+      label: type,
+      method: 'relayout',
+      args: ['yaxis.type', type],
+    }));
+    layout.updatemenus.unshift({ buttons: scales, y: 0.5 });
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'layer 2']);
   });
 
   test('stays when a line is hidden or shown in the legend', async ({
@@ -899,7 +911,12 @@ test.describe('the view a user picked', () => {
       visible,
     });
     const layout = { showlegend: true };
-    const lines = [line('train'), line('train'), line('lr', 'legendonly')];
+    // 'constructor' is a name that every object already has
+    const lines = [
+      line('constructor'),
+      line('constructor'),
+      line('lr', 'legendonly'),
+    ];
     const send = () => post(request, lines, layout);
     const graph = page.locator(plotSelector);
     const legend = graph.locator('.legendtoggle');
