@@ -8,6 +8,7 @@
 
 """Unit tests for the optional Optuna experiment integration."""
 
+import json
 import os
 import sys
 import tempfile
@@ -779,6 +780,106 @@ class TestOptunaMultiObjective(unittest.TestCase):
         )
         figures["pareto"].update_layout.assert_called_once_with(
             title="Optuna Pareto Front"
+        )
+
+
+STORED = '{"env_id": "stored"}'
+
+
+def _log_trial(client, raise_exceptions, statuses, trial, **kwargs):
+    """Log ``trial`` through a real client whose requests get ``statuses``.
+
+    A 200 answers with the stored experiment, any other status with an error
+    page; the last status repeats. Returns the actions that were posted and the
+    warnings that were raised.
+    """
+    client.raise_exceptions = raise_exceptions
+    answers = list(statuses)
+    posted = []
+
+    def post(url, data=None, **_):
+        msg = json.loads(data)
+        posted.append(
+            (msg["action"], msg.get("status"), sorted(msg.get("metrics", {})))
+        )
+        status = answers.pop(0) if len(answers) > 1 else answers[0]
+        return Mock(
+            status_code=status,
+            reason="",
+            text=STORED if status == 200 else "<html>error</html>",
+        )
+
+    client._session = Mock(post=Mock(side_effect=post))
+    client._pid = os.getpid()
+    client.__dict__.pop("_handle_post", None)
+    callback = OptunaCallback(client, create_dashboard=False, **kwargs)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        callback(make_study([trial]), trial)
+    return posted, [str(w.message) for w in caught], callback._trial_envs
+
+
+WITH_STEPS = {"intermediate_values": {0: 0.5, 1: 0.4}}
+
+
+@pytest.mark.parametrize(
+    "statuses, trial",
+    [
+        ([200, 413, 200], WITH_STEPS),
+        ([413], WITH_STEPS),
+        ([409], {}),
+        ([200, 200, 200, 409, 200], WITH_STEPS),
+        ([200, 500, 200], WITH_STEPS),
+        ([200, 429, 200], WITH_STEPS),
+        ([200, 200, 404, 409], {}),
+        ([200, 413, 409], WITH_STEPS),
+        ([200, 413, 503], WITH_STEPS),
+        ([200, 403, 200], WITH_STEPS),
+    ],
+    ids=[
+        "413_on_a_step",
+        "413_on_the_params",
+        "409_on_the_params",
+        "409_on_the_objective",
+        "500_on_a_step",
+        "429_on_a_step",
+        "404_on_finish",
+        "409_when_closing_as_failed",
+        "503_when_closing_as_failed",
+        "403_on_a_step",
+    ],
+)
+def test_raise_exceptions_ends_a_trial_as_without_it(offline_client, statuses, trial):
+    """A ServerError is the server's reply, so the trial ends the same way."""
+    without = _log_trial(offline_client, False, statuses, make_trial(**trial))
+    with_raise = _log_trial(offline_client, True, statuses, make_trial(**trial))
+    assert with_raise == without
+
+
+def test_a_413_on_a_step_marks_the_trial_failed(offline_client):
+    posted, caught, envs = _log_trial(
+        offline_client, True, [200, 413, 200], make_trial(**WITH_STEPS)
+    )
+    assert posted[-1] == ("finish", "failed", [])
+    assert ("metrics", None, ["objective"]) not in posted
+    assert any("rejected the request (status 413)" in w for w in caught)
+    assert envs == []
+
+
+def test_a_409_keeps_the_new_study_name_advice(offline_client):
+    posted, caught, _ = _log_trial(offline_client, True, [409], make_trial())
+    assert posted == [("log", None, [])]
+    assert any("already finished there" in w and "study_name" in w for w in caught)
+
+
+def test_a_413_raises_as_a_rejected_write_with_raise_on_error(offline_client):
+    with pytest.raises(RuntimeError, match=r"rejected the request \(status 413\)"):
+        _log_trial(
+            offline_client,
+            True,
+            [200, 413, 200],
+            make_trial(**WITH_STEPS),
+            raise_on_error=True,
         )
 
 
