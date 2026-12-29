@@ -1742,6 +1742,10 @@ def test_env_post_with_sid_and_eid_does_not_recreate_env_deleted_mid_read(
     assert not cold.is_loaded
     assert "expt" not in handler.state
     assert spy_store.list_envs() == []
+    note = sub.last("notification")
+    assert note is not None
+    assert note["data"]["type"] == "error"
+    assert "deleted" in note["data"]["message"]
 
 
 def test_a_warmed_send_does_not_read_the_env_again(spy_store, env_path):

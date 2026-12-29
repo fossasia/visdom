@@ -1442,6 +1442,14 @@ class EnvHandler(BaseHandler):
             eid = escape_eid(msg_args["eid"])
             if eid not in self.state:
                 if deleted_during_warm and eid == sid_eid:
+                    sub = self.subs.get(msg_args["sid"])
+                    if sub is not None:
+                        notify(
+                            self,
+                            "Could not load environment: environment was deleted",
+                            type="error",
+                            target_subs=[sub],
+                        )
                     return
                 if self.readonly:
                     reject_readonly(self)
