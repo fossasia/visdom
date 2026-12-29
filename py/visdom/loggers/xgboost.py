@@ -384,7 +384,7 @@ class VisdomXGBLogger(TrainingCallback):
                 if win_name not in self._wins:
                     for trace_name, value in entries:
                         if win_name not in self._wins:
-                            self._wins[win_name] = self.viz.line(
+                            win_id = self.viz.line(
                                 X=[step],
                                 Y=[value],
                                 env=self.env,
@@ -396,6 +396,11 @@ class VisdomXGBLogger(TrainingCallback):
                                     "showlegend": True,
                                 },
                             )
+                            if win_id is False:
+                                raise RuntimeError(
+                                    f"Failed to create window for '{win_name}'"
+                                )
+                            self._wins[win_name] = win_id
                             self._traces[win_name] = {trace_name}
                         else:
                             self.viz.line(
