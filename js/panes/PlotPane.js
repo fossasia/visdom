@@ -227,6 +227,18 @@ const keepCameras = (fullLayout, newContent, isUserCamera) => {
   }
 };
 
+// Pairs the old and new items with the same key. A key can repeat, traces may
+// share a name or have none, so the first goes with the first and so on.
+const matchItems = (oldItems, newItems, keyOf) => {
+  const byKey = {};
+  (oldItems || []).forEach((item, i) =>
+    (byKey[keyOf(item, i)] ??= []).push(item)
+  );
+  return (newItems || [])
+    .map((item, i) => [byKey[keyOf(item, i)]?.shift(), item])
+    .filter(([oldItem, item]) => oldItem && oldItem !== item);
+};
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -245,6 +257,7 @@ var PlotPane = (props) => {
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
   const userCameras = useRef({});
+  const sentValues = useRef(new WeakMap());
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -433,18 +446,42 @@ var PlotPane = (props) => {
       });
     };
   }, []);
+  // Plotly writes what the user picks to the same objects the script sent, so
+  // remember the sent values to tell the two apart
+  const rememberSent = (items, key) => {
+    for (const item of items || []) {
+      const sent = sentValues.current;
+      if (!sent.has(item)) sent.set(item, item[key]);
+    }
+  };
+  const keepPicked = (pairs, key) => {
+    for (const [oldItem, item] of pairs) {
+      const picked = oldItem[key] !== sentValues.current.get(oldItem);
+      const value = picked ? oldItem[key] : sentValues.current.get(item);
+      if (item[key] !== value) item[key] = value;
+    }
+  };
+
   useEffect(() => {
+    // the legend, a menu or a slider can show and hide traces
+    const menus = ['updatemenus', 'sliders'];
+    rememberSent(content?.data, 'visible');
+    for (const menu of menus) rememberSent(content?.layout?.[menu], 'active');
+
     if (previousContent && content) {
-      // Retain trace visibility between old and new plots
-      let trace_visibility_by_name = {};
-      let trace_idx = null;
-      for (trace_idx in previousContent.data) {
-        let trace = previousContent.data[trace_idx];
-        trace_visibility_by_name[trace.name] = trace.visible;
-      }
-      for (trace_idx in content.data) {
-        let trace = content.data[trace_idx];
-        trace.visible = trace_visibility_by_name[trace.name];
+      keepPicked(
+        matchItems(previousContent.data, content.data, (trace) => trace.name),
+        'visible'
+      );
+      for (const menu of menus) {
+        keepPicked(
+          matchItems(
+            previousContent.layout?.[menu],
+            content.layout?.[menu],
+            (_, i) => i
+          ),
+          'active'
+        );
       }
 
       // Copy user modified zooms only when the axis type has not changed

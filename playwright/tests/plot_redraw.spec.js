@@ -848,6 +848,83 @@ test.describe('the view a user picked', () => {
       expect(await ranges()).toEqual(zoomed);
     }
   });
+
+  const shown = (graph) =>
+    graph.evaluate((el) => el._fullData.map((trace) => trace.visible));
+
+  test('stays when a figure with a menu is redrawn', async ({
+    page,
+    request,
+  }) => {
+    // the traces have no name, only the first one is shown at the start
+    const layers = [0, 1, 2];
+    const only = (layer) => layers.map((k) => k === layer);
+    const traces = layers.map((k) => ({
+      type: 'scatter',
+      x: [0, 1],
+      y: [k, k + 1],
+      visible: k === 0,
+    }));
+    const buttons = layers.map((k) => ({
+      label: 'layer ' + k,
+      method: 'update',
+      args: [{ visible: only(k) }],
+    }));
+    const send = () => post(request, traces, { updatemenus: [{ buttons }] });
+    const graph = page.locator(plotSelector);
+
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(only(0));
+
+    await graph.locator('.updatemenu-header').click();
+    await graph.locator('.updatemenu-dropdown-button').nth(2).click();
+    await expect.poll(() => shown(graph)).toEqual(only(2));
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(only(2));
+    await expect(graph.locator('.updatemenu-header')).toContainText('layer 2');
+  });
+
+  test('stays when a line is hidden or shown in the legend', async ({
+    page,
+    request,
+  }) => {
+    const line = (name, visible) => ({
+      type: 'scatter',
+      name,
+      x: [0, 1],
+      y: [0, 1],
+      visible,
+    });
+    const layout = { showlegend: true };
+    const lines = [line('train'), line('train'), line('lr', 'legendonly')];
+    const send = () => post(request, lines, layout);
+    const graph = page.locator(plotSelector);
+    const legend = graph.locator('.legendtoggle');
+
+    // a line that is new in the plot starts the way the script sent it
+    await post(request, lines.slice(0, 2), layout);
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual([true, true, 'legendonly']);
+
+    // only the clicked line is hidden, not the other one with its name
+    await legend.nth(1).click();
+    const hidden = [true, 'legendonly', 'legendonly'];
+    await expect.poll(() => shown(graph)).toEqual(hidden);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(hidden);
+
+    await page.waitForTimeout(600); // not a double click with the last one
+    await legend.nth(2).click();
+    const lrShown = [true, 'legendonly', true];
+    await expect.poll(() => shown(graph)).toEqual(lrShown);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual(lrShown);
+  });
 });
 
 test('confusion matrix labels stay on their cells when the categories are reordered', async ({
