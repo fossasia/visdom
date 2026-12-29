@@ -1455,7 +1455,7 @@ The following plot-specific `opts` are currently supported:
 #### vis.histogram
 This function draws a histogram of the specified data. It takes as input
 an `N` tensor `X` that specifies the data of which to construct the
-histogram.
+histogram. Masked entries in a NumPy masked array are not counted.
 
 The following plot-specific `opts` are currently supported:
 
