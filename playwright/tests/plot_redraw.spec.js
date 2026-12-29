@@ -464,6 +464,36 @@ test('a live rolling trace keeps its newest samples', async ({
   await expect.poll(xs).toEqual([3, 4, 5]);
 });
 
+test('a plot written with set_window_data is redrawn', async ({
+  page,
+  request,
+}) => {
+  const eid = 'window-data-' + Date.now();
+  const win = 'loss';
+  const trace = (x) => ({ type: 'scatter', name: 'loss', x, y: x });
+  const post = async (route, data) => {
+    const response = await request.post(route, { data: { eid, win, ...data } });
+    expect(response.ok()).toBeTruthy();
+    return response;
+  };
+  await post('/events', { opts: {}, layout: {}, data: [trace([0, 1, 2])] });
+  await page.goto('/env/' + eid);
+  const xs = () =>
+    page
+      .locator(plotSelector)
+      .evaluate(
+        (graph) => graph._fullLayout && graph.calcdata[0].map((p) => p.x)
+      );
+  await expect.poll(xs).toEqual([0, 1, 2]);
+
+  const pane = await (await post('/win_data')).json();
+  Object.assign(pane.content.data[0], { x: [5, 6], y: [5, 6] });
+  await post('/win_data', { data: JSON.stringify(pane) });
+  await expect.poll(xs).toEqual([5, 6]);
+  await post('/update', { append: true, data: [trace([7])] });
+  await expect.poll(xs).toEqual([5, 6, 7]);
+});
+
 test('zoomed date or category plot resets x-axis type and range on numeric update', async ({
   page,
   request,

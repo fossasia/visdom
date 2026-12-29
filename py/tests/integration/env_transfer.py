@@ -402,7 +402,10 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         self._set(panes)
         closed = [m["data"] for m in page.sent if m["command"] == "close"]
         self.assertEqual(closed, ["old"])
-        self.assertEqual(page.last("window")["content"], "after")
+        shown = page.last("window")
+        self.assertEqual(shown["content"], "after")
+        self.assertEqual(shown["version"], panes["kept"]["version"] + 1)
+        self.assertNotEqual(shown["contentID"], panes["kept"]["contentID"])
 
     def test_a_page_stays_in_step_when_a_written_plot_is_appended_to(self):
         """An append is sent as a patch, which only fits the pane it was made for."""

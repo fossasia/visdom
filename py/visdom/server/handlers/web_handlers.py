@@ -1655,21 +1655,25 @@ class DataHandler(BaseHandler):
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
 
-            closed = []
+            env = handler.state[eid]
+            written = data if win is None else {win: data}
+            closed = [key for key in env["jsons"] if win is None and key not in data]
+            for key, pane in written.items():
+                if key in env["jsons"]:
+                    # Pages redraw a pane they already show only if these change.
+                    pane["version"] = env["jsons"][key].get("version", 1) + 1
+                    pane["contentID"] = get_rand_id()
             if win is None:
-                closed = [key for key in handler.state[eid]["jsons"] if key not in data]
-                handler.state[eid]["jsons"] = data
-                written = list(data.values())
+                env["jsons"] = data
             else:
-                handler.state[eid]["jsons"][win] = data
-                written = [data]
+                env["jsons"][win] = data
 
             handler.mark_dirty(eid)
             # Open pages apply later updates to the panes they hold, so they
             # need the ones written here.
             for key in closed:
                 broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
-            for pane in written:
+            for pane in written.values():
                 broadcast(
                     handler, json.dumps(dict(pane, eid=eid), cls=NanSafeEncoder), eid
                 )
