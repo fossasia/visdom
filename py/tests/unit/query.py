@@ -182,6 +182,12 @@ class TestContains(unittest.TestCase):
         self.assertFalse(match('amp contains "true"', {"amp": "True"}))
         self.assertFalse(match('amp contains "false"', {"amp": "False"}))
 
+    def test_a_comparison_built_directly_needs_no_text(self):
+        """Python refuses to print an int this long, so only ``contains`` may try."""
+        big = 10**5000
+        self.assertTrue(Comparison("x", "=", big).matches({"x": big}))
+        self.assertTrue(Comparison("name", "contains", 7).matches({"name": "run-7"}))
+
     def test_other_values_are_still_searched_for_the_parsed_literal(self):
         """A stored number has no spelling, so ``1e-4`` still finds ``0.0001``."""
         self.assertTrue(match("lr contains 1e-4", {"lr": 0.0001}))

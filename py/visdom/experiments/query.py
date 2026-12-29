@@ -261,7 +261,7 @@ class Comparison(Node):
         self.key = key
         self.op = op
         self.value = value
-        self.text = str(value) if text is None else text
+        self.text = text
 
     def matches(self, record: dict) -> bool:
         actual = _lookup(record, self.key)
@@ -271,7 +271,7 @@ class Comparison(Node):
             # str(True) is "True", so an unquoted bool also finds a stored "True".
             if isinstance(self.value, bool) and str(self.value) in actual:
                 return True
-            return self.text in actual
+            return (str(self.value) if self.text is None else self.text) in actual
         return _compare(actual, self.op, self.value)
 
     def __repr__(self) -> str:
