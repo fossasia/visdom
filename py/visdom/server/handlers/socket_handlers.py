@@ -336,14 +336,8 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                         target_subs=[self],
                     )
                     return
-                prev_layouts = self.server_state.get_layouts()
+                await save_layouts_off_loop(self, layouts)
                 self.server_state.set_layouts(layouts)
-                try:
-                    await save_layouts_off_loop(self)
-                except Exception:
-                    if self.server_state.get_layouts() is layouts:
-                        self.server_state.set_layouts(prev_layouts)
-                    raise
                 self.broadcast_layouts()
 
         elif cmd == "forward_to_vis":

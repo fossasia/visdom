@@ -499,8 +499,8 @@ def test_save_layouts_drops_non_string_data(env, bad_data):
     assert "string" in note["message"]
 
 
-def test_save_layouts_rolls_back_on_storage_failure(env):
-    """A failed disk write restores the previous in-memory layouts."""
+def test_save_layouts_leaves_memory_unchanged_on_storage_failure(env):
+    """A failed disk write does not mutate or broadcast in-memory layouts."""
     sub = open_sub(env)
     sub.messages.clear()
     env.layouts = '[["before", {}]]'
@@ -516,17 +516,14 @@ def test_save_layouts_rolls_back_on_storage_failure(env):
 
 
 def test_save_layouts_failure_keeps_newer_write(env):
-    """Rolling back a failed save must not clobber a newer write."""
+    """A failing save must not clobber a newer write that succeeded."""
     first_sub = open_sub(env)
     second_sub = open_sub(env)
     second_sub.messages.clear()
     env.layouts = '[["initial", {}]]'
-    calls = []
 
     def fake_save_layouts(layouts):
-        calls.append(layouts)
         if layouts == '[["older", {}]]':
-            # Simulate a newer save overwriting server_state before failure returns.
             env.layouts = '[["newer", {}]]'
             raise OSError("disk full")
 
