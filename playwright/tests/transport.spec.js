@@ -225,6 +225,14 @@ test('does not send Poller messages before a valid SID is available', async ({
       if (req.method() === 'POST') {
         try {
           const body = req.postDataJSON();
+          if (body && body.message_type === 'query' && returnEmptySid) {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ success: true, messages: [] }),
+            });
+            return;
+          }
           if (body && body.message_type === 'send') {
             if (body.sid) {
               sendRequestsWithValidSid.push(body);
