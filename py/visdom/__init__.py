@@ -5075,14 +5075,16 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
-        X = np.asarray(X)
+        # np.ma.asarray, not np.asarray: masked vertex coordinates are
+        # missing, and np.asarray would serialize their hidden values.
+        X = np.ma.asarray(X)
         assert X.ndim == 2, "X must have 2 dimensions"
         assert X.shape[1] == 2 or X.shape[1] == 3, "X must have 2 or 3 columns"
         is3d = X.shape[1] == 3
 
         ispoly = Y is not None
         if ispoly:
-            Y = np.asarray(Y)
+            Y = np.ma.asarray(Y)
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
 

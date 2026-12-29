@@ -994,6 +994,18 @@ def test_mesh_3d_builds_scene_layout(capture_send):
     assert "scene" in sent["payload"]["layout"]
 
 
+def test_mesh_masked_coordinates_are_missing(capture_send):
+    """Regression: np.asarray() dropped the mask, so a masked vertex
+    coordinate was serialized as its hidden value."""
+    X = np.ma.masked_array(
+        [[0.0, 0.0, 0.0], [1.0, 100.0, 0.0], [0.0, 1.0, 0.0]],
+        mask=[[False, False, False], [False, True, False], [False, False, False]],
+    )
+    sent = capture_send(lambda v: v.mesh(X))
+    trace = sent["payload"]["data"][0]
+    assert trace["y"] == [0.0, None, 1.0]
+
+
 def test_mesh_3d_aspectmode_forwarded_to_scene(capture_send):
     """aspectmode opt reaches layout.scene for a 3D mesh."""
     X = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
