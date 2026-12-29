@@ -5748,7 +5748,7 @@ class Visdom(object):
         # np.ma.asarray, not np.asarray: a masked array's mask marks entries
         # as missing, and np.asarray would silently drop it, serializing the
         # hidden values as real data (and widening the color range).
-        X = np.ma.asarray(X)
+        X = np.ma.asarray(X) if np.ma.isMaskedArray(X) else np.asarray(X)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert X.ndim == 2, (
@@ -5759,8 +5759,11 @@ class Visdom(object):
         opts = {} if opts is None else opts.copy()
         explicit_bounds = "xmin" in opts or "xmax" in opts
         if stype == "surface" or explicit_bounds:
-            opts["xmin"] = float(opts["xmin"] if "xmin" in opts else np.nanmin(X))
-            opts["xmax"] = float(opts["xmax"] if "xmax" in opts else np.nanmax(X))
+            has_values = not np.ma.isMaskedArray(X) or X.count() > 0
+            if "xmin" in opts or has_values:
+                opts["xmin"] = float(opts["xmin"] if "xmin" in opts else np.nanmin(X))
+            if "xmax" in opts or has_values:
+                opts["xmax"] = float(opts["xmax"] if "xmax" in opts else np.nanmax(X))
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -5777,8 +5780,10 @@ class Visdom(object):
         ]
 
         if stype == "surface" or explicit_bounds:
-            data[0][lower_bound] = opts["xmin"]
-            data[0][upper_bound] = opts["xmax"]
+            if "xmin" in opts:
+                data[0][lower_bound] = opts["xmin"]
+            if "xmax" in opts:
+                data[0][upper_bound] = opts["xmax"]
 
         return self._send(
             {

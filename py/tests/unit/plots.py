@@ -16,6 +16,7 @@ test. Neither opens a socket or reaches a server.
 
 import math
 import unittest
+import warnings
 from unittest.mock import patch
 import numpy as np
 import pytest
@@ -1192,6 +1193,36 @@ def test_contour_masked_values_are_missing(capture_send):
     trace = sent["payload"]["data"][0]
     assert trace["z"] == [[1.0, None], [3.0, 4.0]]
     assert trace["zmax"] == 4.0
+
+
+def test_surf_and_contour_accept_numeric_object_arrays(capture_send):
+    X = np.array([[1, 2], [3, 4]], dtype=object)
+    v.surf(X=X)
+    trace = capture_send["data"][0]
+    assert trace["z"] == [[1, 2], [3, 4]]
+    assert trace["cmin"] == 1.0
+    assert trace["cmax"] == 4.0
+    v.contour(X=X)
+    trace = capture_send["data"][0]
+    assert trace["z"] == [[1, 2], [3, 4]]
+
+
+def test_surf_and_contour_all_masked_omit_inferred_bounds(capture_send):
+    X = np.ma.masked_all((2, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        v.surf(X=X)
+        trace = capture_send["data"][0]
+        assert "cmin" not in trace
+        assert "cmax" not in trace
+        assert "xmin" not in capture_send["opts"]
+        assert "xmax" not in capture_send["opts"]
+        v.contour(X=X, opts={"xmin": -1})
+        trace = capture_send["data"][0]
+        assert trace["zmin"] == -1.0
+        assert "zmax" not in trace
+        assert capture_send["opts"]["xmin"] == -1.0
+        assert "xmax" not in capture_send["opts"]
 
 
 def test_contour_layout_is_flat(capture_send):
