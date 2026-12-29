@@ -1605,6 +1605,59 @@ def test_implicit_x_multicategory_y_append(bad, stored_null, incoming_null):
         assert jsonpatch.apply_patch(before, ops) == pane
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("explicit_null", [False, True])
+def test_implicit_x_append_preserves_missing_y_positions(nested, explicit_null):
+    trace = {
+        "type": "scatter",
+        "y": [["A"], ["a"]] if nested else [10],
+        "x0": 10,
+        "dx": 2,
+    }
+    if explicit_null:
+        trace["x"] = None
+    pane = window(window_args(data=[trace]))
+    for values in ([[None], [None]], [["B"], ["b"]]) if nested else ([None], [30]):
+        before = copy.deepcopy(pane)
+        incoming = {"type": "scatter", "y": values}
+        if explicit_null:
+            incoming["x"] = None
+        pane, ops = UpdateHandler.update_packet(
+            pane, dict(append_args(), data=[incoming]), *CAPS
+        )
+        assert jsonpatch.apply_patch(before, ops) == pane
+    actual = pane["content"]["data"][0]
+    assert actual["y"] == (
+        [["A", None, "B"], ["a", None, "b"]] if nested else [10, None, 30]
+    )
+    assert actual["x0"] == 10 and actual["dx"] == 2
+
+
+@pytest.mark.parametrize(
+    "trace",
+    [
+        plot_data(x=[["A"], "b"], y=[10]),
+        plot_data(x=[["A"], ["a", "b"]], y=[10]),
+        plot_data(x=[["A", "B"], ["a", "b"]], y=[10]),
+        plot_data(x=[["A"], ["a"]], y=7),
+        {"type": "scatter3d", "x": [["A"], ["a"]], "y": [10]},
+    ],
+)
+def test_new_multicategory_trace_rejects_invalid_coordinates(trace):
+    with pytest.raises(HTTPError, match="multicategory"):
+        window(window_args(data=[trace]))
+    pane = window(window_args(data=[plot_data(x=[1], y=[1])]))
+    before = copy.deepcopy(pane)
+    args = dict(append_args(), data=[trace], name="new-category-trace")
+    with pytest.raises(HTTPError, match="multicategory"):
+        UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane == before
+    handler = FakeHandler()
+    with pytest.raises(HTTPError, match="multicategory"):
+        UpdateHandler.wrap_func(handler, dict(append_args(eid="invalid"), data=[trace]))
+    assert "invalid" not in handler.state
+
+
 def test_rolling_limit_trims_every_per_point_attribute():
     trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
     trace.update(
