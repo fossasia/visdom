@@ -712,9 +712,16 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
+        if name is not None and not delete and len(new_data) != 1:
+            raise tornado.web.HTTPError(
+                400, reason="a named trace update takes exactly one data entry"
+            )
+        # Resolve target traces before update_window() so any legend rename in
+        # opts does not hide the existing trace from this update's own lookup.
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the
         # deletion. Ask about the delete flag first. ``not new_data`` also covers
@@ -722,12 +729,6 @@ class UpdateHandler(BaseHandler):
         if not delete and name is None and not new_data:
             return p  # we only updated the opts or layout
         append = args.get("append")
-
-        if name is not None and not delete and len(new_data) != 1:
-            raise tornado.web.HTTPError(
-                400, reason="a named trace update takes exactly one data entry"
-            )
-        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
 
         # Delete a trace
         if delete:
