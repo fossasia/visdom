@@ -243,7 +243,7 @@ vis.bar(
 vis.histogram(X, win=None, env=None, opts=None)
 ```
 
-This function draws a histogram of the specified data. It takes as input an `N` tensor `X`.
+This function draws a histogram of the specified data. It takes as input an `N` tensor `X`. Masked entries in a NumPy masked array are not counted.
 
 ```python
 import numpy as np
