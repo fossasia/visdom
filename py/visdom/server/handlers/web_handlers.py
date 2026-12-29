@@ -1437,7 +1437,10 @@ class EnvHandler(BaseHandler):
                     400, reason="eid must be a non-empty string"
                 )
         if "sid" in msg_args:
-            if sid in self.subs:
+            # A queue overflow can unregister this viewer while warm_env runs.
+            # Keep the original socket, which ignores writes once closed.
+            socket = self.subs.get(sid)
+            if socket is not None:
                 eid = escape_eid(args)
                 try:
                     with hold_envs(self, [eid]):
@@ -1445,7 +1448,7 @@ class EnvHandler(BaseHandler):
                     load_env(
                         self.state,
                         eid,
-                        self.subs[sid],
+                        socket,
                         self.storage,
                         undo_count,
                         warmed=True,
@@ -1455,7 +1458,7 @@ class EnvHandler(BaseHandler):
                         self,
                         "Could not load environment: invalid environment JSON format",
                         type="error",
-                        target_subs=[self.subs[sid]],
+                        target_subs=[socket],
                     )
                     return
         if "eid" in msg_args:
@@ -1516,7 +1519,8 @@ class CompareHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="invalid required field: 'sid'")
 
         show_all = body.get("show_all", False)
-        if sid and sid in self.subs:
+        socket = self.subs.get(sid) if sid else None
+        if socket is not None:
             eids = [escape_eid(eid) for eid in args.split("+")]
             try:
                 # comparison reads every named env in full, and reads it from
@@ -1528,7 +1532,7 @@ class CompareHandler(BaseHandler):
                     compare_envs(
                         self.state,
                         eids,
-                        self.subs[sid],
+                        socket,
                         self.storage,
                         show_all=show_all,
                         warmed=True,
@@ -1538,7 +1542,7 @@ class CompareHandler(BaseHandler):
                     self,
                     "Could not compare environments: invalid environment JSON format",
                     type="error",
-                    target_subs=[self.subs[sid]],
+                    target_subs=[socket],
                 )
                 return
 
