@@ -285,20 +285,40 @@ def test_load_layouts_reads_a_file_with_unescaped_names(
 def test_load_layouts_invalid_utf8_is_ignored(store, env_path, caplog, monkeypatch):
     """Undecodable layout bytes must not stop the server from starting."""
 
-    def utf8_open(path, mode="r"):
-        return open(path, mode, encoding="utf-8")
+    def utf8_open(path, mode="r", encoding=None):
+        return open(path, mode, encoding=encoding or "utf-8")
 
     monkeypatch.setattr(json_store_module, "open", utf8_open, raising=False)
     os.mkdir(os.path.join(env_path, "view"))
     layout_path = os.path.join(env_path, "view", "layouts.json")
     with open(layout_path, "wb") as fn:
-        fn.write(b"\xff\xfe not utf-8")
+        fn.write(b"\x81\x8d not utf-8")
     with caplog.at_level("WARNING", logger="visdom"):
         assert store.load_layouts() == ""
     assert "Could not decode saved layouts" in caplog.text
     assert not os.path.exists(layout_path)
     with open(layout_path + ".corrupt", "rb") as fn:
-        assert fn.read() == b"\xff\xfe not utf-8"
+        assert fn.read() == b"\x81\x8d not utf-8"
+
+
+def test_load_layouts_reads_cp1252_data_under_utf8_default(
+    store, env_path, caplog, monkeypatch
+):
+    """Valid data saved in another encoding is read, not marked corrupt."""
+
+    def utf8_open(path, mode="r", encoding=None):
+        return open(path, mode, encoding=encoding or "utf-8")
+
+    monkeypatch.setattr(json_store_module, "open", utf8_open, raising=False)
+    os.mkdir(os.path.join(env_path, "view"))
+    layout_path = os.path.join(env_path, "view", "layouts.json")
+    blob = json.dumps({"caf\u00e9": {"view A": {}}}, ensure_ascii=False)
+    with open(layout_path, "wb") as fn:
+        fn.write(blob.encode("cp1252"))
+    with caplog.at_level("WARNING", logger="visdom"):
+        assert store.load_layouts() == blob
+    assert os.path.exists(layout_path)
+    assert not os.path.exists(layout_path + ".corrupt")
 
 
 def test_load_layouts_directory_is_ignored(store, env_path, caplog):
@@ -313,22 +333,22 @@ def test_load_layouts_directory_is_ignored(store, env_path, caplog):
 def test_load_layouts_keeps_every_corrupt_file(store, env_path, caplog, monkeypatch):
     """A second bad file must not overwrite the first corruption backup."""
 
-    def utf8_open(path, mode="r"):
-        return open(path, mode, encoding="utf-8")
+    def utf8_open(path, mode="r", encoding=None):
+        return open(path, mode, encoding=encoding or "utf-8")
 
     monkeypatch.setattr(json_store_module, "open", utf8_open, raising=False)
     os.mkdir(os.path.join(env_path, "view"))
     layout_path = os.path.join(env_path, "view", "layouts.json")
     with open(layout_path, "wb") as fn:
-        fn.write(b"\xff first")
+        fn.write(b"\x81 first")
     assert store.load_layouts() == ""
     with open(layout_path, "wb") as fn:
-        fn.write(b"\xff second")
+        fn.write(b"\x81 second")
     assert store.load_layouts() == ""
     with open(layout_path + ".corrupt", "rb") as fn:
-        assert fn.read() == b"\xff first"
+        assert fn.read() == b"\x81 first"
     with open(layout_path + ".corrupt.1", "rb") as fn:
-        assert fn.read() == b"\xff second"
+        assert fn.read() == b"\x81 second"
 
 
 def test_load_layouts_missing_is_silent(store, caplog):

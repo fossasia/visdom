@@ -11,6 +11,7 @@ import copy
 import errno
 import hashlib
 import json
+import locale
 import logging
 import os
 import re
@@ -688,10 +689,12 @@ class JSONStore(DataStore):
         """Read the saved-views layout string; return ``""`` if none is stored.
 
         A path that is not a regular file (missing, a directory, or a special
-        file such as a FIFO) means there are no saved views to read. Bytes that
-        cannot be decoded are moved aside to a free ``layouts.json.corrupt*``
-        name first, so the next save cannot overwrite the views they hold; if
-        that move fails, the error is raised rather than hiding the file.
+        file such as a FIFO), or one the process cannot read, means there are no
+        saved views to load. A file the default encoding cannot decode is
+        retried with UTF-8 and cp1252 before it is treated as corrupt and moved
+        aside to a free ``layouts.json.corrupt*`` name, so the next save cannot
+        overwrite the views it holds; if that move fails, the error is raised
+        rather than hiding the file.
         """
         if self.env_path is None:
             return ""
@@ -705,13 +708,27 @@ class JSONStore(DataStore):
         try:
             with open(layout_path, "r") as fn:
                 return fn.read()
-        except UnicodeDecodeError as e:
-            aside = self._free_corrupt_path(layout_path)
-            logging.warning(
-                f"Could not decode saved layouts in {layout_path}; moving it to {aside}: {e}"
-            )
-            os.replace(layout_path, aside)
+        except UnicodeDecodeError:
+            return self._read_with_other_encodings(layout_path)
+        except OSError as e:
+            logging.warning(f"Could not read saved layouts from {layout_path}: {e}")
             return ""
+
+    def _read_with_other_encodings(self, layout_path):
+        """Decode a layouts file the default encoding refused, or move it aside."""
+        for encoding in ("utf-8", locale.getpreferredencoding(False), "cp1252"):
+            try:
+                with open(layout_path, "r", encoding=encoding) as fn:
+                    return fn.read()
+            except (UnicodeDecodeError, LookupError):
+                continue
+
+        aside = self._free_corrupt_path(layout_path)
+        logging.warning(
+            f"Could not decode saved layouts in {layout_path}; moving it to {aside}"
+        )
+        os.replace(layout_path, aside)
+        return ""
 
     def _undo_paths(self, eid):
         """Return ``(undo_dir, plain_path, hashed_path)`` for ``eid``'s undo file.
