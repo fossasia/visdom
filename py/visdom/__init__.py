@@ -1680,7 +1680,7 @@ def _embed_size(value):
             )
         )
     if not isinstance(value, numbers.Real):
-        if isinstance(value, numbers.Number):
+        if isinstance(value, (numbers.Number, Decimal)):
             raise ValueError(
                 "iframe dimensions must be a real number or a CSS length, got {0!r}".format(
                     value
@@ -1692,16 +1692,26 @@ def _embed_size(value):
                 "iframe dimensions must be a CSS length, got {0!r}".format(value)
             )
         return text
-    if not _is_finite_real(value):
+    if isinstance(value, numbers.Integral):
+        if value <= 0:
+            raise ValueError(
+                "iframe dimensions must be positive, got {0!r}".format(value)
+            )
+        return "{0}px".format(int(value))
+    try:
+        numeric = float(value)
+    except OverflowError:
+        raise ValueError(
+            "iframe dimensions must be finite, got {0!r}".format(value)
+        ) from None
+    if not math.isfinite(numeric):
         # nan and inf are Numbers that survive the comparison below -- nan
         # fails every comparison, inf passes -- and would format into a
         # 'nanpx' / 'infpx' length the browser drops on the floor.
         raise ValueError("iframe dimensions must be finite, got {0!r}".format(value))
-    if value <= 0:
+    if numeric <= 0:
         raise ValueError("iframe dimensions must be positive, got {0!r}".format(value))
-    if isinstance(value, numbers.Integral):
-        return "{0}px".format(int(value))
-    return "{0}px".format(value)
+    return "{0}px".format(numeric)
 
 
 class _NotebookEmbed:
