@@ -186,6 +186,47 @@ class TestTrackedVisdomAutoLogging(unittest.TestCase):
 
         self.assertEqual(self._plot_update_events(run), [])
 
+    def test_failed_send_with_an_explicit_win_is_not_logged(self):
+        run = RunTracker("exp", out_dir=self.out_dir)
+        tvis = run.track(self.vis)
+
+        with patch.object(self.vis, "_send", side_effect=lambda msg, **kw: False):
+            tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss", update="append")
+        run.finish()
+
+        self.assertEqual(self._plot_update_events(run), [])
+
+    def _refuse(self, msg, **kw):
+        self.vis._last_response_status = 403
+        return '{"success": false, "error": "The server is read-only"}'
+
+    def test_refused_write_is_not_logged(self):
+        """A refused write returns the error body, which must not be read as
+        a window id."""
+        run = RunTracker("exp", out_dir=self.out_dir)
+        tvis = run.track(self.vis)
+
+        with patch.object(self.vis, "_send", side_effect=self._refuse):
+            tvis.line(X=np.array([0]), Y=np.array([1.0]))
+            tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss", update="append")
+        run.finish()
+
+        self.assertEqual(self._plot_update_events(run), [])
+
+    def test_a_refusal_does_not_carry_over_to_the_next_call(self):
+        run = RunTracker("exp", out_dir=self.out_dir)
+        tvis = run.track(self.vis)
+
+        with patch.object(self.vis, "_send", side_effect=self._refuse):
+            tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss")
+        with patch.object(self.vis, "_send", side_effect=lambda msg, **kw: "loss"):
+            tvis.line(X=np.array([1]), Y=np.array([2.0]), win="loss", update="append")
+        run.finish()
+
+        self.assertEqual(
+            [e["data"]["win"] for e in self._plot_update_events(run)], ["loss"]
+        )
+
     def test_graph_methods_set_matches_actual_visdom_methods(self):
         """Every name in GRAPH_METHODS must exist as a callable Visdom
         method -- guards against the whitelist drifting from the real API
