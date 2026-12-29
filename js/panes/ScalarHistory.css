@@ -1,0 +1,34 @@
+/**
+ * SPDX-License-Identifier: Apache-2.0
+ * https://www.apache.org/licenses/LICENSE-2.0
+ */
+
+.scalar-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+
+.scalar-history-row h2 {
+  font-size: 18px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.scalar-history-chart {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  place-items: center;
+  height: min(48vh, 420px);
+}
+
+.scalar-history-row button:focus-visible,
+.scalar-history-chart button:focus-visible {
+  box-shadow:
+    0 0 0 2px white,
+    0 0 0 4px var(--vis-accent);
+}
