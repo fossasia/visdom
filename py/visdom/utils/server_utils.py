@@ -14,6 +14,7 @@ At the moment, this just inherited all of the floating functions
 in the previous server.py class.
 """
 
+import asyncio
 import contextlib
 import functools
 import hashlib
@@ -25,6 +26,7 @@ import os
 import errno
 import secrets
 import time
+import weakref
 from collections import OrderedDict
 
 import tornado.escape
@@ -41,6 +43,7 @@ from visdom.server.defaults import (
     DEFAULT_PORT,
 )
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
     warn_once,
     copy_json_data,
     get_rand_id,
@@ -292,15 +295,9 @@ class LazyEnvData(Mapping):
             return
         self.last_access = time.monotonic()
 
-        try:
-            raw = dict(env_data)
-            raw["jsons"] = env_data["jsons"]
-            raw["reload"] = env_data["reload"]
-        except (KeyError, TypeError) as e:
-            raise ValueError(
-                "Failed loading environment json: {} - {}".format(self._eid, repr(e))
-            )
-        self._raw_dict = raw
+        if not env_is_valid(env_data):
+            raise ValueError("Failed loading environment json: {}".format(self._eid))
+        self._raw_dict = dict(env_data)
 
     def __getitem__(self, key):
         self.lazy_load_data()
@@ -343,6 +340,33 @@ def snapshot_env(env):
     if isinstance(env, LazyEnvData) and not env.is_loaded:
         return None
     return copy_json_data(dict(env))
+
+
+# One lock per environment for the metadata writes, keyed by the state mapping
+# the environment lives in (each workspace has its own) and the env id. Held
+# weakly, so an environment nobody is writing to costs no entry here.
+_METADATA_WRITE_LOCKS = weakref.WeakValueDictionary()
+
+
+def metadata_write_lock(handler, eid):
+    """The lock serialising ``eid``'s metadata writes, from fold to saved file.
+
+    Without it, a second request can fold its change into the record while the
+    first one's save is still off the loop. If the first save then fails there
+    is no rollback that is right for both: restoring the first request's
+    snapshot would erase the second request's answered change, and declining to
+    restore would leave the first request's failed rule live, or its spent
+    firing unrecoverable. Holding the lock across the save means the second
+    request folds only once the first has either committed or been rolled back.
+    The storage worker already writes one environment at a time, so the wait
+    costs a request no more disk time than it was going to spend anyway.
+    """
+    key = (id(handler.state), eid)
+    lock = _METADATA_WRITE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _METADATA_WRITE_LOCKS[key] = lock
+    return lock
 
 
 def snapshot_envs(state, eids):
@@ -755,6 +779,23 @@ def fire_and_forget_save_all(handler):
 # ------- Environment management helpers ----- #
 
 
+def env_is_valid(env):
+    """Whether ``env`` has the shape every reader of an environment assumes.
+
+    That is ``{"jsons": {win_id: pane, ...}, "reload": {...}}``: ``jsons`` maps
+    window ids to pane objects and ``reload`` is an object. Anything else
+    decodes fine but fails later, on every open and compare of the env.
+    """
+    if not isinstance(env, Mapping):
+        return False
+    jsons = env.get("jsons")
+    return (
+        isinstance(jsons, Mapping)
+        and all(isinstance(pane, Mapping) for pane in jsons.values())
+        and isinstance(env.get("reload"), Mapping)
+    )
+
+
 def escape_eid(eid):
     """Replace forward slashes and other problematic characters
     with underscores and backslashes with hyphen, to avoid recognizing them as
@@ -1011,8 +1052,34 @@ def scene_update_is_noop(content, scene):
     )
 
 
+def _merge_layout_options(layout, updates):
+    """Ignore None-only dicts; an explicit empty dict resets that layout object."""
+    for name, value in updates.items():
+        if value is None:
+            continue
+        if isinstance(value, dict) and value:
+            nested_layout = layout.get(name)
+            if not isinstance(nested_layout, dict):
+                nested_layout = {}
+            if (
+                name.rstrip("0123456789") in _SCENE_AXES
+                and value.get("dtick") is not None
+            ):
+                # Stored custom ticks or tick mode would override the new step.
+                for setting in ("tickvals", "ticktext", "tickmode", "nticks"):
+                    nested_layout.pop(setting, None)
+            _merge_layout_options(nested_layout, value)
+            if nested_layout:
+                layout[name] = nested_layout
+        else:
+            layout[name] = value
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
+
+    Options-only updates merge nested layout fields. Content updates replace
+    top-level layout values and use the existing 3D scene merge.
 
     Does not touch ``p["version"]``. That counter sequences the incremental
     ``window_update`` broadcast, and only some updates reach this helper --
@@ -1024,10 +1091,19 @@ def update_window(p, args):
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
     layout_update = args.get("layout", {})
     if has_layout:
+        options_only = (
+            not args.get("data") and not args.get("delete") and args.get("name") is None
+        )
         for layout_name, layout_val in layout_update.items():
             if layout_val is None:
                 continue
-            if layout_name == "scene":
+            if options_only:
+                if layout_name == "scene" and (
+                    not isinstance(layout_val, dict) or _scene_of(content) is None
+                ):
+                    continue
+                _merge_layout_options(content["layout"], {layout_name: layout_val})
+            elif layout_name == "scene":
                 _merge_scene(content, layout_val)
             else:
                 content["layout"][layout_name] = layout_val
@@ -1092,14 +1168,36 @@ def create_args_for_append(args):
     which must not change an existing window (``UpdateHandler`` drops them
     from ``opts`` when the window is there). ``opts`` wins over them, as on
     the call that creates a window.
+
+    A heatmap append likewise sends a null ``colorscale`` when the caller named
+    no colormap, so that an existing plot keeps its own. A new window has none
+    to keep, so it gets the default one.
     """
     layout = args.get("layout")
     if not layout:
         layout = args.get("layout_create")
     created = dict(args, layout=layout if isinstance(layout, dict) else {})
+    if isinstance(args.get("data"), list):
+        created["data"] = [with_default_colorscale(t) for t in args["data"]]
     if isinstance(args.get("opts_create"), dict):
         created["opts"] = dict(args["opts_create"], **(args.get("opts") or {}))
     return created
+
+
+def with_default_colorscale(trace):
+    """Fill in the null ``colorscale`` of a heatmap trace.
+
+    A trace without the key is left alone: that is a client that never set one,
+    not one that deferred to the existing plot.
+    """
+    if (
+        isinstance(trace, dict)
+        and trace.get("type") == "heatmap"
+        and "colorscale" in trace
+        and trace["colorscale"] is None
+    ):
+        return dict(trace, colorscale=DEFAULT_HEATMAP_COLORMAP)
+    return trace
 
 
 def window(args):
@@ -1210,6 +1308,10 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 state[eid] = env
                 envs[eid] = env
 
+    for eid, env in envs.items():
+        if not env_is_valid(env):
+            raise ValueError("environment {!r} is not a valid environment".format(eid))
+
     valid_eids = [eid for eid in eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
@@ -1319,9 +1421,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     # Every base trace was validated above, so the rename
                     # cannot stop half way and leave the pane part renamed.
                     for dataIdx, data in enumerate(destWidJson["content"]["data"]):
-                        destWidJson["content"]["data"][dataIdx][
-                            "name"
-                        ] = "{}_{}".format(eidNums[eid], data["name"])
+                        destWidJson["content"]["data"][dataIdx]["name"] = (
+                            "{}_{}".format(eidNums[eid], data["name"])
+                        )
                 else:
                     # has_compare will be set to True only if the window title is
                     # shared by at least 2 envs.
@@ -1466,7 +1568,7 @@ def broadcast_tags(handler, eid, tags, target_subs=None):
         {"command": "tags_update", "data": {"eid": eid, "tags": tags}},
         cls=NanSafeEncoder,
     )
-    for sub in target_subs:
+    for sub in list(target_subs):
         sub.write_message(message)
 
 
@@ -1479,7 +1581,7 @@ def send_to_sources(handler, msg):
     unattended server from paying that encode for nobody -- the loop it replaces
     did not run when there were no sources.
     """
-    target_sources = handler.sources.values()
+    target_sources = list(handler.sources.values())
     if not target_sources:
         return
     message = json.dumps(msg, cls=NanSafeEncoder)
@@ -1505,6 +1607,10 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
         if loaded:
             env = loaded
             state[eid] = env
+
+    # ``{}`` is an env with nothing to load, not a malformed one.
+    if not env_is_valid(env) and env != {}:
+        raise ValueError("environment {!r} is not a valid environment".format(eid))
 
     if "reload" in env:
         socket.write_message(
@@ -1538,16 +1644,17 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
 
 def broadcast(self, msg, eid):
+    # A polling socket can close and unregister itself inside write_message.
+    # Snapshot recipients before the first write, as broadcast_envs does.
     sent = 0
-    for s in self.subs:
-        if isinstance(self.subs[s].eid, (list, dict, set)):
-            if eid in self.subs[s].eid:
-                self.subs[s].write_message(msg)
-                sent += 1
-        else:
-            if self.subs[s].eid == eid:
-                self.subs[s].write_message(msg)
-                sent += 1
+    for sub in list(self.subs.values()):
+        if isinstance(sub.eid, (list, dict, set)):
+            if eid not in sub.eid:
+                continue
+        elif sub.eid != eid:
+            continue
+        sub.write_message(msg)
+        sent += 1
     if sent:
         record_workspace_broadcast(self, sent, msg)
 
@@ -1733,16 +1840,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
     msg = json.dumps({"command": "notification", "data": payload}, cls=NanSafeEncoder)
 
-    if target_subs is not None:
-        for sub in target_subs:
-            sub.write_message(msg)
-        return
-
-    if eid is not None:
-        broadcast(handler, msg, eid)
-        return
-
-    for sub in handler.subs.values():
+    if target_subs is None:
+        if eid is not None:
+            broadcast(handler, msg, eid)
+            return
+        target_subs = handler.subs.values()
+    for sub in list(target_subs):
         sub.write_message(msg)
 
 

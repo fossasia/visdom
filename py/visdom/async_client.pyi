@@ -377,7 +377,7 @@ class AsyncVisdom:
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
     async def update_image_slider(
-        self, win: Text, index: Union[int, float], env: _OptStr = ...
+        self, win: Text, index: Union[int, float, Tensor], env: _OptStr = ...
     ) -> _SendReturn: ...
     async def images(
         self,
@@ -401,6 +401,15 @@ class AsyncVisdom:
         tensor: Tensor = ...,
         dim: Text = ...,
         videofile: _OptPath = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
+    async def gif(
+        self,
+        tensor: Optional[Tensor] = ...,
+        dim: Text = ...,
+        giffile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,

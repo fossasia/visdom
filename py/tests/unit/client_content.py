@@ -754,6 +754,32 @@ def test_learning_curve_promotes_scalars_to_one_point(capture_send):
     assert sent["payload"]["data"][0]["x"] == [3]
 
 
+def test_learning_curve_masked_value_is_sent_as_a_gap(capture_send):
+    loss = np.ma.array([1.0, 999.0, 0.5], mask=[False, True, False])
+    sent = capture_send(
+        lambda v: v.learning_curve({"train": loss, "val": [1.5, 1.2, 1.0]})
+    )
+    train, val = sent["payload"]["data"]
+    assert train["y"] == [1.0, None, 0.5]
+    assert val["y"] == [1.5, 1.2, 1.0]
+
+
+def test_learning_curve_masked_step_is_sent_as_a_gap(capture_send):
+    step = np.ma.array([1, 999, 3], mask=[False, True, False])
+    sent = capture_send(lambda v: v.learning_curve({"loss": [1.0, 0.8, 0.5]}, step))
+    assert sent["payload"]["data"][0]["x"] == [1, None, 3]
+
+
+def test_learning_curve_append_keeps_a_masked_value_hidden(capture_send):
+    loss = np.ma.array([1.0, 999.0], mask=[False, True])
+    sent = capture_send(
+        lambda v: v.learning_curve({"loss": loss}, [1, 2], win="w", update="append")
+    )
+    assert sent["endpoint"] == "update"
+    assert sent["payload"]["append"] is True
+    assert sent["payload"]["data"][0]["y"] == [1.0, None]
+
+
 def test_learning_curve_legend_defaults_to_the_metric_names(capture_send):
     sent = capture_send(lambda v: v.learning_curve({"a": [1], "b": [2]}))
     assert [t["name"] for t in sent["payload"]["data"]] == ["a", "b"]
@@ -1054,6 +1080,75 @@ def test_update_window_opts_accepts_date_bounds(capture_send):
 def test_update_window_opts_routes_env(capture_send):
     sent = capture_send(lambda v: v.update_window_opts("w1", {}, env="e1"))
     assert sent["payload"]["eid"] == "e1"
+
+
+@pytest.mark.parametrize(
+    "opts,expected",
+    [
+        ({}, {}),
+        ({"legend": None}, {}),
+        ({"tight_layout": None}, {}),
+        ({"legend": None, "showlegend": False}, {"showlegend": False}),
+        ({"tight_layout": None, "marginleft": 5}, {"margin": {"l": 5}}),
+        ({"title": "Loss"}, {"title": {"text": "Loss"}}),
+        (
+            {"xlabel": "epoch"},
+            {
+                "xaxis": {"title": {"text": "epoch"}},
+                "scene": {"xaxis": {"title": {"text": "epoch"}}},
+            },
+        ),
+        ({"marginleft": 5}, {"margin": {"l": 5}}),
+        ({"showlegend": False}, {"showlegend": False}),
+        ({"legend": ["train", "val"]}, {"showlegend": True}),
+        (
+            {"tight_layout": True, "marginleft": 5},
+            {
+                "margin": {"l": 5, "r": 0, "t": 30, "b": 0},
+                "xaxis": {"automargin": True},
+                "yaxis": {"automargin": True},
+            },
+        ),
+        (
+            {"tight_layout": False},
+            {
+                "margin": {"l": 60, "r": 60, "t": 60, "b": 60},
+                "xaxis": {"automargin": False},
+                "yaxis": {"automargin": False},
+            },
+        ),
+        (
+            {"tight_layout": False, "xlabel": "epoch"},
+            {
+                "margin": {"l": 60, "r": 60, "t": 60, "b": 60},
+                "xaxis": {"title": {"text": "epoch"}, "automargin": False},
+                "yaxis": {"automargin": False},
+                "scene": {"xaxis": {"title": {"text": "epoch"}}},
+            },
+        ),
+        ({"layoutopts": {"plotly": {"xaxis": {}}}}, {"xaxis": {}}),
+        ({"layoutopts": {"plotly": {"xaxis": {"range": None}}}}, {}),
+        ({"xtickmin": 3}, {}),
+        (
+            {"layoutopts": {"plotly": {"showlegend": True, "margin": {"r": 7}}}},
+            {"showlegend": True, "margin": {"r": 7}},
+        ),
+    ],
+)
+def test_update_window_opts_only_sends_requested_layout(capture_send, opts, expected):
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"] == expected
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{}, {"automargin": True}, {"automargin": "left+right"}],
+)
+def test_tight_layout_keeps_explicit_plotly_axis_settings(capture_send, override):
+    opts = {"tight_layout": False, "layoutopts": {"plotly": {"xaxis": override}}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"]["xaxis"] == override
+    assert sent["payload"]["layout"]["yaxis"] == {"automargin": False}
 
 
 # ------------------------------------------------------------ embeddings ----
