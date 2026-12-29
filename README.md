@@ -1332,6 +1332,7 @@ The following `opts` are supported:
 #### vis.calibration_curve
 This function draws a calibration curve (reliability diagram) for binary
 classification from labels `y_true` and predicted probabilities `y_prob`.
+Masked entries in either NumPy input raise `ValueError`.
 
 `y_true` and `y_prob` are 1-D, or `(n, 1)` columns, and the labels are
 numbers or strings. The probabilities are grouped into `n_bins` bins (default

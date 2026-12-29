@@ -1212,6 +1212,27 @@ def test_calibration_curve_input_errors(offline_client, kwargs, message):
         offline_client.calibration_curve(**kwargs)
 
 
+@pytest.mark.parametrize("strategy", ["uniform", "quantile"])
+@pytest.mark.parametrize("field", ["y_true", "y_prob"])
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_calibration_curve_rejects_masked_values(
+    offline_client, strategy, field, shape
+):
+    inputs = {"y_true": [0, 1, 1], "y_prob": [0.1, 0.9, 0.0]}
+    inputs[field] = np.ma.array(inputs[field], mask=[False, False, True]).reshape(shape)
+    with pytest.raises(ValueError, match=field + ".*masked"):
+        offline_client.calibration_curve(**inputs, n_bins=2, strategy=strategy)
+    offline_client._handle_post.assert_not_called()
+
+
+def test_calibration_curve_accepts_arrays_without_masked_values(capture_send):
+    labels = np.ma.array([0, 1], mask=False)
+    probs = np.ma.array([0.1, 0.9], mask=False)
+    sent = capture_send(lambda v: v.calibration_curve(labels, probs, n_bins=2))
+    assert sent["payload"]["data"][0]["text"] == ["n=1", "n=1"]
+    assert sent["payload"]["opts"]["title"] == "Calibration Curve (ECE=0.1000)"
+
+
 def test_calibration_curve_sends_curve_and_diagonal(capture_send):
     """The model trace carries per-bin counts, the diagonal is dashed."""
     sent = capture_send(
