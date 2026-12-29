@@ -117,11 +117,13 @@ test('preserves literal NaN and Infinity text and window IDs', async ({
 
 test('ignores malformed WebSocket JSON frames without throwing', async ({
   page,
+  request,
 }, testInfo) => {
   test.skip(
     testInfo.config.metadata.transport !== 'websocket',
     'WebSocket transport only'
   );
+  const eid = `transport-bad-ws-${Date.now()}`;
   const pageErrors = [];
   const consoleErrors = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
@@ -138,14 +140,112 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
     }, 500);
   });
 
-  await page.goto('/');
-  await expect(page.getByText('online').first()).toBeVisible();
-  await expect
-    .poll(() =>
-      consoleErrors.some((text) =>
-        text.includes('Failed to parse WebSocket message:')
+  try {
+    const setup = await request.post('/events', {
+      data: {
+        eid,
+        win: 'before-bad-frame',
+        opts: { title: 'Before malformed' },
+        data: [{ type: 'text', content: 'initial' }],
+      },
+    });
+    expect(setup.ok()).toBe(true);
+
+    await page.goto(`/env/${eid}`);
+    await expect(page.getByText('online').first()).toBeVisible();
+    await expect
+      .poll(() =>
+        consoleErrors.some((text) =>
+          text.includes('Failed to parse WebSocket message:')
+        )
       )
-    )
-    .toBe(true);
-  expect(pageErrors).toHaveLength(0);
+      .toBe(true);
+
+    // Valid messages arriving after malformed frames must still be processed.
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'after-bad-frame',
+        opts: { title: 'After malformed' },
+        data: [{ type: 'text', content: 'still alive' }],
+      },
+    });
+    expect(res.ok()).toBe(true);
+    await expect(
+      page.locator('.layout .window', { hasText: 'After malformed' })
+    ).toHaveCount(1);
+    await expect(
+      page.locator('.layout .window', { hasText: 'After malformed' }).locator('.content')
+    ).toHaveText('still alive');
+    expect(pageErrors).toHaveLength(0);
+  } finally {
+    await request.post('/delete_env', { data: { eid } });
+  }
+});
+
+test('does not send Poller messages before a valid SID is available', async ({
+  page,
+  request,
+}, testInfo) => {
+  test.skip(
+    testInfo.config.metadata.transport !== 'polling',
+    'Polling transport only'
+  );
+  const eid = `transport-poller-sid-${Date.now()}`;
+  const sendRequestsBeforeSid = [];
+  let sidReleased = false;
+  let releaseSid;
+  const heldSid = new Promise((resolve) => {
+    releaseSid = resolve;
+  });
+  let markSidRequested;
+  const sidRequested = new Promise((resolve) => {
+    markSidRequested = resolve;
+  });
+
+  const created = await request.post('/events', {
+    data: {
+      eid,
+      win: 'w',
+      opts: { title: 'SID gate' },
+      data: [{ type: 'text', content: 'ready' }],
+    },
+  });
+  expect(created.ok()).toBe(true);
+
+  try {
+    await page.route('**/socket_wrap', async (route) => {
+      const req = route.request();
+      if (req.method() === 'GET') {
+        markSidRequested();
+        await heldSid;
+      } else if (req.method() === 'POST' && !sidReleased) {
+        try {
+          if (req.postDataJSON().message_type === 'send') {
+            sendRequestsBeforeSid.push(req.postDataJSON());
+          }
+        } catch (_err) {
+          // ignore non-JSON test payloads
+        }
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${eid}`);
+    await sidRequested;
+
+    // Trigger a socket send attempt while GET /socket_wrap has not returned a SID yet.
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+    await page.waitForTimeout(250);
+    expect(sendRequestsBeforeSid).toHaveLength(0);
+
+    sidReleased = true;
+    releaseSid();
+    await expect(page.getByText('online').first()).toBeVisible();
+  } finally {
+    sidReleased = true;
+    releaseSid();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid } });
+  }
 });

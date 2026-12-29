@@ -30,7 +30,7 @@ const ApiProvider = ({ children }) => {
       socket &&
       (socket.readyState !== undefined
         ? socket.readyState === WebSocket.OPEN
-        : socket.sid !== undefined);
+        : Boolean(socket.sid));
     if (!isReady) {
       // eslint-disable-next-line no-console
       console.error(
