@@ -121,6 +121,19 @@ class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
         assert "listed" in await client.get_env_list()
 
     @gen_test
+    async def test_get_env_state_keeps_a_window_named_error(self):
+        client = await self.connect(env="diagnostics")
+        assert await client.text("Training error", win="error") == "error"
+        state = await client.get_env_state("diagnostics")
+        assert state is not None
+        assert state["error"]["content"] == "Training error"
+
+        await client.text("Training loss", win="loss")
+        state = await client.get_env_state("diagnostics")
+        assert set(state) == {"error", "loss"}
+        assert await client.get_env_state("missing-env") is None
+
+    @gen_test
     async def test_update_appends_to_an_existing_window(self):
         client = await self.connect()
         win = await client.line(Y=[1.0, 2.0], X=[1.0, 2.0], win="appended")
