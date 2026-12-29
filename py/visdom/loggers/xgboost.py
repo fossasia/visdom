@@ -369,7 +369,8 @@ class VisdomXGBLogger(TrainingCallback):
                         value = value[0]
                     win_name = metric_name
                     trace_name = data_name
-                    drawn.add((win_name, trace_name))
+                    if self._wins.get(win_name):
+                        drawn.add((win_name, trace_name))
                     if win_name not in self._wins:
                         self._wins[win_name] = self.viz.line(
                             X=[step],
@@ -383,6 +384,8 @@ class VisdomXGBLogger(TrainingCallback):
                                 "showlegend": True,
                             },
                         )
+                        if self._wins[win_name]:
+                            drawn.add((win_name, trace_name))
                     elif fresh:
                         # New run reusing an old window (nested fit, or a
                         # manually reused callback) — replace, don't append.

@@ -49,10 +49,15 @@ def plotter(offline_client, monkeypatch):
     logger = VisdomXGBLogger(offline_client, env="fresh_runs")
     data = xgb.DMatrix(np.arange(12).reshape(6, 2), label=np.arange(6))
 
-    def train(evals, rounds=2, **kwargs):
+    def train(evals, rounds=2, eval_metric="rmse", **kwargs):
         result = {}
         model = xgb.train(
-            {"objective": "reg:squarederror", "nthread": 1, "max_depth": 1},
+            {
+                "objective": "reg:squarederror",
+                "nthread": 1,
+                "max_depth": 1,
+                "eval_metric": eval_metric,
+            },
             data,
             rounds,
             evals=[(data, name) for name in evals],
@@ -116,3 +121,35 @@ def test_evaluation_free_run_does_not_clear_plots(plotter):
     plotter.train(["train"], xgb_model=first)
     assert set(plotter.traces()) == {"train", "valid"}
     assert plotter.traces()["train"]["x"] == [0, 1, 2, 3]
+
+
+def test_fresh_run_clears_a_metric_absent_from_the_new_run(plotter):
+    plotter.train(["train"], eval_metric=["rmse", "mae"])
+    old_win = plotter.logger._wins["rmse"]
+    assert plotter.panes[old_win]["content"]["data"]
+
+    plotter.train(["train"], eval_metric="mae")
+
+    assert not plotter.panes[old_win]["content"]["data"]
+    assert plotter.logger._traces == {("mae", "train")}
+
+
+@pytest.mark.parametrize("failure", [False, None, "raise"])
+def test_failed_window_creation_does_not_register_a_trace(
+    plotter, monkeypatch, failure
+):
+    def fail_creation(msg, endpoint="events", **kwargs):
+        assert endpoint == "events"
+        if failure == "raise":
+            raise RuntimeError("window creation failed")
+        return failure
+
+    monkeypatch.setattr(plotter.client, "_send", fail_creation)
+    if failure == "raise":
+        with pytest.warns(UserWarning, match="failed to log round"):
+            plotter.train(["train"], rounds=1)
+    else:
+        plotter.train(["train"], rounds=1)
+
+    assert not plotter.panes
+    assert not plotter.logger._traces
