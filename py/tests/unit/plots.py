@@ -14,6 +14,7 @@ payload, and on ``offline_client`` where only the input validation is under
 test. Neither opens a socket or reaches a server.
 """
 
+import json
 import math
 import unittest
 from unittest.mock import patch
@@ -21,6 +22,7 @@ import numpy as np
 import pytest
 from testutils import recording_array
 import visdom
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -881,6 +883,63 @@ def test_bar_stacked_sets_barmode(capture_send):
     X = np.array([[1.0, 2.0], [3.0, 4.0]])
     sent = capture_send(lambda v: v.bar(X, opts={"stacked": True}))
     assert sent["payload"]["layout"]["barmode"] == "stack"
+
+
+@pytest.mark.parametrize(
+    "positions, expected",
+    [
+        (
+            np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[D]"),
+            ["2026-01-01", "2026-01-02"],
+        ),
+        (
+            np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[s]"),
+            ["2026-01-01T00:00:00", "2026-01-02T00:00:00"],
+        ),
+        (
+            np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[ms]"),
+            ["2026-01-01T00:00:00.000", "2026-01-02T00:00:00.000"],
+        ),
+        (
+            np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[ns]"),
+            ["2026-01-01T00:00:00.000000000", "2026-01-02T00:00:00.000000000"],
+        ),
+        (
+            np.array([10, 20], dtype="timedelta64[s]"),
+            ["10 seconds", "20 seconds"],
+        ),
+        (np.array([b"a", b"b"]), ["a", "b"]),
+        (np.array([10, 20], dtype=np.int64), [10, 20]),
+        (np.array([1.5, 2.5], dtype=np.float64), [1.5, 2.5]),
+    ],
+    ids=[
+        "datetime64-D",
+        "datetime64-s",
+        "datetime64-ms",
+        "datetime64-ns",
+        "timedelta64-s",
+        "bytes",
+        "int64",
+        "float64",
+    ],
+)
+def test_bar_y_serializes_positions_as_json_safe(capture_send, positions, expected):
+    """Y positions must serialize to JSON-safe strings or plain numbers."""
+    sent = capture_send(lambda v: v.bar(np.array([1.0, 2.0]), Y=positions))
+    assert sent["payload"]["data"][0]["x"] == expected
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == expected
+
+
+def test_bar_explicit_rownames_override_temporal_y(capture_send):
+    """Explicit opts.rownames take precedence over Y."""
+    Y = np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[ns]")
+    sent = capture_send(
+        lambda v: v.bar(np.array([1.0, 2.0]), Y=Y, opts={"rownames": ["r1", "r2"]})
+    )
+    assert sent["payload"]["data"][0]["x"] == ["r1", "r2"]
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == ["r1", "r2"]
 
 
 # ----------------------------------------------------------------- histogram ----
