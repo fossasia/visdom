@@ -55,6 +55,8 @@ from visdom.utils.server_utils import (
     window,
     register_window,
     _coordinate_rows,
+    MULTICATEGORY_TRACE_TYPES,
+    validate_multicategory_coordinates,
     broadcast_envs,
     broadcast_tags,
     env_is_valid,
@@ -163,6 +165,15 @@ class UpdateHandler(BaseHandler):
     @staticmethod
     def append_has_no_points(trace, axes):
         """A missing primary axis or entirely missing category rows add no points."""
+        if len(axes) == 2:
+            # An implicit axis uses sample position as its coordinate. A gap
+            # still occupies that position, even if the whole batch is missing.
+            for implicit, explicit in (("x", "y"), ("y", "x")):
+                if trace.get(implicit) is None and isinstance(
+                    trace.get(explicit), list
+                ):
+                    rows = _coordinate_rows(trace, explicit)
+                    return not any(row for _, row in rows)
         primary = "x" if trace.get("x") is not None else "y"
         for axis in axes:
             rows = _coordinate_rows(trace, axis)
@@ -848,6 +859,9 @@ class UpdateHandler(BaseHandler):
         # from the update alone.
         if len(idxs) == 0:
             trace = dict(new_data[0])
+            axes = ("x", "y", "z") if trace.get("type") == "scatter3d" else ("x", "y")
+            if trace.get("type") in MULTICATEGORY_TRACE_TYPES:
+                validate_multicategory_coordinates(trace, axes)
             trace["name"] = name
             pdata.append(trace)
             return p
@@ -861,17 +875,7 @@ class UpdateHandler(BaseHandler):
                     if pdata[idx].get("type") == "scatter3d"
                     else ("x", "y")
                 )
-                for axis in axes:
-                    values = new_trace.get(axis)
-                    if (
-                        isinstance(values, list)
-                        and any(isinstance(value, list) for value in values)
-                        and not all(isinstance(value, list) for value in values)
-                    ):
-                        raise tornado.web.HTTPError(
-                            400,
-                            reason="multicategory coordinates cannot mix rows and values",
-                        )
+                validate_multicategory_coordinates(new_trace, axes)
                 if UpdateHandler.append_has_no_points(new_trace, axes):
                     continue
                 stored_counts = set()
@@ -1123,17 +1127,18 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
         eid = extract_eid(args)
 
-        if eid not in handler.state:
-            handler.state[eid] = {"jsons": {}, "reload": {}}
-
-        if args["win"] not in handler.state[eid]["jsons"]:
+        if eid not in handler.state or args["win"] not in handler.state[eid]["jsons"]:
             # Append to a window that doesn't exist attempts to create
             # that window
             append = args.get("append")
             if append:
                 p = window(create_args_for_append(args))
+                if eid not in handler.state:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 register_window(handler, p, eid)
             else:
+                if eid not in handler.state:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.write("win does not exist")
             return
 
