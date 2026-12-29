@@ -775,6 +775,8 @@ def test_learning_curve_append_keeps_a_masked_value_hidden(capture_send):
     sent = capture_send(
         lambda v: v.learning_curve({"loss": loss}, [1, 2], win="w", update="append")
     )
+    assert sent["endpoint"] == "update"
+    assert sent["payload"]["append"] is True
     assert sent["payload"]["data"][0]["y"] == [1.0, None]
 
 
