@@ -17,11 +17,13 @@ in the previous server.py class.
 import contextlib
 import functools
 import hashlib
+import hmac
 import html
 import json
 import logging
 import os
 import errno
+import secrets
 import time
 from collections import OrderedDict
 
@@ -39,6 +41,7 @@ from visdom.server.defaults import (
     DEFAULT_PORT,
 )
 from visdom.utils.shared_utils import (
+    DEFAULT_HEATMAP_COLORMAP,
     warn_once,
     copy_json_data,
     get_rand_id,
@@ -140,6 +143,33 @@ def set_cookie(value=None):
         cookie_secret = input("Please input your cookie secret key here: ")
     with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "w") as cookie_file:
         cookie_file.write(cookie_secret)
+
+
+def session_token(cookie_secret, user_credential):
+    """The login cookie's value for the current credential.
+
+    PBKDF2 of the client hash, so it survives restarts but not a password
+    change. Without ``client_hash`` a random seed is used instead.
+    """
+    username = user_credential["username"]
+    seed = user_credential.get("client_hash") or secrets.token_hex(32)
+    salt = "{0}\0{1}".format(cookie_secret, username).encode("utf-8")
+    key = hashlib.pbkdf2_hmac("sha256", seed.encode("utf-8"), salt, 100000)
+    return "{0}:{1}".format(username, key.hex())
+
+
+def current_session_user(handler):
+    """The login cookie, if it matches the current credential's token."""
+    app = getattr(handler, "application", None)
+    if not app or not app.settings.get("cookie_secret"):
+        return None
+    token = getattr(app, "session_token", None)
+    cookie = handler.get_secure_cookie("user_password")
+    if token is None or cookie is None:
+        return None
+    if not hmac.compare_digest(cookie, token.encode("utf-8")):
+        return None
+    return cookie
 
 
 def hash_password(password, salt=None):
@@ -263,15 +293,9 @@ class LazyEnvData(Mapping):
             return
         self.last_access = time.monotonic()
 
-        try:
-            raw = dict(env_data)
-            raw["jsons"] = env_data["jsons"]
-            raw["reload"] = env_data["reload"]
-        except (KeyError, TypeError) as e:
-            raise ValueError(
-                "Failed loading environment json: {} - {}".format(self._eid, repr(e))
-            )
-        self._raw_dict = raw
+        if not env_is_valid(env_data):
+            raise ValueError("Failed loading environment json: {}".format(self._eid))
+        self._raw_dict = dict(env_data)
 
     def __getitem__(self, key):
         self.lazy_load_data()
@@ -376,6 +400,8 @@ def _hold_unsaved(handler, eids):
     to -- is not marked, because no retry could ever clear it and the autosave
     would deep-copy the env on every tick for nothing.
     """
+    from visdom.data_model.base import EnvSaveError
+
     held = getattr(handler, "held_envs", None)
     dirty = getattr(handler, "dirty_envs", None)
     if held is None or dirty is None:
@@ -385,13 +411,15 @@ def _hold_unsaved(handler, eids):
         held[eid] += 1
 
     def release(future):
-        failed = future.cancelled() or future.exception() is not None
+        error = None if future.cancelled() else future.exception()
+        failed = future.cancelled() or error is not None
+        written = set(error.written) if isinstance(error, EnvSaveError) else set()
         for eid in eids:
             if held.get(eid, 0) > 1:
                 held[eid] -= 1
             else:
                 held.pop(eid, None)
-            if failed:
+            if failed and eid not in written:
                 dirty[eid] += 1
 
     return release
@@ -722,6 +750,23 @@ def fire_and_forget_save_all(handler):
 # ------- Environment management helpers ----- #
 
 
+def env_is_valid(env):
+    """Whether ``env`` has the shape every reader of an environment assumes.
+
+    That is ``{"jsons": {win_id: pane, ...}, "reload": {...}}``: ``jsons`` maps
+    window ids to pane objects and ``reload`` is an object. Anything else
+    decodes fine but fails later, on every open and compare of the env.
+    """
+    if not isinstance(env, Mapping):
+        return False
+    jsons = env.get("jsons")
+    return (
+        isinstance(jsons, Mapping)
+        and all(isinstance(pane, Mapping) for pane in jsons.values())
+        and isinstance(env.get("reload"), Mapping)
+    )
+
+
 def escape_eid(eid):
     """Replace forward slashes and other problematic characters
     with underscores and backslashes with hyphen, to avoid recognizing them as
@@ -752,6 +797,15 @@ def extract_eid(args):
     return escape_eid(eid)
 
 
+def is_legend(value):
+    """Whether ``value`` is a legend ``update_window`` applies: a list of names.
+
+    Anything else -- None, a string, a number, a dict -- is ignored rather than
+    renaming traces, and is never stored on the pane.
+    """
+    return isinstance(value, (list, tuple))
+
+
 def check_max_points(opts):
     limit = opts.get("max_points")
     if limit is not None and (type(limit) is not int or limit < 1):
@@ -768,6 +822,12 @@ POINT_ARRAY_PATHS = (
     ("hovertemplate",),
     ("customdata",),
     ("ids",),
+    ("error_x", "array"),
+    ("error_x", "arrayminus"),
+    ("error_y", "array"),
+    ("error_y", "arrayminus"),
+    ("error_z", "array"),
+    ("error_z", "arrayminus"),
     ("textfont", "color"),
     ("textfont", "size"),
     ("textfont", "family"),
@@ -817,6 +877,9 @@ def trim_plot_points(pane, ops=None):
         if not isinstance(trace, dict):
             continue
         if trace.get("type") not in ("scatter", "scattergl", "scatter3d"):
+            continue
+        # A 2D mesh is a shape, not a run of samples.
+        if trace.get("meta") == "mesh":
             continue
         is_3d = trace["type"] == "scatter3d"
         coordinates = [
@@ -893,8 +956,101 @@ def trim_plot_points(pane, ops=None):
                     )
 
 
+_TRACE_TYPES_3D = frozenset(
+    ("scatter3d", "surface", "mesh3d", "cone", "streamtube", "volume", "isosurface")
+)
+
+_SCENE_AXES = ("xaxis", "yaxis", "zaxis")
+
+
+def _scene_of(content):
+    """The scene a ``scene`` update merges into, or ``None`` on a 2D window.
+
+    A 3D window built with an empty layout (``plotlyplot`` allows that) has no
+    scene yet; its traces still make it 3D, so it gets an empty one.
+    """
+    layout = content["layout"]
+    current = layout.get("scene")
+    if isinstance(current, dict):
+        return current
+    traces = content.get("data")
+    if isinstance(traces, list) and any(
+        isinstance(t, dict) and t.get("type") in _TRACE_TYPES_3D for t in traces
+    ):
+        return {}
+    return None
+
+
+def _merged_scene_entry(current, key, val):
+    """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
+    old = current.get(key)
+    if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
+        merged = {**old, **val}
+        # ``nticks`` is worked out from the step, so it goes when the step does.
+        if "dtick" in val and "nticks" not in val:
+            merged.pop("nticks", None)
+        return merged
+    return val
+
+
+def _merge_scene(content, scene):
+    """Merge a ``scene`` update into a 3D window one key at a time.
+
+    ``update_window_opts`` cannot know whether its window is 3D, so it sends
+    the axes it names under ``scene`` as well as at the top level. Replacing
+    the whole scene would drop the axes the update left out, and replacing a
+    whole axis would drop its title and range, so an axis is merged setting by
+    setting and any other entry replaces its own key. The update is ignored on
+    a 2D window.
+    """
+    current = _scene_of(content)
+    if current is not None and isinstance(scene, dict):
+        for key, val in scene.items():
+            current[key] = _merged_scene_entry(current, key, val)
+        content["layout"]["scene"] = current
+
+
+def scene_update_is_noop(content, scene):
+    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+    current = _scene_of(content)
+    if current is None or not isinstance(scene, dict):
+        return True
+    if "scene" not in content["layout"]:
+        return False
+    return all(
+        key in current and current[key] == _merged_scene_entry(current, key, val)
+        for key, val in scene.items()
+    )
+
+
+def _merge_layout_options(layout, updates):
+    """Ignore None-only dicts; an explicit empty dict resets that layout object."""
+    for name, value in updates.items():
+        if value is None:
+            continue
+        if isinstance(value, dict) and value:
+            nested_layout = layout.get(name)
+            if not isinstance(nested_layout, dict):
+                nested_layout = {}
+            if (
+                name.rstrip("0123456789") in _SCENE_AXES
+                and value.get("dtick") is not None
+            ):
+                # Stored custom ticks or tick mode would override the new step.
+                for setting in ("tickvals", "ticktext", "tickmode", "nticks"):
+                    nested_layout.pop(setting, None)
+            _merge_layout_options(nested_layout, value)
+            if nested_layout:
+                layout[name] = nested_layout
+        else:
+            layout[name] = value
+
+
 def update_window(p, args):
     """Merge an update's ``layout``/``opts``/``legend`` into an existing window.
+
+    Options-only updates merge nested layout fields. Content updates replace
+    top-level layout values and use the existing 3D scene merge.
 
     Does not touch ``p["version"]``. That counter sequences the incremental
     ``window_update`` broadcast, and only some updates reach this helper --
@@ -906,12 +1062,27 @@ def update_window(p, args):
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
     layout_update = args.get("layout", {})
     if has_layout:
+        options_only = (
+            not args.get("data") and not args.get("delete") and args.get("name") is None
+        )
         for layout_name, layout_val in layout_update.items():
-            if layout_val is not None:
+            if layout_val is None:
+                continue
+            if options_only:
+                if layout_name == "scene" and (
+                    not isinstance(layout_val, dict) or _scene_of(content) is None
+                ):
+                    continue
+                _merge_layout_options(content["layout"], {layout_name: layout_val})
+            elif layout_name == "scene":
+                _merge_scene(content, layout_val)
+            else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
+            if opt_name == "legend" and not is_legend(opt_val):
+                continue
             if opt_name == "caption":
                 if isinstance(p.get("content"), dict):
                     p["content"]["caption"] = opt_val
@@ -923,8 +1094,8 @@ def update_window(p, args):
         and isinstance(content, dict)
         and isinstance(content.get("data"), list)
     )
-    if "legend" in opts and has_traces:
-        legend = opts["legend"]
+    legend = opts.get("legend")
+    if is_legend(legend) and has_traces:
         pdata = p["content"]["data"]
         name = args.get("name")
         if name is not None:
@@ -963,11 +1134,41 @@ def create_args_for_append(args):
     it. Clients that don't send the key are unaffected -- the layout stays
     whatever ``layout`` held, defaulting to ``{}`` rather than raising when the
     request omits it entirely.
+
+    ``opts_create`` does the same for opts: defaults such as a pane title,
+    which must not change an existing window (``UpdateHandler`` drops them
+    from ``opts`` when the window is there). ``opts`` wins over them, as on
+    the call that creates a window.
+
+    A heatmap append likewise sends a null ``colorscale`` when the caller named
+    no colormap, so that an existing plot keeps its own. A new window has none
+    to keep, so it gets the default one.
     """
     layout = args.get("layout")
     if not layout:
         layout = args.get("layout_create")
-    return dict(args, layout=layout if isinstance(layout, dict) else {})
+    created = dict(args, layout=layout if isinstance(layout, dict) else {})
+    if isinstance(args.get("data"), list):
+        created["data"] = [with_default_colorscale(t) for t in args["data"]]
+    if isinstance(args.get("opts_create"), dict):
+        created["opts"] = dict(args["opts_create"], **(args.get("opts") or {}))
+    return created
+
+
+def with_default_colorscale(trace):
+    """Fill in the null ``colorscale`` of a heatmap trace.
+
+    A trace without the key is left alone: that is a client that never set one,
+    not one that deferred to the existing plot.
+    """
+    if (
+        isinstance(trace, dict)
+        and trace.get("type") == "heatmap"
+        and "colorscale" in trace
+        and trace["colorscale"] is None
+    ):
+        return dict(trace, colorscale=DEFAULT_HEATMAP_COLORMAP)
+    return trace
 
 
 def window(args):
@@ -1078,6 +1279,10 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 state[eid] = env
                 envs[eid] = env
 
+    for eid, env in envs.items():
+        if not env_is_valid(env):
+            raise ValueError("environment {!r} is not a valid environment".format(eid))
+
     valid_eids = [eid for eid in eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
@@ -1097,9 +1302,17 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
-        for wid in env.get("jsons", {}).keys():
+        wids = list(env.get("jsons", {}).keys())
+        if ix == 0:
+            # A title can be on several panes of the first env, but only the
+            # pane name2Wid picked for it seeds the merged pane. Visit those
+            # first, so the env's other panes with the title merge into a pane
+            # that is already seeded, as a later env's panes do.
+            wids.sort(key=lambda w: w + "_compare" not in seed_wids)
+        for wid in wids:
             win = env["jsons"][wid]
             ptype = win.get("type", None)
             if ptype not in ["plot", "image"]:
@@ -1113,6 +1326,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 continue
 
             destWid = name2Wid[title]
+            is_seed = ix == 0 and destWid == wid + "_compare"
             destWidJson = res["jsons"][destWid]
             if "content" not in destWidJson:
                 continue  # nothing in the base env to merge into
@@ -1127,7 +1341,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             # envId is the enumeration of the selected environments (not the
             # long environment id string), to make combined plot lines readable.
             if ptype == "image":
-                if ix == 0 and destWid not in seen_dest_wids:
+                if is_seed and destWid not in seen_dest_wids:
                     if not isinstance(destWidJson["content"], dict):
                         # Bail before marking the pane initialised, so a later
                         # env cannot treat a base we never converted to a list
@@ -1149,7 +1363,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 else:
                     if destWid not in seen_dest_wids:
                         continue  # base image never initialised; skip
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     next_img = copy_json_data(win["content"])
                     caption = next_img.get("caption")
                     next_img["caption"] = "{}_{}".format(
@@ -1164,7 +1380,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     continue  # Skip windows with no usable data
                 if not all(_is_named_trace(trace) for trace in base_data):
                     continue  # Skip windows with unnamed data
-                if ix == 0:
+                if is_seed:
                     destWidJson["has_compare"] = False
                     # Plotly treats layout as optional, so a stored plot can
                     # legitimately carry none. Give the merged pane one rather
@@ -1176,9 +1392,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     # Every base trace was validated above, so the rename
                     # cannot stop half way and leave the pane part renamed.
                     for dataIdx, data in enumerate(destWidJson["content"]["data"]):
-                        destWidJson["content"]["data"][dataIdx][
-                            "name"
-                        ] = "{}_{}".format(eidNums[eid], data["name"])
+                        destWidJson["content"]["data"][dataIdx]["name"] = (
+                            "{}_{}".format(eidNums[eid], data["name"])
+                        )
                 else:
                     # has_compare will be set to True only if the window title is
                     # shared by at least 2 envs.
@@ -1193,7 +1409,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                         continue
                     if not all(_is_named_trace(trace) for trace in incoming_data):
                         continue  # not the right format for this plot
-                    destWidJson["has_compare"] = True
+                    # Another pane of the first env is not a second env.
+                    if ix > 0:
+                        destWidJson["has_compare"] = True
                     for data in incoming_data:
                         data = copy_json_data(data)
                         data["name"] = "{}_{}".format(eidNums[eid], data["name"])
@@ -1318,7 +1536,7 @@ def broadcast_tags(handler, eid, tags, target_subs=None):
         {"command": "tags_update", "data": {"eid": eid, "tags": tags}},
         cls=NanSafeEncoder,
     )
-    for sub in target_subs:
+    for sub in list(target_subs):
         sub.write_message(message)
 
 
@@ -1331,7 +1549,7 @@ def send_to_sources(handler, msg):
     unattended server from paying that encode for nobody -- the loop it replaces
     did not run when there were no sources.
     """
-    target_sources = handler.sources.values()
+    target_sources = list(handler.sources.values())
     if not target_sources:
         return
     message = json.dumps(msg, cls=NanSafeEncoder)
@@ -1357,6 +1575,10 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
         if loaded:
             env = loaded
             state[eid] = env
+
+    # ``{}`` is an env with nothing to load, not a malformed one.
+    if not env_is_valid(env) and env != {}:
+        raise ValueError("environment {!r} is not a valid environment".format(eid))
 
     if "reload" in env:
         socket.write_message(
@@ -1387,16 +1609,17 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
 
 def broadcast(self, msg, eid):
+    # A polling socket can close and unregister itself inside write_message.
+    # Snapshot recipients before the first write, as broadcast_envs does.
     sent = 0
-    for s in self.subs:
-        if isinstance(self.subs[s].eid, (list, dict, set)):
-            if eid in self.subs[s].eid:
-                self.subs[s].write_message(msg)
-                sent += 1
-        else:
-            if self.subs[s].eid == eid:
-                self.subs[s].write_message(msg)
-                sent += 1
+    for sub in list(self.subs.values()):
+        if isinstance(sub.eid, (list, dict, set)):
+            if eid not in sub.eid:
+                continue
+        elif sub.eid != eid:
+            continue
+        sub.write_message(msg)
+        sent += 1
     if sent:
         record_workspace_broadcast(self, sent, msg)
 
@@ -1582,16 +1805,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
     msg = json.dumps({"command": "notification", "data": payload}, cls=NanSafeEncoder)
 
-    if target_subs is not None:
-        for sub in target_subs:
-            sub.write_message(msg)
-        return
-
-    if eid is not None:
-        broadcast(handler, msg, eid)
-        return
-
-    for sub in handler.subs.values():
+    if target_subs is None:
+        if eid is not None:
+            broadcast(handler, msg, eid)
+            return
+        target_subs = handler.subs.values()
+    for sub in list(target_subs):
         sub.write_message(msg)
 
 

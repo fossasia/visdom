@@ -22,11 +22,16 @@ on an ``offline_client`` — no server, no I/O, no sockets.
 import datetime
 import json
 import math
+import os
+import subprocess
+import sys
 from decimal import Decimal
 from fractions import Fraction
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+import visdom
 
 from visdom.utils.shared_utils import NanSafeEncoder
 
@@ -260,11 +265,177 @@ def test_stem_is_sent_as_a_line_mode_scatter(capture_send):
     assert sent["payload"]["opts"]["mode"] == "lines"
 
 
+def test_stem_handles_single_timestamp_multi_series_matrix(capture_send):
+    """A (1, M) matrix with a single-value Y plots M series at that timestamp (#2051)."""
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=np.array([100.0]),
+            opts={"title": "Test Stem"},
+        )
+    )
+    assert len(sent["payload"]["data"]) == 2
+    traces = sent["payload"]["data"]
+    assert traces[0]["name"] == "1"
+    assert traces[1]["name"] == "2"
+    assert segments(traces[0]["x"]) == [[100.0, 100.0]]
+    assert segments(traces[1]["x"]) == [[100.0, 100.0]]
+    assert segments(traces[0]["y"]) == [[0.0, 10.0]]
+    assert segments(traces[1]["y"]) == [[0.0, 20.0]]
+
+
+def test_stem_does_not_infer_multi_series_from_legend_length(capture_send):
+    """Legend length alone preserves legacy single-series behavior for row-vector X."""
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            opts={"legend": ["Alpha", "Beta"]},
+        )
+    )
+    assert len(sent["payload"]["data"]) == 1
+    assert sent["payload"]["data"][0]["name"] == "Alpha"
+    assert segments(trace(sent)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
+
+
+def test_stem_does_not_mutate_caller_opts(capture_send):
+    opts = {"title": "Custom Stem Plot"}
+    capture_send(lambda v: v.stem(X=np.array([1.0, 2.0]), opts=opts))
+    assert opts == {"title": "Custom Stem Plot"}
+
+
+def test_stem_handles_single_row_2d_y_input(capture_send):
+    """Single-value 2D Y (1, 1) plots M series; (1, M) preserves 1D point sequence."""
+    sent1 = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=np.array([[100.0]]),
+        )
+    )
+    assert len(sent1["payload"]["data"]) == 2
+    assert segments(sent1["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
+    assert segments(sent1["payload"]["data"][1]["x"]) == [[100.0, 100.0]]
+    assert segments(sent1["payload"]["data"][0]["y"]) == [[0.0, 10.0]]
+    assert segments(sent1["payload"]["data"][1]["y"]) == [[0.0, 20.0]]
+
+    sent2 = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=np.array([[100.0, 200.0]]),
+        )
+    )
+    assert len(sent2["payload"]["data"]) == 1
+    assert segments(trace(sent2)["x"]) == [[100.0, 100.0], [200.0, 200.0]]
+    assert segments(trace(sent2)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
+
+    # 0D scalar Y with (1, M) X also plots M series at that timestamp
+    sent_scalar = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0]]),
+            Y=100.0,
+            opts={"legend": ("Series A", "Series B")},
+        )
+    )
+    assert len(sent_scalar["payload"]["data"]) == 2
+    assert sent_scalar["payload"]["data"][0]["name"] == "Series A"
+    assert sent_scalar["payload"]["data"][1]["name"] == "Series B"
+    assert segments(sent_scalar["payload"]["data"][0]["x"]) == [[100.0, 100.0]]
+    assert segments(sent_scalar["payload"]["data"][1]["x"]) == [[100.0, 100.0]]
+
+
+def test_stem_handles_row_vector_x_inputs(capture_send):
+    """Row-vector X inputs (1, N) preserve existing behavior as 1D series of N points."""
+    # Row-vector X without Y defaults to 1..N timestamps in 1 series
+    sent = capture_send(lambda v: v.stem(X=np.array([[10.0, 20.0, 30.0]])))
+    assert len(sent["payload"]["data"]) == 1
+    t = trace(sent)
+    assert segments(t["x"]) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+    assert segments(t["y"]) == [[0.0, 10.0], [0.0, 20.0], [0.0, 30.0]]
+
+    # Row-vector X with 1D sequential Y (N,)
+    sent_with_y = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0, 30.0]]),
+            Y=np.array([1.0, 2.0, 3.0]),
+        )
+    )
+    assert len(sent_with_y["payload"]["data"]) == 1
+    t_y = trace(sent_with_y)
+    assert segments(t_y["x"]) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+    assert segments(t_y["y"]) == [[0.0, 10.0], [0.0, 20.0], [0.0, 30.0]]
+
+
+def test_stem_handles_1d_x_with_row_vector_y(capture_send):
+    """1D X inputs with row-vector Y (1, N) preserve timestamps and produce stems to baseline."""
+    # 1D X with (1, N) row-vector Y
+    sent = capture_send(
+        lambda v: v.stem(
+            X=np.array([10.0, 20.0, 30.0]),
+            Y=np.array([[1.0, 2.0, 3.0]]),
+        )
+    )
+    assert len(sent["payload"]["data"]) == 1
+    assert segments(trace(sent)["x"]) == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+    assert segments(trace(sent)["y"]) == [[0.0, 10.0], [0.0, 20.0], [0.0, 30.0]]
+
+    # 2D X (N, M) with (1, N) row-vector Y
+    sent_multi = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0, 20.0], [30.0, 40.0]]),
+            Y=np.array([[1.0, 2.0]]),
+        )
+    )
+    assert len(sent_multi["payload"]["data"]) == 2
+    assert segments(sent_multi["payload"]["data"][0]["x"]) == [[1.0, 1.0], [2.0, 2.0]]
+    assert segments(sent_multi["payload"]["data"][1]["x"]) == [[1.0, 1.0], [2.0, 2.0]]
+    assert segments(sent_multi["payload"]["data"][0]["y"]) == [[0.0, 10.0], [0.0, 30.0]]
+    assert segments(sent_multi["payload"]["data"][1]["y"]) == [[0.0, 20.0], [0.0, 40.0]]
+
+
+def test_stem_squeezes_multidimensional_inputs_with_singleton_dims(capture_send):
+    """Inputs with ndim > 2 containing singleton dimensions are squeezed."""
+    # 3D X with leading singleton dimension (1, 2, 2)
+    sent_3d_x = capture_send(
+        lambda v: v.stem(
+            X=np.ones((1, 2, 2)),
+            opts={"legend": ["Series A", "Series B"]},
+        )
+    )
+    assert len(sent_3d_x["payload"]["data"]) == 2
+
+    # 3D X with trailing singleton dimension (2, 1, 1) squeezes to 1D
+    sent_3d_1d = capture_send(
+        lambda v: v.stem(
+            X=np.array([[[10.0]], [[20.0]]]),
+        )
+    )
+    assert len(sent_3d_1d["payload"]["data"]) == 1
+
+    # 3D Y with singleton dimension (1, 2, 1) squeezes to match 2x1 X
+    sent_3d_y = capture_send(
+        lambda v: v.stem(
+            X=np.array([[10.0], [20.0]]),
+            Y=np.array([[[1.0]], [[2.0]]]),
+        )
+    )
+    assert len(sent_3d_y["payload"]["data"]) == 1
+    assert segments(trace(sent_3d_y)["x"]) == [[1.0, 1.0], [2.0, 2.0]]
+    assert segments(trace(sent_3d_y)["y"]) == [[0.0, 10.0], [0.0, 20.0]]
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "kwargs, message",
     [
         (dict(X=np.ones((2, 2, 2))), "X should be one or two-dimensional"),
+        (dict(X=np.ones((1, 2, 2, 2))), "X should be one or two-dimensional"),
+        (
+            dict(X=np.ones((2, 2)), Y=np.ones((2, 2, 2))),
+            "Y should be one or two-dimensional",
+        ),
+        (
+            dict(X=np.ones((2, 2)), Y=np.ones((1, 2, 2, 2))),
+            "Y should be one or two-dimensional",
+        ),
         (
             dict(X=np.ones((3, 1)), Y=np.ones((2, 1))),
             "number of rows in X and Y must match",
@@ -272,6 +443,22 @@ def test_stem_is_sent_as_a_line_mode_scatter(capture_send):
         (
             dict(X=np.ones((2, 3)), Y=np.ones((2, 2))),
             "Y should be a single column or the same number of columns as X",
+        ),
+        (
+            dict(X=np.ones((2, 2)), opts=dict(legend="string_legend")),
+            "opts.legend must be a list or tuple",
+        ),
+        (
+            dict(X=np.ones((2, 2)), opts=dict(legend=123)),
+            "opts.legend must be a list or tuple",
+        ),
+        (
+            dict(X=np.ones((1, 4)), Y=np.ones((2, 2))),
+            "number of rows in X and Y must match",
+        ),
+        (
+            dict(X=np.empty((1, 0))),
+            "X should have at least one point",
         ),
     ],
 )
@@ -290,6 +477,134 @@ def test_pie_sends_values_and_legend_labels(capture_send):
     assert trace(sent)["type"] == "pie"
     assert trace(sent)["values"] == [1, 2, 3]
     assert trace(sent)["labels"] == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        (np.nan, "X cannot contain negative values"),
+        (-np.inf, "X cannot contain negative values"),
+        (np.inf, "X must contain finite values"),
+    ],
+)
+def test_pie_rejects_nonfinite_slice_value(offline_client, dtype, value, message):
+    with np.errstate(invalid="ignore"), pytest.raises(AssertionError, match=message):
+        offline_client.pie(np.array([1, value], dtype=dtype))
+
+
+def test_pie_accepts_zero_and_finite_object_values(capture_send):
+    sent = capture_send(lambda v: v.pie(np.array([0, 1.5], dtype=object)))
+    assert trace(sent)["values"] == [0, 1.5]
+
+
+def test_pie_preserves_existing_masked_values(capture_send):
+    weights = np.ma.array([1.0, np.inf], mask=[False, True])
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [1.0, None]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
+@pytest.mark.parametrize("values", [[np.inf], [np.inf, np.nan, -np.inf]])
+def test_pie_accepts_all_masked_values(capture_send, dtype, values):
+    weights = np.ma.array(values, dtype=dtype, mask=True)
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [None] * len(values)
+
+
+def test_pie_ignores_masked_nonnumeric_object(capture_send):
+    weights = np.ma.array([1, "hidden"], dtype=object, mask=[False, True])
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [1, None]
+
+
+@pytest.mark.parametrize(
+    "invalid, message",
+    [
+        (-1, "X cannot contain negative values"),
+        (np.nan, "X cannot contain negative values"),
+        (-np.inf, "X cannot contain negative values"),
+        (np.inf, "X must contain finite values"),
+    ],
+)
+def test_pie_rejects_invalid_unmasked_values(offline_client, invalid, message):
+    weights = np.ma.array([np.inf, invalid], mask=[True, False])
+    with pytest.raises(AssertionError, match=message):
+        offline_client.pie(weights)
+
+
+def test_pie_sends_validated_slice_snapshot(capture_send):
+    weights = np.array([1.0, 2.0])
+    assert_opts = visdom._assert_opts
+
+    def mutate_after_validation(opts):
+        weights[1] = np.inf
+        return assert_opts(opts)
+
+    with patch.object(visdom, "_assert_opts", side_effect=mutate_after_validation):
+        sent = capture_send(lambda v: v.pie(weights))
+    assert weights[1] == np.inf
+    assert trace(sent)["values"] == [1.0, 2.0]
+
+
+def test_pie_rejects_nonfinite_slices_with_python_optimization():
+    script = """
+import json
+from unittest.mock import patch
+import numpy as np
+from visdom import Visdom
+
+if __debug__:
+    raise RuntimeError('expected an optimized Python interpreter')
+
+with patch.object(Visdom, '_handle_post', return_value=True) as post:
+    with patch.object(Visdom, '_start_session_reaper'):
+        client = Visdom(use_incoming_socket=False)
+    invalid_values = [
+        (np.nan, 'X cannot contain negative values'),
+        (-np.inf, 'X cannot contain negative values'),
+        (np.inf, 'X must contain finite values'),
+    ]
+    for dtype in (np.float32, np.float64, object):
+        for value, message in invalid_values:
+            weights = np.array([1, value], dtype=dtype)
+            post.reset_mock()
+            try:
+                with np.errstate(invalid='ignore'):
+                    client.pie(weights)
+            except AssertionError as error:
+                if message not in str(error):
+                    raise
+            else:
+                raise RuntimeError(f'{value} ({dtype}) was accepted')
+            if post.called:
+                raise RuntimeError(f'{value} ({dtype}) reached the transport')
+
+    valid_cases = [
+        (np.array([0, 1.5], dtype=object), [0, 1.5]),
+        (np.ma.array([1.0, np.inf], mask=[False, True]), [1.0, None]),
+        (np.ma.array([np.inf, np.nan, -np.inf], mask=True), [None, None, None]),
+    ]
+    for weights, expected in valid_cases:
+        post.reset_mock()
+        client.pie(weights)
+        payload = json.loads(post.call_args.kwargs['data'])
+        if payload['data'][0]['values'] != expected:
+            raise RuntimeError('valid pie weights changed during serialization')
+"""
+    env = dict(os.environ)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_pie_sends_an_ndarray_legend_as_a_list(capture_send):
@@ -357,14 +672,14 @@ def test_pie_rejects_a_legend_that_does_not_fit_the_slices(offline_client, legen
 # ------------------------------------------------------------------ mesh ----
 
 
-def test_mesh_two_column_vertices_stay_two_dimensional(capture_send):
-    """Without a z column the trace is a flat mesh and z/i/j/k are empty."""
+def test_mesh_two_column_vertices_draw_a_closed_filled_polygon(capture_send):
+    """Plotly has no 2D mesh trace, so the outline is a filled scatter."""
     sent = capture_send(lambda v: v.mesh(X=np.array([[0, 0], [1, 0], [1, 1]])))
-    assert trace(sent)["type"] == "mesh"
-    assert trace(sent)["x"] == [0, 1, 1]
-    assert trace(sent)["y"] == [0, 0, 1]
-    assert trace(sent)["z"] is None
-    assert trace(sent)["i"] is None
+    assert trace(sent)["type"] == "scatter"
+    assert trace(sent)["fill"] == "toself"
+    assert trace(sent)["x"] == [0, 1, 1, 0]
+    assert trace(sent)["y"] == [0, 0, 1, 0]
+    assert "z" not in trace(sent) and "i" not in trace(sent)
 
 
 def test_mesh_three_column_vertices_become_mesh3d(capture_send):
@@ -382,20 +697,53 @@ def test_mesh_polygons_populate_the_vertex_indices(capture_send):
     assert (trace(sent)["i"], trace(sent)["j"], trace(sent)["k"]) == ([0], [1], [2])
 
 
-def test_mesh_two_dimensional_polygons_have_no_third_index(capture_send):
-    """k only exists on a 3D mesh, even when polygons are given."""
+def test_mesh_two_dimensional_rows_of_y_are_drawn_as_edges(capture_send):
     sent = capture_send(
-        lambda v: v.mesh(X=np.array([[0, 0], [1, 0], [1, 1]]), Y=np.array([[0, 1]]))
+        lambda v: v.mesh(
+            X=np.array([[0, 0], [1, 0], [1, 1]]), Y=np.array([[0, 1], [1.0, 2.0]])
+        )
     )
-    assert trace(sent)["i"] == [0]
-    assert trace(sent)["j"] == [1]
-    assert trace(sent)["k"] is None
+    assert trace(sent)["type"] == "scatter"
+    assert trace(sent)["mode"] == "lines"
+    assert "fill" not in trace(sent)
+    assert trace(sent)["x"] == [0, 1, None, 1, 1, None]
+    assert trace(sent)["y"] == [0, 0, None, 0, 1, None]
+
+
+def test_mesh_edges_accept_object_dtype_vertices(capture_send):
+    X = np.array([[0, 0], [1, 2.5]], dtype=object)
+    sent = capture_send(lambda v: v.mesh(X=X, Y=np.array([[0, 1]])))
+    assert trace(sent)["x"] == [0, 1, None]
+    assert trace(sent)["y"] == [0, 2.5, None]
+
+
+def test_mesh_accepts_whole_decimal_and_fraction_object_indices(capture_send):
+    from decimal import Decimal
+    from fractions import Fraction
+
+    X = np.array([[0, 0], [1, 0], [1, 1]])
+    for values in ([[Decimal(0), Decimal(1)]], [[Fraction(0), Fraction(1)]]):
+        sent = capture_send(lambda v: v.mesh(X=X, Y=np.array(values, dtype=object)))
+        assert trace(sent)["x"] == [0, 1, None]
+        assert trace(sent)["y"] == [0, 0, None]
 
 
 def test_mesh_reads_color_and_opacity_from_opts(capture_send):
     sent = capture_send(
         lambda v: v.mesh(
             X=np.array([[0, 0], [1, 0]]), opts=dict(color="red", opacity=0.25)
+        )
+    )
+    assert trace(sent)["line"] == {"color": "red"}
+    assert trace(sent)["fillcolor"] == "red"
+    assert trace(sent)["opacity"] == 0.25
+
+
+def test_mesh_3d_reads_color_and_opacity_from_opts(capture_send):
+    sent = capture_send(
+        lambda v: v.mesh(
+            X=np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0]]),
+            opts=dict(color="red", opacity=0.25),
         )
     )
     assert trace(sent)["color"] == "red"
@@ -412,6 +760,42 @@ def test_mesh_reads_color_and_opacity_from_opts(capture_send):
         (
             dict(X=np.ones((3, 2)), Y=np.ones((1, 3))),
             "X and Y must have same number of columns",
+        ),
+        (dict(X=np.ones((3, 2)), Y=np.array([[0, 3]])), "Y indexes a missing vertex"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[-1, 0]])), "Y indexes a missing vertex"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[-0.5, 1.9]])), "whole vertex indices"),
+        (dict(X=np.ones((3, 2)), Y=np.array([[0, np.nan]])), "whole vertex indices"),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 3]])),
+            "Y indexes a missing vertex",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[-1, 0, 1]])),
+            "Y indexes a missing vertex",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0.5, 1, 2]])),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.nan]])),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.nan]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, np.inf]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 10**400]], dtype=object)),
+            "whole vertex indices",
+        ),
+        (
+            dict(X=np.ones((3, 3)), Y=np.array([[0, 1, 2**64 - 1]], dtype=np.uint64)),
+            "Y indexes a missing vertex",
         ),
     ],
 )

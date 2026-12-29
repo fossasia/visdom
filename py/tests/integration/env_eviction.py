@@ -28,7 +28,13 @@ from visdom.server.handlers import experiments_handler, socket_handlers
 from visdom.server import run_server
 from visdom.server.app import Application
 from visdom.utils import server_utils
-from visdom.utils.server_utils import LazyEnvData, hold_envs, save_env_off_loop
+from visdom.data_model.base import EnvSaveError
+from visdom.utils.server_utils import (
+    LazyEnvData,
+    hold_envs,
+    save_env_off_loop,
+    save_envs_off_loop,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -143,7 +149,7 @@ def test_env_being_saved_or_deleted_is_not_evicted(env_path):
 
 def test_env_without_a_file_is_not_evicted(env_path):
     app = _make_app(env_path)
-    app.state["fresh"] = {"jsons": {"w": 1}, "reload": {}}
+    app.state["fresh"] = {"jsons": {"w": {"v": 1}}, "reload": {}}
     _age(app, "fresh")
     assert _sweep(app.server_state) == []
     assert isinstance(app.state["fresh"], dict)
@@ -296,6 +302,26 @@ def test_failed_direct_save_keeps_the_env_dirty_and_resident(env_path):
     assert app.state["a"]["jsons"]["w"]["v"] == 2
 
 
+def test_a_partly_failed_direct_save_only_marks_what_was_not_written(env_path):
+    app = _make_app(env_path)
+    handler = _Handler(app)
+    handler.track_saved_changes = app.server_state.track_saved_changes
+    bad = "bad\x00name"
+    for eid in ("alpha", bad, "zeta"):
+        app.state[eid] = {"jsons": {}, "reload": {}}
+    app.server_state.dirty_envs["zeta"] = 1
+
+    async def run():
+        return await save_envs_off_loop(handler, ["alpha", bad, "zeta"])
+
+    with pytest.raises(EnvSaveError):
+        asyncio.run(run())
+
+    assert "alpha" not in app.server_state.dirty_envs
+    assert "zeta" not in app.server_state.dirty_envs
+    assert app.server_state.dirty_envs[bad] == 1
+
+
 def test_held_env_is_not_evicted_until_released(env_path):
     _write_env(env_path, "a", 1)
     app = _make_app(env_path)
@@ -321,7 +347,7 @@ def test_direct_save_never_touches_the_autosave_counter(env_path):
             return True
 
     handler.storage = Storage()
-    app.state["a"] = {"jsons": {"w": 1}, "reload": {}}
+    app.state["a"] = {"jsons": {"w": {"v": 1}}, "reload": {}}
     _direct_save(handler, "a")
 
     assert seen == {"dirty": {}, "held": {"a": 1}}  # mid-write: held, not dirty
@@ -517,7 +543,7 @@ def test_explicit_save_clears_only_snapshotted_edits(env_path, edit_during_write
     handler = experiments_handler.LivePaneWriter(app.server_state)
     replies = []
     handler.write = replies.append
-    app.state["a"] = {"jsons": {"w": 1}, "reload": {}}
+    app.state["a"] = {"jsons": {"w": {"v": 1}}, "reload": {}}
     app.mark_dirty("a")
 
     async def run():
@@ -526,13 +552,13 @@ def test_explicit_save_clears_only_snapshotted_edits(env_path, edit_during_write
         )
         await asyncio.sleep(0)  # the request has submitted its snapshot
         if edit_during_write:
-            app.state["a"]["jsons"]["w"] = 2
+            app.state["a"]["jsons"]["w"]["v"] = 2
             app.mark_dirty("a")
         await request
 
     asyncio.run(run())
     assert "a" in json.loads(replies[0])
-    assert app.storage.load_env("a")["jsons"]["w"] == 1
+    assert app.storage.load_env("a")["jsons"]["w"]["v"] == 1
     assert app.server_state.dirty_envs["a"] == int(edit_during_write)
     _age(app, "a")
     assert _sweep(app.server_state) == ([] if edit_during_write else ["a"])
@@ -542,7 +568,7 @@ def test_explicit_save_clears_only_snapshotted_edits(env_path, edit_during_write
 def test_overlapping_saves_do_not_clear_the_same_edit_twice(env_path, automatic_first):
     app = _make_app(env_path, save_interval=0, save_threshold=0)
     writer = experiments_handler.LivePaneWriter(app.server_state)
-    app.state["a"] = {"jsons": {"w": 1}, "reload": {}}
+    app.state["a"] = {"jsons": {"w": {"v": 1}}, "reload": {}}
     app.mark_dirty("a")
 
     def manual():
@@ -553,15 +579,15 @@ def test_overlapping_saves_do_not_clear_the_same_edit_twice(env_path, automatic_
             (app.flush_dirty, manual) if automatic_first else (manual, app.flush_dirty)
         )
         earlier = first()
-        app.state["a"]["jsons"]["w"] = 2
+        app.state["a"]["jsons"]["w"]["v"] = 2
         app.mark_dirty("a")
         later = second()
-        app.state["a"]["jsons"]["w"] = 3
+        app.state["a"]["jsons"]["w"]["v"] = 3
         app.mark_dirty("a")
         await asyncio.gather(earlier, later)
 
     asyncio.run(run())
-    assert app.storage.load_env("a")["jsons"]["w"] == 2
+    assert app.storage.load_env("a")["jsons"]["w"]["v"] == 2
     assert app.server_state.dirty_envs["a"] == 1
 
 
@@ -592,7 +618,7 @@ def test_browser_save_acknowledges_only_written_edits(
     app = _make_app(env_path, save_interval=0, save_threshold=0)
     sock = open_sub(app)
     sock.eid = "a"
-    app.state["a"] = {"jsons": {"w": 1}, "reload": {}}
+    app.state["a"] = {"jsons": {"w": {"v": 1}}, "reload": {}}
     app.mark_dirty("a")
 
     async def run():
@@ -608,14 +634,14 @@ def test_browser_save_acknowledges_only_written_edits(
         command = asyncio.create_task(sock.on_message(json.dumps(message)))
         write, args, done = await submitted
         if edit_during_write:
-            app.state["a"]["jsons"]["w"] = 2
+            app.state["a"]["jsons"]["w"]["v"] = 2
             app.mark_dirty("a")
         done.set_result(write(*args))
         await command
         await asyncio.sleep(0)  # save_all completes through a done callback
 
     asyncio.run(run())
-    assert app.storage.load_env("a")["jsons"]["w"] == 1
+    assert app.storage.load_env("a")["jsons"]["w"]["v"] == 1
     assert app.server_state.dirty_envs["a"] == int(edit_during_write)
     sock.eid = "main"
     _age(app, "a")
