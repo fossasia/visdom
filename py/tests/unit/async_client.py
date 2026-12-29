@@ -553,28 +553,57 @@ class TestAsyncVisdomConstruction(tornado.testing.AsyncTestCase):
             await client.shutdown()
 
     @gen_test
-    async def test_custom_on_refusal_callback_runs_on_status_path(self):
+    async def test_transport_instance_post_override_is_preserved(self):
+        """An instance-level ``transport.post`` override is also preserved."""
+        transport = _AsyncTransport("http://localhost", 8097)
+
+        async def _custom_post(url, data=None):
+            return "instance-body"
+
+        transport.post = _custom_post
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert await client.text("hello", win="w1") == "instance-body"
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_custom_on_refusal_callback_runs_on_loop_without_duplicate_log(self):
         """An injected ``_AsyncTransport`` with a custom ``on_refusal``
-        callback still receives status and body on bridged POSTs."""
+        callback runs on the event-loop thread, does not duplicate refusal
+        logging via ``_note_refusal``, and still records worker status."""
 
         class _FakeResponse:
             code = 403
             body = b'{"success": false, "error": "readonly"}'
 
+        loop_tid = threading.current_thread().ident
         recorded = []
         transport = _AsyncTransport("http://localhost", 8097)
-        transport.on_refusal = lambda code, body: recorded.append((code, body))
+        transport.on_refusal = lambda code, body: recorded.append(
+            (threading.current_thread().ident, code, body)
+        )
 
         async def _fake_fetch(_request):
             return _FakeResponse()
 
         transport._fetch = _fake_fetch
-        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
-        try:
-            assert recorded == [(403, '{"success": false, "error": "readonly"}')]
-            assert client.client._env_registered is False
-        finally:
-            await client.shutdown()
+        with patch("visdom.logger.warning") as warn:
+            client = await AsyncVisdom.create(
+                transport=transport, raise_exceptions=False
+            )
+            try:
+                assert recorded == [
+                    (loop_tid, 403, '{"success": false, "error": "readonly"}')
+                ]
+                assert client.client._env_registered is False
+                assert client.client._last_post_status == 403
+                refusal_warnings = [
+                    c for c in warn.call_args_list if "refused" in str(c)
+                ]
+                assert refusal_warnings == []
+            finally:
+                await client.shutdown()
 
 
 class TestTransportHTTPClient(tornado.testing.AsyncTestCase):

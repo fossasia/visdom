@@ -309,11 +309,15 @@ class _AsyncTransport(object):
 
     # -- Public surface -------------------------------------------------------
 
-    async def _post_response(self, url, data=None):
+    async def _post_response(self, url, data=None, *, skip_refusal=None):
         """POST ``data`` to ``url`` and return ``(status_code, body_text)``.
 
         Raises the ``requests`` exception the synchronous ``_send`` expects, so
-        callers cannot tell which transport produced the failure.
+        callers cannot tell which transport produced the failure. Any
+        ``on_refusal`` callback other than ``skip_refusal`` runs here on the
+        event-loop thread, preserving thread affinity for custom callbacks and
+        shared transports while letting a bridged client handle its own
+        ``_note_refusal`` on the calling worker thread.
         """
         await self._ensure_login()
         body = "" if data is None else data
@@ -333,6 +337,8 @@ class _AsyncTransport(object):
                 raise _as_requests_error(retry_error) from e
         self._connected = True
         text = response.body.decode("utf-8") if response.body else ""
+        if self.on_refusal is not None and self.on_refusal != skip_refusal:
+            self.on_refusal(response.code, text)
         return response.code, text
 
     async def post(self, url, data=None):
@@ -341,9 +347,7 @@ class _AsyncTransport(object):
         Raises the ``requests`` exception the synchronous ``_send`` expects, so
         callers cannot tell which transport produced the failure.
         """
-        status, text = await self._post_response(url, data)
-        if self.on_refusal is not None:
-            self.on_refusal(status, text)
+        _, text = await self._post_response(url, data)
         return text
 
     def close(self):
@@ -887,9 +891,10 @@ class _BridgedVisdom(Visdom):
         use_status_path = (
             isinstance(transport, _AsyncTransport)
             and type(transport).post is _AsyncTransport.post
+            and "post" not in getattr(transport, "__dict__", ())
         )
         coro = (
-            transport._post_response(url, data)
+            transport._post_response(url, data, skip_refusal=self._note_refusal)
             if use_status_path
             else transport.post(url, data)
         )
@@ -904,10 +909,15 @@ class _BridgedVisdom(Visdom):
         if use_status_path:
             status, text = result
             self._last_post_status = status
-            self._note_refusal(status, text)
-            on_refusal = transport.on_refusal
-            if on_refusal is not None and on_refusal != self._note_refusal:
-                on_refusal(status, text)
+            if (
+                transport.on_refusal is None
+                or transport.on_refusal == self._note_refusal
+            ):
+                self._note_refusal(status, text)
+            else:
+                # A custom or shared-transport on_refusal callback already ran
+                # on the event-loop thread; only record the worker's status.
+                self._last_response_status = status
             return text
         return result
 
