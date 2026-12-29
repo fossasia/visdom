@@ -226,6 +226,15 @@ def test_sankey_rejects_complex_link_values(offline_client, dtype):
         offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
 
 
+def test_sankey_accepts_empty_complex_weight_array(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=[], target=[], value=np.array([], dtype=np.complex128)
+        )
+    )
+    assert trace(sent)["link"]["value"] == []
+
+
 def test_sankey_sends_validated_weight_snapshot(capture_send):
     weights = np.array([1.0, 2.0])
     real_any = np.any

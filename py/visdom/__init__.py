@@ -6339,7 +6339,7 @@ class Visdom(object):
         assert (
             target == target.astype(int)
         ).all(), "sankey target indices must be integers"
-        if np.iscomplexobj(value) or (
+        if (value.size and np.iscomplexobj(value)) or (
             value.dtype == object
             and any(
                 isinstance(weight, (complex, np.complexfloating)) for weight in value
