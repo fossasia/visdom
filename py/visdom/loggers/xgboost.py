@@ -375,9 +375,7 @@ class VisdomXGBLogger(TrainingCallback):
                     value = log[-1]
                     if isinstance(value, tuple):
                         value = value[0]
-                    traces_by_win.setdefault(metric_name, []).append(
-                        (data_name, value)
-                    )
+                    traces_by_win.setdefault(metric_name, []).append((data_name, value))
 
             for win_name, entries in traces_by_win.items():
                 current_traces = {trace_name for trace_name, _ in entries}
@@ -448,9 +446,7 @@ class VisdomXGBLogger(TrainingCallback):
                             update=update_mode,
                         )
                         if res is False:
-                            raise RuntimeError(
-                                f"Failed to update trace '{trace_name}'"
-                            )
+                            raise RuntimeError(f"Failed to update trace '{trace_name}'")
                         pending.discard(trace_name)
                         self._traces.setdefault(win_name, set()).add(trace_name)
                 else:
