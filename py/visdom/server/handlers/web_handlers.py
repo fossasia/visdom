@@ -2468,8 +2468,9 @@ class TagsHandler(BaseHandler):
         """
         env = handler.state.get(eid)
         if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
-            if METADATA_KEY in env:
-                return read_experiment_metadata(eid, env[METADATA_KEY])
+            blob = env.get(METADATA_KEY)
+            if blob is not None:
+                return read_experiment_metadata(eid, blob)
         return await run_on_storage_executor(
             handler, _read_stored_experiment, handler.storage, eid
         )
@@ -2489,9 +2490,10 @@ class TagsHandler(BaseHandler):
         for eid, env in handler.state.items():
             if isinstance(env, LazyEnvData) and not env.is_loaded:
                 continue
-            if METADATA_KEY not in env:
+            blob = env.get(METADATA_KEY)
+            if blob is None:
                 continue
-            experiment = read_experiment_metadata(eid, env[METADATA_KEY])
+            experiment = read_experiment_metadata(eid, blob)
             if experiment is None:
                 experiments.pop(eid, None)
             else:

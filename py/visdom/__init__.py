@@ -179,7 +179,7 @@ logging.getLogger("requests").setLevel(logging.CRITICAL)
 logging.getLogger("urllib3").setLevel(logging.CRITICAL)
 logger = logging.getLogger(__name__)
 
-REFUSED_STATUSES = (401, 402, 403)
+REFUSED_STATUSES = (401, 402, 403, 409)
 REFUSALS_REMEMBERED = 100
 
 
@@ -187,7 +187,7 @@ def _one_line(text):
     return "".join(ch for ch in " ".join(text.split()) if ch.isprintable())
 
 
-def _refusal_reason(body):
+def _refusal_reason(body, status=None):
     """The reason a server gave for turning a request down, as one line."""
     text = (body or "").strip()
     try:
@@ -199,6 +199,8 @@ def _refusal_reason(body):
             if isinstance(parsed.get(key), str) and _one_line(parsed[key]):
                 return _one_line(parsed[key])[:200]
     if not text or text.startswith("<"):
+        if status == 409:
+            return "Conflict. The update was not applied."
         return "no reason given"
     return _one_line(text)[:200]
 
@@ -2206,10 +2208,12 @@ class Visdom(object):
 
         A hosted server answers 401, 402 or 403 for a key that is wrong,
         revoked or read-only, for a workspace this key may not reach, and for a
-        plan that is out of storage. The body still goes back to the caller,
-        as it does for any status, but on its own it reads as a window id, so a
-        script whose every plot was refused ran to the end looking as if it had
-        worked.
+        plan that is out of storage. Experiment writes can return 409 when a
+        run has finished or its metadata is unreadable.
+
+        The body still goes back to the caller, as it does for any status.
+        A script can mistake that body for a window id and appear to succeed
+        even when the server refused every plot.
 
         A warning and never an exception, whatever ``raise_exceptions`` says:
         a refused write has to look the way it does for ``requests``, which
@@ -2220,7 +2224,7 @@ class Visdom(object):
         if status not in REFUSED_STATUSES:
             return
         message = "The visdom server refused this request ({0}): {1}".format(
-            status, _refusal_reason(body)
+            status, _refusal_reason(body, status)
         )
         seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
         if message in seen:

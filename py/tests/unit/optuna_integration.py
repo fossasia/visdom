@@ -280,7 +280,7 @@ class TestOptunaRejectedWrites(unittest.TestCase):
     # What visdom hands back for a generic rejection with no status recorded.
     REJECTED = "<html><title>Visdom - Error</title></html>"
 
-    def test_rerun_into_a_finished_trial_env_warns(self):
+    def test_conflict_warns_about_finished_or_unreadable_experiments(self):
         viz = recording_viz()
         reject_with_status(viz, "experiment", 409)
         trial = make_trial()
@@ -289,8 +289,8 @@ class TestOptunaRejectedWrites(unittest.TestCase):
         with self.assertWarnsRegex(
             RuntimeWarning,
             "failed to log trial 0: visdom did not record it in env "
-            "'optuna_quadratic_trial_000000'.*already finished there"
-            ".*same dashboard_env, use a new one or delete",
+            "'optuna_quadratic_trial_000000'.*already finished or its metadata is unreadable"
+            ".*new dashboard_env",
         ):
             callback(make_study([trial]), trial)
         viz.log_metrics.assert_not_called()
@@ -304,8 +304,8 @@ class TestOptunaRejectedWrites(unittest.TestCase):
         callback = OptunaCallback(viz)
         with self.assertWarnsRegex(
             RuntimeWarning,
-            "'optuna_quadratic_trial_000000'.*already finished there"
-            ".*same study_name, use a new one or delete",
+            "'optuna_quadratic_trial_000000'.*already finished or its metadata is unreadable"
+            ".*new study_name",
         ):
             callback(make_study([trial]), trial)
 

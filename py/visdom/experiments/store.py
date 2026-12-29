@@ -53,7 +53,7 @@ def _check_keys(keys):
 
 def _decode_experiment(env_id, blob):
     """Decode a stored experiment without treating corrupt metadata as absent."""
-    if blob is _MISSING:
+    if blob is None:
         return None
     try:
         if not isinstance(blob, Mapping):
@@ -75,8 +75,6 @@ def _decode_experiment(env_id, blob):
 
 def read_experiment_metadata(env_id, blob):
     """Skip unreadable records on reads only. Writers must refuse to replace them."""
-    if blob is None:
-        return None
     try:
         return _decode_experiment(env_id, blob)
     except UnreadableExperimentError as error:
@@ -243,7 +241,7 @@ class ExperimentStore:
         would then fold the fork and its parent into one column.
         """
         env = self._load_env(env_id)
-        return env, _decode_experiment(env_id, env.get(METADATA_KEY, _MISSING))
+        return env, _decode_experiment(env_id, env.get(METADATA_KEY))
 
     def _read_metadata(self, env_id):
         """Return ``env_id``'s :class:`Experiment` without materialising its env.
@@ -396,7 +394,7 @@ class ExperimentStore:
             env, experiment = self._read(env_id)
         else:
             env = env_data
-            experiment = _decode_experiment(env_id, env.get(METADATA_KEY, _MISSING))
+            experiment = _decode_experiment(env_id, env.get(METADATA_KEY))
         if experiment is None:
             experiment = Experiment(env_id=env_id, name=env_id)
         if append:
@@ -628,7 +626,7 @@ class ExperimentStore:
         """
         # Explicit deletion also works when the metadata cannot be decoded.
         env = self._load_env(env_id)
-        if METADATA_KEY not in env:
+        if env.get(METADATA_KEY) is None:
             return False
         del env[METADATA_KEY]
         if self.persist is None:

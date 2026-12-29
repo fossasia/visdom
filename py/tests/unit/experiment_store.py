@@ -279,6 +279,20 @@ def test_unreadable_live_metadata_stays_untouched(live_experiments, live_state):
     assert live_state["bad"] == {"experiment": {"name": "incomplete"}}
 
 
+def test_null_experiment_is_missing_for_reads_and_writes(experiments, store):
+    env = {"jsons": {"w": {"id": "w"}}, "reload": {}, "experiment": None}
+    store.save_env("run", env)
+
+    assert experiments.get_experiment("run") is None
+    assert not experiments.delete_experiment("run")
+    with pytest.raises(KeyError):
+        experiments.finish_experiment("run")
+
+    experiments.log_metric("run", "loss", 0.2)
+    assert experiments.get_experiment("run").latest_metric_values() == {"loss": 0.2}
+    assert store.load_env("run")["jsons"] == env["jsons"]
+
+
 def test_get_missing_experiment_returns_none(experiments):
     """Envs with no experiment blob yield None (feature is opt-in)."""
     assert experiments.get_experiment("never_logged") is None

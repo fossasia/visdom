@@ -630,9 +630,9 @@ class OptunaCallback:
             # Trial envs come from dashboard_env when it is set, else study_name.
             rename = "dashboard_env" if self.dashboard_env is not None else "study_name"
             raise _WriteRejected(
-                "visdom did not record it in env {!r}: an experiment already "
-                "finished there. If an earlier run used the same {}, use a "
-                "new one or delete the old trial envs".format(env, rename)
+                "visdom did not record it in env {!r}: the experiment already "
+                "finished or its metadata is unreadable. Check the saved "
+                "experiment or use a new {}.".format(env, rename)
             )
         if status in (401, 403):
             raise _WriteRejected(

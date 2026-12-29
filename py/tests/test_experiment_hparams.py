@@ -157,7 +157,7 @@ class TestHparamsEndpoint(tornado.testing.AsyncHTTPTestCase):
             "bad",
             {"jsons": {}, "reload": {}, "experiment": {"env_id": "bad", "tags": None}},
         )
-        resp = self.hparams({"query": "lr < 0.01"})
+        resp = self.hparams({"query": "env_id = bad OR lr < 0.01"})
         self.assertEqual(resp.code, 200)
         self.assertEqual(self._env_ids(resp), ["run-b"])
 
