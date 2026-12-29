@@ -5544,7 +5544,17 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns in X"
 
-        positions = _label_list(Y) if rownames is None else rownames
+        if rownames is None:
+            positions = [
+                None
+                if isinstance(raw, (np.datetime64, np.timedelta64)) and np.isnat(raw)
+                else str(np.datetime64(raw, "D"))
+                if isinstance(raw, np.datetime64) and np.datetime_data(raw)[0] == "Y"
+                else label
+                for raw, label in zip(Y.flat, _label_list(Y))
+            ]
+        else:
+            positions = rownames
         data = []
         for k in range(X.shape[1]):
             _data = {

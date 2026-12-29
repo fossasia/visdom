@@ -904,9 +904,20 @@ def test_bar_stacked_sets_barmode(capture_send):
             np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[ns]"),
             ["2026-01-01T00:00:00.000000000", "2026-01-02T00:00:00.000000000"],
         ),
+        (np.array([10, 20], dtype="timedelta64[s]"), ["10 seconds", "20 seconds"]),
         (
-            np.array([10, 20], dtype="timedelta64[s]"),
-            ["10 seconds", "20 seconds"],
+            np.array(["2026", "2027"], dtype="datetime64[Y]"),
+            ["2026-01-01", "2027-01-01"],
+        ),
+        (np.array(["2026-01-01", "NaT"], dtype="datetime64[D]"), ["2026-01-01", None]),
+        (np.array([10, "NaT"], dtype="timedelta64[s]"), ["10 seconds", None]),
+        (np.array(["NaT", "ok"]), ["NaT", "ok"]),
+        (
+            np.array(
+                [np.datetime64("NaT", "D"), np.datetime64("2026", "Y"), "NaT"],
+                dtype=object,
+            ),
+            [None, "2026-01-01", "NaT"],
         ),
         (np.array([b"a", b"b"]), ["a", "b"]),
         (np.array([10, 20], dtype=np.int64), [10, 20]),
@@ -918,6 +929,11 @@ def test_bar_stacked_sets_barmode(capture_send):
         "datetime64-ms",
         "datetime64-ns",
         "timedelta64-s",
+        "datetime64-Y",
+        "datetime64-nat",
+        "timedelta64-nat",
+        "string-nat",
+        "object-temporal",
         "bytes",
         "int64",
         "float64",
@@ -925,10 +941,14 @@ def test_bar_stacked_sets_barmode(capture_send):
 )
 def test_bar_y_serializes_positions_as_json_safe(capture_send, positions, expected):
     """Y positions must serialize to JSON-safe strings or plain numbers."""
-    sent = capture_send(lambda v: v.bar(np.array([1.0, 2.0]), Y=positions))
-    assert sent["payload"]["data"][0]["x"] == expected
+    bar_heights = np.ones(len(positions))
+    sent = capture_send(lambda v: v.bar(bar_heights, Y=positions))
+    actual = sent["payload"]["data"][0]["x"]
+    assert actual == expected
+    assert [type(v) for v in actual] == [type(v) for v in expected]
     encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
     assert encoded["data"][0]["x"] == expected
+    assert [type(v) for v in encoded["data"][0]["x"]] == [type(v) for v in expected]
 
 
 def test_bar_explicit_rownames_override_temporal_y(capture_send):
