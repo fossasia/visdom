@@ -283,3 +283,135 @@ test('embedding pane handles global key events only while focused', async ({
     await request.post('/delete_env', { data: { eid: env } });
   }
 });
+
+test('embedding back and selection mode buttons do not trap keyboard focus', async ({
+  page,
+  request,
+}) => {
+  await page.route('**/circle-sprite.png', (route) =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+        'base64'
+      ),
+    })
+  );
+
+  const env = `embedding-keyboard-${Date.now()}`;
+  const response = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'embedding-keyboard',
+      opts: { title: 'Embedding keyboard controls' },
+      data: [
+        {
+          type: 'embeddings',
+          content: {
+            data: [
+              {
+                position: [0, 0],
+                group: 0,
+                name: 'Entity 0',
+                label: 0,
+                idx: 0,
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  expect(response.ok()).toBe(true);
+
+  const drilldown = await request.post('/update', {
+    data: {
+      eid: env,
+      win: 'embedding-keyboard',
+      data: {
+        update_type: 'RegionSelected',
+        points: [
+          {
+            position: [0.25, 0.25],
+            group: 0,
+            name: 'Entity 0',
+            label: 0,
+            idx: 0,
+          },
+        ],
+      },
+    },
+  });
+  expect(drilldown.ok()).toBe(true);
+
+  try {
+    await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
+    const pane = page.locator('.window').filter({
+      has: page.getByText('Embedding keyboard controls', { exact: true }),
+    });
+    const backButton = pane.locator('[role="button"][title="Go back"]');
+    const selectionButton = pane.locator(
+      '[role="button"][title="Selection mode"]'
+    );
+    const selectionHint = pane.getByText(
+      'Selection mode: Drag a selection around points to re-run embeddings on'
+    );
+
+    const title = pane.getByText('Embedding keyboard controls', { exact: true });
+    await expect(title).toBeVisible();
+    await title.click();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+
+    await expect(backButton).toBeVisible();
+    await expect(selectionButton).toBeVisible();
+
+    // Tab and Shift+Tab move focus away from both buttons even while the pane is focused.
+    await backButton.focus();
+    await expect(backButton).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(selectionButton).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(backButton).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(selectionButton).toBeFocused();
+
+    // Back button has an accurate tooltip.
+    await expect(backButton).toHaveAttribute('title', 'Go back');
+
+    // Tab and modifier shortcuts are not prevented while the pane is focused.
+    const layoutWrapper = page.locator('.no-focus');
+    for (const init of [
+      { key: 'Tab' },
+      { key: 'r', ctrlKey: true },
+      { key: 'l', metaKey: true },
+      { key: 'ArrowLeft', altKey: true },
+    ]) {
+      const prevented = await layoutWrapper.evaluate((el, eventInit) => {
+        const event = new KeyboardEvent('keydown', {
+          ...eventInit,
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(event);
+        return event.defaultPrevented;
+      }, init);
+      expect(prevented).toBe(false);
+    }
+
+    // Space and Enter toggle selection mode.
+    await page.keyboard.press('Space');
+    await expect(selectionHint).toBeVisible();
+    await page.keyboard.press('Space');
+    await expect(selectionHint).toBeHidden();
+    await page.keyboard.press('Enter');
+    await expect(selectionHint).toBeVisible();
+    await page.keyboard.press('Enter');
+    await expect(selectionHint).toBeHidden();
+
+    // Mouse click still activates selection mode.
+    await selectionButton.click();
+    await expect(selectionHint).toBeVisible();
+  } finally {
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});

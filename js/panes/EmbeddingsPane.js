@@ -56,7 +56,15 @@ class EmbeddingsPane extends React.Component {
       case 'keydown':
       case 'keypress': {
         const tag = e.target.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        if (
+          tag !== 'INPUT' &&
+          tag !== 'TEXTAREA' &&
+          tag !== 'SELECT' &&
+          e.key !== 'Tab' &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey
+        ) {
           e.preventDefault();
         }
         break;
@@ -756,14 +764,16 @@ class Scene extends React.Component {
                 },
                 unselectedStyles
               )}
-              title="Selection mode"
+              title="Go back"
               onClick={(e) => {
                 e.preventDefault();
                 this.props.onGoBack();
               }}
               onKeyDown={(e) => {
-                e.preventDefault();
-                if (e.keyCode === 13) this.props.onGoBack();
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  this.props.onGoBack();
+                }
               }}
             >
               {'\u2190'}
@@ -789,9 +799,10 @@ class Scene extends React.Component {
               this.setState({ selectMode: !this.state.selectMode });
             }}
             onKeyDown={(e) => {
-              e.preventDefault();
-              if (e.keyCode === 13)
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
                 this.setState({ selectMode: !this.state.selectMode });
+              }
             }}
           >
             <span
