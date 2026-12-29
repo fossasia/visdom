@@ -2,7 +2,7 @@ pytest>=9.2.0
 pytest-cov
 pytest-split
 matplotlib
-plotly>=7.2.0
+plotly>=7.3.0
 numpy
 av
 tensorflow

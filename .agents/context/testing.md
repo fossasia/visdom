@@ -24,7 +24,7 @@ excluded via `norecursedirs` so helpers are importable but never collected.
 ## Run E2E / Visual Tests (Playwright)
 
 ```bash
-npx playwright install chromium     # Install the browser once
+npx playwright install chromium firefox     # Install the browsers once
 npm test                            # WebSocket functional tests
 npm run test:polling                # Polling functional tests
 npm run test:gui                    # Interactive UI
@@ -152,7 +152,7 @@ pytest -m integration --collect-only -q -o addopts="" | tail -1
 ```
 
 If those stop adding up, a file lost its marker. The counts assume the optional test
-dependencies are installed: `unit/keras_logger.py` and `unit/test_xgboost_logger.py` need
+dependencies are installed: `unit/keras_logger.py` and `unit/xgboost_logger.py` need
 `tensorflow` and `xgboost` (both in `test-requirements.txt`), and their tests count towards
 the `unit` total.
 

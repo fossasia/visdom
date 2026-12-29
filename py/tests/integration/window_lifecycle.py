@@ -557,6 +557,125 @@ class TestClientCreatesWithoutPreflight(VisdomHTTPTestCase):
                         np.concatenate(pieces, axis=axis).tolist(),
                     )
 
+    def test_heatmap_appends_keep_the_colormap_unless_given_another(self):
+        vis = self.client(use_preflight_checks=False)
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            with self.subTest(update=update):
+                extra = np.ones((1, 2) if update.endswith("Row") else (2, 1))
+                vis.heatmap(np.ones((2, 2)), win=update, opts=dict(colormap="Electric"))
+                vis.heatmap(extra, win=update, update=update)
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["colorscale"], "Electric")
+                self.assertEqual(
+                    np.shape(trace["z"]), (3, 2) if extra.shape[0] == 1 else (2, 3)
+                )
+
+                vis.heatmap(extra, win=update, update=update, opts=dict(colormap="Hot"))
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["colorscale"], "Hot")
+
+    def test_heatmap_append_with_ndarray_labels_keeps_the_colormap(self):
+        vis = self.client(use_preflight_checks=False)
+        columns = np.array(["a", "b"])
+        vis.heatmap(
+            np.ones((2, 2)),
+            win="hm",
+            opts=dict(
+                colormap="Electric", columnnames=columns, rownames=np.array([1, 2])
+            ),
+        )
+        vis.heatmap(
+            np.ones((1, 2)),
+            win="hm",
+            update="appendRow",
+            opts=dict(columnnames=columns, rownames=np.array([3])),
+        )
+        trace = self.get_win_data("hm")["content"]["data"][0]
+        self.assertEqual(trace["colorscale"], "Electric")
+        self.assertEqual(trace["x"], ["a", "b"])
+        self.assertEqual(trace["y"], [1, 2, 3])
+        self.assertEqual(np.shape(trace["z"]), (3, 2))
+
+    def test_heatmap_append_with_reused_opts_keeps_the_current_colormap(self):
+        vis = self.client(use_preflight_checks=False)
+        opts = dict(title="Heat")
+        vis.heatmap(np.ones((2, 2)), win="hm", opts=opts)
+        self.assertEqual(opts, {"title": "Heat"})
+
+        row = np.ones((1, 2))
+        vis.heatmap(row, win="hm", update="appendRow", opts=dict(colormap="Hot"))
+        vis.heatmap(row, win="hm", update="appendRow", opts=opts)
+        trace = self.get_win_data("hm")["content"]["data"][0]
+        self.assertEqual(trace["colorscale"], "Hot")
+
+    def test_heatmap_append_after_a_remove_gets_the_default_colormap(self):
+        vis = self.client(use_preflight_checks=False)
+        data = np.array([[1.0, np.nan], [3.0, 4.0]])
+        for update in ("appendRow", "appendColumn", "prependRow", "prependColumn"):
+            for given, expected in ((None, "Viridis"), ("Hot", "Hot")):
+                for nancolor in (None, "red"):
+                    with self.subTest(update=update, given=given, nancolor=nancolor):
+                        win = "{}_{}_{}".format(update, given, nancolor)
+                        vis.heatmap(data, win=win)
+                        vis.heatmap(None, win=win, update="remove")
+                        self.assertEqual(self.get_win_data(win)["content"]["data"], [])
+                        opts = {} if given is None else dict(colormap=given)
+                        if nancolor is not None:
+                            opts["nancolor"] = nancolor
+                        vis.heatmap(data, win=win, update=update, opts=opts)
+                        traces = self.get_win_data(win)["content"]["data"]
+                        self.assertEqual(len(traces), 1 if nancolor is None else 2)
+                        self.assertEqual(traces[-1]["z"], [[1.0, None], [3.0, 4.0]])
+                        self.assertEqual(traces[-1]["colorscale"], expected)
+                        if nancolor is not None:
+                            self.assertEqual(
+                                traces[0]["colorscale"], [[0, "red"], [1, "red"]]
+                            )
+                            continue
+
+                        vis.heatmap(data, win=win, update=update, opts=opts)
+                        again = self.get_win_data(win)["content"]["data"]
+                        size = (4, 2) if update.endswith("Row") else (2, 4)
+                        self.assertEqual(
+                            [np.shape(trace["z"]) for trace in again],
+                            [size] * len(traces),
+                        )
+                        self.assertEqual(
+                            [trace["colorscale"] for trace in again],
+                            [trace["colorscale"] for trace in traces],
+                        )
+
+    def test_scatter_updates_apply_new_labels_and_an_explicit_size(self):
+        vis = self.client(use_preflight_checks=False)
+        points = np.array([[1.0, 2.0], [3.0, 4.0]])
+        for update, text, size in (
+            ("append", ["", "", "a", "b"], [5, 10, 30, 30]),
+            ("replace", ["a", "b"], 30),
+        ):
+            with self.subTest(update=update):
+                vis.scatter(points, win=update, opts=dict(markersize=np.array([5, 10])))
+                vis.scatter(
+                    points,
+                    win=update,
+                    update=update,
+                    opts=dict(textlabels=["a", "b"], markersize=30),
+                )
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["mode"], "markers+text")
+                self.assertEqual(trace["text"], text)
+                self.assertEqual(trace["marker"]["size"], size)
+
+    def test_line_update_without_opts_keeps_the_markers_and_sizes(self):
+        vis = self.client(use_preflight_checks=False)
+        opts = dict(markers=True, markersize=np.array([5, 10]))
+        for update in ("append", "replace"):
+            with self.subTest(update=update):
+                vis.line([1, 2], [0, 1], win=update, opts=opts)
+                vis.line([3, 4], [2, 3], win=update, update=update)
+                trace = self.get_win_data(update)["content"]["data"][0]
+                self.assertEqual(trace["mode"], "lines+markers")
+                self.assertEqual(trace["marker"]["size"][:2], [5, 10])
+
 
 class TestNamedAppendsWithALegend(VisdomHTTPTestCase):
     client = TestClientCreatesWithoutPreflight.client
