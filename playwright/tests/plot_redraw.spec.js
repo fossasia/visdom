@@ -438,6 +438,49 @@ test('closing a 3D pane waits for its redraw and purges only that plot', async (
   expect(await survivor.evaluate((gl) => gl.isContextLost())).toBe(false);
 });
 
+test('a shape drawn while the plot is updating is saved', async ({
+  page,
+  request,
+}) => {
+  const eid = 'draw-while-updating-' + Date.now();
+  const win = 'loss';
+  const trace = (x) => ({ type: 'scatter', name: 'loss', x, y: x });
+  await request.post('/events', {
+    data: { eid, win, opts: {}, layout: {}, data: [trace([0, 1, 2])] },
+  });
+  await page.goto('/env/' + eid);
+  const graph = page.locator(plotSelector);
+  await graph.hover();
+  await graph.getByRole('button', { name: 'Draw open freeform' }).click();
+
+  let updating = true;
+  const updates = (async () => {
+    for (let i = 3; updating; i++) {
+      await request.post('/update', {
+        data: { eid, win, append: true, data: [trace([i])] },
+      });
+      await page.waitForTimeout(50);
+    }
+  })();
+
+  const area = await graph.locator('.nsewdrag').first().boundingBox();
+  await page.mouse.move(area.x + 40, area.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(area.x + 90, area.y + 60, { steps: 5 });
+  await page.mouse.up();
+  // the page saves an edit 300 ms after it was made
+  await page.waitForTimeout(1000);
+  updating = false;
+  await updates;
+
+  const saved = await request.post('/win_data', { data: { eid, win } });
+  expect((await saved.json()).content.layout.shapes).toHaveLength(1);
+  await page.reload();
+  await expect
+    .poll(() => graph.evaluate((el) => el.layout?.shapes?.length))
+    .toBe(1);
+});
+
 test('a live rolling trace keeps its newest samples', async ({
   page,
   request,

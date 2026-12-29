@@ -493,6 +493,7 @@ var PlotPane = (props) => {
   useEffect(() => {
     const plotElement = plotlyRef.current;
     if (!plotElement) return;
+    let savePending = null;
 
     const handleRelayout = (eventdata) => {
       for (const key of Object.keys(plotElement.layout).filter(isScene)) {
@@ -508,7 +509,8 @@ var PlotPane = (props) => {
       if (!touchedShapes && !dragged.length) return;
 
       clearTimeout(layoutUpdateTimeout.current);
-      layoutUpdateTimeout.current = setTimeout(() => {
+      savePending = () => {
+        savePending = null;
         const shapes = plotElement.layout?.shapes || [];
         const patch = { shapes };
 
@@ -532,13 +534,17 @@ var PlotPane = (props) => {
           patch,
           isHistory ? actualSelected : undefined
         );
-      }, 300);
+      };
+      layoutUpdateTimeout.current = setTimeout(savePending, 300);
     };
 
     plotElement.on('plotly_relayout', handleRelayout);
     return () => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
       clearTimeout(layoutUpdateTimeout.current);
+      // New data can arrive before the timer fires. Save the edit now, while
+      // the plot still has it.
+      if (savePending) savePending();
     };
   }, [props.envID, props.id, actualSelected, content]);
 
