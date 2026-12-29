@@ -4532,8 +4532,12 @@ class Visdom(object):
 
         - `opts.numbins`: number of bins (`number`; default = 30)
         """
-        X = np.atleast_1d(np.squeeze(np.asarray(X)))
+        # Preserve a masked array's mask (np.asarray would drop it), then
+        # exclude masked observations from the bins and the data range.
+        X = np.atleast_1d(np.squeeze(np.ma.asarray(X)))
         assert X.ndim == 1, "X should be one-dimensional"
+        if np.ma.is_masked(X):
+            X = X.compressed()
 
         opts = {} if opts is None else dict(opts)
         opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))

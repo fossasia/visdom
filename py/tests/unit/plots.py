@@ -806,6 +806,16 @@ def test_histogram_bin_edges_span_data_range(capture_send):
     assert x[-1] == 99.0
 
 
+def test_histogram_masked_values_are_excluded(capture_send):
+    """Regression: np.asarray() dropped the mask, so masked observations
+    were binned as real data and widened the histogram range."""
+    X = np.ma.masked_array([1.0, 2.0, 100.0], mask=[False, False, True])
+    sent = capture_send(lambda v: v.histogram(X))
+    trace = sent["payload"]["data"][0]
+    assert sum(trace["y"]) == 2
+    assert max(trace["x"]) < 3.0
+
+
 def test_histogram_size_one_x_renders(capture_send):
     """Regression test for #1787: a single-value X used to collapse to a
     0-d array via an unconditional np.squeeze() and fail the ndim assert."""
