@@ -605,5 +605,141 @@ class TestHparamsUpdateRaces(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(self.window()["title"], "renamed")
 
 
+class TestHparamsUpdateValidation(tornado.testing.AsyncHTTPTestCase):
+    """POST /experiments/hparams/update answers 400 for a body it cannot read.
+
+    The body used to be decoded with a bare ``json_decode`` and its ``eid`` and
+    ``opts`` used as given, so a body that was not JSON, was not an object, or
+    carried one of those under the wrong type escaped as the exception it
+    raised and a 500 -- for ``opts``, only after the pane's content had already
+    been rebuilt. These tests hold every one of those shapes to a 400 naming
+    the field, and to the guarantee that comes with it: a refused request
+    rebuilds nothing, so the pane keeps the content and title it had.
+    """
+
+    def setUp(self):
+        self._tmp_dir = tempfile.mkdtemp(prefix="visdom_exp_hparams_upd_valid_")
+        super().setUp()
+        self.store = ExperimentStore(self._app.storage)
+        self.store.log_experiment("run-a", params={"lr": 0.1})
+        self.store.log_metric("run-a", "acc", 0.80)
+        self.store.log_experiment("run-b", params={"lr": 0.001})
+        self.store.log_metric("run-b", "acc", 0.95)
+        self.create({"query": "lr < 0.01", "win": "hp1"})
+
+    def tearDown(self):
+        super().tearDown()
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    def get_app(self):
+        self._app = Application(port=self.get_http_port(), env_path=self._tmp_dir)
+        return self._app
+
+    def update_raw(self, body):
+        """POST a body exactly as given, so a test can send JSON that is not."""
+        return self.fetch(
+            "/experiments/hparams/update",
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    def create(self, body):
+        return self.fetch(
+            "/experiments/hparams",
+            method="POST",
+            body=json.dumps(body),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def _window(self, win_id, eid="main"):
+        return self._app.state[eid]["jsons"][win_id]
+
+    def test_a_body_that_is_not_json_is_400(self):
+        resp = self.update_raw("{not json")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_body_that_is_not_an_object_is_400(self):
+        resp = self.update_raw("[1, 2, 3]")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be an object", resp.reason)
+
+    def test_a_blank_body_names_no_window_so_it_is_400(self):
+        for body in (b"", b"   "):
+            resp = self.update_raw(body)
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'win' is required", resp.reason)
+
+    def test_a_non_string_eid_is_400_and_rebuilds_nothing(self):
+        before = dict(self._window("hp1"))
+        for eid in (5, ["main"], True):
+            resp = self.update_raw(
+                json.dumps({"win": "hp1", "eid": eid, "query": "lr < 1"})
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'eid' must be a string", resp.reason)
+        self.assertEqual(self._window("hp1"), before)
+
+    def test_opts_that_are_not_an_object_are_400_and_rebuild_nothing(self):
+        """The old code reached the ``opts`` merge only after the rebuild."""
+        before = dict(self._window("hp1"))
+        for opts in (5, "sweep", ["lr"]):
+            resp = self.update_raw(
+                json.dumps({"win": "hp1", "query": "lr < 1", "opts": opts})
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'opts' must be an object", resp.reason)
+        # the refused selection never ran: run-a is still left out.
+        records = self._window("hp1")["content"]["records"]
+        self.assertEqual([record["env_id"] for record in records], ["run-b"])
+        self.assertEqual(self._window("hp1"), before)
+
+    def test_data_that_is_not_an_object_is_400_and_rebuilds_nothing(self):
+        """The rebuild is built from the selection, so a body that sends a
+        ``data`` that is not an object is refused before anything is read.
+        A ``null`` is supplied, not omitted, so it is refused like the rest."""
+        before = dict(self._window("hp1"))
+        for data in (5, "junk", [], None):
+            resp = self.update_raw(
+                json.dumps({"win": "hp1", "query": "lr < 1", "data": data})
+            )
+            self.assertEqual(resp.code, 400)
+            self.assertIn("'data' must be an object", resp.reason)
+        self.assertEqual(self._window("hp1"), before)
+
+    def test_a_body_nested_past_the_recursion_limit_is_400(self):
+        """Unterminated, so the parse fails on every Python: where the
+        recursion limit ends it early the failure is the depth, and where
+        it does not, there is no closing bracket to find. Either way it is
+        the decoder that refuses the body, where the ``RecursionError`` it
+        raises used to escape as a 500."""
+        resp = self.update_raw("[" * 100_000)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("request body must be valid JSON", resp.reason)
+
+    def test_a_deep_balanced_body_is_still_never_a_500(self):
+        """A balanced body this deep decodes on Pythons whose parser reads
+        past it, and the object rule then refuses the array -- on the
+        others the decoder refuses the depth first. Which of the two rules
+        fires depends on the Python, so only the code is asserted here. The
+        object rule itself is asserted separately, on a body every Python
+        decodes, by ``test_a_body_that_is_not_an_object_is_400`` above."""
+        resp = self.update_raw("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(resp.code, 400)
+
+    def test_the_requests_the_client_sends_still_answer(self):
+        """A refresh and an opts override still rebuild the pane as before."""
+        resp = self.update_raw(
+            json.dumps({"win": "hp1", "query": "lr < 1", "opts": {"title": "Wide"}})
+        )
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self._window("hp1")["title"], "Wide")
+        records = self._window("hp1")["content"]["records"]
+        self.assertEqual(
+            sorted(record["env_id"] for record in records), ["run-a", "run-b"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

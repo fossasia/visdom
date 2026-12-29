@@ -14,8 +14,11 @@ subsequent ``/update`` mutates it. Both are pure, and both were previously
 covered only indirectly through HTTP tests.
 """
 
+from copy import deepcopy
+
 import pytest
 
+from visdom.server.handlers.web_handlers import UpdateHandler
 from visdom.utils.server_utils import update_window, window
 
 from testutils.payloads import content_args, plot_data, window_args
@@ -251,6 +254,265 @@ def test_new_layout_keys_are_added(plot_pane):
     assert plot_pane["content"]["layout"]["xaxis"] == {"type": "log"}
 
 
+def test_options_only_layout_update_preserves_nested_fields(plot_pane):
+    layout = plot_pane["content"]["layout"]
+    layout.update(
+        xaxis={"range": [0, 5], "title": {"text": "old", "font": {"size": 18}}},
+        margin={"l": 5, "r": 10, "t": 15, "b": 20},
+    )
+    update_window(
+        plot_pane,
+        {"layout": {"xaxis": {"title": {"text": "epoch"}}, "margin": {"l": 7}}},
+    )
+    assert layout["xaxis"] == {
+        "range": [0, 5],
+        "title": {"text": "epoch", "font": {"size": 18}},
+    }
+    assert layout["margin"] == {"l": 7, "r": 10, "t": 15, "b": 20}
+
+
+def test_options_only_layout_update_replaces_range_array(plot_pane):
+    layout = plot_pane["content"]["layout"]
+    layout["xaxis"] = {"range": [0, 5], "title": {"text": "epoch"}}
+    update_window(plot_pane, {"layout": {"xaxis": {"range": [2, 8]}}})
+    assert layout["xaxis"] == {"range": [2, 8], "title": {"text": "epoch"}}
+
+
+@pytest.mark.parametrize("axis", ["yaxis", "yaxis2"])
+def test_tick_step_keeps_custom_ticks_supplied_in_the_same_update(plot_pane, axis):
+    layout = plot_pane["content"]["layout"]
+    layout[axis] = {"tickvals": [0, 3], "ticktext": ["start", "end"]}
+    update_window(plot_pane, {"layout": {axis: {"dtick": 2, "tickvals": [1, 4]}}})
+    assert layout[axis] == {"dtick": 2, "tickvals": [1, 4]}
+
+
+def test_none_window_options_preserve_existing_plot(capture_send, plot_pane):
+    layout = plot_pane["content"]["layout"]
+    layout.update(
+        showlegend=True,
+        xaxis={"range": [0, 5]},
+        margin={"l": 5, "r": 10, "t": 15, "b": 20},
+    )
+    sent = capture_send(
+        lambda v: v.update_window_opts(
+            "w1", {"title": "new", "legend": None, "tight_layout": None}
+        )
+    )
+    update_window(plot_pane, sent["payload"])
+    assert layout == {
+        "title": {"text": "new"},
+        "showlegend": True,
+        "xaxis": {"range": [0, 5]},
+        "margin": {"l": 5, "r": 10, "t": 15, "b": 20},
+    }
+
+
+def test_content_update_keeps_layout_replacement_semantics(plot_pane):
+    layout = plot_pane["content"]["layout"]
+    layout["xaxis"] = {"range": [0, 5]}
+    update_window(
+        plot_pane,
+        {"data": [plot_data()], "layout": {"xaxis": {"title": {"text": "new"}}}},
+    )
+    assert layout["xaxis"] == {"title": {"text": "new"}}
+
+
+@pytest.mark.parametrize(
+    "reset,expected",
+    [
+        ({"xaxis": {}}, {"xaxis": {}, "margin": {"l": 5}}),
+        (
+            {"xaxis": {"title": {}}},
+            {"xaxis": {"range": [0, 5], "title": {}}, "margin": {"l": 5}},
+        ),
+        (
+            {"margin": {}},
+            {"xaxis": {"range": [0, 5], "title": {"text": "epoch"}}, "margin": {}},
+        ),
+    ],
+)
+def test_empty_layout_dict_explicitly_resets_object(
+    capture_send, plot_pane, reset, expected
+):
+    plot_pane["content"]["layout"] = {
+        "xaxis": {"range": [0, 5], "title": {"text": "epoch"}},
+        "margin": {"l": 5},
+    }
+    sent = capture_send(
+        lambda v: v.update_window_opts("w1", {"layoutopts": {"plotly": reset}})
+    )
+    update_window(plot_pane, sent["payload"])
+    assert plot_pane["content"]["layout"] == expected
+
+
+def test_none_nested_layout_fields_do_not_clear_axis(capture_send, plot_pane):
+    plot_pane["content"]["layout"] = {"xaxis": {"range": [0, 5]}}
+    sent = capture_send(
+        lambda v: v.update_window_opts(
+            "w1", {"layoutopts": {"plotly": {"xaxis": {"range": None}}}}
+        )
+    )
+    update_window(plot_pane, sent["payload"])
+    assert plot_pane["content"]["layout"] == {"xaxis": {"range": [0, 5]}}
+
+
+@pytest.mark.parametrize(
+    "initial",
+    [{}, {"title": "old"}, {"title": {"text": "old", "font": {"size": 18}}}],
+)
+@pytest.mark.parametrize("title_update", [{"text": None}, {"font": {"size": None}}])
+def test_raw_none_only_layout_dict_is_omitted(plot_pane, initial, title_update):
+    plot_pane["content"]["layout"] = deepcopy(initial)
+    update_window(plot_pane, {"layout": {"title": title_update}})
+    assert plot_pane["content"]["layout"] == initial
+
+
+def test_raw_layout_replacements_omit_none_and_keep_explicit_values(plot_pane):
+    updates = {
+        "title": {"text": None, "font": {"size": 18, "color": None}},
+        "xaxis": {"range": None, "autorange": False},
+        "margin": {"l": 0},
+    }
+    original = deepcopy(updates)
+    update_window(plot_pane, {"layout": updates})
+    assert plot_pane["content"]["layout"] == {
+        "title": {"font": {"size": 18}},
+        "showlegend": False,
+        "xaxis": {"autorange": False},
+        "margin": {"l": 0},
+    }
+    assert updates == original
+
+
+@pytest.mark.parametrize("title_update", [{}, {"font": {}}, {"text": None, "font": {}}])
+def test_raw_empty_dict_resets_survive_normalization(plot_pane, title_update):
+    update_window(plot_pane, {"layout": {"title": title_update}})
+    assert plot_pane["content"]["layout"]["title"] == (
+        {} if not title_update else {"font": {}}
+    )
+
+
+@pytest.fixture
+def scene_pane():
+    scene = {
+        "xaxis": {"title": {"text": "x"}, "range": [0, 10]},
+        "zaxis": {"title": {"text": "depth"}},
+        "aspectmode": "cube",
+    }
+    return window(window_args(layout={"title": "3d", "scene": scene}))
+
+
+def test_scene_update_keeps_the_title_and_range_of_the_axis_it_names(scene_pane):
+    update_window(
+        scene_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    )
+    scene = scene_pane["content"]["layout"]["scene"]
+    assert scene["xaxis"] == {
+        "title": {"text": "x"},
+        "range": [0, 10],
+        "showticklabels": False,
+    }
+    assert scene["zaxis"] == {"title": {"text": "depth"}}
+    assert scene["aspectmode"] == "cube"
+
+
+def test_options_only_scene_update_preserves_title_font_and_applies_step(
+    capture_send, scene_pane
+):
+    scene = scene_pane["content"]["layout"]["scene"]
+    scene["xaxis"].update(
+        title={"text": "x", "font": {"size": 18}},
+        tickvals=[0, 3],
+        ticktext=["start", "end"],
+        tickmode="array",
+        nticks=2,
+    )
+    sent = capture_send(
+        lambda v: v.update_window_opts("w1", {"xlabel": "epoch", "xtickstep": 2})
+    )
+    update_window(scene_pane, sent["payload"])
+    assert scene["xaxis"] == {
+        "title": {"text": "epoch", "font": {"size": 18}},
+        "range": [0, 10],
+        "dtick": 2,
+    }
+    assert scene["zaxis"] == {"title": {"text": "depth"}}
+    assert scene["aspectmode"] == "cube"
+
+
+@pytest.mark.parametrize("reset", [{}, {"xaxis": {}}])
+def test_options_only_scene_update_accepts_explicit_resets(scene_pane, reset):
+    expected = (
+        {
+            "xaxis": {},
+            "zaxis": {"title": {"text": "depth"}},
+            "aspectmode": "cube",
+        }
+        if reset
+        else {}
+    )
+    update_window(scene_pane, {"layout": {"scene": reset}})
+    assert scene_pane["content"]["layout"]["scene"] == expected
+
+
+def test_scene_update_drops_the_tick_count_of_the_step_it_replaces(scene_pane):
+    title = scene_pane["content"]["layout"]["scene"]["zaxis"]["title"]
+    axis = {"range": [0, 10], "dtick": 5, "nticks": 2}
+    update_window(scene_pane, {"layout": {"scene": {"zaxis": axis}}})
+    assert scene_pane["content"]["layout"]["scene"]["zaxis"]["nticks"] == 2
+
+    args = {"layout": {"scene": {"zaxis": {"range": [0, 10], "dtick": 0}}}}
+    update_window(scene_pane, args)
+    assert scene_pane["content"]["layout"]["scene"]["zaxis"] == {
+        "title": title,
+        "range": [0, 10],
+        "dtick": 0,
+    }
+
+
+def test_scene_update_is_ignored_on_a_2d_pane(plot_pane):
+    update_window(
+        plot_pane, {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    )
+    assert "scene" not in plot_pane["content"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "scene, noop",
+    [
+        ({"aspectmode": "cube"}, True),
+        ({"zaxis": {"title": {"text": "depth"}}}, True),
+        ({"xaxis": {"range": [0, 10]}}, True),
+        ({"xaxis": {"showticklabels": False}}, False),
+        # a null for a key the scene does not have still adds that key
+        ({"camera": None}, False),
+    ],
+)
+def test_noop_check_agrees_with_the_scene_merge(scene_pane, scene, noop):
+    args = {"layout": {"scene": scene}}
+    assert UpdateHandler.window_args_are_noops(scene_pane, args) is noop
+
+
+def test_scene_update_on_a_2d_pane_is_a_noop(plot_pane):
+    args = {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    assert UpdateHandler.window_args_are_noops(plot_pane, args) is True
+
+
+@pytest.fixture
+def bare_3d_pane():
+    """A 3D pane made with an empty layout, as ``plotlyplot`` allows."""
+    trace = {"type": "scatter3d", "x": [1], "y": [2], "z": [3]}
+    return window(window_args(data=[trace], layout={}))
+
+
+def test_scene_update_creates_the_scene_of_a_bare_3d_pane(bare_3d_pane):
+    args = {"layout": {"scene": {"xaxis": {"showticklabels": False}}}}
+    assert UpdateHandler.window_args_are_noops(bare_3d_pane, args) is False
+    update_window(bare_3d_pane, args)
+    scene = bare_3d_pane["content"]["layout"]["scene"]
+    assert scene == {"xaxis": {"showticklabels": False}}
+
+
 @pytest.mark.parametrize("args", [{"layout": {"title": None}}, {}])
 def test_layout_is_left_alone(plot_pane, args):
     update_window(plot_pane, args)
@@ -337,3 +599,51 @@ def test_legend_renames_traces_positionally(two_trace_pane, legend, expected):
 def test_named_update_targets_one_trace(two_trace_pane, name, legend, expected):
     update_window(two_trace_pane, {"name": name, "opts": {"legend": legend}})
     assert trace_names(two_trace_pane) == expected
+
+
+@pytest.mark.parametrize("name", [None, "val"])
+def test_none_legend_leaves_trace_names_alone(two_trace_pane, name):
+    update_window(two_trace_pane, {"name": name, "opts": {"legend": None}})
+    assert trace_names(two_trace_pane) == ["train", "val"]
+
+
+@pytest.mark.parametrize("legend", ["ab", 3, {"a": 1}])
+def test_non_sequence_legend_is_ignored(two_trace_pane, legend):
+    update_window(two_trace_pane, {"opts": {"legend": legend}})
+    assert trace_names(two_trace_pane) == ["train", "val"]
+
+
+def test_none_legend_does_not_block_other_opts(two_trace_pane):
+    update_window(two_trace_pane, {"opts": {"legend": None, "title": "t"}})
+    assert two_trace_pane["title"] == "t"
+
+
+@pytest.mark.parametrize("legend", ["ab", 3, True, {"a": 1}])
+def test_invalid_legend_is_not_stored_on_the_pane(two_trace_pane, legend):
+    update_window(two_trace_pane, {"opts": {"legend": legend, "title": "t"}})
+    assert "legend" not in two_trace_pane
+    assert two_trace_pane["title"] == "t"
+
+
+def test_valid_legend_is_stored_on_the_pane(two_trace_pane):
+    update_window(two_trace_pane, {"opts": {"legend": ["a", "b"]}})
+    assert two_trace_pane["legend"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("name", [None, "val"])
+@pytest.mark.parametrize("legend", ["ab", 3, True, {"a": 1}])
+def test_legend_renames_nothing_is_safe_for_invalid_legends(
+    two_trace_pane, legend, name
+):
+    args = {"name": name, "opts": {"legend": legend}}
+    assert UpdateHandler.legend_renames_nothing(two_trace_pane, args)
+    update_window(two_trace_pane, args)
+    assert trace_names(two_trace_pane) == ["train", "val"]
+
+
+@pytest.mark.parametrize("legend", ["ab", 3, True, {"a": 1}])
+def test_invalid_legend_is_a_noop_even_when_already_on_the_pane(two_trace_pane, legend):
+    two_trace_pane["legend"] = legend
+    assert UpdateHandler.window_args_are_noops(
+        two_trace_pane, {"opts": {"legend": legend}}
+    )
