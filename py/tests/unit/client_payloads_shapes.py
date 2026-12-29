@@ -498,6 +498,59 @@ def test_pie_accepts_zero_and_finite_object_values(capture_send):
     assert trace(sent)["values"] == [0, 1.5]
 
 
+@pytest.mark.parametrize(
+    "dtype, scalar",
+    [
+        (np.complex64, complex),
+        (np.complex128, complex),
+        (object, complex),
+        (object, np.complex64),
+        (object, np.complex128),
+    ],
+)
+@pytest.mark.parametrize("imaginary", [0, 2])
+@pytest.mark.parametrize("masked", [False, True])
+def test_pie_rejects_unmasked_complex_weights(
+    offline_client, dtype, scalar, imaginary, masked
+):
+    weights = np.array([scalar(complex(1, imaginary)), 3], dtype=dtype)
+    if masked:
+        weights = np.ma.array(weights, mask=[False, True])
+    original = weights.copy()
+
+    with patch.object(offline_client, "_send") as send:
+        with pytest.raises(AssertionError, match="X must be real numbers"):
+            offline_client.pie(weights)
+        send.assert_not_called()
+
+    np.testing.assert_array_equal(np.ma.getdata(weights), np.ma.getdata(original))
+    np.testing.assert_array_equal(
+        np.ma.getmaskarray(weights), np.ma.getmaskarray(original)
+    )
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128, object])
+def test_pie_preserves_fully_masked_complex_weights(capture_send, dtype):
+    weights = np.ma.array([1 + 2j, 3 + 0j], dtype=dtype, mask=True)
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [None, None]
+    assert json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))["data"][0][
+        "values"
+    ] == [None, None]
+    np.testing.assert_array_equal(weights.data, [1 + 2j, 3 + 0j])
+    assert weights.mask.all()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
+def test_pie_preserves_real_weights(capture_send, dtype):
+    weights = np.array([0, 1.5, 3], dtype=dtype)
+    original = weights.copy()
+    sent = capture_send(lambda v: v.pie(weights))
+    assert trace(sent)["values"] == [0, 1.5, 3]
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+    np.testing.assert_array_equal(weights, original)
+
+
 def test_pie_preserves_existing_masked_values(capture_send):
     weights = np.ma.array([1.0, np.inf], mask=[False, True])
     sent = capture_send(lambda v: v.pie(weights))
