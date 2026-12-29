@@ -65,7 +65,8 @@ class VisdomSklearnLogger:
 
     GridSearchCV and RandomizedSearchCV produce a bar chart of
     mean_test_score per parameter combination and a text pane with
-    best_params_ and best_score_. All other estimators produce a text
+    best_params_ and best_score_ (a callable refit has no best_score_,
+    so a note is shown instead). All other estimators produce a text
     pane with dataset shape, train score, fit time, and hyperparameters.
     Estimators that expose a per-iteration training history
     (MLPClassifier/MLPRegressor via loss_curve_,
@@ -371,8 +372,10 @@ class VisdomSklearnLogger:
                 "rownames": ["combo_{}".format(i) for i in range(n)],
             },
         )
-        # A callable refit picks the params itself, so sklearn sets best_params_
-        # but not best_score_, and keeps the best_score_ of an earlier fit.
+        # best_* attributes of an earlier fit stay on the estimator, so follow
+        # sklearn's rule for setting them instead of checking that they exist:
+        # a callable refit sets no best_score_, and a multi-metric search with
+        # refit=False sets neither best_score_ nor best_params_.
         params = getattr(est, "best_params_", {})
         if callable(refit):
             summary_rows = "".join(
@@ -381,7 +384,7 @@ class VisdomSklearnLogger:
                     self._row("note", "callable refit: best_score_ unavailable"),
                 ]
             )
-        elif hasattr(est, "best_score_"):
+        elif refit or not est.multimetric_:
             summary_rows = "".join(
                 [
                     self._row("best_score", "{:.4f}".format(est.best_score_)),
