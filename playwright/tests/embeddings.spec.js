@@ -346,7 +346,7 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
   });
   expect(response.ok()).toBe(true);
 
-  const drilldown = await request.post('/update', {
+  const drilldownOne = await request.post('/update', {
     data: {
       eid: env,
       win: 'embedding-keyboard',
@@ -364,7 +364,27 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
       },
     },
   });
-  expect(drilldown.ok()).toBe(true);
+  expect(drilldownOne.ok()).toBe(true);
+
+  const drilldownTwo = await request.post('/update', {
+    data: {
+      eid: env,
+      win: 'embedding-keyboard',
+      data: {
+        update_type: 'RegionSelected',
+        points: [
+          {
+            position: [0.5, 0.5],
+            group: 0,
+            name: 'Entity 0',
+            label: 0,
+            idx: 0,
+          },
+        ],
+      },
+    },
+  });
+  expect(drilldownTwo.ok()).toBe(true);
 
   try {
     let popCount = 0;
@@ -432,7 +452,7 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await page.keyboard.press('Enter');
     await expect(selectionHint).toBeHidden();
 
-    // Enter and Space activate the Back button and send pop_embeddings_pane.
+    // Enter and Space each pop one drilldown level and emit pop_embeddings_pane.
     await backButton.focus();
     await expect(backButton).toBeFocused();
     await page.keyboard.press('Enter');
@@ -442,6 +462,7 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await expect(backButton).toBeFocused();
     await page.keyboard.press('Space');
     await expect.poll(() => popCount).toBe(2);
+    await expect(backButton).toBeHidden();
 
     // Mouse click still activates selection mode.
     await selectionButton.click();
