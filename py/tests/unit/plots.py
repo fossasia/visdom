@@ -1598,6 +1598,50 @@ def test_contour_skips_unused_data_bounds(capture_send, opts):
     np.testing.assert_equal(trace["z"], X)
 
 
+@pytest.mark.parametrize(
+    "opts,expected",
+    [
+        ({"xmin": None}, (-2.0, 9.0)),
+        ({"xmax": None}, (-2.0, 9.0)),
+        ({"xmin": None, "xmax": None}, (-2.0, 9.0)),
+        ({"xmin": None, "xmax": 4.0}, (-2.0, 4.0)),
+        ({"xmin": 0.0, "xmax": None}, (0.0, 9.0)),
+    ],
+)
+def test_surface_treats_none_bounds_as_unset(capture_send, opts, expected):
+    X = np.array([[-2.0, 5.0], [3.0, 9.0]])
+    original = opts.copy()
+
+    sent_surf = capture_send(lambda v: v.surf(X, opts=opts))
+    surf_trace = sent_surf["payload"]["data"][0]
+    assert (surf_trace["cmin"], surf_trace["cmax"]) == expected
+    assert opts == original
+
+    sent_contour = capture_send(lambda v: v.contour(X, opts=opts))
+    contour_trace = sent_contour["payload"]["data"][0]
+    if any(value is not None for value in original.values()):
+        assert (contour_trace["zmin"], contour_trace["zmax"]) == expected
+    else:
+        assert "zmin" not in contour_trace
+        assert "zmax" not in contour_trace
+    assert opts == original
+
+
+@pytest.mark.parametrize(
+    "opts", [{"xmin": None}, {"xmax": None}, {"xmin": None, "xmax": None}]
+)
+def test_contour_none_bounds_skip_unused_data_bounds(capture_send, opts):
+    X = np.full((2, 2), np.nan)
+    with patch.object(
+        np, "nanmin", side_effect=AssertionError("unused minimum")
+    ), patch.object(np, "nanmax", side_effect=AssertionError("unused maximum")):
+        sent = capture_send(lambda v: v.contour(X, opts=opts))
+    trace = sent["payload"]["data"][0]
+    assert "zmin" not in trace
+    assert "zmax" not in trace
+    np.testing.assert_equal(trace["z"], X)
+
+
 # ------------------------------------------------- per-label trace grouping ----
 
 

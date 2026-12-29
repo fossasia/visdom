@@ -5768,7 +5768,7 @@ class Visdom(object):
         )
 
         opts = {} if opts is None else opts.copy()
-        explicit_bounds = "xmin" in opts or "xmax" in opts
+        explicit_bounds = opts.get("xmin") is not None or opts.get("xmax") is not None
         if stype == "surface" or explicit_bounds:
             # Only visible numbers set the limits; a masked X may have none.
             visible = X
@@ -5776,7 +5776,7 @@ class Visdom(object):
                 visible = X.compressed()
                 visible = visible[visible == visible]  # NaN != NaN
             for key, limit in (("xmin", np.nanmin), ("xmax", np.nanmax)):
-                if key not in opts:
+                if opts.get(key) is None:
                     opts[key] = limit(visible) if visible.size else np.nan
                 opts[key] = float(opts[key])
         opts["colormap"] = opts.get("colormap", "Viridis")
