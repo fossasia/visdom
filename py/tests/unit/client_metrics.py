@@ -28,7 +28,6 @@ Two conventions worth knowing before editing this file:
 import datetime
 import warnings
 from decimal import Decimal
-from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -344,16 +343,28 @@ def test_trapz_area_returns_a_plain_float():
     assert type(_trapz_area(np.array([0.0, 1.0]), np.array([0.0, 1.0]))) is float
 
 
-def test_trapz_area_falls_back_when_numpy_has_no_trapezoid():
-    """numpy < 2.0 has only np.trapz, and np.trapezoid is what 2.0 renamed it to.
+@pytest.mark.parametrize("dtype", [np.float64, np.float16, np.bool_])
+@pytest.mark.parametrize("missing_trapezoid", [True, False], ids=["missing", "none"])
+def test_trapz_area_falls_back_when_numpy_has_no_trapezoid(
+    monkeypatch, dtype, missing_trapezoid
+):
+    """Exercise the real helper with either form of the legacy NumPy API."""
 
-    np.trapz was removed outright in numpy 2.0, so on the version this suite
-    runs against the fallback branch is unreachable without standing both
-    attributes up by hand.
-    """
-    with patch.object(np, "trapezoid", None):
-        with patch.object(np, "trapz", lambda y, x: 42.0, create=True):
-            assert _trapz_area(np.array([0.0, 1.0]), np.array([0.0, 1.0])) == 42.0
+    def trapz(y, x):
+        assert y.dtype == x.dtype == np.dtype(np.float64)
+        return 42.0
+
+    if missing_trapezoid:
+        monkeypatch.delattr(np, "trapezoid", raising=False)
+    else:
+        monkeypatch.setattr(np, "trapezoid", None, raising=False)
+    monkeypatch.setattr(np, "trapz", trapz, raising=False)
+    assert (
+        _trapz_area(
+            np.array([0.0, 1.0], dtype=dtype), np.array([0.0, 1.0], dtype=dtype)
+        )
+        == 42.0
+    )
 
 
 @pytest.mark.parametrize(
@@ -574,6 +585,37 @@ def test_roc_curve_respects_supplied_opts(capture_send):
     assert opts["title"] == "mine"
     assert opts["xlabel"] == "x"
     assert sent["payload"]["data"][0]["name"] == "a"
+
+
+def test_roc_curve_unusable_legend_falls_back_with_warning(capture_send):
+    """An unusable legend (non-list or too short) emits a warning and falls back to default."""
+    with pytest.warns(UserWarning, match="at least 2 elements"):
+        sent = capture_send(
+            lambda v: v.roc_curve(
+                y_true=[0, 1],
+                y_score=[0.2, 0.8],
+                opts={"legend": "ROC"},
+            )
+        )
+    opts = sent["payload"]["opts"]
+    assert opts["legend"] == ["ROC", "Chance"]
+
+
+@pytest.mark.parametrize(
+    "fpr_dtype, tpr_dtype, middle, expected",
+    [
+        (float, bool, 1, "1.0000"),
+        (bool, bool, 1, "1.0000"),
+        (np.float16, np.float16, 0.99951171875, "0.9998"),
+    ],
+)
+def test_roc_curve_precomputed_auc_precision(
+    capture_send, fpr_dtype, tpr_dtype, middle, expected
+):
+    fpr = np.array([0, 0, 1], dtype=fpr_dtype)
+    tpr = np.array([0, middle, 1], dtype=tpr_dtype)
+    sent = capture_send(lambda v: v.roc_curve(fpr=fpr, tpr=tpr))
+    assert sent["payload"]["opts"]["title"] == f"ROC Curve (AUC={expected})"
 
 
 def test_roc_curve_from_precomputed_points(capture_send):
@@ -829,6 +871,30 @@ def test_confusion_matrix_sends_a_heatmap_with_string_tick_labels(capture_send):
     assert trace["z"] == [[1, 0], [1, 1]]
 
 
+@pytest.mark.parametrize(
+    "true_dtype,pred_dtype", [(np.int64, np.uint64), (np.uint64, np.int64)]
+)
+def test_confusion_matrix_preserves_large_mixed_integer_labels(
+    capture_send, true_dtype, pred_dtype
+):
+    labels = [2**53, 2**53 + 1]
+    y_true = np.array(labels, dtype=true_dtype)
+    y_pred = np.array(labels, dtype=pred_dtype)
+    sent = capture_send(lambda v: v.confusion_matrix(y_true=y_true, y_pred=y_pred))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == trace["y"] == [str(label) for label in labels]
+    assert trace["z"] == [[1, 0], [0, 1]]
+
+
+def test_confusion_matrix_preserves_signed_and_unsigned_extreme_labels(capture_send):
+    y_true = np.array([-1, 2**63 - 1], dtype=np.int64)
+    y_pred = np.array([2**64 - 1, 2**63 - 1], dtype=np.uint64)
+    sent = capture_send(lambda v: v.confusion_matrix(y_true=y_true, y_pred=y_pred))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == trace["y"] == ["-1", str(2**63 - 1), str(2**64 - 1)]
+    assert trace["z"] == [[0, 0, 1], [0, 1, 0], [0, 0, 0]]
+
+
 def test_confusion_matrix_defaults(capture_send):
     """Title, axis labels and colormap all have defaults."""
     sent = capture_send(lambda v: v.confusion_matrix(y_true=[0, 1], y_pred=[0, 1]))
@@ -846,14 +912,15 @@ def test_confusion_matrix_reverses_the_y_axis(capture_send):
     assert layout["xaxis"]["side"] == "bottom"
 
 
-def test_confusion_matrix_annotates_every_cell(capture_send):
-    """One annotation per cell, carrying the raw count."""
+def test_confusion_matrix_labels_every_cell(capture_send):
+    """The heatmap draws one label per cell, carrying the raw count."""
     sent = capture_send(
         lambda v: v.confusion_matrix(y_true=[0, 1, 1], y_pred=[0, 1, 0])
     )
-    annotations = sent["payload"]["layout"]["annotations"]
-    assert len(annotations) == 4
-    assert [a["text"].split("<br>")[0] for a in annotations] == ["1", "0", "1", "1"]
+    trace = sent["payload"]["data"][0]
+    assert trace["text"] == [["1", "0"], ["1", "1"]]
+    assert trace["texttemplate"] == "%{text}"
+    assert "annotations" not in sent["payload"]["layout"]
 
 
 def test_confusion_matrix_from_a_precomputed_matrix(capture_send):
@@ -876,7 +943,7 @@ def test_confusion_matrix_normalized_cells_show_a_percentage(capture_send):
     sent = capture_send(
         lambda v: v.confusion_matrix(cm=[[3, 1], [0, 4]], normalize="all")
     )
-    assert sent["payload"]["layout"]["annotations"][0]["text"] == "3<br>37.5%"
+    assert sent["payload"]["data"][0]["text"][0][0] == "3<br>37.5%"
 
 
 def test_confusion_matrix_remove_deletes_through_the_update_endpoint(capture_send):
@@ -1478,14 +1545,10 @@ def test_confusion_matrix_accumulates_counts_without_overflow(
     )
     np.testing.assert_allclose(payload["data"][0]["z"], expected)
     percent = "50.0%" if normalize in ("true", "pred") else "25.0%"
-    assert all(
-        a["text"].endswith("<br>" + percent) for a in payload["layout"]["annotations"]
-    )
+    labels = [text for row in payload["data"][0]["text"] for text in row]
+    assert all(text.endswith("<br>" + percent) for text in labels)
     if np.issubdtype(dtype, np.integer):
-        assert all(
-            a["text"].startswith(str(value) + "<br>")
-            for a in payload["layout"]["annotations"]
-        )
+        assert all(text.startswith(str(value) + "<br>") for text in labels)
     np.testing.assert_array_equal(matrix, original)
 
 
