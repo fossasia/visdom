@@ -296,9 +296,13 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     # the env being saved under a new id was deleted while it
                     # was being read; there is nothing left to copy.
                     return
-                self.state[msg["eid"]] = retarget_experiment(
-                    snapshot_env(source), msg["eid"]
-                )
+                if msg["eid"] != prev_eid:
+                    self.state[msg["eid"]] = retarget_experiment(
+                        snapshot_env(source), msg["eid"]
+                    )
+                else:
+                    # Keep same-environment metadata and layout updates in place.
+                    retarget_experiment(source, msg["eid"])
                 self.state[msg["eid"]]["reload"] = msg["data"]
                 self.eid = msg["eid"]
                 await save_env_off_loop(self, self.eid)
