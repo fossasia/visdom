@@ -80,9 +80,10 @@ function EnvModal(props) {
     setSelectedEnvs([]);
   }, [show]);
 
+  const activeTagValues = tags[tagEnv];
   useEffect(() => {
-    setTagRows(rowsFromTags(tags[tagEnv]));
-  }, [tagEnv, tags, show]);
+    setTagRows(rowsFromTags(activeTagValues));
+  }, [tagEnv, activeTagValues, show]);
 
   const updateTagRow = (id, field, value) => {
     setTagSaveStatus('idle');
@@ -416,6 +417,7 @@ function EnvModal(props) {
                   requestedDeletionSet.has(tagEnv) &&
                   !requestedDeletionSet.has(activeEnv)
                 ) {
+                  tagSaveRequestRef.current += 1;
                   setTagEnv(activeEnv || 'main');
                   setTagSaveStatus('idle');
                   setTagSaveError('');

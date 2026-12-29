@@ -212,6 +212,7 @@ const App = () => {
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
+  const tagsSaveVersionRef = useRef({});
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
@@ -652,8 +653,12 @@ const App = () => {
   };
 
   const onTagsSave = (env, tags) => {
+    const version = (tagsSaveVersionRef.current[env] || 0) + 1;
+    tagsSaveVersionRef.current[env] = version;
     return sendTagsUpdate(env, tags).done((savedTags) => {
-      onTagsUpdate({ eid: env, tags: savedTags });
+      if (tagsSaveVersionRef.current[env] === version) {
+        onTagsUpdate({ eid: env, tags: savedTags });
+      }
     });
   };
 

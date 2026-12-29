@@ -441,11 +441,100 @@ test('stale EnvModal tag save does not overwrite status for another environment'
     await page.getByRole('button', { name: 'Update Tags' }).click();
     await saveStarted;
 
-    // Close and reopen the modal, then switch to envB before envA's save completes.
+    // Close and reopen the modal, then switch to envB and add unsaved edits before envA's save completes.
     await page.getByRole('button', { name: 'Close dialog' }).click();
     await page.locator('button[title="Manage Environments"]').click();
     await page.getByRole('button', { name: 'Tags' }).click();
     await page.getByLabel('Tag environment').selectOption(envB);
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('draft_key');
+    await page.getByLabel('Tag value 1').fill('draft_val');
+
+    const saveResponse = page.waitForResponse(
+      (res) =>
+        res.url().includes('/experiments/tags') &&
+        (res.request().method() === 'POST' ||
+          res.request().method() === 'PUT')
+    );
+    releaseSave();
+    await (await saveResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    await expect(page.locator('.env-tag-actions button')).toHaveText(
+      'Update Tags'
+    );
+    // Unsaved edits for envB must be preserved when envA's delayed save resolves.
+    await expect(page.getByLabel('Tag name 1')).toHaveValue('draft_key');
+    await expect(page.getByLabel('Tag value 1')).toHaveValue('draft_val');
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: envA } });
+    await request.post('/delete_env', { data: { eid: envB } });
+  }
+});
+
+test('deleting tagEnv invalidates pending tag save status for fallback env', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const activeEnv = `tagdel-active-${stamp}`;
+  const targetEnv = `tagdel-target-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  for (const eid of [activeEnv, targetEnv]) {
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'w',
+        opts: { title: eid },
+        data: [{ type: 'text', content: eid }],
+      },
+    });
+    expect(res.ok()).toBe(true);
+  }
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${activeEnv}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByLabel('Tag environment').selectOption(targetEnv);
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Delete targetEnv while its tag save is still pending.
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('checkbox', { name: targetEnv }).check();
+    await page.getByRole('button', { name: 'Delete Selected' }).click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await expect(page.getByLabel('Tag environment')).toHaveValue(activeEnv);
 
     const saveResponse = page.waitForResponse(
       (res) =>
@@ -468,7 +557,109 @@ test('stale EnvModal tag save does not overwrite status for another environment'
   } finally {
     releaseSave();
     await page.unrouteAll({ behavior: 'wait' });
-    await request.post('/delete_env', { data: { eid: envA } });
-    await request.post('/delete_env', { data: { eid: envB } });
+    await request.post('/delete_env', { data: { eid: activeEnv } });
+    await request.post('/delete_env', { data: { eid: targetEnv } });
+  }
+});
+
+test('older tag save response does not overwrite newer cached tags', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagorder-${stamp}`;
+  let saveCount = 0;
+  let releaseFirstSave;
+  const heldFirstSave = new Promise((resolve) => {
+    releaseFirstSave = resolve;
+  });
+  let markFirstStarted;
+  const firstStarted = new Promise((resolve) => {
+    markFirstStarted = resolve;
+  });
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        saveCount += 1;
+        if (saveCount === 1) {
+          markFirstStarted();
+          await heldFirstSave;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ version: 'old' }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ version: 'new' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('version');
+    await page.getByLabel('Tag value 1').fill('old');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await firstStarted;
+
+    // Close and reopen to start a second save for the same environment.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('version');
+    await page.getByLabel('Tag value 1').fill('new');
+    const secondResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') &&
+        (r.request().method() === 'POST' || r.request().method() === 'PUT')
+    );
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await (await secondResponse).finished();
+    await expect(page.locator('.env-tag-actions button')).toHaveText('Saved!');
+
+    // Now let the first (older) response finish.
+    const firstResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') &&
+        (r.request().method() === 'POST' || r.request().method() === 'PUT')
+    );
+    releaseFirstSave();
+    await (await firstResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    // The cached tags must still reflect the newer save.
+    await expect(page.getByLabel('Tag value 1')).toHaveValue('new');
+  } finally {
+    releaseFirstSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
   }
 });
