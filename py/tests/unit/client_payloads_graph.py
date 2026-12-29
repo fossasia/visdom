@@ -24,8 +24,10 @@ Everything here runs through ``capture_send`` against an ``offline_client``
 client: no server, no I/O.
 """
 
+from fractions import Fraction
 import json
 import os
+import re
 import subprocess
 import sys
 from unittest.mock import patch
@@ -83,6 +85,24 @@ def test_sunburst_rejects_infinite_sector_value(offline_client):
         offline_client.sunburst(
             labels=["root", "child"], parents=["", "root"], values=[1, np.inf]
         )
+
+
+@pytest.mark.parametrize("dtype", [np.complex128, object])
+def test_sunburst_rejects_complex_sector_values(offline_client, dtype):
+    values = np.array([np.complex128(2 + 8j), np.complex128(1 + 9j)], dtype=dtype)
+
+    with pytest.raises(AssertionError, match="values must be real numbers"):
+        offline_client.sunburst(["root", "child"], ["", "root"], values)
+
+
+def test_sunburst_preserves_real_weight_conversion_for_mixed_tuple(capture_send):
+    values = (True, np.float16(0.3333), "2")
+
+    sent = capture_send(
+        lambda v: v.sunburst(["root", "a", "b"], ["", "root", "root"], values)
+    )
+
+    assert trace(sent)["values"] == [1.0, 0.333251953125, 2.0]
 
 
 def test_sunburst_sends_validated_weight_snapshot(capture_send):
@@ -380,7 +400,65 @@ def test_sankey_skips_the_label_check_with_no_links(capture_send):
             "opts.pad must be a non-negative number",
         ),
         (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=float("inf"))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=float("nan"))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=True)),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=1 + 2j)),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=-(10**400))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(
+                source=[0],
+                target=[1],
+                value=[1],
+                opts=dict(pad=-Fraction(10**400, 3)),
+            ),
+            "opts.pad must be a non-negative number",
+        ),
+        (
             dict(source=[0], target=[1], value=[1], opts=dict(thickness=0)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=float("inf"))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=float("nan"))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=True)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=1 + 2j)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=-(10**400))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(
+                source=[0],
+                target=[1],
+                value=[1],
+                opts=dict(thickness=-Fraction(10**400, 3)),
+            ),
             "opts.thickness must be a positive number",
         ),
         (
@@ -390,8 +468,58 @@ def test_sankey_skips_the_label_check_with_no_links(capture_send):
     ],
 )
 def test_sankey_rejects_malformed_input(offline_client, kwargs, message):
-    with pytest.raises(AssertionError, match=message):
+    with pytest.raises(AssertionError, match=re.escape(message)):
         offline_client.sankey(**kwargs)
+
+
+def test_sankey_accepts_large_finite_pad_and_thickness(capture_send):
+    from visdom.utils.shared_utils import NanSafeEncoder
+
+    big_int = 10**400
+    sent_int = capture_send(
+        lambda v: v.sankey(
+            source=[0], target=[1], value=[1], opts=dict(pad=big_int, thickness=big_int)
+        )
+    )
+    assert trace(sent_int)["node"]["pad"] == big_int
+    assert trace(sent_int)["node"]["thickness"] == big_int
+    payload = json.loads(json.dumps(sent_int["payload"], cls=NanSafeEncoder))
+    assert payload["data"][0]["node"]["pad"] == big_int
+    assert payload["data"][0]["node"]["thickness"] == big_int
+
+
+def test_sankey_rejects_invalid_pad_and_thickness_with_optimize():
+    code = (
+        "import visdom\n"
+        "v = object.__new__(visdom.Visdom)\n"
+        "v._send = lambda msg: msg\n"
+        "for bad in (float('inf'), float('nan'), True, 1+2j, -(10**400)):\n"
+        "    for key, expected in (\n"
+        "        ('pad', 'opts.pad must be a non-negative number'),\n"
+        "        ('thickness', 'opts.thickness must be a positive number'),\n"
+        "    ):\n"
+        "        try:\n"
+        "            v.sankey(source=[0], target=[1], value=[1], opts={key: bad})\n"
+        "        except AssertionError as exc:\n"
+        "            if str(exc) != expected:\n"
+        "                raise SystemExit(f'wrong msg for {key}={bad!r}: {exc!r}')\n"
+        "        else:\n"
+        "            raise SystemExit(f'did not reject {key}={bad!r}')\n"
+    )
+    env = dict(os.environ)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 # ----------------------------------------------------------------- graph ----
@@ -554,6 +682,21 @@ def test_violin_squeezes_higher_dimensional_input(capture_send):
     assert len(sent["payload"]["data"]) == 2
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (5.0, [5.0]),
+        (np.array(5.0), [5.0]),
+        (np.array([[[5.0]]]), [5.0]),
+        (np.ma.array([[[5.0]]], mask=[[[True]]]), []),
+    ],
+)
+def test_violin_handles_size_one_inputs(capture_send, values, expected):
+    sent = capture_send(lambda v: v.violin(X=values))
+    assert len(sent["payload"]["data"]) == 1
+    assert trace(sent)["y"] == expected
+
+
 def test_violin_defaults_to_a_boxed_vertical_violin(capture_send):
     sent = capture_send(lambda v: v.violin(X=np.array([1.0, 2.0])))
     assert trace(sent)["type"] == "violin"
@@ -619,7 +762,7 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        (dict(X=np.array(1.0)), "X should be one or two-dimensional"),
+        (dict(X=np.ones((2, 2, 2))), "X should be one or two-dimensional"),
         (
             dict(X=np.array([[1.0, 2.0]]), opts=dict(legend=["only-one"])),
             "number of legend labels must match",
@@ -742,6 +885,17 @@ def test_parallel_coordinates_keeps_the_top_experiments_by_y(capture_send):
     )
     assert trace(sent)["dimensions"][0]["values"] == [3.0, 5.0]
     assert trace(sent)["line"]["color"] == [0.9, 0.5]
+
+
+def test_parallel_coordinates_keeps_input_order_for_ties_at_the_cutoff(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+            Y=np.array([0.5, 0.5, 0.5]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [1.0, 3.0]
 
 
 def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
