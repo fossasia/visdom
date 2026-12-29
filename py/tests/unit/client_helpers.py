@@ -904,6 +904,41 @@ def test_decode_binary_arrays_yields_an_empty_list_for_junk_base64():
     assert _decode_binary_arrays({"dtype": "float64", "bdata": "!!!"}) == []
 
 
+def test_decode_binary_arrays_preserves_metadata_dicts_with_extra_fields():
+    """User metadata carrying dtype/bdata alongside extra keys is kept intact."""
+    meta = {"dtype": "uint8", "bdata": "AQI=", "model": "baseline"}
+    payload = {
+        "data": [
+            {
+                "type": "scatter",
+                "meta": dict(meta),
+                "customdata": [dict(meta), _encoded([1, 2], dtype="uint8")],
+            }
+        ],
+        "layout": {
+            "meta": {
+                **meta,
+                "nested": _encoded([3.0, 4.0]),
+            }
+        },
+    }
+    assert _decode_binary_arrays(payload) == {
+        "data": [
+            {
+                "type": "scatter",
+                "meta": meta,
+                "customdata": [meta, [1, 2]],
+            }
+        ],
+        "layout": {
+            "meta": {
+                **meta,
+                "nested": [3.0, 4.0],
+            }
+        },
+    }
+
+
 # ----------------------------------------- vectorised per-point validators ----
 #
 # These three helpers used to walk their arguments one element at a time in

@@ -1604,10 +1604,13 @@ def _normalize_title_strings(layout):
     return layout
 
 
+_BINARY_ARRAY_KEYS = frozenset(("dtype", "bdata", "shape"))
+
+
 def _decode_binary_arrays(obj):
     """Decode Plotly 6+ binary-encoded arrays back to plain Python lists."""
     if isinstance(obj, dict):
-        if "dtype" in obj and "bdata" in obj:
+        if "dtype" in obj and "bdata" in obj and obj.keys() <= _BINARY_ARRAY_KEYS:
             try:
                 arr = np.frombuffer(
                     base64.b64decode(obj["bdata"]), dtype=np.dtype(obj["dtype"])
