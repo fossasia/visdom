@@ -20,23 +20,39 @@ on the ``offline_client`` fixture, which is where a test that drives no
 Application belongs.
 """
 
+import asyncio
 import json
+import threading
 from unittest import mock
 
 import pytest
 
 from visdom.data_model import JSONStore
-from visdom.experiments import ExperimentStore
+from visdom.experiments import ExperimentStore, build_alert, tags_to_mapping
+from visdom.server.app import Application
+from visdom.server.handlers import web_handlers
 
+from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
 
 pytestmark = pytest.mark.integration
 
 
 class TestExperimentLogEndpoint(VisdomHTTPTestCase):
+    _app: Application
+
     def read_experiment(self, eid):
         """Read the persisted experiment straight from disk via a fresh store."""
         return ExperimentStore(JSONStore(self.env_path)).get_experiment(eid)
+
+    def post_raw(self, body):
+        """POST a body verbatim, so malformed JSON reaches the handler."""
+        return self.fetch(
+            "/experiments/log",
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
 
     def test_log_creates_and_persists_experiment(self):
         resp = self.post_json(
@@ -60,6 +76,170 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         self.assertEqual(exp.get_param("epochs").value, 10)
         self.assertEqual(exp.get_param("epochs").dtype, "int")
         self.assertEqual(exp.tags[0].value, "mnist")
+
+    def test_log_tags_broadcasts_the_complete_merged_mapping(self):
+        seeded = self.post_json(
+            "/experiments/log",
+            {"eid": "main", "tags": {"dataset": "mnist", "stage": "training"}},
+        )
+        self.assertEqual(seeded.code, 200)
+        subscribers = [FakeSocket("first"), FakeSocket("second")]
+        self._app.subs.update({socket.sid: socket for socket in subscribers})
+
+        response = self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"stage": "evaluation"}}
+        )
+
+        self.assertEqual(response.code, 200)
+        stored = tags_to_mapping(self.read_experiment("main").tags)
+        self.assertEqual(stored, {"dataset": "mnist", "stage": "evaluation"})
+        expected = {"command": "tags_update", "data": {"eid": "main", "tags": stored}}
+        for socket in subscribers:
+            self.assertEqual(
+                [
+                    message
+                    for message in socket.sent
+                    if message.get("command") == "tags_update"
+                ],
+                [expected],
+            )
+
+    def test_log_broadcasts_tags_when_creating_an_environment(self):
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+
+        response = self.post_json(
+            "/experiments/log", {"eid": "run-a", "tags": {"dataset": "mnist"}}
+        )
+
+        self.assertEqual(response.code, 200)
+        self.assertEqual(
+            socket.last("tags_update"),
+            {
+                "command": "tags_update",
+                "data": {"eid": "run-a", "tags": {"dataset": "mnist"}},
+            },
+        )
+
+    def test_fork_tag_broadcast_tolerates_invalid_stored_metadata(self):
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        cases = [
+            (
+                {"params": None, "tags": [{"key": "stage", "value": "fresh"}]},
+                {"stage": "fresh"},
+            ),
+            ({"tags": None}, {}),
+            ({"tags": [{"key": "stage", "value": 1}]}, {"stage": 1}),
+            (
+                {"tags": [{"key": "stage", "value": {"toString": 0}}]},
+                {},
+            ),
+        ]
+        for metadata, expected in cases:
+            with self.subTest(metadata=metadata):
+                self._app.state["main"]["experiment"] = {"env_id": "main", **metadata}
+                response = self.post_json(
+                    "/fork_env", {"prev_eid": "main", "eid": "copy"}
+                )
+                self.assertEqual(response.code, 200)
+                self.assertEqual(
+                    socket.last("tags_update"),
+                    {
+                        "command": "tags_update",
+                        "data": {"eid": "copy", "tags": expected},
+                    },
+                )
+
+    def test_fork_broadcast_uses_its_own_saved_tags(self):
+        self.post_json("/experiments/log", {"eid": "main", "tags": {"stage": "saved"}})
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        save = web_handlers.save_env_off_loop
+
+        async def save_then_edit(handler, eid):
+            await save(handler, eid)
+            handler.state[eid]["experiment"]["tags"] = [
+                {"key": "stage", "value": "pending"}
+            ]
+
+        with mock.patch.object(web_handlers, "save_env_off_loop", save_then_edit):
+            response = self.post_json("/fork_env", {"prev_eid": "main", "eid": "copy"})
+        self.assertEqual(response.code, 200)
+        self.assertEqual(socket.last("tags_update")["data"]["tags"], {"stage": "saved"})
+
+    def test_replaced_env_does_not_receive_old_log_tags(self):
+        self.post_json("/experiments/log", {"eid": "main", "tags": {"stage": "old"}})
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        save = web_handlers.save_env_off_loop
+
+        async def save_then_replace(handler, eid):
+            await save(handler, eid)
+            handler.state[eid] = {"jsons": {}, "reload": {}}
+
+        with mock.patch.object(web_handlers, "save_env_off_loop", save_then_replace):
+            response = self.post_json(
+                "/experiments/log", {"eid": "main", "tags": {"stage": "stale"}}
+            )
+        self.assertEqual(response.code, 200)
+        self.assertIsNone(socket.last("tags_update"))
+
+    def test_log_empty_tags_broadcasts_the_existing_mapping(self):
+        self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"dataset": "mnist"}}
+        )
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+
+        response = self.post_json("/experiments/log", {"eid": "main", "tags": {}})
+
+        self.assertEqual(response.code, 200)
+        self.assertEqual(
+            socket.last("tags_update"),
+            {
+                "command": "tags_update",
+                "data": {"eid": "main", "tags": {"dataset": "mnist"}},
+            },
+        )
+
+    def test_writes_without_tag_updates_do_not_broadcast_tags(self):
+        self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"dataset": "mnist"}}
+        )
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+        requests = [
+            {"eid": "main", "params": {"lr": 0.01}},
+            {"eid": "main", "tags": None},
+            {"eid": "main", "action": "metrics", "metrics": {"loss": 0.1}},
+            {"eid": "main", "action": "finish"},
+        ]
+
+        for payload in requests:
+            with self.subTest(payload=payload):
+                socket.messages.clear()
+                response = self.post_json("/experiments/log", payload)
+                self.assertEqual(response.code, 200)
+                self.assertNotIn("tags_update", socket.commands())
+
+    def test_rejected_tag_update_does_not_broadcast(self):
+        self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"stage": "training"}}
+        )
+        self.post_json("/experiments/log", {"eid": "main", "action": "finish"})
+        socket = FakeSocket("browser")
+        self._app.subs[socket.sid] = socket
+
+        response = self.post_json(
+            "/experiments/log", {"eid": "main", "tags": {"stage": "evaluation"}}
+        )
+
+        self.assertEqual(response.code, 409)
+        self.assertNotIn("tags_update", socket.commands())
+        self.assertEqual(
+            tags_to_mapping(self.read_experiment("main").tags), {"stage": "training"}
+        )
 
     def test_action_defaults_to_log(self):
         resp = self.post_json(
@@ -203,6 +383,76 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         resp = self.post_json("/experiments/log", {"eid": "main", "params": [1, 2, 3]})
         self.assertEqual(resp.code, 400)
 
+    def test_empty_body_logs_the_default_experiment(self):
+        """An empty body is ``{}``: the default log on eid ``main``."""
+        resp = self.post_raw("")
+        self.assertEqual(resp.code, 200)
+        self.assertIsNotNone(self.read_experiment("main"))
+
+    def test_malformed_json_is_400(self):
+        """A body that is not JSON is the caller's error, not a 500."""
+        resp = self.post_raw("{not json")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("JSON", resp.reason)
+        self.assertIsNone(self.read_experiment("main"))
+
+    def test_non_object_body_is_400(self):
+        """A JSON list, null, number, or string carries no arguments."""
+        for body in ("[]", "null", "1", '"main"'):
+            resp = self.post_raw(body)
+            self.assertEqual(resp.code, 400, body)
+            self.assertIn("object", resp.reason)
+            self.assertIsNone(self.read_experiment("main"))
+
+    def test_non_string_eid_is_400(self):
+        """A numeric or list eid is refused before an experiment is written."""
+        for body in ('{"eid": 5}', '{"eid": []}'):
+            resp = self.post_raw(body)
+            self.assertEqual(resp.code, 400, body)
+            self.assertIn("eid", resp.reason)
+            self.assertIsNone(self.read_experiment("main"))
+
+    def test_json_whitespace_around_an_object_is_logged(self):
+        """Space, tab, and newlines are the whitespace JSON allows."""
+        resp = self.post_raw(' \n\t{"eid": "main", "name": "padded"}\r\n')
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.read_experiment("main").name, "padded")
+
+    def test_non_json_whitespace_is_400(self):
+        """A non-breaking space is not empty and must not create an experiment.
+
+        ``str.strip()`` would drop it and read the body as ``{}``. JSON does
+        not treat it as whitespace, so the decoder rejects it instead.
+        """
+        samples = (
+            "\u00a0",
+            "\u00a0\u00a0",
+            " \u00a0 ",
+            '\u00a0{"eid": "main"}',
+            '{"eid": "main"}\u00a0',
+            "\u2003",
+        )
+        for body in samples:
+            resp = self.post_raw(body)
+            self.assertEqual(resp.code, 400, repr(body))
+            self.assertIn("JSON", resp.reason)
+            self.assertIsNone(self.read_experiment("main"))
+
+    def test_deeply_nested_json_is_400(self):
+        """A decoder RecursionError is a 400, not an uncaught 500.
+
+        Python 3.14 decodes a deeply nested array, so the limit is simulated.
+        The body would otherwise log ``main``; the refusal must store nothing.
+        """
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = self.post_raw('{"eid": "main"}')
+        self.assertEqual(resp.code, 400)
+        self.assertIn("JSON", resp.reason)
+        self.assertIsNone(self.read_experiment("main"))
+
     def test_experiment_survives_full_env_save(self):
         """A window save must not clobber a previously logged experiment.
 
@@ -221,6 +471,88 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         exp = self.read_experiment("main")
         self.assertIsNotNone(exp, "experiment was clobbered by the env save")
         self.assertEqual(exp.get_param("lr").value, 0.01)
+
+
+class TestAFailedSaveRollsTheMetricBack(VisdomHTTPTestCase):
+    """The observation and the streak it built go together, so a retry counts once."""
+
+    def setUp(self):
+        super().setUp()
+        self.log_metric(1.0, 0)
+        self.store = ExperimentStore(
+            self._app.storage, env_provider=self._app.state.get
+        )
+
+    def log_metric(self, value, step):
+        return self.post_json(
+            "/experiments/log",
+            {"action": "metrics", "metrics": {"loss": value}, "step": step},
+        )
+
+    def failing_save(self):
+        error = OSError("no space left on device")
+        return mock.patch.object(self._app.storage, "save_env", side_effect=error)
+
+    def test_a_retry_records_the_metric_once_and_fires_once(self):
+        self.store.set_alert("main", build_alert("loss", "> 2"))
+
+        with self.failing_save():
+            self.assertEqual(self.log_metric(2.5, 1).code, 500)
+        live = self.store.get_experiment("main")
+        self.assertEqual([m.value for m in live.metrics], [1.0])
+        self.assertEqual((live.alerts[0].streak, live.alerts[0].fire_count), (0, 0))
+
+        self.assertEqual(self.log_metric(2.5, 1).code, 200)
+        saved = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in saved.metrics], [1.0, 2.5])
+        self.assertEqual((saved.alerts[0].streak, saved.alerts[0].fire_count), (1, 1))
+
+    def test_a_metric_logged_during_a_failing_save_survives_it(self):
+        real_save = self._app.storage.save_env
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        def save_env(eid, env):
+            calls.append(eid)
+            if len(calls) == 1:
+                started.set()
+                release.wait(5)
+                raise OSError("no space left on device")
+            return real_save(eid, env)
+
+        async def race():
+            def post(value, step):
+                return self.http_client.fetch(
+                    self.get_url("/experiments/log"),
+                    method="POST",
+                    body=json.dumps(
+                        {"action": "metrics", "metrics": {"loss": value}, "step": step}
+                    ),
+                    raise_error=False,
+                )
+
+            first = post(2.5, 1)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            waiting = asyncio.Event()
+            real_lock = web_handlers.metadata_write_lock
+
+            def announced_lock(handler, eid):
+                waiting.set()
+                return real_lock(handler, eid)
+
+            with mock.patch.object(web_handlers, "metadata_write_lock", announced_lock):
+                second = post(3.5, 2)
+                await asyncio.wait_for(waiting.wait(), 5)
+            release.set()
+            return [(await first).code, (await second).code]
+
+        with mock.patch.object(self._app.storage, "save_env", save_env):
+            codes = self.io_loop.run_sync(race, timeout=20)
+
+        self.assertEqual(codes, [500, 200])
+        saved = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in saved.metrics], [1.0, 3.5])
 
 
 class TestExperimentLogReadonly(VisdomHTTPTestCase):
