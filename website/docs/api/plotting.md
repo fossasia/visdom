@@ -191,7 +191,7 @@ vis.heatmap(
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.colormap` | `'Viridis'` | Colormap (`string`) |
+| `opts.colormap` | `'Viridis'` | Colormap (`string`); appending or prepending keeps the existing one unless given |
 | `opts.xmin` | `X:min()` | Clip minimum value (`number`) |
 | `opts.xmax` | `X:max()` | Clip maximum value (`number`) |
 | `opts.columnnames` | — | `list` or `ndarray` containing x-axis labels |

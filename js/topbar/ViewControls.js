@@ -11,6 +11,7 @@ import { Download, FolderOpen, LayoutGrid, Undo2, Upload } from 'lucide-react';
 import React, { useContext, useEffect, useRef, useState } from 'react';
 
 import ApiContext from '../api/ApiContext';
+import serverPath from '../api/serverPath';
 import { showToast } from '../toasts/toastEvents';
 
 function ViewControls(props) {
@@ -89,8 +90,7 @@ function ViewControls(props) {
     formData.append('file', file);
 
     try {
-      const base = window.location.origin + (window.base_url || '');
-      const res = await fetch(`${base}/upload_env`, {
+      const res = await fetch(`${serverPath()}upload_env`, {
         method: 'POST',
         body: formData,
       });
