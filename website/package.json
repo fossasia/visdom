@@ -38,5 +38,8 @@
   },
   "engines": {
     "node": ">=18.0"
+  },
+  "overrides": {
+    "websocket-driver": "0.8.3"
   }
 }
