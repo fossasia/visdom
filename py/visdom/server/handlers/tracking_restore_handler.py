@@ -44,6 +44,7 @@ from visdom.utils.server_utils import (
     check_readonly_message,
     ensure_env_loaded,
     escape_eid,
+    marker_palette_ok,
     register_window,
     run_on_storage_executor,
     save_env_off_loop,
@@ -221,6 +222,10 @@ def _validate_calls_for_server_replay(calls):
         ):
             raise RunRestoreError(
                 "recorded call {0} has invalid trace_labels".format(index)
+            )
+        if "marker_palette" in msg and not marker_palette_ok(msg["marker_palette"]):
+            raise RunRestoreError(
+                "recorded call {0} has an invalid marker_palette".format(index)
             )
         if endpoint == "events":
             data = msg.get("data")

@@ -914,20 +914,20 @@ def _whole_number(label):
     return int(label)
 
 
-def legend_names(p, labels, legend):
-    """The entry of ``legend`` that names each of ``labels`` in pane ``p``.
+def label_places(p, labels):
+    """The place of each of ``labels`` in the order of pane ``p``'s first call.
 
-    The legend names labels the way the pane's first call did, kept in
-    ``first_labels``. For label numbers and class ids that holds for labels
-    sent later too, so a batch without class 0, sent as label numbers, keeps
-    its names. None for a label the legend has no entry for.
+    That call's labels are kept in ``first_labels``. For label numbers and
+    class ids the order holds for labels sent later too, so a batch without
+    class 0, sent as label numbers, keeps its places. None for a label that
+    has no place.
     """
     first = p.get("first_labels")
-    if not is_legend(legend) or not isinstance(first, list):
+    if not isinstance(first, list):
         return [None] * len(labels)
     base = label_base(first)
     places = {str(label): i for i, label in enumerate(first)}
-    names = []
+    found = []
     for label in labels:
         if label is None or isinstance(label, bool):
             index = None
@@ -936,10 +936,80 @@ def legend_names(p, labels, legend):
         else:
             number = _whole_number(label)
             index = None if number is None or number < base else number - base
-        names.append(
-            legend[index] if index is not None and index < len(legend) else None
+        found.append(index)
+    return found
+
+
+def legend_names(p, labels, legend):
+    """The entry of ``legend`` that names each of ``labels`` in pane ``p``.
+
+    None for a label the legend has no entry for.
+    """
+    if not is_legend(legend):
+        return [None] * len(labels)
+    return [
+        legend[place] if place is not None and place < len(legend) else None
+        for place in label_places(p, labels)
+    ]
+
+
+def later_labels(p, labels):
+    """``p``'s ``later_labels`` with the new ones of ``labels`` added.
+
+    These are the labels added after the first call to a plot whose labels go
+    by the order they came in, so they keep their palette entry as well.
+    """
+    first = p.get("first_labels")
+    later = p.get("later_labels")
+    later = list(later) if isinstance(later, list) else []
+    if not isinstance(first, list) or label_base(first) is not None:
+        return later
+    known = {str(label) for label in first + later}
+    return later + [label for label in labels if str(label) not in known]
+
+
+def palette_places(p, labels, size):
+    """Which of a palette's ``size`` entries styles each of ``labels``.
+
+    A palette follows the plot's labels, as a legend does. It is read in the
+    order of this update instead if it can only be meant for it: one entry per
+    label sent, and either fewer than the plot has or all the labels new.
+    None for a label the palette has no entry for.
+    """
+    if size == 1:
+        return [0] * len(labels)
+    first = p.get("first_labels")
+    places = label_places(p, labels)
+    own = [label - 1 if isinstance(label, int) else i for i, label in enumerate(labels)]
+    if not isinstance(first, list):
+        places = own
+    else:
+        old = p.get("later_labels")
+        known = first + (old if isinstance(old, list) else [])
+        order = {str(k): i for i, k in enumerate(first + later_labels(p, labels))}
+        if label_base(first) is None:
+            places = [order[str(label)] for label in labels]
+        seen = {str(label) for label in known + (pane_labels(p) or [])}
+        all_new = not any(str(label) in seen for label in labels)
+        if size == len(labels) and (all_new or size < len(known)):
+            places = own
+    return [i if i is not None and i < size else None for i in places]
+
+
+def marker_palette_ok(palette):
+    """Whether ``palette`` holds a list of colors, of sizes, or both."""
+    return (
+        isinstance(palette, dict)
+        and set(palette) <= {"color", "size"}
+        and all(isinstance(v, list) and v for v in palette.values())
+        and all(isinstance(c, str) for c in palette.get("color", []))
+        and all(
+            isinstance(s, (int, float))
+            and not isinstance(s, bool)
+            and 0 < s < float("inf")
+            for s in palette.get("size", [])
         )
-    return names
+    )
 
 
 def label_trace_name(label, entry, legend_name, sent_legend=False):

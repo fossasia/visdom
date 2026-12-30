@@ -1720,6 +1720,27 @@ components:
             `opts` for servers that don't read `opts_create`.
         trace_labels:
           $ref: "#/components/schemas/TraceLabels"
+        marker_palette:
+          type: object
+          additionalProperties: false
+          properties:
+            color:
+              type: array
+              minItems: 1
+              items:
+                type: string
+            size:
+              type: array
+              minItems: 1
+              items:
+                type: number
+                exclusiveMinimum: 0
+          description: >
+            Marker colors and sizes with one entry per label, sent by an append
+            that was given them that way. In an update matched by
+            `trace_labels`, each entry of `data` takes the ones of its label,
+            in the order of the plot's labels. A malformed one is refused with
+            400.
 
     TraceLabels:
       type: array

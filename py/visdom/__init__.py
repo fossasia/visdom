@@ -695,9 +695,21 @@ def _label_key(value):
     """The label a scatter trace of label value ``value`` is matched by."""
     value = value.item() if isinstance(value, np.generic) else value
     # 1.0 is the same class as label number 1, which a batch without 0 sends.
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
+    # ``np.longdouble.item()`` can stay a NumPy scalar.
+    if isinstance(value, (float, np.floating)):
+        if value == np.floor(value):
+            value = int(value)
+        elif float(value) == value:
+            value = float(value)
     return str(value)
+
+
+def _marker_colors(mc):
+    """The CSS color of each row of a checked ``opts.markercolor``."""
+    mc = np.uint8(mc)
+    if mc.ndim == 1:
+        return ["rgba(0, 0, 255, %s)" % alpha for alpha in (mc / 255.0).tolist()]
+    return ["#%02x%02x%02x" % (r[0], r[1], r[2]) for r in mc.tolist()]
 
 
 def _markerColorCheck(mc, X, Y, L):
@@ -727,12 +739,7 @@ def _markerColorCheck(mc, X, Y, L):
     assert (mc <= 255).all(), "marker colors have to be <= 255"
     assert (mc == np.floor(mc)).all(), "marker colors are assumed to be ints"
 
-    mc = np.uint8(mc)
-
-    if mc.ndim == 1:
-        markercolor = ["rgba(0, 0, 255, %s)" % alpha for alpha in (mc / 255.0).tolist()]
-    else:
-        markercolor = ["#%02x%02x%02x" % (r[0], r[1], r[2]) for r in mc.tolist()]
+    markercolor = _marker_colors(mc)
 
     labels = Y.tolist()
     if mc.shape[0] != X.shape[0]:
@@ -4530,6 +4537,11 @@ class Visdom(object):
         Points without labels, or appended to a plot made without them, are
         added to its traces in order.
 
+        Colors and sizes given per label follow the same order, so passing the
+        plot's `opts.markercolor` again gives each label its own color. New
+        labels such as strings take the next entries. An array with one entry
+        per appended point is always read per point.
+
         The following `opts` are supported:
 
         - `opts.markersymbol`     : marker symbol (`string`; default = `'dot'`)
@@ -4648,13 +4660,22 @@ class Visdom(object):
         opts["markersize"] = opts.get("markersize", 10)
         opts["markerborderwidth"] = opts.get("markerborderwidth", 0.5)
 
+        # Colors and sizes given per class. The server picks each class's own,
+        # as a batch may not hold every class of the plot.
+        palette = {}
         if opts.get("markercolor") is not None:
-            opts["markercolor"] = _markerColorCheck(opts["markercolor"], X, Y, K)
+            colors = opts["markercolor"]
+            opts["markercolor"] = _markerColorCheck(colors, X, Y, K)
+            if len(colors) != X.shape[0]:
+                palette["color"] = _marker_colors(colors)
 
         if opts.get("markersize") is not None and isinstance(
             opts["markersize"], (list, tuple, np.ndarray)
         ):
-            opts["markersize"] = _markerSizeCheck(opts["markersize"], X, Y)
+            sizes = opts["markersize"]
+            opts["markersize"] = _markerSizeCheck(sizes, X, Y)
+            if len(sizes) != X.shape[0]:
+                palette["size"] = np.asarray(sizes, dtype=float).tolist()
 
         if opts.get("linecolor") is not None:
             opts["linecolor"] = _lineColorCheck(opts["linecolor"], K)
@@ -4780,6 +4801,8 @@ class Visdom(object):
                     # the trace cost one call per plotted point to rewrite
                     # nothing.
                     _data.update(_normalize_title_strings(trace_opts[trace_name]))
+                    if "marker" in trace_opts[trace_name]:
+                        palette = {}
 
                 data.append(_scrub_dict(_data))
                 trace_labels.append(
@@ -4845,6 +4868,8 @@ class Visdom(object):
         if update:
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
+            if labelled and palette:
+                data_to_send["marker_palette"] = palette
             if explicit_opts:
                 # The trace also carries defaults, which must not restyle a plot.
                 data_to_send["explicit_opts"] = explicit_opts

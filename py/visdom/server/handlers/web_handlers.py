@@ -67,8 +67,11 @@ from visdom.utils.server_utils import (
     is_legend,
     label_trace_name,
     labelled_update,
+    later_labels,
     legend_names,
+    marker_palette_ok,
     pair_by_label,
+    palette_places,
     pane_labels,
     trace_labels_ok,
     update_window,
@@ -109,6 +112,10 @@ def check_trace_labels(args):
             400,
             reason="trace_labels must hold one distinct label number or string "
             "per data entry",
+        )
+    if "marker_palette" in args and not marker_palette_ok(args["marker_palette"]):
+        raise tornado.web.HTTPError(
+            400, reason="marker_palette must hold a list of colors, sizes or both"
         )
 
 
@@ -327,30 +334,68 @@ class UpdateHandler(BaseHandler):
         sent_legend = is_legend(legend)
         if not sent_legend:
             legend = p.get("legend")
+        palette = args.get("marker_palette")
+        styles = [{} for _ in new_data]
+        if marker_palette_ok(palette):
+            for prop, values in palette.items():
+                places = palette_places(p, args["trace_labels"], len(values))
+                for style, at in zip(styles, places):
+                    style[prop] = None if at is None else values[at]
         entries = [
-            (entry, label)
-            for entry, label in zip(new_data, args["trace_labels"])
+            (entry, label, style)
+            for entry, label, style in zip(new_data, args["trace_labels"], styles)
             if not (
                 isinstance(entry, dict)
                 and isinstance(entry.get("x"), list)
                 and all(_is_missing_value(v) for v in entry["x"])
             )
         ]
-        placed = legend_names(p, [label for _, label in entries], legend)
+        sent_labels = [label for _, label, _ in entries]
+        placed = legend_names(p, sent_labels, legend)
         new_names = [
             label_trace_name(label, entry, legend_name, sent_legend)
-            for (entry, label), legend_name in zip(entries, placed)
+            for (entry, label, _), legend_name in zip(entries, placed)
         ]
         idxs = pair_by_label(
             labels,
-            [label for _, label in entries],
+            sent_labels,
             [d.get("name") for d in p["content"]["data"]],
             new_names,
         )
+        pdata = p["content"]["data"]
         return [
-            (i, entry, label, name)
-            for i, (entry, label), name in zip(idxs, entries, new_names)
+            (
+                i,
+                UpdateHandler.styled(entry, style, None if i is None else pdata[i]),
+                label,
+                name,
+            )
+            for i, (entry, label, style), name in zip(idxs, entries, new_names)
         ]
+
+    @staticmethod
+    def styled(entry, style, trace=None):
+        """``entry`` with each marker property of ``style`` on all its points.
+
+        A property the palette has no entry for (None) keeps the look of
+        ``trace``, the one the points join, rather than another label's.
+        """
+        marker = entry.get("marker") if isinstance(entry, dict) else None
+        if not style or not isinstance(marker, dict):
+            return entry
+        marker = dict(marker)
+        for prop, value in style.items():
+            if value is None and trace is None and prop == "size":
+                value = 10  # what scatter draws by default
+            elif value is None and trace is not None:
+                value = UpdateHandler.point_prop(trace, "marker", prop)
+                if isinstance(value, list):
+                    value = value[-1] if value else None
+            if value is None:
+                marker.pop(prop, None)
+            else:
+                marker[prop] = [value] * UpdateHandler.point_count(entry)
+        return dict(entry, marker=marker)
 
     @staticmethod
     def add_trace(p, trace, label=None):
@@ -362,6 +407,14 @@ class UpdateHandler(BaseHandler):
         p["content"]["data"].append(trace)
         if isinstance(p.get("trace_labels"), list):
             p["trace_labels"] = p["trace_labels"] + [label]
+            UpdateHandler.keep_label(p, label)
+
+    @staticmethod
+    def keep_label(p, label):
+        """Remember a label the plot's first call didn't have."""
+        later = later_labels(p, [] if label is None else [label])
+        if later:
+            p["later_labels"] = later
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -956,6 +1009,7 @@ class UpdateHandler(BaseHandler):
                 labels = list(p["trace_labels"])
                 labels[idx] = label
                 p["trace_labels"] = labels
+                UpdateHandler.keep_label(p, label)
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )

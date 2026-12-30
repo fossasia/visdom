@@ -843,6 +843,17 @@ def trace_label_args(*labels, marker=False, **extra):
     )
 
 
+def test_a_palette_styles_a_label_the_same_on_both_paths():
+    pane = trace_label_pane(["0", "1"], ["0", "1"], marker=True)
+    args = trace_label_args(1, marker=True)
+    args["marker_palette"] = {"color": ["red", "green"]}
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert_patches_agree(pane, args)
+    UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][1]["marker"]["color"][-1] == "green"
+
+
 def added_to(ops):
     paths = [op["path"] for op in ops if op["path"].startswith("/content/data/")]
     return {path.split("/")[3] for path in paths}

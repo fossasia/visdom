@@ -272,6 +272,92 @@ class TestAppendByLabel(PlotUpdateTestCase):
     def xs(self, win):
         return [(t["name"], t["x"]) for t in self.traces(win)]
 
+    def looks(self, win):
+        """``name: [(x, color, size) of each point]`` for each trace."""
+        looks = {}
+        for t in self.traces(win):
+            marker = t["marker"]
+            columns = (t["x"], marker["color"], marker["size"])
+            self.assertEqual(len({len(c) for c in columns}), 1, columns)
+            looks[t["name"]] = list(zip(*columns))
+        return looks
+
+    RED, GREEN, BLUE = "#ff0000", "#00ff00", "#0000ff"
+
+    def styles(self, k=3, **opts):
+        colors = np.array([[255, 0, 0], [0, 255, 0], [0, 0, 255]])[:k]
+        return dict(opts, markercolor=colors, markersize=[4, 9, 16][:k])
+
+    def test_a_batch_with_one_class_keeps_the_style_of_that_class(self):
+        """Class 1 alone is sent as label number 1, which took class 0's style."""
+        for preflight in (True, False):
+            for labels in ([0, 1, 1], [0.0, 1.0, 1.0], ["a", "b", "b"]):
+                with self.subTest(preflight=preflight, labels=labels):
+                    vis = self.client(preflight)
+                    win = "style_%s_%s" % (preflight, labels)
+                    self.scatter(vis, win, labels, opts=self.styles(2))
+                    for x0 in (8, 9):
+                        self.scatter(
+                            vis,
+                            win,
+                            labels[2:],
+                            x0=x0,
+                            update="append",
+                            opts=self.styles(2),
+                        )
+                    first, last = str(labels[0]), str(labels[1])
+                    self.assertEqual(
+                        self.looks(win),
+                        {
+                            first: [(0.0, self.RED, 4.0)],
+                            last: [(x, self.GREEN, 9.0) for x in (1.0, 2.0, 8.0, 9.0)],
+                        },
+                    )
+
+    def test_a_longdouble_class_stays_in_one_trace_with_its_style(self):
+        vis = self.client()
+        labels = np.array([0, 1, 1], dtype=np.longdouble)
+        self.scatter(vis, "long", labels, opts=self.styles(2))
+        self.scatter(
+            vis, "long", labels[2:], x0=9, update="append", opts=self.styles(2)
+        )
+        self.assertEqual(self.xs("long"), [("0.0", [0.0]), ("1.0", [1.0, 2.0, 9.0])])
+        self.assertEqual(self.looks("long")["1.0"][-1], (9.0, self.GREEN, 9.0))
+
+    def test_a_new_class_takes_its_own_style_and_keeps_it(self):
+        for labels, new in (([0, 1, 1], 2), (["a", "b", "b"], "c")):
+            with self.subTest(new=new):
+                vis, win = self.client(), "new_%s" % new
+                self.scatter(vis, win, labels, opts=self.styles(2))
+                for x0 in (8, 9):
+                    self.scatter(
+                        vis, win, [new], x0=x0, update="append", opts=self.styles()
+                    )
+                self.assertEqual(
+                    self.looks(win)[str(new)],
+                    [(8.0, self.BLUE, 16.0), (9.0, self.BLUE, 16.0)],
+                )
+
+    def test_a_class_the_palette_misses_keeps_its_own_style(self):
+        vis = self.client()
+        self.scatter(vis, "short", [0, 1, 2, 2], opts=self.styles())
+        self.scatter(vis, "short", [2], x0=9, update="append", opts=self.styles(2))
+        self.assertEqual(self.looks("short")["2"][-1], (9.0, self.BLUE, 16.0))
+
+    def test_a_malformed_marker_palette_is_refused(self):
+        vis = self.client()
+        self.scatter(vis, "bad", [1, 2])
+        for palette in (None, [], {"color": [1]}, {"size": [0]}, {"dash": ["dot"]}):
+            with self.subTest(palette=palette):
+                resp = self.update(
+                    "bad",
+                    [{"type": "scatter", "x": [5], "y": [6]}],
+                    trace_labels=[1],
+                    marker_palette=palette,
+                )
+                self.assertEqual(resp.code, 400)
+        self.assertEqual(self.xs("bad"), [("1", [0.0]), ("2", [1.0])])
+
     def test_a_label_joins_its_trace_whatever_the_legend_named_it(self):
         """With a legend of ["2", "1"], class 1 is the trace named "2"."""
         for preflight in (True, False):

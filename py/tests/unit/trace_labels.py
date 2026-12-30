@@ -23,6 +23,8 @@ from visdom.utils.server_utils import (
     legend_names,
     pair_by_label,
     pane_labels,
+    marker_palette_ok,
+    palette_places,
     trace_labels_ok,
     update_window,
     window,
@@ -395,3 +397,111 @@ def test_scatter_sends_no_labels_without_labelled_traces(capture_send, call):
 def test_line_sends_the_number_of_each_line(capture_send):
     msg = sent(capture_send, lambda v: v.line(Y=np.array([[1, 2], [3, 4]])))
     assert msg["trace_labels"] == [1, 2]
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, np.longdouble])
+def test_a_whole_float_label_is_the_same_label_in_any_dtype(capture_send, dtype):
+    """``np.longdouble.item()`` stays a NumPy scalar, which gave "1.0"."""
+    Y = np.array([0, 1, 1], dtype=dtype)
+    msg = sent(capture_send, lambda v: v.scatter(XY, Y=Y))
+    assert msg["trace_labels"] == ["0", "1"]
+
+
+def test_a_fractional_label_is_the_same_label_as_a_longdouble(capture_send):
+    Y = np.array([0.1, 0.25, 0.1])
+    for labels in (Y, Y.astype(np.longdouble)):
+        msg = sent(capture_send, lambda v: v.scatter(XY, Y=labels))
+        assert msg["trace_labels"] == ["0.1", "0.25"]
+
+
+COLORS = np.array([[255, 0, 0], [0, 255, 0]])
+PALETTE = {"color": ["#ff0000", "#00ff00"], "size": [4.0, 9.0]}
+
+
+def test_an_append_sends_the_palette_it_was_given(capture_send):
+    opts = {"markercolor": COLORS, "markersize": [4, 9]}
+    msg = sent(
+        capture_send,
+        lambda v: v.scatter(XY[:1], Y=[1], win="w", update="append", opts=opts),
+    )
+    assert msg["marker_palette"] == PALETTE
+
+
+@pytest.mark.parametrize(
+    "Y, kwargs",
+    [
+        ([1, 1, 1], {}),
+        ([1, 1], {"update": "append"}),
+        ([1, 1, 1], {"update": "append", "name": "a"}),
+        (None, {"update": "append"}),
+        (
+            [1, 1, 1],
+            {"update": "append", "traceopts": {"1": {"marker": {"size": 3}}}},
+        ),
+    ],
+    ids=["create", "per point", "named", "no labels", "traceopts"],
+)
+def test_no_palette_is_sent_when_it_is_not_per_label(capture_send, Y, kwargs):
+    opts = {"markercolor": COLORS, "markersize": [4, 9]}
+    if "traceopts" in kwargs:
+        kwargs = dict(kwargs)
+        opts["traceopts"] = {"plotly": kwargs.pop("traceopts")}
+    X = XY if Y is None else XY[: len(Y)]
+    msg = sent(capture_send, lambda v: v.scatter(X, Y=Y, win="w", opts=opts, **kwargs))
+    assert "marker_palette" not in msg
+
+
+@pytest.mark.parametrize(
+    "first, later, labels, size, places",
+    [
+        (["0", "1"], [], [1], 2, [1]),
+        (["0", "1"], [], [2], 2, [None]),
+        (["0", "1"], [], [1, 2], 3, [1, 2]),
+        ([1, 2], [], ["0", "1", "2"], 3, [None, 0, 1]),
+        (["a", "b"], [], ["b"], 2, [1]),
+        (["a", "b"], [], ["b"], 1, [0]),
+        (["a", "c"], [], ["a", "b", "c"], 3, [0, 2, 1]),
+        (["a", "b"], ["d"], ["d"], 3, [2]),
+        (["a", "b"], ["d"], ["c"], 4, [3]),
+        (["a", "b", "c"], [], ["b", "c"], 2, [0, 1]),
+        (["a", "b"], [], ["c", "d"], 2, [0, 1]),
+    ],
+    ids=[
+        "class id sent as a number",
+        "class id past the palette",
+        "new class id",
+        "class 0 after label numbers",
+        "string",
+        "one entry for one label",
+        "new string sorted between",
+        "string added before",
+        "next string",
+        "fewer entries than the plot has labels",
+        "only new labels",
+    ],
+)
+def test_a_palette_follows_the_labels_of_the_plot(first, later, labels, size, places):
+    p = pane([str(label) for label in first], first)
+    p["later_labels"] = later
+    assert palette_places(p, labels, size) == places
+
+
+@pytest.mark.parametrize(
+    "palette, ok",
+    [
+        (PALETTE, True),
+        ({"color": ["red"]}, True),
+        ({"size": [1]}, True),
+        (None, False),
+        ([], False),
+        ({"color": []}, False),
+        ({"color": [1]}, False),
+        ({"size": [0]}, False),
+        ({"size": [True]}, False),
+        ({"size": [float("inf")]}, False),
+        ({"size": [float("nan")]}, False),
+        ({"dash": ["dot"]}, False),
+    ],
+)
+def test_marker_palette_holds_colors_and_sizes(palette, ok):
+    assert marker_palette_ok(palette) is ok
