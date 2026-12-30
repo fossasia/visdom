@@ -269,6 +269,31 @@ class TestUpdateMalformedBody(VisdomHTTPTestCase):
             self.assertEqual(resp.code, 400, eid)
             self.assertIn("eid", resp.reason)
 
+    def test_malformed_append_to_missing_window_does_not_create_env(self):
+        for idx, data in enumerate(([], None, {}, [{}])):
+            eid = f"missing_env_{idx}"
+            resp = self.post_json(
+                "/update",
+                {"win": "missing", "eid": eid, "append": True, "data": data},
+            )
+
+            self.assertEqual(resp.code, 400, data)
+            self.assertNotIn(eid, self._app.state)
+
+    def test_options_only_title_update_with_empty_data_works_for_embeddings(self):
+        win = self.create_window(
+            [{"type": "embeddings", "content": {"data": [[1, 2]], "labels": []}}],
+            win="emb_opts",
+        )
+
+        resp = self.post_json(
+            "/update",
+            {"win": win, "data": [], "opts": {"title": "Updated Title"}},
+        )
+
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.panes()[win]["title"], "Updated Title")
+
     def test_a_valid_update_still_works(self):
         win = self.create_window([{"type": "text", "content": "a"}], win="w")
 

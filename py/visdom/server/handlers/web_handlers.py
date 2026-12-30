@@ -97,6 +97,20 @@ logger = logging.getLogger(__name__)
 
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
+def _validated_create_traces(args):
+    data = args.get("data")
+    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
+        raise tornado.web.HTTPError(
+            400, reason="'data' must be a non-empty list of traces"
+        )
+    if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
+        raise tornado.web.HTTPError(
+            400,
+            reason="the first entry of 'data' must be an object with a string 'type'",
+        )
+    return data
+
+
 class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
@@ -111,16 +125,7 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
-        data = req.get("data")
-        if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
-            raise tornado.web.HTTPError(
-                400, reason="'data' must be a non-empty list of traces"
-            )
-        if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
-            raise tornado.web.HTTPError(
-                400,
-                reason="the first entry of 'data' must be an object with a string 'type'",
-            )
+        data = _validated_create_traces(req)
         if "opts" in req and not isinstance(req["opts"], Mapping):
             raise tornado.web.HTTPError(400, reason="'opts' must be an object")
 
@@ -1081,18 +1086,21 @@ class UpdateHandler(BaseHandler):
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
         eid = _validated_eid(args)
+        env_exists = eid in handler.state
+        win_exists = env_exists and win in handler.state[eid]["jsons"]
 
-        if eid not in handler.state:
-            handler.state[eid] = {"jsons": {}, "reload": {}}
-
-        if win not in handler.state[eid]["jsons"]:
+        if not win_exists:
             # Append to a window that doesn't exist attempts to create
             # that window
-            append = args.get("append")
-            if append:
+            if args.get("append"):
+                _validated_create_traces(args)
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 p = window(create_args_for_append(args))
                 register_window(handler, p, eid)
             else:
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.write("win does not exist")
             return
 
@@ -1146,7 +1154,7 @@ class UpdateHandler(BaseHandler):
             )
             return
 
-        if p["type"] == "embeddings" and args.get("data") is not None:
+        if p["type"] == "embeddings" and args.get("data") not in (None, []):
             diff_packet = UpdateHandler.update_embeddings_packet(
                 p, args, handler.max_old_content
             )
