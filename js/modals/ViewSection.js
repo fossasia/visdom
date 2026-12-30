@@ -67,9 +67,8 @@ function ViewSection({
             !layoutList.has(selected)
           }
           onClick={() => {
-            if (onLayoutDelete(selected) !== false) {
-              setSelected(DEFAULT_LAYOUT);
-            }
+            onLayoutDelete(selected);
+            setSelected(DEFAULT_LAYOUT);
           }}
           type="button"
         >
