@@ -657,6 +657,19 @@ def test_an_empty_cached_mathjax_bundle_is_refetched(offline_downloads, tmp_path
     assert len(offline_downloads.mathjax) == 1
 
 
+def test_an_empty_cached_urllib_asset_is_refetched_with_matching_build_stamp(
+    offline_downloads, tmp_path
+):
+    _run_download(offline_downloads, tmp_path)
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.write_bytes(b"")
+
+    opener, _ = _run_download(offline_downloads, tmp_path)
+
+    assert opener.requested == ["https://cdn.plot.ly/plotly-3.7.0.min.js"]
+    assert target.read_bytes() == b"asset-bytes"
+
+
 def test_the_build_stamp_records_the_installed_version(offline_downloads, tmp_path):
     """The stamp is the version plus a fingerprint of the asset list.
 
@@ -923,6 +936,7 @@ def test_a_short_read1less_mathjax_response_preserves_the_existing_asset(
     with pytest.raises(RuntimeError, match="Content-Length declared 10 bytes"):
         _run_download(offline_downloads, tmp_path)
 
+    assert response.iter_chunk_sizes == [build._MATHJAX_CHUNK_SIZE]
     assert target.read_bytes() == b"existing-valid-asset"
     assert not (tmp_path / "static" / "version.built").exists()
     assert not list(tmp_path.rglob("*.tmp"))

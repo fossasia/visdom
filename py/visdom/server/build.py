@@ -238,7 +238,7 @@ def _mathjax_response_chunks(response, url, deadline):
             yield chunk
         return
 
-    chunks = iter(response.iter_content(chunk_size=1))
+    chunks = iter(response.iter_content(chunk_size=_MATHJAX_CHUNK_SIZE))
     while True:
         read_timeout = _set_response_read_timeout(
             response_socket, deadline, url, raw_response
@@ -390,7 +390,11 @@ def download_scripts(proxies=None, install_dir=None):
 
         # download file:
         filename = "%s/static/%s/%s" % (install_dir, sub_dir, val)
-        if not os.path.exists(filename) or not is_built:
+        if (
+            not os.path.exists(filename)
+            or os.path.getsize(filename) == 0
+            or not is_built
+        ):
             req = request.Request(key, headers={"User-Agent": "Chrome/30.0.0.0"})
             deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
             try:
