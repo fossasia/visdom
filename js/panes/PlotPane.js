@@ -9,13 +9,7 @@
 
 import './PlotPane.css';
 
-import React, {
-  useCallback,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 const { usePrevious } = require('../util');
 import ApiContext from '../api/ApiContext';
 import { showToast } from '../toasts/toastEvents';
@@ -292,15 +286,15 @@ const matchMenus = (oldMenus, newMenus) => {
 const findActive = (oldMenu, menu) => {
   const { active } = oldMenu;
   if (active === -1) return active;
+  // a renamed entry can get the label another one had before
+  const [oldEntry, entry] = [oldMenu, menu].map((m) => menuEntries(m)[active]);
+  if (sameAction(oldEntry, entry)) return active;
   const oldLabels = menuLabels(oldMenu);
   const isSame = (label) => label === oldLabels[active];
   const nth = oldLabels.slice(0, active).filter(isSame).length;
-  const found = [...menuLabels(menu).entries()].filter(([, label]) =>
-    isSame(label)
-  )[nth];
-  if (found) return found[0];
-  const [oldEntry, entry] = [oldMenu, menu].map((m) => menuEntries(m)[active]);
-  return sameAction(oldEntry, entry) ? active : undefined;
+  return [...menuLabels(menu).entries()].filter(([, label]) => isSame(label))[
+    nth
+  ]?.[0];
 };
 
 var PlotPane = (props) => {
@@ -468,10 +462,10 @@ var PlotPane = (props) => {
       });
   };
 
-  const handlePropertyUpdate = useCallback(
-    () => setPropertyEdits((edits) => edits + 1),
-    []
-  );
+  const handlePropertyUpdate = () => {
+    rememberPicks();
+    setPropertyEdits((edits) => edits + 1);
+  };
 
   const updateHistorySlider = (ev) => {
     setActualSelected(parseInt(ev.target.value));
@@ -519,6 +513,12 @@ var PlotPane = (props) => {
       for (const menu of menusOf(content, kind)) visit(menu, 'active');
     }
   };
+  const rememberPicks = () =>
+    forEachPick((item, key) => {
+      if (item[key] === drawnValues.current.get(item)) return;
+      drawnValues.current.set(item, item[key]);
+      pickedValues.current.set(item, item[key]);
+    });
 
   useEffect(() => {
     if (previousContent && content) {
@@ -646,13 +646,6 @@ var PlotPane = (props) => {
   useEffect(() => {
     const plotElement = plotlyRef.current;
     if (!plotElement) return;
-
-    const rememberPicks = () =>
-      forEachPick((item, key) => {
-        if (item[key] === drawnValues.current.get(item)) return;
-        drawnValues.current.set(item, item[key]);
-        pickedValues.current.set(item, item[key]);
-      });
 
     const events = [
       'plotly_restyle',

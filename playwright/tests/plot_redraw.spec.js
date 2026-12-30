@@ -903,6 +903,36 @@ test.describe('the view a user picked', () => {
     await redraw(graph, send);
     await expect(header).toContainText(['linear', 'score 2']);
     expect(await shown(graph)).toEqual(only(2));
+
+    // 'score 2' is now the label of another entry
+    buttons.forEach((button, k) => (button.label = `score ${k + 1}`));
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'score 3']);
+    expect(await shown(graph)).toEqual(only(2));
+  });
+
+  test('stays when a line is hidden in the properties', async ({
+    page,
+    request,
+  }) => {
+    const lines = ['a', 'b'].map((name) => ({
+      type: 'scatter',
+      name,
+      x: [0, 1],
+      y: [0, 1],
+      visible: true,
+    }));
+    const send = () => post(request, lines, {});
+    const graph = page.locator(plotSelector);
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+
+    const visible = await openProperty(page, 'visible');
+    await visible.click();
+    await expect.poll(() => shown(graph)).toEqual([false, true]);
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual([false, true]);
   });
 
   test('stays when the menus are not a list', async ({ page, request }) => {
