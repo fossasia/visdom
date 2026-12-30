@@ -197,6 +197,7 @@ class ServerState:
         self._layouts = self._load_layouts()
         self._socket_wrap_monitor = None
         self.dirty_envs = Counter()
+        self._dirty_lock = threading.Lock()
         self._pending_save_counts = {}
         # When each environment last took a write, on the monotonic clock. Read
         # by ``evict_idle_envs`` to tell an env that is merely resident from one
@@ -284,11 +285,19 @@ class ServerState:
         one would otherwise sit unsaved for a whole interval; once it has taken
         ``save_threshold`` updates its write is queued straight away instead of
         waiting for the next tick.
+
+        Thread-safe: uses a lock to prevent lost updates under concurrent writes
+        from multiple async request handlers.
         """
-        self.dirty_envs[eid] += 1
-        if self.env_idle_seconds > 0:
-            self.last_dirty[eid] = time.monotonic()
-        if 0 < self.save_threshold <= self.dirty_envs[eid]:
+        # Acquire lock for the increment to prevent race conditions
+        with self._dirty_lock:
+            self.dirty_envs[eid] += 1
+            if self.env_idle_seconds > 0:
+                self.last_dirty[eid] = time.monotonic()
+            count = self.dirty_envs[eid]
+
+        # Check threshold outside the lock to avoid holding it during flush
+        if 0 < self.save_threshold <= count:
             self.flush_envs([eid])
 
     def flush_envs(self, eids):
