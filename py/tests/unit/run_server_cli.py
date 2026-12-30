@@ -23,6 +23,7 @@ import asyncio
 import logging
 import os
 import signal
+import stat
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
@@ -418,12 +419,15 @@ class FakeOpener:
         self.open_calls.append((url, timeout))
         if url in self.failures:
             raise self.failures[url]
-        return _FakeResponse(self.bodies.get(url, b"asset-bytes"))
+        body = self.bodies.get(url, b"asset-bytes")
+        return body if isinstance(body, _FakeResponse) else _FakeResponse(body)
 
 
 class _FakeResponse:
-    def __init__(self, body):
+    def __init__(self, body, on_chunk=None):
         self._body = body
+        self._offset = 0
+        self._on_chunk = on_chunk
 
     def __enter__(self):
         return self
@@ -434,16 +438,21 @@ class _FakeResponse:
     def getcode(self):
         return 200
 
-    def read(self):
-        return self._body
+    def read(self, chunk_size):
+        if self._on_chunk is not None:
+            self._on_chunk()
+        chunk = self._body[self._offset : self._offset + chunk_size]
+        self._offset += len(chunk)
+        return chunk
 
 
 class _MathjaxResponse:
     """What ``requests.get`` returns for the MathJax bundle."""
 
-    def __init__(self, content=b"mathjax", status_code=200):
+    def __init__(self, content=b"mathjax", status_code=200, on_chunk=None):
         self.content = content
         self.status_code = status_code
+        self._on_chunk = on_chunk
 
     def __enter__(self):
         return self
@@ -458,6 +467,12 @@ class _MathjaxResponse:
             raise requests.exceptions.HTTPError(
                 "HTTP {}".format(self.status_code), response=response
             )
+
+    def iter_content(self, chunk_size):
+        for offset in range(0, len(self.content), chunk_size):
+            if self._on_chunk is not None:
+                self._on_chunk()
+            yield self.content[offset : offset + chunk_size]
 
 
 @pytest.fixture
@@ -533,6 +548,17 @@ def test_the_mathjax_bundle_is_fetched_into_its_versioned_path(
     assert offline_downloads.mathjax
 
 
+def test_an_empty_cached_mathjax_bundle_is_refetched(offline_downloads, tmp_path):
+    bundle = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(b"")
+
+    _run_download(offline_downloads, tmp_path)
+
+    assert bundle.read_bytes() == b"mathjax"
+    assert len(offline_downloads.mathjax) == 1
+
+
 def test_the_build_stamp_records_the_installed_version(offline_downloads, tmp_path):
     """The stamp is the version plus a fingerprint of the asset list.
 
@@ -571,6 +597,7 @@ def test_every_network_download_uses_the_configured_timeout(
         kwargs["timeout"] == build._DOWNLOAD_TIMEOUT_SECONDS
         for _, kwargs in offline_downloads.mathjax
     )
+    assert all(kwargs["stream"] is True for _, kwargs in offline_downloads.mathjax)
 
 
 def test_valid_downloads_replace_assets_atomically(
@@ -620,6 +647,34 @@ def test_failed_atomic_replace_cleans_temp_file_and_preserves_asset(
     assert not list(tmp_path.rglob("*.tmp"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not portable")
+def test_replacing_an_asset_preserves_its_existing_mode(offline_downloads, tmp_path):
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    target.chmod(0o640)
+    (tmp_path / "static" / "version.built").write_text("stale")
+
+    _run_download(offline_downloads, tmp_path)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not portable")
+def test_new_assets_use_the_process_umask(offline_downloads, tmp_path):
+    previous_umask = os.umask(0o022)
+    try:
+        _run_download(offline_downloads, tmp_path)
+        observed_umask = os.umask(0)
+        os.umask(observed_umask)
+    finally:
+        os.umask(previous_umask)
+
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    assert observed_umask == 0o022
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
 def test_a_stale_stamp_forces_a_refetch(offline_downloads, tmp_path):
     _run_download(offline_downloads, tmp_path)
     (tmp_path / "static" / "version.built").write_text("0.0.1")
@@ -667,7 +722,10 @@ def test_a_urllib_timeout_has_an_actionable_error(offline_downloads, tmp_path):
     opener = FakeOpener(failures={url: error})
     offline_downloads(opener)
 
-    with pytest.raises(RuntimeError, match="timed out after 30 seconds"):
+    with pytest.raises(
+        RuntimeError,
+        match="timed out after {} seconds".format(build._DOWNLOAD_TIMEOUT_SECONDS),
+    ):
         build.download_scripts(install_dir=str(tmp_path))
 
 
@@ -691,7 +749,10 @@ def test_a_mathjax_timeout_has_an_actionable_error(offline_downloads, tmp_path):
     url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
     offline_downloads.mathjax_responses[url] = requests.exceptions.Timeout("timed out")
 
-    with pytest.raises(RuntimeError, match="timed out after 30 seconds"):
+    with pytest.raises(
+        RuntimeError,
+        match="timed out after {} seconds".format(build._DOWNLOAD_TIMEOUT_SECONDS),
+    ):
         _run_download(offline_downloads, tmp_path)
 
 
@@ -722,6 +783,88 @@ def test_an_empty_mathjax_response_does_not_leave_an_asset(offline_downloads, tm
 
     target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
     assert not target.exists()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_an_oversized_urllib_response_preserves_existing_asset(
+    offline_downloads, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(build, "_MAX_ASSET_BYTES", 16)
+    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    opener = FakeOpener(bodies={url: _FakeResponse(b"x" * 17)})
+    offline_downloads(opener)
+
+    with pytest.raises(RuntimeError, match="exceeds the maximum size"):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_an_oversized_mathjax_response_leaves_no_asset(
+    offline_downloads, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(build, "_MAX_ASSET_BYTES", 16)
+    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
+    offline_downloads.mathjax_responses[url] = _MathjaxResponse(content=b"x" * 17)
+
+    with pytest.raises(RuntimeError, match="exceeds the maximum size"):
+        _run_download(offline_downloads, tmp_path)
+
+    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    assert not target.exists()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_slow_urllib_response_exceeding_the_deadline_preserves_asset(
+    offline_downloads, monkeypatch, tmp_path
+):
+    clock = [0.0]
+    monkeypatch.setattr(build.time, "monotonic", lambda: clock[0])
+
+    def exceed_deadline():
+        clock[0] = build._DOWNLOAD_TIMEOUT_SECONDS + 1
+
+    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    opener = FakeOpener(bodies={url: _FakeResponse(b"asset", on_chunk=exceed_deadline)})
+    offline_downloads(opener)
+
+    with pytest.raises(RuntimeError, match="total deadline"):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_slow_mathjax_response_exceeding_the_deadline_keeps_empty_cache(
+    offline_downloads, monkeypatch, tmp_path
+):
+    clock = [0.0]
+    monkeypatch.setattr(build.time, "monotonic", lambda: clock[0])
+
+    def exceed_deadline():
+        clock[0] = build._DOWNLOAD_TIMEOUT_SECONDS + 1
+
+    url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/" "es5/tex-mml-svg.js"
+    offline_downloads.mathjax_responses[url] = _MathjaxResponse(
+        content=b"mathjax", on_chunk=exceed_deadline
+    )
+    target = tmp_path / "static" / "js" / "mathjax" / "3.2.2" / "es5" / "tex-mml-svg.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"")
+
+    with pytest.raises(RuntimeError, match="total deadline"):
+        _run_download(offline_downloads, tmp_path)
+
+    assert target.read_bytes() == b""
     assert not list(tmp_path.rglob("*.tmp"))
 
 

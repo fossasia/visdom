@@ -8,7 +8,9 @@
 
 import hashlib
 import os
+import stat
 import tempfile
+import time
 import visdom
 from urllib import request
 from urllib.error import HTTPError, URLError
@@ -16,6 +18,62 @@ from visdom.utils.shared_utils import get_visdom_path
 
 
 _DOWNLOAD_TIMEOUT_SECONDS = 30
+_MAX_ASSET_BYTES = 50 * 1024 * 1024
+_DOWNLOAD_CHUNK_SIZE = 64 * 1024
+
+
+def _read_response_chunks(chunks, url, deadline):
+    data = bytearray()
+    chunks = iter(chunks)
+    while True:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "Downloading {} exceeded the {} second total deadline.".format(
+                    url, _DOWNLOAD_TIMEOUT_SECONDS
+                )
+            )
+        try:
+            chunk = next(chunks)
+        except StopIteration:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "Downloading {} exceeded the {} second total deadline.".format(
+                    url, _DOWNLOAD_TIMEOUT_SECONDS
+                )
+            )
+        if not chunk:
+            continue
+        if len(data) + len(chunk) > _MAX_ASSET_BYTES:
+            raise RuntimeError(
+                "Downloaded asset from {} exceeds the maximum size of {} bytes.".format(
+                    url, _MAX_ASSET_BYTES
+                )
+            )
+        data.extend(chunk)
+    if time.monotonic() >= deadline:
+        raise RuntimeError(
+            "Downloading {} exceeded the {} second total deadline.".format(
+                url, _DOWNLOAD_TIMEOUT_SECONDS
+            )
+        )
+    return bytes(data)
+
+
+def _urllib_response_chunks(response):
+    while True:
+        chunk = response.read(_DOWNLOAD_CHUNK_SIZE)
+        if not chunk:
+            return
+        yield chunk
+
+
+def _new_asset_mode():
+    current_umask = os.umask(0)
+    try:
+        return 0o666 & ~current_umask
+    finally:
+        os.umask(current_umask)
 
 
 def _write_asset_atomically(filename, url, data):
@@ -36,6 +94,11 @@ def _write_asset_atomically(filename, url, data):
         ) as temporary_file:
             temporary_path = temporary_file.name
             temporary_file.write(data)
+        try:
+            mode = stat.S_IMODE(os.stat(filename).st_mode)
+        except FileNotFoundError:
+            mode = _new_asset_mode()
+        os.chmod(temporary_path, mode)
         os.replace(temporary_path, filename)
         temporary_path = None
     except OSError as exc:
@@ -138,6 +201,7 @@ def download_scripts(proxies=None, install_dir=None):
         filename = "%s/static/%s/%s" % (install_dir, sub_dir, val)
         if not os.path.exists(filename) or not is_built:
             req = request.Request(key, headers={"User-Agent": "Chrome/30.0.0.0"})
+            deadline = time.monotonic() + _DOWNLOAD_TIMEOUT_SECONDS
             try:
                 with opener.open(req, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response:
                     status = response.getcode()
@@ -146,7 +210,9 @@ def download_scripts(proxies=None, install_dir=None):
                             "Unexpected HTTP status {} while downloading {}; "
                             "expected a 2xx response.".format(status, key)
                         )
-                    data = response.read()
+                    data = _read_response_chunks(
+                        _urllib_response_chunks(response), key, deadline
+                    )
             except HTTPError as exc:
                 raise RuntimeError(
                     "HTTP {} while downloading {}; check the CDN URL, network "
@@ -191,9 +257,12 @@ def download_scripts(proxies=None, install_dir=None):
             os.makedirs(extracted_directory)
         target = os.path.join(extracted_directory, filename)
         url = cdnjs_url + path
-        if not os.path.exists(target):
+        if not os.path.exists(target) or os.path.getsize(target) == 0:
+            deadline = time.monotonic() + _DOWNLOAD_TIMEOUT_SECONDS
             try:
-                with requests.get(url, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as js_file:
+                with requests.get(
+                    url, timeout=_DOWNLOAD_TIMEOUT_SECONDS, stream=True
+                ) as js_file:
                     js_file.raise_for_status()
                     status = js_file.status_code
                     if not 200 <= status < 300:
@@ -201,7 +270,11 @@ def download_scripts(proxies=None, install_dir=None):
                             "Unexpected HTTP status {} while downloading {}; "
                             "expected a 2xx response.".format(status, url)
                         )
-                    data = js_file.content
+                    data = _read_response_chunks(
+                        js_file.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE),
+                        url,
+                        deadline,
+                    )
             except requests.exceptions.Timeout as exc:
                 raise RuntimeError(
                     "Download timed out after {} seconds for {}; check network "
