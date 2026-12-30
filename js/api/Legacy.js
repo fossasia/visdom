@@ -58,12 +58,28 @@ class Poller {
     this.target =
       url.protocol + '//' + url.host + correctPathname() + 'socket_wrap';
     this.onmessage = _handleMessage;
+    this.closed = false;
     fetch(this.target)
       .then((res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         return res.json();
       })
       .then((data) => {
+        if (this.closed) {
+          return;
+        }
+        if (!data || !data.success) {
+          this.close();
+          return;
+        }
         this.finishSetup(data.sid);
+      })
+      .catch(() => {
+        if (!this.closed) {
+          this.close();
+        }
       });
   }
 
@@ -74,6 +90,7 @@ class Poller {
   };
 
   close = () => {
+    this.closed = true;
     this.onDisconnect();
     window.clearInterval(this.poller_id);
   };

@@ -285,3 +285,47 @@ test('does not send Poller messages before a valid SID is available', async ({
     await request.post('/delete_env', { data: { eid } });
   }
 });
+
+test('recovers when the initial Poller request fails', async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    testInfo.config.metadata.transport !== 'polling',
+    'Polling transport only'
+  );
+  const pageErrors = [];
+  let failInitialHandshake = true;
+  let handshakeAttempts = 0;
+
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  try {
+    await page.route('**/socket_wrap', async (route) => {
+      if (route.request().method() === 'GET') {
+        handshakeAttempts += 1;
+        if (failInitialHandshake) {
+          await route.abort('failed');
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await page.goto('/');
+    await expect.poll(() => handshakeAttempts).toBe(1);
+    const offlineButton = page.getByText('offline').first();
+    await expect(offlineButton).toBeVisible();
+    expect(pageErrors).toHaveLength(0);
+
+    // Reconnecting without reloading must issue a new GET /socket_wrap because
+    // _onDisconnect cleared _socket.current after the initial failure.
+    failInitialHandshake = false;
+    await offlineButton.click();
+    await expect.poll(() => handshakeAttempts).toBe(2);
+    await expect(page.getByText('online').first()).toBeVisible();
+    expect(pageErrors).toHaveLength(0);
+  } finally {
+    failInitialHandshake = false;
+    await page.unrouteAll({ behavior: 'wait' });
+  }
+});
