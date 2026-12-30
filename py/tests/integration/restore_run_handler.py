@@ -300,6 +300,50 @@ class TestRestoreRunDelay(RestoreRunCase):
         await self._check_delete_during_replay(recreate=False, fork=True)
 
     @gen_test
+    async def test_replacing_pane_map_during_replay_stops_old_calls(self):
+        rel_path = self.write_run("run_replaced", self._calls(3))
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def pause_between_calls(delay):
+            paused.set()
+            await resume.wait()
+
+        with patch.object(tracking_restore_handler, "asyncio") as pacing:
+            pacing.sleep.side_effect = pause_between_calls
+            replay = asyncio.ensure_future(
+                self._post_async(
+                    "/restore_run", {"path": rel_path, "eid": "target", "delay": 1}
+                )
+            )
+            try:
+                await paused.wait()
+                target = self._app.state["target"]
+                old_panes = target["jsons"]
+                self.assertIn("w0", old_panes)
+                replacement = {
+                    "w1": dict(old_panes["w0"], id="w1", content="replacement")
+                }
+                response = await self._post_async(
+                    "/win_data",
+                    {"eid": "target", "win": None, "data": json.dumps(replacement)},
+                )
+                self.assertEqual(response.code, 200)
+                self.assertIs(self._app.state["target"], target)
+                self.assertIsNot(target["jsons"], old_panes)
+                saved = await self._post_async("/save", {"data": ["target"]})
+                self.assertEqual(saved.code, 200)
+            finally:
+                resume.set()
+                response = await replay
+
+        self.assertEqual(response.code, 409, response.body)
+        self.assertEqual(self.panes("target"), replacement)
+        self.assertEqual(self._app.storage.load_env("target")["jsons"], replacement)
+        self.assertNotIn("target", self._app.server_state.env_delete_watches)
+        self.assertNotIn("target", self._app.server_state.held_envs)
+
+    @gen_test
     async def test_saving_current_environment_during_replay_preserves_identity(self):
         rel_path = self.write_run("run_saved", self._calls(3))
         paused = asyncio.Event()
