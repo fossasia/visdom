@@ -489,6 +489,9 @@ class WorkspaceEnvManager:
         state.workspace_manager = getattr(self.default_state, "workspace_manager", None)
         state.workspace_env_manager = self
         state.dirty_envs = Counter()
+        # Copy server loop from default state so threshold-triggered flushes
+        # dispatch correctly even for workspaces created after initialization
+        state._server_loop = getattr(self.default_state, "_server_loop", None)
         return state
 
 

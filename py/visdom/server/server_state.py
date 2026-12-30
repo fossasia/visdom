@@ -288,7 +288,8 @@ class ServerState:
         # Also set for workspace manager if it exists
         if hasattr(self, "workspace_env_manager") and self.workspace_env_manager:
             # Use spaces() to get a locked snapshot of workspace states
-            for workspace_state in self.workspace_env_manager.spaces().values():
+            # spaces() returns a list, not a dict
+            for workspace_state in self.workspace_env_manager.spaces():
                 workspace_state._server_loop = loop
 
     # ----- environment persistence ----- #
