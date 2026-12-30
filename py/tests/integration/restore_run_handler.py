@@ -635,6 +635,11 @@ class TestRestoreRunRejectsBadInput(RestoreRunCase):
         self.assertNotIn("untouched", self._app.state)
 
     def test_a_later_bad_marker_palette_is_rejected_before_dispatch(self):
+        for palette in ({"size": [0]}, {"size": [4], "skip": [1]}):
+            with self.subTest(palette=palette):
+                self.check_bad_marker_palette(palette)
+
+    def check_bad_marker_palette(self, palette):
         scatter = {"type": "scatter", "x": [1], "y": [1]}
         first = {"win": "w1", "data": [scatter], "layout": {}, "opts": {}}
         later = {
@@ -643,7 +648,7 @@ class TestRestoreRunRejectsBadInput(RestoreRunCase):
             "append": True,
             "opts": {},
             "trace_labels": [1],
-            "marker_palette": {"size": [0]},
+            "marker_palette": palette,
         }
         rel_path = self.write_run(
             "run_bad_palette",

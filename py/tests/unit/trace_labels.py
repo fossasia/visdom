@@ -16,10 +16,12 @@ matched by label; everything else is matched by position, as before.
 import numpy as np
 import pytest
 
+from visdom import _label_key
 from visdom.utils.server_utils import (
     label_base,
     label_trace_name,
     labelled_update,
+    later_labels,
     legend_names,
     pair_by_label,
     pane_labels,
@@ -414,6 +416,28 @@ def test_a_fractional_label_is_the_same_label_as_a_longdouble(capture_send):
         assert msg["trace_labels"] == ["0.1", "0.25"]
 
 
+def test_a_longdouble_no_float_equals_has_a_label_of_its_own():
+    """Both print "0.1" where a longdouble holds more digits than a float."""
+    tenth = np.longdouble(1) / 10
+    same = bool(tenth == np.longdouble(0.1))
+    assert _label_key(np.longdouble(0.1)) == _label_key(0.1) == "0.1"
+    assert (_label_key(tenth) == "0.1") is same
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max == np.finfo(float).max, reason="longdouble is a float"
+)
+def test_a_longdouble_too_large_for_a_float_has_a_label():
+    big = np.longdouble("1e4900")
+    assert _label_key(big) != _label_key(big * 2)
+    assert _label_key(np.longdouble(2) ** 63 + 1) == str(2**63 + 1)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_a_label_that_is_not_finite_is_its_own_name(value):
+    assert _label_key(value) == str(value)
+
+
 COLORS = np.array([[255, 0, 0], [0, 255, 0]])
 PALETTE = {"color": ["#ff0000", "#00ff00"], "size": [4.0, 9.0]}
 
@@ -439,7 +463,7 @@ def test_an_append_sends_the_palette_it_was_given(capture_send):
             {"update": "append", "traceopts": {"1": {"marker": {"size": 3}}}},
         ),
     ],
-    ids=["create", "per point", "named", "no labels", "traceopts"],
+    ids=["create", "per point", "named", "no labels", "only traceopts"],
 )
 def test_no_palette_is_sent_when_it_is_not_per_label(capture_send, Y, kwargs):
     opts = {"markercolor": COLORS, "markersize": [4, 9]}
@@ -451,13 +475,37 @@ def test_no_palette_is_sent_when_it_is_not_per_label(capture_send, Y, kwargs):
     assert "marker_palette" not in msg
 
 
+def test_a_trace_with_a_marker_from_traceopts_skips_the_palette(capture_send):
+    opts = {"markercolor": np.vstack([COLORS, COLORS]), "markersize": [4, 9, 4, 9]}
+    opts["traceopts"] = {"plotly": {"2": {"marker": {"size": 3}}}}
+    msg = sent(
+        capture_send,
+        lambda v: v.scatter(XY, Y=[1, 2, 3], win="w", update="append", opts=opts),
+    )
+    assert msg["marker_palette"]["skip"] == [1]
+    assert msg["marker_palette"]["size"] == [4.0, 9.0, 4.0, 9.0]
+    assert msg["data"][1]["marker"] == {"size": 3}
+
+
+def test_a_size_that_is_not_finite_is_sent_as_null(capture_send):
+    opts = {"markersize": np.array([np.inf, 9])}
+    msg = sent(
+        capture_send,
+        lambda v: v.scatter(XY[:1], Y=[2], win="w", update="append", opts=opts),
+    )
+    assert msg["marker_palette"] == {"size": [None, 9.0]}
+
+
 @pytest.mark.parametrize(
     "first, later, labels, size, places",
     [
         (["0", "1"], [], [1], 2, [1]),
         (["0", "1"], [], [2], 2, [None]),
         (["0", "1"], [], [1, 2], 3, [1, 2]),
-        ([1, 2], [], ["0", "1", "2"], 3, [None, 0, 1]),
+        ([1, 2], [], ["0", "1", "2"], 3, [2, 0, 1]),
+        ([2, 3], [], ["x"], 4, [3]),
+        (["0", "1"], [], ["-1", "0", "0.5"], 4, [2, 0, 3]),
+        (["0", "1"], ["0.5"], ["0.5", "2"], 3, [2, 2]),
         (["a", "b"], [], ["b"], 2, [1]),
         (["a", "b"], [], ["b"], 1, [0]),
         (["a", "c"], [], ["a", "b", "c"], 3, [0, 2, 1]),
@@ -465,12 +513,20 @@ def test_no_palette_is_sent_when_it_is_not_per_label(capture_send, Y, kwargs):
         (["a", "b"], ["d"], ["c"], 4, [3]),
         (["a", "b", "c"], [], ["b", "c"], 2, [0, 1]),
         (["a", "b"], [], ["c", "d"], 2, [0, 1]),
+        (["a"], [], ["b", "c"], 2, [1, None]),
+        (["a", "b"], ["c", "d"], ["a", "c"], 2, [0, None]),
+        (["a", "b"], ["c", "d"], ["c", "d"], 2, [None, None]),
+        (["0", "1"], [], [1, 2, 3], 3, [1, 2, None]),
+        (None, [], ["a", "b"], 3, [0, 1]),
     ],
     ids=[
         "class id sent as a number",
         "class id past the palette",
         "new class id",
         "class 0 after label numbers",
+        "string after sparse label numbers",
+        "new labels between class ids",
+        "class id sharing the place of a later label",
         "string",
         "one entry for one label",
         "new string sorted between",
@@ -478,12 +534,30 @@ def test_no_palette_is_sent_when_it_is_not_per_label(capture_send, Y, kwargs):
         "next string",
         "fewer entries than the plot has labels",
         "only new labels",
+        "only new labels, past the first call",
+        "some labels, after the plot grew",
+        "later labels, after the plot grew",
+        "class ids, one of them new",
+        "no first labels",
     ],
 )
 def test_a_palette_follows_the_labels_of_the_plot(first, later, labels, size, places):
-    p = pane([str(label) for label in first], first)
-    p["later_labels"] = later
-    assert palette_places(p, labels, size) == places
+    p = pane(["x"])
+    p["first_labels"], p["later_labels"] = first, later
+    assert palette_places(p, labels, range(len(labels)), size) == places
+
+
+def test_a_palette_on_a_pane_with_damaged_labels_doesnt_fail():
+    p = pane(["x"])
+    p["first_labels"], p["later_labels"] = [None, {}, True], "x"
+    assert len(palette_places(p, ["a", 2], [0, 1], 3)) == 2
+
+
+def test_a_label_without_points_takes_no_place():
+    p = pane(["a", "b"], ["a", "b"])
+    assert palette_places(p, ["c", "d"], [1], 4) == [2]
+    assert palette_places(p, ["c", "d"], [1], 2) == [1]
+    assert later_labels(p, ["d", "a"]) == ["d"]
 
 
 @pytest.mark.parametrize(
@@ -500,8 +574,25 @@ def test_a_palette_follows_the_labels_of_the_plot(first, later, labels, size, pl
         ({"size": [True]}, False),
         ({"size": [float("inf")]}, False),
         ({"size": [float("nan")]}, False),
+        ({"size": [10**400]}, False),
+        ({"size": [None, 4]}, True),
+        ({"color": [None]}, False),
+        ({"size": [4], "skip": [1, 0]}, True),
+        ({"size": [4], "skip": []}, True),
+        ({"size": [4], "skip": [2]}, False),
+        ({"size": [4], "skip": [-1]}, False),
+        ({"size": [4], "skip": [0, 0]}, False),
+        ({"size": [4], "skip": [True]}, False),
+        ({"size": [4], "skip": [0.0]}, False),
+        ({"size": [4], "skip": [[0]]}, False),
+        ({"size": [4], "skip": 0}, False),
         ({"dash": ["dot"]}, False),
     ],
 )
 def test_marker_palette_holds_colors_and_sizes(palette, ok):
-    assert marker_palette_ok(palette) is ok
+    assert marker_palette_ok(palette, [{}, {}]) is ok
+
+
+def test_a_marker_palette_cant_skip_without_data():
+    assert marker_palette_ok({"size": [4]}, None) is True
+    assert marker_palette_ok({"size": [4], "skip": [0]}, None) is False

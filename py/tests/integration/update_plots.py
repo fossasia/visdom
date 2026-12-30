@@ -277,7 +277,8 @@ class TestAppendByLabel(PlotUpdateTestCase):
         looks = {}
         for t in self.traces(win):
             marker = t["marker"]
-            columns = (t["x"], marker["color"], marker["size"])
+            colors = marker.get("color") or [None] * len(t["x"])
+            columns = (t["x"], colors, marker["size"])
             self.assertEqual(len({len(c) for c in columns}), 1, columns)
             looks[t["name"]] = list(zip(*columns))
         return looks
@@ -344,10 +345,139 @@ class TestAppendByLabel(PlotUpdateTestCase):
         self.scatter(vis, "short", [2], x0=9, update="append", opts=self.styles(2))
         self.assertEqual(self.looks("short")["2"][-1], (9.0, self.BLUE, 16.0))
 
+    def test_a_new_class_the_order_cant_place_takes_the_next_entry(self):
+        """These had no color, as only a plot of strings kept their place."""
+        for first, new in (
+            ([0, 1, 1], 0.5),
+            ([0, 1, 1], -1),
+            (["0", "1", "1"], "x"),
+            ([1, 2, 2], 0),
+        ):
+            with self.subTest(first=first, new=new):
+                vis, win = self.client(), "place_%s_%s" % (first[0], new)
+                self.scatter(vis, win, first, opts=self.styles(2))
+                batch = [*first, new]
+                for x0, labels in ((5, batch), (15, [new, new])):
+                    self.scatter(
+                        vis, win, labels, x0=x0, update="append", opts=self.styles()
+                    )
+                self.assertEqual(
+                    self.looks(win),
+                    {
+                        str(first[0]): [(x, self.RED, 4.0) for x in (0.0, 5.0)],
+                        str(first[1]): [
+                            (x, self.GREEN, 9.0) for x in (1.0, 2.0, 6.0, 7.0)
+                        ],
+                        str(new): [(x, self.BLUE, 16.0) for x in (8.0, 15.0, 16.0)],
+                    },
+                )
+
+    def test_the_same_append_twice_gives_the_same_styles(self):
+        """The class it added made the palette look too short for the plot."""
+        vis = self.client()
+        self.scatter(vis, "twice", ["a", "b", "b"], opts=self.styles(2))
+        for x0 in (5, 8):
+            self.scatter(
+                vis,
+                "twice",
+                ["b", "c", "c"],
+                x0=x0,
+                update="append",
+                opts=self.styles(2),
+            )
+        looks = self.looks("twice")
+        self.assertEqual(looks["b"][2:], [(x, self.GREEN, 9.0) for x in (5.0, 8.0)])
+        self.assertEqual(looks["c"], [(x, None, 10) for x in (6.0, 7.0, 9.0, 10.0)])
+
+    def test_a_class_without_an_entry_takes_one_from_a_longer_palette(self):
+        for labels, new in (([0, 1, 1], 2), (["a", "b", "b"], "c")):
+            with self.subTest(new=new):
+                vis, win = self.client(), "grown_%s" % new
+                self.scatter(vis, win, labels, opts=self.styles(2))
+                for x0, k in ((8, 2), (9, 3)):
+                    self.scatter(
+                        vis, win, [new], x0=x0, update="append", opts=self.styles(k)
+                    )
+                self.assertEqual(
+                    self.looks(win)[str(new)],
+                    [(8.0, None, 10), (9.0, self.BLUE, 16.0)],
+                )
+
+    def test_a_class_whose_points_are_all_missing_takes_no_entry(self):
+        vis = self.client()
+        self.scatter(vis, "nan", ["a", "b", "b"], opts=self.styles(2))
+        X = np.array([[np.nan, 1], [8, 8], [9, 9], [9, 9]])
+        opts = self.styles()
+        vis.scatter(
+            X, Y=["c", "d", "d", "d"], win="nan", env="main", update="append", opts=opts
+        )
+        self.scatter(vis, "nan", ["d"], x0=10, update="append", opts=opts)
+        looks = self.looks("nan")
+        self.assertEqual(
+            looks["d"], [(x, self.BLUE, 16.0) for x in (8.0, 9.0, 9.0, 10.0)]
+        )
+        self.assertNotIn("c", looks)
+
+    def test_colors_stay_on_their_points_after_an_append_without_colors(self):
+        vis = self.client()
+        self.scatter(vis, "plain", [1, 2, 2], opts=self.styles(2))
+        self.scatter(vis, "plain", [2], x0=8, update="append")
+        self.scatter(vis, "plain", [2], x0=9, update="append", opts=self.styles(2))
+        self.assertEqual(
+            self.looks("plain")["2"],
+            [
+                (1.0, self.GREEN, 9.0),
+                (2.0, self.GREEN, 9.0),
+                (8.0, None, 10),
+                (9.0, self.GREEN, 9.0),
+            ],
+        )
+
+    def test_a_marker_from_traceopts_leaves_the_other_classes_alone(self):
+        vis = self.client()
+        self.scatter(vis, "own", [0, 1, 2, 2], opts=self.styles())
+        own = {"plotly": {"1": {"marker": {"color": "red", "size": 33}}}}
+        self.scatter(
+            vis,
+            "own",
+            [1, 2, 2, 2],
+            x0=6,
+            update="append",
+            opts=self.styles(traceopts=own),
+        )
+        looks = self.looks("own")
+        self.assertEqual(looks["1"], [(1.0, self.GREEN, 9.0), (6.0, "red", 33)])
+        self.assertEqual(
+            looks["2"], [(x, self.BLUE, 16.0) for x in (2.0, 3.0, 7.0, 8.0, 9.0)]
+        )
+
+    def test_a_size_that_is_not_finite_is_no_entry(self):
+        vis = self.client()
+        self.scatter(vis, "inf", [0, 1, 2, 2], opts=self.styles())
+        for label, sizes in ((1, [np.inf, 5, 7]), (2, [4, 5, np.inf])):
+            self.scatter(
+                vis,
+                "inf",
+                [label],
+                x0=9,
+                update="append",
+                opts={"markersize": np.array(sizes)},
+            )
+        sizes = [t["marker"]["size"] for t in self.traces("inf")]
+        self.assertEqual(sizes, [[4.0], [9.0, 5.0], [16.0, 16.0, 16.0]])
+
     def test_a_malformed_marker_palette_is_refused(self):
         vis = self.client()
         self.scatter(vis, "bad", [1, 2])
-        for palette in (None, [], {"color": [1]}, {"size": [0]}, {"dash": ["dot"]}):
+        for palette in (
+            None,
+            [],
+            {"color": [1]},
+            {"size": [0]},
+            {"size": [10**400]},
+            {"dash": ["dot"]},
+            {"size": [4], "skip": [1]},
+        ):
             with self.subTest(palette=palette):
                 resp = self.update(
                     "bad",

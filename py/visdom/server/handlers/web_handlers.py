@@ -113,9 +113,13 @@ def check_trace_labels(args):
             reason="trace_labels must hold one distinct label number or string "
             "per data entry",
         )
-    if "marker_palette" in args and not marker_palette_ok(args["marker_palette"]):
+    if "marker_palette" in args and not marker_palette_ok(
+        args["marker_palette"], args.get("data")
+    ):
         raise tornado.web.HTTPError(
-            400, reason="marker_palette must hold a list of colors, sizes or both"
+            400,
+            reason="marker_palette must hold a list of colors, sizes or both, "
+            "and skip distinct entries of data",
         )
 
 
@@ -334,22 +338,28 @@ class UpdateHandler(BaseHandler):
         sent_legend = is_legend(legend)
         if not sent_legend:
             legend = p.get("legend")
-        palette = args.get("marker_palette")
-        styles = [{} for _ in new_data]
-        if marker_palette_ok(palette):
-            for prop, values in palette.items():
-                places = palette_places(p, args["trace_labels"], len(values))
-                for style, at in zip(styles, places):
-                    style[prop] = None if at is None else values[at]
-        entries = [
-            (entry, label, style)
-            for entry, label, style in zip(new_data, args["trace_labels"], styles)
+        kept = [
+            i
+            for i, entry in enumerate(new_data)
             if not (
                 isinstance(entry, dict)
                 and isinstance(entry.get("x"), list)
                 and all(_is_missing_value(v) for v in entry["x"])
             )
         ]
+        all_labels = args["trace_labels"]
+        styles = {i: {} for i in kept}
+        palette = args.get("marker_palette")
+        if marker_palette_ok(palette, new_data):
+            skip = set(palette.get("skip", []))
+            for prop, values in palette.items():
+                if prop == "skip":
+                    continue
+                places = palette_places(p, all_labels, kept, len(values))
+                for i, at in zip(kept, places):
+                    if i not in skip:
+                        styles[i][prop] = None if at is None else values[at]
+        entries = [(new_data[i], all_labels[i], styles[i]) for i in kept]
         sent_labels = [label for _, label, _ in entries]
         placed = legend_names(p, sent_labels, legend)
         new_names = [
@@ -384,17 +394,20 @@ class UpdateHandler(BaseHandler):
         if not style or not isinstance(marker, dict):
             return entry
         marker = dict(marker)
+        points = UpdateHandler.point_count(entry)
         for prop, value in style.items():
-            if value is None and trace is None and prop == "size":
-                value = 10  # what scatter draws by default
-            elif value is None and trace is not None:
-                value = UpdateHandler.point_prop(trace, "marker", prop)
-                if isinstance(value, list):
-                    value = value[-1] if value else None
-            if value is None:
+            look = [value] * points
+            if value is None and trace is not None:
+                look = UpdateHandler.point_prop(trace, "marker", prop)
+                if isinstance(look, list):
+                    look = look[-1:] * points
+            elif value is None:
+                # What scatter draws by default.
+                look = [10] * points if prop == "size" else None
+            if look is None:
                 marker.pop(prop, None)
             else:
-                marker[prop] = [value] * UpdateHandler.point_count(entry)
+                marker[prop] = look
         return dict(entry, marker=marker)
 
     @staticmethod
@@ -407,14 +420,6 @@ class UpdateHandler(BaseHandler):
         p["content"]["data"].append(trace)
         if isinstance(p.get("trace_labels"), list):
             p["trace_labels"] = p["trace_labels"] + [label]
-            UpdateHandler.keep_label(p, label)
-
-    @staticmethod
-    def keep_label(p, label):
-        """Remember a label the plot's first call didn't have."""
-        later = later_labels(p, [] if label is None else [label])
-        if later:
-            p["later_labels"] = later
 
     @staticmethod
     def window_args_are_noops(p, args):
@@ -546,7 +551,7 @@ class UpdateHandler(BaseHandler):
                 return False
             if target.get("type") not in UpdateHandler.APPENDABLE_TRACE_TYPES:
                 return False
-            if not UpdateHandler.marker_is_appendable(target, new_trace):
+            if not UpdateHandler.marker_is_appendable(target, new_trace, label):
                 return False
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
@@ -568,7 +573,7 @@ class UpdateHandler(BaseHandler):
         return True
 
     @staticmethod
-    def marker_is_appendable(target, new_trace):
+    def marker_is_appendable(target, new_trace, label=None):
         """Whether appending ``new_trace``'s marker only extends what is there.
 
         ``update`` creates ``target["marker"]`` and the property list inside it
@@ -581,6 +586,9 @@ class UpdateHandler(BaseHandler):
         So an append that has to create one takes the general path, exactly as
         the first append after a plot is created does. The one after it, with
         the container now in place, is a plain extend and takes the fast path.
+
+        A labelled append first brings a list that is out of step with the
+        points back in line, which takes the general path too.
         """
         if "marker" not in new_trace:
             return True
@@ -591,6 +599,10 @@ class UpdateHandler(BaseHandler):
         return all(
             isinstance(target_marker.get(prop), list)
             and isinstance(new_marker[prop], list)
+            and (
+                label is None
+                or len(target_marker[prop]) == UpdateHandler.point_count(target)
+            )
             for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
             if prop in new_marker
         )
@@ -995,6 +1007,12 @@ class UpdateHandler(BaseHandler):
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
         pairs = UpdateHandler.trace_pairs(p, args, idxs, new_data)
+        if record_ops is None:
+            # A pure append has no new labels.
+            sent = [label for _, _, label, _ in pairs if label is not None]
+            later = later_labels(p, sent)
+            if later:
+                p["later_labels"] = later
         for idx, new_trace, label, new_name in pairs:
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
@@ -1009,11 +1027,11 @@ class UpdateHandler(BaseHandler):
                 labels = list(p["trace_labels"])
                 labels[idx] = label
                 p["trace_labels"] = labels
-                UpdateHandler.keep_label(p, label)
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )
             previous_points = len(pdata[idx]["x"]) if append else 0
+            plotted = UpdateHandler.point_count(pdata[idx])
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -1089,6 +1107,17 @@ class UpdateHandler(BaseHandler):
                     pdata_marker[marker_prop] = new_marker
                     continue
                 series = pdata_marker[marker_prop]
+                if label is not None:
+                    # Keep one color per point, whatever came before.
+                    if not isinstance(new_marker, list):
+                        if new_marker == series:
+                            continue
+                        added = UpdateHandler.point_count(new_trace)
+                        new_marker = [new_marker] * added
+                    if not isinstance(series, list):
+                        series = pdata_marker[marker_prop] = [series] * plotted
+                    del series[plotted:]
+                    series += [None] * (plotted - len(series))
                 if record_ops is not None:
                     path = "/content/data/%d/marker/%s" % (idx, marker_prop)
                     for at, value in enumerate(new_marker, len(series)):

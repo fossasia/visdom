@@ -854,6 +854,70 @@ def test_a_palette_styles_a_label_the_same_on_both_paths():
     assert pane["content"]["data"][1]["marker"]["color"][-1] == "green"
 
 
+@pytest.mark.parametrize("sent", [["red"], "red"], ids=["list", "one color"])
+@pytest.mark.parametrize(
+    "stored, kept",
+    [
+        (["blue"], ["blue"] + [None] * 11),
+        (["blue"] * 14, ["blue"] * 12),
+        ("blue", ["blue"] * 12),
+        (None, [None] * 12),
+    ],
+    ids=["short", "long", "one color", "none"],
+)
+def test_a_labelled_append_keeps_one_color_per_point(stored, kept, sent):
+    pane = trace_label_pane(["a", "b"], ["a", "b"], marker=True)
+    marker = pane["content"]["data"][1]["marker"]
+    marker.pop("color")
+    if stored is not None:
+        marker["color"] = stored
+    args = trace_label_args("b", marker=True)
+    args["data"][0]["marker"]["color"] = sent
+
+    assert UpdateHandler.appendable(pane, args) is False
+    assert_patches_agree(pane, args)
+    UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][1]["marker"]["color"] == kept + ["red"]
+
+
+def test_a_labelled_append_of_the_color_the_trace_has_leaves_it():
+    pane = trace_label_pane(["a"], ["a"], marker=True)
+    pane["content"]["data"][0]["marker"]["color"] = "red"
+    args = trace_label_args("a", marker=True)
+    args["data"][0]["marker"]["color"] = "red"
+
+    assert_patches_agree(pane, args)
+    UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["color"] == "red"
+
+
+@pytest.mark.parametrize("name", [None, "a"])
+def test_an_append_without_labels_only_extends_the_colors(name):
+    pane = trace_label_pane(["a"], ["a"], marker=True)
+    pane["content"]["data"][0]["marker"]["color"] = ["blue"]
+    args = trace_append_args(marker=True, name=name)
+
+    assert UpdateHandler.appendable(pane, args) is True
+    assert_patches_agree(pane, args)
+    UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["color"] == ["blue", "#abcdef"]
+
+
+def test_later_labels_are_recorded_once_per_update(monkeypatch):
+    """Once per trace made an update of thousands of new classes quadratic."""
+    calls = []
+    record = web_handlers.later_labels
+    monkeypatch.setattr(
+        web_handlers, "later_labels", lambda *a: calls.append(a) or record(*a)
+    )
+    pane = trace_label_pane(["a"], ["a"])
+    new = ["b%d" % i for i in range(50)]
+    UpdateHandler.update_packet(pane, trace_label_args(*new), *CAPS)
+
+    assert len(calls) == 1
+    assert pane["later_labels"] == new
+
+
 def added_to(ops):
     paths = [op["path"] for op in ops if op["path"].startswith("/content/data/")]
     return {path.split("/")[3] for path in paths}

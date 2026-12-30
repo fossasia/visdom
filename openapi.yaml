@@ -1733,14 +1733,29 @@ components:
               type: array
               minItems: 1
               items:
-                type: number
+                type:
+                  - number
+                  - "null"
                 exclusiveMinimum: 0
+            skip:
+              type: array
+              uniqueItems: true
+              items:
+                type: integer
+                minimum: 0
           description: >
-            Marker colors and sizes with one entry per label, sent by an append
+            Marker colors and sizes with one entry per label, sent by an update
             that was given them that way. In an update matched by
             `trace_labels`, each entry of `data` takes the ones of its label,
-            in the order of the plot's labels. A malformed one is refused with
-            400.
+            in the order a legend names them. Labels that can't be placed come
+            after those of the plot's first call, in the order they were added.
+            A palette with one entry per label sent is read in the order of
+            `data` instead if it has fewer entries than the first call had
+            labels, or if all the labels are new and it has no entries past
+            the first call's. A label past its end, or whose size is null,
+            keeps the look of its trace. `skip` holds the indexes of the
+            entries of `data` that keep their own marker. A malformed one is
+            refused with 400.
 
     TraceLabels:
       type: array

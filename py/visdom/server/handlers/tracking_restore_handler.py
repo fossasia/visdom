@@ -223,7 +223,9 @@ def _validate_calls_for_server_replay(calls):
             raise RunRestoreError(
                 "recorded call {0} has invalid trace_labels".format(index)
             )
-        if "marker_palette" in msg and not marker_palette_ok(msg["marker_palette"]):
+        if "marker_palette" in msg and not marker_palette_ok(
+            msg["marker_palette"], msg.get("data")
+        ):
             raise RunRestoreError(
                 "recorded call {0} has an invalid marker_palette".format(index)
             )

@@ -25,6 +25,7 @@ import logging
 import os
 import errno
 import secrets
+import sys
 import time
 import weakref
 from collections import OrderedDict
@@ -956,59 +957,76 @@ def legend_names(p, labels, legend):
 def later_labels(p, labels):
     """``p``'s ``later_labels`` with the new ones of ``labels`` added.
 
-    These are the labels added after the first call to a plot whose labels go
-    by the order they came in, so they keep their palette entry as well.
+    These are the labels ``label_places`` has no place for, in the order they
+    came, so each of them keeps its palette entry too.
     """
-    first = p.get("first_labels")
     later = p.get("later_labels")
     later = list(later) if isinstance(later, list) else []
-    if not isinstance(first, list) or label_base(first) is not None:
-        return later
-    known = {str(label) for label in first + later}
-    return later + [label for label in labels if str(label) not in known]
+    known = {str(label) for label in later}
+    return later + [
+        label
+        for label, place in zip(labels, label_places(p, labels))
+        if place is None and str(label) not in known
+    ]
 
 
-def palette_places(p, labels, size):
+def palette_places(p, labels, kept, size):
     """Which of a palette's ``size`` entries styles each of ``labels``.
 
-    A palette follows the plot's labels, as a legend does. It is read in the
-    order of this update instead if it can only be meant for it: one entry per
-    label sent, and either fewer than the plot has or all the labels new.
-    None for a label the palette has no entry for.
+    Only the labels at the indexes in ``kept`` have points and are answered
+    for, with None past the end of the palette. A palette follows the labels
+    of the plot: those of its first call, then the ``later_labels``. One with
+    an entry per label sent follows this update instead if it has fewer
+    entries than the first call had labels, or if all the labels are new and
+    it has no entries past the first call's.
     """
     if size == 1:
-        return [0] * len(labels)
+        return [0] * len(kept)
     first = p.get("first_labels")
-    places = label_places(p, labels)
-    own = [label - 1 if isinstance(label, int) else i for i, label in enumerate(labels)]
-    if not isinstance(first, list):
-        places = own
-    else:
-        old = p.get("later_labels")
-        known = first + (old if isinstance(old, list) else [])
-        order = {str(k): i for i, k in enumerate(first + later_labels(p, labels))}
-        if label_base(first) is None:
-            places = [order[str(label)] for label in labels]
-        seen = {str(label) for label in known + (pane_labels(p) or [])}
-        all_new = not any(str(label) in seen for label in labels)
-        if size == len(labels) and (all_new or size < len(known)):
-            places = own
-    return [i if i is not None and i < size else None for i in places]
+    first = first if isinstance(first, list) else []
+    used = [place for place in label_places(p, first) if place is not None]
+    after = max(used, default=-1) + 1
+    known = first + later_labels(p, []) + (pane_labels(p) or [])
+    if size == len(labels) and (
+        size < len(first)
+        or (size <= after and {str(k) for k in known}.isdisjoint(map(str, labels)))
+    ):
+        return list(kept)
+    sent = [labels[i] for i in kept]
+    order = {str(k): i for i, k in enumerate(later_labels(p, sent), after)}
+    places = [
+        order[str(label)] if place is None else place
+        for label, place in zip(sent, label_places(p, sent))
+    ]
+    return [place if place < size else None for place in places]
 
 
-def marker_palette_ok(palette):
-    """Whether ``palette`` holds a list of colors, of sizes, or both."""
+def marker_palette_ok(palette, data):
+    """Whether ``palette`` holds colors, sizes or both for the traces of ``data``.
+
+    A size of None is no size. ``skip`` holds the indexes of the traces that
+    keep their own marker.
+    """
+    if (
+        not isinstance(palette, dict)
+        or not set(palette) <= {"color", "size", "skip"}
+        or not all(isinstance(values, list) for values in palette.values())
+    ):
+        return False
+    skip = palette.get("skip", [])
+    traces = range(len(data) if isinstance(data, list) else 0)
     return (
-        isinstance(palette, dict)
-        and set(palette) <= {"color", "size"}
-        and all(isinstance(v, list) and v for v in palette.values())
+        all(values for prop, values in palette.items() if prop != "skip")
         and all(isinstance(c, str) for c in palette.get("color", []))
         and all(
-            isinstance(s, (int, float))
+            s is None
+            or isinstance(s, (int, float))
             and not isinstance(s, bool)
-            and 0 < s < float("inf")
+            and 0 < s <= sys.float_info.max
             for s in palette.get("size", [])
         )
+        and all(type(i) is int and i in traces for i in skip)
+        and len(set(skip)) == len(skip)
     )
 
 

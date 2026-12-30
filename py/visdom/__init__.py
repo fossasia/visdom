@@ -694,13 +694,16 @@ def _normalize_labels(Y, max_label=None):
 def _label_key(value):
     """The label a scatter trace of label value ``value`` is matched by."""
     value = value.item() if isinstance(value, np.generic) else value
-    # 1.0 is the same class as label number 1, which a batch without 0 sends.
     # ``np.longdouble.item()`` can stay a NumPy scalar.
     if isinstance(value, (float, np.floating)):
-        if value == np.floor(value):
-            value = int(value)
-        elif float(value) == value:
-            value = float(value)
+        as_float = float(value)
+        # 1.0 is the same class as label number 1, which a batch without 0 sends.
+        if math.isfinite(as_float) and value == np.floor(value):
+            return str(int(value))
+        if value != as_float and isinstance(value, np.floating):
+            # Can print like the float next to it, so it needs a key of its own.
+            return "%sL" % value
+        value = as_float
     return str(value)
 
 
@@ -4539,8 +4542,12 @@ class Visdom(object):
 
         Colors and sizes given per label follow the same order, so passing the
         plot's `opts.markercolor` again gives each label its own color. New
-        labels such as strings take the next entries. An array with one entry
-        per appended point is always read per point.
+        labels it can't place, such as strings, take the entries after those
+        of the call that drew the plot. An array with one entry per label
+        sent, but fewer than the plot was drawn with, is read in the order of
+        the batch, and one with an entry per appended point is always read per
+        point. Labels past its end keep their look, and a marker given in
+        `traceopts` is kept.
 
         The following `opts` are supported:
 
@@ -4675,7 +4682,8 @@ class Visdom(object):
             sizes = opts["markersize"]
             opts["markersize"] = _markerSizeCheck(sizes, X, Y)
             if len(sizes) != X.shape[0]:
-                palette["size"] = np.asarray(sizes, dtype=float).tolist()
+                sizes = np.asarray(sizes, dtype=float).tolist()
+                palette["size"] = [s if math.isfinite(s) else None for s in sizes]
 
         if opts.get("linecolor") is not None:
             opts["linecolor"] = _lineColorCheck(opts["linecolor"], K)
@@ -4712,6 +4720,7 @@ class Visdom(object):
 
         data = []
         trace_labels = []
+        own_marker = []  # indexes of the traces with a marker from ``traceopts``
         trace_opts = opts.get("traceopts", {"plotly": {}})["plotly"]
         dash = opts.get("dash")
         mc = opts.get("markercolor")
@@ -4802,7 +4811,7 @@ class Visdom(object):
                     # nothing.
                     _data.update(_normalize_title_strings(trace_opts[trace_name]))
                     if "marker" in trace_opts[trace_name]:
-                        palette = {}
+                        own_marker.append(len(data))
 
                 data.append(_scrub_dict(_data))
                 trace_labels.append(
@@ -4868,7 +4877,9 @@ class Visdom(object):
         if update:
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
-            if labelled and palette:
+            if labelled and palette and len(own_marker) < len(data):
+                if own_marker:
+                    palette["skip"] = own_marker
                 data_to_send["marker_palette"] = palette
             if explicit_opts:
                 # The trace also carries defaults, which must not restyle a plot.
