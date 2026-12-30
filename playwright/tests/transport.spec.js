@@ -142,6 +142,9 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
       ws.send('"hello"');
       ws.send(JSON.stringify({ command: 'tags_update', data: null }));
       ws.send(JSON.stringify({ command: 'tags_update', data: [] }));
+      ws.send(
+        JSON.stringify({ command: 'tags_update', data: { eid, tags: [] } })
+      );
       ws.send(JSON.stringify({ command: 'tags_update' }));
     }, 500);
   });
@@ -181,7 +184,7 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
             text.includes('Ignoring malformed tags_update message:')
           ).length
       )
-      .toBe(3);
+      .toBe(4);
 
     // Valid messages arriving after malformed frames must still be processed.
     const res = await request.post('/events', {
