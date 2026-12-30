@@ -217,6 +217,7 @@ const App = () => {
   const pendingResizesRef = useRef(new Map());
   const pendingEnvSavesRef = useRef(new Map());
   const refusedEnvSavesRef = useRef(new Map());
+  const optimisticEnvSaveRef = useRef(null);
   const pendingEnvReloadRef = useRef(null);
   const envReloadScheduledRef = useRef(false);
   const pendingLayoutIdRef = useRef(null);
@@ -588,6 +589,7 @@ const App = () => {
   };
 
   const onEnvSelect = (selectedNodes, { deferQuery = false } = {}) => {
+    optimisticEnvSaveRef.current = null;
     const currSelection = latestRef.current.selection;
     const currStoreData = latestRef.current.storeData;
     const currFocusedPaneID = latestRef.current.focusedPaneID;
@@ -674,6 +676,7 @@ const App = () => {
     const selectionChanged = remainingEnvIDs.length !== selection.envIDs.length;
 
     if (selectionChanged) {
+      optimisticEnvSaveRef.current = null;
       setSelection((prev) => ({
         ...prev,
         envIDs: nextEnvIDs,
@@ -780,6 +783,9 @@ const App = () => {
       envList: newEnvList,
       layoutLists: layoutLists,
     }));
+    if (env !== prevEid) {
+      optimisticEnvSaveRef.current = { eid: env, prevEid };
+    }
     latestRef.current.selection = {
       ...prevSelection,
       envIDs: [env],
@@ -1210,6 +1216,7 @@ const App = () => {
       if (selection.envIDs.length > 0) {
         sendEnvQuery(selection.envIDs, showAllEnvWindows);
       } else {
+        optimisticEnvSaveRef.current = null;
         setSelection((prev) => ({
           ...prev,
           envIDs: ['main'],
@@ -1530,11 +1537,19 @@ const App = () => {
           : nextEnvList.includes('main')
             ? 'main'
             : nextEnvList[0];
+      const optimisticSave = optimisticEnvSaveRef.current;
+      const ownsOptimisticSelection = Boolean(
+        optimisticSave &&
+          optimisticSave.eid === eid &&
+          optimisticSave.prevEid === parentEid
+      );
       const isActiveTarget = shouldRemove
         ? activeSelection.envIDs.includes(eid)
-        : activeSelection.envIDs.length === 1 &&
+        : ownsOptimisticSelection &&
+          activeSelection.envIDs.length === 1 &&
           activeSelection.envIDs[0] === eid;
       if (shouldRestoreSelection && isActiveTarget) {
+        optimisticEnvSaveRef.current = null;
         const remaining = activeSelection.envIDs.filter((name) => name !== eid);
         const nextSelected =
           remaining.length > 0

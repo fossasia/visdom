@@ -1059,6 +1059,112 @@ test.describe('Storage refusal UI rollback', () => {
     expect(refused).toHaveLength(1);
   });
 
+  test('preserves reselected existing env when delayed cross-env refusal arrives', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const stamp = Date.now();
+    const envA = 'refusal-reselect-a-' + stamp;
+    const envB = 'refusal-reselect-b-' + stamp;
+    const envC = 'refusal-reselect-c-' + stamp;
+    for (const [target, content] of [
+      [envA, 'source env A'],
+      [envB, 'target env B'],
+      [envC, 'other env C'],
+    ]) {
+      const res = await request.post('/events', {
+        data: {
+          eid: target,
+          win: 'txt',
+          data: [{ type: 'text', content }],
+        },
+      });
+      expect(res.ok()).toBeTruthy();
+    }
+
+    let releaseRefusal;
+    const gate = new Promise((resolve) => {
+      releaseRefusal = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'save',
+      {
+        gate,
+        getRefusalExtra: () => ({ envExists: true }),
+      }
+    );
+
+    await page.goto('/env/' + envA);
+    const pane = page.locator('.layout .window').first();
+    await expect(pane).toContainText('source env A');
+
+    // Save A onto existing B (optimistic selection moves to B; refusal gated).
+    await page.locator('button[title="Manage Environments"]').click();
+    const envModal = page.locator('.env-manager');
+    const saveRow = envModal.locator('#env-save-name').locator('..');
+    await envModal.locator('#env-save-name').fill(envB);
+    await expect(saveRow.getByRole('button')).toHaveText('Save');
+    await saveRow.getByRole('button').click();
+    await expect.poll(() => refused.length).toBe(1);
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText([envB]);
+    await envModal.locator('#env-save-name').press('Escape');
+    await expect(envModal).toHaveCount(0);
+
+    // Explicitly select C, then select B again so B displays its own panes.
+    const selectEnv = async (targetEid) => {
+      const clearBtn = page.locator('.navbar-form .rc-tree-select-clear');
+      if ((await clearBtn.count()) > 0) {
+        await clearBtn.first().click({ force: true });
+      }
+      await page
+        .locator('.navbar-form .rc-tree-select')
+        .first()
+        .click({ position: { x: 5, y: 10 }, force: true });
+      const tree = page.locator('.rc-tree-select-tree');
+      const switcher = tree.locator('.rc-tree-select-tree-switcher_close');
+      while ((await switcher.count()) > 0) {
+        await switcher.first().click({ force: true });
+      }
+      await tree
+        .getByText(targetEid, { exact: true })
+        .first()
+        .click({ force: true });
+      await page.keyboard.press('Escape');
+    };
+
+    await selectEnv(envC);
+    await expect(pane).toContainText('other env C');
+    await selectEnv(envB);
+    await expect(pane).toContainText('target env B');
+
+    let envAReloaded = false;
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().endsWith('/env/' + envA)) {
+        envAReloaded = true;
+      }
+    });
+
+    // Deliver the delayed refusal for A -> B; newer selection of B must stick.
+    releaseRefusal();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await page.waitForTimeout(300);
+    expect(envAReloaded).toBe(false);
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText([envB]);
+    await expect
+      .poll(() =>
+        page.evaluate(() => JSON.parse(localStorage.getItem('envIDs') || '[]'))
+      )
+      .toEqual([envB]);
+    await expect(pane).toContainText('target env B');
+    expect(refused).toHaveLength(1);
+  });
+
   test('preserves saved-view width on refused resize when server reload item differs', async ({
     page,
     request,
