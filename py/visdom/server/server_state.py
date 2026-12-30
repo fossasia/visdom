@@ -16,15 +16,17 @@ the "accessor functions on the state" abstraction referenced by the handler
 TODOs, and a natural future home for the data_model classes.
 """
 
+import asyncio
 import logging
 import threading
 import time
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import tornado.ioloop
 
-from visdom.data_model.base import EnvSaveError
+from visdom.data_model.base import EnvSaveError, parse_layouts
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
 from visdom.utils.server_utils import (
     LazyEnvData,
@@ -194,6 +196,10 @@ class ServerState:
         # Runtime values that get reassigned while the server runs. These are
         # the reason this facade exists: a value copied onto a handler would go
         # stale, but a call through ``server_state`` never does.
+        self._layouts_epoch = uuid.uuid4().hex
+        self._layouts_version = 0
+        # Held from the revision check until the new layouts are installed.
+        self.layouts_lock = asyncio.Lock()
         self._layouts = self._load_layouts()
         self._socket_wrap_monitor = None
         self.dirty_envs = Counter()
@@ -247,7 +253,24 @@ class ServerState:
         return self._layouts
 
     def set_layouts(self, layouts):
+        """Publish ``layouts`` in memory; ``""`` means there are none.
+
+        Raises :class:`~visdom.data_model.base.LayoutSaveError` for anything
+        clients could not read, with or without persistence.
+        """
+        if layouts != "":
+            parse_layouts(layouts)
         self._layouts = layouts
+        self._layouts_version += 1
+
+    @property
+    def layouts_revision(self):
+        """Opaque name of the layouts in memory, new after every change.
+
+        It includes a per-process token, so a revision a client kept from
+        before a server restart never matches.
+        """
+        return f"{self._layouts_epoch}:{self._layouts_version}"
 
     def save_layouts(self, layouts=None):
         """Persist the layout blob, defaulting to the one held in memory.
@@ -259,6 +282,11 @@ class ServerState:
         the loop, so the write records the layouts as they were when it was
         scheduled rather than whatever a later edit has since installed.
         """
+        if layouts is None:
+            if not self._layouts:
+                return None  # nothing was ever saved or loaded
+        else:
+            parse_layouts(layouts)  # also when persistence is off
         if self.env_path is None:
             warn_once(
                 "Saving and loading to disk has no effect when running with "

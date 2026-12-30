@@ -26,10 +26,12 @@ race a thread pool.
 
 import asyncio
 import json
+import os
 from unittest import mock
 
 import pytest
 
+from visdom.data_model.base import LayoutSaveError
 from visdom.server.handlers import socket_handlers
 from visdom.server.defaults import DEFAULT_MAX_UNDO_HISTORY
 from visdom.utils.server_utils import count_deleted, push_deleted
@@ -503,6 +505,231 @@ def test_a_failed_layout_save_is_reported_and_not_published(env, monkeypatch):
     send(sub, cmd="save_layouts", data='{"main": {"later": {}}}')
     assert env.storage.load_layouts() == '{"main": {"later": {}}}'
     assert last(other, "layout_update")["data"] == env.layouts
+
+
+def revision(sub):
+    return last(sub, "layout_update")["revision"]
+
+
+def views(*names):
+    return json.dumps({"main": {name: {} for name in names}})
+
+
+def save(sub, data, base):
+    send(sub, cmd="save_layouts", data=data, base_revision=base)
+
+
+def test_a_stale_snapshot_is_rejected_and_resynced(env):
+    a, b = open_sub(env), open_sub(env)
+    stale = revision(b)
+    save(a, views("x"), revision(a))
+    seen = len(sent(a))
+
+    save(b, views("y"), stale)
+
+    assert env.layouts == env.storage.load_layouts() == views("x")
+    assert last(b, "notification")["data"]["type"] == "error"
+    assert last(b, "layout_update")["data"] == views("x")
+    assert len(sent(a)) == seen
+
+    save(b, views("x", "y"), revision(b))
+    assert env.storage.load_layouts() == views("x", "y")
+
+
+def test_a_current_snapshot_can_delete_a_view(env):
+    a = open_sub(env)
+    save(a, views("x", "y"), revision(a))
+    save(a, views("x"), revision(a))
+    assert env.storage.load_layouts() == views("x")
+
+
+def test_saves_sent_before_the_own_update_arrives_are_accepted(env):
+    a = open_sub(env)
+    base = revision(a)
+    for data in (views("x"), views("x", "y"), views("y")):
+        save(a, data, base)
+    assert env.storage.load_layouts() == views("y")
+
+
+def test_another_writer_ends_the_own_save_chain(env):
+    a, b = open_sub(env), open_sub(env)
+    base = revision(a)
+    save(a, views("x"), base)
+    save(b, views("x", "b"), revision(b))
+    save(a, views("x", "a"), base)
+    assert env.storage.load_layouts() == views("x", "b")
+
+
+@pytest.mark.parametrize("base", ["0:0", 7, {}, []])
+def test_an_unknown_revision_is_rejected(env, base):
+    a = open_sub(env)
+    before = env.layouts
+    save(a, views("x"), base)
+    assert env.layouts == before
+    assert last(a, "notification")["data"]["type"] == "error"
+
+
+def test_a_client_without_revisions_cannot_overwrite_unseen_views(env):
+    old, new = open_sub(env), open_sub(env)
+    save(new, views("x"), revision(new))
+    send(old, cmd="save_layouts", data=views("y"))
+    assert env.storage.load_layouts() == views("x")
+
+
+def test_concurrent_saves_during_recovery_keep_the_stored_views(env, monkeypatch):
+    path = env.storage._layout_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fn:
+        fn.write(views("stored"))
+    # What a failed load at startup leaves behind.
+    monkeypatch.setattr(env.storage, "_layouts_unread", True)
+    a, b = open_sub(env), open_sub(env)
+    frames = [
+        json.dumps(
+            {"cmd": "save_layouts", "data": views(n), "base_revision": revision(s)}
+        )
+        for s, n in ((a, "a"), (b, "b"))
+    ]
+
+    async def both():
+        await asyncio.gather(a.on_message(frames[0]), b.on_message(frames[1]))
+
+    asyncio.run(both())
+
+    assert env.storage.load_layouts() == env.layouts
+    assert set(json.loads(env.layouts)["main"]) == {"stored", "a"}
+    assert last(b, "notification")["data"]["type"] == "error"
+
+
+def test_the_remembered_save_chain_is_bounded(env):
+    a = open_sub(env)
+    base = revision(a)
+    for n in range(200):
+        save(a, views(str(n)), base if n < 2 else revision(a))
+    handler = a
+    assert len(handler._layouts_bases) <= 64
+
+
+def test_a_revision_from_before_a_restart_is_rejected(env, app_factory):
+    old = revision(open_sub(env))
+    restarted = app_factory()
+    a = open_sub(restarted)
+    save(a, views("x"), old)
+    assert restarted.layouts != views("x")
+    assert last(a, "notification")["data"]["type"] == "error"
+
+
+def test_a_recovery_that_writes_the_payload_unchanged_keeps_the_chain(env, monkeypatch):
+    monkeypatch.setattr(env.storage, "_layouts_unread", True)
+    a = open_sub(env)
+    base = revision(a)
+    save(a, views("x"), base)  # nothing stored, so nothing is merged in
+    save(a, views("x", "y"), base)
+    assert env.storage.load_layouts() == views("x", "y")
+
+
+BAD_PAYLOADS = [
+    '{"main": null}',
+    '{"main": {"view": null}}',
+    '{"main": []}',
+    '{"main": {"view": []}}',
+    '{"main": {"view": {"win": null}}}',
+    '{"main": {"view": {"win": [0, 1]}}}',
+    '{"main": {"view": {"win": [0, 1, "2"]}}}',
+    '{"main": {"view": {"win": [0, 1, NaN]}}}',
+    '["view"]',
+    '[["view", null]]',
+    "null",
+    "not json",
+]
+
+
+@pytest.mark.parametrize("persist", [True, False])
+@pytest.mark.parametrize("payload", BAD_PAYLOADS)
+def test_malformed_layouts_change_nothing(app_factory, env_path, payload, persist):
+    app = app_factory(env_path=env_path if persist else None)
+    a, b = open_sub(app), open_sub(app)
+    good = '{"main": {"view": {"win": [0, 3, 3]}}}'
+    save(a, good, revision(a))
+    seen = len(sent(b))
+
+    save(a, payload, revision(a))
+
+    assert app.layouts == good
+    assert len(sent(b)) == seen
+    assert last(a, "notification")["data"]["type"] == "error"
+    if persist:
+        assert app.storage.load_layouts() == good
+    with pytest.raises(LayoutSaveError):
+        app.layouts = payload
+
+
+def test_a_new_client_sees_only_persisted_layouts(env, monkeypatch):
+    a = open_sub(env)
+    save(a, views("kept"), revision(a))
+
+    def fail(*args):
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.storage, "_atomic_write", fail)
+        save(a, views("kept", "lost"), revision(a))
+
+    update = last(open_sub(env), "layout_update")
+    assert update["data"] == views("kept")
+    assert update["revision"] == revision(a)
+
+
+def test_recovery_survives_failed_writes_rapid_saves_and_new_clients(env, monkeypatch):
+    path = env.storage._layout_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fn:
+        fn.write(views("stored"))
+    monkeypatch.setattr(env.storage, "_layouts_unread", True)
+    a = open_sub(env)
+    base = revision(a)
+
+    def fail(*args):
+        raise PermissionError("denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.storage, "_atomic_write", fail)
+        save(a, views("one"), base)
+    assert env.storage._layouts_unread and env.layouts == ""
+
+    late = open_sub(env)
+    save(a, views("one"), base)
+    save(a, views("one", "two"), base)  # sent before the merge reached the tab
+
+    assert set(json.loads(env.storage.load_layouts())["main"]) == {"stored", "one"}
+    assert last(late, "layout_update")["data"] == env.layouts
+    save(a, views("one", "two"), revision(a))  # current, so "stored" is deleted
+    assert env.storage.load_layouts() == views("one", "two")
+
+
+def test_a_reconnected_client_cannot_save_from_its_old_revision(env):
+    a, b = open_sub(env), open_sub(env)
+    old = revision(a)
+    a.on_close()
+    save(b, views("b"), revision(b))
+    again = open_sub(env)
+    save(again, views("a"), old)
+    assert env.storage.load_layouts() == views("b")
+    assert revision(again) == revision(b)
+
+
+def test_state_changes_only_after_the_write(env, monkeypatch):
+    a = open_sub(env)
+    before, seen, during = env.layouts, len(sent(a)), []
+    write = env.storage._atomic_write
+
+    def spy(*args):
+        during.append((env.layouts, len(sent(a))))
+        write(*args)
+
+    monkeypatch.setattr(env.storage, "_atomic_write", spy)
+    save(a, views("x"), revision(a))
+    assert during == [(before, seen)]
 
 
 def test_save_layouts_refuses_a_payload_that_is_not_a_string(env):

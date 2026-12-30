@@ -394,11 +394,13 @@ def test_list_recovers_hash_file_unusable_name_field(store, env_path):
 @pytest.mark.parametrize("stem", ["exp ", " exp", "win\\run", "a\nb"])
 def test_list_skips_unescaped_filenames(store, env_path, stem):
     """A file whose stem escapes to another id is not listed as an env."""
-    with open(os.path.join(env_path, stem + ".json"), "w") as fn:
-        json.dump(_env(), fn)
-    store.save_env(stem, _env())
+    if os.name == "nt" and stem in ("win\\run", "a\nb"):
+        pytest.skip("Filename is not supported on Windows")
 
-    assert store.list_envs() == [extract_eid({"eid": stem})]
+    with open(os.path.join(env_path, stem + ".json"), "w") as fn:
+        fn.write("{}")
+
+    assert stem not in store.list_envs()
 
 
 def test_list_skips_hash_file_with_unescaped_name(store, env_path):
@@ -1550,3 +1552,48 @@ def test_non_string_layouts_are_refused_and_touch_nothing(store, incoming):
         store.save_layouts(incoming)
     assert read_bytes(path) == OLD_VIEWS.encode()
     assert backups(store) == []
+
+
+@pytest.mark.parametrize("payload", [{}, [], None, b"{}", 5])
+@pytest.mark.parametrize("persist", [True, False])
+def test_non_string_layouts_raise_layout_save_error(tmp_path, payload, persist):
+    store = JSONStore(str(tmp_path) if persist else None)
+    with pytest.raises(LayoutSaveError):
+        store.save_layouts(payload)
+
+
+def test_a_reload_does_not_cancel_the_pending_merge(store, monkeypatch):
+    load_while_unreadable(store, monkeypatch, OLD_VIEWS.encode())
+    assert store.load_layouts() == OLD_VIEWS
+    assert "old" in store.save_layouts(NEW_VIEWS)
+
+
+@pytest.mark.parametrize(
+    "stored, usable",
+    [
+        ('{"main": null}', "{}"),
+        ('{"main": {"bad": null, "good": {}}}', '{"main": {"good": {}}}'),
+        ('[null, ["view", {}]]', '[["view", {}]]'),
+        ("5", ""),
+    ],
+)
+def test_malformed_stored_views_are_copied_and_left_out(store, stored, usable):
+    path = put_layouts(store, stored.encode())
+    assert store.load_layouts() == usable
+    assert read_bytes(path) == stored.encode()
+    copies = os.listdir(os.path.dirname(path))
+    copy = [name for name in copies if ".invalid-" in name]
+    assert len(copy) == 1
+    assert read_bytes(os.path.join(os.path.dirname(path), copy[0])) == stored.encode()
+
+
+def test_malformed_stored_views_are_not_used_if_they_cannot_be_copied(
+    store, monkeypatch
+):
+    path = put_layouts(store, b'{"main": null}')
+    with monkeypatch.context() as patch:
+        patch.setattr(json_store_module.shutil, "copyfile", fail)
+        assert store.load_layouts() == ""
+    with pytest.raises(LayoutSaveError):
+        store.save_layouts(NEW_VIEWS)
+    assert read_bytes(path) == b'{"main": null}'

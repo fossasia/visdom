@@ -23,6 +23,9 @@ const ApiProvider = ({ children }) => {
   // basic communication //
   // ------------------- //
 
+  // revision of the saved layouts last received from the server
+  const layoutRevision = useRef(null);
+
   // Send a low-level message to the server
   const sendSocketMessage = useCallback((data) => {
     const socket = _socket.current;
@@ -215,6 +218,9 @@ const ApiProvider = ({ children }) => {
         break;
       case 'layout':
       case 'layout_update':
+        if (cmd.command === 'layout_update') {
+          layoutRevision.current = cmd.revision;
+        }
         apiHandlers.current.onLayoutMessage({
           data: cmd.data,
           update: cmd.command === 'layout_update',
@@ -470,6 +476,8 @@ const ApiProvider = ({ children }) => {
     sendSocketMessage({
       cmd: 'save_layouts',
       data: exportForm,
+      // lets the server reject a snapshot older than what it has stored
+      base_revision: layoutRevision.current,
     });
   };
 

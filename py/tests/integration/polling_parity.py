@@ -433,9 +433,24 @@ class TestPollingCommandParity(PollingTestCase):
 
         self.send(sid, {"cmd": "save_layouts", "data": layouts})
 
-        self.assertEqual(
-            self.query(sid), [{"command": "layout_update", "data": layouts}]
+        update = {
+            "command": "layout_update",
+            "data": layouts,
+            "revision": self._app.server_state.layouts_revision,
+        }
+        self.assertEqual(self.query(sid), [update])
+
+    def test_a_stale_save_from_a_poller_is_rejected_and_resynced(self):
+        sid = self.sub_sid()
+        self.query(sid)
+
+        self.send(
+            sid,
+            {"cmd": "save_layouts", "data": '{"a": {}}', "base_revision": "0:0"},
         )
+
+        commands = [message["command"] for message in self.query(sid)]
+        self.assertEqual(commands, ["notification", "layout_update"])
 
     def test_a_source_can_save_layouts_too(self):
         """The command is handled on the shared base, not the subscriber."""
@@ -556,7 +571,9 @@ class TestPollingCommandParity(PollingTestCase):
 
         self.send(first, {"cmd": "save_layouts", "data": layouts})
 
-        expected = [{"command": "layout_update", "data": layouts}]
+        revision = self._app.server_state.layouts_revision
+        update = {"command": "layout_update", "data": layouts, "revision": revision}
+        expected = [update]
         self.assertEqual(self.query(first), expected)
         self.assertEqual(self.query(second), expected)
 

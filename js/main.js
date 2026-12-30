@@ -51,6 +51,7 @@ import EnvControls from './topbar/EnvControls';
 import FilterControls, { parseFilterRegex } from './topbar/FilterControls';
 import ViewControls from './topbar/ViewControls';
 import WorkspaceBadge from './topbar/WorkspaceBadge';
+import { keepUnsavedViews, readLayouts, rememberChange } from './util';
 import WidthProvider from './Width';
 
 const jsonpatch = require('fast-json-patch');
@@ -625,6 +626,9 @@ const App = () => {
       const tagsByEnv = { ...prev.tagsByEnv };
       deletedEnvs.forEach((env) => {
         layoutLists.delete(env);
+        for (const [key, change] of [...unsavedViews.current]) {
+          if (change.env === env) unsavedViews.current.delete(key);
+        }
         delete tagsByEnv[env];
       });
       return {
@@ -809,7 +813,8 @@ const App = () => {
     let cols = windowSize.current.cols;
 
     setStoreData((prev) => {
-      let layoutMap = envLayoutList.get(layoutID);
+      // the selected view may have been deleted or rejected by the server
+      let layoutMap = envLayoutList.get(layoutID) || new Map();
       let sorted = sortLayout(prev.layout);
       let newPanes = Object.assign({}, prev.panes);
 
@@ -890,6 +895,9 @@ const App = () => {
     }
   };
 
+  // views saved in this tab which the server has not confirmed
+  const unsavedViews = useRef(new Map());
+
   const parseLayoutsFromServer = (layoutJSON) => {
     // Handles syncing layout state from the server
     if (layoutJSON.length == 0) {
@@ -900,31 +908,29 @@ const App = () => {
       null,
       showServerLayoutErrorToast
     );
-    if (!layoutsObj) {
+    if (layoutsObj === null) {
+      return; // safeJsonParse has already reported it
+    }
+    let layoutLists = readLayouts(layoutsObj, DEFAULT_LAYOUT);
+    if (!layoutLists) {
+      showServerLayoutErrorToast();
       return;
     }
-    let layoutLists = new Map();
-    for (let envName of Object.keys(layoutsObj)) {
-      let layoutList = new Map([[DEFAULT_LAYOUT, new Map()]]);
-      for (let layoutName of Object.keys(layoutsObj[envName])) {
-        let layoutMap = new Map();
-        for (let contentID of Object.keys(layoutsObj[envName][layoutName])) {
-          layoutMap.set(contentID, layoutsObj[envName][layoutName][contentID]);
-        }
-        layoutList.set(layoutName, layoutMap);
-      }
-      layoutLists.set(envName, layoutList);
-    }
-    let currList = layoutLists.get(selection.envIDs[0]) || new Map();
+    keepUnsavedViews(layoutLists, unsavedViews.current, DEFAULT_LAYOUT);
     let layoutID = selection.layoutID;
-    if (!currList.has(selection.layoutID)) {
+    if (!layoutLists.get(selection.envIDs[0])?.has(layoutID)) {
       // If the current view was deleted by someone else (eek)
       layoutID = DEFAULT_LAYOUT;
     }
-    setStoreMeta((prev) => ({
-      ...prev,
-      layoutLists: layoutLists,
-    }));
+    setStoreMeta((prev) => {
+      // environments without saved views still need their default entry
+      for (let envName of prev.layoutLists.keys()) {
+        if (!layoutLists.has(envName)) {
+          layoutLists.set(envName, new Map([[DEFAULT_LAYOUT, new Map()]]));
+        }
+      }
+      return { ...prev, layoutLists: layoutLists };
+    });
     setSelection((prev) => ({
       ...prev,
       layoutID: layoutID,
@@ -945,7 +951,10 @@ const App = () => {
       layoutMap.set(sorted[idx].i, [idx, currLayout.h, currLayout.w]);
     }
     let layoutLists = storeMeta.layoutLists;
-    layoutLists.get(selection.envIDs[0]).set(layoutName, layoutMap);
+    const env = selection.envIDs[0];
+    const before = layoutLists.get(env).get(layoutName);
+    rememberChange(unsavedViews.current, env, layoutName, layoutMap, before);
+    layoutLists.get(env).set(layoutName, layoutMap);
     sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({
       ...prev,
@@ -963,6 +972,8 @@ const App = () => {
     const views = new Map(layoutLists.get(env));
     if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
     layoutLists.set(env, views);
+    const before = storeMeta.layoutLists.get(env).get(name);
+    rememberChange(unsavedViews.current, env, name, null, before);
     sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({ ...prev, layoutLists }));
     if (!views.has(selection.layoutID)) {

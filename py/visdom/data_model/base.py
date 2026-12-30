@@ -7,6 +7,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import math
 
 from abc import ABC, abstractmethod
 
@@ -49,6 +50,66 @@ class EnvSaveError(OSError):
 
 class LayoutSaveError(OSError):
     """Saved layouts did not reach storage; what was stored before is intact."""
+
+
+def _is_view(view):
+    """Whether ``view`` is ``{window id: [index, height, width, ...]}``."""
+    return isinstance(view, dict) and all(
+        isinstance(position, list)
+        and len(position) >= 3
+        and all(type(n) in (int, float) and math.isfinite(n) for n in position)
+        for position in view.values()
+    )
+
+
+def is_view_map(layouts):
+    """Whether ``layouts`` is ``{env: {view name: view}}``, as the client sends."""
+    return isinstance(layouts, dict) and all(
+        isinstance(views, dict) and all(map(_is_view, views.values()))
+        for views in layouts.values()
+    )
+
+
+def _is_named_view(item):
+    return (
+        isinstance(item, list)
+        and len(item) == 2
+        and isinstance(item[0], str)
+        and _is_view(item[1])
+    )
+
+
+def is_valid_layouts(layouts):
+    """Whether decoded layouts are a view map or the older list of named views."""
+    if isinstance(layouts, list):
+        return all(map(_is_named_view, layouts))
+    return is_view_map(layouts)
+
+
+def valid_layouts_only(layouts):
+    """Return the well formed part of decoded layouts, or ``None``."""
+    if isinstance(layouts, list):
+        return list(filter(_is_named_view, layouts))
+    if not isinstance(layouts, dict):
+        return None
+    return {
+        eid: {name: view for name, view in views.items() if _is_view(view)}
+        for eid, views in layouts.items()
+        if isinstance(views, dict)
+    }
+
+
+def parse_layouts(layouts):
+    """Decode a layouts blob, or raise :class:`LayoutSaveError`."""
+    if not isinstance(layouts, str):
+        raise LayoutSaveError(f"Layouts must be a string, not {type(layouts).__name__}")
+    try:
+        parsed = json.loads(layouts)
+    except (ValueError, RecursionError) as error:
+        raise LayoutSaveError(f"Layouts are not valid JSON: {error}") from error
+    if not is_valid_layouts(parsed):
+        raise LayoutSaveError("Layouts do not have the structure of saved views")
+    return parsed
 
 
 class DataStore(ABC):

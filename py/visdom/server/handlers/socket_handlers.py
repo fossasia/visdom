@@ -24,7 +24,7 @@ from enum import Enum
 import tornado.ioloop
 import tornado.escape
 import tornado.web
-from visdom.data_model.base import LayoutSaveError
+from visdom.data_model.base import LayoutSaveError, parse_layouts
 from visdom.server.handlers.base_handlers import (
     BaseWebSocketHandler,
     BaseHandler,
@@ -52,6 +52,9 @@ from visdom.utils.server_utils import (
     snapshot_env,
 )
 from visdom.experiments import retarget_experiment
+
+# Saves one connection may send before seeing the update for the first.
+MAX_UNACKED_LAYOUT_SAVES = 64
 
 # RFC 6455 close codes, so a denied client can tell refusal from a dropped link.
 WS_POLICY_VIOLATION = 1008
@@ -130,6 +133,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         if self not in list(register_list.values()):
             self.eid = "main"
             register_list[self.sid] = self
+        # What a client that sends no revision is assumed to have seen.
+        self._layouts_own = self.server_state.layouts_revision
+        self._layouts_bases = deque(maxlen=MAX_UNACKED_LAYOUT_SAVES)
         return True
 
     def broadcast_layouts(self, target_subs=None):
@@ -156,37 +162,74 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         # Nth tab re-encode the layouts for the N-1 tabs whose layouts had not
         # changed. (``open`` sends to ``[self]`` and was never the problem.)
         message = json.dumps(
-            {"command": "layout_update", "data": self.server_state.get_layouts()},
+            {
+                "command": "layout_update",
+                "data": self.server_state.get_layouts(),
+                "revision": self.server_state.layouts_revision,
+            },
             cls=NanSafeEncoder,
         )
         for sub in target_subs:
             sub.write_message(message)
 
-    async def _save_layouts(self, layouts):
-        """Persist ``layouts``, then publish them; tell the sender if that fails.
+    def _layouts_are_current(self, base):
+        """Whether a snapshot based on revision ``base`` includes the latest one.
 
-        Memory and subscribers change only after the write succeeds. The
-        sender's own view is left alone, so saving again sends it again.
+        It does if ``base`` is current. It also does if every change since
+        ``base`` was this connection's own snapshot, stored as sent: a second
+        save can leave the client before the first one's update reaches it.
         """
-        saved = None
-        error = "the layouts were not sent as a string"
-        if isinstance(layouts, str):
+        current = self.server_state.layouts_revision
+        if base == current:
+            return True
+        if current != self._layouts_own:
+            return False
+        return base is None or (isinstance(base, str) and base in self._layouts_bases)
+
+    def _reject_layouts(self, reason, message):
+        logging.warning(f"save_layouts: {reason}")
+        notify(self, message, type="error", target_subs=[self])
+
+    async def _save_layouts(self, layouts, base):
+        """Persist ``layouts`` unless stale, then publish them.
+
+        Memory and subscribers change only after the write succeeds. A stale
+        sender is sent the current layouts. After a failed write its view is
+        left alone, so saving again sends it again.
+        """
+        state = self.server_state
+        async with state.layouts_lock:
+            if not self._layouts_are_current(base):
+                self._reject_layouts(
+                    "rejected a snapshot based on an older revision",
+                    "Views changed elsewhere, so this change was not saved. "
+                    "Check the list and save again. Reload if this repeats.",
+                )
+                self.broadcast_layouts([self])
+                return
+            previous = state.layouts_revision
             try:
+                parse_layouts(layouts)
                 saved = await save_layouts_off_loop(self, layouts)
-                error = None
-            except LayoutSaveError as exc:
-                error = exc
-        if error is not None:
-            logging.error(f"save_layouts: {error}")
-            notify(
-                self,
-                "Views were not saved. Check the server log, then save again.",
-                type="error",
-                target_subs=[self],
-            )
-            return
-        self.server_state.set_layouts(layouts if saved is None else saved)
-        self.broadcast_layouts()
+            except LayoutSaveError as error:
+                self._reject_layouts(
+                    error,
+                    "Views were not saved. Check the server log, then save again.",
+                )
+                return
+            # The store may only have reformatted the snapshot, adding nothing.
+            if saved is not None and json.loads(saved) != json.loads(layouts):
+                # Views the sender never had were merged in.
+                state.set_layouts(saved)
+                self._layouts_own = None
+                self._layouts_bases.clear()
+            else:
+                if previous != self._layouts_own:
+                    self._layouts_bases.clear()
+                self._layouts_bases.append(previous)
+                state.set_layouts(layouts)
+                self._layouts_own = state.layouts_revision
+            self.broadcast_layouts()
 
     async def on_message(self, message):
         """Dispatch one socket command, keeping its disk work off the loop.
@@ -350,7 +393,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
         elif cmd == "save_layouts":
             if "data" in msg:
-                await self._save_layouts(msg["data"])
+                await self._save_layouts(msg["data"], msg.get("base_revision"))
 
         elif cmd == "forward_to_vis":
             packet = msg.get("data")

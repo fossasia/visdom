@@ -1492,7 +1492,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         border: 1px solid black;
     }}
     </style>
-    <table> {} </table>""".format(" ".join(tableRows))
+    <table> {} </table>""".format(
+        " ".join(tableRows)
+    )
 
     res["jsons"]["window_compare_legend"] = {
         "command": "window",

@@ -34,7 +34,7 @@ id (`eid`).
 | | `list_envs()` | Ids of all stored environments. |
 | | `delete_env(eid)` | Remove one environment. |
 | | `env_exists(eid)` | Whether an environment is stored. |
-| Layouts | `save_layouts(layouts)` | Persist the saved-views layout blob. |
+| | `save_layouts(layouts)` | Persist a JSON object or list string. Raises `LayoutSaveError` for anything else or if nothing was stored; may return a different (merged) string that was stored. |
 | | `load_layouts()` | Read the layout blob (`""` if none). |
 | Undo | `load_undo(eid)` | An env's closed-pane undo stack (`[]` if none). |
 | | `save_undo(eid, stack)` | Persist an env's undo stack. |

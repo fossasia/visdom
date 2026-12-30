@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 
@@ -21,6 +22,10 @@ from visdom.data_model.base import (
     DataStore,
     EnvSaveError,
     LayoutSaveError,
+    is_valid_layouts,
+    is_view_map,
+    parse_layouts,
+    valid_layouts_only,
     read_json_file,
     UNREADABLE_JSON,
 )
@@ -129,19 +134,6 @@ def meta_weight(record):
         else:
             total += _value_weight(value)
     return total
-
-
-def _is_view_map(layouts):
-    """Whether ``layouts`` is ``{env: {view name: {window: position}}}``.
-
-    This is what the client sends (``sendLayoutsSave`` in ``ApiProvider.js``),
-    and the only shape whose entries can be matched up and merged.
-    """
-    return isinstance(layouts, dict) and all(
-        isinstance(views, dict)
-        and all(isinstance(view, dict) for view in views.values())
-        for views in layouts.values()
-    )
 
 
 class JSONStore(DataStore):
@@ -352,6 +344,8 @@ class JSONStore(DataStore):
             payload = env_data
 
         primary = self._primary_path(eid)
+        if primary is not None and len(os.path.basename(primary)) > 255:
+            primary = None
         try:
             if primary is None:
                 raise OSError(errno.ENAMETOOLONG, "env id maps outside env_path")
@@ -690,20 +684,11 @@ class JSONStore(DataStore):
         ``layouts`` is not a string holding a JSON list or object, if the stored views cannot be
         read or merged, or if the write fails.
         """
+        # Checked before anything on disk is read, moved or replaced.
+        parse_layouts(layouts)
         if self.env_path is None:
             return None
         layout_path = self._layout_path()
-        # Checked before anything on disk is read, moved or replaced.
-        if not isinstance(layouts, str):
-            raise LayoutSaveError(
-                f"Layouts must be a string, not {type(layouts).__name__}"
-            )
-        try:
-            new = json.loads(layouts)
-        except (ValueError, RecursionError) as error:
-            raise LayoutSaveError(f"Layouts are not valid JSON: {error}") from error
-        if not isinstance(new, (dict, list)):
-            raise LayoutSaveError("Layouts must be a JSON object or list")
         try:
             if self._layouts_unread:
                 layouts = self._merge_unread_layouts(layouts)
@@ -726,13 +711,39 @@ class JSONStore(DataStore):
         """
         if self.env_path is None:
             return ""
-        self._layouts_unread = False
         try:
-            return self._read_layouts()
+            stored = self._read_layouts()
+            return self._usable_layouts(stored) if stored else ""
         except OSError as error:
             self._layouts_unread = True
             logging.warning(f"Could not load saved layouts: {error}")
             return ""
+
+    def _usable_layouts(self, stored):
+        """Return what clients can be sent from the ``stored`` string.
+
+        A save replaces the file with the client's views, so anything that is
+        not a view map is first copied aside. Malformed entries are then left
+        out, as clients cannot read them.
+        """
+        parsed = json.loads(stored)
+        if not parsed or is_view_map(parsed):
+            return stored
+        layout_path = self._layout_path()
+        fd, backup = tempfile.mkstemp(
+            prefix=LAYOUT_FILE + ".invalid-", dir=os.path.dirname(layout_path)
+        )
+        os.close(fd)
+        try:
+            shutil.copyfile(layout_path, backup)
+        except OSError:
+            os.remove(backup)
+            raise
+        logging.warning(f"Saved layouts in an unusual format copied to {backup}")
+        if is_valid_layouts(parsed):
+            return stored
+        usable = valid_layouts_only(parsed)
+        return "" if usable is None else json.dumps(usable)
 
     def _read_layouts(self):
         """Return the stored string, or ``""`` if there is nothing to keep.
@@ -789,7 +800,7 @@ class JSONStore(DataStore):
         old, new = json.loads(stored), json.loads(layouts)
         if not old:
             return layouts
-        if not (_is_view_map(old) and _is_view_map(new)):
+        if not (is_view_map(old) and is_view_map(new)):
             raise LayoutSaveError(
                 "Cannot merge these layouts with the stored ones; "
                 "copy view/layouts.json somewhere safe and restart the server"
@@ -826,20 +837,20 @@ class JSONStore(DataStore):
         return data if isinstance(data, list) else []
 
     def save_undo(self, eid, stack):
-        """Atomically persist ``eid``'s undo stack; no-op when persistence is off."""
+        """Atomically persist eid's undo stack; no-op when persistence is off."""
         if self.env_path is None:
             return
+
         undo_dir, plain, hashed = self._undo_paths(eid)
         os.makedirs(undo_dir, exist_ok=True)
         payload = json.dumps(stack, cls=NanSafeEncoder)
-        try:
-            target = plain
-            self._atomic_write(plain, payload)
-        except OSError as e:
-            if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) != 206:
-                raise
+
+        if len(os.path.basename(plain)) > 255:
             target = hashed
-            self._atomic_write(hashed, payload)
+        else:
+            target = plain
+
+        self._atomic_write(target, payload)
         return target
 
     def clear_undo(self, eid):
