@@ -141,6 +141,7 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
       ws.send('0');
       ws.send('"hello"');
       ws.send(JSON.stringify({ command: 'tags_update', data: null }));
+      ws.send(JSON.stringify({ command: 'tags_update', data: [] }));
       ws.send(JSON.stringify({ command: 'tags_update' }));
     }, 500);
   });
@@ -180,7 +181,7 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
             text.includes('Ignoring malformed tags_update message:')
           ).length
       )
-      .toBe(2);
+      .toBe(3);
 
     // Valid messages arriving after malformed frames must still be processed.
     const res = await request.post('/events', {
@@ -196,7 +197,9 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
       page.locator('.layout .window', { hasText: 'After malformed' })
     ).toHaveCount(1);
     await expect(
-      page.locator('.layout .window', { hasText: 'After malformed' }).locator('.content')
+      page
+        .locator('.layout .window', { hasText: 'After malformed' })
+        .locator('.content')
     ).toHaveText('still alive');
     expect(pageErrors).toHaveLength(0);
   } finally {
@@ -213,10 +216,13 @@ test('does not send Poller messages before a valid SID is available', async ({
     'Polling transport only'
   );
   const eid = `transport-poller-sid-${Date.now()}`;
-  const sendRequestsWithEmptySid = [];
   const sendRequestsWithValidSid = [];
   const consoleErrors = [];
-  let returnEmptySid = true;
+  let holdHandshake = true;
+  let releaseHandshake;
+  const handshakeHeld = new Promise((resolve) => {
+    releaseHandshake = resolve;
+  });
 
   const created = await request.post('/events', {
     data: {
@@ -233,32 +239,23 @@ test('does not send Poller messages before a valid SID is available', async ({
   });
 
   try {
+    const sendRequestsWithMissingSid = [];
+
     await page.route('**/socket_wrap', async (route) => {
       const req = route.request();
-      if (req.method() === 'GET' && returnEmptySid) {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ success: true, sid: '' }),
-        });
+      if (req.method() === 'GET' && holdHandshake) {
+        await handshakeHeld;
+        await route.continue();
         return;
       }
       if (req.method() === 'POST') {
         try {
           const body = req.postDataJSON();
-          if (body && body.message_type === 'query' && returnEmptySid) {
-            await route.fulfill({
-              status: 200,
-              contentType: 'application/json',
-              body: JSON.stringify({ success: true, messages: [] }),
-            });
-            return;
-          }
           if (body && body.message_type === 'send') {
             if (body.sid) {
               sendRequestsWithValidSid.push(body);
             } else {
-              sendRequestsWithEmptySid.push(body);
+              sendRequestsWithMissingSid.push(body);
             }
           }
         } catch (_err) {
@@ -269,7 +266,72 @@ test('does not send Poller messages before a valid SID is available', async ({
     });
 
     await page.goto(`/env/${eid}`);
-    // An empty SID must not report the Poller as connected.
+    const offlineButton = page.getByText('offline').first();
+    await expect(offlineButton).toBeVisible();
+    const saveAllButton = page.locator('button[title="Save All Environments"]');
+    await expect(saveAllButton).toBeDisabled();
+
+    // Invoke sendSocketMessage directly while the Poller handshake is still pending
+    // (so _socket.current is the live Poller with readyState === undefined and no sid).
+    await saveAllButton.evaluate((btn) => {
+      const propsKey = Object.keys(btn).find((k) =>
+        k.startsWith('__reactProps$')
+      );
+      btn[propsKey].onClick();
+    });
+    await expect
+      .poll(() =>
+        consoleErrors.some((text) =>
+          text.includes('Cannot send message: WebSocket is not connected.')
+        )
+      )
+      .toBe(true);
+    expect(sendRequestsWithMissingSid).toHaveLength(0);
+
+    // Release the handshake with a valid SID and confirm sending now posts normally.
+    holdHandshake = false;
+    releaseHandshake();
+    await expect(page.getByText('online').first()).toBeVisible();
+    await expect(saveAllButton).toBeEnabled();
+    await saveAllButton.click();
+    await expect.poll(() => sendRequestsWithValidSid.length).toBeGreaterThan(0);
+    expect(sendRequestsWithMissingSid).toHaveLength(0);
+  } finally {
+    holdHandshake = false;
+    releaseHandshake();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid } });
+  }
+});
+
+test('rejects an empty SID polling handshake and stays offline', async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    testInfo.config.metadata.transport !== 'polling',
+    'Polling transport only'
+  );
+  const consoleErrors = [];
+  let returnEmptySid = true;
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  try {
+    await page.route('**/socket_wrap', async (route) => {
+      if (route.request().method() === 'GET' && returnEmptySid) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, sid: '' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto('/');
     const offlineButton = page.getByText('offline').first();
     await expect(offlineButton).toBeVisible();
     await expect
@@ -282,23 +344,13 @@ test('does not send Poller messages before a valid SID is available', async ({
       )
       .toBe(true);
 
-    // With an empty SID, the Poller stays offline and send controls remain disabled.
-    const saveAllButton = page.locator('button[title="Save All Environments"]');
-    await expect(saveAllButton).toBeDisabled();
-    expect(sendRequestsWithEmptySid).toHaveLength(0);
-
-    // After reconnecting with a real SID without reloading, sending the command posts normally.
+    // Reconnecting once the server returns a real SID must succeed without reloading.
     returnEmptySid = false;
     await offlineButton.click();
     await expect(page.getByText('online').first()).toBeVisible();
-    await expect(saveAllButton).toBeEnabled();
-    await saveAllButton.click();
-    await expect.poll(() => sendRequestsWithValidSid.length).toBeGreaterThan(0);
-    expect(sendRequestsWithEmptySid).toHaveLength(0);
   } finally {
     returnEmptySid = false;
     await page.unrouteAll({ behavior: 'wait' });
-    await request.post('/delete_env', { data: { eid } });
   }
 });
 
