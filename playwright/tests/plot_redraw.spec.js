@@ -316,8 +316,8 @@ test('a line keeps its own opacity, also after smoothing', async ({
   const opacities = () =>
     graph.evaluate((el) =>
       el._fullData
-        .filter((trace) => trace.x?.length)
-        .map((trace) => Number(trace.opacity.toFixed(3)))
+        .filter((trace) => trace.x?.length && trace.visible === true)
+        .map((trace) => Number(trace.opacity.toFixed(4)))
     );
   expect(await opacities()).toEqual([0.2, 1]);
 
@@ -335,14 +335,19 @@ test('a line keeps its own opacity, also after smoothing', async ({
     .toBe(21);
   expect(await opacities()).toEqual(smoothed);
 
-  await page.locator('.layout .window button[title="smooth lines"]').click();
-  await expect.poll(opacities).toEqual([0.2, 1]);
-
-  // an edit is kept, also when it's the value the line was faded to
+  // an edit is kept, also when it's the value the line is faded to
   const opacity = await openProperty(page, 'opacity');
+  await expect(opacity).toHaveValue('0.2');
   await opacity.fill(String(0.35 * 0.2));
   await opacity.press('Enter');
-  await expect.poll(opacities).toEqual([0.07, 1]);
+  await expect.poll(opacities).toEqual([0.0245, 0.35, 0.07, 1]);
+
+  // a line that is hidden while it's faded stays hidden
+  await page.locator('.layout .window button[title="properties"]').click();
+  await graph.locator('.legendtoggle').nth(1).click();
+  await expect.poll(opacities).toEqual([0.0245, 0.07]);
+  await page.locator('.layout .window button[title="smooth lines"]').click();
+  await expect.poll(opacities).toEqual([0.07]);
 });
 
 test('a 2D mesh keeps its opacity and offers no smoothing', async ({

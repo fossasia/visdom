@@ -45,14 +45,13 @@ const smoothingCopy = (trace) => {
   return copy;
 };
 
-// Smoothing fades the trace itself, so its own opacity is the one from before
-// that, unless something else has changed it since.
-const fadedLines = new WeakMap();
-const ownOpacity = (trace) => {
-  const faded = fadedLines.get(trace);
-  if (faded && trace.opacity === faded.to) return faded.from;
-  return trace.opacity ?? 1.0;
-};
+// The trace with a lower opacity. It is not a copy, because what Plotly writes
+// to it, like a line hidden in the legend, has to reach the trace.
+const fadedTrace = (trace) =>
+  new Proxy(trace, {
+    get: (target, key) =>
+      key === 'opacity' ? 0.35 * target.opacity : target[key],
+  });
 
 // A 2D mesh is drawn with lines too, but it is a shape, not a series to smooth.
 const isLinePlot = (trace) =>
@@ -573,21 +572,22 @@ var PlotPane = (props) => {
 
     // add smoothed line plots for existing line plots
     var smooth_data = [];
+    content.data.filter(isLinePlot).forEach((d) => {
+      d.opacity = d.opacity ?? 1.0;
+    });
     if (smoothWidgetActive) {
+      const faded = new Map();
       smooth_data = data.filter(isLinePlot).map((d) => {
         var smooth_d = smoothingCopy(d);
         var windowSize = 2 * smoothvalue + 1;
 
         const drawn = drawnPoints(d);
-        const opacity = ownOpacity(d);
 
         // remove legend of smoothed plot
         smooth_d.showlegend = false;
 
         // turn off smoothing for smoothvalue of 3 or too small arrays
         if (windowSize < 5 || drawn.length <= 5) {
-          d.opacity = opacity;
-          fadedLines.delete(d);
           // it is the same line, a second one would make a faded line darker
           smooth_d.opacity = 0;
 
@@ -614,9 +614,7 @@ var PlotPane = (props) => {
         });
 
         // adapt color & transparency
-        d.opacity = 0.35 * opacity;
-        fadedLines.set(d, { from: opacity, to: d.opacity });
-        smooth_d.opacity = opacity;
+        faded.set(d, fadedTrace(d));
         if (smooth_d.marker?.line) smooth_d.marker.line.color = 0;
 
         return smooth_d;
@@ -625,15 +623,11 @@ var PlotPane = (props) => {
       // pad data in case we have some smoothed lines
       // (lets plotly use the same colors if no colors are given by the user)
       if (smooth_data.length > 0) {
-        data = Array.from(data);
+        data = data.map((d) => faded.get(d) || d);
         let num_to_fill = 10 - (data.length % 10);
         for (let i = 0; i < num_to_fill; i++) data.push({});
       }
-    } else
-      content.data.filter(isLinePlot).map((d) => {
-        d.opacity = ownOpacity(d);
-        fadedLines.delete(d);
-      });
+    }
 
     // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
