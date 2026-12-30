@@ -32,9 +32,23 @@ const entryFor = (spec, entry) =>
 const RangeFilter = ({ spec, entry, onChange }) => {
   const scale = spec.scale || 1;
   const bounds = [entry ? entry.lo : spec.min, entry ? entry.hi : spec.max];
+  const normalizedMin = spec.min / scale;
+  const normalizedSpan = spec.max / scale - normalizedMin;
+  const sliderMin = scale > 1 ? 0 : spec.min;
+  const sliderMax = scale > 1 ? 100 : spec.max;
+  const toSliderValue = (value) =>
+    scale > 1
+      ? ((value / scale - normalizedMin) / normalizedSpan) * 100
+      : value;
+  const fromSliderValue = (value) => {
+    if (scale <= 1) return value;
+    if (value <= sliderMin) return spec.min;
+    if (value >= sliderMax) return spec.max;
+    return (normalizedMin + (value / 100) * normalizedSpan) * scale;
+  };
   const [dragging, setDragging] = useState(null);
-  const sliderValue = dragging || bounds.map((bound) => bound / scale);
-  const displayValue = sliderValue.map((bound) => bound * scale);
+  const sliderValue = dragging || bounds.map(toSliderValue);
+  const displayValue = sliderValue.map(fromSliderValue);
 
   useEffect(() => {
     setDragging(null);
@@ -42,10 +56,10 @@ const RangeFilter = ({ spec, entry, onChange }) => {
 
   const commit = (next) => {
     const toOriginalValue = (value, index) => {
-      if (value === bounds[index] / scale) return bounds[index];
-      if (value === spec.min / scale) return spec.min;
-      if (value === spec.max / scale) return spec.max;
-      return value * scale;
+      const current = toSliderValue(bounds[index]);
+      const tolerance = Number.EPSILON * Math.max(1, Math.abs(current)) * 4;
+      if (Math.abs(value - current) <= tolerance) return bounds[index];
+      return fromSliderValue(value);
     };
     setDragging(null);
     onChange(spec.id, {
@@ -63,15 +77,17 @@ const RangeFilter = ({ spec, entry, onChange }) => {
       </div>
       <Slider
         range
-        min={spec.min / scale}
-        max={spec.max / scale}
+        min={sliderMin}
+        max={sliderMax}
         step={spec.step}
         value={sliderValue}
         allowCross={false}
         onChange={(next) => setDragging(next)}
         onChangeComplete={commit}
         ariaLabelForHandle={[spec.label + ' minimum', spec.label + ' maximum']}
-        ariaValueTextFormatterForHandle={(value) => formatValue(value * scale)}
+        ariaValueTextFormatterForHandle={(value) =>
+          formatValue(fromSliderValue(value))
+        }
       />
     </div>
   );

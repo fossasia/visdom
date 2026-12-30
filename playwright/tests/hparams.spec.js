@@ -113,16 +113,12 @@ test.describe('HParams Pane', () => {
       const min = integerRange ? -1e308 : wideValues[0];
       const max = integerRange ? 1e308 : wideValues[2];
       const scale = Math.max(Math.abs(min), Math.abs(max));
+      const sliderMin = scale > 1 ? '0' : String(min);
+      const sliderMax = scale > 1 ? '100' : String(max);
       await expect(handles).toHaveCount(2);
-      await expect(handles.first()).toHaveAttribute(
-        'aria-valuemin',
-        String(min / scale)
-      );
-      await expect(handles.first()).toHaveAttribute('aria-valuemax', '1');
-      await expect(handles.first()).toHaveAttribute(
-        'aria-valuenow',
-        String(min / scale)
-      );
+      await expect(handles.first()).toHaveAttribute('aria-valuemin', sliderMin);
+      await expect(handles.first()).toHaveAttribute('aria-valuemax', sliderMax);
+      await expect(handles.first()).toHaveAttribute('aria-valuenow', sliderMin);
       await expect(handles.first()).toHaveAttribute(
         'aria-valuetext',
         String(min)
@@ -135,7 +131,7 @@ test.describe('HParams Pane', () => {
       if (integerRange) {
         await handles.first().focus();
         await page.keyboard.press('ArrowRight');
-        await expect(handles.first()).toHaveAttribute('aria-valuenow', '-0.98');
+        await expect(handles.first()).toHaveAttribute('aria-valuenow', '1');
         await expect(
           filter.locator('.hparams-filter-bounds span').first()
         ).toHaveText('-9.8e+307');
@@ -145,8 +141,9 @@ test.describe('HParams Pane', () => {
       } else {
         await handles.last().focus();
         await page.keyboard.press('ArrowLeft');
-        await expect(handles.last()).toHaveAttribute('aria-valuenow', '0.98');
+        await expect(handles.last()).toHaveAttribute('aria-valuenow', '99');
         await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(1);
+        await expect(page.getByLabel('Select ' + wideEnvs[2])).toHaveCount(0);
         await expect(
           filter.locator('.hparams-filter-bounds span').first()
         ).toHaveText(String(min));
