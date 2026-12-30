@@ -6374,6 +6374,17 @@ class Visdom(object):
         X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
         unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if unmasked.size and (
+            np.iscomplexobj(unmasked)
+            or (
+                unmasked.dtype == object
+                and any(
+                    isinstance(value, (complex, np.complexfloating))
+                    for value in unmasked.flat
+                )
+            )
+        ):
+            raise AssertionError("X must be real numbers")
         if not np.all(np.greater_equal(unmasked, 0)):
             raise AssertionError("X cannot contain negative values")
         if np.any(unmasked == np.inf):
