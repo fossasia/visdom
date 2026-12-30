@@ -236,6 +236,8 @@ class TrackedVisdom:
                         # Untracked plots on the same client bypass the hook lock.
                         if threading.current_thread() is owner:
                             self._capture_send(msg, endpoint)
+                        if prev_hook is not None:
+                            prev_hook(msg, endpoint)
 
                     self._vis._on_send = capture
                 try:
@@ -269,6 +271,8 @@ class TrackedVisdom:
                     )
                 return result
             finally:
+                if record_data:
+                    object.__setattr__(self, "_captured_calls", None)
                 if hook_lock is not None:
                     hook_lock.release()
                 if began:

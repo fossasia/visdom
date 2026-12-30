@@ -312,6 +312,51 @@ class TestTrackedVisdomAutoLogging(unittest.TestCase):
         self.assertEqual(result, "loss")  # plot call still succeeded
         run.finish()
 
+    def test_record_data_chains_existing_on_send_hook_and_clears_buffer(self):
+        """record_data must still invoke a pre-existing vis._on_send hook,
+        restore it afterwards, and release _captured_calls after the call."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        seen = []
+
+        def existing_hook(msg, endpoint):
+            seen.append((endpoint, msg.get("win")))
+
+        self.vis._on_send = existing_hook
+        with patch.object(self.vis, "_handle_post", return_value="loss"):
+            tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss")
+
+        self.assertIs(self.vis._on_send, existing_hook)
+        self.assertIsNone(tvis._captured_calls)
+        self.assertEqual(seen, [("events", "loss")])
+
+        updates = self._plot_update_events(run)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(len(updates[0]["data"]["calls"]), 1)
+        run.finish()
+
+    def test_record_data_clears_buffer_and_restores_hook_on_plot_error(self):
+        """If the plot call raises while record_data=True, _captured_calls is
+        cleared and the previous _on_send hook is restored."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        existing_hook = Mock()
+        self.vis._on_send = existing_hook
+
+        def failing_post(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        with patch.object(self.vis, "_handle_post", side_effect=failing_post):
+            with self.assertRaises(RuntimeError):
+                tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss")
+
+        self.assertIs(self.vis._on_send, existing_hook)
+        self.assertIsNone(tvis._captured_calls)
+        existing_hook.assert_called_once()
+        run.finish()
+
 
 if __name__ == "__main__":
     unittest.main()
