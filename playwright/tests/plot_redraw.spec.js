@@ -7,8 +7,13 @@
  *
  */
 
+const { spawnSync } = require('child_process');
 const { test, expect } = require('@playwright/test');
-const { runDemo, waitForPlotRender } = require('../support/helpers');
+const {
+  getPythonExecutable,
+  runDemo,
+  waitForPlotRender,
+} = require('../support/helpers');
 
 const plotSelector = '.layout .window .plotly-graph-div';
 
@@ -236,6 +241,55 @@ test.describe('plot redraws', () => {
   });
 });
 
+test('smoothed lines are hidden and shown with their line', async ({
+  page,
+  request,
+}) => {
+  const eid = 'smooth-legend-' + Date.now();
+  const x = [...Array(20).keys()];
+  const line = (name, x, y) => ({ type: 'scatter', mode: 'lines', name, x, y });
+  const post = async (route, data) => {
+    const response = await request.post(route, {
+      data: { eid, win: 'loss', ...data },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+  const train = x.map((v) => v % 3);
+  const val = x.map((v) => 5 + (v % 4));
+  await post('/events', {
+    layout: { showlegend: true },
+    data: [line('train', x, train), line('val', x, val)],
+  });
+  await page.goto('/env/' + eid);
+  await waitForPlotRender(page);
+  await openSmoothing(page, '5');
+
+  // every line is there twice, the original and its smoothed copy
+  const graph = page.locator(plotSelector);
+  const visible = () =>
+    graph.evaluate((el) =>
+      el._fullData
+        .filter((trace) => trace.x?.length && trace.visible === true)
+        .map((trace) => trace.name)
+    );
+  const legend = graph.locator('.legendtoggle');
+  await expect.poll(visible).toEqual(['train', 'val', 'train', 'val']);
+
+  await legend.nth(1).click();
+  await expect.poll(visible).toEqual(['train', 'train']);
+
+  // still in step after a live update
+  await post('/update', { append: true, data: [line('train', [20], [1])] });
+  await expect.poll(() => graph.evaluate((el) => el.data[0].x.length)).toBe(21);
+  expect(await visible()).toEqual(['train', 'train']);
+  await legend.nth(1).click();
+  await expect.poll(visible).toEqual(['train', 'val', 'train', 'val']);
+
+  await page.waitForTimeout(600); // not a double click with the last one
+  await legend.nth(0).dblclick();
+  await expect.poll(visible).toEqual(['train', 'train']);
+});
+
 test('a 2D mesh keeps its opacity and offers no smoothing', async ({
   page,
 }) => {
@@ -249,6 +303,85 @@ test('a 2D mesh keeps its opacity and offers no smoothing', async ({
     )
     .toEqual([0.25, 0.25]);
   await expect(page.locator('button[title="smooth lines"]')).toHaveCount(0);
+});
+
+test('smoothing leaves the gaps in a line empty', async ({ page, request }) => {
+  const eid = 'smooth-gaps-' + Date.now();
+  const steps = [...Array(12).keys()];
+  const slope = steps.map((v) => 100 + 10 * v);
+  const replace = (list, at, value) =>
+    list.map((v, i) => (at.includes(i) ? value : v));
+  const last = [8, 9, 10, 11];
+  const noisy = steps.map((v) => (v === 5 ? null : 100 + 4 * (v % 2)));
+  const curve = steps.map((v) => (v > 4 ? null : 100 + v * v));
+
+  const trace = (name, y, x = steps) => {
+    return { type: 'scatter', mode: 'lines', name, x, y };
+  };
+  const data = [
+    trace('middle', replace(slope, [5], null)),
+    trace('start', replace(slope, [0, 1, 2], null)),
+    trace('end', replace(slope, last, null)),
+    // points without an x are not drawn, so their y must not count either
+    trace('noX', replace(slope, [5], 999), replace(steps, [5], null)),
+    trace('shortX', replace(slope, last, 999), steps.slice(0, 8)),
+    trace('nanX', replace(slope, [5], 999), replace(steps, [5], '<NaN>')),
+    trace('undefX', replace(slope, [5], 999), replace(steps, [5], '<undef>')),
+    trace('infiniteY', replace(slope, [5], '<Infinity>')),
+    trace('tooShort', curve),
+    trace('noisy', noisy),
+    // the difference between these two is too large for a number
+    trace('huge', [1e308, -1e308, ...slope.slice(2)]),
+  ];
+  const response = await request.post('/events', {
+    data: { eid, win: 'loss', layout: {}, data },
+  });
+  expect(response.ok()).toBeTruthy();
+  // JSON cannot hold these values, so put them in when the page reads it
+  await page.addInitScript(() => {
+    const special = new Map([
+      ['<NaN>', NaN],
+      ['<undef>', undefined],
+      ['<Infinity>', Infinity],
+    ]);
+    const parse = JSON.parse;
+    JSON.parse = (text) =>
+      parse(text, (_, value) =>
+        special.has(value) ? special.get(value) : value
+      );
+  });
+  await page.goto('/env/' + eid);
+  await waitForPlotRender(page);
+  await openSmoothing(page, '5');
+
+  // calcdata holds the points Plotly has drawn, a gap has no y there
+  const drawn = await page
+    .locator(plotSelector)
+    .evaluate((graph) =>
+      graph.calcdata
+        .filter(([{ trace }]) => trace.name && trace.showlegend === false)
+        .map((points) => [
+          points[0].trace.name,
+          points.map(({ y }) => (y === undefined ? null : +y.toFixed(6))),
+        ])
+    );
+  const { noisy: smoothed, huge, ...unchanged } = Object.fromEntries(drawn);
+  expect(huge).not.toContain(null);
+  // smoothing a straight line gives the same line back
+  expect(unchanged).toEqual({
+    middle: replace(slope, [5], null),
+    start: replace(slope, [0, 1, 2], null),
+    end: replace(slope, last, null),
+    noX: replace(slope, [5], null),
+    shortX: slope.slice(0, 8),
+    nanX: replace(slope, [5], null),
+    undefX: replace(slope, [5], null),
+    infiniteY: replace(slope, [5], null),
+    tooShort: curve,
+  });
+  expect(smoothed).not.toEqual(noisy);
+  expect(smoothed.indexOf(null)).toBe(5);
+  expect(smoothed.lastIndexOf(null)).toBe(5);
 });
 
 test('closing a 3D pane waits for its redraw and purges only that plot', async ({
@@ -528,3 +661,294 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
     })
     .toBe(true);
 });
+
+test.describe('the view a user picked', () => {
+  let eid;
+  const post = async (request, data, layout) => {
+    const response = await request.post('/events', {
+      data: { eid, win: 'plot', data, layout },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+
+  async function drag(page, locator) {
+    const box = await locator.boundingBox();
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 60, y + 40, { steps: 8 });
+    await page.mouse.up();
+  }
+
+  // send a change and wait until Plotly has drawn it
+  async function redraw(graph, send) {
+    await graph.evaluate((el) => {
+      window.redrawn = new Promise((done) =>
+        el.once('plotly_afterplot', () => done())
+      );
+    });
+    await send();
+    await graph.evaluate(() => window.redrawn);
+  }
+
+  test.beforeEach(() => {
+    eid = 'keep-view-' + Date.now();
+  });
+
+  test('stays when a 3D plot is redrawn', async ({ page, request }) => {
+    // Plotly happens to keep the view of a plain slope, so draw waves
+    const row = [...Array(8).keys()];
+    const surface = (step) => [
+      {
+        type: 'surface',
+        name: `step ${step}`,
+        z: row.map((x) => row.map((y) => Math.sin(x * step + y))),
+      },
+    ];
+    const graph = page.locator(plotSelector);
+    const eye = () =>
+      graph.evaluate((el) => el._fullLayout?.scene?._scene?.getCamera().eye);
+    const step = () => graph.evaluate((el) => el.data?.[0].name);
+
+    await post(request, surface(2), { scene: {} });
+    await page.goto('/env/' + eid);
+    await expect.poll(async () => (await eye())?.x).toBeCloseTo(1.25);
+
+    await drag(page, graph.locator('.gl-container canvas').first());
+    await expect
+      .poll(() => graph.evaluate((el) => el.layout.scene.camera))
+      .toBeTruthy();
+    const rotated = await eye();
+    expect(rotated.x).not.toBeCloseTo(1.25, 1);
+
+    for (const next of [3, 4]) {
+      await redraw(graph, () => post(request, surface(next), { scene: {} }));
+      expect(await step()).toBe(`step ${next}`);
+      const kept = await eye();
+      for (const axis of ['x', 'y', 'z']) {
+        expect(kept[axis]).toBeCloseTo(rotated[axis], 2);
+      }
+    }
+
+    // a camera set by the script is used
+    const camera = { eye: { x: 0, y: 0, z: 2.5 } };
+    await post(request, surface(5), { scene: { camera } });
+    await expect.poll(async () => (await eye()).z).toBeCloseTo(2.5, 2);
+
+    // null asks for the default camera
+    await post(request, surface(6), { scene: { camera: null } });
+    await expect.poll(async () => (await eye()).z).toBeCloseTo(1.25, 2);
+
+    // no scene is left behind when the plot is not 3D anymore
+    const line = [{ type: 'scatter', name: 'line', x: [0, 1], y: [0, 1] }];
+    await post(request, line, {});
+    await expect.poll(step).toBe('line');
+    expect(await graph.evaluate((el) => 'scene' in el.layout)).toBe(false);
+  });
+
+  test('stays when points are added to a 3D plot', async ({
+    page,
+    request,
+  }) => {
+    const trace = (x) => ({
+      type: 'scatter3d',
+      mode: 'markers',
+      name: 'a',
+      x,
+      y: x.map((v) => v * v),
+      z: x.map((v) => Math.sin(v)),
+    });
+    const graph = page.locator(plotSelector);
+    const eye = () =>
+      graph.evaluate((el) => el._fullLayout?.scene?._scene?.getCamera().eye.x);
+    const update = async (x, layout = {}) => {
+      await redraw(graph, async () => {
+        const response = await request.post('/update', {
+          data: { eid, win: 'plot', data: [trace(x)], layout, append: true },
+        });
+        expect(response.ok()).toBeTruthy();
+      });
+      expect(await graph.evaluate((el) => el.data[0].x.at(-1))).toBe(x.at(-1));
+    };
+
+    await post(request, [trace([0, 1, 2, 3])], { scene: {} });
+    await page.goto('/env/' + eid);
+    await expect.poll(eye).toBeCloseTo(1.25);
+
+    const canvas = graph.locator('.gl-container canvas').first();
+    await canvas.hover();
+    let last = await eye();
+    for (const x of [4, 5, 6]) {
+      if (x === 6) {
+        await drag(page, canvas);
+        await page.waitForTimeout(500);
+        last = await eye();
+      }
+      let zoomed;
+      // Plotly ignores a scroll that comes right after a redraw
+      await expect(async () => {
+        await page.mouse.wheel(0, 120);
+        await page.waitForTimeout(500); // the zoom is animated
+        zoomed = await eye();
+        expect(zoomed).toBeGreaterThan(last + 0.1);
+      }).toPass();
+      await update([x]);
+      last = await eye();
+      expect(last).toBeCloseTo(zoomed, 2);
+    }
+
+    // a camera set by the script is used
+    const camera = { eye: { x: 0.5, y: 0, z: 2.5 } };
+    await update([7], { scene: { camera } });
+    await expect.poll(eye).toBeCloseTo(0.5, 2);
+  });
+
+  test('stays on both y axes', async ({ page, request }) => {
+    const lines = (last) => [
+      { type: 'scatter', mode: 'lines', x: [0, 1, 2, 3], y: [1, 3, 2, last] },
+      {
+        type: 'scatter',
+        mode: 'lines',
+        x: [0, 1, 2, 3],
+        y: [10, 80, 40, last * 10],
+        yaxis: 'y2',
+      },
+    ];
+    const layout = { yaxis2: { overlaying: 'y', side: 'right' } };
+    const graph = page.locator(plotSelector);
+    const ranges = () =>
+      graph.evaluate((el) =>
+        ['xaxis', 'yaxis', 'yaxis2'].map((axis) => el._fullLayout[axis].range)
+      );
+
+    await post(request, lines(4), layout);
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    const initial = await ranges();
+    await drag(page, graph.locator('.nsewdrag').first());
+    await expect.poll(ranges).not.toEqual(initial);
+    const zoomed = await ranges();
+    expect(zoomed[2]).not.toEqual(initial[2]);
+
+    // also when the script leaves out the right axis or sends new ranges
+    const range = [0, 200];
+    const newRanges = {
+      xaxis: { range },
+      yaxis: { range },
+      yaxis2: { ...layout.yaxis2, range },
+    };
+    for (const [last, next] of [
+      [9, layout],
+      [8, {}],
+      [7, newRanges],
+    ]) {
+      await redraw(graph, () => post(request, lines(last), next));
+      expect(await graph.evaluate((el) => el.data[0].y[3])).toBe(last);
+      expect(await ranges()).toEqual(zoomed);
+    }
+  });
+});
+
+test('confusion matrix labels stay on their cells when the categories are reordered', async ({
+  page,
+}) => {
+  const eid = 'reordered-' + Date.now();
+  const script = `
+import visdom
+vis = visdom.Visdom(port=8098, env='${eid}', use_incoming_socket=False)
+for win, axis in {
+    'array': {'categoryarray': ['7', '3']},
+    'descending': {'categoryorder': 'category descending'},
+    'total': {'categoryorder': 'total ascending'},
+}.items():
+    vis.confusion_matrix(
+        cm=[[11, 12], [21, 2]], labels=[3, 7], win=win,
+        opts={'layoutopts': {'plotly': {'xaxis': axis, 'yaxis': dict(axis)}}},
+    )
+# Plotly's median sorts the counts as text: of 2, 10 and 4 it takes 2
+median = {'categoryorder': 'median ascending'}
+vis.confusion_matrix(
+    cm=[[2, 3, 0], [10, 3, 0], [4, 3, 0]], labels=[3, 7, 9], win='median',
+    opts={'layoutopts': {'plotly': {'xaxis': median, 'yaxis': dict(median)}}},
+)
+`;
+  const run = spawnSync(getPythonExecutable(), ['-c', script], {
+    encoding: 'utf-8',
+  });
+  expect(run.status, run.stderr).toBe(0);
+
+  await page.goto('/env/' + eid);
+  const graphs = page.locator(plotSelector);
+  await expect(graphs).toHaveCount(4);
+  await expect(graphs.locator('.heatmap-label')).toHaveCount(21);
+  const mismatches = await graphs.evaluateAll((els) =>
+    els.flatMap((el) => {
+      const { xaxis, yaxis } = el._fullLayout;
+      const { x, y, z } = el.data[0];
+      const area = el.querySelector('.nsewdrag').getBoundingClientRect();
+      const category = (axis, at) => axis._categories[Math.round(axis.p2l(at))];
+      return [...el.querySelectorAll('.heatmap-label text')]
+        .filter((label) => {
+          const box = label.getBoundingClientRect();
+          const column = category(xaxis, box.x + box.width / 2 - area.x);
+          const row = category(yaxis, box.y + box.height / 2 - area.y);
+          const cell = z[y.indexOf(row)]?.[x.indexOf(column)];
+          return String(cell) !== label.textContent;
+        })
+        .map((label) => label.textContent);
+    })
+  );
+  expect(mismatches).toEqual([]);
+  const firstColumns = await graphs.evaluateAll((els) =>
+    els.map((el) => el._fullLayout.xaxis._categories[0])
+  );
+  // The windows need not be laid out in the order they were made
+  expect(firstColumns.sort()).toEqual(['7', '7', '7', '9']);
+});
+
+for (const append of [true, false]) {
+  test(`labels first given to a ${
+    append ? 'append' : 'replace'
+  } are drawn`, async ({ page, request }) => {
+    const eid = 'labels-' + append + '-' + Date.now();
+    const win = 'points';
+    const trace = (extra) => ({
+      type: 'scatter',
+      name: '1',
+      mode: 'markers',
+      x: [1, 2],
+      y: [1, 2],
+      marker: { size: 10 },
+      ...extra,
+    });
+    const post = async (route, data) => {
+      const response = await request.post(route, {
+        data: { eid, win, ...data },
+      });
+      expect(response.ok()).toBeTruthy();
+    };
+    await post('/events', { opts: {}, layout: {}, data: [trace()] });
+    await page.goto('/env/' + eid);
+    const graph = page.locator(plotSelector);
+    await expect(graph.locator('.scatterlayer .point')).toHaveCount(2);
+    await expect(graph.locator('.scatterlayer .textpoint')).toHaveCount(0);
+
+    await post('/update', {
+      append,
+      explicit_opts: ['markersize'],
+      data: [
+        trace({
+          mode: 'markers+text',
+          text: ['first', 'second'],
+          marker: { size: 30 },
+        }),
+      ],
+    });
+    await expect(graph.locator('.scatterlayer .textpoint')).toContainText(
+      append ? ['', '', 'first', 'second'] : ['first', 'second']
+    );
+    const sizes = await graph.evaluate((el) => el.data[0].marker.size);
+    expect(sizes).toEqual(append ? [10, 10, 30, 30] : 30);
+  });
+}

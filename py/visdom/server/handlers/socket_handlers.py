@@ -18,6 +18,7 @@ import logging
 import time
 import types
 from collections import deque
+from collections.abc import Mapping
 from enum import Enum
 
 import tornado.ioloop
@@ -93,6 +94,18 @@ def close_reason(message):
     return message.encode("utf-8")[:WS_REASON_BYTES].decode("utf-8", "ignore")
 
 
+def _decode_socket_message(message):
+    try:
+        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError):
+        logging.warning("ignoring malformed socket message")
+        return None
+    if not isinstance(msg, dict):
+        logging.warning("ignoring non-object socket message")
+        return None
+    return msg
+
+
 class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
     def __init__(self, *args, **kwargs):
         self.polling = False
@@ -157,7 +170,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         yields the loop to everyone else while the file is being written.
         """
         logging.info(f"from visdom client: {message}")
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
 
         cmd = msg.get("cmd")
         if self.readonly:
@@ -252,6 +267,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             # save localStorage window metadata
             if "data" in msg and "eid" in msg:
                 msg["eid"] = escape_eid(msg["eid"])
+                if not isinstance(msg["data"], Mapping):
+                    # Saved as the env's ``reload``, which every reader of the
+                    # env assumes is an object.
+                    logging.warning(
+                        f"save: layout for env {msg['eid']!r} is not an object,"
+                        " dropping save"
+                    )
+                    notify(
+                        self,
+                        f"Environment '{msg['eid']}' was not saved: its layout"
+                        " is not an object.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
                 prev_eid = escape_eid(msg["prev_eid"]) if msg.get("prev_eid") else None
                 if prev_eid not in self.state:
                     return
@@ -554,10 +584,16 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 return
 
             def _as_int(v):
-                try:
-                    return int(v)
-                except (TypeError, ValueError):
+                if isinstance(v, bool):
                     return None
+                if isinstance(v, int):
+                    return v
+                if isinstance(v, str):
+                    try:
+                        return int(v)
+                    except ValueError:
+                        return None
+                return None
 
             patch = []
 
@@ -598,7 +634,8 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 ]
 
             elif op == "add_row":
-                new_row = payload.get("values") or [""] * len(headers)
+                raw_values = payload.get("values")
+                new_row = [""] * len(headers) if raw_values is None else raw_values
                 if not isinstance(new_row, list) or len(new_row) != len(headers):
                     logging.warning(
                         "table_edit: add_row values must be a list matching"
@@ -792,7 +829,9 @@ class VisSocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
             self.sources.pop(self.sid, None)
 
     async def on_message(self, message):
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
         cmd = msg.get("cmd")
 
         if cmd == "echo":
