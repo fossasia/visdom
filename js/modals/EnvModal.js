@@ -164,6 +164,17 @@ function EnvModal(props) {
       }
     });
 
+    const mergedTagCount = Object.keys(nextTags).length;
+    if (mergedTagCount > MAX_TAGS_PER_ENV) {
+      setTagSaveStatus('error');
+      setTagSaveError(
+        `Saving with concurrent tag updates would result in ` +
+          `${mergedTagCount} tags (maximum is ${MAX_TAGS_PER_ENV}). ` +
+          `Please remove a tag before saving.`
+      );
+      return;
+    }
+
     const requestID = ++tagSaveRequestRef.current;
     setTagSaveStatus('saving');
     setTagSaveError('');
