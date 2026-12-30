@@ -1610,9 +1610,9 @@ def _normalize_title_strings(layout):
 
 
 def _decode_binary_arrays(obj):
-    """Decode Plotly 6+ binary-encoded arrays back to plain Python lists."""
+    """Decode canonical Plotly array encodings, preserving other mappings."""
     if isinstance(obj, dict):
-        if "dtype" in obj and "bdata" in obj:
+        if {"dtype", "bdata"} <= obj.keys() <= {"dtype", "bdata", "shape"}:
             try:
                 arr = np.frombuffer(
                     base64.b64decode(obj["bdata"]), dtype=np.dtype(obj["dtype"])
@@ -5425,7 +5425,8 @@ class Visdom(object):
         Draw a confusion matrix for classification evaluation.
 
         You can either provide raw label vectors (`y_true`, `y_pred`) or a
-        precomputed confusion matrix (`cm`).
+        precomputed confusion matrix (`cm`). If either label is masked in a
+        NumPy array, the pair is omitted.
 
         The following `opts` are supported:
 
@@ -5464,8 +5465,19 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_pred is None:
                 raise ValueError("both y_true and y_pred are required")
-            y_true = np.asarray(y_true).ravel()
-            y_pred = np.asarray(y_pred).ravel()
+            y_true_raw = _plain_array(y_true).ravel()
+            y_pred_raw = _plain_array(y_pred).ravel()
+            if y_true_raw.shape[0] != y_pred_raw.shape[0]:
+                raise ValueError("y_true and y_pred must have the same length")
+            if np.ma.is_masked(y_true_raw) or np.ma.is_masked(y_pred_raw):
+                valid = ~(
+                    np.ma.getmaskarray(y_true_raw) | np.ma.getmaskarray(y_pred_raw)
+                )
+                y_true = np.asarray(y_true_raw)[valid]
+                y_pred = np.asarray(y_pred_raw)[valid]
+            else:
+                y_true = np.asarray(y_true_raw)
+                y_pred = np.asarray(y_pred_raw)
             if labels is None:
                 if (
                     y_true.dtype.kind in "iu"
@@ -5610,7 +5622,9 @@ class Visdom(object):
         bar. If `X` contains `M` columns, the values corresponding to each row
         are either stacked or grouped (dependending on how `opts.stacked` is
         set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
-        that contains the corresponding x-axis values.
+        that contains the corresponding x-axis values. When a NumPy masked
+        array is passed directly as `X` or `Y`, masked entries are sent as JSON
+        nulls, not as their hidden backing values.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5622,10 +5636,10 @@ class Visdom(object):
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            Y = np.atleast_1d(np.squeeze(_plain_array(Y)))
             assert Y.ndim == 1, "Y should be one-dimensional"
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         # A single x-axis position or label identifies one group of bars.
         single_group = (
             X.ndim == 2
@@ -5716,7 +5730,8 @@ class Visdom(object):
             X = X.compressed()
 
         opts = {} if opts is None else dict(opts)
-        opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))
+        if opts.get("numbins") is None:
+            opts["numbins"] = max(1, min(30, len(X)))
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5890,7 +5905,7 @@ class Visdom(object):
             raise AssertionError("X must not be empty")
 
         opts = {} if opts is None else opts.copy()
-        explicit_bounds = "xmin" in opts or "xmax" in opts
+        explicit_bounds = opts.get("xmin") is not None or opts.get("xmax") is not None
         if stype == "surface" or explicit_bounds:
             # Only visible numbers set the limits; a masked X may have none.
             visible = X
@@ -5898,7 +5913,7 @@ class Visdom(object):
                 visible = X.compressed()
                 visible = visible[visible == visible]  # NaN != NaN
             for key, limit in (("xmin", np.nanmin), ("xmax", np.nanmax)):
-                if key not in opts:
+                if opts.get(key) is None:
                     opts[key] = limit(visible) if visible.size else np.nan
                 opts[key] = float(opts[key])
         opts["colormap"] = opts.get("colormap", "Viridis")
@@ -6450,7 +6465,7 @@ class Visdom(object):
 
         - `source`: source node index of each link (`N` array of ints)
         - `target`: target node index of each link (`N` array of ints)
-        - `value` : magnitude of each link (`N` array of finite, non-negative numbers)
+        - `value` : magnitude of each link (`N` array of finite, non-negative real numbers)
 
         `labels` is an optional list of node names. If omitted, nodes are
         referenced by their index alone.
@@ -6495,6 +6510,13 @@ class Visdom(object):
         assert (
             target == target.astype(int)
         ).all(), "sankey target indices must be integers"
+        if (value.size and np.iscomplexobj(value)) or (
+            value.dtype == object
+            and any(
+                isinstance(weight, (complex, np.complexfloating)) for weight in value
+            )
+        ):
+            raise AssertionError("sankey link values must be real numbers")
         if not (value >= 0).all():
             raise AssertionError("sankey link values must be non-negative")
         if np.any(value == np.inf):
@@ -6849,7 +6871,8 @@ class Visdom(object):
 
         An optional `N`-length vector or scalar (for `N=1`) `Y` supplies
         per-experiment color values (e.g., accuracy or loss) so that the lines
-        are shaded according to a continuous colorscale.
+        are shaded according to a continuous colorscale. Masked scores in
+        NumPy arrays are treated as NaN and rank after measured scores.
 
         The following `opts` are supported:
 
@@ -6878,6 +6901,12 @@ class Visdom(object):
         assert M >= 2, "X must have at least 2 dimensions (columns)"
 
         if Y is not None:
+            if np.ma.is_masked(Y):
+                # Hidden placeholders may not be convertible to float.
+                scores = np.full(Y.shape, np.nan)
+                valid = ~np.ma.getmaskarray(Y)
+                scores[valid] = np.asarray(Y)[valid]
+                Y = scores
             Y = np.atleast_1d(np.squeeze(np.asarray(Y, dtype=float)))
             assert Y.ndim == 1, "Y must be a 1D vector"
             assert (
