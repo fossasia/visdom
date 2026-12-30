@@ -80,11 +80,11 @@ test.describe('HParams Pane', () => {
     request,
   }) => {
     const wideEid = `${eid}-wide`;
-    const wideEnvs = [-1e308, 0.5, 1e308, 0.75, -0.25].map(
-      (_, index) => `${wideEid}-run${index}`
-    );
+    const wideValues = [
+      -8.694736519645389e307, 0.5, 1.4348491582197345e308, 0.75, -0.25,
+    ];
+    const wideEnvs = wideValues.map((_, index) => `${wideEid}-run${index}`);
     additionalEnvs = [wideEid, ...wideEnvs];
-    const wideValues = [-1e308, 0.5, 1e308, 0.75, -0.25];
     const wideIntegerValues = [-1e308, 0, 1e308, 2e307, -2e307];
     for (const [index, env] of wideEnvs.entries()) {
       const response = await request.post('/experiments/log', {
@@ -109,25 +109,48 @@ test.describe('HParams Pane', () => {
         .locator('.hparams-filter-row')
         .filter({ hasText: label });
       const handles = filter.locator('.rc-slider-handle');
+      const integerRange = label === 'wide_integer_range';
+      const min = integerRange ? -1e308 : wideValues[0];
+      const max = integerRange ? 1e308 : wideValues[2];
+      const scale = Math.max(Math.abs(min), Math.abs(max));
       await expect(handles).toHaveCount(2);
-      await expect(handles.first()).toHaveAttribute('aria-valuemin', '-1');
+      await expect(handles.first()).toHaveAttribute(
+        'aria-valuemin',
+        String(min / scale)
+      );
       await expect(handles.first()).toHaveAttribute('aria-valuemax', '1');
-      await expect(handles.first()).toHaveAttribute('aria-valuenow', '-1');
+      await expect(handles.first()).toHaveAttribute(
+        'aria-valuenow',
+        String(min / scale)
+      );
       await expect(handles.first()).toHaveAttribute(
         'aria-valuetext',
-        '-1e+308'
+        String(min)
       );
-      await expect(handles.last()).toHaveAttribute('aria-valuetext', '1e+308');
+      await expect(handles.last()).toHaveAttribute(
+        'aria-valuetext',
+        String(max)
+      );
 
-      await handles.first().focus();
-      await page.keyboard.press('ArrowRight');
-      await expect(handles.first()).toHaveAttribute('aria-valuenow', '-0.98');
-      await expect(
-        filter.locator('.hparams-filter-bounds span').first()
-      ).toHaveText('-9.8e+307');
-      await expect(
-        filter.locator('.hparams-filter-bounds span').last()
-      ).toHaveText('1e+308');
+      if (integerRange) {
+        await handles.first().focus();
+        await page.keyboard.press('ArrowRight');
+        await expect(handles.first()).toHaveAttribute('aria-valuenow', '-0.98');
+        await expect(
+          filter.locator('.hparams-filter-bounds span').first()
+        ).toHaveText('-9.8e+307');
+        await expect(
+          filter.locator('.hparams-filter-bounds span').last()
+        ).toHaveText('1e+308');
+      } else {
+        await handles.last().focus();
+        await page.keyboard.press('ArrowLeft');
+        await expect(handles.last()).toHaveAttribute('aria-valuenow', '0.98');
+        await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(1);
+        await expect(
+          filter.locator('.hparams-filter-bounds span').first()
+        ).toHaveText(String(min));
+      }
     }
   });
 });
