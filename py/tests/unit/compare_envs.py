@@ -855,6 +855,50 @@ def test_text_panes_whose_ids_would_clash_are_all_shown(fake_socket, store):
     assert len({win["id"] for win in _windows(fake_socket)}) == 3
 
 
+@pytest.mark.parametrize("show_all", [False, True])
+def test_a_text_pane_does_not_take_the_id_of_a_merged_plot(
+    fake_socket, store, show_all
+):
+    """The page keeps one pane per id, so the text would replace the plot."""
+    state = {
+        "a": _env(_plot_pane("a_env_w1", "loss"), _text_pane("w1", "config")),
+        "b": _env(_plot_pane("w2", "loss"), _text_pane("w1", "config")),
+    }
+    compare_envs(state, ["a", "b"], fake_socket, store, show_all=show_all)
+    ids = [win["id"] for win in _windows(fake_socket)]
+    assert len(ids) == (6 if show_all else 4)
+    assert len(set(ids)) == len(ids)
+
+
+@pytest.mark.parametrize("title", [5, 1.5, True])
+def test_text_panes_can_share_a_title_that_is_not_a_string(fake_socket, store, title):
+    state = {"a": _env(_text_pane("w1", title)), "b": _env(_text_pane("w1", title))}
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert [shown for shown, _ in _texts(fake_socket)] == [
+        "[a] {}".format(title),
+        "[b] {}".format(title),
+    ]
+
+
+@pytest.mark.parametrize("title", [["x"], {"text": "x"}], ids=["list", "dict"])
+@pytest.mark.parametrize("pane", [_text_pane, _plot_pane], ids=["text", "plot"])
+@pytest.mark.parametrize("eids", [["a", "b"], ["b", "a"]], ids=["first", "last"])
+def test_a_list_or_dict_title_does_not_stop_the_comparison(
+    fake_socket, store, eids, pane, title
+):
+    """Only the pane with that title is left out; the others still match."""
+    state = {
+        "a": _env(pane("w1", title), _text_pane("w2", "config")),
+        "b": _env(_text_pane("w1", "config")),
+    }
+    compare_envs(state, eids, fake_socket, store)
+    assert sorted(_titles(fake_socket)) == [
+        "[a] config",
+        "[b] config",
+        "compare_legend",
+    ]
+
+
 def test_show_all_does_not_repeat_the_matching_text(fake_socket, store):
     """``show_all`` shows these panes already, with the same ids."""
     state = {"a": _env(_text_pane("w1", "x")), "b": _env(_text_pane("w1", "x"))}
@@ -907,6 +951,13 @@ def test_show_all_labels_an_untitled_pane_with_the_env_alone(fake_socket, store,
     state = {"a": _env(pane)}
     compare_envs(state, ["a"], fake_socket, store, show_all=True)
     assert "[a]" in _titles(fake_socket)
+
+
+@pytest.mark.parametrize("title", [5, ["x"], {"text": "x"}], ids=str)
+def test_show_all_shows_a_title_that_is_not_a_string(fake_socket, store, title):
+    state = {"a": _env(_plot_pane("w1", title))}
+    compare_envs(state, ["a"], fake_socket, store, show_all=True)
+    assert "[a] {}".format(title) in _titles(fake_socket)
 
 
 def test_show_all_relabels_the_nested_plot_layout_too(fake_socket, store):
