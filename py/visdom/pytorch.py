@@ -8,6 +8,8 @@
 import datetime
 import warnings
 
+from visdom.tracking.core import RunAlreadyFinishedError
+from visdom.tracking.graphs import _send_accepted
 from visdom.utils import rank_utils
 
 
@@ -40,6 +42,14 @@ class VisdomLogger:
     SLURM starts independent runs with srun -n N, since each task gets
     its own SLURM_PROCID.
 
+    Pass a visdom.tracking.RunTracker as run to also record every plotted
+    point on that run, as a "metric" event with its name, value, x, xlabel
+    and window. Only points the server accepted are recorded, and only on
+    the main process. Open the run outside the logger, so the values
+    flushed on exit are recorded before the run finishes. To also keep the
+    plots replayable, pass run.track(viz) as viz: that records the plot
+    calls, which are separate events, so nothing is recorded twice.
+
     Usage::
 
         from visdom.pytorch import VisdomLogger
@@ -57,9 +67,17 @@ class VisdomLogger:
         with VisdomLogger(viz, env="run_1", params={"lr": 0.01}) as tracker:
             for epoch in range(num_epochs):
                 tracker.log("Train Loss", train_loss)
+
+        # with every plotted point also recorded on a RunTracker
+        with RunTracker("exp1", params={"lr": 0.01}) as run:
+            with VisdomLogger(viz, env="run_1", run=run) as tracker:
+                for epoch in range(num_epochs):
+                    tracker.log("Train Loss", train_loss)
     """
 
-    def __init__(self, viz, env=None, log_every=1, params=None, is_main_process=None):
+    def __init__(
+        self, viz, env=None, log_every=1, params=None, is_main_process=None, run=None
+    ):
         self.viz = viz
         if is_main_process is not None and not isinstance(is_main_process, bool):
             raise TypeError(
@@ -76,6 +94,11 @@ class VisdomLogger:
             raise ValueError("log_every must be >= 1, got {}".format(log_every))
         self._params = params
         self._tracking = params is not None
+        if run is not None and not callable(getattr(run, "log_event", None)):
+            raise TypeError(
+                "run must be a visdom.tracking.RunTracker, got {!r}".format(run)
+            )
+        self._run = run
         self._wins = {}
         self._step = {}
         self._counter = {}
@@ -141,8 +164,11 @@ class VisdomLogger:
         return False
 
     def _plot(self, name, x_val, value, xlabel):
+        """Plot one point and record it. Returns whether it was plotted."""
         win = None
         try:
+            # Reset first, so a refusal is never read from an earlier request.
+            self.viz._last_response_status = None
             if name not in self._wins:
                 win = self.viz.line(
                     X=[x_val],
@@ -150,8 +176,6 @@ class VisdomLogger:
                     env=self.env,
                     opts={"title": name, "xlabel": xlabel, "ylabel": name},
                 )
-                if win:
-                    self._wins[name] = win
             else:
                 win = self.viz.line(
                     X=[x_val],
@@ -160,12 +184,33 @@ class VisdomLogger:
                     env=self.env,
                     update="append",
                 )
+            if not _send_accepted(self.viz, win):
+                # A refused write returns the server's error body: keep it out
+                # of _wins and keep the point pending.
+                return False
+            self._wins.setdefault(name, win)
+            if self._run is not None:
+                self._record_on_run(name, x_val, value, xlabel, win)
             if self._tracking:
                 reply = self.viz.log_metrics({name: value}, step=x_val, env=self.env)
                 self._check_experiment_reply(reply, "log metric {!r}".format(name))
         except Exception as e:
             warnings.warn("VisdomLogger failed to log {!r}: {}".format(name, e))
         return bool(win)
+
+    def _record_on_run(self, name, x_val, value, xlabel, win):
+        """Record a plotted point on the run, never failing the plot itself."""
+        try:
+            self._run.log_event(
+                "metric", name=name, value=value, x=x_val, xlabel=xlabel, win=win
+            )
+        except RunAlreadyFinishedError:
+            pass
+        except Exception as e:
+            warnings.warn(
+                "VisdomLogger failed to record {!r} on the run: {}".format(name, e),
+                RuntimeWarning,
+            )
 
     def log(self, name, value, x=None, xlabel="epoch"):
         """Log a scalar value under the given metric name.
