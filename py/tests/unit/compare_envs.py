@@ -808,6 +808,42 @@ def test_matching_text_panes_sit_together_in_the_selected_order(fake_socket, sto
     ]
 
 
+@pytest.mark.parametrize("show_all", [False, True])
+def test_text_titles_at_the_same_position_do_not_mix(fake_socket, store, show_all):
+    """Each env counts its positions from 0, so two titles can share one."""
+    state = {
+        "a": _env(_text_pane("w1", "config", i=0)),
+        "b": _env(
+            _text_pane("w1", "notes", i=0),
+            _plot_pane("w2", "loss", i=0),
+            _text_pane("w3", "config", i=1),
+        ),
+        "c": _env(_text_pane("w1", "notes", i=0)),
+    }
+    compare_envs(state, ["a", "b", "c"], fake_socket, store, show_all=show_all)
+    assert [title for title, _ in _texts(fake_socket)] == [
+        "[a] config",
+        "[b] config",
+        "[b] notes",
+        "[c] notes",
+    ]
+    # show_all adds the plot, which must not split the text panes either
+    types = [win["type"] for win in _windows(fake_socket)]
+    assert types == (["plot"] if show_all else []) + ["text"] * 5
+
+
+@pytest.mark.parametrize(
+    "pane, titles",
+    [(_text_pane, ["[a] x", "[b] x"]), (_plot_pane, ["x"])],
+    ids=["text", "plot"],
+)
+def test_panes_whose_first_position_is_null_go_last(fake_socket, store, pane, titles):
+    """A null cannot be compared with a number, so it must not reach the sort."""
+    state = {"a": _env(pane("w1", "x", i=None)), "b": _env(pane("w1", "x", i=2))}
+    compare_envs(state, ["a", "b"], fake_socket, store)
+    assert _titles(fake_socket) == ["compare_legend"] + titles
+
+
 def test_text_panes_whose_ids_would_clash_are_all_shown(fake_socket, store):
     """Env ``a`` + pane ``b_env_c`` and env ``a_env_b`` + pane ``c`` look alike."""
     state = {

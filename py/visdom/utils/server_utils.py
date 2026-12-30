@@ -1472,7 +1472,8 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     # Text cannot be merged like traces, so when envs share a text title, each
     # env's own pane is shown. ``show_all`` shows every pane this way.
     text_titles = _shared_text_titles(envs)
-    text_positions = {}
+    title_order = {}
+    text_order = {}
     if show_all or text_titles:
         for eid, env in envs.items():
             eid_num = eidNums[eid]
@@ -1486,9 +1487,12 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     new_wid += "_"  # another env and pane can give the same id
                 win_copy = copy_json_data(win)
                 win_copy["id"] = new_wid
-                if is_shared_text and "i" in win_copy:
-                    # Reuse the first env's position to keep the panes together.
-                    win_copy["i"] = text_positions.setdefault(win_title, win_copy["i"])
+                if is_shared_text:
+                    # Panes of one title share the position of the first one, and
+                    # a number of their own that separates equal positions.
+                    text_order[new_wid] = title_order.setdefault(
+                        win_title, (win.get("i"), len(title_order) + 1)
+                    )
                 # React escapes the pane title itself; Plotly reads its own as HTML.
                 label = win_copy["title"] = "[{}]".format(eid_num)
                 if win_title:
@@ -1542,9 +1546,13 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             json.dumps({"command": "reload", "data": res["reload"]}, cls=NanSafeEncoder)
         )
 
-    jsons = list(res.get("jsons", {}).values())
-    windows = sorted(jsons, key=lambda k: ("i" not in k, k.get("i", None)))
-    for v in windows:
+    def order(item):
+        wid, win = item
+        position, group = text_order.get(wid, (win.get("i"), 0))
+        # None cannot be compared with a number, so those panes go last.
+        return position is None, position or 0, group
+
+    for _, v in sorted(res["jsons"].items(), key=order):
         socket.write_message(json.dumps(v, cls=NanSafeEncoder))
 
     socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
