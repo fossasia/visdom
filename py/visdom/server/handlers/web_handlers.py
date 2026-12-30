@@ -164,6 +164,25 @@ def _validate_win(win, allow_empty=False):
         raise tornado.web.HTTPError(400, reason="invalid required field: win")
 
 
+_CANONICAL_INT_STR = re.compile(r"0|-?[1-9][0-9]*")
+
+
+def _canonical_win_key(win):
+    """Return canonical string key for a new numeric or string window ID."""
+    if isinstance(win, float) and win.is_integer():
+        return str(int(win))
+    return str(win)
+
+
+def _existing_canonical_int_key(env_jsons, win):
+    """If win is a canonical int string matching a legacy int key, return that key."""
+    if isinstance(win, str) and _CANONICAL_INT_STR.fullmatch(win) and len(win) <= 4300:
+        int_val = int(win)
+        if int_val in env_jsons:
+            return int_val
+    return None
+
+
 def _resolve_win_key(env_jsons, win, allow_empty=False):
     """Return the key in env_jsons matching win, or win itself.
 
@@ -208,9 +227,11 @@ class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        req = _decode_json_body(self.request.body)
+        _check_id_float_precision(self.request.body, req)
+        if req.get("win") is not None:
+            _validate_win(req["win"])
+            req = dict(req, win=_canonical_win_key(req["win"]))
 
         if req.get("func") is not None:
             raise Exception(
@@ -1156,16 +1177,20 @@ class UpdateHandler(BaseHandler):
         if eid not in handler.state:
             handler.state[eid] = {"jsons": {}, "reload": {}}
 
-        win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
-        if win_key in handler.state[eid]["jsons"]:
+        env_jsons = handler.state[eid]["jsons"]
+        win_key = _resolve_win_key(env_jsons, win)
+        if win_key not in env_jsons and args.get("append"):
+            legacy_key = _existing_canonical_int_key(env_jsons, win_key)
+            if legacy_key is not None:
+                win_key = legacy_key
+        if win_key in env_jsons:
             args["win"] = win_key
         else:
             # Append to a window that doesn't exist attempts to create
             # that window
             append = args.get("append")
             if append:
-                if isinstance(win, float) and win.is_integer():
-                    args = dict(args, win=int(win))
+                args = dict(args, win=_canonical_win_key(win))
                 p = window(create_args_for_append(args))
                 register_window(handler, p, eid)
             else:
@@ -1235,7 +1260,7 @@ class UpdateHandler(BaseHandler):
                     handler, args, eid, p, diff_packet
                 )
                 handler.mark_dirty(eid)
-            handler.write_text(p["id"])
+            handler.write_text(_canonical_win_key(p["id"]))
             return
 
         try:
@@ -1275,7 +1300,7 @@ class UpdateHandler(BaseHandler):
                     msg = pane_msg
             broadcast(handler, msg, eid)
             handler.mark_dirty(eid)
-        handler.write_text(p["id"])
+        handler.write_text(_canonical_win_key(p["id"]))
 
     @check_auth
     @check_readonly
@@ -1781,12 +1806,16 @@ class DataHandler(BaseHandler):
             if win is None:
                 handler.state[eid]["jsons"] = data
             else:
-                win_key = _resolve_win_key(handler.state[eid]["jsons"], win)
-                if win_key not in handler.state[eid]["jsons"] and isinstance(
-                    win_key, float
-                ):
-                    win_key = int(win_key) if win_key.is_integer() else str(win_key)
-                handler.state[eid]["jsons"][win_key] = data
+                env_jsons = handler.state[eid]["jsons"]
+                win_key = _resolve_win_key(env_jsons, win)
+                if win_key not in env_jsons:
+                    legacy_key = _existing_canonical_int_key(env_jsons, win_key)
+                    win_key = (
+                        legacy_key
+                        if legacy_key is not None
+                        else _canonical_win_key(win_key)
+                    )
+                env_jsons[win_key] = data
 
             handler.mark_dirty(eid)
             broadcast_envs(handler)

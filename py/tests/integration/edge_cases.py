@@ -1037,7 +1037,7 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             '{"eid": true, "win": "w"}',
             '{"eid": [], "win": "w"}',
         ):
-            for path in ("/win_exists", "/win_data", "/close", "/update"):
+            for path in ("/win_exists", "/win_data", "/close", "/update", "/events"):
                 resp = self.fetch(
                     path,
                     method="POST",
@@ -1093,7 +1093,7 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             '{"eid": ' + int_5000 + ', "win": "w"}',
         ]
         for body in bad_win_bodies:
-            for path in ("/win_exists", "/win_data", "/close", "/update"):
+            for path in ("/win_exists", "/win_data", "/close", "/update", "/events"):
                 resp = self.fetch(
                     path,
                     method="POST",
@@ -1154,7 +1154,8 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         )
         self.assertEqual(self.panes("5"), {})
 
-        # New writes/creates normalize float keys so lookups round-trip cleanly
+        # New writes/creates normalize numeric keys to canonical strings so
+        # 77.0 / 77 / "77" never create colliding keys on save/reload.
         resp_wd_int = self.post_json(
             "/win_data",
             {
@@ -1164,11 +1165,24 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             },
         )
         self.assertEqual(resp_wd_int.code, 200)
-        self.assertIn(77, self.panes("main"))
+        self.assertIn("77", self.panes("main"))
+        self.assertNotIn(77, self.panes("main"))
         self.assertEqual(
             self.post_json("/win_exists", {"eid": "main", "win": 77.0}).body.decode(),
             "true",
         )
+        resp_wd_str = self.post_json(
+            "/win_data",
+            {
+                "eid": "main",
+                "win": "77",
+                "data": json.dumps({"id": "77", "type": "text", "content": "str-77"}),
+            },
+        )
+        self.assertEqual(resp_wd_str.code, 200)
+        self.assertIn("77", self.panes("main"))
+        self.assertNotIn(77, self.panes("main"))
+        self.assertEqual(self.panes("main")["77"]["content"], "str-77")
         resp_wd_frac = self.post_json(
             "/win_data",
             {
@@ -1199,6 +1213,200 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             self.post_json("/win_exists", {"eid": "main", "win": 88.0}).body.decode(),
             "true",
         )
+
+    def test_win_data_canonical_keys_save_reload_and_numeric_id_update(self):
+        """/win_data 77.0 then '77' shares one key across save/reload; numeric id updates return 200."""
+        eid = "canonical_roundtrip"
+        resp_float = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": 77.0,
+                "data": json.dumps(
+                    {"id": 77.0, "type": "text", "content": "from-float"}
+                ),
+            },
+        )
+        self.assertEqual(resp_float.code, 200)
+        self.assertEqual(list(self.panes(eid).keys()), ["77"])
+        self.assertEqual(self.panes(eid)["77"]["content"], "from-float")
+
+        # Appending to a pane whose stored id is float 77.0 returns 200 with "77".
+        resp_upd = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": 77.0,
+                "append": True,
+                "data": [{"type": "text", "content": " +tail"}],
+            },
+        )
+        self.assertEqual(resp_upd.code, 200)
+        self.assertEqual(resp_upd.body.decode(), "77")
+
+        # Writing to "77" updates the same canonical key instead of colliding.
+        resp_str = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": "77",
+                "data": json.dumps({"id": "77", "type": "text", "content": "from-str"}),
+            },
+        )
+        self.assertEqual(resp_str.code, 200)
+        self.assertEqual(list(self.panes(eid).keys()), ["77"])
+
+        # New int key 88 also uses canonical string key "88".
+        resp_new_int = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": 88,
+                "data": json.dumps({"id": 88, "type": "text", "content": "from-int"}),
+            },
+        )
+        self.assertEqual(resp_new_int.code, 200)
+        self.assertIn("88", self.panes(eid))
+        self.assertNotIn(88, self.panes(eid))
+
+        # Save to disk and verify raw JSON has zero duplicate keys and survives reload.
+        self._app.storage.save_env(eid, self._app.state[eid])
+        env_file = os.path.join(self.env_path, f"{eid}.json")
+        with open(env_file, "r", encoding="utf-8") as fn:
+            raw_json = fn.read()
+
+        def _check_unique_keys(pairs):
+            keys = [k for k, _ in pairs]
+            self.assertEqual(len(keys), len(set(keys)), f"duplicate keys: {keys}")
+            return dict(pairs)
+
+        json.loads(raw_json, object_pairs_hook=_check_unique_keys)
+        reloaded = self._app.storage.load_env(eid)
+        self.assertEqual(set(reloaded["jsons"].keys()), {"77", "88"})
+        self.assertEqual(reloaded["jsons"]["77"]["content"], "from-str")
+        self.assertEqual(reloaded["jsons"]["88"]["content"], "from-int")
+
+        # Pre-existing integer key with numeric id still resolves via int and "99",
+        # never creating a colliding "99" key on /win_data or 500 on /update.
+        self._app.state[eid]["jsons"][99] = {
+            "id": 99,
+            "type": "text",
+            "content": "legacy",
+            "version": 1,
+        }
+        resp_legacy = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": 99,
+                "append": True,
+                "data": [{"type": "text", "content": " +ok"}],
+            },
+        )
+        self.assertEqual(resp_legacy.code, 200)
+        self.assertEqual(resp_legacy.body.decode(), "99")
+        self.assertIn(99, self.panes(eid))
+        self.assertIn("+ok", self.panes(eid)[99]["content"])
+
+        resp_legacy_str = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": "99",
+                "data": json.dumps(
+                    {"id": 99, "type": "text", "content": "updated-via-str"}
+                ),
+            },
+        )
+        self.assertEqual(resp_legacy_str.code, 200)
+        self.assertIn(99, self.panes(eid))
+        self.assertNotIn("99", self.panes(eid))
+        self.assertEqual(self.panes(eid)[99]["content"], "updated-via-str")
+
+        # Embeddings branch with numeric p["id"] also returns 200 with canonical str id.
+        self._app.state[eid]["jsons"]["55"] = {
+            "id": 55,
+            "type": "embeddings",
+            "content": {"data": [], "has_previous": False},
+            "version": 1,
+        }
+        resp_emb = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": 55,
+                "data": {"update_type": "noop_unknown"},
+            },
+        )
+        self.assertEqual(resp_emb.code, 200)
+        self.assertEqual(resp_emb.body.decode(), "55")
+
+        # POST /events canonicalizes float win 77.0 -> "77" and -0.0 -> "0".
+        events_eid = "events_canonical"
+        resp_ev_float = self.post_json(
+            "/events",
+            {
+                "eid": events_eid,
+                "win": 77.0,
+                "data": [{"type": "text", "content": "ev-float"}],
+            },
+        )
+        self.assertEqual(resp_ev_float.code, 200)
+        self.assertEqual(resp_ev_float.body.decode(), "77")
+        self.assertIn("77", self.panes(events_eid))
+        self.assertNotIn("77.0", self.panes(events_eid))
+        self.assertEqual(
+            self.post_json(
+                "/win_exists", {"eid": events_eid, "win": 77.0}
+            ).body.decode(),
+            "true",
+        )
+
+        resp_ev_negzero = self.post_json(
+            "/events",
+            {
+                "eid": events_eid,
+                "win": -0.0,
+                "data": [{"type": "text", "content": "ev-zero"}],
+            },
+        )
+        self.assertEqual(resp_ev_negzero.code, 200)
+        self.assertEqual(resp_ev_negzero.body.decode(), "0")
+        self.assertIn("0", self.panes(events_eid))
+        self.assertNotIn("-0.0", self.panes(events_eid))
+
+    def test_events_precision_guard_leaves_neighbor_envs_unchanged(self):
+        """/events rejects imprecise or invalid eid/win without mutating any env."""
+        env_lo = "9007199254740992"
+        env_hi = "9007199254740993"
+        self.create_text_window(eid=env_lo, content="keep-lo", win="w1")
+        self.create_text_window(eid=env_hi, content="keep-hi", win="w1")
+        before_envs = set(self.get_envs())
+        before_lo = json.dumps(self.panes(env_lo), sort_keys=True)
+        before_hi = json.dumps(self.panes(env_hi), sort_keys=True)
+
+        for body in (
+            '{"eid": 9007199254740993.0, "win": "w2", "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": "9007199254740992", "win": 9007199254740993.0, "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": 123.000000000000001, "win": "w2", "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": 1e309, "win": "w2", "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": "9007199254740992", "win": NaN, "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": "9007199254740992", "win": Infinity, "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": "9007199254740992", "win": -Infinity, "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": "9007199254740992", "win": true, "data": [{"type": "text", "content": "bad"}]}',
+            '{"eid": "9007199254740992", "win": "   ", "data": [{"type": "text", "content": "bad"}]}',
+        ):
+            resp = self.fetch(
+                "/events",
+                method="POST",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(resp.code, 400, body)
+
+        self.assertEqual(set(self.get_envs()), before_envs)
+        self.assertEqual(json.dumps(self.panes(env_lo), sort_keys=True), before_lo)
+        self.assertEqual(json.dumps(self.panes(env_hi), sort_keys=True), before_hi)
 
 
 class TestUpdatePayloadConstants(VisdomHTTPTestCase):
