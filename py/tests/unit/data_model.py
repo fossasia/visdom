@@ -425,6 +425,13 @@ def test_failed_save_restores_views_it_could_not_read(store, env_path, monkeypat
     with open(layout_path, "rb") as fn:
         assert fn.read() == original
     assert not os.path.exists(layout_path + ".unreadable")
+    monkeypatch.undo()
+    monkeypatch.setattr(json_store_module, "open", real_open, raising=False)
+    store.save_layouts('{"main": {"view B": {}}}')
+    with open(layout_path + ".unreadable", "rb") as fn:
+        assert fn.read() == original
+    with open(layout_path) as fn:
+        assert fn.read() == '{"main": {"view B": {}}}'
 
 
 def test_load_layouts_missing_is_silent(store, caplog):

@@ -672,10 +672,10 @@ class JSONStore(DataStore):
         if self.env_path is None:
             return
         layout_path = self._layout_path()
+        unreadable = self._layouts_unreadable is not None
         aside = None
-        if self._layouts_unreadable is not None:
+        if unreadable:
             aside = self._stash_unreadable_layouts(layout_path)
-            self._layouts_unreadable = None
         ensure_dir_exists(os.path.dirname(layout_path))
         escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
         try:
@@ -684,6 +684,8 @@ class JSONStore(DataStore):
             if aside is not None:
                 os.replace(aside, layout_path)
             raise
+        if unreadable:
+            self._layouts_unreadable = None
 
     @staticmethod
     def _reserve_aside_path(layout_path, suffix):
