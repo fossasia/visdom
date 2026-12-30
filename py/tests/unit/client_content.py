@@ -34,8 +34,6 @@ Two behaviours pinned here are current, not desired:
 
 import json
 import math
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
@@ -1209,265 +1207,83 @@ def test_embeddings_registers_events_by_default_and_needs_a_socket(offline_clien
     """Pinned: the default opt makes the offline case the failing one."""
     with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
         offline_client, "_send", return_value="w"
-    ):
+    ) as send:
         with pytest.raises(AssertionError):
             offline_client.embeddings(FEATURES, LABELS)
+    assert "data" in send.call_args.args[0]["data"][0]["content"]
 
 
-@pytest.mark.parametrize(
-    "first_env,refresh_env",
-    [("train", "train"), (None, "train"), ("train", None), (None, None)],
-)
-def test_refresh_embeddings_dispatches_only_the_latest_preview(
-    offline_client, first_env, refresh_env
-):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_refresh_embedding_replaces_only_its_builtin_callback(offline_client, enabled):
     offline_client.use_socket = True
-    offline_client.env = "train"
-    previous = Mock(return_value="old preview")
-    latest = Mock(return_value="new preview")
-    user_handler = Mock()
-    event = {
-        "target": "features",
-        "eid": "train",
-        "event_type": "EntitySelected",
-        "entityId": 1,
-        "idx": 1,
-    }
+    old, latest, user = Mock(), Mock(return_value="new preview"), Mock()
+    options = dict(win="features", data_type="html")
+    event = dict(
+        target="features",
+        eid=offline_client.env,
+        event_type="EntitySelected",
+        idx=1,
+        entityId=1,
+    )
     with patch("visdom.do_tsne", return_value=TSNE_XY), replies(
         offline_client, "features"
     ) as send:
-        plot = dict(win="features", data_type="html")
+        offline_client.embeddings(FEATURES, LABELS, data_getter=old, **options)
+        offline_client.register_event_handler(user, "features")
         offline_client.embeddings(
-            FEATURES, LABELS, data_getter=previous, env=first_env, **plot
-        )
-        offline_client.register_event_handler(user_handler, "features", env="train")
-        wildcard_handler = Mock()
-        offline_client.register_event_handler(wildcard_handler, "features")
-        offline_client.embeddings(
-            FEATURES, LABELS, data_getter=latest, env=refresh_env, **plot
+            FEATURES,
+            LABELS,
+            env=offline_client.env,
+            data_getter=latest,
+            opts={"register_embedding_events": enabled},
+            **options,
         )
         send.reset_mock()
         offline_client._handle_incoming_message(json.dumps(event))
-
-    previous.assert_not_called()
-    latest.assert_called_once_with(1)
-    user_handler.assert_called_once_with(event)
-    wildcard_handler.assert_called_once_with(event)
-    send.assert_called_once()
-    assert send.call_args.args[0]["data"]["selected"]["html"] == "new preview"
-
-
-def test_disable_embedding_events_preserves_other_callbacks(offline_client):
-    offline_client.use_socket = True
-    offline_client.env = "train"
-    train_preview, validation_preview, user_handler = (
-        Mock(),
-        Mock(return_value="val"),
-        Mock(),
-    )
-    event = dict(target="features", event_type="EntitySelected", idx=0, entityId=0)
-    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(
-        offline_client, "features"
-    ):
-        plot = dict(win="features", data_type="html")
-        offline_client.embeddings(FEATURES, LABELS, data_getter=train_preview, **plot)
-        offline_client.register_event_handler(user_handler, "features")
-        offline_client.embeddings(
-            FEATURES, LABELS, env="validation", data_getter=validation_preview, **plot
-        )
-        offline_client.embeddings(
-            FEATURES,
-            LABELS,
-            env="train",
-            opts={"register_embedding_events": False},
-            **plot,
-        )
-        for eid in ("train", "validation"):
-            offline_client._handle_incoming_message(json.dumps(dict(event, eid=eid)))
-
-    train_preview.assert_not_called()
-    validation_preview.assert_called_once_with(0)
-    assert [call.args[0]["eid"] for call in user_handler.call_args_list] == [
-        "train",
-        "validation",
-    ]
+        user.assert_called_once_with(event)
+        old.assert_not_called()
+        if enabled:
+            latest.assert_called_once_with(1)
+            send.assert_called_once()
+            assert send.call_args.args[0]["data"]["selected"]["html"] == "new preview"
+        else:
+            latest.assert_not_called()
+            send.assert_not_called()
+            assert "features" not in offline_client.win_data
 
 
-@pytest.mark.parametrize(
-    "default,alias,eid",
-    [("exp_one", " exp/one ", "exp_one"), ("train ", "train ", "train")],
-)
-def test_embedding_refresh_and_disable_with_equivalent_envs(
-    offline_client, default, alias, eid
-):
-    offline_client.use_socket = True
-    offline_client.env = default
-    first, latest = Mock(), Mock(return_value="latest")
-    hover = dict(target="w", eid=eid, event_type="EntitySelected", idx=0, entityId=0)
-    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(offline_client, "w"):
-        options = dict(win="w", data_type="html")
-        offline_client.embeddings(FEATURES, LABELS, data_getter=first, **options)
-        offline_client.embeddings(
-            FEATURES, LABELS, env=alias, data_getter=latest, **options
-        )
-        offline_client._handle_incoming_message(json.dumps(hover))
-        first.assert_not_called()
-        latest.assert_called_once_with(0)
-        offline_client.embeddings(
-            FEATURES,
-            LABELS,
-            env=eid,
-            opts={"register_embedding_events": False},
-            **options,
-        )
-        offline_client._handle_incoming_message(json.dumps(hover))
-        latest.assert_called_once_with(0)
-        assert "w" not in offline_client.win_data
-
-
-def test_clearing_embedding_by_alias_preserves_user_callback_at_canonical_key(
+def test_embedding_handles_hover_before_publish_returns_and_cleans_up_on_failure(
     offline_client,
 ):
     offline_client.use_socket = True
-    preview, user = Mock(return_value="preview"), Mock()
+    getter = Mock(return_value="preview")
     event = dict(
-        target="w", eid="exp_one", event_type="EntitySelected", idx=0, entityId=0
+        target="w",
+        eid=offline_client.env,
+        event_type="EntitySelected",
+        idx=0,
+        entityId=0,
     )
-    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(offline_client, "w"):
-        offline_client.embeddings(
-            FEATURES,
-            LABELS,
-            win="w",
-            env="exp/one",
-            data_getter=preview,
-            data_type="html",
-        )
-        offline_client.register_event_handler(user, "w", env="exp_one")
-        offline_client.clear_event_handlers("w", env="exp/one")
-        offline_client._handle_incoming_message(json.dumps(event))
-    preview.assert_not_called()
-    user.assert_called_once_with(event)
-
-
-def test_changing_default_env_preserves_original_embedding_owner(offline_client):
-    offline_client.use_socket = True
-    offline_client.env = "original"
-    preview = Mock(return_value="original")
-    hover = dict(
-        target="w", eid="original", event_type="EntitySelected", idx=0, entityId=0
-    )
-    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(
-        offline_client, "w"
-    ) as send:
-        offline_client.embeddings(
-            FEATURES, LABELS, win="w", data_getter=preview, data_type="html"
-        )
-        offline_client.env = "new"
-        disabled = {"register_embedding_events": False}
-        offline_client.embeddings(FEATURES, LABELS, win="w", opts=disabled)
-        assert offline_client.win_data["w"]["data"] is preview
-        offline_client._handle_incoming_message(json.dumps(hover))
-        assert send.call_args.args[0]["eid"] == "original"
-        offline_client.embeddings(
-            FEATURES, LABELS, win="w", env="original", opts=disabled
-        )
-        assert "w" not in offline_client.win_data
-        offline_client._handle_incoming_message(json.dumps(hover))
-        preview.assert_called_once_with(0)
-
-
-def test_concurrent_embedding_refresh_keeps_last_published_preview(offline_client):
-    offline_client.use_socket = True
-    first_published = threading.Event()
-    second_computed = threading.Event()
-    second_installed = threading.Event()
-    published = []
 
     def send(message, endpoint):
         if endpoint == "events" and "data" in message["data"][0]["content"]:
-            label = message["data"][0]["content"]["data"][0]["label"]
-            published.append(label)
-            if label == "first":
-                first_published.set()
-                assert second_computed.wait(5)
-                second_installed.wait(0.25)
+            offline_client._handle_incoming_message(json.dumps(event))
+            getter.assert_called_once_with(0)
+            raise ConnectionError("publication response failed")
         return "w"
 
-    def plot(label):
-        offline_client.embeddings(
-            FEATURES,
-            [label] * len(FEATURES),
-            win="w",
-            data_getter=lambda idx: label,
-            data_type="html",
-        )
-        if label == "second":
-            second_installed.set()
-
-    def compute(features):
-        if first_published.is_set():
-            second_computed.set()
-        return TSNE_XY
-
-    with patch("visdom.do_tsne", side_effect=compute), patch.object(
-        offline_client, "_send", side_effect=send
-    ) as transport:
-        with ThreadPoolExecutor(2) as pool:
-            first = pool.submit(plot, "first")
-            assert first_published.wait(5)
-            second = pool.submit(plot, "second")
-            first.result(timeout=5)
-            second.result(timeout=5)
-        offline_client._handle_incoming_message(
-            json.dumps(
-                dict(
-                    target="w",
-                    eid=offline_client.env,
-                    event_type="EntitySelected",
-                    entityId=0,
-                    idx=0,
-                )
-            )
-        )
-        assert published == ["first", "second"]
-        assert transport.call_args.args[0]["data"]["selected"]["html"] == published[-1]
-
-
-@pytest.mark.parametrize(
-    "selection",
-    [
-        {"event_type": "EntitySelected", "idx": 0, "entityId": 0},
-        {"event_type": "RegionSelected", "selectedIdxs": [0, 1]},
-    ],
-)
-def test_queued_embedding_selection_skips_the_refreshed_plot(offline_client, selection):
-    offline_client.use_socket = True
-    getter = Mock(return_value="new")
-    user = Mock()
-    with patch("visdom.do_tsne", return_value=TSNE_XY) as tsne, replies(
-        offline_client, "w"
-    ) as send:
+    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(offline_client, "w"):
         offline_client.embeddings(FEATURES, LABELS, win="w")
-        old = send.call_args.args[0]["data"][0]["content"]["generation"]
-        offline_client.register_event_handler(user, "w")
-        offline_client.embeddings(
-            FEATURES, LABELS, win="w", data_getter=getter, data_type="html"
-        )
-        current = send.call_args.args[0]["data"][0]["content"]["generation"]
-        assert current != old
-        event = dict(selection, target="w", eid=offline_client.env, generation=old)
-        send.reset_mock()
-        tsne.reset_mock()
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client, "_send", side_effect=send
+    ):
+        with pytest.raises(ConnectionError):
+            offline_client.embeddings(
+                FEATURES, LABELS, win="w", data_getter=getter, data_type="html"
+            )
         offline_client._handle_incoming_message(json.dumps(event))
-        getter.assert_not_called()
-        tsne.assert_not_called()
-        send.assert_not_called()
-        user.assert_called_once_with(event)
-        offline_client._handle_incoming_message(
-            json.dumps(dict(event, generation=current))
-        )
-        send.assert_called_once()
-        assert send.call_args.args[0]["data"]["generation"] == current
+    getter.assert_called_once_with(0)
+    assert "w" not in offline_client.win_data
 
 
 def test_register_embeddings_stores_the_window_state(offline_client):

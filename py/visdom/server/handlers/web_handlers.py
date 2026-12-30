@@ -591,11 +591,6 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="embeddings update data must be an object"
             )
-        # A getter or lasso calculation may finish after a new plot was sent.
-        if "generation" in data and data["generation"] != p["content"].get(
-            "generation"
-        ):
-            return []
         update_type = data["update_type"]
         content_id = get_rand_id()
         if update_type == "EntitySelected":

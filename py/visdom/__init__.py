@@ -23,7 +23,6 @@ import requests
 import ssl
 import traceback
 import threading
-from weakref import WeakValueDictionary
 import websocket  # type: ignore
 import json
 import hashlib
@@ -1760,14 +1759,12 @@ def _parse_proxy_url(proxy_url):
 
 
 class _EmbeddingEventHandler:
-    """A replaceable embedding callback in the window's normal dispatch order."""
-
     def __init__(self, eid, callback):
         self.eid = eid
         self.callback = callback
 
     def __call__(self, event):
-        if event.get("eid") is None or event["eid"] == self.eid:
+        if event.get("eid", self.eid) == self.eid:
             self.callback(event)
 
 
@@ -1914,8 +1911,6 @@ class Visdom(object):
                 )
 
         self.win_data = {}
-        self._embedding_lock_guard = threading.Lock()
-        self._embedding_publish_locks = WeakValueDictionary()
         if self.offline:
             self.use_socket = False
             assert (
@@ -2064,13 +2059,6 @@ class Visdom(object):
 
     def clear_event_handlers(self, target, env=None):
         self.event_handlers.pop((env, target), None)
-        if isinstance(env, str) and env != _url_eid(env):
-            # Embeddings use the server's key even if registered using an alias.
-            handlers = self.event_handlers.get((_url_eid(env), target))
-            if handlers:
-                handlers[:] = [
-                    h for h in handlers if not isinstance(h, _EmbeddingEventHandler)
-                ]
 
     def _handle_incoming_message(self, raw_message):
         try:
@@ -3449,27 +3437,14 @@ class Visdom(object):
         opts,
         label_groups=None,
         eid=None,
-        generation=None,
     ):
         if eid is None:
             eid = _url_eid(self.env if env is None else env)
-        self.win_data[win] = {
-            "features": features,
-            "labels": labels,
-            "points": points,
-            "data": data_getter,
-            "data_type": data_type,
-            "env": eid,
-            "opts": opts,
-        }
-
         if label_groups is None:
             labels_normalized, _, _ = _normalize_labels(labels)
             _, label_groups = np.unique(labels_normalized, return_inverse=True)
 
         def embedding_event_handler(event):
-            if event.get("generation", generation) != generation:
-                return
             window = event["target"]
             if event["event_type"] == "EntitySelected":
                 # Hover events lead us to get the expected element and serve
@@ -3483,6 +3458,17 @@ class Visdom(object):
 
                 selected["entityId"] = entity_id
                 send_data = {"update_type": "EntitySelected", "selected": selected}
+                self._send(
+                    {
+                        "data": send_data,
+                        "win": window,
+                        "eid": eid,
+                        "opts": opts,
+                    },
+                    endpoint="update",
+                )
+                return
+
             elif event["event_type"] == "RegionSelected":
                 # lasso events give us a subset of the data to re-run tsne on
                 # so we generate
@@ -3505,8 +3491,6 @@ class Visdom(object):
                 }
             else:
                 return  # Unsupported event
-            if generation is not None:
-                send_data["generation"] = generation
             self._send(
                 {
                     "data": send_data,
@@ -3517,25 +3501,29 @@ class Visdom(object):
                 endpoint="update",
             )
 
-        self._set_embedding_handler(win, env, eid, embedding_event_handler)
+        self.register_event_handler(
+            _EmbeddingEventHandler(eid, embedding_event_handler), win, env=env
+        )
+        self.win_data[win] = {
+            "features": features,
+            "labels": labels,
+            "points": points,
+            "data": data_getter,
+            "data_type": data_type,
+            "env": eid,
+            "opts": opts,
+        }
 
-    def _set_embedding_handler(self, win, env, eid, callback):
-        scope = None if env is None else eid
-        # An omitted env and an explicit default env address the same pane,
-        # but register_event_handler and clear_event_handlers distinguish them.
-        for registered_scope in (None, eid):
-            handlers = self.event_handlers.get((registered_scope, win), ())
+    def _remove_embedding_handler(self, win, eid):
+        for (_, target), handlers in list(self.event_handlers.items()):
+            if target != win:
+                continue
             for handler in handlers:
                 if isinstance(handler, _EmbeddingEventHandler) and handler.eid == eid:
-                    if callback is not None and registered_scope == scope:
-                        handler.callback = callback
-                        return
                     handlers.remove(handler)
                     break
-        if callback is not None:
-            self.register_event_handler(
-                _EmbeddingEventHandler(eid, callback), win, env=scope
-            )
+        if win in self.win_data and self.win_data[win]["env"] == eid:
+            del self.win_data[win]
 
     def embeddings(
         self,
@@ -3580,6 +3568,9 @@ class Visdom(object):
             endpoint="events",
         )
 
+        if not win:
+            return win
+        self._remove_embedding_handler(win, eid)
         Y = do_tsne(features)
 
         labels_normalized, _, _ = _normalize_labels(labels)
@@ -3594,46 +3585,43 @@ class Visdom(object):
             }
             for i, xy in enumerate(Y)
         ]
-        generation = get_rand_id()
         send_data = [
             {
-                "content": {"data": points, "generation": generation},
+                "content": {"data": points},
                 "type": "embeddings",
             }
         ]
 
-        # Keep publication and callback installation in the same order for a
-        # window. t-SNE and publication to other windows can still overlap.
-        with self._embedding_lock_guard:
-            publish_lock = self._embedding_publish_locks.setdefault(
-                win, threading.Lock()
-            )
-        with publish_lock:
-            win = self._send(
+        def publish_points():
+            return self._send(
                 {"data": send_data, "win": win, "eid": eid, "opts": opts},
                 endpoint="events",
             )
 
-            if opts.get("register_embedding_events", True):
-                self._register_embeddings(
-                    features,
-                    labels,
-                    points,
-                    data_getter,
-                    data_type,
-                    win,
-                    env,
-                    opts,
-                    label_groups=label_groups,
-                    eid=eid,
-                    generation=generation,
-                )
-            else:
-                self._set_embedding_handler(win, env, eid, None)
-                previous = self.win_data.get(win)
-                if previous is not None and previous["env"] == eid:
-                    del self.win_data[win]
-        return win
+        # Outbound-only clients can publish the points even when requesting
+        # a handler raises. With incoming events, install it before publishing.
+        receive_events = self.use_socket
+        published = False if receive_events else publish_points()
+        if opts.get("register_embedding_events", True):
+            self._register_embeddings(
+                features,
+                labels,
+                points,
+                data_getter,
+                data_type,
+                win,
+                env,
+                opts,
+                label_groups=label_groups,
+                eid=eid,
+            )
+        try:
+            if receive_events:
+                published = publish_points()
+            return published
+        finally:
+            if published != win:
+                self._remove_embedding_handler(win, eid)
 
     def _send_image_payload(self, b64encoded, image_type, win, env, opts):
         data = [
