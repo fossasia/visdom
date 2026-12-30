@@ -989,4 +989,292 @@ test.describe('Saved view when the environment changes', () => {
     await page.keyboard.press('Escape');
     expect(pageErrors).toEqual([]);
   });
+
+  test('Repeated same-name X -> Y -> X echoes preserve newest pending layout', async ({
+    page,
+    context,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+    const tab = await context.newPage();
+    tab.on('pageerror', (err) => pageErrors.push(err));
+
+    const firstCaptured = createDeferred();
+    const secondCaptured = createDeferred();
+    const thirdCaptured = createDeferred();
+    const otherCaptured = createDeferred();
+    let firstSig = null;
+    let secondSig = null;
+    let heldFirst = null;
+    let heldSecond = null;
+    let heldThird = null;
+    let otherUpdate = null;
+    let firstReleased = false;
+    let secondReleased = false;
+    let thirdReleased = false;
+
+    const interceptor = await interceptLayoutUpdates(
+      tab,
+      isPolling,
+      (raw, deliverNow) => {
+        const envLayouts = parseLayoutUpdateForEnv(raw, alpha);
+        if (envLayouts) {
+          if (
+            Object.prototype.hasOwnProperty.call(envLayouts, 'other_view') &&
+            !otherUpdate
+          ) {
+            otherUpdate = envLayouts;
+            otherCaptured.resolve();
+            if (deliverNow) deliverNow(raw);
+            return true;
+          }
+          const entry = envLayouts.aba_test;
+          if (entry) {
+            const sig = JSON.stringify(entry);
+            if (!firstReleased && firstSig === null) {
+              firstSig = sig;
+              heldFirst = raw;
+              firstCaptured.resolve();
+              return false;
+            }
+            if (!secondReleased && sig !== firstSig && secondSig === null) {
+              secondSig = sig;
+              heldSecond = raw;
+              secondCaptured.resolve();
+              return false;
+            }
+            if (!thirdReleased && secondSig !== null && sig === firstSig) {
+              heldThird = raw;
+              thirdCaptured.resolve();
+              return false;
+            }
+          }
+        }
+        if (deliverNow) deliverNow(raw);
+        return true;
+      }
+    );
+
+    try {
+      await tab.goto(`/env/${alpha}`);
+      await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#myview']")).toHaveCount(
+        1
+      );
+      await tab.keyboard.press('Escape');
+
+      const paneOne = paneByTitle(tab, 'one');
+      const paneTwo = paneByTitle(tab, 'two');
+      const firstSlotTransform = await paneOne.evaluate(
+        (el) => getComputedStyle(el).transform
+      );
+      const secondSlotTransform = await paneTwo.evaluate(
+        (el) => getComputedStyle(el).transform
+      );
+
+      // Save X under `aba_test` and hold its echo.
+      await saveViewInTab(tab, 'aba_test');
+      await firstCaptured.promise;
+
+      // Reorder panes to Y, overwrite `aba_test`, and hold its echo.
+      await dragMouse(tab, paneOne.locator('.bar'), 1000, 300);
+      await tab.getByTitle('Repack', { exact: true }).click();
+      await expect(paneTwo).toHaveCSS('transform', firstSlotTransform);
+      await expect(paneOne).toHaveCSS('transform', secondSlotTransform);
+      await saveViewInTab(tab, 'aba_test');
+      await secondCaptured.promise;
+
+      // Reorder panes back to X, overwrite `aba_test`, and hold its echo.
+      await dragMouse(tab, paneTwo.locator('.bar'), 1000, 300);
+      await tab.getByTitle('Repack', { exact: true }).click();
+      await expect(paneOne).toHaveCSS('transform', firstSlotTransform);
+      await expect(paneTwo).toHaveCSS('transform', secondSlotTransform);
+      await saveViewInTab(tab, 'aba_test');
+      await thirdCaptured.promise;
+
+      // Deliver first X echo: only the oldest X should be acknowledged.
+      firstReleased = true;
+      await interceptor.deliver(heldFirst);
+      await waitForReactFlush(tab);
+
+      // Deliver stale Y echo: newest pending X must remain overlaid.
+      secondReleased = true;
+      await interceptor.deliver(heldSecond);
+      await waitForReactFlush(tab);
+
+      await expect(tab.locator(currentView)).toHaveText('aba_test');
+      await tab.getByTitle('Repack', { exact: true }).click();
+      await expect(paneOne).toHaveCSS('transform', firstSlotTransform);
+      await expect(paneTwo).toHaveCSS('transform', secondSlotTransform);
+
+      // Saving another view during this window must send X, not stale Y.
+      await saveViewInTab(tab, 'other_view');
+      await otherCaptured.promise;
+      expect(JSON.stringify(otherUpdate.aba_test)).toBe(firstSig);
+
+      // Deliver final X echo so pending state clears cleanly.
+      thirdReleased = true;
+      await interceptor.deliver(heldThird);
+      await waitForReactFlush(tab);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await interceptor.cleanup();
+      await tab.close();
+    }
+  });
+
+  test('Deleting an environment clears its pending view saves', async ({
+    page,
+    context,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+    const tab = await context.newPage();
+    tab.on('pageerror', (err) => pageErrors.push(err));
+
+    const pendingCaptured = createDeferred();
+    const fallbackCaptured = createDeferred();
+    let fallbackAllLayouts = null;
+
+    const interceptor = await interceptLayoutUpdates(
+      tab,
+      isPolling,
+      (raw, deliverNow) => {
+        if (typeof raw === 'string') {
+          try {
+            const msg = JSON.parse(raw);
+            if (msg.command === 'layout_update' && msg.data) {
+              const allLayouts = JSON.parse(msg.data);
+              if (
+                allLayouts[alpha] &&
+                Object.prototype.hasOwnProperty.call(
+                  allLayouts[alpha],
+                  'pending_env_view'
+                )
+              ) {
+                pendingCaptured.resolve();
+                return false;
+              }
+              if (
+                allLayouts[beta] &&
+                Object.prototype.hasOwnProperty.call(
+                  allLayouts[beta],
+                  'fallback_view'
+                )
+              ) {
+                fallbackAllLayouts = allLayouts;
+                fallbackCaptured.resolve();
+              }
+            }
+          } catch (_err) {
+            // ignore non-JSON messages
+          }
+        }
+        if (deliverNow) deliverNow(raw);
+        return true;
+      }
+    );
+
+    try {
+      await tab.goto(`/env/${alpha}`);
+      await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#myview']")).toHaveCount(
+        1
+      );
+      await tab.keyboard.press('Escape');
+
+      // Save a view in `alpha` and keep its echo pending.
+      await saveViewInTab(tab, 'pending_env_view');
+      await pendingCaptured.promise;
+
+      // Delete `alpha` from the environment modal.
+      await tab.locator(envbutton).click();
+      await tab
+        .locator(envmodal)
+        .getByRole('button', { name: 'Delete', exact: true })
+        .click();
+      await tab
+        .locator(envmodal + 'input[placeholder*="Filter" i]')
+        .fill(alpha);
+      const alphaCheckbox = tab.locator(
+        envmodal + `input[type="checkbox"][value="${alpha}"]`
+      );
+      await expect(alphaCheckbox).toBeVisible();
+      await alphaCheckbox.check();
+      await tab
+        .locator(envmodal + 'button', { hasText: 'Delete Selected' })
+        .click();
+      await expect(
+        tab.locator('.visdom-toast-success', {
+          hasText: `Successfully deleted environment "${alpha}".`,
+        })
+      ).toBeVisible();
+      await tab.locator(envmodal).press('Escape');
+
+      // Switch to `beta` without reloading so pendingLayoutSaves ref is preserved.
+      await closeEnvs(tab);
+      await openEnv(tab, beta);
+      await expect(tab.getByText(`one ${beta}`, { exact: true })).toBeVisible();
+
+      // Saving a view in `beta` must not restore deleted `alpha`.
+      await saveViewInTab(tab, 'fallback_view');
+      await fallbackCaptured.promise;
+      expect(
+        Object.prototype.hasOwnProperty.call(fallbackAllLayouts, alpha)
+      ).toBe(false);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await interceptor.cleanup();
+      await tab.close();
+    }
+  });
+
+  test('Failed layout deletion leaves view list and selection unchanged', async ({
+    page,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    if (isPolling) {
+      test.skip(true, 'Synchronous send failure only occurs on WebSocket');
+    }
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+
+    await page.evaluate(() => {
+      const origSend = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        if (typeof data === 'string' && data.includes('"save_layouts"')) {
+          WebSocket.prototype.send = origSend;
+          throw new Error('simulated send failure');
+        }
+        return origSend.call(this, data);
+      };
+    });
+
+    await page.locator(viewbutton).click();
+    const section = page.locator(viewmodal);
+    const savedView = section.getByRole('combobox', { name: 'Saved view' });
+    await savedView.selectOption('myview');
+    await section.getByRole('button', { name: 'Delete view' }).click();
+
+    await expect(
+      page.locator('.visdom-toast-error', {
+        hasText:
+          'Unable to delete view because the server connection is unavailable.',
+      })
+    ).toBeVisible();
+    await expect(savedView).toHaveValue('myview');
+    await expect(savedView.getByRole('option', { name: 'myview' })).toHaveCount(
+      1
+    );
+    await section.press('Escape');
+    await expect(page.locator(currentView)).toHaveText('myview');
+    await page.locator(currentView).click();
+    await expect(page.locator(viewselect + "a[href='#myview']")).toHaveCount(1);
+    await page.keyboard.press('Escape');
+    expect(pageErrors).toEqual([]);
+  });
 });

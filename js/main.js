@@ -605,6 +605,9 @@ const App = () => {
     }
 
     const deletedEnvs = new Set(sentEnvs);
+    deletedEnvs.forEach((env) => {
+      pendingLayoutSaves.current.delete(env);
+    });
     const remainingEnvIDs = selection.envIDs.filter(
       (env) => !deletedEnvs.has(env)
     );
@@ -913,8 +916,10 @@ const App = () => {
     const nextLayoutLists = new Map(baseLayoutLists);
     for (const [envName, pendingForEnv] of pending) {
       const envLayouts = new Map(nextLayoutLists.get(envName));
-      for (const [layoutName, layoutMap] of pendingForEnv) {
-        envLayouts.set(layoutName, layoutMap);
+      for (const [layoutName, pendingMaps] of pendingForEnv) {
+        if (pendingMaps.length > 0) {
+          envLayouts.set(layoutName, pendingMaps[pendingMaps.length - 1]);
+        }
       }
       if (!envLayouts.has(DEFAULT_LAYOUT)) {
         envLayouts.set(DEFAULT_LAYOUT, new Map());
@@ -958,21 +963,30 @@ const App = () => {
     const pendingSnapshot = new Map();
     for (const [envName, pendingForEnv] of pendingSaves) {
       const incomingForEnv = layoutLists.get(envName);
-      for (const [layoutName, pendingMap] of Array.from(
+      for (const [layoutName, pendingQueue] of Array.from(
         pendingForEnv.entries()
       )) {
-        if (
-          incomingForEnv &&
-          incomingForEnv.has(layoutName) &&
-          layoutMapsEqual(incomingForEnv.get(layoutName), pendingMap)
-        ) {
-          pendingForEnv.delete(layoutName);
+        if (incomingForEnv && incomingForEnv.has(layoutName)) {
+          const incomingMap = incomingForEnv.get(layoutName);
+          const matchIdx = pendingQueue.findIndex((pendingMap) =>
+            layoutMapsEqual(incomingMap, pendingMap)
+          );
+          if (matchIdx !== -1) {
+            pendingQueue.splice(matchIdx, 1);
+          }
+          if (pendingQueue.length === 0) {
+            pendingForEnv.delete(layoutName);
+          }
         }
       }
       if (pendingForEnv.size === 0) {
         pendingSaves.delete(envName);
       } else {
-        pendingSnapshot.set(envName, new Map(pendingForEnv));
+        const envSnapshot = new Map();
+        for (const [layoutName, pendingQueue] of pendingForEnv) {
+          envSnapshot.set(layoutName, pendingQueue.slice());
+        }
+        pendingSnapshot.set(envName, envSnapshot);
       }
     }
     setStoreMeta((prev) => {
@@ -1033,7 +1047,12 @@ const App = () => {
       pendingForEnv = new Map();
       pendingLayoutSaves.current.set(env, pendingForEnv);
     }
-    pendingForEnv.set(layoutName, layoutMap);
+    let pendingQueue = pendingForEnv.get(layoutName);
+    if (!pendingQueue) {
+      pendingQueue = [];
+      pendingForEnv.set(layoutName, pendingQueue);
+    }
+    pendingQueue.push(layoutMap);
     setStoreMeta((prev) => ({
       ...prev,
       layoutLists: nextLayoutLists,
@@ -1048,7 +1067,15 @@ const App = () => {
     const layoutLists = new Map(storeMeta.layoutLists);
     const env = selection.envIDs[0];
     const views = new Map(layoutLists.get(env));
-    if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
+    if (name === DEFAULT_LAYOUT || !views.delete(name)) return false;
+    layoutLists.set(env, views);
+    if (!sendLayoutsSave(layoutLists)) {
+      showToast(
+        'Unable to delete view because the server connection is unavailable.',
+        'error'
+      );
+      return false;
+    }
     const pendingForEnv = pendingLayoutSaves.current.get(env);
     if (pendingForEnv) {
       pendingForEnv.delete(name);
@@ -1056,12 +1083,11 @@ const App = () => {
         pendingLayoutSaves.current.delete(env);
       }
     }
-    layoutLists.set(env, views);
-    sendLayoutsSave(layoutLists);
     setStoreMeta((prev) => ({ ...prev, layoutLists }));
     if (!views.has(selection.layoutID)) {
       setSelection((prev) => ({ ...prev, layoutID: DEFAULT_LAYOUT }));
     }
+    return true;
   };
 
   // -------
