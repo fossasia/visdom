@@ -22,7 +22,7 @@
     "prettier": "^3.10.3",
     "react-devtools": "^8.0.1",
     "webpack": "^5.114.4",
-    "webpack-cli": "^7.3.4",
+    "webpack-cli": "^8.0.0",
     "webpack-merge": "^6.0.1"
   },
   "scripts": {
