@@ -1296,6 +1296,8 @@ class DeleteEnvHandler(BaseHandler):
         eid = args.get("eid")
         if eid is None:
             return None
+        if not isinstance(eid, str):
+            raise tornado.web.HTTPError(400, reason="eid must be a string")
         eid = escape_eid(eid)
         if eid == "main":
             return None
@@ -1307,9 +1309,7 @@ class DeleteEnvHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         removal = self.wrap_func(self, args)
         if removal is not None:
             await removal
@@ -1332,9 +1332,7 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))
