@@ -721,19 +721,63 @@ def test_the_append_after_a_marker_container_exists_takes_the_fast_path():
     The same shape as the first append after a plot is created: one update goes
     the general way, and every one after it is a plain extend.
     """
-    pane = strip_marker(plot_pane(marker=True))
+    pane = strip_marker(plot_pane(marker=True, n_points=2))
     args = trace_append_args(marker=True)
 
     pane, _ = UpdateHandler.update_packet(pane, copy.deepcopy(args), *CAPS)
-    assert pane["content"]["data"][0]["marker"]["color"] == ["#abcdef"]
+    assert pane["content"]["data"][0]["marker"]["color"] == [None, None, "#abcdef"]
 
     assert UpdateHandler.appendable(pane, args) is True
     ops = assert_patches_agree(pane, args)
     assert {
         "op": "add",
-        "path": "/content/data/0/marker/color/1",
+        "path": "/content/data/0/marker/color/3",
         "value": "#abcdef",
     } in ops
+
+
+@pytest.mark.parametrize(
+    "limit, xs, colors",
+    [
+        (None, [0, 1, 2], ["#000000", None, "#abcdef"]),
+        (2, [1, 2], [None, "#abcdef"]),
+        (1, [2], ["#abcdef"]),
+    ],
+)
+def test_marker_colors_follow_points_across_an_uncolored_append(limit, xs, colors):
+    pane = plot_pane(marker=True, n_points=1)
+    if limit is not None:
+        pane["max_points"] = limit
+    for x, colored in [(1, False), (2, True)]:
+        args = trace_append_args(marker=colored)
+        args["data"][0]["x"] = [x]
+        assert UpdateHandler.appendable(pane, args)
+        before = copy.deepcopy(pane)
+        pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+    trace = pane["content"]["data"][0]
+    assert trace["x"] == xs
+    assert trace["marker"]["color"] == colors
+
+
+@pytest.mark.parametrize(
+    "old, new, expected",
+    [
+        (["red"], ["blue"], ["red", None, "blue"]),
+        ("red", ["blue"], ["red", "red", "blue"]),
+        (["red", "green"], "blue", ["red", "green", "blue"]),
+    ],
+)
+def test_append_repairs_short_or_shared_marker_colors(old, new, expected):
+    pane = plot_pane(n_points=2)
+    pane["content"]["data"][0]["marker"] = {"color": old}
+    args = trace_append_args()
+    args["data"][0]["marker"] = {"color": new}
+    assert not UpdateHandler.appendable(pane, args)
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["color"] == expected
 
 
 @pytest.mark.parametrize(

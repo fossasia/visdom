@@ -403,10 +403,23 @@ class TestMarkerUpdates(PlotUpdateTestCase):
         self.append_colour(win, "blue")
         self.assertEqual(self.traces(win)[0]["marker"]["color"], ["red", "blue"])
 
+    def test_first_colour_belongs_to_the_appended_point(self):
+        win = self.create_scatter()
+        self.assertEqual(self.append_colour(win, "blue").code, 200)
+        trace = self.traces(win)[0]
+        self.assertEqual(trace["x"], [1, 2, 3])
+        self.assertEqual(trace["marker"]["color"], [None, None, "blue"])
+
     def test_replace_swaps_the_colours(self):
         win = self.create_coloured_scatter(["red"])
         self.append_colour(win, "blue", append=False)
         self.assertEqual(self.traces(win)[0]["marker"]["color"], ["blue"])
+
+    def test_replace_can_still_clear_the_colour(self):
+        win = self.create_coloured_scatter(["red"])
+        trace = {"type": "scatter", "x": [3], "y": [4], "marker": {"color": None}}
+        self.assertEqual(self.update(win, [trace], append=False).code, 200)
+        self.assertIsNone(self.traces(win)[0]["marker"]["color"])
 
 
 class TestLayoutAndOptsUpdates(PlotUpdateTestCase):

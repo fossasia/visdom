@@ -142,13 +142,9 @@ class UpdateHandler(BaseHandler):
     #: axis labels rather than extending a series.
     APPENDABLE_TRACE_TYPES = frozenset(("scatter", "scatter3d", "scattergl", "custom"))
 
-    #: Marker properties ``update`` appends to, rather than replaces. Shared
-    #: with ``appendable`` so the question it asks about them cannot drift from
-    #: what the append actually does.
-    APPENDABLE_MARKER_PROPS = ("color",)
-
-    #: Per-point properties as (parent key, property, value Plotly defaults to).
-    POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
+    #: Per-point properties as (parent key, property, fill for a missing value).
+    #: A null color reserves the point's index without choosing a trace palette.
+    POINT_PROPS = ((None, "text", ""), ("marker", "size", 6), ("marker", "color", None))
 
     @staticmethod
     def point_prop(trace, parent, prop):
@@ -195,12 +191,17 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def point_props_are_appendable(target, new_trace, args):
-        """Whether the labels and sizes are lists already in step, or not lists."""
+        """Whether per-point arrays can grow without changing earlier entries."""
         mode = UpdateHandler.updated_mode(target, new_trace, args)
         if mode != target.get("mode"):
             return False
         plotted = UpdateHandler.point_count(target)
         resized = UpdateHandler.is_explicit(args, "markersize")
+        marker = new_trace.get("marker", {})
+        if not isinstance(marker, dict):
+            return False
+        if "color" in marker and not isinstance(marker["color"], list):
+            return False
         for parent, prop, _ in UpdateHandler.POINT_PROPS:
             current = UpdateHandler.point_prop(target, parent, prop)
             new = UpdateHandler.point_prop(new_trace, parent, prop)
@@ -225,7 +226,7 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def update_point_props(trace, idx, new_trace, args, record_ops=None):
-        """Carry labels and sizes over, called before the coordinates change."""
+        """Align per-point properties before the coordinates change."""
         append = args.get("append")
         mode = UpdateHandler.updated_mode(trace, new_trace, args)
         if mode != trace.get("mode"):
@@ -233,10 +234,21 @@ class UpdateHandler(BaseHandler):
         resized = UpdateHandler.is_explicit(args, "markersize")
         plotted = UpdateHandler.point_count(trace)
         added = UpdateHandler.point_count(new_trace)
+        marker = new_trace.get("marker", {})
+        if append and "color" in marker and marker["color"] is None:
+            # An omitted color is a gap. An explicit null array is invalid.
+            raise TypeError("Cannot append a null marker color")
         for parent, prop, default in UpdateHandler.POINT_PROPS:
+            if prop == "color" and not append:
+                # A replacement may explicitly clear the color with null.
+                if "color" in marker:
+                    trace.setdefault("marker", {})["color"] = marker["color"]
+                continue
             new = UpdateHandler.point_prop(new_trace, parent, prop)
             current = UpdateHandler.point_prop(trace, parent, prop)
-            chosen = prop == "size" and resized and new is not None
+            chosen = new is not None and (
+                prop == "color" or (prop == "size" and resized)
+            )
             if not isinstance(new, list) and not isinstance(current, list):
                 if not chosen or new == current:
                     continue
@@ -265,7 +277,7 @@ class UpdateHandler(BaseHandler):
                 # Points already plotted keep the value they were sharing.
                 current = [default if current is None else current] * plotted
                 owner[prop] = current
-            # A plot saved before labels were carried over can be out of step.
+            # A plot saved with shorter or longer arrays can be out of step.
             del current[plotted:]
             current += [default] * (plotted - len(current))
             if record_ops is not None:
@@ -409,8 +421,6 @@ class UpdateHandler(BaseHandler):
                 return False
             if target.get("type") not in UpdateHandler.APPENDABLE_TRACE_TYPES:
                 return False
-            if not UpdateHandler.marker_is_appendable(target, new_trace):
-                return False
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
             if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
@@ -429,34 +439,6 @@ class UpdateHandler(BaseHandler):
                         # from the general path, as with new marker properties.
                         return False
         return True
-
-    @staticmethod
-    def marker_is_appendable(target, new_trace):
-        """Whether appending ``new_trace``'s marker only extends what is there.
-
-        ``update`` creates ``target["marker"]`` and the property list inside it
-        when they are missing, and those are structural changes an index-form
-        ``add`` cannot describe: the client's copy has no ``marker`` object, so
-        ``add /content/data/0/marker/color/0`` has nothing to land on and the
-        whole patch fails to apply. The diffed path did not have this problem,
-        because ``make_patch`` emits the parent ``add`` carrying the container.
-
-        So an append that has to create one takes the general path, exactly as
-        the first append after a plot is created does. The one after it, with
-        the container now in place, is a plain extend and takes the fast path.
-        """
-        if "marker" not in new_trace:
-            return True
-        new_marker = new_trace["marker"]
-        target_marker = target.get("marker")
-        if not isinstance(new_marker, dict) or not isinstance(target_marker, dict):
-            return False
-        return all(
-            isinstance(target_marker.get(prop), list)
-            and isinstance(new_marker[prop], list)
-            for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
-            if prop in new_marker
-        )
 
     @staticmethod
     def bump_version(p):
@@ -915,34 +897,6 @@ class UpdateHandler(BaseHandler):
                                 for at, value in enumerate(additions, len(series))
                             )
                         series.extend(additions)
-
-            # handle marker properties
-            if "marker" not in new_trace:
-                continue
-            if "marker" not in pdata[idx]:
-                pdata[idx]["marker"] = {}
-            pdata_marker = pdata[idx]["marker"]
-            for marker_prop in UpdateHandler.APPENDABLE_MARKER_PROPS:
-                if marker_prop not in new_trace["marker"]:
-                    continue
-                if marker_prop not in pdata_marker:
-                    pdata_marker[marker_prop] = []
-                new_marker = new_trace["marker"][marker_prop]
-                if not append:
-                    pdata_marker[marker_prop] = new_marker
-                    continue
-                series = pdata_marker[marker_prop]
-                if record_ops is not None:
-                    path = "/content/data/%d/marker/%s" % (idx, marker_prop)
-                    for at, value in enumerate(new_marker, len(series)):
-                        record_ops.append(
-                            {
-                                "op": "add",
-                                "path": "%s/%d" % (path, at),
-                                "value": value,
-                            }
-                        )
-                series += new_marker
 
         return p
 
