@@ -241,9 +241,51 @@ const matchItems = (oldItems, newItems, keyOf) => {
     .filter(([oldItem, item]) => oldItem && oldItem !== item);
 };
 
+// Plotly ignores anything here that is not a list
+const asList = (value) => (Array.isArray(value) ? value : []);
+
+const MENU_KINDS = ['updatemenus', 'sliders'];
+const menusOf = (content, kind) =>
+  asList(content?.layout?.[kind]).filter(
+    (menu) => menu && typeof menu === 'object'
+  );
+
 // The entries of a dropdown, a row of buttons or a slider
+const menuEntries = (menu) => asList(menu.buttons || menu.steps);
 const menuLabels = (menu) =>
-  (menu.buttons || menu.steps || []).map((entry, i) => entry.label ?? i);
+  menuEntries(menu).map((entry, i) => entry?.label ?? i);
+
+// Whether an entry still does the same, a script may only have renamed it
+const sameAction = (entry, other) =>
+  !!entry?.args &&
+  !!other?.args &&
+  entry.method === other.method &&
+  JSON.stringify(entry.args) === JSON.stringify(other.args);
+
+// Pairs the old and new menus that have the most entries in common, the script
+// may have added, removed or renamed some.
+const matchMenus = (oldMenus, newMenus) => {
+  const pairs = [];
+  for (const menu of newMenus) {
+    const entries = menuEntries(menu);
+    const labels = new Set(menuLabels(menu));
+    for (const oldMenu of oldMenus) {
+      const oldEntries = menuEntries(oldMenu);
+      const common = menuLabels(oldMenu).filter(
+        (label, i) => labels.has(label) || sameAction(oldEntries[i], entries[i])
+      ).length;
+      if (common > 0) pairs.push({ oldMenu, menu, common });
+    }
+  }
+  const used = new Set();
+  return pairs
+    .sort((a, b) => b.common - a.common)
+    .filter(({ oldMenu, menu }) => {
+      if (used.has(oldMenu) || used.has(menu)) return false;
+      used.add(oldMenu).add(menu);
+      return true;
+    });
+};
 
 // Where the active entry of the old menu is in the new one. Labels can repeat,
 // and -1 is a button that was switched off.
@@ -253,15 +295,13 @@ const findActive = (oldMenu, menu) => {
   const oldLabels = menuLabels(oldMenu);
   const isSame = (label) => label === oldLabels[active];
   const nth = oldLabels.slice(0, active).filter(isSame).length;
-  return [...menuLabels(menu).entries()].filter(([, label]) => isSame(label))[
-    nth
-  ]?.[0];
+  const found = [...menuLabels(menu).entries()].filter(([, label]) =>
+    isSame(label)
+  )[nth];
+  if (found) return found[0];
+  const [oldEntry, entry] = [oldMenu, menu].map((m) => menuEntries(m)[active]);
+  return sameAction(oldEntry, entry) ? active : undefined;
 };
-
-const menusOf = (content) => [
-  ...(content?.layout?.updatemenus || []),
-  ...(content?.layout?.sliders || []),
-];
 
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
@@ -475,7 +515,9 @@ var PlotPane = (props) => {
   // Plotly writes it to the same objects the script sent.
   const forEachPick = (visit) => {
     for (const trace of content?.data || []) visit(trace, 'visible');
-    for (const menu of menusOf(content)) visit(menu, 'active');
+    for (const kind of MENU_KINDS) {
+      for (const menu of menusOf(content, kind)) visit(menu, 'active');
+    }
   };
 
   useEffect(() => {
@@ -495,14 +537,14 @@ var PlotPane = (props) => {
       )) {
         keepPicked(oldTrace, trace, 'visible', oldTrace.visible);
       }
-      // the script may have added or removed menus and entries
-      for (const [oldMenu, menu] of matchItems(
-        menusOf(previousContent),
-        menusOf(content),
-        (menu) => (menu.steps ? 'slider ' : 'menu ') + menuLabels(menu)[0]
-      )) {
-        const active = findActive(oldMenu, menu);
-        if (active !== undefined) keepPicked(oldMenu, menu, 'active', active);
+      for (const kind of MENU_KINDS) {
+        for (const { oldMenu, menu } of matchMenus(
+          menusOf(previousContent, kind),
+          menusOf(content, kind)
+        )) {
+          const active = findActive(oldMenu, menu);
+          if (active !== undefined) keepPicked(oldMenu, menu, 'active', active);
+        }
       }
 
       // Copy user modified zooms only when the axis type has not changed

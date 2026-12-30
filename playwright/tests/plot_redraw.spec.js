@@ -897,6 +897,29 @@ test.describe('the view a user picked', () => {
     layout.updatemenus.unshift({ buttons: scales, y: 0.5 });
     await redraw(graph, send);
     await expect(header).toContainText(['linear', 'layer 2']);
+
+    // the script renames the entries, for example to show a new score
+    buttons.forEach((button, k) => (button.label = `score ${k}`));
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'score 2']);
+    expect(await shown(graph)).toEqual(only(2));
+  });
+
+  test('stays when the menus are not a list', async ({ page, request }) => {
+    const line = (last) => [{ type: 'scatter', x: [0, 1], y: [0, last] }];
+    const menu = { buttons: [{ label: 'a', method: 'skip' }] };
+    const slider = { steps: [{ label: 'a', method: 'skip' }] };
+    const graph = page.locator(plotSelector);
+    await post(request, line(1), { updatemenus: menu, sliders: slider });
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+
+    const layout = {
+      updatemenus: [{ buttons: { 0: menu.buttons[0] } }, null],
+      sliders: { 0: slider },
+    };
+    await redraw(graph, () => post(request, line(2), layout));
+    expect(await graph.evaluate((el) => el.data[0].y[1])).toBe(2);
   });
 
   test('stays on buttons with the same label and on a button that is off', async ({
