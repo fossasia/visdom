@@ -1279,6 +1279,11 @@ def _compute_calibration_curve(
     the ``pos_label`` rules are the same as
     ``sklearn.calibration.calibration_curve``.
     """
+    # Check before _squeeze_vector drops masks via np.asarray.
+    for name, values in (("y_true", y_true), ("y_prob", y_prob)):
+        if np.ma.is_masked(values):
+            raise ValueError(f"{name} must not contain masked values")
+
     y_true = _label_vector(y_true)
     y_prob = _squeeze_vector(y_prob)
     if y_prob.dtype == object and y_prob.ndim == 1:
@@ -1605,9 +1610,9 @@ def _normalize_title_strings(layout):
 
 
 def _decode_binary_arrays(obj):
-    """Decode Plotly 6+ binary-encoded arrays back to plain Python lists."""
+    """Decode canonical Plotly array encodings, preserving other mappings."""
     if isinstance(obj, dict):
-        if "dtype" in obj and "bdata" in obj:
+        if {"dtype", "bdata"} <= obj.keys() <= {"dtype", "bdata", "shape"}:
             try:
                 arr = np.frombuffer(
                     base64.b64decode(obj["bdata"]), dtype=np.dtype(obj["dtype"])
@@ -3724,7 +3729,8 @@ class Visdom(object):
         `img` is a `CxHxW` or `HxW` tensor (uint8 or float, same rules as
         `image()`). `heatmap` is an `HxW` float array. Values are expected in
         [0, 1] but any finite range is accepted — values outside [0, 1] are
-        rescaled via min-max normalization before blending. NaN maps to 0;
+        rescaled via min-max normalization before blending, except for
+        nonconstant maps within rounding error of 1. NaN maps to 0;
         infinite values are clamped to the [0, 1] boundary. The two are
         blended in Python and sent as a single image, so no frontend changes
         are required.
@@ -3791,7 +3797,10 @@ class Visdom(object):
                 "img must be 2D (H,W) or 3D (C,H,W); got {}D".format(img.ndim)
             )
 
-        heatmap = np.asarray(heatmap, dtype=np.float32)
+        # Keep wider floats until rescaling so nearby activations stay distinct.
+        heatmap = np.asarray(heatmap)
+        if heatmap.dtype.kind != "f" or heatmap.dtype.itemsize < 4:
+            heatmap = heatmap.astype(np.float32)
         if heatmap.shape != (H, W):
             raise ValueError(
                 "heatmap shape {} does not match image ({},{})".format(
@@ -3799,14 +3808,29 @@ class Visdom(object):
                 )
             )
         finite = np.isfinite(heatmap)
-        h_min = float(np.min(heatmap, where=finite, initial=np.inf))
-        h_max = float(np.max(heatmap, where=finite, initial=-np.inf))
-        if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0):
+        h_min = np.min(heatmap, where=finite, initial=np.inf)
+        h_max = np.max(heatmap, where=finite, initial=-np.inf)
+        # Summing many softmax probabilities can accumulate rounding error.
+        # An absolute tolerance around zero would erase small signed ranges.
+        tol = max(np.finfo(heatmap.dtype).eps, 1e-12)
+        # Constant out-of-range maps still have zero overlay strength.
+        near_one = 1.0 - tol <= h_min < h_max <= 1.0 + tol
+        if np.isfinite(h_min) and (h_min < 0.0 or h_max > 1.0) and not near_one:
             if h_max > h_min:
-                heatmap = (heatmap - h_min) / (h_max - h_min)
+                with np.errstate(over="ignore"):
+                    span = h_max - h_min
+                if not np.isfinite(span):
+                    # Opposite finite extremes can overflow when subtracted.
+                    scale = max(abs(h_min), abs(h_max))
+                    heatmap = heatmap / scale
+                    h_min = h_min / scale
+                    span = h_max / scale - h_min
+                heatmap = (heatmap - h_min) / span
             else:
                 heatmap = np.where(finite, 0.0, heatmap)
+        heatmap = heatmap.astype(np.float32, copy=False)
         heatmap = np.nan_to_num(heatmap, nan=0.0, posinf=1.0, neginf=0.0)
+        np.clip(heatmap, 0.0, 1.0, out=heatmap)
 
         colormap = opts.get("colormap", "jet")
         try:
@@ -4360,7 +4384,7 @@ class Visdom(object):
         series = []
         for metric_name, metric_values in metric_items:
             name = str(metric_name)
-            values = np.asarray(_to_numpy(metric_values))
+            values = _plain_array(_to_numpy(metric_values))
             values = np.squeeze(values)
             if values.ndim == 0:
                 values = values.reshape(1)
@@ -4383,7 +4407,7 @@ class Visdom(object):
             assert update != "append", "must specify step when update='append'"
             X = np.arange(num_steps)
         else:
-            X = np.asarray(_to_numpy(step))
+            X = _plain_array(_to_numpy(step))
             X = np.squeeze(X)
             if X.ndim == 0:
                 X = X.reshape(1)
@@ -4456,7 +4480,8 @@ class Visdom(object):
                 )
             return result
 
-        Y = np.column_stack(series)
+        masked = any(np.ma.isMaskedArray(values) for values in series)
+        Y = np.ma.column_stack(series) if masked else np.column_stack(series)
 
         return self.line(
             X=X,
@@ -5194,6 +5219,7 @@ class Visdom(object):
         are skipped, and `n_bins` can be up to 1,000,000. The title shows the
         expected calibration error (ECE).
 
+        Masked entries in either NumPy input raise `ValueError`.
         `y_true` and `y_prob` are 1-D, or `(n, 1)` columns. Labels are numbers
         or strings. `pos_label` is the positive class (default 1, as in
         `roc_curve`). `None` infers it as sklearn does, for {0, 1} or {-1, 1}
@@ -5584,7 +5610,9 @@ class Visdom(object):
         bar. If `X` contains `M` columns, the values corresponding to each row
         are either stacked or grouped (dependending on how `opts.stacked` is
         set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
-        that contains the corresponding x-axis values.
+        that contains the corresponding x-axis values. When a NumPy masked
+        array is passed directly as `X` or `Y`, masked entries are sent as JSON
+        nulls, not as their hidden backing values.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5596,10 +5624,10 @@ class Visdom(object):
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            Y = np.atleast_1d(np.squeeze(_plain_array(Y)))
             assert Y.ndim == 1, "Y should be one-dimensional"
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         # A single x-axis position or label identifies one group of bars.
         single_group = (
             X.ndim == 2
@@ -5860,6 +5888,8 @@ class Visdom(object):
             "X should be two-dimensional; got ndim=%d after squeeze. "
             "Only singleton dimensions are removed — pass a 2D matrix." % X.ndim
         )
+        if X.size == 0:
+            raise AssertionError("X must not be empty")
 
         opts = {} if opts is None else opts.copy()
         explicit_bounds = "xmin" in opts or "xmax" in opts
