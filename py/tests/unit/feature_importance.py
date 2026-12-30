@@ -153,12 +153,23 @@ def test_feature_importance_validation_errors(tmp_path):
     with pytest.raises(ValueError, match="numeric"):
         client.feature_importance(["a", "b"], [True, 2.0])
 
+    masked_scores = np.ma.masked_array([1.0, 999.0], mask=[False, True])
+    with pytest.raises(ValueError, match="masked"):
+        client.feature_importance(["a", "b"], masked_scores)
+
+    with pytest.raises(ValueError, match="masked"):
+        client.feature_importance(["a", "b"], [1.0, np.ma.masked])
+
     for bad_err in (-0.1, float("nan"), True, "bad"):
         with pytest.raises(ValueError):
             client.feature_importance(["a"], [1.0], errors=[bad_err])
 
     with pytest.raises(ValueError, match="numeric"):
         client.feature_importance(["a", "b"], [1.0, 2.0], errors=[False, 0.1])
+
+    masked_errors = np.ma.masked_array([0.1, 999.0], mask=[False, True])
+    with pytest.raises(ValueError, match="masked"):
+        client.feature_importance(["a", "b"], [1.0, 2.0], errors=masked_errors)
 
     with pytest.raises(ValueError, match="unique"):
         client.feature_importance(["age", "age"], [2.0, 1.0])

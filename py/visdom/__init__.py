@@ -5466,59 +5466,55 @@ class Visdom(object):
         if len(set(feature_names)) != len(feature_names):
             raise ValueError("names must contain unique feature labels")
 
-        if isinstance(scores, (str, bytes)):
-            raise TypeError("scores must be a 1D sequence of finite numbers")
-        if isinstance(scores, list) and any(
-            isinstance(s, (bool, np.bool_)) for s in scores
-        ):
-            raise ValueError("scores must contain only numeric values")
-        scores = _to_numpy(scores)
-        raw_scores = np.asarray(scores, dtype=object)
-        if raw_scores.ndim != 1:
-            raise ValueError("scores must be a 1D sequence")
-        if raw_scores.size != len(feature_names):
-            raise ValueError("names and scores must have the same length")
-
-        score_vals = []
-        for s in raw_scores.tolist():
-            if not isinstance(s, (str, bytes)):
-                s = _plain_scalar(s, "scores entry")
-            if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, float)):
-                raise ValueError("scores must contain only numeric values")
-            try:
-                is_finite = math.isfinite(float(s))
-            except OverflowError:
-                is_finite = False
-            if not is_finite:
-                raise ValueError("scores must contain only finite numeric values")
-            score_vals.append(s)
-
-        error_vals = None
-        if errors is not None:
-            if isinstance(errors, (str, bytes)):
-                raise TypeError("errors must be a 1D sequence of non-negative numbers")
-            if isinstance(errors, list) and any(
-                isinstance(e, (bool, np.bool_)) for e in errors
+        def _validate_numeric_sequence(values, label, non_negative=False):
+            if isinstance(values, (str, bytes)):
+                kind = "non-negative" if non_negative else "finite"
+                raise TypeError(f"{label} must be a 1D sequence of {kind} numbers")
+            # Check before _to_numpy/np.asarray drops masks from MaskedArray inputs.
+            if np.ma.is_masked(values):
+                raise ValueError(f"{label} must not contain masked values")
+            if isinstance(values, list) and any(
+                isinstance(v, (bool, np.bool_)) for v in values
             ):
-                raise ValueError("errors must contain only numeric values")
-            errors = _to_numpy(errors)
-            raw_errors = np.asarray(errors, dtype=object)
-            if raw_errors.ndim != 1:
-                raise ValueError("errors must be a 1D sequence")
-            if raw_errors.size != len(feature_names):
-                raise ValueError("errors must have the same length as scores")
-            error_vals = []
-            for e in raw_errors.tolist():
-                if not isinstance(e, (str, bytes)):
-                    e = _plain_scalar(e, "errors entry")
-                if isinstance(e, (bool, np.bool_)) or not isinstance(e, (int, float)):
-                    raise ValueError("errors must contain only numeric values")
-                e_float = float(e)
-                if not math.isfinite(e_float) or e_float < 0:
-                    raise ValueError(
-                        "errors must contain only finite non-negative numbers"
-                    )
-                error_vals.append(e_float)
+                raise ValueError(f"{label} must contain only numeric values")
+            if isinstance(values, list) and any(v is np.ma.masked for v in values):
+                raise ValueError(f"{label} must not contain masked values")
+            raw = np.asarray(_to_numpy(values), dtype=object)
+            if raw.ndim != 1:
+                raise ValueError(f"{label} must be a 1D sequence")
+            if raw.size != len(feature_names):
+                if non_negative:
+                    raise ValueError(f"{label} must have the same length as scores")
+                raise ValueError(f"names and {label} must have the same length")
+
+            validated = []
+            for v in raw.tolist():
+                if v is np.ma.masked or np.ma.is_masked(v):
+                    raise ValueError(f"{label} must not contain masked values")
+                if not isinstance(v, (str, bytes)):
+                    v = _plain_scalar(v, f"{label} entry")
+                if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float)):
+                    raise ValueError(f"{label} must contain only numeric values")
+                try:
+                    v_float = float(v)
+                    is_finite = math.isfinite(v_float)
+                except OverflowError:
+                    is_finite = False
+                if not is_finite or (non_negative and v_float < 0):
+                    if non_negative:
+                        raise ValueError(
+                            f"{label} must contain only finite non-negative numbers"
+                        )
+                    raise ValueError(f"{label} must contain only finite numeric values")
+                validated.append(v_float if non_negative else v)
+            return validated
+
+        score_vals = _validate_numeric_sequence(scores, "scores")
+        error_vals = (
+            _validate_numeric_sequence(errors, "errors", non_negative=True)
+            if errors is not None
+            else None
+        )
 
         if sort_by not in ("abs", "value", "none"):
             raise ValueError(
