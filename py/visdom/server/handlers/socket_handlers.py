@@ -336,7 +336,17 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                         target_subs=[self],
                     )
                     return
-                await save_layouts_off_loop(self, layouts)
+                try:
+                    await save_layouts_off_loop(self, layouts)
+                except Exception as exc:
+                    logging.error(f"save_layouts: failed to save layouts: {exc}")
+                    notify(
+                        self,
+                        "Layouts could not be saved due to a storage error.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
                 self.server_state.set_layouts(layouts)
                 self.broadcast_layouts()
 

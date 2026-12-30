@@ -500,7 +500,7 @@ def test_save_layouts_drops_non_string_data(env, bad_data):
 
 
 def test_save_layouts_leaves_memory_unchanged_on_storage_failure(env):
-    """A failed disk write does not mutate or broadcast in-memory layouts."""
+    """A failed disk write notifies the sender and leaves memory unchanged."""
     sub = open_sub(env)
     sub.messages.clear()
     env.layouts = '[["before", {}]]'
@@ -508,17 +508,20 @@ def test_save_layouts_leaves_memory_unchanged_on_storage_failure(env):
     with mock.patch.object(
         env.storage, "save_layouts", side_effect=OSError("disk full")
     ):
-        with pytest.raises(OSError, match="disk full"):
-            send(sub, cmd="save_layouts", data='[["after", {}]]')
+        send(sub, cmd="save_layouts", data='[["after", {}]]')
 
     assert env.layouts == '[["before", {}]]'
     assert "layout_update" not in commands(sub)
+    note = last(sub, "notification")["data"]
+    assert note["type"] == "error"
+    assert "could not be saved" in note["message"]
 
 
 def test_save_layouts_failure_keeps_newer_write(env):
-    """A failing save must not clobber a newer write that succeeded."""
+    """A failing save notifies the sender without clobbering a newer write."""
     first_sub = open_sub(env)
     second_sub = open_sub(env)
+    first_sub.messages.clear()
     second_sub.messages.clear()
     env.layouts = '[["initial", {}]]'
 
@@ -528,11 +531,13 @@ def test_save_layouts_failure_keeps_newer_write(env):
             raise OSError("disk full")
 
     with mock.patch.object(env.storage, "save_layouts", side_effect=fake_save_layouts):
-        with pytest.raises(OSError, match="disk full"):
-            send(first_sub, cmd="save_layouts", data='[["older", {}]]')
+        send(first_sub, cmd="save_layouts", data='[["older", {}]]')
 
     assert env.layouts == '[["newer", {}]]'
     assert "layout_update" not in commands(second_sub)
+    note = last(first_sub, "notification")["data"]
+    assert note["type"] == "error"
+    assert "could not be saved" in note["message"]
 
 
 # -- layout_item_update ------------------------------------------------------
