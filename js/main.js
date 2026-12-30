@@ -213,6 +213,8 @@ const App = () => {
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
   const localStorageTimer = useRef(null);
+  // env list from the last env_update; null until the first one arrives
+  const lastEnvList = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
   const latestRef = useRef({});
@@ -476,6 +478,8 @@ const App = () => {
   };
 
   const onEnvUpdate = (data) => {
+    const previousEnvList = lastEnvList.current;
+    lastEnvList.current = data;
     setStoreMeta((prev) => {
       const layoutLists = new Map(prev.layoutLists);
       const tagsByEnv = {};
@@ -494,6 +498,32 @@ const App = () => {
         layoutLists: layoutLists,
       };
     });
+
+    // An env deleted by another client only shows up here, as a shorter list.
+    // Clear the panes of a selected env that was listed and is now gone, but
+    // keep it selected, so panes drawn into it again still arrive.
+    if (previousEnvList === null) {
+      return;
+    }
+    const envIDs = latestRef.current.selection.envIDs;
+    const selectedEnvDeleted = envIDs.some(
+      (env) => previousEnvList.includes(env) && !data.includes(env)
+    );
+    if (!selectedEnvDeleted) {
+      return;
+    }
+    // Panes queued before the delete belong to the deleted env.
+    _pendingPanes.current = [];
+    _pendingPanesVersions.current = {};
+    const clearedStoreData = {
+      ...latestRef.current.storeData,
+      panes: {},
+      layout: [],
+    };
+    latestRef.current.storeData = clearedStoreData;
+    setStoreData(clearedStoreData);
+    setFocusedPaneID(null);
+    sendEnvQuery(envIDs, showAllEnvWindows);
   };
 
   const onTagsSync = (tagsByEnv) => {
