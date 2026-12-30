@@ -20,10 +20,12 @@ const RUNS = [
 test.describe('HParams Pane', () => {
   let eid;
   let envs;
+  let additionalEnvs;
 
   test.beforeEach(async ({ page, request }) => {
     eid = 'hparams-' + Date.now();
     envs = RUNS.map((_, i) => `${eid}-run${i}`);
+    additionalEnvs = [];
     const post = async (route, data) => {
       const response = await request.post(route, { data });
       expect(response.ok()).toBeTruthy();
@@ -37,7 +39,7 @@ test.describe('HParams Pane', () => {
   });
 
   test.afterEach(async ({ request }) => {
-    for (const env of [eid, ...envs]) {
+    for (const env of [eid, ...envs, ...additionalEnvs]) {
       await request.post('/delete_env', { data: { eid: env } });
     }
   });
@@ -77,30 +79,55 @@ test.describe('HParams Pane', () => {
     page,
     request,
   }) => {
+    const wideEid = `${eid}-wide`;
+    const wideEnvs = [-1e308, 0.5, 1e308, 0.75, -0.25].map(
+      (_, index) => `${wideEid}-run${index}`
+    );
+    additionalEnvs = [wideEid, ...wideEnvs];
     const wideValues = [-1e308, 0.5, 1e308, 0.75, -0.25];
-    for (const [index, env] of envs.entries()) {
+    const wideIntegerValues = [-1e308, 0, 1e308, 2e307, -2e307];
+    for (const [index, env] of wideEnvs.entries()) {
       const response = await request.post('/experiments/log', {
-        data: { eid: env, params: { wide_range: wideValues[index] } },
+        data: {
+          eid: env,
+          params: {
+            wide_range: wideValues[index],
+            wide_integer_range: wideIntegerValues[index],
+          },
+        },
       });
       expect(response.ok()).toBeTruthy();
     }
     const response = await request.post('/experiments/hparams', {
-      data: { eid, env_ids: envs },
+      data: { eid: wideEid, env_ids: wideEnvs },
     });
     expect(response.ok()).toBeTruthy();
-    await page.goto(`/env/${eid}`);
+    await page.goto(`/env/${wideEid}`);
 
-    const handles = page.locator('.hparams-filter-range .rc-slider-handle');
-    await expect(handles).toHaveCount(2);
-    await expect(handles.first()).toHaveAttribute('aria-valuemin', '-1');
-    await expect(handles.first()).toHaveAttribute('aria-valuemax', '1');
-    await expect(handles.first()).toHaveAttribute('aria-valuenow', '-1');
+    for (const label of ['wide_range', 'wide_integer_range']) {
+      const filter = page
+        .locator('.hparams-filter-row')
+        .filter({ hasText: label });
+      const handles = filter.locator('.rc-slider-handle');
+      await expect(handles).toHaveCount(2);
+      await expect(handles.first()).toHaveAttribute('aria-valuemin', '-1');
+      await expect(handles.first()).toHaveAttribute('aria-valuemax', '1');
+      await expect(handles.first()).toHaveAttribute('aria-valuenow', '-1');
+      await expect(handles.first()).toHaveAttribute(
+        'aria-valuetext',
+        '-1e+308'
+      );
+      await expect(handles.last()).toHaveAttribute('aria-valuetext', '1e+308');
 
-    await handles.first().focus();
-    await page.keyboard.press('ArrowRight');
-    await expect(handles.first()).toHaveAttribute('aria-valuenow', '-0.98');
-    await expect(
-      page.locator('.hparams-filter-bounds span').first()
-    ).toContainText('-9.8e307');
+      await handles.first().focus();
+      await page.keyboard.press('ArrowRight');
+      await expect(handles.first()).toHaveAttribute('aria-valuenow', '-0.98');
+      await expect(
+        filter.locator('.hparams-filter-bounds span').first()
+      ).toHaveText('-9.8e+307');
+      await expect(
+        filter.locator('.hparams-filter-bounds span').last()
+      ).toHaveText('1e+308');
+    }
   });
 });

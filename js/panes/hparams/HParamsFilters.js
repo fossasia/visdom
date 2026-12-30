@@ -41,11 +41,17 @@ const RangeFilter = ({ spec, entry, onChange }) => {
   }, [entry, spec.min, spec.max]);
 
   const commit = (next) => {
+    const toOriginalValue = (value, index) => {
+      if (value === bounds[index] / scale) return bounds[index];
+      if (value === spec.min / scale) return spec.min;
+      if (value === spec.max / scale) return spec.max;
+      return value * scale;
+    };
     setDragging(null);
     onChange(spec.id, {
       ...entryFor(spec, entry),
-      lo: next[0] * scale,
-      hi: next[1] * scale,
+      lo: toOriginalValue(next[0], 0),
+      hi: toOriginalValue(next[1], 1),
     });
   };
 
@@ -59,12 +65,13 @@ const RangeFilter = ({ spec, entry, onChange }) => {
         range
         min={spec.min / scale}
         max={spec.max / scale}
-        step={spec.step / scale}
+        step={spec.step}
         value={sliderValue}
         allowCross={false}
         onChange={(next) => setDragging(next)}
         onChangeComplete={commit}
         ariaLabelForHandle={[spec.label + ' minimum', spec.label + ' maximum']}
+        ariaValueTextFormatterForHandle={(value) => formatValue(value * scale)}
       />
     </div>
   );

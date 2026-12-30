@@ -428,11 +428,12 @@ export function buildFilterSpecs(records, columns) {
       const scale = Number.isFinite(span)
         ? 1
         : Math.max(Math.abs(extent.min), Math.abs(extent.max));
-      const step = integral
-        ? 1
-        : Number.isFinite(span)
-          ? span / 100 || 1
-          : ((extent.max / scale - extent.min / scale) / 100) * scale;
+      const step =
+        scale > 1
+          ? (extent.max / scale - extent.min / scale) / 100
+          : integral
+            ? 1
+            : span / 100 || 1;
       specs.push({
         id: col.id,
         label: col.label,
