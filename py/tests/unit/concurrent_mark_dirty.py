@@ -286,3 +286,70 @@ def test_mark_dirty_stress_test():
     assert (
         elapsed < 10.0
     ), f"Stress test took too long ({elapsed:.2f}s), possible lock contention issue"
+
+
+def test_held_envs_via_handler_delegation():
+    """Test that handlers can use hold_env/release_env through delegation"""
+    from visdom.server.server_state import StateAccessorsMixin
+
+    # Create a mock handler that uses StateAccessorsMixin
+    class MockHandler(StateAccessorsMixin):
+        def __init__(self, server_state):
+            self.server_state = server_state
+
+    state = _minimal_server_state()
+    handler = MockHandler(state)
+    eid = "test_env"
+
+    # Verify handler has the delegation methods
+    assert hasattr(handler, "hold_env"), "Handler should have hold_env method"
+    assert hasattr(handler, "release_env"), "Handler should have release_env method"
+
+    # Test hold and release via handler
+    handler.hold_env(eid)
+    assert state.held_envs[eid] == 1, "held_envs should be incremented"
+
+    handler.hold_env(eid)
+    assert state.held_envs[eid] == 2, "held_envs should be incremented again"
+
+    handler.release_env(eid)
+    assert state.held_envs[eid] == 1, "held_envs should be decremented"
+
+    handler.release_env(eid)
+    assert (
+        eid not in state.held_envs
+    ), "held_envs should be removed when count reaches 0"
+
+
+def test_held_envs_concurrent_via_handler():
+    """Test that held_envs is thread-safe when accessed via handlers"""
+    from visdom.server.server_state import StateAccessorsMixin
+
+    class MockHandler(StateAccessorsMixin):
+        def __init__(self, server_state):
+            self.server_state = server_state
+
+    state = _minimal_server_state()
+    handler = MockHandler(state)
+    eid = "concurrent_held_env"
+    num_threads = 10
+    iterations = 100
+
+    def hold_and_release():
+        for _ in range(iterations):
+            handler.hold_env(eid)
+            handler.release_env(eid)
+
+    threads = []
+    for _ in range(num_threads):
+        t = threading.Thread(target=hold_and_release, daemon=True)
+        threads.append(t)
+        t.start()
+
+    for thread in threads:
+        thread.join(timeout=5.0)
+
+    # After all hold/release pairs complete, count should be 0
+    assert (
+        eid not in state.held_envs
+    ), f"held_envs should be empty, got {state.held_envs.get(eid, 0)}"

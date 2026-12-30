@@ -122,6 +122,14 @@ class StateAccessorsMixin:
     def held_envs(self):
         return self.server_state.held_envs
 
+    def hold_env(self, eid):
+        """Delegate to server_state's thread-safe hold_env method."""
+        return self.server_state.hold_env(eid)
+
+    def release_env(self, eid):
+        """Delegate to server_state's thread-safe release_env method."""
+        return self.server_state.release_env(eid)
+
     @property
     def deleting_envs(self):
         return self.server_state.deleting_envs
