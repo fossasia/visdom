@@ -1452,6 +1452,14 @@ class EnvHandler(BaseHandler):
                     ):
                         undo_count = await warm_env(self, eid)
                         deleted_during_warm = watch.deleted
+                    if deleted_during_warm:
+                        notify(
+                            self,
+                            "Could not load environment: environment was deleted",
+                            type="error",
+                            target_subs=[self.subs[sid]],
+                        )
+                        return
                     load_env(
                         self.state,
                         eid,
