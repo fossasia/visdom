@@ -80,10 +80,10 @@ var TablePane = function (props) {
   // private events
   // --------------
 
-  const editCell = (r, c, value) =>
-    sendTableEdit(envID, id, 'edit_cell', { row: r, col: c, value });
-  const editHeader = (c, value) =>
-    sendTableEdit(envID, id, 'edit_header', { col: c, value });
+  const editCell = (r, c, value, seq) =>
+    sendTableEdit(envID, id, 'edit_cell', { row: r, col: c, value }, seq);
+  const editHeader = (c, value, seq) =>
+    sendTableEdit(envID, id, 'edit_header', { col: c, value }, seq);
   const addRow = () =>
     sendTableEdit(envID, id, 'add_row', { values: headers.map(() => '') });
   const deleteRow = (r) => sendTableEdit(envID, id, 'delete_row', { row: r });
@@ -245,9 +245,15 @@ var TablePane = function (props) {
                         type="text"
                         value={h}
                         propId={c}
-                        updateValue={(_, value) => editHeader(c, value)}
+                        updateValue={(_, value, seq) =>
+                          editHeader(c, value, seq)
+                        }
                         blurStopPropagation={true}
-                        resetKey={props._tableResetKeys?.[`header:${c}`]}
+                        resetKey={
+                          props._tableResetKeys?.[`header:${c}`]?.key ??
+                          props._tableResetKeys?.[`header:${c}`]
+                        }
+                        resetSeq={props._tableResetKeys?.[`header:${c}`]?.seq}
                       />
                     ) : (
                       <span className="table-header-text">{formatCell(h)}</span>
@@ -310,10 +316,16 @@ var TablePane = function (props) {
                             type="text"
                             value={cell}
                             propId={c}
-                            updateValue={(_, value) => editCell(r, c, value)}
+                            updateValue={(_, value, seq) =>
+                              editCell(r, c, value, seq)
+                            }
                             blurStopPropagation={true}
                             resetKey={
+                              props._tableResetKeys?.[`cell:${r}:${c}`]?.key ??
                               props._tableResetKeys?.[`cell:${r}:${c}`]
+                            }
+                            resetSeq={
+                              props._tableResetKeys?.[`cell:${r}:${c}`]?.seq
                             }
                           />
                           {isFirst && (

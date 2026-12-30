@@ -48,7 +48,7 @@ import ToastContainer from './toasts/ToastContainer';
 import { showToast } from './toasts/toastEvents';
 import ConnectionIndicator from './topbar/ConnectionIndicator';
 import EnvControls from './topbar/EnvControls';
-import FilterControls from './topbar/FilterControls';
+import FilterControls, { parseFilterRegex } from './topbar/FilterControls';
 import ViewControls from './topbar/ViewControls';
 import WorkspaceBadge from './topbar/WorkspaceBadge';
 import WidthProvider from './Width';
@@ -149,6 +149,8 @@ const PaneWrapper = React.memo(
     return true;
   }
 );
+
+const MAX_PENDING_RESIZES_PER_WIN = 32;
 
 const App = () => {
   // -------------- //
@@ -260,13 +262,12 @@ const App = () => {
   const keyLS = (key, envID = selection.envIDs[0]) => envID + '_' + key;
 
   // Ensure the regex filter is valid
-  const getValidFilter = (filter) => {
-    try {
-      return new RegExp(filter, 'i');
-    } catch (e) {
-      return new RegExp('', 'i');
-    }
-  };
+  const getValidFilter = (filter) => parseFilterRegex(filter).regex;
+
+  const filterValidation = useMemo(
+    () => parseFilterRegex(filterString),
+    [filterString]
+  );
 
   const showSavedStateRecoveryToast = () => {
     if (savedStateRecoveryToastShown.current) return;
@@ -541,6 +542,7 @@ const App = () => {
     }
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
+      pendingResizesRef.current.delete(paneID);
       if (tellServer) {
         sendPaneClose(paneID, latestRef.current.selection.envIDs[0]);
       }
@@ -825,6 +827,9 @@ const App = () => {
         superseded: false,
       });
     }
+    if (queue.length > MAX_PENDING_RESIZES_PER_WIN) {
+      queue.splice(0, queue.length - MAX_PENDING_RESIZES_PER_WIN);
+    }
     pendingResizesRef.current.set(win, queue);
   };
 
@@ -1044,7 +1049,7 @@ const App = () => {
     }
     let layoutLists = new Map();
     for (let envName of Object.keys(layoutsObj)) {
-      let layoutList = new Map();
+      let layoutList = new Map([[DEFAULT_LAYOUT, new Map()]]);
       for (let layoutName of Object.keys(layoutsObj[envName])) {
         let layoutMap = new Map();
         for (let contentID of Object.keys(layoutsObj[envName][layoutName])) {
@@ -1246,7 +1251,7 @@ const App = () => {
       if (item !== undefined) layoutById.set(item.i, item);
     }
 
-    let filter = getValidFilter(filterString);
+    let filter = filterValidation.regex;
 
     return Object.keys(storeData.panes).map((id) => {
       let pane = storeData.panes[id];
@@ -1306,7 +1311,7 @@ const App = () => {
   }, [
     storeData.panes,
     storeData.layout,
-    filterString,
+    filterValidation,
     focusedPaneID,
     selection.envIDs,
   ]);
@@ -1441,6 +1446,7 @@ const App = () => {
   let filterControl = (
     <FilterControls
       filter={filterString}
+      error={filterValidation.error}
       onFilterChange={(ev) => {
         let nextFilterString = ev.target.value;
         setFilterString(nextFilterString);
@@ -1456,7 +1462,7 @@ const App = () => {
 
   const onStorageRefused = (data) => {
     if (!data || typeof data !== 'object') return;
-    const { cmd, eid, win, op, row, col, item, prev_eid: prevEid } = data;
+    const { cmd, eid, win, op, row, col, item, prev_eid: prevEid, seq } = data;
     const activeSelection = latestRef.current.selection;
 
     if (cmd === 'save') {
@@ -1707,6 +1713,8 @@ const App = () => {
     };
     const resetField = resetKeyByCmd[cmd];
     if (resetField && win !== undefined) {
+      const normalizedSeq =
+        typeof seq === 'number' && Number.isInteger(seq) ? seq : null;
       setStoreData((prev) => {
         const pane = prev.panes[win];
         if (!pane) return prev;
@@ -1714,6 +1722,9 @@ const App = () => {
           ...pane,
           [resetField]: (pane[resetField] || 0) + 1,
         };
+        if (cmd === 'update_comment') {
+          nextPane._commentResetSeq = normalizedSeq;
+        }
         if (cmd === 'table_edit') {
           let cellKey = null;
           if (op === 'edit_header' && typeof col === 'number') {
@@ -1727,9 +1738,14 @@ const App = () => {
           }
           if (cellKey) {
             const prevKeys = pane._tableResetKeys || {};
+            const prevEntry = prevKeys[cellKey];
+            const prevCount =
+              prevEntry && typeof prevEntry === 'object'
+                ? prevEntry.key || 0
+                : prevEntry || 0;
             nextPane._tableResetKeys = {
               ...prevKeys,
-              [cellKey]: (prevKeys[cellKey] || 0) + 1,
+              [cellKey]: { key: prevCount + 1, seq: normalizedSeq },
             };
           }
         }

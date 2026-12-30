@@ -193,6 +193,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 "win": msg.get("win"),
                 "op": msg.get("op"),
             }
+            seq = msg.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                refused_data["seq"] = seq
             if cmd == "save":
                 refused_data["prev_eid"] = msg.get("prev_eid")
                 raw_eid = msg.get("eid")

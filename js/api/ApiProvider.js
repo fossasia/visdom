@@ -433,7 +433,7 @@ const ApiProvider = ({ children }) => {
     });
   };
 
-  const sendCommentUpdate = (envID, win, comment) => {
+  const sendCommentUpdate = (envID, win, comment, seq) => {
     if (win === null || sessionInfo.readonly) {
       return;
     }
@@ -442,10 +442,11 @@ const ApiProvider = ({ children }) => {
       eid: envID,
       win: win,
       data: comment,
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 
-  const sendTableEdit = (envID, win, op, data) => {
+  const sendTableEdit = (envID, win, op, data, seq) => {
     if (win === null || sessionInfo.readonly) {
       return;
     }
@@ -455,6 +456,7 @@ const ApiProvider = ({ children }) => {
       win: win,
       op: op,
       data: data,
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 

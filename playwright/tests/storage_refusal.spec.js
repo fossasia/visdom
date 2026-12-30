@@ -16,6 +16,9 @@ function buildRefusalFrames(msg, savedLayouts, extra = {}) {
     win: msg.win !== undefined ? msg.win : null,
     op: msg.op !== undefined ? msg.op : null,
   };
+  if (msg.seq !== undefined) {
+    data.seq = msg.seq;
+  }
   if (msg.cmd === 'save') {
     data.prev_eid = msg.prev_eid !== undefined ? msg.prev_eid : null;
     if (extra.envExists !== undefined) {
@@ -1321,6 +1324,335 @@ test.describe('Storage refusal UI rollback', () => {
         }, eid + '_txt')
       )
       .toBe(midItem.w);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('preserves newer comment draft when earlier comment save is refused', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-comment-race-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        opts: { comment: 'orig' },
+        data: [{ type: 'text', content: 'comment race' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseCount = 0;
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => {
+        if (msg.cmd === 'update_comment' && refuseCount === 0) {
+          refuseCount += 1;
+          return true;
+        }
+        return false;
+      },
+      { gate: firstGate }
+    );
+
+    await page.goto('/env/' + eid);
+    const pane = page.locator('.layout .window').first();
+    await pane.locator('button[title="comment"]').click();
+    const textarea = pane.locator('textarea.comment-textarea');
+    await expect(textarea).toHaveValue('orig');
+
+    // Draft 1 triggers the gated refusal via blur (must still include seq!).
+    await textarea.fill('draft one');
+    await textarea.blur();
+    await expect.poll(() => refused.length).toBe(1);
+    expect(typeof refused[0].seq).toBe('number');
+
+    // Type draft 2 AND wait for its debounce to send so no timer is active
+    // when refusal 1 arrives, verifying seq matching protects draft 2.
+    await textarea.focus();
+    await textarea.fill('draft two');
+    await expect
+      .poll(async () => {
+        const r = await request.post('/env_state', { data: { eid } });
+        if (!r.ok()) return '';
+        const body = await r.json();
+        return body.txt ? body.txt.comment : '';
+      })
+      .toBe('draft two');
+
+    releaseFirst();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    // Wait briefly so any stale reset effect from storage_refused has run.
+    await page.waitForTimeout(300);
+    await expect(textarea).toHaveValue('draft two');
+  });
+
+  test('preserves newer table cell edit when earlier edit is refused', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-table-race-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'tbl',
+        data: [
+          {
+            type: 'table',
+            editable: true,
+            content: { headers: ['Name'], rows: [['alpha']] },
+          },
+        ],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseCount = 0;
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => {
+        if (
+          msg.cmd === 'table_edit' &&
+          msg.op === 'edit_cell' &&
+          refuseCount === 0
+        ) {
+          refuseCount += 1;
+          return true;
+        }
+        return false;
+      },
+      { gate: firstGate }
+    );
+
+    await page.goto('/env/' + eid);
+    const cellInput = page.locator('tbody .table-cell input').first();
+    await expect(cellInput).toHaveValue('alpha');
+
+    // Edit 1 is refused (gated); submit edit 2 before refusal 1 arrives.
+    await cellInput.fill('first');
+    await cellInput.press('Enter');
+    await expect.poll(() => refused.length).toBe(1);
+
+    await cellInput.fill('second');
+    await cellInput.press('Enter');
+    await expect
+      .poll(async () => {
+        const r = await request.post('/env_state', { data: { eid } });
+        if (!r.ok()) return '';
+        const body = await r.json();
+        return body.tbl ? body.tbl.content.rows[0][0] : '';
+      })
+      .toBe('second');
+
+    releaseFirst();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await page.waitForTimeout(300);
+    await expect(cellInput).toHaveValue('second');
+    expect(typeof refused[0].seq).toBe('number');
+  });
+
+  test('reverts embeddings pane comment when refused', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-emb-comment-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'emb',
+        opts: { title: 'Emb test', comment: 'emb orig' },
+        data: [
+          {
+            type: 'embeddings',
+            content: {
+              data: [
+                {
+                  position: [-0.5, 0],
+                  group: 0,
+                  name: 'E0',
+                  label: 0,
+                  idx: 0,
+                },
+                {
+                  position: [0.5, 0],
+                  group: 1,
+                  name: 'E1',
+                  label: 1,
+                  idx: 1,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'update_comment'
+    );
+
+    await page.goto('/env/' + eid);
+    const pane = page.locator('.layout .window').first();
+    await pane.locator('button[title="comment"]').click();
+    const textarea = pane.locator('textarea.comment-textarea');
+    await expect(textarea).toHaveValue('emb orig');
+
+    await textarea.fill('emb unsaved');
+    await textarea.blur();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(textarea).toHaveValue('emb orig');
+    expect(refused).toHaveLength(1);
+    expect(typeof refused[0].seq).toBe('number');
+  });
+
+  test('rolls back cleanly after repeated accepted resizes', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-resize-bounded-' + Date.now();
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'txt',
+        data: [{ type: 'text', content: 'bounded resize queue' }],
+      },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = false;
+    let savedItem = null;
+    let seenResizeCount = 0;
+    const isPolling =
+      (testInfo.project.metadata || {}).transport === 'polling' ||
+      testInfo.project.name.endsWith('-polling');
+    if (isPolling) {
+      page.on('request', (req) => {
+        if (req.url().includes('/socket_wrap') && req.method() === 'POST') {
+          const data = req.postData() || '';
+          if (data.includes('layout_item_update')) {
+            seenResizeCount += 1;
+          }
+        }
+      });
+    } else {
+      page.on('websocket', (ws) => {
+        ws.on('framesent', (frame) => {
+          if (
+            typeof frame.payload === 'string' &&
+            frame.payload.includes('layout_item_update')
+          ) {
+            seenResizeCount += 1;
+          }
+        });
+      });
+    }
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        getRefusalExtra: () => (savedItem ? { item: savedItem } : {}),
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    const handle = gridItem.locator('.react-resizable-handle');
+
+    // Run 34 accepted resizes (> MAX_PENDING_RESIZES_PER_WIN = 32).
+    for (let i = 0; i < 34; i += 1) {
+      const box = await handle.boundingBox();
+      const dx = i % 2 === 0 ? 70 : -70;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(
+        box.x + box.width / 2 + dx,
+        box.y + box.height / 2,
+        { steps: 1 }
+      );
+      await page.mouse.up();
+    }
+    await expect.poll(() => seenResizeCount).toBeGreaterThanOrEqual(34);
+
+    // One final accepted resize to a distinct wider size.
+    const baseBox = await gridItem.boundingBox();
+    const preResp = await request.get(
+      '/download_env?eid=' + encodeURIComponent(eid)
+    );
+    const preBody = preResp.ok() ? await preResp.json() : {};
+    const prevW =
+      preBody.reload && preBody.reload.txt ? preBody.reload.txt.w : 0;
+    const hAccepted = await handle.boundingBox();
+    await page.mouse.move(
+      hAccepted.x + hAccepted.width / 2,
+      hAccepted.y + hAccepted.height / 2
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      hAccepted.x + hAccepted.width / 2 + 120,
+      hAccepted.y + 40,
+      { steps: 3 }
+    );
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(baseBox.width + 40);
+    const acceptedBox = await gridItem.boundingBox();
+    await expect
+      .poll(async () => {
+        const r = await request.get(
+          '/download_env?eid=' + encodeURIComponent(eid)
+        );
+        if (!r.ok()) return 0;
+        const body = await r.json();
+        return body.reload && body.reload.txt ? body.reload.txt.w : 0;
+      })
+      .toBeGreaterThan(prevW);
+    const postResp = await request.get(
+      '/download_env?eid=' + encodeURIComponent(eid)
+    );
+    const postBody = await postResp.json();
+    savedItem = postBody.reload.txt;
+
+    // Refused resize after the burst must snap back to the last accepted size.
+    refuseEnabled = true;
+    const hRefused = await handle.boundingBox();
+    await page.mouse.move(
+      hRefused.x + hRefused.width / 2,
+      hRefused.y + hRefused.height / 2
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      hRefused.x + hRefused.width / 2 + 180,
+      hRefused.y + 80,
+      { steps: 3 }
+    );
+    await page.mouse.up();
+
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect
+      .poll(async () => {
+        const after = await gridItem.boundingBox();
+        return (
+          Math.abs(after.width - acceptedBox.width) < 10 &&
+          Math.abs(after.height - acceptedBox.height) < 10
+        );
+      })
+      .toBe(true);
     expect(refused).toHaveLength(1);
   });
 });

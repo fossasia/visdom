@@ -41,6 +41,7 @@ var Pane = forwardRef((props, ref) => {
   const commentSaveTimeout = useRef(null);
   const isEditingComment = useRef(false);
   const latestCommentTextRef = useRef(commentText);
+  const commentEditSeqRef = useRef(0);
 
   useEffect(() => {
     if (!isEditingComment.current) {
@@ -51,6 +52,11 @@ var Pane = forwardRef((props, ref) => {
 
   useEffect(() => {
     if (!props._commentResetKey) return;
+    const isStaleRefusal =
+      props._commentResetSeq != null
+        ? props._commentResetSeq !== commentEditSeqRef.current
+        : commentSaveTimeout.current !== null;
+    if (isStaleRefusal) return;
     clearTimeout(commentSaveTimeout.current);
     commentSaveTimeout.current = null;
     isEditingComment.current = false;
@@ -61,24 +67,28 @@ var Pane = forwardRef((props, ref) => {
   useEffect(() => {
     return () => {
       if (commentSaveTimeout.current) {
-        flushCommentSave(latestCommentTextRef.current);
+        flushCommentSave(
+          latestCommentTextRef.current,
+          commentEditSeqRef.current
+        );
       }
     };
   }, []);
 
-  const flushCommentSave = (value) => {
+  const flushCommentSave = (value, seq) => {
     clearTimeout(commentSaveTimeout.current);
     commentSaveTimeout.current = null;
-    sendCommentUpdate(props.envID, id, value);
+    sendCommentUpdate(props.envID, id, value, seq);
   };
 
   const handleCommentChange = (ev) => {
     const value = ev.target.value;
+    const editSeq = ++commentEditSeqRef.current;
     setCommentText(value);
     latestCommentTextRef.current = value;
     clearTimeout(commentSaveTimeout.current);
     commentSaveTimeout.current = setTimeout(() => {
-      flushCommentSave(value);
+      flushCommentSave(value, editSeq);
     }, COMMENT_SAVE_DEBOUNCE_MS);
   };
 
@@ -237,7 +247,7 @@ var Pane = forwardRef((props, ref) => {
               }}
               onBlur={() => {
                 isEditingComment.current = false;
-                flushCommentSave(commentText);
+                flushCommentSave(commentText, commentEditSeqRef.current);
               }}
               onChange={handleCommentChange}
               readOnly={!!sessionInfo?.readonly}

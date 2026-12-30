@@ -1000,3 +1000,43 @@ def test_a_full_workspace_save_refusal_reports_cold_lazy_env_exists(
             "env_exists": True,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "cmd,seq,expected_seq",
+    [
+        ("update_comment", 7, 7),
+        ("table_edit", 0, 0),
+        ("update_comment", True, None),
+        ("update_comment", "7", None),
+        ("update_comment", 7.5, None),
+    ],
+)
+def test_a_full_workspace_refusal_echoes_only_integer_seq(
+    gated_app, inline_executor, cmd, seq, expected_seq
+):
+    gated_app.workspace_manager.full["ws-a"] = "out of storage"
+    space = gated_app.workspace_env_manager.space("ws-a")
+    space.state["main"] = {"jsons": {}, "reload": {}}
+    sub = keyed_socket(
+        SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
+    )
+    sub.open()
+    sub.messages.clear()
+
+    payload = {"cmd": cmd, "eid": "main", "win": "w1", "seq": seq}
+    if cmd == "table_edit":
+        payload["op"] = "edit_cell"
+        payload["data"] = {"row": 0, "col": 0, "value": "x"}
+    else:
+        payload["data"] = "draft"
+
+    asyncio.run(sub.on_message(json.dumps(payload)))
+
+    msgs = [json.loads(m) for m in sub.messages]
+    refused = [m["data"] for m in msgs if m["command"] == "storage_refused"]
+    assert len(refused) == 1
+    if expected_seq is None:
+        assert "seq" not in refused[0]
+    else:
+        assert refused[0]["seq"] == expected_seq

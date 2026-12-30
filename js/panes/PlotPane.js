@@ -51,6 +51,37 @@ const isLinePlot = (trace) =>
   trace['mode'] == 'lines' &&
   trace['meta'] !== 'mesh';
 
+// Indices of the points Plotly draws; a missing value is a gap in the line.
+const drawnPoints = ({ x, y }) => {
+  const drawn = [];
+  if (!x || !y) return drawn;
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    // x can also be a date or a category, so only rule out missing values
+    const hasX = x[i] != null && !Number.isNaN(x[i]);
+    // isNumericValue accepts Infinity, which Plotly does not draw
+    if (hasX && isNumericValue(y[i]) && Number.isFinite(Number(y[i])))
+      drawn.push(i);
+  }
+  return drawn;
+};
+
+// The y values from the first to the last drawn point, with a straight line
+// across each gap.
+const fillGaps = (y, drawn) => {
+  const filled = [];
+  for (let k = 1; k < drawn.length; k++) {
+    const from = drawn[k - 1];
+    const to = drawn[k];
+    filled.push(Number(y[from]));
+    for (let i = from + 1; i < to; i++) {
+      const part = (i - from) / (to - from);
+      filled.push(y[from] * (1 - part) + y[to] * part);
+    }
+  }
+  filled.push(Number(y[drawn[drawn.length - 1]]));
+  return filled;
+};
+
 const AXIS_ATTR = { x: 'xaxis', y: 'yaxis' };
 
 // Match Plotly ISO date strings (requiring at least YYYY-MM) so bare numbers
@@ -71,14 +102,15 @@ const isNumericValue = (val) =>
     val.trim() !== '' &&
     Number.isFinite(Number(val)));
 
-const inferDataAxisType = (plotContent, axisCoord) => {
+// axisID is Plotly's short name for an axis, like 'x', 'y' or 'y2'
+const inferDataAxisType = (plotContent, axisID) => {
+  const axisCoord = axisID[0];
   const axisAttr = AXIS_ATTR[axisCoord];
   const traces = Array.isArray(plotContent?.data) ? plotContent.data : [];
   const values = [];
   for (const trace of traces) {
     if (!trace) continue;
-    const traceAxis = trace[axisAttr];
-    if (traceAxis && traceAxis !== axisCoord) continue;
+    if ((trace[axisAttr] || axisCoord) !== axisID) continue;
     const seq = trace[axisCoord];
     if (
       ArrayBuffer.isView(seq) &&
@@ -113,10 +145,10 @@ const inferDataAxisType = (plotContent, axisCoord) => {
   return 'category';
 };
 
-const resolveAxisType = (axis, plotContent, axisCoord, renderedType) => {
+const resolveAxisType = (axis, plotContent, axisID, renderedType) => {
   if (axis?.type && axis.type !== '-') return axis.type;
   if (renderedType && renderedType !== '-') return renderedType;
-  return inferDataAxisType(plotContent, axisCoord);
+  return inferDataAxisType(plotContent, axisID);
 };
 
 const mergeAxisZoom = (
@@ -124,20 +156,15 @@ const mergeAxisZoom = (
   newAxis,
   oldContent,
   newContent,
-  axisCoord,
+  axisID,
   renderedOldType
 ) => {
-  const newRangeSet = newAxis !== undefined && newAxis.autorange === false;
+  const newRangeSet = newAxis?.autorange === false;
   if (oldAxis === undefined || oldAxis.autorange !== false || newRangeSet) {
     return newAxis;
   }
-  const oldType = resolveAxisType(
-    oldAxis,
-    oldContent,
-    axisCoord,
-    renderedOldType
-  );
-  const newType = resolveAxisType(newAxis, newContent, axisCoord);
+  const oldType = resolveAxisType(oldAxis, oldContent, axisID, renderedOldType);
+  const newType = resolveAxisType(newAxis, newContent, axisID);
   if (oldType !== newType) {
     return newAxis;
   }
@@ -171,6 +198,35 @@ function disposePlot(plotElement) {
   }
 }
 
+const isScene = (key) => /^scene\d*$/.test(key);
+const TRACES_3D = [
+  'cone',
+  'isosurface',
+  'mesh3d',
+  'scatter3d',
+  'streamtube',
+  'surface',
+  'volume',
+];
+
+// On a scroll Plotly writes the camera from before it to the layout, so take
+// the camera from the scene itself. One set by the script is left alone.
+const keepCameras = (fullLayout, newContent, isUserCamera) => {
+  const newLayout = newContent.layout;
+  const scenes = (newContent.data || [])
+    .filter((trace) => TRACES_3D.includes(trace?.type))
+    .map((trace) => trace.scene || 'scene');
+  for (const key of new Set(scenes)) {
+    const scene = fullLayout?.[key]?._scene;
+    // there is no camera when WebGL is not available
+    if (!scene?.camera) continue;
+    const camera = newLayout[key]?.camera;
+    if (camera === undefined || isUserCamera(key, camera)) {
+      newLayout[key] = { ...newLayout[key], camera: scene.getCamera() };
+    }
+  }
+};
+
 var PlotPane = (props) => {
   const { contentID, type, selected } = props;
   const isHistory = type === 'plot_history';
@@ -188,6 +244,7 @@ var PlotPane = (props) => {
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const layoutUpdateTimeout = useRef(null);
+  const userCameras = useRef({});
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -394,28 +451,31 @@ var PlotPane = (props) => {
       const prevLayout = previousContent.layout || {};
       const nextLayout = content.layout || (content.layout = {});
       const fullLayout = plotlyRef.current?._fullLayout;
-      const mergedX = mergeAxisZoom(
-        prevLayout.xaxis,
-        nextLayout.xaxis,
-        previousContent,
-        content,
-        'x',
-        fullLayout?.xaxis?.type
-      );
-      if (mergedX !== nextLayout.xaxis) {
-        nextLayout.xaxis = mergedX;
+      const extraAxes = (content.data || [])
+        .flatMap((trace) => [trace?.xaxis, trace?.yaxis])
+        .filter((axisID) => /^[xy]\d+$/.test(axisID));
+      for (const axisID of new Set(['x', 'y', ...extraAxes])) {
+        const axis = axisID[0] + 'axis' + axisID.slice(1);
+        const merged = mergeAxisZoom(
+          prevLayout[axis],
+          nextLayout[axis],
+          previousContent,
+          content,
+          axisID,
+          fullLayout?.[axis]?.type
+        );
+        if (merged !== nextLayout[axis]) {
+          nextLayout[axis] = merged;
+        }
       }
-      const mergedY = mergeAxisZoom(
-        prevLayout.yaxis,
-        nextLayout.yaxis,
-        previousContent,
+      // an append reuses the layout, with the camera Plotly wrote to it
+      keepCameras(
+        fullLayout,
         content,
-        'y',
-        fullLayout?.yaxis?.type
+        (key, camera) =>
+          nextLayout === prevLayout &&
+          JSON.stringify(camera) === userCameras.current[key]
       );
-      if (mergedY !== nextLayout.yaxis) {
-        nextLayout.yaxis = mergedY;
-      }
     }
 
     newPlot();
@@ -442,6 +502,12 @@ var PlotPane = (props) => {
     if (!plotElement) return;
 
     const handleRelayout = (eventdata) => {
+      for (const key of Object.keys(plotElement.layout).filter(isScene)) {
+        userCameras.current[key] = JSON.stringify(
+          plotElement.layout[key].camera
+        );
+      }
+
       const touchedShapes = Object.keys(eventdata).some((k) =>
         k.includes('shapes')
       );
@@ -503,11 +569,13 @@ var PlotPane = (props) => {
         var smooth_d = smoothingCopy(d);
         var windowSize = 2 * smoothvalue + 1;
 
+        const drawn = drawnPoints(d);
+
         // remove legend of smoothed plot
         smooth_d.showlegend = false;
 
         // turn off smoothing for smoothvalue of 3 or too small arrays
-        if (windowSize < 5 || !smooth_d.x || smooth_d.x.length <= 5) {
+        if (windowSize < 5 || drawn.length <= 5) {
           d.opacity = 1.0;
 
           return smooth_d;
@@ -516,12 +584,20 @@ var PlotPane = (props) => {
         // savitzky golay requires the window size to be ≥ 5
         windowSize = Math.max(windowSize, 5);
 
+        // the filter reads a gap (null) as 0, so fill the gaps for it
+        const filled = fillGaps(d.y, drawn);
+
         // window size needs to be odd
-        if (smooth_d.x.length % 2 == 0)
-          windowSize = Math.min(windowSize, smooth_d.x.length - 1);
-        else windowSize = Math.min(windowSize, smooth_d.x.length);
-        smooth_d.y = sgg(smooth_d.y, smooth_d.x, {
-          windowSize: windowSize,
+        if (filled.length % 2 == 0)
+          windowSize = Math.min(windowSize, filled.length - 1);
+        else windowSize = Math.min(windowSize, filled.length);
+        const smoothed = sgg(filled, 1, { windowSize: windowSize });
+
+        // keep only the drawn points, so the gaps are empty (NaN) again
+        // Plotly would not redraw a plain array: datarevision is unchanged
+        smooth_d.y = new Float64Array(d.y.length).fill(NaN);
+        drawn.forEach((i) => {
+          smooth_d.y[i] = smoothed[i - drawn[0]];
         });
 
         // adapt color & transparency
