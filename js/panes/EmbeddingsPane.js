@@ -770,6 +770,9 @@ class Scene extends React.Component {
                 this.props.onGoBack();
               }}
               onKeyDown={(e) => {
+                if (e.ctrlKey || e.metaKey || e.altKey) {
+                  return;
+                }
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   if (!e.repeat) {
@@ -801,6 +804,9 @@ class Scene extends React.Component {
               this.setState({ selectMode: !this.state.selectMode });
             }}
             onKeyDown={(e) => {
+              if (e.ctrlKey || e.metaKey || e.altKey) {
+                return;
+              }
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 if (!e.repeat) {

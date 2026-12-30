@@ -414,7 +414,7 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
       }
     });
 
-    await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`/env/${env}`, { waitUntil: 'networkidle' });
     const pane = page.locator('.window').filter({
       has: page.getByText('Embedding keyboard controls', { exact: true }),
     });
@@ -429,31 +429,60 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await expect(backButton).toBeVisible();
     await expect(selectionButton).toBeVisible();
 
-    // Tab and Shift+Tab move focus away from both buttons.
+    // Tab and Shift+Tab move focus away from both buttons while keeping the pane focused.
+    const title = pane.getByText('Embedding keyboard controls', { exact: true });
+    await title.click();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
     await backButton.focus();
     await expect(backButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
     await page.keyboard.press('Tab');
     await expect(selectionButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
     await page.keyboard.press('Shift+Tab');
     await expect(backButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
     await page.keyboard.press('Tab');
     await expect(selectionButton).toBeFocused();
+    await expect(page.locator('.window.focus')).toHaveCount(1);
 
     // Back button has an accurate tooltip.
     await expect(backButton).toHaveAttribute('title', 'Go back');
 
-    // Space and Enter toggle selection mode; repeated keydown events are ignored.
-    const dispatchRepeatKey = (locator, key) =>
-      locator.evaluate((el, k) => {
+    // Modified Space/Enter shortcuts are ignored by both buttons.
+    const dispatchKey = (locator, init) =>
+      locator.evaluate((el, eventInit) => {
         const event = new KeyboardEvent('keydown', {
-          key: k,
-          repeat: true,
+          ...eventInit,
           bubbles: true,
           cancelable: true,
         });
         el.dispatchEvent(event);
         return event.defaultPrevented;
-      }, key);
+      }, init);
+
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+      expect(await dispatchKey(selectionButton, { key: ' ', ...mod })).toBe(
+        false
+      );
+      await expect(selectionHint).toBeHidden();
+      expect(await dispatchKey(backButton, { key: ' ', ...mod })).toBe(false);
+      expect(await dispatchKey(backButton, { key: 'Enter', ...mod })).toBe(
+        false
+      );
+      expect(popCount).toBe(0);
+    }
+
+    // Space and Enter toggle selection mode; repeated keydown events are ignored.
+    const dispatchRepeatKey = (locator, key) =>
+      dispatchKey(locator, { key, repeat: true });
 
     await page.keyboard.press('Space');
     await expect(selectionHint).toBeVisible();
