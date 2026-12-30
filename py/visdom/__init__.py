@@ -6879,8 +6879,12 @@ class Visdom(object):
         assert M >= 2, "X must have at least 2 dimensions (columns)"
 
         if Y is not None:
-            if np.ma.isMaskedArray(Y):
-                Y = Y.astype(float, copy=False).filled(np.nan)
+            if np.ma.is_masked(Y):
+                # Hidden placeholders may not be convertible to float.
+                scores = np.full(Y.shape, np.nan)
+                valid = ~np.ma.getmaskarray(Y)
+                scores[valid] = np.asarray(Y)[valid]
+                Y = scores
             Y = np.atleast_1d(np.squeeze(np.asarray(Y, dtype=float)))
             assert Y.ndim == 1, "Y must be a 1D vector"
             assert (
