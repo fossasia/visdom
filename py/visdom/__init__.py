@@ -4048,13 +4048,16 @@ class Visdom(object):
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
             tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
-            # Widen only integer inputs: np.abs(-32768) overflows in int16
+            # Widen integer inputs: np.abs(-32768) overflows in int16
             # and stays negative, which would scale clipped samples to the
             # opposite sign. Float64 represents every int32 sample exactly.
-            # Floating inputs keep their dtype so extended-precision samples
+            # float16 rounds 32767 up to 32768, which wraps; float32 is exact.
+            # Wider floats keep their dtype so extended-precision samples
             # that float64 would underflow or overflow stay intact.
             if np.issubdtype(tensor.dtype, np.integer):
                 work = tensor.astype(np.float64)
+            elif np.issubdtype(tensor.dtype, np.float16):
+                work = tensor.astype(np.float32)
             else:
                 work = tensor
             max_val = np.max(np.abs(work))
