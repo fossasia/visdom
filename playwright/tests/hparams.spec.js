@@ -233,3 +233,104 @@ test('group colors use the group order rather than run positions', async ({
     }
   }
 });
+
+const GROUPING_EDGE_CASES = [
+  {
+    name: 'keeps steps from runs with only null metric values',
+    param: 'lr',
+    runs: [
+      {
+        params: { lr: 0.1 },
+        history: [
+          [1, 10],
+          [3, 30],
+        ],
+      },
+      { params: { lr: 0.1 }, history: [[2, null]] },
+    ],
+    expected: [{ x: [1, 2, 3], y: [10, null, 30], count: [1, 0, 1] }],
+    note: '1 groups, 2 of 2 runs',
+  },
+  {
+    name: 'keeps numbered observations from mixed-step runs',
+    param: 'lr',
+    runs: [
+      {
+        params: { lr: 0.1 },
+        history: [
+          [2, 10],
+          [4, 30],
+        ],
+      },
+      {
+        params: { lr: 0.1 },
+        history: [
+          [2, 20],
+          [undefined, 99],
+          [4, 50],
+        ],
+      },
+    ],
+    expected: [{ x: [2, 4], y: [15, 40], count: [2, 2] }],
+    note: '1 groups, 2 of 2 runs',
+  },
+  {
+    name: 'does not group missing parameters by inherited constructor',
+    param: 'constructor',
+    runs: [
+      { params: { constructor: 'chosen' }, history: [[1, 10]] },
+      { params: { lr: 0.1 }, history: [[1, 50]] },
+    ],
+    expected: [{ x: [1], y: [10], count: [1] }],
+    note: '1 without parameter or logged steps',
+  },
+];
+
+for (const edge of GROUPING_EDGE_CASES) {
+  test(edge.name, async ({ page, request }) => {
+    const eid = 'hparams-edge-' + Date.now();
+    const envs = edge.runs.map((_, i) => eid + '-run' + i);
+    const post = async (route, data) => {
+      const response = await request.post(route, { data });
+      expect(response.ok()).toBeTruthy();
+    };
+    try {
+      for (const [i, run] of edge.runs.entries()) {
+        await post('/experiments/log', { eid: envs[i], params: run.params });
+        for (const [step, value] of run.history) {
+          await post('/experiments/log', {
+            eid: envs[i],
+            action: 'metrics',
+            step,
+            metrics: { loss: value },
+          });
+        }
+      }
+      await post('/experiments/hparams', { eid, env_ids: envs });
+      await page.goto('/env/' + eid);
+      await expect(page.locator('.content-hparams')).toBeVisible();
+      await page.getByLabel('Select all runs').check();
+      await page.getByRole('tab', { name: 'Metrics' }).click();
+      await page
+        .getByLabel('Group metrics by parameter')
+        .selectOption(edge.param);
+      const chart = page.locator('.hparams-metrics-plot');
+      const medians = () =>
+        chart.evaluate((el) =>
+          (el.data || [])
+            .filter((trace) => trace.customdata)
+            .map((trace) => ({
+              x: Array.from(trace.x),
+              y: Array.from(trace.y),
+              count: Array.from(trace.customdata),
+            }))
+        );
+      await expect.poll(medians).toEqual(edge.expected);
+      await expect(page.locator('.hparams-plot-note')).toContainText(edge.note);
+    } finally {
+      for (const env of [eid, ...envs]) {
+        await request.post('/delete_env', { data: { eid: env } });
+      }
+    }
+  });
+}

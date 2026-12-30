@@ -630,20 +630,53 @@ function metricQuantile(sorted, q) {
   return sorted[lower] * (1 - weight) + sorted[upper] * weight;
 }
 
-export function buildGroupedMetricSeries(plotted, records, paramKey) {
+export function buildGroupedMetricSeries(
+  experiments,
+  records,
+  paramKey,
+  metricKey
+) {
   const recordsById = new Map(records.map((record) => [record.env_id, record]));
   const byValue = new Map();
+  let included = 0;
   let excluded = 0;
+  const missing = [];
 
-  plotted.forEach((run) => {
-    const record = recordsById.get(run.env_id);
-    const value = record && record.params && record.params[paramKey];
-    // Observation indices are not logged steps; don't align them as steps.
-    if (run.usesIndex || isMissing(value)) {
+  (experiments || []).forEach((exp) => {
+    if (!exp) return;
+    const record = recordsById.get(exp.env_id);
+    if (!record) return;
+
+    // Group from raw observations, before the individual chart drops runs
+    // without finite values or switches mixed-step runs to observation indices.
+    const observations = (exp.metrics || []).filter(
+      (obs) => obs && obs.key === metricKey
+    );
+    if (observations.length === 0) {
+      missing.push(runLabel(exp));
+      return;
+    }
+
+    // Each run contributes at most one value per logged step (last one wins).
+    // Unnumbered observations never acquire synthetic step numbers.
+    const byStep = new Map();
+    observations.forEach((obs) => {
+      if (isNumeric(obs.step)) {
+        byStep.set(obs.step, isNumeric(obs.value) ? obs.value : null);
+      }
+    });
+
+    const params = record.params;
+    const value =
+      params && Object.prototype.hasOwnProperty.call(params, paramKey)
+        ? params[paramKey]
+        : undefined;
+    if (byStep.size === 0 || isMissing(value)) {
       excluded += 1;
       return;
     }
 
+    included += 1;
     const key = valueKey(value);
     if (!byValue.has(key)) {
       byValue.set(key, {
@@ -654,9 +687,7 @@ export function buildGroupedMetricSeries(plotted, records, paramKey) {
       });
     }
     const group = byValue.get(key);
-    run.x.forEach((step, i) => {
-      const observation = run.y[i];
-      if (!isNumeric(step)) return;
+    byStep.forEach((observation, step) => {
       // Keep logged steps even when every run has a non-finite value.
       if (!group.byStep.has(step)) group.byStep.set(step, []);
       if (isNumeric(observation)) group.byStep.get(step).push(observation);
@@ -682,7 +713,7 @@ export function buildGroupedMetricSeries(plotted, records, paramKey) {
     return { ...info, x, median, lower, upper, count };
   });
 
-  return { groups, excluded };
+  return { groups, included, excluded, missing };
 }
 
 export const StatusBadge = ({ status }) =>
@@ -1139,6 +1170,7 @@ export function useExperimentMetrics(records, cacheRef) {
     status: state.status,
     error: state.error,
     runs: parsed.runs,
+    experiments: state.experiments,
     metricKeys: parsed.metricKeys,
     refresh,
   };

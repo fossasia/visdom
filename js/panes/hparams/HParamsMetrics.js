@@ -105,10 +105,8 @@ var HParamsMetrics = (props) => {
     onGroupBy,
   } = props;
   const plotRef = useRef(null);
-  const { status, error, runs, metricKeys, refresh } = useExperimentMetrics(
-    records,
-    cacheRef
-  );
+  const { status, error, runs, experiments, metricKeys, refresh } =
+    useExperimentMetrics(records, cacheRef);
 
   const colorIndex = useMemo(() => {
     const index = new Map();
@@ -129,12 +127,22 @@ var HParamsMetrics = (props) => {
   );
 
   const activeGroup = (paramKeys || []).includes(groupBy) ? groupBy : '';
-  const { groups, excluded } = useMemo(
+  const {
+    groups,
+    included,
+    excluded,
+    missing: groupedMissing,
+  } = useMemo(
     () =>
       activeGroup
-        ? buildGroupedMetricSeries(plotted, records, activeGroup)
-        : { groups: [], excluded: 0 },
-    [plotted, records, activeGroup]
+        ? buildGroupedMetricSeries(
+            experiments,
+            records,
+            activeGroup,
+            activeMetric
+          )
+        : { groups: [], included: 0, excluded: 0, missing: [] },
+    [experiments, records, activeGroup, activeMetric]
   );
   const hasData = activeGroup ? groups.length > 0 : plotted.length > 0;
 
@@ -231,7 +239,10 @@ var HParamsMetrics = (props) => {
     );
   }
 
-  const note = missingNote(missing, activeMetric);
+  const note = missingNote(
+    activeGroup ? groupedMissing : missing,
+    activeMetric
+  );
 
   return (
     <div className="hparams-metrics-wrap">
@@ -271,7 +282,7 @@ var HParamsMetrics = (props) => {
         </label>
         <span className="hparams-plot-note">
           {activeGroup
-            ? groups.length + ' groups, ' + (plotted.length - excluded)
+            ? groups.length + ' groups, ' + included
             : plotted.length}{' '}
           of {records.length} {records.length === 1 ? 'run' : 'runs'}
           {activeGroup ? ' (median and middle 50%)' : ''}
