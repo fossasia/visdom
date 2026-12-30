@@ -479,7 +479,7 @@ const App = () => {
 
   const onEnvUpdate = (data) => {
     const previousEnvList = lastEnvList.current;
-    lastEnvList.current = data;
+    lastEnvList.current = data.slice();
     setStoreMeta((prev) => {
       const layoutLists = new Map(prev.layoutLists);
       const tagsByEnv = {};
