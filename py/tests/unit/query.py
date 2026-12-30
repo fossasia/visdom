@@ -158,6 +158,39 @@ class TestContains(unittest.TestCase):
     def test_numeric_substring(self):
         self.assertTrue(match("name contains 50", {"name": "resnet50"}))
 
+    def test_contains_uses_type_aware_comparisons(self):
+        cases = [
+            ("flags contains true", [1], False),
+            ("flags contains 1", [True], False),
+            ("flags contains true", [True], True),
+            ("flags contains 1", [1], True),
+            ("flags contains 1", ["1"], True),
+            ('flags contains "cat"', "catfish", True),
+        ]
+        for query, value, expected in cases:
+            with self.subTest(query=query, value=value):
+                self.assertIs(match(query, {"flags": value}), expected)
+
+    def test_numeric_string_membership_preserves_precision(self):
+        cases = [
+            ("1", "1.0000000000000001", False),
+            ("1", "1.000", True),
+            ("0.1", "0.10000000000000001", False),
+            ("0.1", "0.10", True),
+            ("0", "1e-999", False),
+            ("100000000000000000001", "100000000000000000001.0", True),
+            ("100000000000000000000", "100000000000000000001.0", False),
+            ("1", "NaN", False),
+            ("1", "1e99999999999999999999", False),
+            ("12", "1__2", False),
+        ]
+        for literal, value, expected in cases:
+            with self.subTest(literal=literal, value=value):
+                self.assertIs(
+                    match("flags contains " + literal, {"flags": [value]}), expected
+                )
+                self.assertIs(match("flags = " + literal, {"flags": value}), expected)
+
 
 class TestLogicAndPrecedence(unittest.TestCase):
     """AND binds tighter than OR; parentheses override precedence."""
@@ -650,18 +683,3 @@ class TestBuildRecordIsDecoupledFromModels(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-@pytest.mark.parametrize(
-    "query, value, expected",
-    [
-        ("flags contains true", [1], False),
-        ("flags contains 1", [True], False),
-        ("flags contains true", [True], True),
-        ("flags contains 1", [1], True),
-        ("flags contains 1", ["1"], True),
-        ('flags contains "cat"', "catfish", True),
-    ],
-)
-def test_contains_uses_type_aware_comparisons(query, value, expected):
-    assert match(query, {"flags": value}) is expected

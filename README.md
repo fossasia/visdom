@@ -510,12 +510,26 @@ viz.compare_experiments(["my_run", "my_other_run"])
 
 Tracking is opt-in: without `params`, `VisdomLogger` only ever calls `viz.line()`, unchanged from before this existed. With `params`, the run's status is recorded as `finished` on a normal exit or `failed` if the `with`-block raised, and every logged metric is mirrored into the experiment alongside the chart it's plotted on.
 
+**Local run record with `run`** — pass a `visdom.tracking.RunTracker` to also record every plotted point on that run as a `metric` event (name, value, x, xlabel and window):
+
+```python
+from visdom.tracking import RunTracker
+
+with RunTracker("exp1", params={"lr": 1e-2}) as run:
+    with VisdomLogger(viz, env="my_run", run=run) as tracker:
+        for epoch in range(num_epochs):
+            tracker.log("Train Loss", train_loss)
+```
+
+Only points the server accepted are recorded, and only on the main process. Open the run outside the logger, so the values flushed on exit are recorded before the run finishes. To also keep the plots replayable, pass `run.track(viz)` as `viz`: it records the plot calls as separate events, so nothing is recorded twice.
+
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
 - `env`: environment name (default: auto-generated from timestamp)
 - `log_every`: send every N calls per metric — use with per-batch logging on large datasets (default: `1`)
 - `params`: dict of hyperparameters; opts into experiment tracking (default: `None`, tracking off)
 - `is_main_process`: `True` or `False` to choose whether this process plots (default: `None`, only global rank 0 plots); any other type raises `TypeError`
+- `run`: a `visdom.tracking.RunTracker` to record every plotted point on (default: `None`); anything else raises `TypeError`
 
 **Distributed training:** under `torchrun`, SLURM or `mp.spawn`, only global rank 0 plots and tracks; other ranks just validate their inputs, so one window is created per metric and nothing extra needs to be passed. The plotted value is whatever rank 0 logs, so to log a global average every rank must call `dist.all_reduce` and divide by `dist.get_world_size()` before `tracker.log()`. An `mp.spawn` worker has no rank to go by until `dist.init_process_group` has run, so create the logger after it or pass `is_main_process=(rank == 0)`. Pass `is_main_process=True` or `False` to pick the plotting process yourself, for example the last stage of a pipeline-parallel job, or when SLURM starts independent runs with `srun -n N`. Single-GPU and `nn.DataParallel` scripts run as one process and plot as before.
 
@@ -921,7 +935,7 @@ vis.image(img2, win=win, opts=dict(store_history=True))
 vis.update_image_slider(win, index=1)  # show second frame
 ```
 
-The `index` is 0-based and is clamped to the valid range by the server. NumPy integer scalars (e.g. `np.int64`) are accepted and coerced automatically. Passing a non-integer or a non-`image_history` window raises an error.
+The `index` is 0-based and is clamped to the valid range by the server. NumPy integer scalars, single-element NumPy arrays, and single-element PyTorch tensors (including `bfloat16`, quantized, and sparse tensors) are accepted and coerced automatically. Passing a non-integer or a non-`image_history` window raises an error.
 
 > **Note** You can use alt on an image pane to view the x/y coordinates of the cursor. You can also ctrl-scroll to zoom, alt scroll to pan vertically, and alt-shift scroll to pan horizontally. Double click inside the pane to restore the image to default.
 
@@ -1240,7 +1254,7 @@ The following `opts` are supported:
 
 #### vis.sunburst
 This function draws a sunburst chart. It takes two input arrays: `labels` and `parents`.
-Values from the `labels` array define the sector's label or name. Values from the `parents` array define the hierarchical structure, indicating which parent sector a sector belongs to -- note that at least one entry in `parents` must be an empty string `""`, marking the root of the hierarchy. Keep in mind that the `labels` and `parents` arrays must be of equal length. There is an optional third array called `values`, which is used to display a numerical value when hovering over a sector. If provided, the `values` array must be the same length as `labels` and `parents`, and must contain only finite, non-negative numbers.
+Values from the `labels` array define the sector's label or name. Values from the `parents` array define the hierarchical structure, indicating which parent sector a sector belongs to -- note that at least one entry in `parents` must be an empty string `""`, marking the root of the hierarchy. Keep in mind that the `labels` and `parents` arrays must be of equal length. There is an optional third array called `values`, which is used to display a numerical value when hovering over a sector. If provided, the `values` array must be the same length as `labels` and `parents`, and must contain only finite, non-negative real numbers.
 
 Examples: `vis.sunburst(labels, parents, opts)` or `vis.sunburst(labels, parents, values, opts)`
 
@@ -1318,6 +1332,7 @@ The following `opts` are supported:
 #### vis.calibration_curve
 This function draws a calibration curve (reliability diagram) for binary
 classification from labels `y_true` and predicted probabilities `y_prob`.
+Masked entries in either NumPy input raise `ValueError`.
 
 `y_true` and `y_prob` are 1-D, or `(n, 1)` columns, and the labels are
 numbers or strings. The probabilities are grouped into `n_bins` bins (default
@@ -1389,7 +1404,7 @@ specifies the value at each location in the heatmap.
 
 The following `opts` are supported:
 
-- `opts.colormap`   : colormap (`string`; default = `'Viridis'`)
+- `opts.colormap`   : colormap (`string`; default = `'Viridis'`, or the existing colormap when appending or prepending)
 - `opts.xmin`       : clip minimum value (`number`; default = `X:min()`)
 - `opts.xmax`       : clip maximum value (`number`; default = `X:max()`)
 - `opts.columnnames`: `list` or `ndarray` containing x-axis labels
@@ -1441,7 +1456,7 @@ The following plot-specific `opts` are currently supported:
 #### vis.histogram
 This function draws a histogram of the specified data. It takes as input
 an `N` tensor `X` that specifies the data of which to construct the
-histogram.
+histogram. Masked entries in a NumPy masked array are not counted.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1491,8 +1506,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
-This function draws a pie chart based on the `N` tensor `X`. The values in
-`X` must be non-negative and define the size of each slice.
+This function draws a pie chart based on the `N` tensor `X`. Unmasked values in
+`X` must be finite and non-negative and define the size of each slice. Masked
+entries are sent as JSON `null` values, regardless of the values they mask.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1581,6 +1597,8 @@ This function will create a line plot using plotly with different Y-Axis.
 `Y1` = A numpy array of the same count as `X`.
 
 `Y2` = A numpy array of the same count as `X`.
+
+Masked values in `Y1` or `Y2` appear as gaps in their own trace.
 
 The following `opts` are supported:
 
@@ -1928,6 +1946,14 @@ Arguments:
 - `env`: Environment (study) to suggest against. Defaults to the client's env.
 
 #### vis.hparams
+
+Use **History CSV** in the hyperparameter pane to download every recorded
+metric observation for selected runs, or visible runs when none are selected.
+The CSV includes environment ID, run name, metric name, step, value and
+timestamp. The **CSV** button exports the summary table.
+History CSV uses the same visible selection as the summary CSV. Exports
+include all observations returned for the selected runs. The export times out
+after 30 seconds.
 
 This function opens a hyper-parameter pane over the experiments logged on the server. The selection is resolved server-side: the matching runs are flattened into one record each — the run's hyper-parameters, the latest value of each of its metrics, and its tags — and registered as an `hparams` window, so the pane appears in the browser like any other visualization and reloads with its environment. The environment is saved as soon as the pane exists, so it survives a server restart without an explicit save. The pane heads the window with how many runs, params, metrics and tags the selection holds and lists the runs by name with their status; its download button saves the records as JSON.
 

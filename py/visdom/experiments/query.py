@@ -65,6 +65,7 @@ and :class:`QueryParseError`.
 from __future__ import annotations
 
 import re
+from decimal import Decimal, InvalidOperation
 from typing import (
     Any,
     Callable,
@@ -469,6 +470,18 @@ def _equals(actual: Any, expected: Any) -> bool:
         return actual_bool is not None and actual_bool == expected
     if isinstance(expected, (int, float)):
         actual_number = _to_number(actual)
+        if isinstance(actual, str) and isinstance(actual_number, float):
+            # _to_number validates the spelling, but a float can round distinct
+            # stored decimals to the same value. Compare the original digits
+            # against the parsed literal's round-trip decimal spelling.
+            try:
+                decimal_actual = Decimal(actual)
+            except InvalidOperation:
+                return False
+            decimal_expected = (
+                Decimal(str(expected)) if isinstance(expected, float) else expected
+            )
+            return decimal_actual == decimal_expected
         return actual_number is not None and actual_number == expected
     return str(actual) == str(expected)
 
@@ -559,16 +572,13 @@ class ExperimentLike(Protocol):
     finished_at: Optional[float]
 
     @property
-    def params(self) -> Sequence[_KeyValueLike]:
-        ...
+    def params(self) -> Sequence[_KeyValueLike]: ...
 
     @property
-    def metrics(self) -> Sequence[_KeyValueLike]:
-        ...
+    def metrics(self) -> Sequence[_KeyValueLike]: ...
 
     @property
-    def tags(self) -> Sequence[_KeyValueLike]:
-        ...
+    def tags(self) -> Sequence[_KeyValueLike]: ...
 
 
 def latest_metric_values(experiment: ExperimentLike) -> dict:
