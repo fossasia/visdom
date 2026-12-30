@@ -1775,6 +1775,16 @@ def _parse_proxy_url(proxy_url):
     return host, port, auth, proxy_type
 
 
+class _EmbeddingEventHandler:
+    def __init__(self, eid, callback):
+        self.eid = eid
+        self.callback = callback
+
+    def __call__(self, event):
+        if event.get("eid", self.eid) == self.eid:
+            self.callback(event)
+
+
 class Visdom(object):
     # A class attribute rather than a constructor argument: the constructor
     # POSTs before it returns, so there is no instance to set it on yet.
@@ -2394,13 +2404,17 @@ class Visdom(object):
         message = "The visdom server refused this request ({0}): {1}".format(
             status, _refusal_reason(body)
         )
-        seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
-        if message in seen:
-            seen.move_to_end(message)
-            return
-        seen[message] = True
-        if len(seen) > REFUSALS_REMEMBERED:
-            seen.popitem(last=False)
+        lock = self.__dict__.get("_refusals_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_refusals_lock", threading.Lock())
+        with lock:
+            seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
+            if message in seen:
+                seen.move_to_end(message)
+                return
+            seen[message] = True
+            if len(seen) > REFUSALS_REMEMBERED:
+                seen.popitem(last=False)
         logger.warning(message)
 
     def _register_env(self, env):
@@ -3497,17 +3511,10 @@ class Visdom(object):
         env,
         opts,
         label_groups=None,
+        eid=None,
     ):
-        self.win_data[win] = {
-            "features": features,
-            "labels": labels,
-            "points": points,
-            "data": data_getter,
-            "data_type": data_type,
-            "env": env,
-            "opts": opts,
-        }
-
+        if eid is None:
+            eid = _url_eid(self.env if env is None else env)
         if label_groups is None:
             labels_normalized, _, _ = _normalize_labels(labels)
             _, label_groups = np.unique(labels_normalized, return_inverse=True)
@@ -3530,7 +3537,7 @@ class Visdom(object):
                     {
                         "data": send_data,
                         "win": window,
-                        "eid": env,
+                        "eid": eid,
                         "opts": opts,
                     },
                     endpoint="update",
@@ -3563,13 +3570,35 @@ class Visdom(object):
                 {
                     "data": send_data,
                     "win": window,
-                    "eid": env,
+                    "eid": eid,
                     "opts": opts,
                 },
                 endpoint="update",
             )
 
-        self.register_event_handler(embedding_event_handler, win, env=env)
+        self.register_event_handler(
+            _EmbeddingEventHandler(eid, embedding_event_handler), win, env=env
+        )
+        self.win_data[win] = {
+            "features": features,
+            "labels": labels,
+            "points": points,
+            "data": data_getter,
+            "data_type": data_type,
+            "env": eid,
+            "opts": opts,
+        }
+
+    def _remove_embedding_handler(self, win, eid):
+        for (_, target), handlers in list(self.event_handlers.items()):
+            if target != win:
+                continue
+            for handler in handlers:
+                if isinstance(handler, _EmbeddingEventHandler) and handler.eid == eid:
+                    handlers.remove(handler)
+                    break
+        if win in self.win_data and self.win_data[win]["env"] == eid:
+            del self.win_data[win]
 
     def embeddings(
         self,
@@ -3599,6 +3628,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        eid = _url_eid(self.env if env is None else env)
         loading_message = {
             "content": {"isLoading": True},
             "type": "embeddings",
@@ -3607,12 +3637,15 @@ class Visdom(object):
             {
                 "data": [loading_message],
                 "win": win,
-                "eid": env,
+                "eid": eid,
                 "opts": opts,
             },
             endpoint="events",
         )
 
+        if not win:
+            return win
+        self._remove_embedding_handler(win, eid)
         Y = do_tsne(features)
 
         labels_normalized, _, _ = _normalize_labels(labels)
@@ -3634,16 +3667,16 @@ class Visdom(object):
             }
         ]
 
-        win = self._send(
-            {
-                "data": send_data,
-                "win": win,
-                "eid": env,
-                "opts": opts,
-            },
-            endpoint="events",
-        )
+        def publish_points():
+            return self._send(
+                {"data": send_data, "win": win, "eid": eid, "opts": opts},
+                endpoint="events",
+            )
 
+        # Outbound-only clients can publish the points even when requesting
+        # a handler raises. With incoming events, install it before publishing.
+        receive_events = self.use_socket
+        published = False if receive_events else publish_points()
         if opts.get("register_embedding_events", True):
             self._register_embeddings(
                 features,
@@ -3655,8 +3688,15 @@ class Visdom(object):
                 env,
                 opts,
                 label_groups=label_groups,
+                eid=eid,
             )
-        return win
+        try:
+            if receive_events:
+                published = publish_points()
+            return published
+        finally:
+            if published != win:
+                self._remove_embedding_handler(win, eid)
 
     def _send_image_payload(self, b64encoded, image_type, win, env, opts):
         data = [
@@ -4114,13 +4154,16 @@ class Visdom(object):
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
             tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
-            # Widen only integer inputs: np.abs(-32768) overflows in int16
+            # Widen integer inputs: np.abs(-32768) overflows in int16
             # and stays negative, which would scale clipped samples to the
             # opposite sign. Float64 represents every int32 sample exactly.
-            # Floating inputs keep their dtype so extended-precision samples
+            # float16 rounds 32767 up to 32768, which wraps; float32 is exact.
+            # Wider floats keep their dtype so extended-precision samples
             # that float64 would underflow or overflow stay intact.
             if np.issubdtype(tensor.dtype, np.integer):
                 work = tensor.astype(np.float64)
+            elif np.issubdtype(tensor.dtype, np.float16):
+                work = tensor.astype(np.float32)
             else:
                 work = tensor
             max_val = np.max(np.abs(work))
@@ -5491,7 +5534,8 @@ class Visdom(object):
         Draw a confusion matrix for classification evaluation.
 
         You can either provide raw label vectors (`y_true`, `y_pred`) or a
-        precomputed confusion matrix (`cm`).
+        precomputed confusion matrix (`cm`). If either label is masked in a
+        NumPy array, the pair is omitted.
 
         The following `opts` are supported:
 
@@ -5530,8 +5574,19 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_pred is None:
                 raise ValueError("both y_true and y_pred are required")
-            y_true = np.asarray(y_true).ravel()
-            y_pred = np.asarray(y_pred).ravel()
+            y_true_raw = _plain_array(y_true).ravel()
+            y_pred_raw = _plain_array(y_pred).ravel()
+            if y_true_raw.shape[0] != y_pred_raw.shape[0]:
+                raise ValueError("y_true and y_pred must have the same length")
+            if np.ma.is_masked(y_true_raw) or np.ma.is_masked(y_pred_raw):
+                valid = ~(
+                    np.ma.getmaskarray(y_true_raw) | np.ma.getmaskarray(y_pred_raw)
+                )
+                y_true = np.asarray(y_true_raw)[valid]
+                y_pred = np.asarray(y_pred_raw)[valid]
+            else:
+                y_true = np.asarray(y_true_raw)
+                y_pred = np.asarray(y_pred_raw)
             if labels is None:
                 if (
                     y_true.dtype.kind in "iu"
@@ -5959,7 +6014,7 @@ class Visdom(object):
             raise AssertionError("X must not be empty")
 
         opts = {} if opts is None else opts.copy()
-        explicit_bounds = "xmin" in opts or "xmax" in opts
+        explicit_bounds = opts.get("xmin") is not None or opts.get("xmax") is not None
         if stype == "surface" or explicit_bounds:
             # Only visible numbers set the limits; a masked X may have none.
             visible = X
@@ -5967,7 +6022,7 @@ class Visdom(object):
                 visible = X.compressed()
                 visible = visible[visible == visible]  # NaN != NaN
             for key, limit in (("xmin", np.nanmin), ("xmax", np.nanmax)):
-                if key not in opts:
+                if opts.get(key) is None:
                     opts[key] = limit(visible) if visible.size else np.nan
                 opts[key] = float(opts[key])
         opts["colormap"] = opts.get("colormap", "Viridis")
@@ -6167,7 +6222,7 @@ class Visdom(object):
         - `opts.legend`  : `list` containing legend names
         """
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert (
@@ -6192,7 +6247,7 @@ class Visdom(object):
         if Y is None:
             Y = np.arange(1, X.shape[0] + 1)[:, None]
         else:
-            Y = np.asarray(Y)
+            Y = _plain_array(Y)
             if Y.ndim > 2:
                 Y = np.squeeze(Y)
             assert (
@@ -6221,10 +6276,17 @@ class Visdom(object):
         Z = np.zeros((Y.shape))  # Zeros
         with np.errstate(divide="ignore", invalid="ignore"):
             N = Z / Z  # NaNs
-        X = np.column_stack((Z, X, N)).reshape((X.shape[0] * 3, X.shape[1]))
-        Y = np.column_stack((Y, Y, N)).reshape((Y.shape[0] * 3, Y.shape[1]))
+        x_stack = np.ma.column_stack if np.ma.isMaskedArray(X) else np.column_stack
+        y_stack = np.ma.column_stack if np.ma.isMaskedArray(Y) else np.column_stack
+        X = x_stack((Z, X, N)).reshape((X.shape[0] * 3, X.shape[1]))
+        Y = y_stack((Y, Y, N)).reshape((Y.shape[0] * 3, Y.shape[1]))
 
-        data = np.column_stack((Y.flatten(), X.flatten()))
+        data_stack = (
+            np.ma.column_stack
+            if np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+            else np.column_stack
+        )
+        data = data_stack((Y.flatten(), X.flatten()))
         labels = np.arange(1, X.shape[1] + 1)[None, :]
         labels = np.tile(labels, (X.shape[0], 1)).flatten()
 
@@ -6378,6 +6440,17 @@ class Visdom(object):
         X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
         unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if unmasked.size and (
+            np.iscomplexobj(unmasked)
+            or (
+                unmasked.dtype == object
+                and any(
+                    isinstance(value, (complex, np.complexfloating))
+                    for value in unmasked.flat
+                )
+            )
+        ):
+            raise AssertionError("X must be real numbers")
         if not np.all(np.greater_equal(unmasked, 0)):
             raise AssertionError("X cannot contain negative values")
         if np.any(unmasked == np.inf):

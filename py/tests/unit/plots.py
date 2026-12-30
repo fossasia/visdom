@@ -14,6 +14,7 @@ payload, and on ``offline_client`` where only the input validation is under
 test. Neither opens a socket or reaches a server.
 """
 
+import json
 import math
 import subprocess
 import sys
@@ -1449,6 +1450,65 @@ def test_stem_multi_value_x_renders(capture_send):
     assert sent["payload"]["data"] is not None
 
 
+def test_stem_preserves_masked_x_and_y(capture_send):
+    """Regression test for #2545: masked X and Y entries must serialize as null."""
+    X_data = np.array([1.0, 999.0, 3.0])
+    X_mask = np.array([False, True, False])
+    Y_data = np.array([10.0, 999.0, 30.0])
+    Y_mask = np.array([False, True, False])
+    X = np.ma.masked_array(X_data.copy(), mask=X_mask.copy())
+    Y = np.ma.masked_array(Y_data.copy(), mask=Y_mask.copy())
+
+    sent = capture_send(lambda v: v.stem(X=X, Y=Y))
+    payload = json.loads(json.dumps(sent["payload"], cls=visdom.NanSafeEncoder))
+    trace = payload["data"][0]
+
+    assert trace["x"] == [10.0, 10.0, None, None, None, None, 30.0, 30.0, None]
+    assert trace["y"] == [0.0, 1.0, None, 0.0, None, None, 0.0, 3.0, None]
+    np.testing.assert_array_equal(X.data, X_data)
+    np.testing.assert_array_equal(X.mask, X_mask)
+    np.testing.assert_array_equal(Y.data, Y_data)
+    np.testing.assert_array_equal(Y.mask, Y_mask)
+
+
+def test_stem_all_masked_uses_finite_sentinels(capture_send):
+    """All-masked inputs with finite sentinels serialize masked tips as null."""
+    all_masked = np.ma.masked_array([999.0, 999.0, 999.0], mask=[True, True, True])
+    sent_all = capture_send(lambda v: v.stem(X=all_masked))
+    trace_all = json.loads(json.dumps(sent_all["payload"], cls=visdom.NanSafeEncoder))[
+        "data"
+    ][0]
+    assert trace_all["y"] == [0.0, None, None, 0.0, None, None, 0.0, None, None]
+
+
+def test_stem_masked_nonfinite_values_serialize_as_null(capture_send):
+    """Masked NaN/inf values do not raise or leak and serialize as null."""
+    hidden_nonfinite = np.ma.masked_array(
+        [1.0, np.inf, np.nan], mask=[False, True, True]
+    )
+    sent_nf = capture_send(lambda v: v.stem(X=hidden_nonfinite))
+    trace_nf = json.loads(json.dumps(sent_nf["payload"], cls=visdom.NanSafeEncoder))[
+        "data"
+    ][0]
+    assert trace_nf["y"] == [0.0, 1.0, None, 0.0, None, None, 0.0, None, None]
+
+
+def test_stem_multi_series_masked_x_and_shared_masked_y(capture_send):
+    """2D masked X and shared 1D masked Y preserve independent masks per series."""
+    X = np.ma.masked_array(
+        [[1.0, 2.0], [999.0, 4.0]], mask=[[False, False], [True, False]]
+    )
+    Y = np.ma.masked_array([10.0, 999.0], mask=[False, True])
+
+    sent = capture_send(lambda v: v.stem(X=X, Y=Y))
+    traces = json.loads(json.dumps(sent["payload"], cls=visdom.NanSafeEncoder))["data"]
+
+    assert traces[0]["x"] == [10.0, 10.0, None, None, None, None]
+    assert traces[0]["y"] == [0.0, 1.0, None, 0.0, None, None]
+    assert traces[1]["x"] == [10.0, 10.0, None, None, None, None]
+    assert traces[1]["y"] == [0.0, 2.0, None, 0.0, 4.0, None]
+
+
 # --------------------------------------------------------------- histogram2d ----
 
 
@@ -1643,6 +1703,50 @@ def test_contour_skips_unused_data_bounds(capture_send, opts):
     else:
         assert "zmin" not in trace
         assert "zmax" not in trace
+    np.testing.assert_equal(trace["z"], X)
+
+
+@pytest.mark.parametrize(
+    "opts,expected",
+    [
+        ({"xmin": None}, (-2.0, 9.0)),
+        ({"xmax": None}, (-2.0, 9.0)),
+        ({"xmin": None, "xmax": None}, (-2.0, 9.0)),
+        ({"xmin": None, "xmax": 4.0}, (-2.0, 4.0)),
+        ({"xmin": 0.0, "xmax": None}, (0.0, 9.0)),
+    ],
+)
+def test_surface_treats_none_bounds_as_unset(capture_send, opts, expected):
+    X = np.array([[-2.0, 5.0], [3.0, 9.0]])
+    original = opts.copy()
+
+    sent_surf = capture_send(lambda v: v.surf(X, opts=opts))
+    surf_trace = sent_surf["payload"]["data"][0]
+    assert (surf_trace["cmin"], surf_trace["cmax"]) == expected
+    assert opts == original
+
+    sent_contour = capture_send(lambda v: v.contour(X, opts=opts))
+    contour_trace = sent_contour["payload"]["data"][0]
+    if any(value is not None for value in original.values()):
+        assert (contour_trace["zmin"], contour_trace["zmax"]) == expected
+    else:
+        assert "zmin" not in contour_trace
+        assert "zmax" not in contour_trace
+    assert opts == original
+
+
+@pytest.mark.parametrize(
+    "opts", [{"xmin": None}, {"xmax": None}, {"xmin": None, "xmax": None}]
+)
+def test_contour_none_bounds_skip_unused_data_bounds(capture_send, opts):
+    X = np.full((2, 2), np.nan)
+    with patch.object(
+        np, "nanmin", side_effect=AssertionError("unused minimum")
+    ), patch.object(np, "nanmax", side_effect=AssertionError("unused maximum")):
+        sent = capture_send(lambda v: v.contour(X, opts=opts))
+    trace = sent["payload"]["data"][0]
+    assert "zmin" not in trace
+    assert "zmax" not in trace
     np.testing.assert_equal(trace["z"], X)
 
 
