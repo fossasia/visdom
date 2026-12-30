@@ -24,6 +24,7 @@ import logging
 import os
 import signal
 import stat
+import time
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
@@ -424,10 +425,22 @@ class FakeOpener:
 
 
 class _FakeResponse:
-    def __init__(self, body, on_chunk=None):
+    def __init__(
+        self,
+        body,
+        on_chunk=None,
+        headers=None,
+        max_chunk_size=None,
+        delay=0,
+    ):
         self._body = body
         self._offset = 0
         self._on_chunk = on_chunk
+        self.headers = headers or {}
+        self._max_chunk_size = max_chunk_size
+        self._delay = delay
+        self.read_calls = 0
+        self.read1_calls = 0
 
     def __enter__(self):
         return self
@@ -439,8 +452,20 @@ class _FakeResponse:
         return 200
 
     def read(self, chunk_size):
+        self.read_calls += 1
+        return self._read_chunk(chunk_size)
+
+    def read1(self, chunk_size):
+        self.read1_calls += 1
+        return self._read_chunk(chunk_size)
+
+    def _read_chunk(self, chunk_size):
+        if self._delay:
+            time.sleep(self._delay)
         if self._on_chunk is not None:
             self._on_chunk()
+        if self._max_chunk_size is not None:
+            chunk_size = min(chunk_size, self._max_chunk_size)
         chunk = self._body[self._offset : self._offset + chunk_size]
         self._offset += len(chunk)
         return chunk
@@ -866,6 +891,99 @@ def test_a_slow_mathjax_response_exceeding_the_deadline_keeps_empty_cache(
 
     assert target.read_bytes() == b""
     assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_slow_trickled_urllib_chunks_observe_the_total_deadline(
+    offline_downloads, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(build, "_DOWNLOAD_TIMEOUT_SECONDS", 0.18)
+    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    response = _FakeResponse(b"x" * 40, max_chunk_size=1, delay=0.05)
+    opener = FakeOpener(bodies={url: response})
+    offline_downloads(opener)
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="total deadline"):
+        build.download_scripts(install_dir=str(tmp_path))
+    elapsed = time.monotonic() - started
+
+    assert 0.18 <= elapsed < 1.5
+    assert response.read1_calls > 0
+    assert response.read_calls == 0
+    assert response._offset < len(response._body)
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert not (tmp_path / "static" / "version.built").exists()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_content_length_truncation_preserves_asset_and_does_not_write_stamp(
+    offline_downloads, tmp_path
+):
+    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"existing-valid-asset")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    response = _FakeResponse(b"short", headers={"Content-Length": "10"})
+    opener = FakeOpener(bodies={url: response})
+    offline_downloads(opener)
+
+    with pytest.raises(RuntimeError, match="Content-Length declared 10 bytes"):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert target.read_bytes() == b"existing-valid-asset"
+    assert not (tmp_path / "static" / "version.built").exists()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_chunked_urllib_response_ignores_content_length(offline_downloads, tmp_path):
+    url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
+    response = _FakeResponse(
+        b"chunked body",
+        headers={
+            "Content-Length": "100",
+            "Transfer-Encoding": "gzip, chunked",
+        },
+    )
+    opener = FakeOpener(bodies={url: response})
+    offline_downloads(opener)
+
+    build.download_scripts(install_dir=str(tmp_path))
+
+    target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
+    assert target.read_bytes() == b"chunked body"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Content-Length": "invalid"},
+        {"Content-Length": "-1"},
+    ],
+)
+def test_missing_invalid_or_negative_content_length_is_ignored(headers):
+    response = _FakeResponse(b"body", headers=headers)
+
+    assert b"".join(build._urllib_response_chunks(response)) == b"body"
+
+
+def test_urllib_chunk_reader_falls_back_when_read1_is_unavailable():
+    class ReadOnlyResponse:
+        headers = {}
+
+        def __init__(self):
+            self.remaining = b"body"
+
+        def read(self, _chunk_size):
+            body, self.remaining = self.remaining, b""
+            return body
+
+    assert b"".join(build._urllib_response_chunks(ReadOnlyResponse())) == b"body"
 
 
 def test_proxies_are_passed_to_the_opener(offline_downloads, tmp_path):

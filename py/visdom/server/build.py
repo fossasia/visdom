@@ -61,11 +61,34 @@ def _read_response_chunks(chunks, url, deadline):
 
 
 def _urllib_response_chunks(response):
+    headers = getattr(response, "headers", None) or {}
+    transfer_encoding = headers.get("Transfer-Encoding", "")
+    content_length = None
+    if "chunked" not in str(transfer_encoding).lower():
+        try:
+            declared_length = int(headers.get("Content-Length"))
+        except (TypeError, ValueError):
+            pass
+        else:
+            if declared_length >= 0:
+                content_length = declared_length
+
+    read_chunk = getattr(response, "read1", None)
+    if read_chunk is None:
+        read_chunk = response.read
+
+    total_bytes = 0
     while True:
-        chunk = response.read(_DOWNLOAD_CHUNK_SIZE)
+        chunk = read_chunk(_DOWNLOAD_CHUNK_SIZE)
         if not chunk:
-            return
+            break
+        total_bytes += len(chunk)
         yield chunk
+    if content_length is not None and total_bytes < content_length:
+        raise RuntimeError(
+            "Incomplete HTTP response: Content-Length declared {} bytes but only "
+            "{} bytes were received.".format(content_length, total_bytes)
+        )
 
 
 def _new_asset_mode():
