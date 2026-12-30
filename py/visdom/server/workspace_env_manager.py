@@ -116,12 +116,24 @@ class WorkspaceState(ServerState):
             self.storage_executor = storage_executor
 
     def mark_dirty(self, eid):
-        """Persist as usual, and remember that this workspace was written to."""
+        """Persist as usual, and remember that this workspace was written to.
+
+        Thread-safe: protects workspace metrics alongside the dirty counter.
+        """
         now = time.time()
-        self.last_write_at = now
-        self.writes += 1
-        self.mark_active_minute(now)
-        return super().mark_dirty(eid)
+        # Protect workspace metrics with the same lock as the counter
+        with self._dirty_lock:
+            self.last_write_at = now
+            self.writes += 1
+            self.mark_active_minute(now)
+            self.dirty_envs[eid] += 1
+            if self.env_idle_seconds > 0:
+                self.last_dirty[eid] = time.monotonic()
+            count = self.dirty_envs[eid]
+
+        # Check threshold outside the lock to avoid holding it during flush
+        if 0 < self.save_threshold <= count:
+            self.flush_envs([eid])
 
     def mark_active_minute(self, now):
         """Record that this minute of the hour had work in it.

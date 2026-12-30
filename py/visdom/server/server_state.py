@@ -377,11 +377,13 @@ class ServerState:
                 pending = self._pending_save_counts[eid]
                 count = pending.pop(token)
                 if eid in written and dict.get(self.state, eid) is originals[eid]:
-                    remaining = self.dirty_envs[eid] - count
-                    if remaining > 0:
-                        self.dirty_envs[eid] = remaining
-                    else:
-                        self.dirty_envs.pop(eid, None)
+                    # Acquire lock when updating dirty_envs to prevent race with mark_dirty()
+                    with self._dirty_lock:
+                        remaining = self.dirty_envs[eid] - count
+                        if remaining > 0:
+                            self.dirty_envs[eid] = remaining
+                        else:
+                            self.dirty_envs.pop(eid, None)
                     for other in pending:
                         pending[other] = max(0, pending[other] - count)
                 if not pending:

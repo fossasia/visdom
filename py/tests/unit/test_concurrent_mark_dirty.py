@@ -87,7 +87,10 @@ def test_mark_dirty_concurrent_updates():
             state.mark_dirty(eid)
 
     # Spawn threads that all mark the same environment dirty
-    threads = [threading.Thread(target=mark_repeatedly) for _ in range(num_threads)]
+    threads = [
+        threading.Thread(target=mark_repeatedly, daemon=True)
+        for _ in range(num_threads)
+    ]
 
     # Start all threads
     for t in threads:
@@ -129,7 +132,7 @@ def test_mark_dirty_multiple_environments_concurrent():
     for env_num in range(num_envs):
         eid = f"env_{env_num}"
         for _ in range(num_threads_per_env):
-            t = threading.Thread(target=mark_env_repeatedly, args=(eid,))
+            t = threading.Thread(target=mark_env_repeatedly, args=(eid,), daemon=True)
             threads.append(t)
 
     # Start all threads
@@ -152,6 +155,9 @@ def test_mark_dirty_multiple_environments_concurrent():
 def test_mark_dirty_no_deadlock_with_flush():
     """mark_dirty with save_threshold should not deadlock"""
 
+    # Track whether flush_envs was called
+    flush_called = threading.Event()
+
     # Need a mock storage to prevent AttributeError in _load_layouts
     class MockStorage:
         def load_layouts(self):
@@ -170,6 +176,20 @@ def test_mark_dirty_no_deadlock_with_flush():
     # Ensure environment exists in state
     state.state[eid] = {"jsons": {}}
 
+    # Spy on flush_envs to verify it's called
+    original_flush = state.flush_envs
+
+    def flush_spy(eids):
+        flush_called.set()
+        # Verify lock is released when flush is called
+        lock_acquired = state._dirty_lock.acquire(blocking=False)
+        if lock_acquired:
+            state._dirty_lock.release()
+        assert lock_acquired, "_dirty_lock should be released when flush_envs is called"
+        return original_flush(eids)
+
+    state.flush_envs = flush_spy
+
     completed = threading.Event()
 
     def mark_until_flush():
@@ -182,7 +202,8 @@ def test_mark_dirty_no_deadlock_with_flush():
         except Exception:
             pass  # If deadlock occurs, test will timeout
 
-    thread = threading.Thread(target=mark_until_flush)
+    # Use daemon thread so it won't block pytest exit if deadlocked
+    thread = threading.Thread(target=mark_until_flush, daemon=True)
     thread.start()
 
     # Wait for completion with timeout
@@ -192,6 +213,9 @@ def test_mark_dirty_no_deadlock_with_flush():
     thread.join(timeout=5.0)
 
     assert success, "mark_dirty() should not deadlock when triggering flush_envs()"
+    assert (
+        flush_called.is_set()
+    ), "flush_envs() should have been called when threshold was reached"
     assert state.dirty_envs[eid] >= 10, "Counter should have been incremented"
 
 
@@ -238,7 +262,10 @@ def test_mark_dirty_stress_test():
             state.mark_dirty(eid)
             # No sleep - maximum contention
 
-    threads = [threading.Thread(target=mark_repeatedly) for _ in range(num_threads)]
+    threads = [
+        threading.Thread(target=mark_repeatedly, daemon=True)
+        for _ in range(num_threads)
+    ]
 
     start_time = time.time()
 
