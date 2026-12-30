@@ -243,7 +243,6 @@ var PlotPane = (props) => {
     isHistory ? selected || 0 : 0
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
-  const layoutUpdateTimeout = useRef(null);
   const userCameras = useRef({});
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
@@ -493,7 +492,6 @@ var PlotPane = (props) => {
   useEffect(() => {
     const plotElement = plotlyRef.current;
     if (!plotElement) return;
-    let savePending = null;
 
     const handleRelayout = (eventdata) => {
       for (const key of Object.keys(plotElement.layout).filter(isScene)) {
@@ -508,43 +506,35 @@ var PlotPane = (props) => {
       const dragged = draggedIndexes(eventdata);
       if (!touchedShapes && !dragged.length) return;
 
-      clearTimeout(layoutUpdateTimeout.current);
-      savePending = () => {
-        savePending = null;
-        const shapes = plotElement.layout?.shapes || [];
-        const patch = { shapes };
+      // Save right away, new data or another plot can take its place any time.
+      const shapes = plotElement.layout?.shapes || [];
+      const patch = { shapes };
 
-        if (dragged.length) {
-          patch.annotations = pinDragged(
-            plotElement.layout?.annotations,
-            dragged
-          );
-        }
-
-        if (content && content.layout) {
-          content.layout.shapes = shapes;
-          if (patch.annotations) {
-            content.layout.annotations = patch.annotations;
-          }
-        }
-
-        sendPlotLayoutUpdate(
-          props.envID,
-          props.id,
-          patch,
-          isHistory ? actualSelected : undefined
+      if (dragged.length) {
+        patch.annotations = pinDragged(
+          plotElement.layout?.annotations,
+          dragged
         );
-      };
-      layoutUpdateTimeout.current = setTimeout(savePending, 300);
+      }
+
+      if (content && content.layout) {
+        content.layout.shapes = shapes;
+        if (patch.annotations) {
+          content.layout.annotations = patch.annotations;
+        }
+      }
+
+      sendPlotLayoutUpdate(
+        props.envID,
+        props.id,
+        patch,
+        isHistory ? actualSelected : undefined
+      );
     };
 
     plotElement.on('plotly_relayout', handleRelayout);
     return () => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
-      clearTimeout(layoutUpdateTimeout.current);
-      // New data can arrive before the timer fires. Save the edit now, while
-      // the plot still has it.
-      if (savePending) savePending();
     };
   }, [props.envID, props.id, actualSelected, content]);
 
