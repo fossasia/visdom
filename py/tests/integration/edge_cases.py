@@ -44,7 +44,8 @@ class TestRootBaseURL(VisdomHTTPTestCase):
         )
 
         self.assertEqual(response.code, 200)
-        self.assertIn("main", self._app.state)
+        window_id = response.body.decode()
+        self.assertIn(window_id, self._app.state["main"]["jsons"])
 
 
 class TestEnvIdEscaping(VisdomHTTPTestCase):
