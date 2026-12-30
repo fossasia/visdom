@@ -460,6 +460,151 @@ class TestAsyncVisdomConstruction(tornado.testing.AsyncTestCase):
         client, _ = await make_client()
         assert not hasattr(client.client, "session_reaper_thread")
 
+    @gen_test
+    async def test_create_records_rejected_env_registration_status(self):
+        """A 4xx response to the opening ``/env/<eid>`` POST must leave
+        ``_env_registered`` False, matching the synchronous client."""
+
+        class _FakeResponse:
+            code = 403
+            body = b'{"success": false, "error": "readonly"}'
+
+        transport = _AsyncTransport("http://localhost", 8097)
+
+        async def _fake_fetch(_request):
+            return _FakeResponse()
+
+        transport._fetch = _fake_fetch
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert client.client._env_registered is False
+            assert client.client._last_post_status == 403
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_worker_thread_sees_response_status_and_logs_refusal_once(self):
+        """``_handle_post`` records ``_last_response_status`` on the worker
+        thread that ran the call, and logs each distinct refusal only once."""
+
+        class _FakeResponse:
+            def __init__(self, code, body):
+                self.code = code
+                self.body = body
+
+        responses = iter(
+            [
+                _FakeResponse(200, b"ok"),
+                _FakeResponse(403, b'{"success": false, "error": "readonly"}'),
+            ]
+        )
+        transport = _AsyncTransport("http://localhost", 8097)
+
+        async def _fake_fetch(_request):
+            return next(responses)
+
+        transport._fetch = _fake_fetch
+        seen_on_worker = []
+
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert client.client._env_registered is True
+            assert client.client._last_post_status == 200
+            orig_send = client.client._send
+
+            def _capture_status(*args, **kwargs):
+                result = orig_send(*args, **kwargs)
+                seen_on_worker.append(
+                    (
+                        threading.current_thread().ident,
+                        client.client._last_response_status,
+                        client.client._last_post_status,
+                    )
+                )
+                return result
+
+            client.client._send = _capture_status
+            loop_tid = threading.current_thread().ident
+            with patch("visdom.logger.warning") as warn:
+                await client.text("hello", win="w1")
+            assert len(seen_on_worker) == 1
+            worker_tid, resp_status, post_status = seen_on_worker[0]
+            assert worker_tid != loop_tid
+            assert resp_status == 403
+            assert post_status == 403
+            assert warn.call_count == 1
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_transport_subclass_post_override_is_preserved(self):
+        """A custom ``_AsyncTransport`` subclass overriding ``post()`` keeps
+        running its override instead of being bypassed by ``_post_response``."""
+
+        class _CustomTransport(_AsyncTransport):
+            async def post(self, url, data=None):
+                return "custom-body"
+
+        transport = _CustomTransport("http://localhost", 8097)
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert await client.text("hello", win="w1") == "custom-body"
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_transport_instance_post_override_is_preserved(self):
+        """An instance-level ``transport.post`` override is also preserved."""
+        transport = _AsyncTransport("http://localhost", 8097)
+
+        async def _custom_post(url, data=None):
+            return "instance-body"
+
+        transport.post = _custom_post
+        client = await AsyncVisdom.create(transport=transport, raise_exceptions=False)
+        try:
+            assert await client.text("hello", win="w1") == "instance-body"
+        finally:
+            await client.shutdown()
+
+    @gen_test
+    async def test_custom_on_refusal_callback_runs_on_loop_without_duplicate_log(self):
+        """An injected ``_AsyncTransport`` with a custom ``on_refusal``
+        callback runs on the event-loop thread, does not duplicate refusal
+        logging via ``_note_refusal``, and still records worker status."""
+
+        class _FakeResponse:
+            code = 403
+            body = b'{"success": false, "error": "readonly"}'
+
+        loop_tid = threading.current_thread().ident
+        recorded = []
+        transport = _AsyncTransport("http://localhost", 8097)
+        transport.on_refusal = lambda code, body: recorded.append(
+            (threading.current_thread().ident, code, body)
+        )
+
+        async def _fake_fetch(_request):
+            return _FakeResponse()
+
+        transport._fetch = _fake_fetch
+        with patch("visdom.logger.warning") as warn:
+            client = await AsyncVisdom.create(
+                transport=transport, raise_exceptions=False
+            )
+            try:
+                assert recorded == [
+                    (loop_tid, 403, '{"success": false, "error": "readonly"}')
+                ]
+                assert client.client._env_registered is False
+                assert client.client._last_post_status == 403
+                refusal_warnings = [
+                    c for c in warn.call_args_list if "refused" in str(c)
+                ]
+                assert refusal_warnings == []
+            finally:
+                await client.shutdown()
+
 
 class TestTransportHTTPClient(tornado.testing.AsyncTestCase):
     @gen_test
@@ -1028,14 +1173,26 @@ class TestBridgedVisdom(tornado.testing.AsyncTestCase):
         """Offline mode short-circuits inside ``_send``; the bridge must not
         change that."""
         import tempfile
+        from pathlib import Path
 
-        with tempfile.NamedTemporaryFile(suffix=".log") as log:
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "offline.log"
             transport = RecordingTransport()
             client = await AsyncVisdom.create(
-                transport=transport, offline=True, log_to_filename=log.name
+                transport=transport, offline=True, log_to_filename=str(log_path)
             )
-            await client.text("hello", win="w1")
-            assert transport.calls == []
+            try:
+                await client.text("hello", win="w1")
+                assert transport.calls == []
+                with log_path.open() as log:
+                    entries = [json.loads(line) for line in log]
+                assert len(entries) == 1
+                endpoint, message = entries[0]
+                assert endpoint == "events"
+                assert message["win"] == "w1"
+                assert message["data"] == [{"content": "hello", "type": "text"}]
+            finally:
+                await client.shutdown()
 
 
 # -------------------------------------------------------------- backchannel --
