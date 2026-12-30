@@ -1331,6 +1331,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    named_plot_data = {}
     seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
@@ -1407,7 +1408,13 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 base_data = destWidJson["content"].get("data")
                 if not isinstance(base_data, list) or not base_data:
                     continue  # Skip windows with no usable data
-                if not all(_is_named_trace(trace) for trace in base_data):
+                if destWid not in named_plot_data:
+                    # Only named incoming traces are appended below. Rechecking
+                    # the growing merged list for every env is quadratic work.
+                    named_plot_data[destWid] = all(
+                        _is_named_trace(trace) for trace in base_data
+                    )
+                if not named_plot_data[destWid]:
                     continue  # Skip windows with unnamed data
                 if is_seed:
                     destWidJson["has_compare"] = False
