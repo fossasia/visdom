@@ -1121,6 +1121,13 @@ def test_audio_all_minimum_int16_stays_negative(capture_send):
     assert np.all(decoded == -32767)
 
 
+def test_audio_float16_peak_keeps_its_sign(capture_send):
+    """float16 rounds 32767 up to 32768, which wrapped to -32768 in int16."""
+    samples = np.array([0.5, 1.0, -1.0, 0.25], dtype=np.float16)
+    sent = capture_send(lambda v: v.audio(tensor=samples))
+    np.testing.assert_array_equal(_wav(sent), [16383, 32767, -32767, 8191])
+
+
 def test_audio_keeps_extended_precision_floats(capture_send):
     if np.finfo(np.longdouble).max <= np.finfo(np.float64).max:
         pytest.skip("platform longdouble is not wider than float64")
