@@ -383,9 +383,7 @@ def test_masked_quiver_preserves_visible_mixed_integer_cancellation(
     capture_send, axis, arrowheads
 ):
     grid = np.array([[2**63 + 5, 100]], dtype=">u8")
-    vectors = np.ma.array(
-        np.array([[-(2**63), 20]], dtype="<i8"), mask=[[False, True]]
-    )
+    vectors = np.ma.array(np.array([[-(2**63), 20]], dtype="<i8"), mask=[[False, True]])
     zero = np.zeros((1, 2), dtype=np.int64)
     x, y = (vectors, zero) if axis == "x" else (zero, vectors)
     grid_x, grid_y = (grid, zero) if axis == "x" else (zero, grid)
