@@ -471,6 +471,16 @@ def test_opts2layout_lets_layoutopts_win_over_the_same_option():
     assert layout["yaxis"] == {}
 
 
+@pytest.mark.parametrize("is3d", [False, True])
+def test_opts2layout_lets_a_raw_tick_step_replace_custom_ticks(is3d):
+    axes = {"xaxis": {"dtick": 1}}
+    plotly = {"scene": axes} if is3d else axes
+    ticks = {"xlabel": "x", "xtickvals": [1, 2], "xticklabels": ["a", "b"]}
+    layout = _opts2layout({**ticks, "layoutopts": {"plotly": plotly}}, is3d=is3d)
+    axis = (layout["scene"] if is3d else layout)["xaxis"]
+    assert axis == {"title": {"text": "x"}, "dtick": 1}
+
+
 def test_opts2layout_does_not_merge_layoutopts_into_the_caller_opts():
     font = {"size": 10}
     plotly = {"xaxis": {"tickfont": {"color": "red"}}}

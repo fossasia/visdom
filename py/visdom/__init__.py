@@ -594,6 +594,10 @@ def _merge_layoutopts(layout, extra):
     Anything but a nonempty dict replaces the current value, so an explicit
     ``{}`` or ``None`` still clears it.
     """
+    if extra.get("dtick") is not None:
+        # Plotly ignores a tick step beside custom ticks, so the raw step wins.
+        layout.pop("tickvals", None)
+        layout.pop("ticktext", None)
     for name, value in extra.items():
         if value and isinstance(value, dict) and isinstance(layout.get(name), dict):
             _merge_layoutopts(layout[name], value)
