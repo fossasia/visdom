@@ -4179,9 +4179,6 @@ class Visdom(object):
         opts["autoplay"] = opts.get("autoplay", False)
         _title2str(opts)
         _assert_opts(opts)
-        fps = opts["fps"]
-        if isnum(fps) and not isinstance(fps, (int, float, np.number)):
-            opts["fps"] = float(fps)  # a Fraction or Decimal, which json can't send
         assert (
             tensor is not None or videofile is not None
         ), "should specify video tensor or file"
@@ -4222,6 +4219,9 @@ class Visdom(object):
         )
         if opts.get("caption"):
             videodata += "<p>%s</p>" % html.escape(str(opts["caption"]))
+        fps = opts["fps"]
+        if isnum(fps) and not isinstance(fps, (int, float, np.number)):
+            opts = dict(opts, fps=float(fps))  # json can't send a Fraction or Decimal
         return self.text(text=videodata, win=win, env=env, opts=opts)
 
     @pytorch_wrap

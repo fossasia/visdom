@@ -146,3 +146,20 @@ def test_a_fraction_or_decimal_fps_can_be_sent(capture_send, fps, expected):
     sent_opts = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))["opts"]
     assert sent_opts["fps"] == float(fps)
     assert _stream(sent) == (expected, 10)
+
+
+@pytest.mark.parametrize(
+    "fps",
+    [Fraction(1, 2000), Fraction(1, 4000), Fraction(30000, 2003)],
+    ids=str,
+)
+def test_a_fraction_fps_is_encoded_exactly(capture_send, fps):
+    """Its denominator is past 1001, where a float rate gets rounded."""
+    tensor = np.zeros((10, 16, 16, 3), dtype=np.uint8)
+    opts = {"fps": fps}
+    for _ in range(2):  # the same opts can be used again
+        sent = capture_send(lambda client: client.video(tensor=tensor, opts=opts))
+        assert _stream(sent) == (fps, 10)
+        sent_opts = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))["opts"]
+        assert sent_opts["fps"] == float(fps)
+    assert opts["fps"] == fps
