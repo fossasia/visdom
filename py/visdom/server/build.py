@@ -11,15 +11,28 @@ import os
 import stat
 import tempfile
 import time
+import requests
 import visdom
 from urllib import request
 from urllib.error import HTTPError, URLError
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
+from urllib3.exceptions import ReadTimeoutError
 from visdom.utils.shared_utils import get_visdom_path
 
 
 _DOWNLOAD_TIMEOUT_SECONDS = 30
+_DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 300
 _MAX_ASSET_BYTES = 50 * 1024 * 1024
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
+_MATHJAX_CHUNK_SIZE = 1024
+
+
+def _download_deadline_error(url):
+    return RuntimeError(
+        "Downloading {} exceeded the {} second total deadline.".format(
+            url, _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
+        )
+    )
 
 
 def _read_response_chunks(chunks, url, deadline):
@@ -27,21 +40,13 @@ def _read_response_chunks(chunks, url, deadline):
     chunks = iter(chunks)
     while True:
         if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "Downloading {} exceeded the {} second total deadline.".format(
-                    url, _DOWNLOAD_TIMEOUT_SECONDS
-                )
-            )
+            raise _download_deadline_error(url)
         try:
             chunk = next(chunks)
         except StopIteration:
             break
         if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "Downloading {} exceeded the {} second total deadline.".format(
-                    url, _DOWNLOAD_TIMEOUT_SECONDS
-                )
-            )
+            raise _download_deadline_error(url)
         if not chunk:
             continue
         if len(data) + len(chunk) > _MAX_ASSET_BYTES:
@@ -52,11 +57,7 @@ def _read_response_chunks(chunks, url, deadline):
             )
         data.extend(chunk)
     if time.monotonic() >= deadline:
-        raise RuntimeError(
-            "Downloading {} exceeded the {} second total deadline.".format(
-                url, _DOWNLOAD_TIMEOUT_SECONDS
-            )
-        )
+        raise _download_deadline_error(url)
     return bytes(data)
 
 
@@ -97,6 +98,113 @@ def _new_asset_mode():
         return 0o666 & ~current_umask
     finally:
         os.umask(current_umask)
+
+
+def _requests_response_socket(response):
+    raw_response = getattr(response, "raw", None)
+    connection = getattr(raw_response, "_connection", None)
+    response_socket = getattr(connection, "sock", None)
+    if response_socket is None:
+        response_file = getattr(raw_response, "_fp", None)
+        buffered_file = getattr(response_file, "fp", None)
+        raw_file = getattr(buffered_file, "raw", None)
+        response_socket = getattr(raw_file, "_sock", None)
+    return response_socket
+
+
+def _set_response_read_timeout(response_socket, deadline, url):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _download_deadline_error(url)
+    try:
+        read_timeout = min(_DOWNLOAD_TIMEOUT_SECONDS, remaining)
+        response_socket.settimeout(read_timeout)
+    except OSError as exc:
+        raise RuntimeError(
+            "Unable to apply a bounded read timeout while downloading {}: {}".format(
+                url, exc
+            )
+        ) from exc
+    return read_timeout
+
+
+def _mathjax_response_chunks(response, url, deadline):
+    response_socket = _requests_response_socket(response)
+    if response_socket is None:
+        raise RuntimeError(
+            "Cannot enforce the MathJax download deadline because the response "
+            "socket is unavailable."
+        )
+
+    raw_response = response.raw
+    read_chunk = getattr(raw_response, "read1", None)
+    if read_chunk is not None:
+        while True:
+            read_timeout = _set_response_read_timeout(response_socket, deadline, url)
+            try:
+                chunk = read_chunk(
+                    _MATHJAX_CHUNK_SIZE,
+                    decode_content=True,
+                )
+            except ReadTimeoutError as exc:
+                if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                    raise _download_deadline_error(url) from exc
+                raise RuntimeError(
+                    "MathJax download read timed out after {} seconds for {}.".format(
+                        _DOWNLOAD_TIMEOUT_SECONDS, url
+                    )
+                ) from exc
+            except requests.exceptions.Timeout as exc:
+                if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                    raise _download_deadline_error(url) from exc
+                raise RuntimeError(
+                    "MathJax download read timed out after {} seconds for {}.".format(
+                        _DOWNLOAD_TIMEOUT_SECONDS, url
+                    )
+                ) from exc
+            except TimeoutError as exc:
+                if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                    raise _download_deadline_error(url) from exc
+                raise RuntimeError(
+                    "MathJax download read timed out after {} seconds for {}.".format(
+                        _DOWNLOAD_TIMEOUT_SECONDS, url
+                    )
+                ) from exc
+            except requests.exceptions.RequestException as exc:
+                if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                    raise _download_deadline_error(url) from exc
+                raise
+            except Urllib3HTTPError as exc:
+                raise RuntimeError(
+                    "Unable to read MathJax asset from {}: {}".format(url, exc)
+                ) from exc
+            if not chunk:
+                return
+            yield chunk
+        return
+
+    chunks = iter(response.iter_content(chunk_size=1))
+    while True:
+        read_timeout = _set_response_read_timeout(response_socket, deadline, url)
+        try:
+            chunk = next(chunks)
+        except StopIteration:
+            return
+        except requests.exceptions.Timeout as exc:
+            if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                raise _download_deadline_error(url) from exc
+            raise RuntimeError(
+                "MathJax download read timed out after {} seconds for {}.".format(
+                    _DOWNLOAD_TIMEOUT_SECONDS, url
+                )
+            ) from exc
+        except requests.exceptions.RequestException as exc:
+            if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                raise _download_deadline_error(url) from exc
+            raise
+        if not chunk:
+            continue
+        yield chunk
 
 
 def _write_asset_atomically(filename, url, data):
@@ -224,7 +332,7 @@ def download_scripts(proxies=None, install_dir=None):
         filename = "%s/static/%s/%s" % (install_dir, sub_dir, val)
         if not os.path.exists(filename) or not is_built:
             req = request.Request(key, headers={"User-Agent": "Chrome/30.0.0.0"})
-            deadline = time.monotonic() + _DOWNLOAD_TIMEOUT_SECONDS
+            deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
             try:
                 with opener.open(req, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response:
                     status = response.getcode()
@@ -263,8 +371,6 @@ def download_scripts(proxies=None, install_dir=None):
             _write_asset_atomically(filename, key, data)
 
     # Download MathJax Js Files
-    import requests
-
     mathjax_version = "3.2.2"
     cdnjs_url = "https://cdnjs.cloudflare.com/ajax/libs/mathjax/%s/" % mathjax_version
     mathjax_dir = os.path.join(*cdnjs_url.split("/")[-3:])
@@ -281,7 +387,7 @@ def download_scripts(proxies=None, install_dir=None):
         target = os.path.join(extracted_directory, filename)
         url = cdnjs_url + path
         if not os.path.exists(target) or os.path.getsize(target) == 0:
-            deadline = time.monotonic() + _DOWNLOAD_TIMEOUT_SECONDS
+            deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
             try:
                 with requests.get(
                     url, timeout=_DOWNLOAD_TIMEOUT_SECONDS, stream=True
@@ -294,16 +400,30 @@ def download_scripts(proxies=None, install_dir=None):
                             "expected a 2xx response.".format(status, url)
                         )
                     data = _read_response_chunks(
-                        js_file.iter_content(chunk_size=_DOWNLOAD_CHUNK_SIZE),
+                        _mathjax_response_chunks(js_file, url, deadline),
                         url,
                         deadline,
                     )
             except requests.exceptions.Timeout as exc:
+                if time.monotonic() >= deadline:
+                    raise _download_deadline_error(url) from exc
                 raise RuntimeError(
                     "Download timed out after {} seconds for {}; check network "
                     "connectivity or proxy settings and retry.".format(
                         _DOWNLOAD_TIMEOUT_SECONDS, url
                     )
+                ) from exc
+            except ReadTimeoutError as exc:
+                if time.monotonic() >= deadline:
+                    raise _download_deadline_error(url) from exc
+                raise RuntimeError(
+                    "MathJax download read timed out after {} seconds for {}.".format(
+                        _DOWNLOAD_TIMEOUT_SECONDS, url
+                    )
+                ) from exc
+            except Urllib3HTTPError as exc:
+                raise RuntimeError(
+                    "Unable to read MathJax asset from {}: {}".format(url, exc)
                 ) from exc
             except requests.exceptions.HTTPError as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -313,6 +433,8 @@ def download_scripts(proxies=None, install_dir=None):
                     "and proxy settings.".format(detail, url)
                 ) from exc
             except requests.exceptions.RequestException as exc:
+                if time.monotonic() >= deadline:
+                    raise _download_deadline_error(url) from exc
                 raise RuntimeError(
                     "Unable to download {}: {}. Check network connectivity or "
                     "proxy settings and retry.".format(url, exc)
