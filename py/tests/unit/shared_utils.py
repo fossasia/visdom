@@ -318,6 +318,31 @@ def test_non_finite_dict_keys_keep_the_token_json_wrote_for_them(key, token):
     assert json.dumps({key: 1}, cls=NanSafeEncoder) == f'{{"{token}": 1}}'
 
 
+@pytest.mark.parametrize(
+    "key,token",
+    [
+        pytest.param(np.int64(3), "3", id="np-int64"),
+        pytest.param(np.int32(0), "0", id="np-int32"),
+        pytest.param(np.bool_(True), "true", id="np-bool"),
+        pytest.param(np.float32(1.5), "1.5", id="np-float32"),
+        pytest.param(np.str_("a"), "a", id="np-str"),
+    ],
+)
+def test_numpy_scalar_dict_keys_are_coerced_to_native_types(key, token):
+    """Index-keyed opts such as parallel_coordinates ranges may use np ints.
+
+    json rejects np.int64/np.bool_ keys outright, so the sanitising retry
+    has to unwrap them the way it already unwraps numpy scalar values.
+    """
+    assert json.dumps({key: 1}, cls=NanSafeEncoder) == f'{{"{token}": 1}}'
+
+
+def test_duplicate_nan_keys_keep_stdlib_behaviour():
+    """Two NaN keys encode as two "NaN" members, as they do on dev."""
+    payload = {np.nan: 1, np.float32("nan"): 2}
+    assert json.dumps(payload, cls=NanSafeEncoder) == '{"NaN": 1, "NaN": 2}'
+
+
 def test_sort_keys_orders_a_non_finite_key_against_the_numeric_ones():
     """A rewritten key has to stay sortable against the keys beside it.
 

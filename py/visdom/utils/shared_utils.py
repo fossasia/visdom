@@ -433,14 +433,19 @@ def _sanitize_nan_key(key):
     ``sort_keys=True`` comparing it against the other numeric keys instead
     of a str against an int.
 
-    json only recognises a real float, though, and np.float32 is not one, so
-    for a non-finite numpy scalar the wrapper is what has to go. Finite keys
-    are handed over untouched, numpy or not.
+    json only recognises a real str, int or float key, though, and
+    np.int64/np.bool_/np.float32 are none of those, so for a numpy scalar
+    whose native type is one of them the wrapper is what has to go -- the
+    same coercion _sanitize_nans already applies to values. Temporal
+    scalars are left as they are: item() is a bare epoch/unit count at
+    some units, not a key json should write.
     """
-    if not isinstance(key, np.generic):
+    if not isinstance(key, np.generic) or isinstance(
+        key, (np.datetime64, np.timedelta64)
+    ):
         return key
     value = key.item()
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+    if isinstance(value, (str, int, float)):
         return value
     return key
 
