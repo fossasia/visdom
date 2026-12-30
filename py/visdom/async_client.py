@@ -129,6 +129,9 @@ class _AsyncTransport(object):
     created for.
     """
 
+    # Set by the client from its own raise_exceptions.
+    raise_exceptions = False
+
     def __init__(
         self,
         server,
@@ -153,8 +156,6 @@ class _AsyncTransport(object):
         self.api_key = api_key
         self.workspace = workspace
         self.on_refusal = None
-        # Set by the client from its own raise_exceptions.
-        self.raise_exceptions = False
         self.cookie = None
         self._connected = False
         self._client = None
@@ -856,9 +857,11 @@ class _BridgedVisdom(Visdom):
             )
         if getattr(self._transport, "on_refusal", self) is None:
             self._transport.on_refusal = self._note_refusal
-        self._transport.raise_exceptions = bool(
-            getattr(self, "raise_exceptions", False)
-        )
+        # An injected transport of another kind may not take new attributes.
+        if isinstance(self._transport, _AsyncTransport):
+            self._transport.raise_exceptions = bool(
+                getattr(self, "raise_exceptions", False)
+            )
         return self._transport
 
     def run_call(self, call, bound, args, kwargs):

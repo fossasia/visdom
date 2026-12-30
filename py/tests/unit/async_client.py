@@ -842,6 +842,46 @@ class TestAsyncVisdomErrors(tornado.testing.AsyncTestCase):
         assert caught.value.__cause__.status == 502
 
     @gen_test
+    async def test_an_injected_transport_needs_no_new_attributes(self):
+        class SlottedTransport(object):
+            __slots__ = ()
+
+            async def post(self, url, data=None):
+                return "ok"
+
+            def close(self):
+                pass
+
+        for raise_exceptions in (None, False, True):
+            client = await AsyncVisdom.create(
+                transport=SlottedTransport(),
+                raise_exceptions=raise_exceptions,
+                use_incoming_socket=False,
+            )
+            assert await client.text("hi", win="w") == "ok"
+            await client.shutdown()
+
+    @gen_test
+    async def test_an_injected_transport_keeps_its_own_setting(self):
+        transport = RecordingTransport()
+        transport.raise_exceptions = "mine"
+        await make_client(transport, raise_exceptions=True)
+        assert transport.raise_exceptions == "mine"
+
+    @gen_test
+    async def test_a_server_error_from_an_injected_transport_is_raised(self):
+        def respond(url, data):
+            if url.endswith("/events"):
+                raise ServerError(409, "finished", "<html>")
+            return "ok"
+
+        client, _ = await make_client(
+            RecordingTransport(response=respond), raise_exceptions=True
+        )
+        with pytest.raises(ServerError, match="409 finished"):
+            await client.text("hi", win="w")
+
+    @gen_test
     async def test_the_transport_raises_for_an_error_status(self):
         transport = self._answering_transport()
         transport.raise_exceptions = True

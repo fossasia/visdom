@@ -97,6 +97,7 @@ def _as_requests_error(error: BaseException) -> Exception: ...
 def _is_loopback(host: _OptStr) -> bool: ...
 
 class _AsyncTransport:
+    raise_exceptions: bool
     server: Text
     port: int
     base_url: Text
