@@ -125,6 +125,7 @@ class VisdomKerasLogger(Callback):
         self._pending_removals = set()
         self._step_wins = {}
         self._step = 0
+        self._epoch_start_step = 0
 
     @staticmethod
     def _check_experiment_reply(reply, action):
@@ -151,6 +152,7 @@ class VisdomKerasLogger(Callback):
 
     def on_train_begin(self, logs=None):
         self._step = 0
+        self._epoch_start_step = 0
         if self._params is not None:
             try:
                 reply = self.viz.experiment(params=self._params, env=self.env)
@@ -168,6 +170,9 @@ class VisdomKerasLogger(Callback):
         self.viz._last_response_status = None
         win = self.viz.line(**kwargs)
         return win if _send_accepted(self.viz, win) else None
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self._epoch_start_step = self._step
 
     def on_epoch_end(self, epoch, logs=None):
         if not logs:
@@ -349,8 +354,15 @@ class VisdomKerasLogger(Callback):
         if self.log_every is None or not logs:
             return
         is_new_run = self._step == 0
+        previous_interval = (self._step - 1) // self.log_every
+        # Keras reports the last batch index in each execution group.
+        # The final group can extend past the known number of batches.
+        steps = (self.params or {}).get("steps")
+        if steps is not None:
+            batch = min(batch, steps - 1)
+        self._step = self._epoch_start_step + batch
         try:
-            if is_new_run or self._step % self.log_every == 0:
+            if self._step // self.log_every > previous_interval:
                 for key, value in logs.items():
                     self._plot_step(key, value, replace=is_new_run)
                 lr = self._read_lr()
