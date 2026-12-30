@@ -405,19 +405,6 @@ const ApiProvider = ({ children }) => {
     });
   };
 
-  // Update the pane layout item in the backend.
-  const sendPaneLayoutUpdate = (
-    envID,
-    { i, h, w, x, y, moved, static: staticBool }
-  ) => {
-    sendSocketMessage({
-      cmd: 'layout_item_update',
-      eid: envID,
-      win: i,
-      data: { i, h, w, x, y, moved, static: staticBool },
-    });
-  };
-
   const sendPlotLayoutUpdate = (envID, win, layoutPatch, frame) => {
     sendSocketMessage({
       cmd: 'update_plot_layout',
@@ -512,7 +499,6 @@ const ApiProvider = ({ children }) => {
         sendLayoutsSave,
         sendTagsUpdate,
         sendPaneClose,
-        sendPaneLayoutUpdate,
         sendPlotLayoutUpdate,
         sendPaneMessage,
         sendSaveAll,

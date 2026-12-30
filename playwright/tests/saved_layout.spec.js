@@ -163,6 +163,29 @@ test.describe('Saved pane layout', () => {
     expect(await paneBoxes(page)).toEqual(moved);
   });
 
+  test('is not changed by a resize in another browser', async ({ page }) => {
+    await openPanes(otherPage, env);
+    const saved = await paneBoxes(otherPage);
+    await dragMouse(otherPage, resizeHandle(otherPage, 'one'), 60, 45);
+    await resizeHandle(otherPage, 'two').dblclick();
+    await otherPage.waitForTimeout(800);
+    const resized = await paneBoxes(otherPage);
+    expect(resized.one).not.toEqual(saved.one);
+    expect(resized.two).not.toEqual(saved.two);
+
+    await dragMouse(page, pane(page, 'three').locator('.bar'), 640, 0);
+    const moved = await paneBoxes(page);
+    await openPanes(page, env);
+    expect(await paneBoxes(page)).toEqual(moved);
+
+    // the other browser still has its own sizes
+    await openPanes(otherPage, env);
+    const kept = await paneBoxes(otherPage);
+    for (const name of ['one', 'two']) {
+      expect(kept[name].slice(2)).toEqual(resized[name].slice(2));
+    }
+  });
+
   test('is not applied to another environment', async ({ page }, testInfo) => {
     test.skip(
       testInfo.config.metadata.transport === 'polling',

@@ -166,7 +166,6 @@ const App = () => {
     sendTagsUpdate,
     sendPaneClose,
     sendUndo,
-    sendPaneLayoutUpdate,
     sessionInfo,
     toggleOnlineState,
   } = useContext(ApiContext);
@@ -478,8 +477,8 @@ const App = () => {
     const changed = {};
     for (const paneID in data) {
       const layoutKey = keyLS(paneID, eid);
-      // Moves only reach the server on save, so a saved layout that did not
-      // change must not replace the one in this browser.
+      // Moves and resizes only reach the server on save, so a saved layout that
+      // did not change must not replace the one in this browser.
       const isNew = markLayoutSynced(eid, paneID, data[paneID]);
       if (isNew || localStorage.getItem(layoutKey) === null) {
         localStorage.setItem(layoutKey, JSON.stringify(data[paneID]));
@@ -758,14 +757,6 @@ const App = () => {
     if (latestRef.current.focusedPaneID != null) setFocusedPaneID(null);
   };
 
-  const syncPaneLayout = (layoutItem) => {
-    const env = latestRef.current.selection.envIDs[0];
-    sendPaneLayoutUpdate(env, layoutItem);
-    if (connected && !latestRef.current.sessionInfo.readonly) {
-      markLayoutSynced(env, layoutItem.i, layoutItem);
-    }
-  };
-
   const resizePane = (layout, oldLayoutItem, layoutItem) => {
     // update layout according to user interaction
     setSelection((prev) => ({
@@ -774,7 +765,6 @@ const App = () => {
     }));
     focusPane(layoutItem.i);
     updateLayout(layout);
-    syncPaneLayout(layoutItem);
   };
 
   const handlePaneDoubleClick = (e, panelayout) => {
@@ -798,7 +788,6 @@ const App = () => {
       }));
       focusPane(panelayout.i);
       updateLayout(storeData.layout);
-      syncPaneLayout(panelayout);
     }
   };
 
