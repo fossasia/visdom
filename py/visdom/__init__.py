@@ -2420,13 +2420,17 @@ class Visdom(object):
         message = "The visdom server refused this request ({0}): {1}".format(
             status, _refusal_reason(body)
         )
-        seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
-        if message in seen:
-            seen.move_to_end(message)
-            return
-        seen[message] = True
-        if len(seen) > REFUSALS_REMEMBERED:
-            seen.popitem(last=False)
+        lock = self.__dict__.get("_refusals_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_refusals_lock", threading.Lock())
+        with lock:
+            seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
+            if message in seen:
+                seen.move_to_end(message)
+                return
+            seen[message] = True
+            if len(seen) > REFUSALS_REMEMBERED:
+                seen.popitem(last=False)
         logger.warning(message)
 
     def _register_env(self, env):
@@ -6452,6 +6456,17 @@ class Visdom(object):
         X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
         unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if unmasked.size and (
+            np.iscomplexobj(unmasked)
+            or (
+                unmasked.dtype == object
+                and any(
+                    isinstance(value, (complex, np.complexfloating))
+                    for value in unmasked.flat
+                )
+            )
+        ):
+            raise AssertionError("X must be real numbers")
         if not np.all(np.greater_equal(unmasked, 0)):
             raise AssertionError("X cannot contain negative values")
         if np.any(unmasked == np.inf):
