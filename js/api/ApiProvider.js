@@ -250,6 +250,14 @@ const ApiProvider = ({ children }) => {
         break;
       }
       case 'tags_update': {
+        if (!cmd.data || typeof cmd.data !== 'object') {
+          // eslint-disable-next-line no-console
+          console.error(
+            '[Visdom API] Ignoring malformed tags_update message:',
+            cmd
+          );
+          break;
+        }
         const { eid, tags } = cmd.data;
         if (pendingTagSync.current && eid && tags && typeof tags === 'object') {
           pendingTagSync.current.updates.set(eid, cmd.data);

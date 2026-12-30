@@ -140,6 +140,8 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
       ws.send('false');
       ws.send('0');
       ws.send('"hello"');
+      ws.send(JSON.stringify({ command: 'tags_update', data: null }));
+      ws.send(JSON.stringify({ command: 'tags_update' }));
     }, 500);
   });
 
@@ -171,6 +173,14 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
           ).length
       )
       .toBe(4);
+    await expect
+      .poll(
+        () =>
+          consoleErrors.filter((text) =>
+            text.includes('Ignoring malformed tags_update message:')
+          ).length
+      )
+      .toBe(2);
 
     // Valid messages arriving after malformed frames must still be processed.
     const res = await request.post('/events', {
@@ -259,24 +269,30 @@ test('does not send Poller messages before a valid SID is available', async ({
     });
 
     await page.goto(`/env/${eid}`);
-    await expect(page.getByText('online').first()).toBeVisible();
-
-    // With an empty SID, sendSocketMessage must block the send and log an error.
-    await page.locator('button[title="Save All Environments"]').click();
+    // An empty SID must not report the Poller as connected.
+    const offlineButton = page.getByText('offline').first();
+    await expect(offlineButton).toBeVisible();
     await expect
       .poll(() =>
         consoleErrors.some((text) =>
-          text.includes('Cannot send message: WebSocket is not connected.')
+          text.includes(
+            'Polling handshake failed: missing or unsuccessful session ID.'
+          )
         )
       )
       .toBe(true);
+
+    // With an empty SID, the Poller stays offline and send controls remain disabled.
+    const saveAllButton = page.locator('button[title="Save All Environments"]');
+    await expect(saveAllButton).toBeDisabled();
     expect(sendRequestsWithEmptySid).toHaveLength(0);
 
-    // After reconnecting with a real SID, sending the command posts normally.
+    // After reconnecting with a real SID without reloading, sending the command posts normally.
     returnEmptySid = false;
-    await page.goto(`/env/${eid}`);
+    await offlineButton.click();
     await expect(page.getByText('online').first()).toBeVisible();
-    await page.locator('button[title="Save All Environments"]').click();
+    await expect(saveAllButton).toBeEnabled();
+    await saveAllButton.click();
     await expect.poll(() => sendRequestsWithValidSid.length).toBeGreaterThan(0);
     expect(sendRequestsWithEmptySid).toHaveLength(0);
   } finally {
@@ -326,6 +342,72 @@ test('recovers when the initial Poller request fails', async ({
     expect(pageErrors).toHaveLength(0);
   } finally {
     failInitialHandshake = false;
+    await page.unrouteAll({ behavior: 'wait' });
+  }
+});
+
+test('recovers when the initial Poller handshake times out', async ({
+  page,
+}, testInfo) => {
+  test.skip(
+    testInfo.config.metadata.transport !== 'polling',
+    'Polling transport only'
+  );
+  const pageErrors = [];
+  const consoleErrors = [];
+  let stallInitialHandshake = true;
+  let handshakeAttempts = 0;
+  let releaseStalled;
+  const stalledRequest = new Promise((resolve) => {
+    releaseStalled = resolve;
+  });
+
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  await page.clock.install();
+
+  try {
+    await page.route('**/socket_wrap', async (route) => {
+      if (route.request().method() === 'GET') {
+        handshakeAttempts += 1;
+        if (stallInitialHandshake) {
+          // Leave the initial handshake pending so only the timeout can close it.
+          await stalledRequest;
+          await route.abort('aborted').catch(() => {});
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await page.goto('/');
+    await expect.poll(() => handshakeAttempts).toBe(1);
+
+    await page.clock.fastForward(10001);
+
+    const offlineButton = page.getByText('offline').first();
+    await expect(offlineButton).toBeVisible();
+    await expect
+      .poll(() =>
+        consoleErrors.some((text) =>
+          text.includes('Polling handshake timed out.')
+        )
+      )
+      .toBe(true);
+    expect(pageErrors).toHaveLength(0);
+
+    // Reconnecting without reloading must start a new handshake and go online.
+    stallInitialHandshake = false;
+    await offlineButton.click();
+    await expect.poll(() => handshakeAttempts).toBe(2);
+    await expect(page.getByText('online').first()).toBeVisible();
+    expect(pageErrors).toHaveLength(0);
+  } finally {
+    stallInitialHandshake = false;
+    releaseStalled();
     await page.unrouteAll({ behavior: 'wait' });
   }
 });
