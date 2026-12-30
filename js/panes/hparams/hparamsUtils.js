@@ -425,6 +425,14 @@ export function buildFilterSpecs(records, columns) {
       const extent = numericExtent(records, col.accessor);
       const integral = values.every((value) => Number.isInteger(value));
       const span = extent.max - extent.min;
+      const scale = Number.isFinite(span)
+        ? 1
+        : Math.max(Math.abs(extent.min), Math.abs(extent.max));
+      const step = integral
+        ? 1
+        : Number.isFinite(span)
+          ? span / 100 || 1
+          : ((extent.max / scale - extent.min / scale) / 100) * scale;
       specs.push({
         id: col.id,
         label: col.label,
@@ -433,7 +441,8 @@ export function buildFilterSpecs(records, columns) {
         kind: 'range',
         min: extent.min,
         max: extent.max,
-        step: integral ? 1 : span / 100 || 1,
+        step,
+        scale,
         missing,
       });
       return;

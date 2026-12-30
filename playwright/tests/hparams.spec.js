@@ -72,4 +72,35 @@ test.describe('HParams Pane', () => {
     await page.getByLabel('Search runs').fill('adam');
     await expect(shown).toHaveText('showing 2 of 5 runs');
   });
+
+  test('range filters normalize very wide finite values for the slider', async ({
+    page,
+    request,
+  }) => {
+    const wideValues = [-1e308, 0.5, 1e308, 0.75, -0.25];
+    for (const [index, env] of envs.entries()) {
+      const response = await request.post('/experiments/log', {
+        data: { eid: env, params: { wide_range: wideValues[index] } },
+      });
+      expect(response.ok()).toBeTruthy();
+    }
+    const response = await request.post('/experiments/hparams', {
+      data: { eid, env_ids: envs },
+    });
+    expect(response.ok()).toBeTruthy();
+    await page.goto(`/env/${eid}`);
+
+    const handles = page.locator('.hparams-filter-range .rc-slider-handle');
+    await expect(handles).toHaveCount(2);
+    await expect(handles.first()).toHaveAttribute('aria-valuemin', '-1');
+    await expect(handles.first()).toHaveAttribute('aria-valuemax', '1');
+    await expect(handles.first()).toHaveAttribute('aria-valuenow', '-1');
+
+    await handles.first().focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(handles.first()).toHaveAttribute('aria-valuenow', '-0.98');
+    await expect(
+      page.locator('.hparams-filter-bounds span').first()
+    ).toContainText('-9.8e307');
+  });
 });

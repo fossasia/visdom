@@ -30,9 +30,11 @@ const entryFor = (spec, entry) =>
     : { values: [], includeMissing: true });
 
 const RangeFilter = ({ spec, entry, onChange }) => {
+  const scale = spec.scale || 1;
   const bounds = [entry ? entry.lo : spec.min, entry ? entry.hi : spec.max];
   const [dragging, setDragging] = useState(null);
-  const value = dragging || bounds;
+  const sliderValue = dragging || bounds.map((bound) => bound / scale);
+  const displayValue = sliderValue.map((bound) => bound * scale);
 
   useEffect(() => {
     setDragging(null);
@@ -40,21 +42,25 @@ const RangeFilter = ({ spec, entry, onChange }) => {
 
   const commit = (next) => {
     setDragging(null);
-    onChange(spec.id, { ...entryFor(spec, entry), lo: next[0], hi: next[1] });
+    onChange(spec.id, {
+      ...entryFor(spec, entry),
+      lo: next[0] * scale,
+      hi: next[1] * scale,
+    });
   };
 
   return (
     <div className="hparams-filter-range">
       <div className="hparams-filter-bounds">
-        <span>{formatValue(value[0])}</span>
-        <span>{formatValue(value[1])}</span>
+        <span>{formatValue(displayValue[0])}</span>
+        <span>{formatValue(displayValue[1])}</span>
       </div>
       <Slider
         range
-        min={spec.min}
-        max={spec.max}
-        step={spec.step}
-        value={value}
+        min={spec.min / scale}
+        max={spec.max / scale}
+        step={spec.step / scale}
+        value={sliderValue}
         allowCross={false}
         onChange={(next) => setDragging(next)}
         onChangeComplete={commit}
