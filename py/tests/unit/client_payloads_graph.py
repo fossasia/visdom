@@ -219,6 +219,23 @@ def test_sankey_rejects_infinite_link_value(offline_client, dtype):
         offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
 
 
+@pytest.mark.parametrize("dtype", [np.complex128, object])
+def test_sankey_rejects_complex_link_values(offline_client, dtype):
+    values = np.array([1, np.complex128(2 + 3j)], dtype=dtype)
+
+    with pytest.raises(AssertionError, match="sankey link values must be real numbers"):
+        offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
+
+
+def test_sankey_accepts_empty_complex_weight_array(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=[], target=[], value=np.array([], dtype=np.complex128)
+        )
+    )
+    assert trace(sent)["link"]["value"] == []
+
+
 def test_sankey_sends_validated_weight_snapshot(capture_send):
     weights = np.array([1.0, 2.0])
     real_any = np.any
@@ -977,6 +994,59 @@ def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
     )
     assert trace(sent)["dimensions"][0]["values"] == [3.0, 5.0]
     assert trace(sent)["line"]["color"] == [0.9, 0.8]
+
+
+def test_parallel_coordinates_ranks_known_scores_ahead_of_masked(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array([0.82, 999, 0.91], mask=[False, True, False]),
+            opts=dict(max_experiments=1),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0]
+    assert trace(sent)["line"]["color"] == [0.91]
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize("as_matrix", [False, True])
+def test_parallel_coordinates_skips_masked_text_before_conversion(
+    capture_send, as_matrix
+):
+    scores = np.array(["8", "missing", "10"])
+    if as_matrix:
+        scores = np.matrix(scores)
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array(scores, mask=[False, True, False]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0, 1.0]
+    assert trace(sent)["line"]["color"] == [10.0, 8.0]
+
+
+def test_parallel_coordinates_excludes_masked_integer_scores_from_colors(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array([8, 999, 9], mask=[False, True, False]),
+        )
+    )
+    line = trace(sent)["line"]
+    np.testing.assert_equal(line["color"], [8.0, np.nan, 9.0])
+    assert (line["cmin"], line["cmax"]) == (8.0, 9.0)
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+def test_parallel_coordinates_accepts_row_matrix_scores(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20]]), Y=np.matrix([[8, 9]])
+        )
+    )
+    assert trace(sent)["line"]["color"] == [8.0, 9.0]
 
 
 def test_parallel_coordinates_leaves_a_short_matrix_alone(capture_send):
