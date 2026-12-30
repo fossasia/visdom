@@ -1028,14 +1028,26 @@ class TestBridgedVisdom(tornado.testing.AsyncTestCase):
         """Offline mode short-circuits inside ``_send``; the bridge must not
         change that."""
         import tempfile
+        from pathlib import Path
 
-        with tempfile.NamedTemporaryFile(suffix=".log") as log:
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "offline.log"
             transport = RecordingTransport()
             client = await AsyncVisdom.create(
-                transport=transport, offline=True, log_to_filename=log.name
+                transport=transport, offline=True, log_to_filename=str(log_path)
             )
-            await client.text("hello", win="w1")
-            assert transport.calls == []
+            try:
+                await client.text("hello", win="w1")
+                assert transport.calls == []
+                with log_path.open() as log:
+                    entries = [json.loads(line) for line in log]
+                assert len(entries) == 1
+                endpoint, message = entries[0]
+                assert endpoint == "events"
+                assert message["win"] == "w1"
+                assert message["data"] == [{"content": "hello", "type": "text"}]
+            finally:
+                await client.shutdown()
 
 
 # -------------------------------------------------------------- backchannel --
