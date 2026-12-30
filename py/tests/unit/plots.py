@@ -15,6 +15,8 @@ test. Neither opens a socket or reaches a server.
 """
 
 import math
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 import numpy as np
@@ -1098,6 +1100,42 @@ def test_surf_1d_x_raises(offline_client):
     """1D X raises on the two-dimensional check."""
     with pytest.raises(AssertionError):
         offline_client.surf(np.array([1.0, 2.0, 3.0]))
+
+
+@pytest.mark.parametrize("method", ["surf", "contour"])
+@pytest.mark.parametrize("shape", [(0, 3), (3, 0)])
+@pytest.mark.parametrize("opts", [None, {"xmin": 0.0}])
+def test_surface_rejects_empty_matrix(offline_client, method, shape, opts):
+    """Empty 2D matrices fail with AssertionError before np.nanmin/nanmax."""
+    with pytest.raises(AssertionError, match="X must not be empty"):
+        getattr(offline_client, method)(np.zeros(shape), opts=opts)
+
+
+def test_surface_rejects_empty_matrix_under_optimize():
+    """Empty-matrix guard still rejects surf/contour under python -O."""
+    script = (
+        "import os, numpy as np, visdom\n"
+        "sent = []\n"
+        "v = visdom.Visdom(offline=True, log_to_filename=os.devnull)\n"
+        "v._send = lambda *args, **kwargs: sent.append((args, kwargs))\n"
+        "for method in ('surf', 'contour'):\n"
+        "    for opts in (None, {'xmin': 0.0}):\n"
+        "        try:\n"
+        "            getattr(v, method)(np.empty((0, 2)), opts=opts)\n"
+        "        except AssertionError as exc:\n"
+        "            if 'X must not be empty' not in str(exc):\n"
+        "                raise SystemExit(f'{method} raised unexpected message: {exc}')\n"
+        "        else:\n"
+        "            raise SystemExit(f'{method} did not raise under -O')\n"
+        "if sent:\n"
+        "    raise SystemExit(f'unexpected requests sent under -O: {len(sent)}')\n"
+    )
+    subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_surf_type_is_surface(capture_send):
