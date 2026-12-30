@@ -458,6 +458,7 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await page.keyboard.press('Space');
     await expect(selectionHint).toBeVisible();
     expect(await dispatchRepeatKey(selectionButton, ' ')).toBe(true);
+    await expect(selectionHint).toBeVisible();
     expect(await dispatchRepeatKey(selectionButton, 'Enter')).toBe(true);
     await expect(selectionHint).toBeVisible();
     await page.keyboard.press('Space');
