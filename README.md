@@ -746,14 +746,14 @@ model.fit(
 
 A metric named `val_<name>` is plotted as a `val` trace on the same window its train counterpart `<name>` plots as a `train` trace, matching how Keras already splits train/val by key prefix. One instance can be reused across multiple `fit()` calls — a new run's epoch 0 replaces the previous run's curve on the same windows in place, rather than opening a duplicate set of windows.
 
-**Per-batch logging with `log_every`** — use when you also want step-level detail on large datasets. Off by default, since `on_train_batch_end` otherwise fires every batch regardless of whether step-level detail is wanted:
+**Per-batch logging with `log_every`** is optional. Enable it to see step-level metrics during training.
 
 ```python
 logger = VisdomKerasLogger(viz, env="keras_run", log_every=50)
 model.fit(x_train, y_train, epochs=20, callbacks=[logger])
 ```
 
-Each metric gets its own window titled `"<name> (step)"`, throttled to one send every `log_every` batches. The optimizer's current learning rate is read (not computed) and plotted alongside as `lr`.
+Each metric gets its own window titled `"<name> (step)"`. The logger plots the first available metrics, then waits at least `log_every` batches between points. With `steps_per_execution > 1`, Keras reports metrics once per group, so each metric gets at most one point per callback, at the group's last batch index. The optimizer's current learning rate is plotted alongside as `lr`.
 
 **Experiment tracking with `params`** — records the run in the ExperimentStore alongside the charts, so it becomes queryable through [`vis.search_experiments`](#vissearch_experiments) / [`vis.compare_experiments`](#viscompare_experiments). Off by default. Without `params` the logger only ever calls `viz.line()`:
 
@@ -773,7 +773,7 @@ Keras reports no exception to `on_train_end`, so a tracked run is always recorde
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
 - `env`: overrides the client environment. If omitted, the logger uses a non-default `viz.env` or generates a name when the client uses `main`.
-- `log_every`: also plot metrics at batch granularity, one send every N batches (default: `None`, disabled)
+- `log_every`: minimum number of batches between step-level points (default: `None`, disabled)
 - `params`: hyper-parameters to record, opting the run into experiment tracking (default: `None`, disabled)
 
 **Note:** each call to `viz.line()` is a synchronous network request made on the training thread. Pick a `log_every` large enough that it doesn't stall training waiting on the server — 50+ is a reasonable default on GPU.

@@ -39,12 +39,12 @@ class VisdomKerasLogger(Callback):
     opening a duplicate set of windows for every fit() call.
 
     Passing log_every plots every metric at batch granularity too (one
-    window per metric, titled "<name> (step)"), throttled to one send
-    every log_every batches so large datasets don't flood the server.
-    The step count is global across the whole fit() call, not reset
-    per epoch. Off by default — on_train_batch_end otherwise fires on
-    every batch for every user of this logger regardless of whether
-    they want step-level detail, which is not something to default on.
+    window per metric, titled "<name> (step)"). The logger plots the first
+    available metrics, then waits at least log_every batches between points.
+    With steps_per_execution > 1, Keras provides metrics once per group.
+    Each metric gets at most one point per group, at its last batch index.
+    The step count is global across the whole fit() call. Step-level
+    logging is off by default.
     When enabled, the optimizer's current learning rate is read (not
     computed — it's whatever the optimizer already has) and plotted
     alongside the batch metrics as "lr".
@@ -52,7 +52,7 @@ class VisdomKerasLogger(Callback):
     Each call to viz.line() is a synchronous network request, made on
     the training thread. Pick a log_every large enough that it doesn't
     stall training waiting on the server — 50+ is a reasonable default
-    on GPU; log_every=1 sends a request every single batch.
+    on GPU; log_every=1 plots every batch-end callback that has metrics.
 
     Not thread-safe: _step/_wins/_step_wins have no locking, so calling
     fit() on the same instance from multiple threads can race.
@@ -83,7 +83,7 @@ class VisdomKerasLogger(Callback):
         model.fit(x_train, y_train, validation_data=(x_val, y_val),
                   epochs=10, callbacks=[logger])
 
-        # with per-batch logging + LR tracking, one send every 50 batches
+        # with per-batch logging + LR tracking, at least 50 batches apart
         logger = VisdomKerasLogger(viz, log_every=50)
         model.fit(x_train, y_train, epochs=10, callbacks=[logger])
 
@@ -125,6 +125,7 @@ class VisdomKerasLogger(Callback):
         self._pending_removals = set()
         self._step_wins = {}
         self._step = 0
+        self._last_log_step = None
         self._epoch_start_step = 0
 
     @staticmethod
@@ -152,6 +153,7 @@ class VisdomKerasLogger(Callback):
 
     def on_train_begin(self, logs=None):
         self._step = 0
+        self._last_log_step = None
         self._epoch_start_step = 0
         if self._params is not None:
             try:
@@ -351,25 +353,25 @@ class VisdomKerasLogger(Callback):
         return float(lr)
 
     def on_train_batch_end(self, batch, logs=None):
-        if self.log_every is None or not logs:
+        if self.log_every is None:
             return
-        is_new_run = self._step == 0
-        previous_interval = (self._step - 1) // self.log_every
         # Keras reports the last batch index in each execution group.
         # The final group can extend past the known number of batches.
         steps = (self.params or {}).get("steps")
         if steps is not None:
             batch = min(batch, steps - 1)
         self._step = self._epoch_start_step + batch
-        try:
-            if self._step // self.log_every > previous_interval:
+        first_point = self._last_log_step is None
+        if logs and (first_point or self._step - self._last_log_step >= self.log_every):
+            self._last_log_step = self._step
+            try:
                 for key, value in logs.items():
-                    self._plot_step(key, value, replace=is_new_run)
+                    self._plot_step(key, value, replace=first_point)
                 lr = self._read_lr()
                 if lr is not None:
-                    self._plot_step("lr", lr, replace=is_new_run)
-        except Exception as e:
-            warnings.warn(
-                "VisdomKerasLogger failed to log step {}: {}".format(self._step, e)
-            )
+                    self._plot_step("lr", lr, replace=first_point)
+            except Exception as e:
+                warnings.warn(
+                    "VisdomKerasLogger failed to log step {}: {}".format(self._step, e)
+                )
         self._step += 1

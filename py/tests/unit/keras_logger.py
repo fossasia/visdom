@@ -409,15 +409,32 @@ class TestOnTrainBatchEnd(unittest.TestCase):
         self.assertEqual(calls[0].kwargs["opts"]["title"], "loss (step)")
         self.assertEqual([c.kwargs["X"][0] for c in calls], [3, 7, 11, 15])
 
-    def test_grouped_batches_cross_logging_intervals_across_epochs(self):
-        logger = _logger(log_every=4)
+    def test_partial_group_ends_at_last_batch_across_epochs(self):
+        logger = _logger(log_every=1)
         logger.set_params({"steps": 6})
         for epoch in range(2):
             logger.on_epoch_begin(epoch)
             for batch in (3, 7):  # The second execution has only two batches.
                 logger.on_train_batch_end(batch, logs={"loss": 0.5})
         steps = [c.kwargs["X"][0] for c in logger.viz.line.call_args_list]
-        self.assertEqual(steps, [3, 5, 9])
+        self.assertEqual(steps, [3, 5, 9, 11])
+
+    def test_grouped_batches_respect_minimum_spacing(self):
+        logger = _logger(log_every=5)
+        for batch in (3, 7, 11, 15):
+            logger.on_train_batch_end(batch, logs={"loss": 0.5})
+        steps = [c.kwargs["X"][0] for c in logger.viz.line.call_args_list]
+        self.assertEqual(steps, [3, 11])
+
+    def test_empty_final_callback_counts_toward_next_epoch(self):
+        logger = _logger(log_every=1)
+        logger.on_epoch_begin(0)
+        logger.on_train_batch_end(3, logs={"loss": 0.5})
+        logger.on_train_batch_end(7, logs={})
+        logger.on_epoch_begin(1)
+        logger.on_train_batch_end(3, logs={"loss": 0.4})
+        steps = [c.kwargs["X"][0] for c in logger.viz.line.call_args_list]
+        self.assertEqual(steps, [3, 11])
 
     def test_log_every_none_is_noop(self):
         logger = _logger()
@@ -450,10 +467,12 @@ class TestOnTrainBatchEnd(unittest.TestCase):
         logger.on_train_batch_end(0, logs={"loss": 0.9})
         win = logger._step_wins["loss"]
         logger.on_train_begin()
-        logger.on_train_batch_end(0, logs={"loss": 0.9})
+        logger.on_train_batch_end(0, logs={})
+        logger.on_train_batch_end(1, logs={"loss": 0.9})
         kwargs = logger.viz.line.call_args.kwargs
         self.assertEqual(kwargs["win"], win)
         self.assertEqual(kwargs["update"], "replace")
+        self.assertEqual(kwargs["X"], [1])
 
     def test_mid_run_appends(self):
         logger = _logger(log_every=1)
