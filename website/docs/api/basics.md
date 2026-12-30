@@ -18,7 +18,7 @@ This function draws an `img`. It takes as input an `CxHxW` tensor `img` that con
 
 `vis.image` displays `uint8` pixels unchanged. Other integer and boolean arrays are converted to `float64` and follow the same rules as float images. Images in `[0, 1]` scale to `[0, 255]`, so binary masks appear black and white. Images in `[-1, 1]` with negative values scale from that range to `[0, 255]`. Otherwise, values are clipped to `[0, 255]`, with a warning if clipping changes integer pixels.
 
-To display the full range of a 16-bit depth map, pass `opts=dict(normalize=True)`. This scales the image's finite range to `[0, 255]`. If the range is empty or constant, the whole image appears black.
+To display the full range of a 16-bit depth map, pass `opts=dict(normalize=True)`. This scales the image's finite range to `[0, 255]`. If the range is empty or constant, the whole image appears black. For 64-bit integers, normalization subtracts the minimum before converting to `float64` so that small differences between large values remain visible.
 
 ```python
 import numpy as np

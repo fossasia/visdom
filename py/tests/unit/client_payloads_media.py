@@ -246,6 +246,37 @@ def test_image_normalize_stretches_an_integer_image(capture_send):
     assert pixels.tolist() == [[0, 127], [127, 255]]
 
 
+@pytest.mark.parametrize(
+    "dtype, values, expected",
+    [
+        (np.int64, [2**63 - 2, 2**63 - 1], [0, 255]),
+        (np.int64, [-(2**63), -(2**63) + 1], [0, 255]),
+        (np.uint64, [2**64 - 2, 2**64 - 1], [0, 255]),
+        (np.int64, [-(2**63), 0, 2**63 - 1], [0, 127, 255]),
+        (np.uint64, [0, 2**63, 2**64 - 1], [0, 127, 255]),
+        (np.int64, [2**63 - 1, 2**63 - 1], [0, 0]),
+    ],
+)
+def test_normalize_64_bit_integer_pixels(capture_send, dtype, values, expected):
+    img = np.array([values], dtype=dtype)
+    img.setflags(write=False)
+    opts = dict(normalize=True)
+    # One pixel per tile makes the grid depend on a shared range.
+    batch = img.reshape(-1, 1, 1, 1)
+    with np.errstate(over="raise"):
+        _, pixels = decode(capture_send(lambda v: v.image(img, opts=opts)))
+        _, overlay = decode(
+            capture_send(lambda v: v.image_heatmap(img, np.zeros(img.shape), opts=opts))
+        )
+        _, grid = decode(
+            capture_send(lambda v: v.images(batch, nrow=img.size, padding=0, opts=opts))
+        )
+    np.testing.assert_array_equal(pixels, [expected])
+    rgb = np.repeat(np.array([expected])[..., None], 3, axis=2)
+    np.testing.assert_array_equal(overlay, rgb)
+    np.testing.assert_array_equal(grid, rgb)
+
+
 def test_image_encodes_as_jpeg_when_a_quality_is_given(capture_send):
     sent = capture_send(
         lambda v: v.image(np.zeros((3, 4, 4), dtype=np.uint8), opts=dict(jpgquality=80))
@@ -1684,7 +1715,10 @@ def test_svg_reads_an_inkscape_style_file(capture_send, tmp_path):
         '<svg\n   width="2"\n   xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg>'
     )
     path = tmp_path / "drawing.svg"
-    path.write_text('<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup)
+    path.write_text(
+        '<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup,
+        newline="\n",
+    )
     sent = capture_send(lambda v: v.svg(svgfile=str(path)))
     assert content(sent) == markup
 
@@ -1719,7 +1753,9 @@ def test_svg_reads_pathlike_and_bytes_paths(capture_send, tmp_path, wrap):
     assert content(sent) == "<svg width='2'><rect/></svg>"
 
 
-@pytest.mark.parametrize("text", ["line one\nline two", "研究 café", r"literal \n path"])
+@pytest.mark.parametrize(
+    "text", ["line one\nline two", "研究 café", r"literal \n path"]
+)
 def test_svg_file_preserves_text(capture_send, tmp_path, text):
     """File input must produce the same SVG text as the string API."""
     markup = "<svg width='2'>\n<text>{}</text>\n</svg>".format(text)
