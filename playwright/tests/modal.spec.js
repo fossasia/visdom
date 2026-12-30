@@ -725,4 +725,140 @@ test.describe('Saved view when the environment changes', () => {
     await expect(page.locator(currentView)).toHaveText('current');
     await expectRepackKeepsPanes(page, alpha);
   });
+
+  test('Rapid consecutive saves keep selection when first response arrives', async ({
+    page,
+    context,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    const tab = await context.newPage();
+    const held = { first: null, second: null };
+    let resolveFirst;
+    let resolveSecond;
+    const firstCaptured = new Promise((r) => (resolveFirst = r));
+    const secondCaptured = new Promise((r) => (resolveSecond = r));
+    let wsClient = null;
+    const pollQueue = [];
+
+    const handleServerMsg = (raw, deliverNow) => {
+      try {
+        const msg = JSON.parse(raw);
+        const envLayouts =
+          msg.command === 'layout_update' &&
+          msg.data &&
+          JSON.parse(msg.data)[alpha];
+        if (envLayouts) {
+          if (envLayouts.first && !envLayouts.second && !held.first) {
+            held.first = raw;
+            resolveFirst();
+            return false;
+          }
+          if (envLayouts.first && envLayouts.second && !held.second) {
+            held.second = raw;
+            resolveSecond();
+            return false;
+          }
+        }
+      } catch (_err) {
+        // pass through unrelated or malformed payloads
+      }
+      if (deliverNow) deliverNow(raw);
+      return true;
+    };
+
+    if (isPolling) {
+      await tab.route('**/socket_wrap', async (route) => {
+        const req = route.request();
+        const postData = req.method() === 'POST' ? req.postDataJSON() : null;
+        if (!postData || postData.message_type !== 'query') {
+          await route.continue();
+          return;
+        }
+        let response;
+        try {
+          response = await route.fetch();
+        } catch (_err) {
+          return;
+        }
+        const body = await response.json();
+        if (body.success && Array.isArray(body.messages)) {
+          body.messages = body.messages
+            .filter((raw) => handleServerMsg(raw))
+            .concat(pollQueue.splice(0));
+        }
+        try {
+          await route.fulfill({ response, json: body });
+        } catch (_err) {
+          // tab closed during teardown
+        }
+      });
+    } else {
+      await tab.routeWebSocket('**/socket', (ws) => {
+        wsClient = ws;
+        const wsServer = ws.connectToServer();
+        ws.onMessage((msg) => wsServer.send(msg));
+        wsServer.onMessage((msg) =>
+          handleServerMsg(msg, (out) => ws.send(out))
+        );
+      });
+    }
+
+    const deliver = (raw) => {
+      if (isPolling) {
+        pollQueue.push(raw);
+      } else {
+        wsClient.send(raw);
+      }
+    };
+
+    const saveView = async (name) => {
+      await tab.locator(viewbutton).click();
+      await tab.locator(viewmodal + 'input').fill(name);
+      await tab.locator(viewmodal + 'button', { hasText: 'fork' }).click();
+      await tab.locator(viewmodal).press('Escape');
+      await expect(tab.locator(currentView)).toHaveText(name);
+    };
+
+    try {
+      await tab.goto(`/env/${alpha}`);
+      await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
+
+      await saveView('first');
+      await firstCaptured;
+      await saveView('second');
+      await secondCaptured;
+
+      // Deliver stale first-only broadcast first: `second` must remain selected
+      deliver(held.first);
+      await tab.evaluate(
+        () =>
+          new Promise((r) =>
+            requestAnimationFrame(() => requestAnimationFrame(r))
+          )
+      );
+      await expect(tab.locator(currentView)).toHaveText('second');
+      await tab.locator(currentView).click();
+      await expect(tab.locator(viewselect + "a[href='#second']")).toHaveCount(
+        1
+      );
+      await tab.keyboard.press('Escape');
+
+      // Deliver `second` echo to clear pending state; remote deletion then resets
+      deliver(held.second);
+      await page.locator(viewbutton).click();
+      const section = page.locator(viewmodal);
+      const savedView = section.getByRole('combobox', { name: 'Saved view' });
+      await expect(
+        savedView.getByRole('option', { name: 'second' })
+      ).toHaveCount(1);
+      await savedView.selectOption('second');
+      await section.getByRole('button', { name: 'Delete view' }).click();
+      await section.press('Escape');
+
+      await expect(tab.locator(currentView)).toHaveText('current');
+    } finally {
+      await tab.unrouteAll({ behavior: 'ignoreErrors' });
+      await tab.close();
+    }
+  });
 });
