@@ -5739,7 +5739,7 @@ class Visdom(object):
             positions = []
             seconds = {"W": 604800, "D": 86400, "h": 3600, "m": 60, "s": 1}
             powers = {"ms": 3, "us": 6, "ns": 9, "ps": 12, "fs": 15, "as": 18}
-            for raw, label in zip(Y.flat, _label_list(Y)):
+            for raw in Y.flat:
                 if isinstance(raw, (np.datetime64, np.timedelta64)) and np.isnat(raw):
                     label = None
                 elif isinstance(raw, np.timedelta64):
@@ -5759,6 +5759,8 @@ class Visdom(object):
                     label = raw.total_seconds()
                 elif isinstance(raw, np.datetime64) and np.datetime_data(raw)[0] == "Y":
                     label = str(np.datetime64(raw, "D"))
+                else:
+                    label = _json_legend_label(raw)
                 positions.append(label)
         data = []
         for k in range(X.shape[1]):
