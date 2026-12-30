@@ -302,11 +302,19 @@ class TestEnvPostValidation(VisdomHTTPTestCase):
         self.assertEqual(sorted(self._app.state), ["main"])
 
     def test_a_sid_that_is_not_a_string_is_a_bad_request(self):
-        for sid in [5, None, ["sub_0"], {"a": 1}]:
+        for sid in [5, ["sub_0"], {"a": 1}]:
             with self.subTest(sid=sid):
                 resp = self.post_json("/env/main", {"sid": sid})
                 self.assertEqual(resp.code, 400)
                 self.assertIn("sid must be a string", resp.reason)
+
+    def test_a_null_sid_changes_nothing(self):
+        """The dashboard sends this when it asks before its socket registers."""
+        socket = self.subscribe()
+        resp = self.post_json("/env/main", {"sid": None})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(sorted(self._app.state), ["main"])
+        self.assertEqual(socket.messages, [])
 
     def test_a_null_sid_is_rejected_before_an_eid_is_created(self):
         resp = self.post_json("/env/main", {"sid": None, "eid": "fresh"})

@@ -1430,6 +1430,10 @@ class EnvHandler(BaseHandler):
         # Check both fields before acting on either: a sid loads an environment
         # and an eid creates one, so a bad eid must not slip in after a good sid.
         sid = msg_args.get("sid")
+        if msg_args.keys() == {"sid"} and sid is None:
+            # The dashboard can ask for its environment before its socket has
+            # registered. It asks again once it has a sid, so do nothing here.
+            return
         if "sid" in msg_args and not isinstance(sid, str):
             raise tornado.web.HTTPError(400, reason="sid must be a string")
         if "eid" in msg_args:
