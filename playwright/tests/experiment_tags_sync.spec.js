@@ -751,3 +751,171 @@ test('delayed earlier save does not overwrite newer unsaved draft for the same e
     await request.post('/delete_env', { data: { eid: env } });
   }
 });
+
+test('failed tag save after closing modal shows an error toast', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagfail-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+        await route.fulfill({
+          status: 500,
+          statusText: 'Server Error',
+          contentType: 'text/plain',
+          body: 'Server Error',
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Close the modal before the save fails.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    releaseSave();
+
+    await expect(
+      page.getByText(`Unable to update tags for "${env}"`)
+    ).toBeVisible();
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('saving dirty draft preserves tags added externally while editing', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagmerge-${stamp}`;
+  let savedPayload = null;
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    let markExternalReceived;
+    const externalUpdateReceived = new Promise((resolve) => {
+      markExternalReceived = resolve;
+    });
+    const matchesExternalUpdate = (text) =>
+      typeof text === 'string' &&
+      text.includes(env) &&
+      text.includes('owner') &&
+      text.includes('alice');
+
+    const handleWebSocket = (ws) => {
+      ws.on('framereceived', (frame) => {
+        if (matchesExternalUpdate(String(frame.payload))) {
+          markExternalReceived();
+        }
+      });
+    };
+    const handleResponse = async (response) => {
+      if (
+        response.url().includes('/socket_wrap') &&
+        response.request().method() === 'POST'
+      ) {
+        const text = await response.text().catch(() => '');
+        if (matchesExternalUpdate(text)) {
+          markExternalReceived();
+        }
+      }
+    };
+    page.on('websocket', handleWebSocket);
+    page.on('response', handleResponse);
+
+    await page.route('**/experiments/tags', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body && body.eid === env && body.action === 'set') {
+          savedPayload = body.tags;
+        }
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+
+    // Another user adds a tag while this draft is dirty.
+    const externalUpdate = await request.post('/experiments/tags', {
+      data: {
+        action: 'set',
+        eid: env,
+        tags: { owner: 'alice' },
+        append: true,
+      },
+    });
+    expect(externalUpdate.ok()).toBe(true);
+    // Wait until the live tag update arrives (WebSocket or polling) and React flushes it.
+    await externalUpdateReceived;
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    // Save the draft and verify both the external tag and the user's draft are kept.
+    const saveResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') && r.request().method() === 'POST'
+    );
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await (await saveResponse).finished();
+
+    expect(savedPayload).toEqual({ owner: 'alice', lr: '0.01' });
+  } finally {
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
