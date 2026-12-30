@@ -52,7 +52,7 @@ def test_bad_json_body_raises_400(handler_cls, body):
     assert exc_info.value.status_code == 400
 
 
-@pytest.mark.parametrize("bad_eid", [123, ["a"], {"a": 1}, True])
+@pytest.mark.parametrize("bad_eid", [None, 123, ["a"], {"a": 1}, True])
 def test_delete_env_non_string_eid_raises_400(bad_eid):
     handler = _make_handler(b"{}", handler_cls=web_handlers.DeleteEnvHandler)
     with pytest.raises(tornado.web.HTTPError) as exc_info:

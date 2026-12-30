@@ -1293,9 +1293,9 @@ class DeleteEnvHandler(BaseHandler):
         request handler below, and tests -- await what comes back. ``None``
         means there was nothing to delete.
         """
-        eid = args.get("eid")
-        if eid is None:
+        if "eid" not in args:
             return None
+        eid = args["eid"]
         if not isinstance(eid, str):
             raise tornado.web.HTTPError(400, reason="eid must be a string")
         eid = escape_eid(eid)
