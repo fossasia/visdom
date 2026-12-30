@@ -6116,7 +6116,7 @@ class Visdom(object):
         - `opts.legend`  : `list` containing legend names
         """
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert (
@@ -6141,7 +6141,7 @@ class Visdom(object):
         if Y is None:
             Y = np.arange(1, X.shape[0] + 1)[:, None]
         else:
-            Y = np.asarray(Y)
+            Y = _plain_array(Y)
             if Y.ndim > 2:
                 Y = np.squeeze(Y)
             assert (
@@ -6170,10 +6170,17 @@ class Visdom(object):
         Z = np.zeros((Y.shape))  # Zeros
         with np.errstate(divide="ignore", invalid="ignore"):
             N = Z / Z  # NaNs
-        X = np.column_stack((Z, X, N)).reshape((X.shape[0] * 3, X.shape[1]))
-        Y = np.column_stack((Y, Y, N)).reshape((Y.shape[0] * 3, Y.shape[1]))
+        x_stack = np.ma.column_stack if np.ma.isMaskedArray(X) else np.column_stack
+        y_stack = np.ma.column_stack if np.ma.isMaskedArray(Y) else np.column_stack
+        X = x_stack((Z, X, N)).reshape((X.shape[0] * 3, X.shape[1]))
+        Y = y_stack((Y, Y, N)).reshape((Y.shape[0] * 3, Y.shape[1]))
 
-        data = np.column_stack((Y.flatten(), X.flatten()))
+        data_stack = (
+            np.ma.column_stack
+            if np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+            else np.column_stack
+        )
+        data = data_stack((Y.flatten(), X.flatten()))
         labels = np.arange(1, X.shape[1] + 1)[None, :]
         labels = np.tile(labels, (X.shape[0], 1)).flatten()
 
