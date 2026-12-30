@@ -46,3 +46,58 @@ def test_plotly_figure_heatmap_uses_nested_lists(capture_send, dtype):
     sent = capture_send(lambda client: client.plotlyplot(figure))
     assert sent["payload"]["data"][0]["z"] == array.tolist()
     np.testing.assert_array_equal(figure.data[0].z, array)
+
+
+@pytest.mark.parametrize("location", ["trace", "layout", "customdata"])
+def test_plotlyplot_preserves_metadata_with_binary_array_keys(capture_send, location):
+    values = np.array([1, 2], dtype=np.uint8)
+    metadata = {
+        "dtype": "uint8",
+        "bdata": base64.b64encode(values.tobytes()).decode("ascii"),
+        "model": "baseline",
+    }
+    original = copy.deepcopy(metadata)
+    figure = go.Figure(go.Scatter(y=values))
+    if location == "trace":
+        figure.update_traces(meta=metadata, hovertemplate="%{meta.model}")
+    elif location == "layout":
+        figure.update_layout(meta=metadata)
+    else:
+        figure.update_traces(customdata=[metadata, metadata])
+
+    sent = capture_send(lambda client: client.plotlyplot(figure))["payload"]
+
+    if location == "trace":
+        actual = sent["data"][0]["meta"]
+    elif location == "layout":
+        actual = sent["layout"]["meta"]
+    else:
+        actual = sent["data"][0]["customdata"][0]
+    assert actual == original
+    assert metadata == original
+    assert sent["data"][0]["y"] == values.tolist()
+
+
+def test_decode_preserves_parent_fields_and_decodes_nested_arrays():
+    values = np.array([1, 2], dtype=np.uint8)
+    payload = {
+        **encoded(values, "2"),
+        "model": "baseline",
+        "nested": encoded(values, "2"),
+    }
+    original = copy.deepcopy(payload)
+
+    result = _decode_binary_arrays(payload)
+
+    assert result == {**original, "nested": values.tolist()}
+    assert payload == original
+
+
+def test_plotlyplot_still_decodes_array_valued_metadata(capture_send):
+    values = np.array([1, 2], dtype=np.uint8)
+    figure = go.Figure(go.Scatter(y=values, meta=values))
+
+    sent = capture_send(lambda client: client.plotlyplot(figure))["payload"]
+
+    assert sent["data"][0]["meta"] == values.tolist()
+    np.testing.assert_array_equal(figure.data[0].meta, values)
