@@ -2030,6 +2030,67 @@ def test_an_update_without_limits_keeps_a_log_range(capture_send, dims, axis):
 
 
 @every_axis
+@pytest.mark.parametrize("old_type", [{}, {"type": "linear"}])
+def test_changing_only_the_type_to_log_converts_the_range(
+    capture_send, dims, axis, old_type
+):
+    created = dict(old_type, tickmin=10, tickmax=1000)
+    merged = updated_axis(capture_send, dims, axis, created, {"type": "log"})
+    assert merged["type"] == "log"
+    assert merged["range"] == pytest.approx([1, 3])
+
+
+@every_axis
+def test_changing_only_the_type_to_linear_converts_the_range(capture_send, dims, axis):
+    created = {"type": "log", "tickmin": 10, "tickmax": 1000, "tickstep": 1}
+    merged = updated_axis(capture_send, dims, axis, created, {"type": "linear"})
+    assert merged["type"] == "linear"
+    assert merged["range"] == pytest.approx([10, 1000])
+    assert "nticks" not in merged
+
+
+@every_axis
+@pytest.mark.parametrize(
+    "created, new_type",
+    [
+        ({"type": "linear", "tickmin": 0, "tickmax": 10}, "log"),
+        ({"type": "log", "tickmin": 1, "tickmax": 100}, "category"),
+        ({"type": "date", "tickmin": "2026-01-01", "tickmax": "2026-02-01"}, "log"),
+    ],
+)
+def test_a_range_the_new_type_cannot_show_is_cleared(
+    capture_send, dims, axis, created, new_type
+):
+    merged = updated_axis(capture_send, dims, axis, created, {"type": new_type})
+    assert merged["type"] == new_type
+    assert "range" not in merged
+
+
+@every_axis
+def test_naming_the_type_of_an_untyped_axis_keeps_the_range(capture_send, dims, axis):
+    created = {"tickmin": 1, "tickmax": 100}
+    merged = updated_axis(capture_send, dims, axis, created, {"type": "linear"})
+    assert merged["range"] == [1, 100]
+
+
+@every_axis
+def test_repeating_the_type_keeps_the_range(capture_send, dims, axis):
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, {"type": "log"})
+    assert merged["range"] == [0, 2]
+
+
+def test_changing_the_type_of_a_secondary_axis_converts_its_range(capture_send):
+    axis = {"type": "log", "range": [1, 3]}
+    data = [{"type": "scatter", "x": [1], "y": [10], "yaxis": "y2"}]
+    pane = window({"data": data, "layout": {"yaxis2": axis}, "opts": {}})
+    opts = {"layoutopts": {"plotly": {"yaxis2": {"type": "linear"}}}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    update_window(pane, json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder)))
+    merged = pane["content"]["layout"]["yaxis2"]
+    assert merged["range"] == pytest.approx([10, 1000])
+
+
+@every_axis
 def test_new_limits_on_a_linear_axis_stay_as_given(capture_send, dims, axis):
     limits = {"tickmin": 1, "tickmax": 100}
     updated = dict(limits, tickmax=1000)
