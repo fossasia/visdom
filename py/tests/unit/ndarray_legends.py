@@ -359,3 +359,33 @@ def test_masked_ndarray_legend_in_scatter_and_curve(capture_send):
     )
     assert [trace["name"] for trace in roc_sent["payload"]["data"]] == ["first", None]
     json.dumps(roc_sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.parametrize(
+    "legend",
+    [
+        [10, "10"],
+        np.array([10, "10"], dtype=object),
+    ],
+)
+def test_scatter_rejects_colliding_mixed_type_legend(offline_client, legend):
+    X = np.array([[1.0, 2.0], [3.0, 4.0]])
+    Y = np.array([1, 2])
+    with pytest.raises(ValueError, match="collide"):
+        offline_client.scatter(X, Y=Y, opts={"legend": legend})
+
+
+def test_scatter_matches_numeric_traceopts_key_with_ndarray_legend(capture_send):
+    X = np.array([[1.0, 2.0], [3.0, 4.0]])
+    Y = np.array([1, 2])
+    opts = {
+        "legend": np.array([10, 20]),
+        "traceopts": {"plotly": {10: {"mode": "lines"}}},
+    }
+    sent = capture_send(lambda v: v.scatter(X, Y=Y, opts=opts))
+
+    traces = sent["payload"]["data"]
+    assert [trace["name"] for trace in traces] == ["10", "20"]
+    assert traces[0]["mode"] == "lines"
+    assert traces[1]["mode"] == "markers"
+    json.dumps(sent["payload"], cls=NanSafeEncoder)

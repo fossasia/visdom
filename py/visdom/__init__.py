@@ -46,7 +46,7 @@ import warnings
 import time
 import errno
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from io import BytesIO, StringIO
 from functools import wraps
 import html
@@ -4662,7 +4662,7 @@ class Visdom(object):
             label_values = None  # single unlabelled trace
 
         is3d = X.shape[1] == 3
-        
+
         explicit_opts = [
             opt
             for opt in ("mode", "markersize")
@@ -4709,6 +4709,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        raw_by_str = {}
         if opts.get("legend") is not None:
             assert isinstance(
                 opts["legend"], (tuple, list)
@@ -4716,9 +4717,24 @@ class Visdom(object):
             assert K <= len(
                 opts["legend"]
             ), "largest label should not be greater than size of the legends table"
-            opts["legend"] = [
-                None if label is None else str(label) for label in opts["legend"]
-            ]
+            str_legend = []
+            for label in opts["legend"]:
+                if label is None:
+                    str_legend.append(None)
+                    continue
+                label_str = str(label)
+                prev = raw_by_str.get(label_str)
+                if prev is not None and (
+                    type(prev) is not type(label) or prev != label
+                ):
+                    raise ValueError(
+                        "opts.legend entries {!r} and {!r} collide as {!r}".format(
+                            prev, label, label_str
+                        )
+                    )
+                raw_by_str[label_str] = label
+                str_legend.append(label_str)
+            opts["legend"] = str_legend
         else:
             opts.pop("legend", None)
 
@@ -4805,14 +4821,21 @@ class Visdom(object):
                 if is3d:
                     _data["z"] = columns[2][ind].tolist()
 
-                if trace_name in trace_opts:
-                    # Normalized here rather than over the finished trace below:
-                    # these options are the only part of ``_data`` that can carry
-                    # a title, and the helper walks into lists, so pointing it at
-                    # the trace cost one call per plotted point to rewrite
-                    # nothing.
-                    _data.update(_normalize_title_strings(trace_opts[trace_name]))
-
+                if trace_opts:
+                    trace_opt_key = trace_name
+                    if trace_opt_key not in trace_opts and trace_name in raw_by_str:
+                        raw_key = raw_by_str[trace_name]
+                        if isinstance(raw_key, Hashable):
+                            trace_opt_key = raw_key
+                    if trace_opt_key in trace_opts:
+                        # Normalized here rather than over the finished trace below:
+                        # these options are the only part of ``_data`` that can carry
+                        # a title, and the helper walks into lists, so pointing it at
+                        # the trace cost one call per plotted point to rewrite
+                        # nothing.
+                        _data.update(
+                            _normalize_title_strings(trace_opts[trace_opt_key])
+                        )
                 data.append(_scrub_dict(_data))
 
         if opts:
