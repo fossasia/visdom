@@ -6,6 +6,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import errno
 import hashlib
 import os
 import stat
@@ -112,10 +113,34 @@ def _requests_response_socket(response):
     return response_socket
 
 
-def _set_response_read_timeout(response_socket, deadline, url):
+def _response_stream_is_closed(raw_response, response_socket):
+    if getattr(raw_response, "closed", False):
+        return True
+    if response_socket is None:
+        return False
+    if getattr(response_socket, "_closed", False):
+        return True
+
+    fileno = getattr(response_socket, "fileno", None)
+    if not callable(fileno):
+        return False
+    try:
+        return fileno() == -1
+    except OSError as exc:
+        return exc.errno == errno.EBADF or getattr(exc, "winerror", None) == 10038
+
+
+def _set_response_read_timeout(response_socket, deadline, url, raw_response=None):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _download_deadline_error(url)
+    if _response_stream_is_closed(raw_response, response_socket):
+        return None
+    if response_socket is None:
+        raise RuntimeError(
+            "Cannot enforce the MathJax download deadline because the response "
+            "socket is unavailable."
+        )
     try:
         read_timeout = min(_DOWNLOAD_TIMEOUT_SECONDS, remaining)
         response_socket.settimeout(read_timeout)
@@ -128,26 +153,52 @@ def _set_response_read_timeout(response_socket, deadline, url):
     return read_timeout
 
 
-def _mathjax_response_chunks(response, url, deadline):
-    response_socket = _requests_response_socket(response)
-    if response_socket is None:
+def _raise_if_mathjax_body_is_short(response, url):
+    headers = getattr(response, "headers", None) or {}
+    if "chunked" in str(headers.get("Transfer-Encoding", "")).lower():
+        return
+    try:
+        declared_length = int(headers.get("Content-Length"))
+    except (TypeError, ValueError):
+        return
+    if declared_length < 0:
+        return
+
+    tell = getattr(getattr(response, "raw", None), "tell", None)
+    if not callable(tell):
+        return
+    try:
+        received_length = int(tell())
+    except (OSError, TypeError, ValueError):
+        return
+    if received_length >= 0 and received_length < declared_length:
         raise RuntimeError(
-            "Cannot enforce the MathJax download deadline because the response "
-            "socket is unavailable."
+            "Incomplete MathJax response: Content-Length declared {} bytes but "
+            "the raw stream reports {} bytes received from {}.".format(
+                declared_length, received_length, url
+            )
         )
 
+
+def _mathjax_response_chunks(response, url, deadline):
     raw_response = response.raw
+    response_socket = _requests_response_socket(response)
     read_chunk = getattr(raw_response, "read1", None)
     if read_chunk is not None:
         while True:
-            read_timeout = _set_response_read_timeout(response_socket, deadline, url)
+            read_timeout = _set_response_read_timeout(
+                response_socket, deadline, url, raw_response
+            )
             try:
                 chunk = read_chunk(
                     _MATHJAX_CHUNK_SIZE,
                     decode_content=True,
                 )
             except ReadTimeoutError as exc:
-                if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                if time.monotonic() >= deadline or (
+                    read_timeout is not None
+                    and read_timeout < _DOWNLOAD_TIMEOUT_SECONDS
+                ):
                     raise _download_deadline_error(url) from exc
                 raise RuntimeError(
                     "MathJax download read timed out after {} seconds for {}.".format(
@@ -163,7 +214,10 @@ def _mathjax_response_chunks(response, url, deadline):
                     )
                 ) from exc
             except TimeoutError as exc:
-                if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                if time.monotonic() >= deadline or (
+                    read_timeout is not None
+                    and read_timeout < _DOWNLOAD_TIMEOUT_SECONDS
+                ):
                     raise _download_deadline_error(url) from exc
                 raise RuntimeError(
                     "MathJax download read timed out after {} seconds for {}.".format(
@@ -171,7 +225,7 @@ def _mathjax_response_chunks(response, url, deadline):
                     )
                 ) from exc
             except requests.exceptions.RequestException as exc:
-                if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+                if time.monotonic() >= deadline:
                     raise _download_deadline_error(url) from exc
                 raise
             except Urllib3HTTPError as exc:
@@ -179,19 +233,25 @@ def _mathjax_response_chunks(response, url, deadline):
                     "Unable to read MathJax asset from {}: {}".format(url, exc)
                 ) from exc
             if not chunk:
+                _raise_if_mathjax_body_is_short(response, url)
                 return
             yield chunk
         return
 
     chunks = iter(response.iter_content(chunk_size=1))
     while True:
-        read_timeout = _set_response_read_timeout(response_socket, deadline, url)
+        read_timeout = _set_response_read_timeout(
+            response_socket, deadline, url, raw_response
+        )
         try:
             chunk = next(chunks)
         except StopIteration:
+            _raise_if_mathjax_body_is_short(response, url)
             return
         except requests.exceptions.Timeout as exc:
-            if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+            if time.monotonic() >= deadline or (
+                read_timeout is not None and read_timeout < _DOWNLOAD_TIMEOUT_SECONDS
+            ):
                 raise _download_deadline_error(url) from exc
             raise RuntimeError(
                 "MathJax download read timed out after {} seconds for {}.".format(
@@ -199,7 +259,7 @@ def _mathjax_response_chunks(response, url, deadline):
                 )
             ) from exc
         except requests.exceptions.RequestException as exc:
-            if read_timeout < _DOWNLOAD_TIMEOUT_SECONDS:
+            if time.monotonic() >= deadline:
                 raise _download_deadline_error(url) from exc
             raise
         if not chunk:
@@ -336,10 +396,12 @@ def download_scripts(proxies=None, install_dir=None):
             try:
                 with opener.open(req, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response:
                     status = response.getcode()
-                    if status is None or not 200 <= status < 300:
+                    if status != 200:
                         raise RuntimeError(
                             "Unexpected HTTP status {} while downloading {}; "
-                            "expected a 2xx response.".format(status, key)
+                            "expected HTTP 200 for full-resource asset downloads.".format(
+                                status, key
+                            )
                         )
                     data = _read_response_chunks(
                         _urllib_response_chunks(response), key, deadline
@@ -394,10 +456,12 @@ def download_scripts(proxies=None, install_dir=None):
                 ) as js_file:
                     js_file.raise_for_status()
                     status = js_file.status_code
-                    if not 200 <= status < 300:
+                    if status != 200:
                         raise RuntimeError(
                             "Unexpected HTTP status {} while downloading {}; "
-                            "expected a 2xx response.".format(status, url)
+                            "expected HTTP 200 for full-resource asset downloads.".format(
+                                status, url
+                            )
                         )
                     data = _read_response_chunks(
                         _mathjax_response_chunks(js_file, url, deadline),
