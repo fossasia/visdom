@@ -162,16 +162,17 @@ After each push, review the new diff and update the same comment.
 6. Add demos for new features. Ensure the demos work.
 7. Make sure your code lints.
     - For JavaScript-Files, use `npm lint`
-    - For Python-Files, use `black py` (`pip install black==23.1`)
+    - For Python-Files, use `black py` (`pip install black==25.11.0`)
     - [Set up pre-commit hooks](#pre-commit-hooks) to check staged files before each commit.
 8. If you haven't already, complete the Contributor License Agreement ("CLA").
 
 
 ## Pre-commit hooks
 
-Use Python 3.12 or 3.13 for the pinned Black 23.1.0 hook. Python 3.14
-removed `ast.Str`, which this version of Black uses. From the repository
-root, start with a fresh `.venv`. For Python 3.13, use `python3.13` or `py -3.13`.
+The pinned Black 25.11.0 hook supports Python 3.14, which removed
+`ast.Str` used by Black 23.1.0. Use Python 3.12 or 3.13 for the project
+environment. From the repository root, start with a fresh `.venv`.
+For Python 3.13, use `python3.13` or `py -3.13`.
 
 In Windows Command Prompt, replace the first line below with
 `py -3.12 -m venv .venv && .venv\Scripts\activate.bat`, then run the second line.
@@ -182,7 +183,7 @@ python -m pip install pre-commit && pre-commit install
 ```
 
 Clearing the shared cache makes other repositories download and rebuild
-their hooks on the next run. If pre-commit cached the hook under Python 3.14,
+their hooks on the next run. If pre-commit cached the old Black hook under Python 3.14,
 run `pre-commit clean` once with the new environment active.
 
 

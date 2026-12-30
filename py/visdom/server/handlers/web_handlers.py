@@ -44,8 +44,8 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     ensure_env_present,
-    hold_envs,
     metadata_write_lock,
+    hold_envs,
     check_readonly_message,
     reject_readonly,
     extract_eid,
@@ -716,9 +716,16 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
+        if name is not None and not delete and len(new_data) != 1:
+            raise tornado.web.HTTPError(
+                400, reason="a named trace update takes exactly one data entry"
+            )
+        # Resolve target traces before update_window() so any legend rename in
+        # opts does not hide the existing trace from this update's own lookup.
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the
         # deletion. Ask about the delete flag first. ``not new_data`` also covers
@@ -726,12 +733,6 @@ class UpdateHandler(BaseHandler):
         if not delete and name is None and not new_data:
             return p  # we only updated the opts or layout
         append = args.get("append")
-
-        if name is not None and not delete and len(new_data) != 1:
-            raise tornado.web.HTTPError(
-                400, reason="a named trace update takes exactly one data entry"
-            )
-        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
 
         # Delete a trace
         if delete:
@@ -1434,11 +1435,19 @@ class EnvHandler(BaseHandler):
 
     @check_auth
     async def post(self, args):
-        msg_args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        msg_args = _decode_json_body(self.request.body)
+        # Check both fields before acting on either: a sid loads an environment
+        # and an eid creates one, so a bad eid must not slip in after a good sid.
+        sid = msg_args.get("sid")
+        if "sid" in msg_args and not isinstance(sid, str):
+            raise tornado.web.HTTPError(400, reason="sid must be a string")
+        if "eid" in msg_args:
+            new_eid = msg_args["eid"]
+            if not isinstance(new_eid, str) or not new_eid.strip():
+                raise tornado.web.HTTPError(
+                    400, reason="eid must be a non-empty string"
+                )
         if "sid" in msg_args:
-            sid = msg_args["sid"]
             if sid in self.subs:
                 eid = escape_eid(args)
                 try:
@@ -1461,7 +1470,7 @@ class EnvHandler(BaseHandler):
                     )
                     return
         if "eid" in msg_args:
-            eid = escape_eid(msg_args["eid"])
+            eid = escape_eid(new_eid)
             if eid not in self.state:
                 if self.readonly:
                     reject_readonly(self)
