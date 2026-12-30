@@ -1922,17 +1922,6 @@ def _alert_state_of(env):
     A copy of each rule, because the rules are folded in place: the list on the
     record is the same list the next write serialises, so holding a reference
     would hold the state after the change rather than the state before it.
-
-    Only the rules are copied, not the record. The rest of it is what the
-    request carried and what a retry carries again, while a rule's streak and
-    ``fire_count`` are derived state a retry cannot rebuild -- a firing that
-    has been spent is spent until the streak breaks.
-
-    An environment with no record yet answers with no rules rather than with
-    "nothing to go back to". Its first write creating the record is somebody
-    else's problem, but a rule *inside* that record is this one's: left there
-    by a write that failed, it would be read back by the next GET and folded
-    by the next metric, while nothing on disk has ever heard of it.
     """
     blob = env.get(METADATA_KEY)
     if not isinstance(blob, dict):
@@ -1943,27 +1932,7 @@ def _alert_state_of(env):
     return [dict(rule) if isinstance(rule, dict) else rule for rule in alerts]
 
 
-def _metric_count_of(env):
-    """How many observations ``env``'s record holds.
-
-    Metrics are only ever appended, so this count is all it takes to take a
-    request's observations back out again.
-    """
-    blob = env.get(METADATA_KEY)
-    if not isinstance(blob, dict):
-        return 0
-    metrics = blob.get("metrics")
-    return len(metrics) if isinstance(metrics, list) else 0
-
-
-def _drop_metrics_after(blob, count):
-    """Cut ``blob``'s metric history back to its first ``count`` observations."""
-    metrics = blob.get("metrics")
-    if isinstance(metrics, list) and len(metrics) > count:
-        blob["metrics"] = metrics[:count]
-
-
-def _restore_alert_state(env, before, after, metric_count):
+def _restore_alert_state(env, before, after):
     """Put ``before`` back on ``env``'s record, after a write of it failed.
 
     The fold runs on the loop and the write of what it produced runs off it, so
@@ -1976,10 +1945,6 @@ def _restore_alert_state(env, before, after, metric_count):
     request set is taken back out the same way, so a write answered with a 500
     never leaves its rule live for the next GET to read or the next write to
     persist.
-
-    The observations the request appended are taken out with them. Left in,
-    they would reach disk with the next save next to rules that never counted
-    them, and a retry would log them a second time.
 
     Every metadata write of one environment holds that environment's
     :func:`metadata_write_lock` from before ``before`` is read until the save
@@ -1997,7 +1962,40 @@ def _restore_alert_state(env, before, after, metric_count):
     if not isinstance(live, list) or live != after:
         return
     blob["alerts"] = before
-    _drop_metrics_after(blob, metric_count)
+
+
+def _metadata_snapshot(env):
+    """``env``'s metadata blob, and a copy of the metric series it holds.
+
+    The series has to be copied, not referenced: an experiment read from the
+    blob wraps the very list the blob holds, so the observations a request
+    appends go into that list in place, and the blob it came from is changed
+    by the request even though the request replaces the blob itself.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return blob, None
+    metrics = blob.get("metrics")
+    return blob, (list(metrics) if isinstance(metrics, list) else None)
+
+
+def _restore_metadata(env, written, snapshot):
+    """Put back the metadata blob a failed save left behind, observations and all.
+
+    ``written`` is the blob the request installed on ``env``. It is restored
+    only while it is still the one installed, so a record replaced from outside
+    this path is left as it is, as :func:`_restore_alert_state` leaves it.
+    """
+    blob, metrics = snapshot
+    if env.get(METADATA_KEY) is not written:
+        return
+    if not isinstance(blob, dict):
+        if METADATA_KEY in env:
+            del env[METADATA_KEY]
+        return
+    if metrics is not None and isinstance(blob.get("metrics"), list):
+        blob["metrics"][:] = metrics
+    env[METADATA_KEY] = blob
 
 
 async def _write_experiment_metadata(handler, eid, mutate):
@@ -2022,12 +2020,10 @@ async def _write_experiment_metadata(handler, eid, mutate):
     filed under ``state`` and before anything is queued, so a change the store
     rejects leaves behind neither a new environment nor a write.
 
-    A write that is attempted and *fails* is the other case, and the alert
-    rules are the part of the record a retry cannot simply send again: see
-    :func:`_restore_alert_state` for what is put back, when it is not, and
-    why it is only them. The whole of it, from the read to the saved file,
-    runs under :func:`metadata_write_lock`, so writes to one environment
-    commit or roll back one at a time.
+    A write that is attempted and *fails* is the other case: see
+    :func:`_restore_metadata` for what is put back. The whole of it, from the
+    read to the saved file, runs under :func:`metadata_write_lock`, so writes
+    to one environment commit or roll back one at a time.
     """
     async with metadata_write_lock(handler, eid):
         is_new_env = eid not in handler.state
@@ -2038,7 +2034,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         # read before the change, so a failed write has something to put back
         alerts_before = _alert_state_of(env)
-        metrics_before = _metric_count_of(env)
+        metadata_before = _metadata_snapshot(env)
 
         # the env is handed over directly rather than through ``state.get``: it
         # has just been materialised, and a store that went looking for it
@@ -2056,6 +2052,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
         # and read again after it, so the rollback can tell a record replaced
         # from outside this path from the one this request left behind
         alerts_after = _alert_state_of(env)
+        metadata_after = env.get(METADATA_KEY)
 
         filed_here = eid not in handler.state
         if filed_here:
@@ -2063,9 +2060,10 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         # Until this save succeeds the change can still be rolled back, so any
         # other save of this env made meanwhile -- the autosave, a manual save,
-        # a full save_all -- copies the rules as they were before it. This save's
-        # own copy is taken as it is queued, before the rewind is registered, so
-        # it alone carries the change.
+        # a full save_all -- copies the metadata as it was before it, which is
+        # what a failed save puts back. This save's own copy is taken as it is
+        # queued, before the rewind is registered, so it alone carries the
+        # change.
         #
         # Those copies are written after this one, by the same single worker.
         # So once this write succeeds, and before the worker starts the next,
@@ -2087,13 +2085,18 @@ async def _write_experiment_metadata(handler, eid, mutate):
             with settling:
                 if committed:
                     return
-                changed = copied.get(METADATA_KEY)
-                if not isinstance(changed, dict):
+                rewound.append((copied, copied.get(METADATA_KEY)))
+                blob, metrics = metadata_before
+                if not isinstance(blob, dict):
+                    copied.pop(METADATA_KEY, None)
                     return
-                rewound.append((copied, changed))
-                before = dict(changed, alerts=copy_json_data(alerts_before))
-                _drop_metrics_after(before, metrics_before)
-                copied[METADATA_KEY] = before
+                restored = copy_json_data(blob)
+                if metrics is not None:
+                    restored["metrics"] = copy_json_data(metrics)
+                # the rules are folded in place, so the blob's own list already
+                # holds this request's change
+                restored["alerts"] = copy_json_data(alerts_before)
+                copied[METADATA_KEY] = restored
 
         def commit():
             nonlocal committed
@@ -2126,7 +2129,8 @@ async def _write_experiment_metadata(handler, eid, mutate):
         try:
             await saving
         except Exception:
-            _restore_alert_state(env, alerts_before, alerts_after, metrics_before)
+            _restore_alert_state(env, alerts_before, alerts_after)
+            _restore_metadata(env, metadata_after, metadata_before)
             drop_unused_env()
             raise
         finally:

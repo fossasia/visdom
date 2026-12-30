@@ -29,6 +29,7 @@ import pytest
 from visdom.data_model import JSONStore
 from visdom.server.handlers import socket_handlers, web_handlers
 from visdom.experiments import ExperimentStore
+from visdom.experiments.store import METADATA_KEY
 
 from testutils.fakes import FakeSocket, SpyStore
 from testutils.http import VisdomHTTPTestCase
@@ -1088,6 +1089,10 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(self.stored_alerts(), [])
 
     def test_a_failed_set_then_a_clear_and_a_set_leave_the_rule_live(self):
+        # an environment that already exists, so the failed set is not the
+        # write that would have created it
+        self.set_alert(metric="accuracy", condition="< 0.5")
+
         failed, cleared, set_again = self.race_a_failing_save(
             self.alert_request("loss", "> 2.0"),
             self.clear_request("loss"),
@@ -1097,8 +1102,10 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(failed.code, 500)
         self.assertEqual(cleared.code, 200)
         self.assertEqual(set_again.code, 200)
-        self.assertEqual(self.live_alerts(), ["loss"])
-        self.assertEqual([r["metric"] for r in self.stored_alerts()], ["loss"])
+        self.assertEqual(self.live_alerts(), ["accuracy", "loss"])
+        self.assertEqual(
+            [r["metric"] for r in self.stored_alerts()], ["accuracy", "loss"]
+        )
 
     def test_two_firing_metrics_with_the_first_save_failing_notify_once(self):
         sub = self.subscribe()
@@ -1214,6 +1221,43 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(self.live_alerts("fresh"), [])
         self.assertTrue(self.env_file_exists("fresh"))
         self.assertEqual(len(self.spy.load_undo("fresh")), 1)
+
+    def stored_experiment(self, eid="main"):
+        return ExperimentStore(JSONStore(self.env_path)).get_experiment(eid)
+
+    def test_a_manual_save_during_a_failed_first_set_leaves_no_experiment(self):
+        failed, saved = self.race_a_failing_save(
+            self.alert_request("loss", "> 2.0"), self.manual_save_request()
+        )
+
+        self.assertEqual((failed.code, saved.code), (500, 200))
+        self.assertNotIn(METADATA_KEY, self._app.state["main"])
+        self.assertIsNone(self.stored_experiment())
+
+    def test_a_manual_save_during_a_failed_finish_leaves_the_run_open(self):
+        self.log_metric(1.0)
+
+        failed, saved = self.race_a_failing_save(
+            ("/experiments/log", {"action": "finish", "eid": "main"}),
+            self.manual_save_request(),
+        )
+
+        self.assertEqual((failed.code, saved.code), (500, 200))
+        self.assertEqual(self.stored_experiment().status, "running")
+        self.assertEqual(self.log_metric(2.0).code, 200)
+
+    def test_a_rule_stored_under_key_still_loads_and_folds(self):
+        self.set_alert(metric="loss", condition="> 2.0")
+        self.log_metric(2.5)
+        rules = self._app.state["main"][METADATA_KEY]["alerts"]
+        rules[0]["key"] = rules[0].pop("metric")
+
+        sub = self.subscribe()
+        self.assertEqual(self.log_metric(2.5).code, 200)
+        self.assertEqual(self.notifications(sub), [])
+        [stored] = self.stored_alerts()
+        self.assertEqual((stored["metric"], stored["fire_count"]), ("loss", 1))
+        self.assertEqual(stored["streak"], 2)
 
     def test_a_failed_manual_save_leaves_the_set_it_overlapped_saved(self):
         # The set is on disk by the time the manual save behind it fails, so

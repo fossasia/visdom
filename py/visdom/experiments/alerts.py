@@ -582,6 +582,9 @@ class Alert:
         """
         if not isinstance(data, dict):
             raise ValueError("a stored alert must be an object, got {0!r}".format(data))
+        if "metric" not in data and "key" in data:
+            # Records written before the field was renamed.
+            data = dict(data, metric=data["key"])
         for name in ("metric", "condition"):
             if name not in data:
                 raise ValueError("a stored alert has no {0!r}".format(name))

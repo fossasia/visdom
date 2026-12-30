@@ -410,6 +410,17 @@ class TestAlertValidation:
         assert restored.for_steps == 1
         assert restored.fire_count == 0
 
+    def test_a_record_that_names_its_metric_as_key_keeps_its_state(self):
+        rule = build_alert("loss", "> 2.0", for_steps=3)
+        feed(rule, [2.5, 2.5, 2.5, 2.5], step=7)
+        old = rule.to_dict()
+        old["key"] = old.pop("metric")
+        experiment = Experiment.from_dict({"env_id": "run", "alerts": [old]})
+        [restored] = experiment.alerts
+        assert (restored.key, restored.streak, restored.fire_count) == ("loss", 4, 1)
+        assert experiment.to_dict()["alerts"] == [rule.to_dict()]
+        assert feed(restored, [2.5]) == []
+
     @pytest.mark.parametrize("counter", ["streak", "fire_count", "since_best"])
     @pytest.mark.parametrize("value", ["3", -1, 1.5, True, None, float("nan")])
     def test_a_counter_has_to_be_a_whole_number_of_observations(self, counter, value):
