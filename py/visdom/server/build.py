@@ -6,13 +6,50 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-import logging
 import hashlib
 import os
+import tempfile
 import visdom
 from urllib import request
 from urllib.error import HTTPError, URLError
 from visdom.utils.shared_utils import get_visdom_path
+
+
+_DOWNLOAD_TIMEOUT_SECONDS = 30
+
+
+def _write_asset_atomically(filename, url, data):
+    if not data:
+        raise RuntimeError(
+            "Received an empty response from {}; leaving any existing asset at "
+            "{} unchanged.".format(url, filename)
+        )
+
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=os.path.dirname(filename),
+            prefix=".{}.".format(os.path.basename(filename)),
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = temporary_file.name
+            temporary_file.write(data)
+        os.replace(temporary_path, filename)
+        temporary_path = None
+    except OSError as exc:
+        raise RuntimeError(
+            "Could not safely install downloaded asset from {} at {}: {}".format(
+                url, filename, exc
+            )
+        ) from exc
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
 
 
 def download_scripts(proxies=None, install_dir=None):
@@ -102,13 +139,39 @@ def download_scripts(proxies=None, install_dir=None):
         if not os.path.exists(filename) or not is_built:
             req = request.Request(key, headers={"User-Agent": "Chrome/30.0.0.0"})
             try:
-                data = opener.open(req).read()
-                with open(filename, "wb") as fwrite:
-                    fwrite.write(data)
+                with opener.open(req, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response:
+                    status = response.getcode()
+                    if status is None or not 200 <= status < 300:
+                        raise RuntimeError(
+                            "Unexpected HTTP status {} while downloading {}; "
+                            "expected a 2xx response.".format(status, key)
+                        )
+                    data = response.read()
             except HTTPError as exc:
-                logging.error("Error {} while downloading {}".format(exc.code, key))
+                raise RuntimeError(
+                    "HTTP {} while downloading {}; check the CDN URL, network "
+                    "access, and proxy settings.".format(exc.code, key)
+                ) from exc
             except URLError as exc:
-                logging.error("Error {} while downloading {}".format(exc.reason, key))
+                if isinstance(exc.reason, TimeoutError):
+                    raise RuntimeError(
+                        "Download timed out after {} seconds for {}; check network "
+                        "connectivity or proxy settings and retry.".format(
+                            _DOWNLOAD_TIMEOUT_SECONDS, key
+                        )
+                    ) from exc
+                raise RuntimeError(
+                    "Unable to download {}: {}. Check network connectivity or "
+                    "proxy settings and retry.".format(key, exc.reason)
+                ) from exc
+            except TimeoutError as exc:
+                raise RuntimeError(
+                    "Download timed out after {} seconds for {}; check network "
+                    "connectivity or proxy settings and retry.".format(
+                        _DOWNLOAD_TIMEOUT_SECONDS, key
+                    )
+                ) from exc
+            _write_asset_atomically(filename, key, data)
 
     # Download MathJax Js Files
     import requests
@@ -126,10 +189,39 @@ def download_scripts(proxies=None, install_dir=None):
         extracted_directory = os.path.join(mathjax_dir_path, *path.split("/")[:-1])
         if not os.path.exists(extracted_directory):
             os.makedirs(extracted_directory)
-        if not os.path.exists(os.path.join(extracted_directory, filename)):
-            js_file = requests.get(cdnjs_url + path)
-            with open(os.path.join(extracted_directory, filename), "wb+") as file:
-                file.write(js_file.content)
+        target = os.path.join(extracted_directory, filename)
+        url = cdnjs_url + path
+        if not os.path.exists(target):
+            try:
+                with requests.get(url, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as js_file:
+                    js_file.raise_for_status()
+                    status = js_file.status_code
+                    if not 200 <= status < 300:
+                        raise RuntimeError(
+                            "Unexpected HTTP status {} while downloading {}; "
+                            "expected a 2xx response.".format(status, url)
+                        )
+                    data = js_file.content
+            except requests.exceptions.Timeout as exc:
+                raise RuntimeError(
+                    "Download timed out after {} seconds for {}; check network "
+                    "connectivity or proxy settings and retry.".format(
+                        _DOWNLOAD_TIMEOUT_SECONDS, url
+                    )
+                ) from exc
+            except requests.exceptions.HTTPError as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                detail = "HTTP {}".format(status) if status is not None else str(exc)
+                raise RuntimeError(
+                    "{} while downloading {}; check the CDN URL, network access, "
+                    "and proxy settings.".format(detail, url)
+                ) from exc
+            except requests.exceptions.RequestException as exc:
+                raise RuntimeError(
+                    "Unable to download {}: {}. Check network connectivity or "
+                    "proxy settings and retry.".format(url, exc)
+                ) from exc
+            _write_asset_atomically(target, url, data)
 
     if not is_built:
         with open(built_path, "w+") as build_file:
