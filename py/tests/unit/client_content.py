@@ -35,7 +35,7 @@ Two behaviours pinned here are current, not desired:
 import json
 import math
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -1207,9 +1207,83 @@ def test_embeddings_registers_events_by_default_and_needs_a_socket(offline_clien
     """Pinned: the default opt makes the offline case the failing one."""
     with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
         offline_client, "_send", return_value="w"
-    ):
+    ) as send:
         with pytest.raises(AssertionError):
             offline_client.embeddings(FEATURES, LABELS)
+    assert "data" in send.call_args.args[0]["data"][0]["content"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_refresh_embedding_replaces_only_its_builtin_callback(offline_client, enabled):
+    offline_client.use_socket = True
+    old, latest, user = Mock(), Mock(return_value="new preview"), Mock()
+    options = dict(win="features", data_type="html")
+    event = dict(
+        target="features",
+        eid=offline_client.env,
+        event_type="EntitySelected",
+        idx=1,
+        entityId=1,
+    )
+    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(
+        offline_client, "features"
+    ) as send:
+        offline_client.embeddings(FEATURES, LABELS, data_getter=old, **options)
+        offline_client.register_event_handler(user, "features")
+        offline_client.embeddings(
+            FEATURES,
+            LABELS,
+            env=offline_client.env,
+            data_getter=latest,
+            opts={"register_embedding_events": enabled},
+            **options,
+        )
+        send.reset_mock()
+        offline_client._handle_incoming_message(json.dumps(event))
+        user.assert_called_once_with(event)
+        old.assert_not_called()
+        if enabled:
+            latest.assert_called_once_with(1)
+            send.assert_called_once()
+            assert send.call_args.args[0]["data"]["selected"]["html"] == "new preview"
+        else:
+            latest.assert_not_called()
+            send.assert_not_called()
+            assert "features" not in offline_client.win_data
+
+
+def test_embedding_handles_hover_before_publish_returns_and_cleans_up_on_failure(
+    offline_client,
+):
+    offline_client.use_socket = True
+    getter = Mock(return_value="preview")
+    event = dict(
+        target="w",
+        eid=offline_client.env,
+        event_type="EntitySelected",
+        idx=0,
+        entityId=0,
+    )
+
+    def send(message, endpoint):
+        if endpoint == "events" and "data" in message["data"][0]["content"]:
+            offline_client._handle_incoming_message(json.dumps(event))
+            getter.assert_called_once_with(0)
+            raise ConnectionError("publication response failed")
+        return "w"
+
+    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(offline_client, "w"):
+        offline_client.embeddings(FEATURES, LABELS, win="w")
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client, "_send", side_effect=send
+    ):
+        with pytest.raises(ConnectionError):
+            offline_client.embeddings(
+                FEATURES, LABELS, win="w", data_getter=getter, data_type="html"
+            )
+        offline_client._handle_incoming_message(json.dumps(event))
+    getter.assert_called_once_with(0)
+    assert "w" not in offline_client.win_data
 
 
 def test_register_embeddings_stores_the_window_state(offline_client):

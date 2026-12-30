@@ -30,6 +30,24 @@ from testutils.http import VisdomHTTPTestCase
 pytestmark = pytest.mark.integration
 
 
+class TestRootBaseURL(VisdomHTTPTestCase):
+    app_kwargs = {"base_url": "/"}
+
+    def test_events_endpoint_works_with_root_base_url(self):
+        response = self.post_json(
+            "/events",
+            {
+                "data": [{"type": "text", "content": "root base URL"}],
+                "eid": "main",
+                "layout": {},
+            },
+        )
+
+        self.assertEqual(response.code, 200)
+        window_id = response.body.decode()
+        self.assertIn(window_id, self._app.state["main"]["jsons"])
+
+
 class TestEnvIdEscaping(VisdomHTTPTestCase):
     def _assert_escaped_to(self, eid, stored):
         self.create_text_window(eid=eid, content="escaped")

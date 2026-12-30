@@ -1801,6 +1801,16 @@ def _parse_proxy_url(proxy_url):
     return host, port, auth, proxy_type
 
 
+class _EmbeddingEventHandler:
+    def __init__(self, eid, callback):
+        self.eid = eid
+        self.callback = callback
+
+    def __call__(self, event):
+        if event.get("eid", self.eid) == self.eid:
+            self.callback(event)
+
+
 class Visdom(object):
     # A class attribute rather than a constructor argument: the constructor
     # POSTs before it returns, so there is no instance to set it on yet.
@@ -2372,13 +2382,17 @@ class Visdom(object):
         message = "The visdom server refused this request ({0}): {1}".format(
             status, _refusal_reason(body)
         )
-        seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
-        if message in seen:
-            seen.move_to_end(message)
-            return
-        seen[message] = True
-        if len(seen) > REFUSALS_REMEMBERED:
-            seen.popitem(last=False)
+        lock = self.__dict__.get("_refusals_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_refusals_lock", threading.Lock())
+        with lock:
+            seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
+            if message in seen:
+                seen.move_to_end(message)
+                return
+            seen[message] = True
+            if len(seen) > REFUSALS_REMEMBERED:
+                seen.popitem(last=False)
         logger.warning(message)
 
     def _register_env(self, env):
@@ -3561,17 +3575,10 @@ class Visdom(object):
         env,
         opts,
         label_groups=None,
+        eid=None,
     ):
-        self.win_data[win] = {
-            "features": features,
-            "labels": labels,
-            "points": points,
-            "data": data_getter,
-            "data_type": data_type,
-            "env": env,
-            "opts": opts,
-        }
-
+        if eid is None:
+            eid = _url_eid(self.env if env is None else env)
         if label_groups is None:
             labels_normalized, _, _ = _normalize_labels(labels)
             _, label_groups = np.unique(labels_normalized, return_inverse=True)
@@ -3594,7 +3601,7 @@ class Visdom(object):
                     {
                         "data": send_data,
                         "win": window,
-                        "eid": env,
+                        "eid": eid,
                         "opts": opts,
                     },
                     endpoint="update",
@@ -3627,13 +3634,35 @@ class Visdom(object):
                 {
                     "data": send_data,
                     "win": window,
-                    "eid": env,
+                    "eid": eid,
                     "opts": opts,
                 },
                 endpoint="update",
             )
 
-        self.register_event_handler(embedding_event_handler, win, env=env)
+        self.register_event_handler(
+            _EmbeddingEventHandler(eid, embedding_event_handler), win, env=env
+        )
+        self.win_data[win] = {
+            "features": features,
+            "labels": labels,
+            "points": points,
+            "data": data_getter,
+            "data_type": data_type,
+            "env": eid,
+            "opts": opts,
+        }
+
+    def _remove_embedding_handler(self, win, eid):
+        for (_, target), handlers in list(self.event_handlers.items()):
+            if target != win:
+                continue
+            for handler in handlers:
+                if isinstance(handler, _EmbeddingEventHandler) and handler.eid == eid:
+                    handlers.remove(handler)
+                    break
+        if win in self.win_data and self.win_data[win]["env"] == eid:
+            del self.win_data[win]
 
     def embeddings(
         self,
@@ -3663,6 +3692,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        eid = _url_eid(self.env if env is None else env)
         loading_message = {
             "content": {"isLoading": True},
             "type": "embeddings",
@@ -3671,12 +3701,15 @@ class Visdom(object):
             {
                 "data": [loading_message],
                 "win": win,
-                "eid": env,
+                "eid": eid,
                 "opts": opts,
             },
             endpoint="events",
         )
 
+        if not win:
+            return win
+        self._remove_embedding_handler(win, eid)
         Y = do_tsne(features)
 
         labels_normalized, _, _ = _normalize_labels(labels)
@@ -3698,16 +3731,16 @@ class Visdom(object):
             }
         ]
 
-        win = self._send(
-            {
-                "data": send_data,
-                "win": win,
-                "eid": env,
-                "opts": opts,
-            },
-            endpoint="events",
-        )
+        def publish_points():
+            return self._send(
+                {"data": send_data, "win": win, "eid": eid, "opts": opts},
+                endpoint="events",
+            )
 
+        # Outbound-only clients can publish the points even when requesting
+        # a handler raises. With incoming events, install it before publishing.
+        receive_events = self.use_socket
+        published = False if receive_events else publish_points()
         if opts.get("register_embedding_events", True):
             self._register_embeddings(
                 features,
@@ -3719,8 +3752,15 @@ class Visdom(object):
                 env,
                 opts,
                 label_groups=label_groups,
+                eid=eid,
             )
-        return win
+        try:
+            if receive_events:
+                published = publish_points()
+            return published
+        finally:
+            if published != win:
+                self._remove_embedding_handler(win, eid)
 
     def _send_image_payload(self, b64encoded, image_type, win, env, opts):
         data = [
@@ -6464,6 +6504,17 @@ class Visdom(object):
         X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
         unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if unmasked.size and (
+            np.iscomplexobj(unmasked)
+            or (
+                unmasked.dtype == object
+                and any(
+                    isinstance(value, (complex, np.complexfloating))
+                    for value in unmasked.flat
+                )
+            )
+        ):
+            raise AssertionError("X must be real numbers")
         if not np.all(np.greater_equal(unmasked, 0)):
             raise AssertionError("X cannot contain negative values")
         if np.any(unmasked == np.inf):
