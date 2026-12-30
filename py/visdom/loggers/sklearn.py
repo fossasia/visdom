@@ -376,21 +376,19 @@ class VisdomSklearnLogger:
         # sklearn's rule for setting them instead of checking that they exist:
         # a callable refit sets no best_score_, and a multi-metric search with
         # refit=False sets neither best_score_ nor best_params_.
-        params = getattr(est, "best_params_", {})
-        if callable(refit):
-            summary_rows = "".join(
-                [
+        if refit or not est.multimetric_:
+            params = est.best_params_
+            if callable(refit):
+                rows = [
                     self._row("fit_time", "{:.2f}s".format(duration)),
                     self._row("note", "callable refit: best_score_ unavailable"),
                 ]
-            )
-        elif refit or not est.multimetric_:
-            summary_rows = "".join(
-                [
+            else:
+                rows = [
                     self._row("best_score", "{:.4f}".format(est.best_score_)),
                     self._row("fit_time", "{:.2f}s".format(duration)),
                 ]
-            )
+            summary_rows = "".join(rows)
         else:
             params = {}
             summary_rows = "".join(
@@ -398,7 +396,7 @@ class VisdomSklearnLogger:
                     self._row("fit_time", "{:.2f}s".format(duration)),
                     self._row(
                         "note",
-                        "refit=False: best_score_/best_params_ " "unavailable",
+                        "refit=False or falsy: best_score_/best_params_ unavailable",
                     ),
                 ]
             )

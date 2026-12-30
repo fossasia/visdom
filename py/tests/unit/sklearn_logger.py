@@ -519,6 +519,30 @@ class TestLogCv(unittest.TestCase):
         self.assertNotIn(">best_score<", body)
         self.assertNotIn(row, body)
 
+    def test_falsy_callable_refit_hides_params_of_an_earlier_fit(self):
+        """sklearn checks refit as a boolean, so a callable that is false
+        leaves the earlier best_params_ in place on a multi-metric search."""
+
+        class FalsyCallable(list):
+            def __call__(self, results):
+                return 0
+
+        gs = GridSearchCV(
+            LogisticRegression(),
+            {"C": [123.0]},
+            cv=2,
+            scoring=["accuracy", "f1_macro"],
+            refit="accuracy",
+        ).fit(self.X, self.y)
+        gs.set_params(param_grid={"C": [42.0]}, refit=FalsyCallable())
+        gs.fit(self.X, self.y)
+        self.assertEqual(gs.best_params_, {"C": 123.0})
+        self.logger._log_cv(gs, 1.2)
+        body = self.logger.viz.text.call_args[0][0]
+        self.assertNotIn(self.logger._row("C", 123.0), body)
+        self.assertNotIn(">best_score<", body)
+        self.assertIn("best_score_/best_params_ unavailable", body)
+
     def test_single_metric_refit_false_still_shows_the_best_result(self):
         gs = GridSearchCV(
             LogisticRegression(), {"C": [0.1, 1.0]}, cv=2, refit=False
