@@ -919,3 +919,46 @@ test('saving dirty draft preserves tags added externally while editing', async (
     await request.post('/delete_env', { data: { eid: env } });
   }
 });
+
+test('removing a tag named constructor excludes it from saved tags', async ({
+  page,
+  request,
+}) => {
+  const env = `tagproto-${Date.now()}`;
+  let savedPayload = null;
+
+  const res = await request.post('/experiments/log', {
+    data: { eid: env, tags: { constructor: 'keep-no-more' } },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body && body.eid === env && body.action === 'set') {
+          savedPayload = body.tags;
+        }
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await expect(page.getByLabel('Tag name 1')).toHaveValue('constructor');
+    await page.getByRole('button', { name: 'Remove tag 1' }).click();
+
+    const saveResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') && r.request().method() === 'POST'
+    );
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await (await saveResponse).finished();
+
+    expect(savedPayload).toEqual({});
+  } finally {
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});

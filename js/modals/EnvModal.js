@@ -148,17 +148,18 @@ function EnvModal(props) {
     const baseTags = tagBaseSnapshotRef.current;
     const latestTags = tags[targetEnv] || {};
     const nextTags = { ...latestTags };
+    const hasOwn = Object.prototype.hasOwnProperty;
     Object.keys(baseTags).forEach((name) => {
       if (
-        !(name in draftTags) &&
-        name in latestTags &&
+        !hasOwn.call(draftTags, name) &&
+        hasOwn.call(latestTags, name) &&
         latestTags[name] === baseTags[name]
       ) {
         delete nextTags[name];
       }
     });
     Object.keys(draftTags).forEach((name) => {
-      if (!(name in baseTags) || draftTags[name] !== baseTags[name]) {
+      if (!hasOwn.call(baseTags, name) || draftTags[name] !== baseTags[name]) {
         nextTags[name] = draftTags[name];
       }
     });
