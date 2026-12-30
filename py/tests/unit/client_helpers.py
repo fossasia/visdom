@@ -471,14 +471,51 @@ def test_opts2layout_lets_layoutopts_win_over_the_same_option():
     assert layout["yaxis"] == {}
 
 
+TICKS = {"xtickvals": [1, 2], "xticklabels": ["a", "b"]}
+BOUNDS = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 2}
+
+
 @pytest.mark.parametrize("is3d", [False, True])
-def test_opts2layout_lets_a_raw_tick_step_replace_custom_ticks(is3d):
-    axes = {"xaxis": {"dtick": 1}}
-    plotly = {"scene": axes} if is3d else axes
-    ticks = {"xlabel": "x", "xtickvals": [1, 2], "xticklabels": ["a", "b"]}
-    layout = _opts2layout({**ticks, "layoutopts": {"plotly": plotly}}, is3d=is3d)
-    axis = (layout["scene"] if is3d else layout)["xaxis"]
-    assert axis == {"title": {"text": "x"}, "dtick": 1}
+@pytest.mark.parametrize(
+    "opts, raw, expected",
+    [
+        # Custom ticks, a step and a count exclude each other.
+        (TICKS, {"dtick": 1}, {"dtick": 1}),
+        (TICKS, {"nticks": 3}, {"nticks": 3}),
+        (BOUNDS, {"dtick": 0}, {"range": [0, 10], "dtick": 0}),
+        (BOUNDS, {"nticks": 3}, {"range": [0, 10], "nticks": 3}),
+        # Labels belong to the tick positions they were given with.
+        (TICKS, {"tickvals": [5]}, {"tickvals": [5]}),
+        (
+            {"xticklabels": ["a"]},
+            {"tickvals": [5]},
+            {"tickvals": [5], "ticktext": ["a"]},
+        ),
+        # A log axis reads its range and step as powers of ten.
+        (BOUNDS, {"type": "log"}, {"type": "log"}),
+        ({**BOUNDS, "xtype": "log"}, {"type": "linear"}, {"type": "linear"}),
+        ({**TICKS, "xtype": "log"}, {"type": "log"}, None),
+        ({"xtickmin": 0, "xtickmax": 9}, {"type": "linear"}, None),
+        # Raw fields given together are all kept.
+        (BOUNDS, {"type": "log", "range": [0, 2]}, {"type": "log", "range": [0, 2]}),
+    ],
+)
+def test_opts2layout_drops_axis_fields_a_raw_one_makes_stale(is3d, opts, raw, expected):
+    def axis(**extra):
+        layout = _opts2layout({**opts, **extra}, is3d=is3d)
+        return (layout["scene"] if is3d else layout)["xaxis"]
+
+    axes = {"xaxis": raw}
+    if expected is None:  # Nothing is stale: the raw fields are only added.
+        expected = {**axis(), **raw}
+    assert axis(layoutopts={"plotly": {"scene": axes} if is3d else axes}) == expected
+
+
+def test_opts2layout_lets_a_raw_aspect_ratio_replace_the_aspect_mode():
+    ratio = {"x": 1, "y": 1, "z": 2}
+    plotly = {"scene": {"aspectratio": ratio}}
+    opts = {"aspectmode": "cube", "layoutopts": {"plotly": plotly}}
+    assert _opts2layout(opts, is3d=True)["scene"] == {"aspectratio": ratio}
 
 
 def test_opts2layout_does_not_merge_layoutopts_into_the_caller_opts():

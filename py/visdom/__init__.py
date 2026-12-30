@@ -588,16 +588,35 @@ def _axisformat3d(xyz, opts):
         }
 
 
+def _drop_overridden_fields(layout, extra):
+    """Drop generated fields that would hide or distort a raw one in ``extra``.
+
+    Plotly reads some fields together, so replacing one makes others stale.
+    """
+    stale = []
+    if extra.get("dtick") is not None or extra.get("nticks") is not None:
+        # Custom ticks beat a step, and a step beats a count.
+        stale += ["tickvals", "ticktext", "dtick", "nticks"]
+    elif extra.get("tickvals") is not None and layout.get("tickvals") is not None:
+        # The labels were written for the old tick positions.
+        stale += ["ticktext"]
+    if "type" in extra and (layout.get("type") == "log") != (extra["type"] == "log"):
+        # A log axis reads its range and step as powers of ten.
+        stale += ["range", "dtick", "nticks"]
+    if extra.get("aspectratio") is not None:
+        # Plotly only uses a ratio when no other aspect mode is set.
+        stale += ["aspectmode"]
+    for name in stale:
+        layout.pop(name, None)
+
+
 def _merge_layoutopts(layout, extra):
     """Add raw Plotly settings to ``layout``, field by field inside its objects.
 
     Anything but a nonempty dict replaces the current value, so an explicit
     ``{}`` or ``None`` still clears it.
     """
-    if extra.get("dtick") is not None:
-        # Plotly ignores a tick step beside custom ticks, so the raw step wins.
-        layout.pop("tickvals", None)
-        layout.pop("ticktext", None)
+    _drop_overridden_fields(layout, extra)
     for name, value in extra.items():
         if value and isinstance(value, dict) and isinstance(layout.get(name), dict):
             _merge_layoutopts(layout[name], value)
