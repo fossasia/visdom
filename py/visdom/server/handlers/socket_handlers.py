@@ -596,10 +596,16 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 return
 
             def _as_int(v):
-                try:
-                    return int(v)
-                except (TypeError, ValueError):
+                if isinstance(v, bool):
                     return None
+                if isinstance(v, int):
+                    return v
+                if isinstance(v, str):
+                    try:
+                        return int(v)
+                    except ValueError:
+                        return None
+                return None
 
             patch = []
 
@@ -640,7 +646,8 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 ]
 
             elif op == "add_row":
-                new_row = payload.get("values") or [""] * len(headers)
+                raw_values = payload.get("values")
+                new_row = [""] * len(headers) if raw_values is None else raw_values
                 if not isinstance(new_row, list) or len(new_row) != len(headers):
                     logging.warning(
                         "table_edit: add_row values must be a list matching"

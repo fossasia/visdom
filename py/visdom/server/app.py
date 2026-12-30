@@ -205,7 +205,7 @@ class Application(tornado.web.Application):
         self.subs = {}
         self.sources = {}
         self.port = port
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.readonly = readonly
         # Copy, so the caller's dict is left alone.
         if user_credential:
