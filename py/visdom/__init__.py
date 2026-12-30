@@ -5663,7 +5663,12 @@ class Visdom(object):
         set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
         that contains the corresponding x-axis values. When a NumPy masked
         array is passed directly as `X` or `Y`, masked entries are sent as JSON
-        nulls, not as their hidden backing values.
+        nulls, not as their hidden backing values. NumPy timedelta64 and Python
+        timedelta positions use floating-point seconds (with normal float precision),
+        including fractional and negative values. Temporal NaT values become nulls.
+        Calendar-dependent month/year durations require explicit conversion to
+        fixed-length units (or opts.rownames). Generic unitless NumPy durations
+        retain native integer counts; no seconds unit is assumed.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5729,17 +5734,32 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns in X"
 
+        positions = rownames
         if rownames is None:
-            positions = [
-                None
-                if isinstance(raw, (np.datetime64, np.timedelta64)) and np.isnat(raw)
-                else str(np.datetime64(raw, "D"))
-                if isinstance(raw, np.datetime64) and np.datetime_data(raw)[0] == "Y"
-                else label
-                for raw, label in zip(Y.flat, _label_list(Y))
-            ]
-        else:
-            positions = rownames
+            positions = []
+            seconds = {"W": 604800, "D": 86400, "h": 3600, "m": 60, "s": 1}
+            powers = {"ms": 3, "us": 6, "ns": 9, "ps": 12, "fs": 15, "as": 18}
+            for raw, label in zip(Y.flat, _label_list(Y)):
+                if isinstance(raw, (np.datetime64, np.timedelta64)) and np.isnat(raw):
+                    label = None
+                elif isinstance(raw, np.timedelta64):
+                    unit, multiplier = np.datetime_data(raw.dtype)
+                    if unit in ("M", "Y"):
+                        raise ValueError("bar Y: calendar-dependent durations")
+                    # NumPy unit conversion can overflow int64; use native counts
+                    # and Python integers, rounding only at the final float conversion.
+                    count = int(raw.view("i8")) * multiplier
+                    if unit == "generic":
+                        label = int(raw.view("i8"))
+                    elif unit in seconds:
+                        label = float(count * seconds[unit])
+                    else:
+                        label = count / 10 ** powers[unit]
+                elif isinstance(raw, datetime.timedelta):
+                    label = raw.total_seconds()
+                elif isinstance(raw, np.datetime64) and np.datetime_data(raw)[0] == "Y":
+                    label = str(np.datetime64(raw, "D"))
+                positions.append(label)
         data = []
         for k in range(X.shape[1]):
             _data = {
