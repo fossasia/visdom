@@ -711,9 +711,42 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
+        update_dir = args.get("updateDir")
+        if not delete and update_dir in (
+            "appendRow",
+            "prependRow",
+            "appendColumn",
+            "prependColumn",
+        ):
+            # Check every addressed heatmap layer before applying pane options.
+            unchanged_axis = "x" if update_dir.endswith("Row") else "y"
+            for idx, incoming in zip(
+                UpdateHandler.resolve_trace_idxs(pdata, name), new_data or []
+            ):
+                plot = pdata[idx]
+                if plot.get("type") != "heatmap" or incoming.get("type") != "heatmap":
+                    continue
+                stored = plot.get(unchanged_axis)
+                supplied = incoming.get(unchanged_axis)
+                if (
+                    stored is not None
+                    and supplied is not None
+                    and (
+                        stored != supplied
+                        or any(
+                            isinstance(a, bool) != isinstance(b, bool)
+                            for a, b in zip(stored, supplied)
+                        )
+                    )
+                ):
+                    logging.error(
+                        "ERROR: The unchanged heatmap axis labels must match."
+                    )
+                    return p
+
+        p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the
         # deletion. Ask about the delete flag first. ``not new_data`` also covers
@@ -751,18 +784,6 @@ class UpdateHandler(BaseHandler):
 
             # first check if operation is valid
             if updateDir != "replace":
-                unchanged_axis = (
-                    "x" if updateDir in ["appendRow", "prependRow"] else "y"
-                )
-                if (
-                    plot.get(unchanged_axis) is not None
-                    and new_data.get(unchanged_axis) is not None
-                    and plot[unchanged_axis] != new_data[unchanged_axis]
-                ):
-                    logging.error(
-                        "ERROR: The unchanged heatmap axis labels must match."
-                    )
-                    return p
                 del new_data["z"]
 
                 if updateDir in ["appendRow", "prependRow"]:
