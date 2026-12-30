@@ -557,6 +557,57 @@ class TestNamedNancolorUpdates(NancolorHeatmapMixin, PlotUpdateTestCase):
             self.assertEqual(resp.code, 200)
         self.assert_named_layers(win, [[1, 2], [3, 4], [5, 6]], ["c", "d", "e"])
 
+    def test_named_pair_rejects_scatter_target_without_mutating_pane(self):
+        win = self.create_scatter(name="s")
+        before = self.get_win_data(win)
+        for append, direction, opts in (
+            (True, "appendRow", {}),
+            (False, "replace", {}),
+            (True, "appendRow", {"legend": ["renamed"]}),
+        ):
+            with self.subTest(direction=direction, opts=opts):
+                response = self.update(
+                    win,
+                    [
+                        {
+                            "type": "heatmap",
+                            "z": [[0, 0]],
+                            "x": ["a", "b"],
+                            "y": ["e"],
+                            "showscale": False,
+                            "colorscale": [[0, "gray"], [1, "gray"]],
+                        },
+                        {
+                            "type": "heatmap",
+                            "z": [[5, 6]],
+                            "x": ["a", "b"],
+                            "y": ["e"],
+                        },
+                    ],
+                    name="s",
+                    append=append,
+                    updateDir=direction,
+                    layout={"title": "must not change"},
+                    opts=opts,
+                )
+                self.assertEqual(response.code, 400, response.body)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_new_named_pair_can_be_inserted_beside_scatter(self):
+        win = self.create_scatter(name="s")
+        original = self.traces(win)[0]
+        for z, y in (([[1, 2]], ["c"]), ([[3, 4]], ["d"])):
+            response = self.update_nancolor_heatmap(
+                win, z, "appendRow", x=["a", "b"], y=y, name="named"
+            )
+            self.assertEqual(response.code, 200)
+        scatter, background, data = self.traces(win)
+        self.assertEqual(scatter, original)
+        self.assertEqual(background["name"], "named")
+        self.assertEqual(data["name"], "named")
+        self.assertEqual(background["z"], [[0, 0], [0, 0]])
+        self.assertEqual(data["z"], [[1, 2], [3, 4]])
+
     def test_new_named_pair_does_not_update_unrelated_heatmap(self):
         win = self.create_window(
             [

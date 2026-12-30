@@ -662,6 +662,194 @@ test('zoomed date chart resets x-axis type and range when replaced by a categori
     .toBe(true);
 });
 
+test.describe('the view a user picked', () => {
+  let eid;
+  const post = async (request, data, layout) => {
+    const response = await request.post('/events', {
+      data: { eid, win: 'plot', data, layout },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+
+  async function drag(page, locator) {
+    const box = await locator.boundingBox();
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 60, y + 40, { steps: 8 });
+    await page.mouse.up();
+  }
+
+  // send a change and wait until Plotly has drawn it
+  async function redraw(graph, send) {
+    await graph.evaluate((el) => {
+      window.redrawn = new Promise((done) =>
+        el.once('plotly_afterplot', () => done())
+      );
+    });
+    await send();
+    await graph.evaluate(() => window.redrawn);
+  }
+
+  test.beforeEach(() => {
+    eid = 'keep-view-' + Date.now();
+  });
+
+  test('stays when a 3D plot is redrawn', async ({ page, request }) => {
+    // Plotly happens to keep the view of a plain slope, so draw waves
+    const row = [...Array(8).keys()];
+    const surface = (step) => [
+      {
+        type: 'surface',
+        name: `step ${step}`,
+        z: row.map((x) => row.map((y) => Math.sin(x * step + y))),
+      },
+    ];
+    const graph = page.locator(plotSelector);
+    const eye = () =>
+      graph.evaluate((el) => el._fullLayout?.scene?._scene?.getCamera().eye);
+    const step = () => graph.evaluate((el) => el.data?.[0].name);
+
+    await post(request, surface(2), { scene: {} });
+    await page.goto('/env/' + eid);
+    await expect.poll(async () => (await eye())?.x).toBeCloseTo(1.25);
+
+    await drag(page, graph.locator('.gl-container canvas').first());
+    await expect
+      .poll(() => graph.evaluate((el) => el.layout.scene.camera))
+      .toBeTruthy();
+    const rotated = await eye();
+    expect(rotated.x).not.toBeCloseTo(1.25, 1);
+
+    for (const next of [3, 4]) {
+      await redraw(graph, () => post(request, surface(next), { scene: {} }));
+      expect(await step()).toBe(`step ${next}`);
+      const kept = await eye();
+      for (const axis of ['x', 'y', 'z']) {
+        expect(kept[axis]).toBeCloseTo(rotated[axis], 2);
+      }
+    }
+
+    // a camera set by the script is used
+    const camera = { eye: { x: 0, y: 0, z: 2.5 } };
+    await post(request, surface(5), { scene: { camera } });
+    await expect.poll(async () => (await eye()).z).toBeCloseTo(2.5, 2);
+
+    // null asks for the default camera
+    await post(request, surface(6), { scene: { camera: null } });
+    await expect.poll(async () => (await eye()).z).toBeCloseTo(1.25, 2);
+
+    // no scene is left behind when the plot is not 3D anymore
+    const line = [{ type: 'scatter', name: 'line', x: [0, 1], y: [0, 1] }];
+    await post(request, line, {});
+    await expect.poll(step).toBe('line');
+    expect(await graph.evaluate((el) => 'scene' in el.layout)).toBe(false);
+  });
+
+  test('stays when points are added to a 3D plot', async ({
+    page,
+    request,
+  }) => {
+    const trace = (x) => ({
+      type: 'scatter3d',
+      mode: 'markers',
+      name: 'a',
+      x,
+      y: x.map((v) => v * v),
+      z: x.map((v) => Math.sin(v)),
+    });
+    const graph = page.locator(plotSelector);
+    const eye = () =>
+      graph.evaluate((el) => el._fullLayout?.scene?._scene?.getCamera().eye.x);
+    const update = async (x, layout = {}) => {
+      await redraw(graph, async () => {
+        const response = await request.post('/update', {
+          data: { eid, win: 'plot', data: [trace(x)], layout, append: true },
+        });
+        expect(response.ok()).toBeTruthy();
+      });
+      expect(await graph.evaluate((el) => el.data[0].x.at(-1))).toBe(x.at(-1));
+    };
+
+    await post(request, [trace([0, 1, 2, 3])], { scene: {} });
+    await page.goto('/env/' + eid);
+    await expect.poll(eye).toBeCloseTo(1.25);
+
+    const canvas = graph.locator('.gl-container canvas').first();
+    await canvas.hover();
+    let last = await eye();
+    for (const x of [4, 5, 6]) {
+      if (x === 6) {
+        await drag(page, canvas);
+        await page.waitForTimeout(500);
+        last = await eye();
+      }
+      let zoomed;
+      // Plotly ignores a scroll that comes right after a redraw
+      await expect(async () => {
+        await page.mouse.wheel(0, 120);
+        await page.waitForTimeout(500); // the zoom is animated
+        zoomed = await eye();
+        expect(zoomed).toBeGreaterThan(last + 0.1);
+      }).toPass();
+      await update([x]);
+      last = await eye();
+      expect(last).toBeCloseTo(zoomed, 2);
+    }
+
+    // a camera set by the script is used
+    const camera = { eye: { x: 0.5, y: 0, z: 2.5 } };
+    await update([7], { scene: { camera } });
+    await expect.poll(eye).toBeCloseTo(0.5, 2);
+  });
+
+  test('stays on both y axes', async ({ page, request }) => {
+    const lines = (last) => [
+      { type: 'scatter', mode: 'lines', x: [0, 1, 2, 3], y: [1, 3, 2, last] },
+      {
+        type: 'scatter',
+        mode: 'lines',
+        x: [0, 1, 2, 3],
+        y: [10, 80, 40, last * 10],
+        yaxis: 'y2',
+      },
+    ];
+    const layout = { yaxis2: { overlaying: 'y', side: 'right' } };
+    const graph = page.locator(plotSelector);
+    const ranges = () =>
+      graph.evaluate((el) =>
+        ['xaxis', 'yaxis', 'yaxis2'].map((axis) => el._fullLayout[axis].range)
+      );
+
+    await post(request, lines(4), layout);
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    const initial = await ranges();
+    await drag(page, graph.locator('.nsewdrag').first());
+    await expect.poll(ranges).not.toEqual(initial);
+    const zoomed = await ranges();
+    expect(zoomed[2]).not.toEqual(initial[2]);
+
+    // also when the script leaves out the right axis or sends new ranges
+    const range = [0, 200];
+    const newRanges = {
+      xaxis: { range },
+      yaxis: { range },
+      yaxis2: { ...layout.yaxis2, range },
+    };
+    for (const [last, next] of [
+      [9, layout],
+      [8, {}],
+      [7, newRanges],
+    ]) {
+      await redraw(graph, () => post(request, lines(last), next));
+      expect(await graph.evaluate((el) => el.data[0].y[3])).toBe(last);
+      expect(await ranges()).toEqual(zoomed);
+    }
+  });
+});
+
 test('confusion matrix labels stay on their cells when the categories are reordered', async ({
   page,
 }) => {
