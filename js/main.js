@@ -213,6 +213,7 @@ const App = () => {
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
   const pendingLayoutSave = useRef(null);
+  const latestParseLayoutsRef = useRef(null);
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
@@ -608,7 +609,7 @@ const App = () => {
       pendingLayoutSave.current &&
       deletedEnvs.has(pendingLayoutSave.current.env)
     ) {
-      pendingLayoutSave.current = null;
+      clearPendingLayoutSave();
     }
     const remainingEnvIDs = selection.envIDs.filter(
       (env) => !deletedEnvs.has(env)
@@ -897,12 +898,31 @@ const App = () => {
     }
   };
 
-  const serializeLayoutMap = (layoutMap) =>
-    JSON.stringify(
-      Array.from(layoutMap.entries()).sort(([a], [b]) =>
-        a < b ? -1 : a > b ? 1 : 0
-      )
+  const PENDING_LAYOUT_SAVE_TIMEOUT_MS = 5000;
+
+  const clearPendingLayoutSave = () => {
+    if (pendingLayoutSave.current && pendingLayoutSave.current.timer) {
+      clearTimeout(pendingLayoutSave.current.timer);
+    }
+    pendingLayoutSave.current = null;
+  };
+
+  const serializeEnvLayouts = (envLayouts) => {
+    const entries = Array.from(envLayouts.entries());
+    if (!envLayouts.has(DEFAULT_LAYOUT)) {
+      entries.push([DEFAULT_LAYOUT, new Map()]);
+    }
+    return JSON.stringify(
+      entries
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([name, layoutMap]) => [
+          name,
+          Array.from(layoutMap.entries()).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0
+          ),
+        ])
     );
+  };
 
   const parseLayoutsFromServer = (layoutJSON) => {
     // Handles syncing layout state from the server
@@ -932,12 +952,13 @@ const App = () => {
     const pending = pendingLayoutSave.current;
     if (pending) {
       const pendingEnv = layoutLists.get(pending.env);
-      const echoedMap = pendingEnv && pendingEnv.get(pending.name);
-      if (echoedMap && serializeLayoutMap(echoedMap) === pending.sig) {
-        pendingLayoutSave.current = null;
+      if (pendingEnv && serializeEnvLayouts(pendingEnv) === pending.envSig) {
+        clearPendingLayoutSave();
       } else {
-        // Wait for the latest local save echo so earlier broadcasts do not
-        // wipe out newer views or reset selection.
+        // Wait briefly for the latest local save echo so earlier broadcasts do
+        // not wipe out newer views or reset selection; keep the latest withheld
+        // snapshot so timeout recovery can reconcile if the echo never arrives.
+        pending.withheldJSON = layoutJSON;
         return;
       }
     }
@@ -956,6 +977,7 @@ const App = () => {
       layoutID: layoutID,
     }));
   };
+  latestParseLayoutsRef.current = parseLayoutsFromServer;
 
   const publishEvent = (event) => {
     EventSystem.publish('global.event', event);
@@ -972,13 +994,24 @@ const App = () => {
     }
     const env = selection.envIDs[0];
     let layoutLists = storeMeta.layoutLists;
-    layoutLists.get(env).set(layoutName, layoutMap);
+    const envLayouts = layoutLists.get(env);
+    envLayouts.set(layoutName, layoutMap);
     sendLayoutsSave(layoutLists);
+    clearPendingLayoutSave();
     if (connected) {
+      const timer = setTimeout(() => {
+        const withheld =
+          pendingLayoutSave.current && pendingLayoutSave.current.withheldJSON;
+        clearPendingLayoutSave();
+        if (withheld && latestParseLayoutsRef.current) {
+          latestParseLayoutsRef.current(withheld);
+        }
+      }, PENDING_LAYOUT_SAVE_TIMEOUT_MS);
       pendingLayoutSave.current = {
         env,
-        name: layoutName,
-        sig: serializeLayoutMap(layoutMap),
+        envSig: serializeEnvLayouts(envLayouts),
+        withheldJSON: null,
+        timer,
       };
     }
     setStoreMeta((prev) => ({
@@ -996,12 +1029,8 @@ const App = () => {
     const env = selection.envIDs[0];
     const views = new Map(layoutLists.get(env));
     if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
-    if (
-      pendingLayoutSave.current &&
-      pendingLayoutSave.current.env === env &&
-      pendingLayoutSave.current.name === name
-    ) {
-      pendingLayoutSave.current = null;
+    if (pendingLayoutSave.current && pendingLayoutSave.current.env === env) {
+      clearPendingLayoutSave();
     }
     layoutLists.set(env, views);
     sendLayoutsSave(layoutLists);
@@ -1017,9 +1046,11 @@ const App = () => {
 
   useEffect(() => {
     if (!connected) {
-      pendingLayoutSave.current = null;
+      clearPendingLayoutSave();
     }
   }, [connected]);
+
+  useEffect(() => clearPendingLayoutSave, []);
 
   useEffect(() => {
     if (recoveredInvalidStateAtStartup) {
