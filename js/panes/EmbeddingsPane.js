@@ -772,7 +772,9 @@ class Scene extends React.Component {
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
-                  this.props.onGoBack();
+                  if (!e.repeat) {
+                    this.props.onGoBack();
+                  }
                 }
               }}
             >
@@ -801,7 +803,9 @@ class Scene extends React.Component {
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
-                this.setState({ selectMode: !this.state.selectMode });
+                if (!e.repeat) {
+                  this.setState({ selectMode: !this.state.selectMode });
+                }
               }
             }}
           >

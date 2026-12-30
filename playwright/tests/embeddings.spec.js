@@ -442,8 +442,23 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     // Back button has an accurate tooltip.
     await expect(backButton).toHaveAttribute('title', 'Go back');
 
-    // Space and Enter toggle selection mode.
+    // Space and Enter toggle selection mode; repeated keydown events are ignored.
+    const dispatchRepeatKey = (locator, key) =>
+      locator.evaluate((el, k) => {
+        const event = new KeyboardEvent('keydown', {
+          key: k,
+          repeat: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        el.dispatchEvent(event);
+        return event.defaultPrevented;
+      }, key);
+
     await page.keyboard.press('Space');
+    await expect(selectionHint).toBeVisible();
+    expect(await dispatchRepeatKey(selectionButton, ' ')).toBe(true);
+    expect(await dispatchRepeatKey(selectionButton, 'Enter')).toBe(true);
     await expect(selectionHint).toBeVisible();
     await page.keyboard.press('Space');
     await expect(selectionHint).toBeHidden();
@@ -452,7 +467,11 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await page.keyboard.press('Enter');
     await expect(selectionHint).toBeHidden();
 
-    // Enter and Space each pop one drilldown level and emit pop_embeddings_pane.
+    // Mouse click still activates selection mode.
+    await selectionButton.click();
+    await expect(selectionHint).toBeVisible();
+
+    // Enter and Space each pop one drilldown level; repeated keydown events are ignored.
     await backButton.focus();
     await expect(backButton).toBeFocused();
     await page.keyboard.press('Enter');
@@ -460,13 +479,14 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await expect(backButton).toBeVisible();
     await backButton.focus();
     await expect(backButton).toBeFocused();
+    expect(await dispatchRepeatKey(backButton, 'Enter')).toBe(true);
+    expect(await dispatchRepeatKey(backButton, ' ')).toBe(true);
+    await page.waitForTimeout(150);
+    expect(popCount).toBe(1);
+    await expect(backButton).toBeVisible();
     await page.keyboard.press('Space');
     await expect.poll(() => popCount).toBe(2);
     await expect(backButton).toBeHidden();
-
-    // Mouse click still activates selection mode.
-    await selectionButton.click();
-    await expect(selectionHint).toBeVisible();
   } finally {
     await request.post('/delete_env', { data: { eid: env } });
   }
