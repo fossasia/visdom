@@ -405,16 +405,27 @@ def hold_envs(handler, eids):
     if held is None:
         yield
         return
+
+    # Use thread-safe helper methods if available (ServerState/WorkspaceState)
+    # Otherwise fall back to direct Counter access for backward compatibility
+    has_helpers = hasattr(handler, "hold_env") and hasattr(handler, "release_env")
+
     for eid in eids:
-        held[eid] += 1
+        if has_helpers:
+            handler.hold_env(eid)
+        else:
+            held[eid] += 1
     try:
         yield
     finally:
         for eid in eids:
-            if held.get(eid, 0) > 1:
-                held[eid] -= 1
+            if has_helpers:
+                handler.release_env(eid)
             else:
-                held.pop(eid, None)
+                if held.get(eid, 0) > 1:
+                    held[eid] -= 1
+                else:
+                    held.pop(eid, None)
 
 
 def _hold_unsaved(handler, eids):
@@ -436,18 +447,28 @@ def _hold_unsaved(handler, eids):
     if held is None or dirty is None:
         return lambda future: None
     eids = list(eids)
+
+    # Use thread-safe helper methods if available (ServerState/WorkspaceState)
+    has_helpers = hasattr(handler, "hold_env") and hasattr(handler, "release_env")
+
     for eid in eids:
-        held[eid] += 1
+        if has_helpers:
+            handler.hold_env(eid)
+        else:
+            held[eid] += 1
 
     def release(future):
         error = None if future.cancelled() else future.exception()
         failed = future.cancelled() or error is not None
         written = set(error.written) if isinstance(error, EnvSaveError) else set()
         for eid in eids:
-            if held.get(eid, 0) > 1:
-                held[eid] -= 1
+            if has_helpers:
+                handler.release_env(eid)
             else:
-                held.pop(eid, None)
+                if held.get(eid, 0) > 1:
+                    held[eid] -= 1
+                else:
+                    held.pop(eid, None)
             if failed and eid not in written:
                 dirty[eid] += 1
 

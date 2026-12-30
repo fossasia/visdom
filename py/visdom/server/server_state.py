@@ -334,6 +334,27 @@ class ServerState:
                     # On a different loop (worker thread), dispatch to server loop
                     server_loop.add_callback(self.flush_envs, [eid])
 
+    def hold_env(self, eid):
+        """Increment the hold count for an environment.
+
+        Thread-safe: uses the same lock as mark_dirty to ensure consistent
+        state updates when environments are held and marked dirty concurrently.
+        """
+        with self._dirty_lock:
+            self.held_envs[eid] += 1
+
+    def release_env(self, eid):
+        """Decrement the hold count for an environment, removing if zero.
+
+        Thread-safe: uses the same lock as mark_dirty to ensure consistent
+        state updates when environments are released and marked dirty concurrently.
+        """
+        with self._dirty_lock:
+            if self.held_envs.get(eid, 0) > 1:
+                self.held_envs[eid] -= 1
+            else:
+                self.held_envs.pop(eid, None)
+
     def flush_envs(self, eids):
         """Persist the named environments off the loop; return the write future.
 
