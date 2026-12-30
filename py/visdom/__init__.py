@@ -5610,7 +5610,9 @@ class Visdom(object):
         bar. If `X` contains `M` columns, the values corresponding to each row
         are either stacked or grouped (dependending on how `opts.stacked` is
         set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
-        that contains the corresponding x-axis values.
+        that contains the corresponding x-axis values. When a NumPy masked
+        array is passed directly as `X` or `Y`, masked entries are sent as JSON
+        nulls, not as their hidden backing values.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5622,10 +5624,10 @@ class Visdom(object):
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            Y = np.atleast_1d(np.squeeze(_plain_array(Y)))
             assert Y.ndim == 1, "Y should be one-dimensional"
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         # A single x-axis position or label identifies one group of bars.
         single_group = (
             X.ndim == 2
