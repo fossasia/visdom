@@ -669,6 +669,22 @@ class TestNamedUpdateWithUnnamedTraces(PlotUpdateTestCase):
         self.assertEqual(names, [None, "b"])
         self.assertEqual(traces[1]["z"], [[2, 2], [2, 2]])
 
+    def test_a_named_heatmap_recreated_by_an_append_keeps_its_name(self):
+        """Every trace was removed, so the append draws the heatmap again. A
+        second append under the name has to find it."""
+        values = {"type": "heatmap", "x": None, "y": None, "colorscale": None}
+        win = self.create_heatmap()
+        self.update(win, [], delete=True)
+        self.assertEqual(self.traces(win), [])
+        for z in ([[1, 2]], [[3, 4]]):
+            data = [dict(values, z=z)]
+            resp = self.update(win, data, name="b", updateDir="appendRow", append=True)
+            self.assertEqual(resp.code, 200)
+        [trace] = self.traces(win)
+        self.assertEqual(trace["name"], "b")
+        self.assertEqual(trace["z"], [[1, 2], [3, 4]])
+        self.assertEqual(trace["colorscale"], "Viridis")
+
     def test_a_named_append_without_opts_takes_the_fast_path(self):
         """With no ``opts`` the append is checked by ``appendable`` first."""
         win = self.create_mixed()
