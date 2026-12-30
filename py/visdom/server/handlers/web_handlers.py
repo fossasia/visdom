@@ -91,6 +91,7 @@ from visdom.experiments import (
     tags_to_mapping,
 )
 from visdom.experiments.alerts import MAX_ALERTS_PER_ENV
+from visdom.experiments.tags import MAX_TAGS_PER_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -1840,12 +1841,13 @@ class DownloadEnvHandler(BaseHandler):
         self.write(body)
 
 
-def _is_finite_timestamp(value):
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+def _is_finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _validate_uploaded_experiment(blob, new_eid):
@@ -1863,12 +1865,12 @@ def _validate_uploaded_experiment(blob, new_eid):
     for field in ("name", "description"):
         if field in blob and not isinstance(blob[field], str):
             raise ValueError(f"experiment {field} must be a string")
-    if "created_at" in blob and not _is_finite_timestamp(blob["created_at"]):
+    if "created_at" in blob and not _is_finite_number(blob["created_at"]):
         raise ValueError("experiment created_at must be a finite number")
     if (
         "finished_at" in blob
         and blob["finished_at"] is not None
-        and not _is_finite_timestamp(blob["finished_at"])
+        and not _is_finite_number(blob["finished_at"])
     ):
         raise ValueError("experiment finished_at must be a finite number or null")
 
@@ -1876,27 +1878,44 @@ def _validate_uploaded_experiment(blob, new_eid):
         if field in blob and not isinstance(blob[field], list):
             raise ValueError(f"experiment {field} must be a list")
 
+    param_keys = set()
     for item in blob.get("params", []):
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
             raise ValueError("experiment params must be objects with string keys")
+        key = item["key"]
+        if key in param_keys:
+            raise ValueError("experiment params contain duplicate keys")
+        param_keys.add(key)
         if "dtype" in item and not isinstance(item["dtype"], str):
             raise ValueError("experiment param dtype must be a string")
 
     for item in blob.get("metrics", []):
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
             raise ValueError("experiment metrics must be objects with string keys")
+        if "value" not in item or (
+            item["value"] is not None and not _is_finite_number(item["value"])
+        ):
+            raise ValueError("experiment metric value must be a finite number or null")
         step = item.get("step")
         if step is not None and (not isinstance(step, int) or isinstance(step, bool)):
             raise ValueError("experiment metric step must be an integer or null")
-        if "timestamp" in item and not _is_finite_timestamp(item["timestamp"]):
+        if "timestamp" in item and not _is_finite_number(item["timestamp"]):
             raise ValueError("experiment metric timestamp must be a finite number")
 
-    for item in blob.get("tags", []):
+    raw_tags = blob.get("tags", [])
+    if len(raw_tags) > MAX_TAGS_PER_ENV:
+        raise ValueError(f"experiment may have at most {MAX_TAGS_PER_ENV} tags")
+    tag_keys = set()
+    for item in raw_tags:
         if not isinstance(item, dict) or not isinstance(item.get("key"), str):
             raise ValueError("experiment tags must be objects with string keys")
+        key = item["key"]
+        if key in tag_keys:
+            raise ValueError("experiment tags contain duplicate keys")
+        tag_keys.add(key)
         value = item.get("value", "")
-        if value is not None and not isinstance(value, (str, int, float, bool)):
-            raise ValueError("experiment tag value must be a scalar or null")
+        if not isinstance(value, str):
+            raise ValueError("experiment tag value must be a string")
 
     raw_alerts = blob.get("alerts", [])
     if len(raw_alerts) > MAX_ALERTS_PER_ENV:
@@ -1911,6 +1930,12 @@ def _validate_uploaded_experiment(blob, new_eid):
         experiment = Experiment.from_dict(blob)
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"invalid experiment metadata: {exc}") from None
+
+    alert_ids = set()
+    for alert in experiment.alerts:
+        if alert.rule_id in alert_ids:
+            raise ValueError("experiment alerts contain duplicate rules")
+        alert_ids.add(alert.rule_id)
 
     experiment.env_id = new_eid
     return experiment
@@ -1968,11 +1993,14 @@ class UploadEnvHandler(BaseHandler):
             try:
                 experiment = _validate_uploaded_experiment(data[METADATA_KEY], new_eid)
             except ValueError as exc:
+                logger.warning(
+                    "Rejected upload with invalid experiment metadata: %s", exc
+                )
                 self.set_status(400)
                 self.write(
                     {
                         "success": False,
-                        "error": f"Invalid experiment metadata: {exc}",
+                        "error": "Invalid experiment metadata",
                     }
                 )
                 return
@@ -1981,7 +2009,12 @@ class UploadEnvHandler(BaseHandler):
 
         self.state[new_eid] = new_env
 
-        await save_env_off_loop(self, new_eid)
+        try:
+            await save_env_off_loop(self, new_eid)
+        except BaseException:
+            if self.state.get(new_eid) is new_env:
+                self.state.pop(new_eid, None)
+            raise
 
         broadcast_envs(self)
         if tags is not None and self.state.get(new_eid) is new_env:

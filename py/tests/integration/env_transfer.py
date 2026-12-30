@@ -201,12 +201,35 @@ class TestUploadEnvRejections(UploadTestCase):
             {"env_id": "run", "status": "bogus"},
             {"env_id": "run", "name": 42},
             {"env_id": "run", "created_at": "yesterday"},
+            {"env_id": "run", "created_at": 10**400},
             {"env_id": "run", "params": "not-a-list"},
             {"env_id": "run", "params": [{"value": 1}]},
+            {
+                "env_id": "run",
+                "params": [{"key": "lr", "value": 0.1}, {"key": "lr", "value": 0.2}],
+            },
             {"env_id": "run", "metrics": ["not-a-dict"]},
-            {"env_id": "run", "metrics": [{"key": "loss", "step": True}]},
+            {"env_id": "run", "metrics": [{"key": "loss"}]},
+            {"env_id": "run", "metrics": [{"key": "loss", "value": "bad"}]},
+            {"env_id": "run", "metrics": [{"key": "loss", "value": 1.0, "step": True}]},
             {"env_id": "run", "tags": [{"key": "k", "value": ["nested"]}]},
+            {"env_id": "run", "tags": [{"key": "k", "value": 123}]},
+            {
+                "env_id": "run",
+                "tags": [{"key": "k", "value": "a"}, {"key": "k", "value": "b"}],
+            },
+            {
+                "env_id": "run",
+                "tags": [{"key": f"k{i}", "value": "v"} for i in range(21)],
+            },
             {"env_id": "run", "alerts": [{"key": "loss", "condition": "invalid"}]},
+            {
+                "env_id": "run",
+                "alerts": [
+                    {"key": "loss", "condition": ">", "threshold": 1.0},
+                    {"key": "loss", "condition": ">", "threshold": 2.0},
+                ],
+            },
         )
         for bad in bad_experiments:
             with self.subTest(experiment=bad):
@@ -247,11 +270,17 @@ class TestUploadEnvExperimentMetadata(UploadTestCase):
         stored = self._app.state[new_eid]["experiment"]
         self.assertEqual(stored["env_id"], new_eid)
         self.assertEqual(stored["name"], "ResNet50")
-        self.assertEqual(stored["params"], [{"key": "lr", "value": 0.001, "dtype": "float"}])
+        self.assertEqual(
+            stored["params"], [{"key": "lr", "value": 0.001, "dtype": "float"}]
+        )
 
-        search_resp = self.post_json("/experiments/search", {"query": 'tag.model = "resnet"'})
+        search_resp = self.post_json(
+            "/experiments/search", {"query": 'tag.model = "resnet"'}
+        )
         self.assertEqual(search_resp.code, 200)
-        found_ids = [item["env_id"] for item in json.loads(search_resp.body)["experiments"]]
+        found_ids = [
+            item["env_id"] for item in json.loads(search_resp.body)["experiments"]
+        ]
         self.assertIn(new_eid, found_ids)
         self.assertNotIn("src", found_ids)
 
