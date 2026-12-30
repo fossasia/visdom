@@ -1310,7 +1310,7 @@ const App = () => {
       envList={storeMeta.envList}
       tags={storeMeta.tagsByEnv}
       envSelectorStyle={{
-        width: Math.max(window.innerWidth / 3, 50),
+        width: Math.max(Math.min(window.innerWidth / 3, 260), 50),
         wordBreak: 'break-all',
       }}
       onEnvClear={closeAllPanes}
