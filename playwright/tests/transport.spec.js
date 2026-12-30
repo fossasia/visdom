@@ -137,6 +137,9 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
     setTimeout(() => {
       ws.send('{not valid json');
       ws.send('null');
+      ws.send('false');
+      ws.send('0');
+      ws.send('"hello"');
     }, 500);
   });
 
@@ -160,6 +163,14 @@ test('ignores malformed WebSocket JSON frames without throwing', async ({
         )
       )
       .toBe(true);
+    await expect
+      .poll(
+        () =>
+          consoleErrors.filter((text) =>
+            text.includes('Ignoring non-object WebSocket message:')
+          ).length
+      )
+      .toBe(4);
 
     // Valid messages arriving after malformed frames must still be processed.
     const res = await request.post('/events', {

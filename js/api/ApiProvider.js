@@ -197,6 +197,8 @@ const ApiProvider = ({ children }) => {
       return;
     }
     if (!cmd || typeof cmd !== 'object') {
+      // eslint-disable-next-line no-console
+      console.error('[Visdom API] Ignoring non-object WebSocket message:', cmd);
       return;
     }
     switch (cmd.command) {
