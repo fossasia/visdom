@@ -1279,6 +1279,11 @@ def _compute_calibration_curve(
     the ``pos_label`` rules are the same as
     ``sklearn.calibration.calibration_curve``.
     """
+    # Check before _squeeze_vector drops masks via np.asarray.
+    for name, values in (("y_true", y_true), ("y_prob", y_prob)):
+        if np.ma.is_masked(values):
+            raise ValueError(f"{name} must not contain masked values")
+
     y_true = _label_vector(y_true)
     y_prob = _squeeze_vector(y_prob)
     if y_prob.dtype == object and y_prob.ndim == 1:
@@ -1605,9 +1610,9 @@ def _normalize_title_strings(layout):
 
 
 def _decode_binary_arrays(obj):
-    """Decode Plotly 6+ binary-encoded arrays back to plain Python lists."""
+    """Decode canonical Plotly array encodings, preserving other mappings."""
     if isinstance(obj, dict):
-        if "dtype" in obj and "bdata" in obj:
+        if {"dtype", "bdata"} <= obj.keys() <= {"dtype", "bdata", "shape"}:
             try:
                 arr = np.frombuffer(
                     base64.b64decode(obj["bdata"]), dtype=np.dtype(obj["dtype"])
@@ -5217,6 +5222,7 @@ class Visdom(object):
         are skipped, and `n_bins` can be up to 1,000,000. The title shows the
         expected calibration error (ECE).
 
+        Masked entries in either NumPy input raise `ValueError`.
         `y_true` and `y_prob` are 1-D, or `(n, 1)` columns. Labels are numbers
         or strings. `pos_label` is the positive class (default 1, as in
         `roc_curve`). `None` infers it as sklearn does, for {0, 1} or {-1, 1}
@@ -5607,7 +5613,9 @@ class Visdom(object):
         bar. If `X` contains `M` columns, the values corresponding to each row
         are either stacked or grouped (dependending on how `opts.stacked` is
         set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
-        that contains the corresponding x-axis values.
+        that contains the corresponding x-axis values. When a NumPy masked
+        array is passed directly as `X` or `Y`, masked entries are sent as JSON
+        nulls, not as their hidden backing values.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5619,10 +5627,10 @@ class Visdom(object):
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            Y = np.atleast_1d(np.squeeze(_plain_array(Y)))
             assert Y.ndim == 1, "Y should be one-dimensional"
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         # A single x-axis position or label identifies one group of bars.
         single_group = (
             X.ndim == 2
@@ -5883,6 +5891,8 @@ class Visdom(object):
             "X should be two-dimensional; got ndim=%d after squeeze. "
             "Only singleton dimensions are removed — pass a 2D matrix." % X.ndim
         )
+        if X.size == 0:
+            raise AssertionError("X must not be empty")
 
         opts = {} if opts is None else opts.copy()
         explicit_bounds = "xmin" in opts or "xmax" in opts
