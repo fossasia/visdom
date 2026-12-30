@@ -140,17 +140,31 @@ def test_unknown_envs_are_dropped_and_the_rest_compared(fake_socket, store):
 
 
 def test_repeated_environment_ids_contribute_each_trace_once(fake_socket, store):
+    first, second = _png_src(10), _png_src(20)
     state = {
-        "a": _env(_plot_pane("w1", "loss"), _image_pane("i1", "sample")),
-        "b": _env(_plot_pane("w2", "loss"), _image_pane("i2", "sample")),
+        "a": _env(
+            _plot_pane("w1", "loss"),
+            _image_pane("i1", "sample", caption="first", src=first),
+        ),
+        "b": _env(
+            _plot_pane("w2", "loss"),
+            _image_pane("i2", "sample", caption="second", src=second),
+        ),
     }
     eids = ["a", "b", "a"]
+    original_eids = eids.copy()
 
     compare_envs(state, eids, fake_socket, store)
 
     assert _trace_names(_by_title(fake_socket, "loss")) == ["a_loss", "b_loss"]
-    assert len(_by_title(fake_socket, "sample")["content"]) == 2
-    assert fake_socket.eid == eids
+    images = _by_title(fake_socket, "sample")
+    assert images["type"] == "image_compare"
+    assert images["content"] == [
+        {"src": first, "caption": "a_first"},
+        {"src": second, "caption": "b_second"},
+    ]
+    assert eids == original_eids
+    assert fake_socket.eid == original_eids
 
 
 def test_repeating_only_one_environment_does_not_create_a_comparison(

@@ -16,13 +16,16 @@ returns a fresh handle per call so window bookkeeping can be asserted.
 
 import os
 import sys
+import tempfile
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
 from visdom.pytorch import VisdomLogger
+from visdom.tracking import RunTracker, load_run_events
 
 pytestmark = pytest.mark.unit
 
@@ -433,6 +436,178 @@ class TestRank(unittest.TestCase):
             logger.log("loss", 1.0)
         logger.viz.line.assert_not_called()
         dist.get_rank.assert_not_called()
+
+
+def _line(*args, **kwargs):
+    """A viz.line that answers like the server: the window it drew to."""
+    return kwargs.get("win") or "window_" + kwargs["opts"]["title"]
+
+
+def _refuse(viz, status=403, body='{"success": false, "error": "read-only"}'):
+    """A viz.line that the server refuses: its body comes back as a string."""
+
+    def line(*args, **kwargs):
+        viz._last_response_status = status
+        return body
+
+    return line
+
+
+class TestRunTracking(unittest.TestCase):
+    """run= records every plotted point on a RunTracker."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.run = RunTracker("exp", out_dir=self._tmp.name, capture_environment=False)
+        # Cleanups run last-in first-out: finish the run before its files go.
+        self.addCleanup(self._finish)
+        self.viz = Mock()
+        self.viz.line.side_effect = _line
+
+    def _finish(self):
+        if self.run.status == "running":
+            self.run.finish()
+
+    def _metrics(self):
+        self._finish()
+        return [
+            e["data"] for e in load_run_events(self.run.path) if e["type"] == "metric"
+        ]
+
+    def test_every_plotted_point_is_recorded(self):
+        with VisdomLogger(self.viz, env="e", run=self.run) as tracker:
+            tracker.log("loss", 0.5)
+            tracker.log("loss", 0.25)
+            tracker.log("acc", 0.9, x=7, xlabel="step")
+        self.assertEqual(
+            self._metrics(),
+            [
+                {
+                    "name": "loss",
+                    "value": 0.5,
+                    "x": 1,
+                    "xlabel": "epoch",
+                    "win": "window_loss",
+                },
+                {
+                    "name": "loss",
+                    "value": 0.25,
+                    "x": 2,
+                    "xlabel": "epoch",
+                    "win": "window_loss",
+                },
+                {
+                    "name": "acc",
+                    "value": 0.9,
+                    "x": 7,
+                    "xlabel": "step",
+                    "win": "window_acc",
+                },
+            ],
+        )
+
+    def test_only_points_that_are_plotted_are_recorded(self):
+        with VisdomLogger(self.viz, env="e", log_every=2, run=self.run) as tracker:
+            for value in (1.0, 2.0, 3.0):
+                tracker.log("loss", value)
+        # 1.0 is plotted first, 2.0 on the interval, and 3.0 by the exit flush.
+        self.assertEqual([m["value"] for m in self._metrics()], [1.0, 2.0, 3.0])
+        self.assertEqual(self.viz.line.call_count, 3)
+
+    def test_a_failed_send_is_not_recorded(self):
+        self.viz.line.side_effect = lambda *a, **kw: False
+        with VisdomLogger(self.viz, env="e", run=self.run) as tracker:
+            tracker.log("loss", 0.5)
+        self.assertEqual(self._metrics(), [])
+
+    def test_a_refused_send_is_not_recorded_or_used_as_the_window(self):
+        # 403 from a read-only server, 502 from a proxy while visdom restarts.
+        tracker = VisdomLogger(self.viz, env="e", run=self.run)
+        for status, body in (
+            (403, '{"success": false, "error": "read-only"}'),
+            (502, "<html><title>502: Bad Gateway</title></html>"),
+        ):
+            with self.subTest(status=status):
+                self.viz.line.side_effect = _refuse(self.viz, status, body)
+                tracker.log("loss", 0.5)
+                self.assertEqual(tracker._wins, {})
+                self.assertIn("loss", tracker._pending)
+        self.assertEqual(self._metrics(), [])
+
+    def test_a_refused_point_is_recorded_once_the_exit_flush_plots_it(self):
+        with VisdomLogger(self.viz, env="e", run=self.run) as tracker:
+            self.viz.line.side_effect = _refuse(self.viz)
+            tracker.log("loss", 0.5)
+            self.viz.line.side_effect = _line
+        self.assertEqual(self.viz.line.call_args.kwargs["opts"]["title"], "loss")
+        self.assertEqual([m["value"] for m in self._metrics()], [0.5])
+
+    def test_non_main_process_records_neither_a_pane_nor_a_metric(self):
+        self.viz.experiment.return_value = {"env_id": "e"}
+        # Positional arguments keep the order dev already had.
+        with VisdomLogger(self.viz, "e", 1, {"lr": 0.1}, False, self.run) as tracker:
+            tracker.log("loss", 0.5)
+        self.viz.line.assert_not_called()
+        self.viz.experiment.assert_not_called()
+        self.viz.log_metrics.assert_not_called()
+        self.assertEqual(self._metrics(), [])
+
+    def test_nonzero_rank_records_no_metric(self):
+        with patch.dict(os.environ, {"RANK": "1"}):
+            with VisdomLogger(self.viz, env="e", run=self.run) as tracker:
+                tracker.log("loss", 0.5)
+        self.viz.line.assert_not_called()
+        self.assertEqual(self._metrics(), [])
+
+    def test_run_and_params_record_the_same_points(self):
+        self.viz.experiment.return_value = {"env_id": "e"}
+        self.viz.log_metrics.return_value = {"env_id": "e"}
+        self.viz.finish_experiment.return_value = {"env_id": "e"}
+        with VisdomLogger(
+            self.viz, env="e", params={"lr": 0.1}, run=self.run
+        ) as tracker:
+            tracker.log("loss", 0.5)
+        self.viz.log_metrics.assert_called_once_with({"loss": 0.5}, step=1, env="e")
+        self.assertEqual([m["value"] for m in self._metrics()], [0.5])
+
+    def test_tracked_viz_and_run_record_separate_events(self):
+        """run.track(viz) records the plot calls and run= the metrics, so
+        passing both records each point once of each kind."""
+        with VisdomLogger(self.run.track(self.viz), env="e", run=self.run) as tracker:
+            tracker.log("loss", 0.5)
+            tracker.log("loss", 0.25)
+        self.assertEqual(len(self._metrics()), 2)
+        updates = [
+            e for e in load_run_events(self.run.path) if e["type"] == "plot_update"
+        ]
+        self.assertEqual([u["data"]["win"] for u in updates], ["window_loss"] * 2)
+
+    def test_a_finished_run_does_not_stop_plotting(self):
+        self.run.finish()
+        tracker = VisdomLogger(self.viz, env="e", run=self.run)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            tracker.log("loss", 0.5)
+        self.assertEqual(tracker._wins, {"loss": "window_loss"})
+
+    def test_a_recording_failure_warns_but_keeps_the_plot(self):
+        tracker = VisdomLogger(self.viz, env="e", run=self.run)
+        with patch.object(self.run, "log_event", side_effect=OSError("disk full")):
+            with self.assertWarns(RuntimeWarning):
+                tracker.log("loss", 0.5)
+        self.assertEqual(tracker._wins, {"loss": "window_loss"})
+        self.assertEqual(tracker._pending, {})
+
+    def test_run_must_be_a_run_tracker(self):
+        for run in ("exp", object(), 1):
+            with self.subTest(run=run), self.assertRaises(TypeError):
+                VisdomLogger(self.viz, run=run)
+
+    def test_without_run_nothing_is_recorded(self):
+        with VisdomLogger(self.viz, env="e") as tracker:
+            tracker.log("loss", 0.5)
+        self.assertEqual(self._metrics(), [])
 
 
 if __name__ == "__main__":

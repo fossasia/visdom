@@ -480,6 +480,162 @@ test.describe.serial('Test View Modal', () => {
     await expect(remove).toBeDisabled();
     await section.press('Escape');
   });
+
+  test('Default layout current cannot be deleted when another view exists', async ({
+    page,
+  }) => {
+    const testEnv = 'view_modal_default_' + Math.floor(Math.random() * 1e6);
+    await runDemo(page, 'text_basic', { env: testEnv, args: ['"Text Pane"'] });
+    await expect(page.locator('.layout .react-grid-item')).toHaveCount(1);
+
+    // create another saved layout
+    await page.locator(viewbutton).click();
+    const section = page.locator(viewmodal);
+    const savedView = section.getByRole('combobox', { name: 'Saved view' });
+    const remove = section.getByRole('button', { name: 'Delete view' });
+    await page.locator(viewmodal + '#view-name').fill('saved_view');
+    await section.getByRole('button', { name: 'Fork' }).click();
+    await expect(
+      savedView.getByRole('option', { name: 'saved_view' })
+    ).toHaveCount(1);
+
+    // selecting 'current' disables Delete view; selecting 'saved_view' enables it
+    await savedView.selectOption('current');
+    await expect(remove).toBeDisabled();
+
+    await savedView.selectOption('saved_view');
+    await expect(remove).toBeEnabled();
+
+    // confirm 'current' remains available
+    await expect(
+      savedView.getByRole('option', { name: 'current' })
+    ).toHaveCount(1);
+    await section.press('Escape');
+  });
+
+  test('Restores default layout current when missing from saved layouts', async ({
+    page,
+  }) => {
+    const testEnv = 'view_modal_restore_' + Math.floor(Math.random() * 1e6);
+    await runDemo(page, 'text_basic', { env: testEnv, args: ['"Text Pane"'] });
+    await expect(page.locator('.layout .react-grid-item')).toHaveCount(1);
+
+    const readServerLayouts = async () => {
+      return await page.evaluate(async () => {
+        return await new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://${window.location.host}/socket`);
+          ws.onmessage = (ev) => {
+            const msg = JSON.parse(ev.data);
+            if (msg.command === 'layout_update') {
+              ws.close();
+              resolve(msg.data || '');
+            }
+          };
+          ws.onerror = reject;
+        });
+      });
+    };
+
+    const saveServerLayouts = async (rawLayouts) => {
+      await page.evaluate(async (payload) => {
+        await new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://${window.location.host}/socket`);
+          let sent = false;
+          ws.onopen = () => {
+            sent = true;
+            ws.send(
+              JSON.stringify({
+                cmd: 'save_layouts',
+                data: payload,
+              })
+            );
+          };
+          ws.onmessage = (ev) => {
+            if (!sent) {
+              return;
+            }
+            const msg = JSON.parse(ev.data);
+            // broadcast_layouts runs after await save_layouts_off_loop(self)
+            if (msg.command === 'layout_update' && msg.data === payload) {
+              ws.close();
+              resolve();
+            }
+          };
+          ws.onerror = reject;
+        });
+      }, rawLayouts);
+    };
+
+    // Capture the existing server layouts so we preserve unrelated envs and
+    // can restore the original state in finally even if an assertion fails
+    const originalLayoutsRaw = await readServerLayouts();
+    const originalLayouts = originalLayoutsRaw
+      ? JSON.parse(originalLayoutsRaw)
+      : {};
+    const unrelatedSavedViewFixture = { pane_1: [0, 10, 12] };
+
+    try {
+      // Push a saved layout snapshot with 'current' missing for testEnv
+      // and an explicit main.unrelated_saved_view fixture, while preserving
+      // all other environments and layouts
+      const updated = {
+        ...originalLayouts,
+        main: {
+          ...(originalLayouts.main || {}),
+          unrelated_saved_view: unrelatedSavedViewFixture,
+        },
+        [testEnv]: {
+          saved_view: {},
+        },
+      };
+      await saveServerLayouts(JSON.stringify(updated));
+
+      // Reload and reopen the environment so layouts are loaded from server
+      await page.reload();
+      await closeEnvs(page);
+      await openEnv(page, testEnv);
+
+      // Both 'current' and 'saved_view' should be available in the view section
+      await page.locator(viewbutton).click();
+      const section = page.locator(viewmodal);
+      const savedView = section.getByRole('combobox', { name: 'Saved view' });
+      const remove = section.getByRole('button', { name: 'Delete view' });
+      await expect(
+        savedView.getByRole('option', { name: 'current' })
+      ).toHaveCount(1);
+      await expect(
+        savedView.getByRole('option', { name: 'saved_view' })
+      ).toHaveCount(1);
+
+      // 'current' cannot be deleted, while 'saved_view' can be deleted
+      await savedView.selectOption('current');
+      await expect(remove).toBeDisabled();
+
+      await savedView.selectOption('saved_view');
+      await expect(remove).toBeEnabled();
+      await remove.click();
+
+      await expect(
+        savedView.getByRole('option', { name: 'saved_view' })
+      ).toHaveCount(0);
+      await expect(
+        savedView.getByRole('option', { name: 'current' })
+      ).toHaveCount(1);
+      await section.press('Escape');
+
+      // Verify persisted server state still retains main.unrelated_saved_view
+      await page.reload();
+      const persistedAfterDeleteRaw = await readServerLayouts();
+      const persistedAfterDelete = persistedAfterDeleteRaw
+        ? JSON.parse(persistedAfterDeleteRaw)
+        : {};
+      expect(persistedAfterDelete.main?.unrelated_saved_view).toEqual(
+        unrelatedSavedViewFixture
+      );
+    } finally {
+      await saveServerLayouts(originalLayoutsRaw);
+    }
+  });
 });
 
 test.describe('Saved view when the environment changes', () => {
