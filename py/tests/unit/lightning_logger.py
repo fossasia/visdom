@@ -43,6 +43,16 @@ def _logger(**kwargs):
     return VisdomLightningLogger(_mock_viz(), **kwargs)
 
 
+def _refuse(viz):
+    """A send the server refuses: its error body comes back as a string."""
+
+    def send(*args, **kwargs):
+        viz._last_response_status = 503
+        return "Service Unavailable"
+
+    return send
+
+
 class TestInit(unittest.TestCase):
     def test_explicit_env_is_kept(self):
         self.assertEqual(_logger(env="my_run").env, "my_run")
@@ -260,6 +270,32 @@ class TestLogHyperparams(unittest.TestCase):
         self.viz.properties.side_effect = RuntimeError("boom")
         with self.assertWarns(UserWarning):
             self.logger.log_hyperparams({"lr": 0.1})
+
+
+class TestRefusedSends(unittest.TestCase):
+    def setUp(self):
+        self.logger = _logger()
+        self.viz = self.logger.viz
+
+    def test_metric_window_is_created_again_after_a_refusal(self):
+        accept = self.viz.line.side_effect
+        self.viz.line.side_effect = _refuse(self.viz)
+        self.logger.log_metrics({"loss": 0.9}, step=0)
+        self.assertEqual(self.logger._wins, {})
+        self.viz.line.side_effect = accept
+        self.logger.log_metrics({"loss": 0.8}, step=1)
+        self.assertNotIn("win", self.viz.line.call_args.kwargs)
+        self.assertIn("loss", self.logger._wins)
+
+    def test_hyperparameter_window_is_created_again_after_a_refusal(self):
+        accept = self.viz.properties.side_effect
+        self.viz.properties.side_effect = _refuse(self.viz)
+        self.logger.log_hyperparams({"lr": 0.1})
+        self.assertIsNone(self.logger._hparam_win)
+        self.viz.properties.side_effect = accept
+        self.logger.log_hyperparams({"lr": 0.1})
+        self.assertNotIn("win", self.viz.properties.call_args.kwargs)
+        self.assertIsNotNone(self.logger._hparam_win)
 
 
 class TestFinalize(unittest.TestCase):
