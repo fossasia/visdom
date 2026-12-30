@@ -22,9 +22,11 @@ pytestmark = pytest.mark.unit
 def _make_handler(body, *, handler_cls):
     handler = handler_cls.__new__(handler_cls)
     handler.request = SimpleNamespace(body=body)
-    handler.login_enabled = False
-    handler.readonly = False
-    handler.state = {"main": {"jsons": {}}}
+    handler.server_state = SimpleNamespace(
+        login_enabled=False,
+        readonly=False,
+        state={"main": {"jsons": {}}},
+    )
     return handler
 
 
