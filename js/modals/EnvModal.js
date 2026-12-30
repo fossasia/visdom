@@ -68,6 +68,8 @@ function EnvModal(props) {
   const [tagSaveError, setTagSaveError] = useState('');
   const [selectedEnvs, setSelectedEnvs] = useState([]);
   const tagSaveRequestRef = useRef(0);
+  const tagDraftDirtyRef = useRef(false);
+  const prevTagContextRef = useRef({ tagEnv, show });
   useEffect(() => {
     tagSaveRequestRef.current += 1;
     setInputText(activeEnv);
@@ -82,10 +84,20 @@ function EnvModal(props) {
 
   const activeTagValues = tags[tagEnv];
   useEffect(() => {
-    setTagRows(rowsFromTags(activeTagValues));
+    const contextChanged =
+      prevTagContextRef.current.tagEnv !== tagEnv ||
+      prevTagContextRef.current.show !== show;
+    prevTagContextRef.current = { tagEnv, show };
+    if (contextChanged) {
+      tagDraftDirtyRef.current = false;
+    }
+    if (contextChanged || !tagDraftDirtyRef.current) {
+      setTagRows(rowsFromTags(activeTagValues));
+    }
   }, [tagEnv, activeTagValues, show]);
 
   const updateTagRow = (id, field, value) => {
+    tagDraftDirtyRef.current = true;
     setTagSaveStatus('idle');
     setTagSaveError('');
     setTagRows((prev) =>
@@ -94,6 +106,7 @@ function EnvModal(props) {
   };
 
   const removeTagRow = (id) => {
+    tagDraftDirtyRef.current = true;
     setTagSaveStatus('idle');
     setTagSaveError('');
     setTagRows((prev) => prev.filter((row) => row.id !== id));
@@ -134,6 +147,7 @@ function EnvModal(props) {
     onTagsSave(tagEnv, nextTags)
       .done(() => {
         if (tagSaveRequestRef.current === requestID) {
+          tagDraftDirtyRef.current = false;
           setTagSaveStatus('saved');
         }
       })
@@ -253,6 +267,7 @@ function EnvModal(props) {
                   tagRows.length >= MAX_TAGS_PER_ENV
                 }
                 onClick={() => {
+                  tagDraftDirtyRef.current = true;
                   setTagRows((prev) => [...prev, createTagRow()]);
                   setTagSaveStatus('idle');
                   setTagSaveError('');

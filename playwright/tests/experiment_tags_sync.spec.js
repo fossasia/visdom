@@ -663,3 +663,91 @@ test('older tag save response does not overwrite newer cached tags', async ({
     await request.post('/delete_env', { data: { eid: env } });
   }
 });
+
+test('delayed earlier save does not overwrite newer unsaved draft for the same env', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagdraft-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ lr: '0.01' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Close and reopen for the same env, then edit a new unsaved draft.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.05');
+
+    // Let the earlier save complete and update cached tags for the same env.
+    const saveResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') &&
+        (r.request().method() === 'POST' || r.request().method() === 'PUT')
+    );
+    releaseSave();
+    await (await saveResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    // The newer unsaved draft must remain intact.
+    await expect(page.getByLabel('Tag name 1')).toHaveValue('lr');
+    await expect(page.getByLabel('Tag value 1')).toHaveValue('0.05');
+    await expect(page.locator('.env-tag-actions button')).toHaveText(
+      'Update Tags'
+    );
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
