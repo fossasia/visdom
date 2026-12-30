@@ -1012,6 +1012,42 @@ def test_confusion_matrix_sends_a_heatmap_with_string_tick_labels(capture_send):
     assert trace["z"] == [[1, 0], [1, 1]]
 
 
+def test_confusion_matrix_omits_masked_pairs_in_y_true_and_y_pred(capture_send):
+    """Masked entries are excluded from both counts and inferred labels."""
+    y_true = np.ma.array([0, 99, 1, 1], mask=[False, True, False, False])
+    y_pred = np.ma.array([0, 1, 88, 0], mask=[False, False, True, False])
+    sent = capture_send(lambda v: v.confusion_matrix(y_true=y_true, y_pred=y_pred))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == ["0", "1"] and trace["y"] == ["0", "1"]
+    assert trace["z"] == [[1, 0], [1, 0]]
+
+
+def test_confusion_matrix_masked_arrays_check_length_before_filtering(offline_client):
+    """Mismatched masked inputs still report the length mismatch error."""
+    y_true = np.ma.array([0, 1], mask=[True, False])
+    y_pred = np.ma.array([0], mask=[False])
+    with pytest.raises(ValueError, match="same length"):
+        offline_client.confusion_matrix(y_true=y_true, y_pred=y_pred)
+
+
+def test_confusion_matrix_all_masked_inputs_raise_non_empty_error(offline_client):
+    """Filtering out every sample still raises the non-empty ValueError."""
+    y_true = np.ma.array([0, 1], mask=True)
+    y_pred = np.ma.array([0, 1], mask=False)
+    with pytest.raises(ValueError, match="non-empty"):
+        offline_client.confusion_matrix(y_true=y_true, y_pred=y_pred)
+
+
+def test_confusion_matrix_flattens_matrix_backed_labels(capture_send):
+    """np.matrix inputs are flattened to 1-D arrays before length checks."""
+    y_true = np.matrix([[0, 1]])
+    y_pred = np.array([0, 1])
+    sent = capture_send(lambda v: v.confusion_matrix(y_true=y_true, y_pred=y_pred))
+    trace = sent["payload"]["data"][0]
+    assert trace["x"] == ["0", "1"] and trace["y"] == ["0", "1"]
+    assert trace["z"] == [[1, 0], [0, 1]]
+
+
 @pytest.mark.parametrize(
     "true_dtype,pred_dtype", [(np.int64, np.uint64), (np.uint64, np.int64)]
 )
