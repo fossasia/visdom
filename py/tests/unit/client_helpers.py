@@ -461,6 +461,57 @@ def test_opts2layout_margin_defaults(opts, is3d, expected):
     assert _opts2layout(opts, is3d=is3d)["margin"] == expected
 
 
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {},
+        {"xlabel": "epoch"},
+        {"layoutopts": {"plotly": {"xaxis": {"type": "log"}}}},
+    ],
+    ids=["no-axis-opts", "one-label", "plotly-axis"],
+)
+def test_opts2layout_tight_layout_sizes_both_axes(opts):
+    """Zero margins would cut off the tick labels without automargin."""
+    layout = _opts2layout({"tight_layout": True, **opts})
+    assert layout["xaxis"]["automargin"] is True
+    assert layout["yaxis"]["automargin"] is True
+
+
+def test_opts2layout_tight_layout_keeps_an_explicit_automargin():
+    """A Plotly setting from the caller wins, and their dict is not changed."""
+    xaxis = {"automargin": False}
+    yaxis = {"type": "log"}
+    opts = {
+        "tight_layout": True,
+        "layoutopts": {"plotly": {"xaxis": xaxis, "yaxis": yaxis}},
+    }
+    layout = _opts2layout(opts)
+    assert layout["xaxis"] == {"automargin": False}
+    assert layout["yaxis"] == {"type": "log", "automargin": True}
+    assert xaxis == {"automargin": False}
+    assert yaxis == {"type": "log"}
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_opts2layout_tight_layout_sizes_secondary_axes(partial):
+    plotly = {
+        "xaxis2": {"overlaying": "x", "automargin": False},
+        "yaxis2": {"overlaying": "y"},
+    }
+    opts = {"tight_layout": True, "layoutopts": {"plotly": plotly}}
+    layout = _opts2layout(opts, partial=partial)
+    assert layout["xaxis2"]["automargin"] is False
+    assert layout["yaxis2"] == {"overlaying": "y", "automargin": True}
+    assert plotly["yaxis2"] == {"overlaying": "y"}
+
+
+def test_opts2layout_tight_layout_adds_no_flat_axes_in_3d():
+    """A 3d plot has no cartesian axes to size."""
+    layout = _opts2layout({"tight_layout": True}, is3d=True)
+    assert "xaxis" not in layout
+    assert "yaxis" not in layout
+
+
 def test_opts2layout_margins_can_be_overridden_individually():
     """An explicit margin wins over the default for that side only."""
     margin = _opts2layout({"marginleft": 5, "margintop": 7})["margin"]
