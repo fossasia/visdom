@@ -720,24 +720,49 @@ export function buildCsv(records, columns) {
 }
 
 const MARKDOWN_SYNTAX = /[\\`*_[\]<>|~$&]/g;
-// Captures a URL, leaving trailing sentence punctuation outside it.
-const MARKDOWN_URL =
-  /((?:(?:https?|ftp):\/\/|www\.)[^\s<>"\\]*[^\s<>"\\.,;:!?])/i;
+const MARKDOWN_URL = /(?:(?:https?|ftp):\/\/|www\.)[^\s<>"\\]+/gi;
+const WHOLE_URL = /^(?:(?:https?|ftp):\/\/|www\.)[^\s<>"\\]+$/i;
+const BARE_URL_START = /^(?:(?:https?|ftp):\/\/|www\.)$/i;
+
+function escapeMarkdown(text) {
+  return text.replace(MARKDOWN_SYNTAX, '\\$&');
+}
+
+function count(text, char) {
+  return text.split(char).length - 1;
+}
+
+// Leave sentence punctuation and unmatched closing parentheses outside a URL.
+function trimUrl(url) {
+  let end = url.length;
+  for (;;) {
+    const head = url.slice(0, end);
+    const last = head[end - 1];
+    if ('.,;:!?'.includes(last)) end -= 1;
+    else if (last === ')' && count(head, ')') > count(head, '(')) end -= 1;
+    else return head;
+  }
+}
 
 // Backslash escapes would end up in the link, so a URL percent-encodes its |.
 function markdownUrl(url) {
-  const safe = url.replace(/\|/g, '%7C');
-  return /^www\./i.test(url) ? safe : '<' + safe + '>';
+  const href = url.replace(/\|/g, '%7C');
+  if (!/^www\./i.test(url)) return '<' + href + '>';
+  return '[' + escapeMarkdown(url) + '](<http://' + href + '>)';
 }
 
 function markdownCell(value) {
-  return formatValue(value)
-    .replace(/\r\n|\r|\n/g, ' ')
-    .split(MARKDOWN_URL)
-    .map((part, i) =>
-      i % 2 ? markdownUrl(part) : part.replace(MARKDOWN_SYNTAX, '\\$&')
-    )
-    .join('');
+  const text = formatValue(value).replace(/\r\n|\r|\n/g, ' ');
+  if (WHOLE_URL.test(text)) return markdownUrl(text);
+  let out = '';
+  let last = 0;
+  for (const match of text.matchAll(MARKDOWN_URL)) {
+    const url = trimUrl(match[0]);
+    if (BARE_URL_START.test(url)) continue;
+    out += escapeMarkdown(text.slice(last, match.index)) + markdownUrl(url);
+    last = match.index + url.length;
+  }
+  return out + escapeMarkdown(text.slice(last));
 }
 
 export function buildMarkdown(records, columns) {

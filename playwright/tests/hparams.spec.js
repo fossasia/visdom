@@ -75,7 +75,8 @@ test.describe('HParams Pane', () => {
   });
 });
 
-const LINK = 'https://example.com/model_v1?rev=main&step=2';
+const LINK = 'https://example.com/model_v1?rev=main&q=ready?';
+const NOTE_LINK = 'see (www.example.com/*v1*).';
 
 test.describe('HParams Pane export', () => {
   let eid;
@@ -103,7 +104,7 @@ test.describe('HParams Pane export', () => {
     });
     await post('/experiments/log', {
       eid: envs[1],
-      params: { lr: 0.0123456, note: '*bold*\nline' },
+      params: { lr: 0.0123456, note: '*bold*\nline', link: NOTE_LINK },
     });
     await post('/experiments/hparams', { eid, env_ids: envs });
     await page.goto(`/env/${eid}`);
@@ -138,7 +139,15 @@ test.describe('HParams Pane export', () => {
       header,
       header.map(() => '---'),
       [envs[0], envs[0], 'running', `<${LINK}>`, '0.001', 'a\\|b', '0.9877'],
-      [envs[1], envs[1], 'running', '—', '0.01235', '\\*bold\\* line', '—'],
+      [
+        envs[1],
+        envs[1],
+        'running',
+        'see ([www.example.com/\\*v1\\*](<http://www.example.com/*v1*>)).',
+        '0.01235',
+        '\\*bold\\* line',
+        '—',
+      ],
     ];
     expect(md).toBe(
       rows.map((cells) => '| ' + cells.join(' | ') + ' |\n').join('')
