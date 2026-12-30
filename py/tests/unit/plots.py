@@ -15,6 +15,8 @@ test. Neither opens a socket or reaches a server.
 """
 
 import math
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 import numpy as np
@@ -418,6 +420,21 @@ def test_scatter_name_based_update_1d_x_1d_y(capture_send):
     assert data["y"] == [4.0, 5.0, 6.0]
 
 
+@pytest.mark.parametrize("update", ["append", "replace"])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_scatter_named_update_preserves_masked_coordinates(capture_send, update, axis):
+    masked = np.ma.array([4, 999, 6], mask=[False, True, False])
+    plain = np.arange(3)
+    x, y = (masked, plain) if axis == "x" else (plain, masked)
+    sent = capture_send(
+        lambda v: v.scatter(x, Y=y, win="w", name="loss", update=update),
+        win_exists=True,
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace[axis] == [4, None, 6]
+    assert trace["y" if axis == "x" else "x"] == [0, 1, 2]
+
+
 def test_scatter_3d_aspectmode_forwarded_to_scene(capture_send):
     """aspectmode opt reaches layout.scene for a 3D scatter."""
     X = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
@@ -696,6 +713,22 @@ def test_heatmap_append_sends_creation_only_layout(capture_send, update):
     assert appended["payload"]["layout_create"] == normal["payload"]["layout"]
 
 
+@pytest.mark.parametrize(
+    "update", ["appendRow", "appendColumn", "prependRow", "prependColumn"]
+)
+def test_heatmap_append_only_sends_a_colormap_that_was_given(capture_send, update):
+    default = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
+    assert default["payload"]["data"][0]["colorscale"] is None
+    assert "colormap" not in default["payload"]["opts"]
+
+    explicit = capture_send(
+        lambda v: v.heatmap(
+            np.ones((2, 2)), win="w", update=update, opts=dict(colormap="Hot")
+        )
+    )
+    assert explicit["payload"]["data"][0]["colorscale"] == "Hot"
+
+
 @pytest.mark.parametrize("update", [None, "replace", "remove"])
 def test_heatmap_non_append_does_not_send_creation_layout(capture_send, update):
     sent = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
@@ -899,6 +932,29 @@ def test_histogram_size_one_x_renders(capture_send):
     assert sum(sent["payload"]["data"][0]["y"]) == 1
 
 
+@pytest.mark.parametrize("shape", [(4,), (4, 1), (1, 4)])
+def test_histogram_excludes_masked_values(capture_send, shape):
+    X = np.ma.masked_equal([1, 2, 3, 999], 999).reshape(shape)
+    sent = capture_send(lambda v: v.histogram(X))
+    trace = sent["payload"]["data"][0]
+    np.testing.assert_allclose(trace["x"], [4 / 3, 2.0, 8 / 3])
+    assert trace["y"] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("values", [[5.0], [5.0, 6.0]])
+def test_histogram_with_every_value_masked_is_empty(capture_send, values):
+    X = np.ma.array(values, mask=True)
+    sent = capture_send(lambda v: v.histogram(X))
+    assert sent["payload"]["data"][0]["y"] == [0]
+
+
+@pytest.mark.parametrize("mask", [np.ma.nomask, [False, False, False]])
+def test_histogram_masked_array_without_masked_values(capture_send, mask):
+    X = np.ma.array([1.0, 2.0, 3.0], mask=mask)
+    sent = capture_send(lambda v: v.histogram(X))
+    assert sent["payload"]["data"][0]["y"] == [1, 1, 1]
+
+
 # ------------------------------------------------------------------- boxplot ----
 
 
@@ -1046,6 +1102,42 @@ def test_surf_1d_x_raises(offline_client):
         offline_client.surf(np.array([1.0, 2.0, 3.0]))
 
 
+@pytest.mark.parametrize("method", ["surf", "contour"])
+@pytest.mark.parametrize("shape", [(0, 3), (3, 0)])
+@pytest.mark.parametrize("opts", [None, {"xmin": 0.0}])
+def test_surface_rejects_empty_matrix(offline_client, method, shape, opts):
+    """Empty 2D matrices fail with AssertionError before np.nanmin/nanmax."""
+    with pytest.raises(AssertionError, match="X must not be empty"):
+        getattr(offline_client, method)(np.zeros(shape), opts=opts)
+
+
+def test_surface_rejects_empty_matrix_under_optimize():
+    """Empty-matrix guard still rejects surf/contour under python -O."""
+    script = (
+        "import os, numpy as np, visdom\n"
+        "sent = []\n"
+        "v = visdom.Visdom(offline=True, log_to_filename=os.devnull)\n"
+        "v._send = lambda *args, **kwargs: sent.append((args, kwargs))\n"
+        "for method in ('surf', 'contour'):\n"
+        "    for opts in (None, {'xmin': 0.0}):\n"
+        "        try:\n"
+        "            getattr(v, method)(np.empty((0, 2)), opts=opts)\n"
+        "        except AssertionError as exc:\n"
+        "            if 'X must not be empty' not in str(exc):\n"
+        "                raise SystemExit(f'{method} raised unexpected message: {exc}')\n"
+        "        else:\n"
+        "            raise SystemExit(f'{method} did not raise under -O')\n"
+        "if sent:\n"
+        "    raise SystemExit(f'unexpected requests sent under -O: {len(sent)}')\n"
+    )
+    subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
 def test_surf_type_is_surface(capture_send):
     """surf produces a surface trace."""
     sent = capture_send(lambda v: v.surf(np.ones((3, 3))))
@@ -1143,6 +1235,90 @@ def test_contour_layout_is_flat(capture_send):
     """contour renders flat, without the 3D scene surf builds."""
     sent = capture_send(lambda v: v.contour(np.ones((2, 2))))
     assert "scene" not in sent["payload"]["layout"]
+
+
+@pytest.mark.parametrize("method", ["surf", "contour"])
+def test_surface_masked_values_are_sent_as_gaps(capture_send, method):
+    """Regression: np.asarray() used to drop a masked array's mask, so the
+    hidden values were drawn as if they were real data."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: getattr(v, method)(X))
+    assert sent["payload"]["data"][0]["z"] == [[1.0, None], [3.0, 4.0]]
+
+
+class UnitArray(np.ndarray):
+    """Acts like an Astropy array, which refuses to drop its unit silently."""
+
+    def __float__(self):
+        raise TypeError("cannot drop the unit")
+
+    def tolist(self):
+        raise NotImplementedError("cannot drop the unit")
+
+
+@pytest.mark.parametrize("method", ["surf", "contour"])
+def test_surface_accepts_other_array_subclasses(capture_send, method):
+    """Only a mask is kept; any other subclass is sent as a plain array."""
+    X = np.array([[1.0, 2.0], [3.0, 4.0]]).view(UnitArray)
+    sent = capture_send(lambda v: getattr(v, method)(X, opts={"xmin": 0.0}))
+    trace = sent["payload"]["data"][0]
+    assert trace["z"] == [[1.0, 2.0], [3.0, 4.0]]
+    assert trace["cmax" if method == "surf" else "zmax"] == 4.0
+
+
+def test_surf_masked_values_ignored_in_range(capture_send):
+    """Masked values do not leak into the default color range."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 4.0
+
+
+def test_contour_masked_values_ignored_in_missing_bound(capture_send):
+    """A bound filled in from the data skips masked values too."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: v.contour(X, opts={"xmin": 0.0}))
+    assert sent["payload"]["data"][0]["zmin"] == 0.0
+    assert sent["payload"]["data"][0]["zmax"] == 4.0
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_fully_masked_input_is_all_gaps(capture_send, method, opts):
+    """Input with every value masked is sent as gaps, without a warning."""
+    X = np.ma.masked_all((2, 2))
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    assert sent["payload"]["data"][0]["z"] == [[None, None], [None, None]]
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_masked_input_with_only_nan_visible(capture_send, method, opts):
+    """A masked array whose visible values are all NaN is sent without a warning."""
+    X = np.ma.array([[np.nan, 999.0]], mask=[[False, True]])
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    nan_cell, masked_cell = sent["payload"]["data"][0]["z"][0]
+    assert np.isnan(nan_cell)
+    assert masked_cell is None
+
+
+@pytest.mark.parametrize(
+    "X, z",
+    [
+        (np.array([[1, 2], [3, 4]], dtype=object), [[1, 2], [3, 4]]),
+        (
+            np.ma.array([[1, 999], [3, 4]], mask=[[0, 1], [0, 0]], dtype=object),
+            [[1, None], [3, 4]],
+        ),
+    ],
+    ids=["plain", "masked"],
+)
+def test_surf_object_array_renders(capture_send, X, z):
+    """Numbers stored with dtype=object still get a color range."""
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["z"] == z
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 4.0
 
 
 # ---------------------------------------------------------------------- mesh ----
@@ -1560,6 +1736,74 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
     assert first["x"] == [0.0, 1.0, 2.0]
     assert first["y"] == [0.0, 1.0, 2.0]
     assert second["y"] == [0.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_keeps_independent_gaps_for_masked_values(capture_send, shape):
+    X = np.arange(3).reshape(shape)
+    Y1 = np.ma.array([1, 999, 3], mask=[False, True, False]).reshape(shape)
+    Y2 = np.ma.array([888, 5, 6], mask=[True, False, False]).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y1, Y2=Y2))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == [0.0, 1.0, 2.0]
+    assert first["y"] == [1.0, None, 3.0]
+    assert second["y"] == [None, 5.0, 6.0]
+
+
+def test_dual_axis_lines_skips_conversion_of_masked_sample(capture_send):
+    Y1 = np.ma.array(["1", "missing", "3"], mask=[False, True, False])
+
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(X=np.arange(3), Y1=Y1, Y2=[4, 5, 6])
+    )
+
+    assert sent["payload"]["data"][0]["y"] == [1.0, None, 3.0]
+
+
+def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):
+    sent = capture_send(
+        lambda v: v.confusion_matrix(y_true=[3, 7, 9], y_pred=[3, 9, 9])
+    )
+    layout = sent["payload"]["layout"]
+    assert sent["payload"]["data"][0]["x"] == ["3", "7", "9"]
+    assert layout["xaxis"]["type"] == "category"
+    assert layout["yaxis"]["type"] == "category"
+
+
+def test_confusion_matrix_keeps_an_explicit_axis_type(capture_send):
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=[[1, 0], [0, 1]], opts={"xtype": "linear"})
+    )
+    assert sent["payload"]["layout"]["xaxis"]["type"] == "linear"
+    assert sent["payload"]["layout"]["yaxis"]["type"] == "category"
+
+
+def test_confusion_matrix_keeps_an_axis_type_given_beside_layoutopts(capture_send):
+    axis = {"tickangle": 45}
+    opts = {
+        "xtype": "linear",
+        "ytype": "linear",
+        "layoutopts": {"plotly": {"xaxis": dict(axis), "yaxis": dict(axis)}},
+    }
+    sent = capture_send(lambda v: v.confusion_matrix(cm=[[1, 0], [0, 1]], opts=opts))
+    for name in ("xaxis", "yaxis"):
+        assert sent["payload"]["layout"][name]["type"] == "linear"
+        assert sent["payload"]["layout"][name]["tickangle"] == 45
+
+
+def test_confusion_matrix_leaves_the_type_of_a_ranged_x_axis_to_plotly(capture_send):
+    # on a category axis the range 3..9 would be positions, past the three cells
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            y_true=[3, 7, 9], y_pred=[3, 9, 9], opts={"xtickmin": 3, "xtickmax": 9}
+        )
+    )
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["range"] == [3, 9]
+    assert "type" not in layout["xaxis"]
+    assert layout["yaxis"]["type"] == "category"
 
 
 @pytest.mark.parametrize(
