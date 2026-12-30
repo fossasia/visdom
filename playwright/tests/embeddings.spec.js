@@ -321,72 +321,74 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
   );
 
   const env = `embedding-keyboard-${Date.now()}`;
-  const response = await request.post('/events', {
-    data: {
-      eid: env,
-      win: 'embedding-keyboard',
-      opts: { title: 'Embedding keyboard controls' },
-      data: [
-        {
-          type: 'embeddings',
-          content: {
-            data: [
-              {
-                position: [0, 0],
-                group: 0,
-                name: 'Entity 0',
-                label: 0,
-                idx: 0,
-              },
-            ],
-          },
-        },
-      ],
-    },
-  });
-  expect(response.ok()).toBe(true);
-
-  const drilldownOne = await request.post('/update', {
-    data: {
-      eid: env,
-      win: 'embedding-keyboard',
-      data: {
-        update_type: 'RegionSelected',
-        points: [
-          {
-            position: [0.25, 0.25],
-            group: 0,
-            name: 'Entity 0',
-            label: 0,
-            idx: 0,
-          },
-        ],
-      },
-    },
-  });
-  expect(drilldownOne.ok()).toBe(true);
-
-  const drilldownTwo = await request.post('/update', {
-    data: {
-      eid: env,
-      win: 'embedding-keyboard',
-      data: {
-        update_type: 'RegionSelected',
-        points: [
-          {
-            position: [0.5, 0.5],
-            group: 0,
-            name: 'Entity 0',
-            label: 0,
-            idx: 0,
-          },
-        ],
-      },
-    },
-  });
-  expect(drilldownTwo.ok()).toBe(true);
-
+  let envCreated = false;
   try {
+    const response = await request.post('/events', {
+      data: {
+        eid: env,
+        win: 'embedding-keyboard',
+        opts: { title: 'Embedding keyboard controls' },
+        data: [
+          {
+            type: 'embeddings',
+            content: {
+              data: [
+                {
+                  position: [0, 0],
+                  group: 0,
+                  name: 'Entity 0',
+                  label: 0,
+                  idx: 0,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    envCreated = response.ok();
+    expect(response.ok()).toBe(true);
+
+    const drilldownOne = await request.post('/update', {
+      data: {
+        eid: env,
+        win: 'embedding-keyboard',
+        data: {
+          update_type: 'RegionSelected',
+          points: [
+            {
+              position: [0.25, 0.25],
+              group: 0,
+              name: 'Entity 0',
+              label: 0,
+              idx: 0,
+            },
+          ],
+        },
+      },
+    });
+    expect(drilldownOne.ok()).toBe(true);
+
+    const drilldownTwo = await request.post('/update', {
+      data: {
+        eid: env,
+        win: 'embedding-keyboard',
+        data: {
+          update_type: 'RegionSelected',
+          points: [
+            {
+              position: [0.5, 0.5],
+              group: 0,
+              name: 'Entity 0',
+              label: 0,
+              idx: 0,
+            },
+          ],
+        },
+      },
+    });
+    expect(drilldownTwo.ok()).toBe(true);
+
     let popCount = 0;
     const recordCommand = (raw) => {
       try {
@@ -472,6 +474,9 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
       expect(await dispatchKey(selectionButton, { key: ' ', ...mod })).toBe(
         false
       );
+      expect(await dispatchKey(selectionButton, { key: 'Enter', ...mod })).toBe(
+        false
+      );
       await expect(selectionHint).toBeHidden();
       expect(await dispatchKey(backButton, { key: ' ', ...mod })).toBe(false);
       expect(await dispatchKey(backButton, { key: 'Enter', ...mod })).toBe(
@@ -518,6 +523,8 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await expect.poll(() => popCount).toBe(2);
     await expect(backButton).toBeHidden();
   } finally {
-    await request.post('/delete_env', { data: { eid: env } });
+    if (envCreated) {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
   }
 });
