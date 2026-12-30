@@ -56,6 +56,7 @@ const RangeFilter = ({ spec, entry, onChange }) => {
 
   const commit = (next) => {
     const toOriginalValue = (value, index) => {
+      if (scale <= 1) return value;
       const current = toSliderValue(bounds[index]);
       const tolerance = Number.EPSILON * Math.max(1, Math.abs(current)) * 4;
       if (Math.abs(value - current) <= tolerance) return bounds[index];

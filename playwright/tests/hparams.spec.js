@@ -86,6 +86,7 @@ test.describe('HParams Pane', () => {
     const wideEnvs = wideValues.map((_, index) => `${wideEid}-run${index}`);
     additionalEnvs = [wideEid, ...wideEnvs];
     const wideIntegerValues = [-1e308, 0, 1e308, 2e307, -2e307];
+    const ordinaryLargeValues = [1e16, 1e16 + 2, 1e16 + 4, 1e16 + 6, 1e16 + 8];
     for (const [index, env] of wideEnvs.entries()) {
       const response = await request.post('/experiments/log', {
         data: {
@@ -93,6 +94,7 @@ test.describe('HParams Pane', () => {
           params: {
             wide_range: wideValues[index],
             wide_integer_range: wideIntegerValues[index],
+            ordinary_large_range: ordinaryLargeValues[index],
           },
         },
       });
@@ -149,5 +151,22 @@ test.describe('HParams Pane', () => {
         ).toHaveText(String(min));
       }
     }
+
+    const ordinaryFilter = page
+      .locator('.hparams-filter-row')
+      .filter({ hasText: 'ordinary_large_range' });
+    const ordinaryHandles = ordinaryFilter.locator('.rc-slider-handle');
+    await expect(ordinaryHandles.first()).toHaveAttribute(
+      'aria-valuenow',
+      '10000000000000000'
+    );
+    await ordinaryHandles.first().focus();
+    await page.keyboard.press('End');
+    await expect(ordinaryHandles.first()).toHaveAttribute(
+      'aria-valuenow',
+      '10000000000000008'
+    );
+    await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
   });
 });
