@@ -499,7 +499,7 @@ var PlotPane = (props) => {
       for (const [oldMenu, menu] of matchItems(
         menusOf(previousContent),
         menusOf(content),
-        (menu) => menuLabels(menu)[0]
+        (menu) => (menu.steps ? 'slider ' : 'menu ') + menuLabels(menu)[0]
       )) {
         const active = findActive(oldMenu, menu);
         if (active !== undefined) keepPicked(oldMenu, menu, 'active', active);

@@ -945,6 +945,35 @@ test.describe('the view a user picked', () => {
     expect(await shown(graph)).toEqual(only(1));
   });
 
+  test('stays on a slider when a menu with the same labels is added', async ({
+    page,
+    request,
+  }) => {
+    const traces = [{ type: 'scatter', x: [0, 1], y: [0, 1] }];
+    const entries = ['low', 'high'].map((label) => ({ label, method: 'skip' }));
+    const layout = { sliders: [{ steps: entries }] };
+    const send = () => post(request, traces, layout);
+    const graph = page.locator(plotSelector);
+
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    const rail = graph.locator('.slider-rail-touch-rect');
+    const { width, height } = await rail.boundingBox();
+    await rail.click({ position: { x: width - 5, y: height / 2 } });
+    await expect
+      .poll(() => graph.evaluate((el) => el.layout.sliders[0].active))
+      .toBe(1);
+
+    layout.updatemenus = [{ buttons: entries }];
+    await redraw(graph, send);
+    const active = await graph.evaluate(({ _fullLayout: layout }) => ({
+      slider: layout.sliders[0].active,
+      menu: layout.updatemenus[0].active,
+    }));
+    expect(active).toEqual({ slider: 1, menu: 0 });
+  });
+
   test('stays when a line is hidden or shown in the legend', async ({
     page,
     request,
