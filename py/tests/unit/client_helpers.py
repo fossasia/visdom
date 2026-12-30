@@ -437,6 +437,19 @@ def test_opts2layout_tight_layout_keeps_an_explicit_automargin():
     assert yaxis == {"type": "log"}
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_opts2layout_tight_layout_sizes_secondary_axes(partial):
+    plotly = {
+        "xaxis2": {"overlaying": "x", "automargin": False},
+        "yaxis2": {"overlaying": "y"},
+    }
+    opts = {"tight_layout": True, "layoutopts": {"plotly": plotly}}
+    layout = _opts2layout(opts, partial=partial)
+    assert layout["xaxis2"]["automargin"] is False
+    assert layout["yaxis2"] == {"overlaying": "y", "automargin": True}
+    assert plotly["yaxis2"] == {"overlaying": "y"}
+
+
 def test_opts2layout_tight_layout_adds_no_flat_axes_in_3d():
     """A 3d plot has no cartesian axes to size."""
     layout = _opts2layout({"tight_layout": True}, is3d=True)

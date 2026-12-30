@@ -586,6 +586,11 @@ def _axisformat3d(xyz, opts):
         }
 
 
+def _secondary_axes(layout):
+    """Names of the extra x and y axes in ``layout``, such as ``yaxis2``."""
+    return [name for name in layout if re.fullmatch(r"[xy]axis\d+", str(name))]
+
+
 def _opts2layout(opts, is3d=False, *, partial=False):
     tight = opts.get("tight_layout", False)
     layout = {
@@ -640,7 +645,7 @@ def _opts2layout(opts, is3d=False, *, partial=False):
     if not partial:
         layout = _scrub_dict(layout)
         if tight and not is3d:
-            for axis in ("xaxis", "yaxis"):
+            for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
                 axis_options = layout.setdefault(axis, {})
                 if isinstance(axis_options, dict):
                     axis_options.setdefault("automargin", True)
@@ -648,7 +653,7 @@ def _opts2layout(opts, is3d=False, *, partial=False):
 
     layout = _scrub_layout_update(layout)
     if not is3d and opts.get("tight_layout") is not None:
-        for axis in ("xaxis", "yaxis"):
+        for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
             axis_options = layout.get(axis)
             if axis_options is None:
                 layout[axis] = {"automargin": bool(tight)}
