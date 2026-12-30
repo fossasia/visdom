@@ -77,6 +77,19 @@ DEFAULT_GOAL = GOAL_MIN
 MAX_ALERTS_PER_ENV = 20
 MAX_MESSAGE_LENGTH = 200
 
+# The fields that are the fold's running state rather than the rule its
+# author wrote. They are stored with the rule so that a restart finds the
+# streak it left off at, and they are what :meth:`Alert.rearmed` -- and so
+# every replacement of a rule -- starts over from.
+STATE_FIELDS = (
+    "streak",
+    "fire_count",
+    "last_fired_at",
+    "last_fired_step",
+    "best",
+    "since_best",
+)
+
 # ``==`` on two floats is exact, which is the right answer for the integral
 # and interned values a threshold is actually written against (``== 0``) and
 # the wrong one for everything else. Documented rather than fudged with a
@@ -518,6 +531,28 @@ class Alert:
         """
         return (self.key, self.condition)
 
+    def rearmed(self) -> "Alert":
+        """A copy of this rule with the fold's running state back at its start.
+
+        What a replacement is built from. Re-stating a rule is how its author
+        changes it, and the rule they get back has to be judged by the
+        observations it sees rather than by the ones the rule it replaced saw:
+        a streak only fires as it is completed, so a replacement that
+        inherited a streak which had already fired would stay silent for the
+        whole run that follows. The rule handed in may even be one the caller
+        read off the record, state and all.
+
+        Loading a rule from storage and forking an environment keep the state
+        they find, and go through :meth:`from_dict` rather than through here.
+        """
+        return Alert.from_dict(
+            {
+                name: value
+                for name, value in self.to_dict().items()
+                if name not in STATE_FIELDS
+            }
+        )
+
     def to_dict(self) -> dict:
         return {
             "key": self.key,
@@ -703,8 +738,7 @@ def evaluate(experiment, observations, step: Optional[int] = None) -> list:
 
     ``experiment`` is anything with an ``alerts`` list, which is the rules it
     holds. It is read as an attribute, so an object without one is an error
-    rather than a quiet "no rules": a :class:`~visdom.experiments.models.Experiment`
-    carries no ``alerts`` until a caller attaches them.
+    rather than a quiet "no rules".
 
     ``observations`` is what was just logged, either as a mapping or as
     ``(key, value)`` pairs, the same two shapes ``log_metrics`` takes. It is
@@ -788,7 +822,13 @@ def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
     if alert.condition == CONDITION_NAN:
         # ``None`` is what a NaN or an infinity looks like after the JSON on
         # the wire has been through it, and "is None" is not what happened.
-        arrived = "not a finite number" if event.value is None else str(event.value)
+        # So is an integer too wide for a float, whose digits would fill the text.
+        overflowed = isinstance(event.value, int) and _is_diverged(event.value)
+        arrived = (
+            "not a finite number"
+            if event.value is None or overflowed
+            else str(event.value)
+        )
         return "{0}{1} is {2}{3}".format(where, alert.key, arrived, at)
 
     if alert.condition == CONDITION_STALLED:
