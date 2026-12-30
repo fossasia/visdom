@@ -233,7 +233,8 @@ const matchItems = (oldItems, newItems, keyOf) => {
   const byKey = new Map();
   for (const item of oldItems || []) {
     const key = keyOf(item);
-    byKey.set(key, [...(byKey.get(key) || []), item]);
+    if (byKey.has(key)) byKey.get(key).push(item);
+    else byKey.set(key, [item]);
   }
   return (newItems || [])
     .map((item) => [byKey.get(keyOf(item))?.shift(), item])
@@ -243,6 +244,19 @@ const matchItems = (oldItems, newItems, keyOf) => {
 // The entries of a dropdown, a row of buttons or a slider
 const menuLabels = (menu) =>
   (menu.buttons || menu.steps || []).map((entry, i) => entry.label ?? i);
+
+// Where the active entry of the old menu is in the new one. Labels can repeat,
+// and -1 is a button that was switched off.
+const findActive = (oldMenu, menu) => {
+  const { active } = oldMenu;
+  if (active === -1) return active;
+  const oldLabels = menuLabels(oldMenu);
+  const isSame = (label) => label === oldLabels[active];
+  const nth = oldLabels.slice(0, active).filter(isSame).length;
+  return [...menuLabels(menu).entries()].filter(([, label]) => isSame(label))[
+    nth
+  ]?.[0];
+};
 
 const menusOf = (content) => [
   ...(content?.layout?.updatemenus || []),
@@ -487,9 +501,8 @@ var PlotPane = (props) => {
         menusOf(content),
         (menu) => menuLabels(menu)[0]
       )) {
-        const label = menuLabels(oldMenu)[oldMenu.active];
-        const active = menuLabels(menu).indexOf(label);
-        if (active >= 0) keepPicked(oldMenu, menu, 'active', active);
+        const active = findActive(oldMenu, menu);
+        if (active !== undefined) keepPicked(oldMenu, menu, 'active', active);
       }
 
       // Copy user modified zooms only when the axis type has not changed

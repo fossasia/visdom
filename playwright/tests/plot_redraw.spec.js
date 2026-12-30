@@ -899,6 +899,52 @@ test.describe('the view a user picked', () => {
     await expect(header).toContainText(['linear', 'layer 2']);
   });
 
+  test('stays on buttons with the same label and on a button that is off', async ({
+    page,
+    request,
+  }) => {
+    const only = (layer) => [0, 1].map((k) => k === layer);
+    const traces = [0, 1].map((k) => ({
+      type: 'scatter',
+      x: [0, 1],
+      y: [k, k + 1],
+      visible: k === 0,
+    }));
+    const layers = [0, 1].map((k) => ({
+      label: 'layer',
+      method: 'update',
+      args: [{ visible: only(k) }],
+    }));
+    const faint = {
+      label: 'faint',
+      method: 'restyle',
+      args: ['opacity', 0.3],
+      args2: ['opacity', 1],
+    };
+    const updatemenus = [
+      { type: 'buttons', buttons: layers },
+      { type: 'buttons', buttons: [faint], y: 0.4 },
+    ];
+    const send = () => post(request, traces, { updatemenus });
+    const graph = page.locator(plotSelector);
+    const active = () =>
+      graph.evaluate((el) => el._fullLayout.updatemenus.map((m) => m.active));
+
+    await send();
+    await page.goto('/env/' + eid);
+    await waitForPlotRender(page);
+    expect(await active()).toEqual([0, 0]);
+
+    const button = graph.locator('.updatemenu-button');
+    await button.nth(1).click();
+    await expect.poll(active).toEqual([1, 0]);
+    await button.nth(2).click();
+    await expect.poll(active).toEqual([1, -1]);
+    await redraw(graph, send);
+    expect(await active()).toEqual([1, -1]);
+    expect(await shown(graph)).toEqual(only(1));
+  });
+
   test('stays when a line is hidden or shown in the legend', async ({
     page,
     request,
