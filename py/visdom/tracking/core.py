@@ -71,28 +71,33 @@ def _slugify(name: str) -> str:
     return safe or "run"
 
 
-def _json_safe(value: Any, _depth: int = 0, _max_depth: int = 20) -> Any:
+def _json_safe(
+    value: Any, _depth: int = 0, _max_depth: int = 20, non_finite_as_null: bool = False
+) -> Any:
     """Convert values to JSON-safe copies, including NumPy values.
 
     Mutable inputs are copied so later changes do not alter logged events.
-    Non-finite floats become strings, and ``_max_depth`` limits recursion.
+    Non-finite floats become strings, or ``None`` with ``non_finite_as_null``,
+    and ``_max_depth`` limits recursion.
     """
     if _depth > _max_depth:
         return "<max nesting depth exceeded>"
 
     if isinstance(value, (np.floating, np.integer, np.bool_)):
         try:
-            return _json_safe(value.item(), _depth, _max_depth)
+            return _json_safe(value.item(), _depth, _max_depth, non_finite_as_null)
         except Exception:
             pass  # fall through to the str() fallback below
 
     if isinstance(value, np.ndarray):
         try:
-            return _json_safe(value.tolist(), _depth, _max_depth)
+            return _json_safe(value.tolist(), _depth, _max_depth, non_finite_as_null)
         except Exception:
             pass  # fall through to the str() fallback below
 
     if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        if non_finite_as_null:
+            return None
         if math.isnan(value):
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
@@ -100,9 +105,14 @@ def _json_safe(value: Any, _depth: int = 0, _max_depth: int = 20) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, dict):
-        return {str(k): _json_safe(v, _depth + 1, _max_depth) for k, v in value.items()}
+        return {
+            str(k): _json_safe(v, _depth + 1, _max_depth, non_finite_as_null)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_json_safe(v, _depth + 1, _max_depth) for v in value]
+        return [
+            _json_safe(v, _depth + 1, _max_depth, non_finite_as_null) for v in value
+        ]
     try:
         return str(value)
     except Exception as e:
@@ -298,7 +308,17 @@ class RunTracker:
             "delta_from_prev": round(now_mono - self._last_event_monotonic, 6),
         }
         if data:
-            event["data"] = _json_safe(data)
+            # Captured calls keep NaN and Inf as null, the way the client sends
+            # them, so a restored plot has the same gaps as the live one.
+            is_plot = event_type == "plot_update"
+            event["data"] = {
+                str(key): _json_safe(
+                    value,
+                    _depth=1,
+                    non_finite_as_null=is_plot and key in self._HEAVY_PAYLOAD_KEYS,
+                )
+                for key, value in data.items()
+            }
         return event, now_mono
 
     def _commit_event(self, event: dict, now_mono: float) -> None:
@@ -445,7 +465,8 @@ class RunTracker:
     ) -> None:
         """Mark the run finished or failed and save it.
 
-        Wait up to ``timeout`` seconds for active plot calls to finish.
+        Wait up to ``timeout`` seconds for active plot calls to finish,
+        or until another finalizer marks the run terminal.
         Pass ``None`` to wait indefinitely or ``0`` to skip the wait.
         """
         if status not in (STATUS_FINISHED, STATUS_FAILED):
@@ -457,14 +478,16 @@ class RunTracker:
         with self._active_calls_cv:
             self._reject_if_terminal("finish")
             self._wait_for_active_calls_locked(timeout)
+            # Waiting releases the lock; another finalizer may have finished.
+            self._reject_if_terminal("finish")
             self._finish_locked(status, reason)
 
     def _wait_for_active_calls_locked(self, timeout: Optional[float]) -> None:
-        """Wait for active calls to finish. The condition lock must be held."""
+        """Wait for active calls or terminal state with the condition lock held."""
         if timeout is not None and timeout <= 0:
             return
         deadline = None if timeout is None else time.monotonic() + timeout
-        while self._active_calls > 0:
+        while self._active_calls > 0 and self.status not in _TERMINAL_STATUSES:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 break
@@ -489,6 +512,8 @@ class RunTracker:
         self.stop_reason = reason
         self.end_time = end_time
         self._end_monotonic = end_monotonic
+        # The terminal metadata is durable; wake competing finalizers now.
+        self._active_calls_cv.notify_all()
         self._commit_event(event, now_mono)
         try:
             self._append_event_line(event)
@@ -530,6 +555,8 @@ class RunTracker:
             if self.status in _TERMINAL_STATUSES:
                 return False
             self._wait_for_active_calls_locked(DEFAULT_FINISH_WAIT_TIMEOUT)
+            if self.status in _TERMINAL_STATUSES:
+                return False
             if exc_type is None:
                 self._finish_locked(STATUS_FINISHED, None)
             else:
