@@ -389,19 +389,23 @@ class RestoreRunHandler(BaseHandler):
             # after a delete completes so subsequent calls cannot resurrect it.
             with watch_env_deletes(self, eid) as delete_watch, hold_envs(self, [eid]):
                 target = self.state.get(eid)
+                # /win_data can replace all panes without replacing the env.
+                panes = None
 
                 def check_target():
                     if delete_watch.deleted:
                         raise _RunTargetChangedError(
                             "target environment was deleted during replay"
                         )
-                    if self.state.get(eid) is not target:
+                    if self.state.get(eid) is not target or (
+                        panes is not None and target["jsons"] is not panes
+                    ):
                         raise _RunTargetChangedError(
                             "target environment was replaced during replay"
                         )
 
                 def dispatch(msg, endpoint):
-                    nonlocal target
+                    nonlocal target, panes
                     try:
                         return self._dispatch_call(capture, msg, endpoint, eid)
                     finally:
@@ -409,8 +413,13 @@ class RestoreRunHandler(BaseHandler):
                         # Only that dispatch may establish a previously absent target.
                         if target is None:
                             target = self.state.get(eid)
+                            if target is not None:
+                                panes = target["jsons"]
 
                 await ensure_env_loaded(self, eid)
+                check_target()
+                if target is not None:
+                    panes = target["jsons"]
                 capture = _CaptureHandler(self)
                 summary = await _replay_calls_paced(
                     calls,
