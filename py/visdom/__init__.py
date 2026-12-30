@@ -5718,7 +5718,8 @@ class Visdom(object):
             X = X.compressed()
 
         opts = {} if opts is None else dict(opts)
-        opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))
+        if opts.get("numbins") is None:
+            opts["numbins"] = max(1, min(30, len(X)))
         _title2str(opts)
         _assert_opts(opts)
 
