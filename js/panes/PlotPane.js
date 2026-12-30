@@ -183,7 +183,7 @@ const mergeAxisZoom = (
 const sanitizeFilename = (name) =>
   String(name || '')
     .trim()
-    .replace(/[/\\:*?"<>|]+/g, '_')
+    .replace(/[/\\:*?"<>|%#{}]+/g, '_')
     .replace(/^\.+$/, '');
 
 function disposePlot(plotElement) {

@@ -300,4 +300,43 @@ test.describe('Test Export All Plots', () => {
     const downloads = await page.evaluate(() => window.__exportedDownloads);
     expect(downloads).toHaveLength(1);
   });
+
+  test('sanitizes LaTeX-special characters (%, #, {, }) in exported filenames', async ({
+    page,
+  }) => {
+    const env = `export_sanitize_${Math.floor(Math.random() * 1e6)}`;
+    await runDemo(page, 'plot_line_basic', {
+      env,
+      args: ['Accuracy (%) #1 {v1}'],
+    });
+    await expect(page.locator('.layout .window-plot')).toHaveCount(1);
+
+    await page.evaluate(() => {
+      window.__exportedDownloads = [];
+      const origCreate = document.createElement.bind(document);
+      document.createElement = (tag, ...rest) => {
+        const el = origCreate(tag, ...rest);
+        if (tag.toLowerCase() === 'a') {
+          const origClick = el.click.bind(el);
+          el.click = () => {
+            if (el.download) {
+              window.__exportedDownloads.push(el.download);
+            }
+            return origClick();
+          };
+        }
+        return el;
+      };
+    });
+
+    await page.locator(EXPORT_ALL_PLOTS_BUTTON).click();
+    await page.getByRole('link', { name: 'Export all as SVG' }).click();
+
+    const toast = page.locator('.visdom-toast');
+    await expect(toast).toBeVisible();
+    await expect(toast).toContainText('Triggered SVG export for 1 plot.');
+
+    const downloads = await page.evaluate(() => window.__exportedDownloads);
+    expect(downloads).toEqual(['Accuracy (_) _1 _v1_.svg']);
+  });
 });
