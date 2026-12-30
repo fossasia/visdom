@@ -287,7 +287,8 @@ class ServerState:
         self._server_loop = loop
         # Also set for workspace manager if it exists
         if hasattr(self, "workspace_env_manager") and self.workspace_env_manager:
-            for workspace_state in self.workspace_env_manager._workspaces.values():
+            # Use spaces() to get a locked snapshot of workspace states
+            for workspace_state in self.workspace_env_manager.spaces().values():
                 workspace_state._server_loop = loop
 
     # ----- environment persistence ----- #
@@ -314,23 +315,24 @@ class ServerState:
         if 0 < self.save_threshold <= count:
             # Dispatch flush to server IOLoop if called from worker thread
             # This ensures callbacks run on the correct loop
-            try:
-                loop = tornado.ioloop.IOLoop.current(instance=False)
-            except RuntimeError:
-                loop = None
+            server_loop = getattr(self, "_server_loop", None)
 
-            if loop is not None and loop.asyncio_loop.is_running():
-                # Already on the server loop, flush directly
+            if server_loop is None:
+                # No server loop set yet, flush directly (startup or test)
                 self.flush_envs([eid])
             else:
-                # On a worker thread, dispatch to server loop
-                # Use the IOLoop stored during initialization
-                server_loop = getattr(self, "_server_loop", None)
-                if server_loop is not None:
-                    server_loop.add_callback(self.flush_envs, [eid])
-                else:
-                    # Fallback: flush directly if no server loop reference
+                # Check if we're already on the server loop
+                try:
+                    current_loop = tornado.ioloop.IOLoop.current(instance=False)
+                except RuntimeError:
+                    current_loop = None
+
+                if current_loop is server_loop:
+                    # Already on server loop, flush directly
                     self.flush_envs([eid])
+                else:
+                    # On a different loop (worker thread), dispatch to server loop
+                    server_loop.add_callback(self.flush_envs, [eid])
 
     def flush_envs(self, eids):
         """Persist the named environments off the loop; return the write future.
@@ -366,8 +368,12 @@ class ServerState:
 
                 try:
                     snapshot = None if env is None else snapshot_env(env)
-                except Exception:
-                    # Snapshot failed, skip this env but let others proceed
+                except Exception as e:
+                    # Snapshot failed, log and skip this env but let others proceed
+                    # Keep dirty mark so it's retried in next flush
+                    logging.warning(
+                        "Failed to snapshot environment %s for autosave: %s", eid, e
+                    )
                     continue
 
                 if snapshot is None:

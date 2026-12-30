@@ -238,6 +238,13 @@ async def _serve(
         save_threshold=save_threshold,
         env_idle_seconds=env_idle_seconds,
     )
+
+    # Set the server loop for threshold-triggered flushes from worker threads
+    # Must be done after IOLoop is running (we're inside asyncio.run)
+    import tornado.ioloop
+
+    app.server_state.set_server_loop(tornado.ioloop.IOLoop.current())
+
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
 
