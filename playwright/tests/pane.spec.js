@@ -378,9 +378,7 @@ test.describe('Test Plot Rendering Errors', () => {
     await page.goto('/');
   });
 
-  test('line plot renders without uncaught page errors', async ({
-    page,
-  }) => {
+  test('line plot renders without uncaught page errors', async ({ page }) => {
     const pageErrors = [];
     page.on('pageerror', (err) => pageErrors.push(err));
 
@@ -393,9 +391,7 @@ test.describe('Test Plot Rendering Errors', () => {
     await expect(page.locator(windowSelector)).toHaveCount(1);
     await expect(page.locator('.js-plotly-plot')).toBeVisible();
 
-    expect(pageErrors, pageErrors.map((e) => e.message).join('\n')).toEqual(
-      []
-    );
+    expect(pageErrors, pageErrors.map((e) => e.message).join('\n')).toEqual([]);
   });
 
   test('rapid successive updates to the same plot do not throw', async ({
@@ -425,8 +421,60 @@ test.describe('Test Plot Rendering Errors', () => {
     await expect(page.locator(windowSelector).first()).toBeVisible();
     await expect(page.locator('.js-plotly-plot').first()).toBeVisible();
 
-    expect(pageErrors, pageErrors.map((e) => e.message).join('\n')).toEqual(
-      []
-    );
+    expect(pageErrors, pageErrors.map((e) => e.message).join('\n')).toEqual([]);
+  });
+});
+
+test.describe('Test Pane Double-Click Reset', () => {
+  test('double-clicking resize handle resets rendered size and keeps position', async ({
+    page,
+    request,
+  }) => {
+    const env = `pane_dblclick_${Date.now()}`;
+    const created = await request.post('/events', {
+      data: {
+        eid: env,
+        win: 'reset-me',
+        opts: { title: 'Reset Me' },
+        data: [{ type: 'text', content: 'Resize and double-click handle' }],
+      },
+    });
+    expect(created.ok()).toBe(true);
+
+    try {
+      await page.goto(`/env/${env}`);
+      const pane = firstPane(page);
+      await expect(pane).toBeVisible();
+
+      const initialBox = await pane.boundingBox();
+      expect(initialBox).not.toBeNull();
+
+      await resizePane(page, pane, 120, 100);
+      await expect
+        .poll(async () => {
+          const box = await pane.boundingBox();
+          return box && box.width > initialBox.width + 40;
+        })
+        .toBe(true);
+      await expect
+        .poll(async () => {
+          const box = await pane.boundingBox();
+          return box && box.height > initialBox.height + 40;
+        })
+        .toBe(true);
+
+      await pane.locator('.react-resizable-handle').first().dblclick();
+
+      await expectPaneSize(
+        pane,
+        { width: initialBox.width, height: initialBox.height },
+        2
+      );
+      const resetBox = await pane.boundingBox();
+      expect(Math.abs(resetBox.x - initialBox.x)).toBeLessThanOrEqual(2);
+      expect(Math.abs(resetBox.y - initialBox.y)).toBeLessThanOrEqual(2);
+    } finally {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
   });
 });
