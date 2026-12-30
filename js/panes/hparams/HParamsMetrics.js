@@ -14,7 +14,6 @@ import {
   HParamsMessage,
   plotAxisStyle,
   plotBaseLayout,
-  plotRevision,
   renderPlot,
   runColor,
   selectMetricSeries,
@@ -144,7 +143,9 @@ var HParamsMetrics = (props) => {
         : { groups: [], included: 0, excluded: 0, missing: [] },
     [experiments, records, activeGroup, activeMetric]
   );
-  const hasData = activeGroup ? groups.length > 0 : plotted.length > 0;
+  const hasData = activeGroup
+    ? groups.some((group) => group.count.some((count) => count > 0))
+    : plotted.length > 0;
 
   const xLabel = useMemo(() => {
     if (activeGroup || plotted.length === 0) return 'step';
@@ -182,11 +183,8 @@ var HParamsMetrics = (props) => {
             ' %{y}<extra></extra>',
         }));
 
-    const visibleSeries = activeGroup ? groups : plotted;
-    const points = visibleSeries.reduce(
-      (total, series) => total + series.x.length,
-      0
-    );
+    // Plotly.react detects new immutable arrays without a fixed datarevision.
+    // Filtering or refreshing can change values while keeping the same shape.
     const layout = {
       ...plotBaseLayout(),
       margin: { l: 56, r: 16, t: 12, b: 44 },
@@ -201,12 +199,6 @@ var HParamsMetrics = (props) => {
       showlegend: true,
       legend: { font: { size: 10 } },
       hovermode: 'closest',
-      datarevision: plotRevision(
-        activeMetric,
-        activeGroup,
-        visibleSeries.map((series) => series.key || series.env_id).join('|'),
-        points
-      ),
     };
 
     renderPlot(el, data, layout, 'hparams_metrics.png');
@@ -301,7 +293,9 @@ var HParamsMetrics = (props) => {
       ) : !hasData && activeMetric ? (
         <div className="hparams-plot-overlay">
           {activeGroup
-            ? 'No selected runs have this parameter and logged steps.'
+            ? groups.length > 0
+              ? 'No finite metric values at the logged steps.'
+              : 'No selected runs have this parameter and logged steps.'
             : 'No run logged ' + activeMetric + ' yet.'}
         </div>
       ) : null}

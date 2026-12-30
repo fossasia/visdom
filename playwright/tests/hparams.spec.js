@@ -334,3 +334,139 @@ for (const edge of GROUPING_EDGE_CASES) {
     }
   });
 }
+
+test.describe('Grouped metric chart updates', () => {
+  let eid;
+  let envs;
+  const medians = (chart) =>
+    chart.evaluate((el) =>
+      (el.calcdata || [])
+        .filter((points) => points[0] && points[0].trace.customdata)
+        .map((points) => points.map((point) => point.y))
+    );
+
+  const bands = (chart) =>
+    chart.evaluate((el) =>
+      (el.calcdata || [])
+        .filter((points) => points[0] && !points[0].trace.customdata)
+        .map((points) => points.map((point) => point.y))
+    );
+
+  const logLoss = async (request, env, step, value) => {
+    const response = await request.post('/experiments/log', {
+      data: { eid: env, action: 'metrics', step, metrics: { loss: value } },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+
+  test.beforeEach(async ({ page, request }) => {
+    eid = 'hparams-redraw-' + Date.now();
+    envs = [0, 1, 2].map((i) => eid + '-run' + i);
+    for (const [i, value] of [10, 30, null].entries()) {
+      const response = await request.post('/experiments/log', {
+        data: { eid: envs[i], params: { lr: 0.1 } },
+      });
+      expect(response.ok()).toBeTruthy();
+      await logLoss(request, envs[i], 1, value === null ? null : 0);
+      await logLoss(request, envs[i], 2, value);
+      await logLoss(request, envs[i], 3, value === null ? null : 100);
+    }
+    const response = await request.post('/experiments/hparams', {
+      data: { eid, env_ids: envs },
+    });
+    expect(response.ok()).toBeTruthy();
+    await page.goto('/env/' + eid);
+    await expect(page.locator('.content-hparams')).toBeVisible();
+    await page.getByLabel('Select all runs').check();
+    await page.getByRole('tab', { name: 'Metrics' }).click();
+    await page
+      .getByLabel('Group metrics by parameter')
+      .selectOption({ label: 'lr' });
+  });
+
+  test.afterEach(async ({ request }) => {
+    for (const env of [eid, ...envs]) {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  });
+
+  test('redraws the median after filtering and refreshing unchanged steps', async ({
+    page,
+    request,
+  }) => {
+    const chart = page.locator('.hparams-metrics-plot');
+    const search = page.getByLabel('Search runs');
+
+    // calcdata contains the values Plotly actually calculated for display,
+    // unlike el.data, which may update even while the rendered curve is stale.
+    await expect.poll(() => medians(chart)).toEqual([[0, 20, 100]]);
+    await expect
+      .poll(() => bands(chart))
+      .toEqual([
+        [0, 15, 100],
+        [0, 25, 100],
+      ]);
+    await search.fill(envs[0]);
+    await expect.poll(() => medians(chart)).toEqual([[0, 10, 100]]);
+    const revisionBefore = await chart.evaluate((el) => el.layout.datarevision);
+
+    await logLoss(request, envs[0], 2, 50);
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect.poll(() => medians(chart)).toEqual([[0, 50, 100]]);
+    await expect
+      .poll(() => bands(chart))
+      .toEqual([
+        [0, 50, 100],
+        [0, 50, 100],
+      ]);
+    // If a revision is supplied, it must not stay fixed when values change.
+    const revisionAfter = await chart.evaluate((el) => el.layout.datarevision);
+    expect(
+      revisionAfter === undefined || revisionAfter !== revisionBefore
+    ).toBe(true);
+
+    await search.fill('');
+    await expect.poll(() => medians(chart)).toEqual([[0, 40, 100]]);
+    await expect
+      .poll(() => bands(chart))
+      .toEqual([
+        [0, 35, 100],
+        [0, 45, 100],
+      ]);
+
+    // The individual chart shares the same render path.
+    await page.getByLabel('Group metrics by parameter').selectOption('');
+    await expect
+      .poll(() => bands(chart))
+      .toEqual([
+        [0, 50, 100],
+        [0, 30, 100],
+      ]);
+    await logLoss(request, envs[1], 2, 90);
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect
+      .poll(() => bands(chart))
+      .toEqual([
+        [0, 50, 100],
+        [0, 90, 100],
+      ]);
+  });
+
+  test('shows an empty-state message when grouped values are all null', async ({
+    page,
+  }) => {
+    const chart = page.locator('.hparams-metrics-plot');
+    const search = page.getByLabel('Search runs');
+    await expect.poll(() => medians(chart)).toEqual([[0, 20, 100]]);
+
+    await search.fill(envs[2]);
+    await expect(page.locator('.hparams-plot-overlay')).toHaveText(
+      'No finite metric values at the logged steps.'
+    );
+    await expect.poll(() => medians(chart)).toEqual([]);
+
+    await search.fill('');
+    await expect.poll(() => medians(chart)).toEqual([[0, 20, 100]]);
+    await expect(page.locator('.hparams-plot-overlay')).toHaveCount(0);
+  });
+});
