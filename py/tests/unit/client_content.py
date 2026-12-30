@@ -754,6 +754,32 @@ def test_learning_curve_promotes_scalars_to_one_point(capture_send):
     assert sent["payload"]["data"][0]["x"] == [3]
 
 
+def test_learning_curve_masked_value_is_sent_as_a_gap(capture_send):
+    loss = np.ma.array([1.0, 999.0, 0.5], mask=[False, True, False])
+    sent = capture_send(
+        lambda v: v.learning_curve({"train": loss, "val": [1.5, 1.2, 1.0]})
+    )
+    train, val = sent["payload"]["data"]
+    assert train["y"] == [1.0, None, 0.5]
+    assert val["y"] == [1.5, 1.2, 1.0]
+
+
+def test_learning_curve_masked_step_is_sent_as_a_gap(capture_send):
+    step = np.ma.array([1, 999, 3], mask=[False, True, False])
+    sent = capture_send(lambda v: v.learning_curve({"loss": [1.0, 0.8, 0.5]}, step))
+    assert sent["payload"]["data"][0]["x"] == [1, None, 3]
+
+
+def test_learning_curve_append_keeps_a_masked_value_hidden(capture_send):
+    loss = np.ma.array([1.0, 999.0], mask=[False, True])
+    sent = capture_send(
+        lambda v: v.learning_curve({"loss": loss}, [1, 2], win="w", update="append")
+    )
+    assert sent["endpoint"] == "update"
+    assert sent["payload"]["append"] is True
+    assert sent["payload"]["data"][0]["y"] == [1.0, None]
+
+
 def test_learning_curve_legend_defaults_to_the_metric_names(capture_send):
     sent = capture_send(lambda v: v.learning_curve({"a": [1], "b": [2]}))
     assert [t["name"] for t in sent["payload"]["data"]] == ["a", "b"]

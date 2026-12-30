@@ -20,14 +20,16 @@ on the ``offline_client`` fixture, which is where a test that drives no
 Application belongs.
 """
 
+import asyncio
 import json
+import threading
 import time
 from unittest import mock
 
 import pytest
 
 from visdom.data_model import JSONStore
-from visdom.experiments import ExperimentStore, tags_to_mapping
+from visdom.experiments import ExperimentStore, build_alert, tags_to_mapping
 from visdom.server.app import Application
 from visdom.server.handlers import web_handlers
 
@@ -43,6 +45,15 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
     def read_experiment(self, eid):
         """Read the persisted experiment straight from disk via a fresh store."""
         return ExperimentStore(JSONStore(self.env_path)).get_experiment(eid)
+
+    def post_raw(self, body):
+        """POST a body verbatim, so malformed JSON reaches the handler."""
+        return self.fetch(
+            "/experiments/log",
+            method="POST",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
 
     def test_log_creates_and_persists_experiment(self):
         resp = self.post_json(
@@ -408,6 +419,76 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         resp = self.post_json("/experiments/log", {"eid": "main", "params": [1, 2, 3]})
         self.assertEqual(resp.code, 400)
 
+    def test_empty_body_logs_the_default_experiment(self):
+        """An empty body is ``{}``: the default log on eid ``main``."""
+        resp = self.post_raw("")
+        self.assertEqual(resp.code, 200)
+        self.assertIsNotNone(self.read_experiment("main"))
+
+    def test_malformed_json_is_400(self):
+        """A body that is not JSON is the caller's error, not a 500."""
+        resp = self.post_raw("{not json")
+        self.assertEqual(resp.code, 400)
+        self.assertIn("JSON", resp.reason)
+        self.assertIsNone(self.read_experiment("main"))
+
+    def test_non_object_body_is_400(self):
+        """A JSON list, null, number, or string carries no arguments."""
+        for body in ("[]", "null", "1", '"main"'):
+            resp = self.post_raw(body)
+            self.assertEqual(resp.code, 400, body)
+            self.assertIn("object", resp.reason)
+            self.assertIsNone(self.read_experiment("main"))
+
+    def test_non_string_eid_is_400(self):
+        """A numeric or list eid is refused before an experiment is written."""
+        for body in ('{"eid": 5}', '{"eid": []}'):
+            resp = self.post_raw(body)
+            self.assertEqual(resp.code, 400, body)
+            self.assertIn("eid", resp.reason)
+            self.assertIsNone(self.read_experiment("main"))
+
+    def test_json_whitespace_around_an_object_is_logged(self):
+        """Space, tab, and newlines are the whitespace JSON allows."""
+        resp = self.post_raw(' \n\t{"eid": "main", "name": "padded"}\r\n')
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self.read_experiment("main").name, "padded")
+
+    def test_non_json_whitespace_is_400(self):
+        """A non-breaking space is not empty and must not create an experiment.
+
+        ``str.strip()`` would drop it and read the body as ``{}``. JSON does
+        not treat it as whitespace, so the decoder rejects it instead.
+        """
+        samples = (
+            "\u00a0",
+            "\u00a0\u00a0",
+            " \u00a0 ",
+            '\u00a0{"eid": "main"}',
+            '{"eid": "main"}\u00a0',
+            "\u2003",
+        )
+        for body in samples:
+            resp = self.post_raw(body)
+            self.assertEqual(resp.code, 400, repr(body))
+            self.assertIn("JSON", resp.reason)
+            self.assertIsNone(self.read_experiment("main"))
+
+    def test_deeply_nested_json_is_400(self):
+        """A decoder RecursionError is a 400, not an uncaught 500.
+
+        Python 3.14 decodes a deeply nested array, so the limit is simulated.
+        The body would otherwise log ``main``; the refusal must store nothing.
+        """
+        with mock.patch(
+            "tornado.escape.json_decode",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            resp = self.post_raw('{"eid": "main"}')
+        self.assertEqual(resp.code, 400)
+        self.assertIn("JSON", resp.reason)
+        self.assertIsNone(self.read_experiment("main"))
+
     def test_experiment_survives_full_env_save(self):
         """A window save must not clobber a previously logged experiment.
 
@@ -426,6 +507,88 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         exp = self.read_experiment("main")
         self.assertIsNotNone(exp, "experiment was clobbered by the env save")
         self.assertEqual(exp.get_param("lr").value, 0.01)
+
+
+class TestAFailedSaveRollsTheMetricBack(VisdomHTTPTestCase):
+    """The observation and the streak it built go together, so a retry counts once."""
+
+    def setUp(self):
+        super().setUp()
+        self.log_metric(1.0, 0)
+        self.store = ExperimentStore(
+            self._app.storage, env_provider=self._app.state.get
+        )
+
+    def log_metric(self, value, step):
+        return self.post_json(
+            "/experiments/log",
+            {"action": "metrics", "metrics": {"loss": value}, "step": step},
+        )
+
+    def failing_save(self):
+        error = OSError("no space left on device")
+        return mock.patch.object(self._app.storage, "save_env", side_effect=error)
+
+    def test_a_retry_records_the_metric_once_and_fires_once(self):
+        self.store.set_alert("main", build_alert("loss", "> 2"))
+
+        with self.failing_save():
+            self.assertEqual(self.log_metric(2.5, 1).code, 500)
+        live = self.store.get_experiment("main")
+        self.assertEqual([m.value for m in live.metrics], [1.0])
+        self.assertEqual((live.alerts[0].streak, live.alerts[0].fire_count), (0, 0))
+
+        self.assertEqual(self.log_metric(2.5, 1).code, 200)
+        saved = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in saved.metrics], [1.0, 2.5])
+        self.assertEqual((saved.alerts[0].streak, saved.alerts[0].fire_count), (1, 1))
+
+    def test_a_metric_logged_during_a_failing_save_survives_it(self):
+        real_save = self._app.storage.save_env
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        def save_env(eid, env):
+            calls.append(eid)
+            if len(calls) == 1:
+                started.set()
+                release.wait(5)
+                raise OSError("no space left on device")
+            return real_save(eid, env)
+
+        async def race():
+            def post(value, step):
+                return self.http_client.fetch(
+                    self.get_url("/experiments/log"),
+                    method="POST",
+                    body=json.dumps(
+                        {"action": "metrics", "metrics": {"loss": value}, "step": step}
+                    ),
+                    raise_error=False,
+                )
+
+            first = post(2.5, 1)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            waiting = asyncio.Event()
+            real_lock = web_handlers.metadata_write_lock
+
+            def announced_lock(handler, eid):
+                waiting.set()
+                return real_lock(handler, eid)
+
+            with mock.patch.object(web_handlers, "metadata_write_lock", announced_lock):
+                second = post(3.5, 2)
+                await asyncio.wait_for(waiting.wait(), 5)
+            release.set()
+            return [(await first).code, (await second).code]
+
+        with mock.patch.object(self._app.storage, "save_env", save_env):
+            codes = self.io_loop.run_sync(race, timeout=20)
+
+        self.assertEqual(codes, [500, 200])
+        saved = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        self.assertEqual([m.value for m in saved.metrics], [1.0, 3.5])
 
 
 class TestExperimentLogReadonly(VisdomHTTPTestCase):
