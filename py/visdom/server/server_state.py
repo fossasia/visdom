@@ -277,6 +277,19 @@ class ServerState:
             return ""
         return self.storage.load_layouts()
 
+    def set_server_loop(self, loop):
+        """Set the server's IOLoop for dispatching threshold-triggered flushes.
+
+        Called by Application after IOLoop is initialized. Worker threads that
+        trigger flush via mark_dirty() will dispatch to this loop rather than
+        calling flush_envs() directly, ensuring callbacks run correctly.
+        """
+        self._server_loop = loop
+        # Also set for workspace manager if it exists
+        if hasattr(self, "workspace_env_manager") and self.workspace_env_manager:
+            for workspace_state in self.workspace_env_manager._workspaces.values():
+                workspace_state._server_loop = loop
+
     # ----- environment persistence ----- #
 
     def mark_dirty(self, eid):
@@ -338,20 +351,35 @@ class ServerState:
         """
         pending = {}
         snapshots = {}
+        to_save = []
 
         # Protect the check-snapshot-register sequence with the lock
         # to prevent two threads from both deciding to save the same env
         with self._dirty_lock:
+            # First pass: check which environments need saving and prepare snapshots
+            # Do NOT register in saving_envs yet - snapshot preparation might fail
             for eid in eids:
                 marked = self.dirty_envs.get(eid)
                 if not marked or eid in self.saving_envs:
                     continue
                 env = self.state.get(eid)
-                snapshot = None if env is None else snapshot_env(env)
+
+                try:
+                    snapshot = None if env is None else snapshot_env(env)
+                except Exception:
+                    # Snapshot failed, skip this env but let others proceed
+                    continue
+
                 if snapshot is None:
                     del self.dirty_envs[eid]
                     continue
-                # Register as saving BEFORE releasing lock
+
+                # Collect for registration after all snapshots succeed
+                to_save.append((eid, marked, snapshot))
+
+            # Second pass: register all successfully prepared snapshots
+            # Only after we know all snapshots succeeded
+            for eid, marked, snapshot in to_save:
                 self.saving_envs.add(eid)
                 pending[eid] = marked
                 snapshots[eid] = snapshot
@@ -360,12 +388,19 @@ class ServerState:
             return None
 
         # Note: saving_envs already updated inside the lock above
-        future = run_on_storage_executor(
-            self, self.storage.save_envs, snapshots, list(snapshots)
-        )
-        self.track_saved_changes(future, pending)
-        future.add_done_callback(lambda done: self._settle_flush(done, pending))
-        return future
+        # If executor submission fails, roll back registrations
+        try:
+            future = run_on_storage_executor(
+                self, self.storage.save_envs, snapshots, list(snapshots)
+            )
+            self.track_saved_changes(future, pending)
+            future.add_done_callback(lambda done: self._settle_flush(done, pending))
+            return future
+        except Exception:
+            # Executor submission failed, roll back registrations
+            with self._dirty_lock:
+                self.saving_envs.difference_update(snapshots)
+            raise
 
     def _settle_flush(self, future, pending):
         """Release the autosave slot and report storage errors."""

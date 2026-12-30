@@ -250,6 +250,9 @@ class Application(tornado.web.Application):
             save_threshold=save_threshold,
             env_idle_seconds=env_idle_seconds,
         )
+        # Note: server_state._server_loop should be set after IOLoop initialization
+        # via server_state.set_server_loop(IOLoop.current()) to ensure worker-thread
+        # flushes dispatch to the correct loop. This is typically done in run_server.
         self.server_state.live_updates = make_live_queue(self.server_state)
 
         self.workspace_env_manager = WorkspaceEnvManager(
