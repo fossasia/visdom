@@ -14,7 +14,10 @@ import json
 import logging
 import os
 import re
+import stat
 import threading
+import time
+import uuid
 
 from visdom.data_model.base import (
     DataStore,
@@ -294,14 +297,44 @@ class JSONStore(DataStore):
         Writing straight to ``path`` truncates the previous contents before the
         new ones are complete, so an interrupted write leaves a half-file that
         :meth:`load_env` cannot parse and silently reports as an empty
-        environment. Staging into ``<path>.tmp`` and calling :func:`os.replace`
-        keeps the old file readable until the new one is whole. This mirrors
-        :meth:`save_undo`.
+        environment. Staging into an exclusive file in the same directory and
+        calling :func:`os.replace` keeps the old file readable until the new
+        one is whole, even when another store writes the same environment.
         """
-        tmp = path + ".tmp"
-        with open(tmp, "w") as fn:
-            fn.write(payload)
-        os.replace(tmp, path)
+        directory = os.path.dirname(path)
+        tmp = os.path.join(directory, ".visdom-{0}.tmp".format(uuid.uuid4().hex))
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        try:
+            try:
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ENAMETOOLONG) and getattr(
+                    error, "winerror", None
+                ) not in (2, 3, 123, 206):
+                    raise
+                mode = None
+
+            os.close(fd)
+            fd = None
+            with open(tmp, "w") as fn:
+                fn.write(payload)
+            if mode is not None:
+                os.chmod(tmp, mode)
+            for attempt in range(10):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError as error:
+                    if getattr(error, "winerror", None) != 32 or attempt == 9:
+                        raise
+                    time.sleep(0.01)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
         # Every write this process makes passes through here, so dropping the
         # record is what keeps the metadata cache honest about our own saves.
         # The stat key in :meth:`_read_meta` then only has to catch edits made
@@ -340,7 +373,10 @@ class JSONStore(DataStore):
                 raise OSError(errno.ENAMETOOLONG, "env id maps outside env_path")
             self._atomic_write(primary, json.dumps(payload, cls=NanSafeEncoder))
         except OSError as e:
-            if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) != 206:
+            if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) not in (
+                123,
+                206,
+            ):
                 raise
             data_to_save = copy_json_data(payload)
             data_to_save["name"] = self._safe_eid(eid)
@@ -722,7 +758,10 @@ class JSONStore(DataStore):
             target = plain
             self._atomic_write(plain, payload)
         except OSError as e:
-            if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) != 206:
+            if e.errno != errno.ENAMETOOLONG and getattr(e, "winerror", None) not in (
+                123,
+                206,
+            ):
                 raise
             target = hashed
             self._atomic_write(hashed, payload)

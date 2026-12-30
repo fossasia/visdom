@@ -523,19 +523,15 @@ def test_interrupted_save_leaves_a_usable_env(store, monkeypatch):
     assert JSONStore(store.env_path).load_env("main") == _env()
 
 
-def test_stranded_staging_file_is_not_an_env(store, env_path, monkeypatch):
-    """A leftover .tmp is on disk but never mistaken for an environment.
-
-    list_envs only considers names ending in .json, and the staging file is
-    named <eid>.json.tmp precisely so that stays true.
-    """
+def test_failed_write_removes_its_staging_file(store, env_path, monkeypatch):
+    """A failed write cleans up its unique staging file and keeps the old env."""
     store.save_env("main", _env())
 
     _fail_after(monkeypatch, prefix_bytes=8)
     with pytest.raises(OSError):
         store.save_env("main", _env("win_replacement"))
 
-    assert "main.json.tmp" in os.listdir(env_path)
+    assert [name for name in os.listdir(env_path) if name.endswith(".tmp")] == []
     assert store.list_envs() == ["main"]
 
 
