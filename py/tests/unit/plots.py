@@ -1196,7 +1196,35 @@ def test_mesh_masked_coordinates_are_missing(capture_send):
     )
     sent = capture_send(lambda v: v.mesh(X))
     trace = sent["payload"]["data"][0]
+    assert trace["x"] == [0.0, 1.0, 0.0]
     assert trace["y"] == [0.0, None, 1.0]
+    assert trace["z"] == [0.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize("with_edges", [False, True])
+def test_mesh_2d_masked_coordinates_are_missing(capture_send, with_edges):
+    X = np.ma.array(
+        [[0.0, 0.0], [1.0, 100.0], [0.0, 1.0]],
+        mask=[[False, False], [False, True], [False, False]],
+    )
+    Y = np.array([[0, 1], [1, 2]]) if with_edges else None
+    sent = capture_send(lambda v: v.mesh(X, Y))
+    trace = sent["payload"]["data"][0]
+    if with_edges:
+        assert trace["x"] == [0.0, 1.0, None, 1.0, 0.0, None]
+        assert trace["y"] == [0.0, None, None, None, 1.0, None]
+    else:
+        assert trace["x"] == [0.0, 1.0, 0.0, 0.0]
+        assert trace["y"] == [0.0, None, 1.0, 0.0]
+
+
+@pytest.mark.parametrize("dimensions", [2, 3])
+def test_mesh_rejects_masked_vertex_indices(capture_send, dimensions):
+    X = np.zeros((3, dimensions))
+    Y = np.ma.array([list(range(dimensions))])
+    Y[0, 1] = np.ma.masked
+    with pytest.raises(AssertionError, match="masked vertex indices"):
+        capture_send(lambda v: v.mesh(X, Y))
 
 
 def test_mesh_3d_aspectmode_forwarded_to_scene(capture_send):

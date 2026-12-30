@@ -6235,6 +6235,7 @@ class Visdom(object):
         ispoly = Y is not None
         if ispoly:
             Y = np.ma.asarray(Y)
+            assert not np.ma.is_masked(Y), "Y must not contain masked vertex indices"
             assert Y.ndim == 2, "Y must have 2 dimensions"
             assert Y.shape[1] == X.shape[1], "X and Y must have same number of columns"
 
