@@ -785,8 +785,8 @@ export const ColumnMultiSelect = ({
 const CSV_MIME = 'text/csv;charset=utf-8';
 const JSON_MIME = 'application/json';
 const NEEDS_QUOTING = /[",\r\n]/;
-const FORMULA_START = /^[=+\-@\t\r]/;
-const NUMERIC = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
+const FORMULA_START = /^(?:[\t\r\n]|\s*[=+\-@])/;
+const NUMERIC = /^[-+]?(\d+(?:\.\d*)?|\.\d+)([eE][-+]?\d+)?$/;
 
 function csvCell(value) {
   if (isMissing(value)) return '';
@@ -811,6 +811,56 @@ export function buildCsv(records, columns) {
     lines.push(row.map(csvCell).join(','));
   });
   return lines.join('\r\n');
+}
+
+const HISTORY_BATCH_SIZE = 25;
+
+export function buildMetricHistoryCsv(experiments) {
+  const lines = [];
+  (experiments || []).forEach((experiment) => {
+    (experiment.metrics || []).forEach((metric) => {
+      if (!metric) return;
+      const line = [
+        experiment.env_id,
+        runLabel(experiment),
+        metric.key,
+        metric.step,
+        metric.value,
+        metric.timestamp,
+      ]
+        .map(csvCell)
+        .join(',');
+      lines.push(line);
+    });
+  });
+  return lines.join('\r\n');
+}
+
+export async function loadMetricHistoryCsv(records, signal) {
+  const ids = Array.from(
+    new Set((records || []).map((record) => record.env_id))
+  );
+  if (ids.some((id) => typeof id !== 'string' || !id)) {
+    throw new Error('A selected run has no environment ID.');
+  }
+  const chunks = ['env_id,run,metric,step,value,timestamp'];
+  for (let i = 0; i < ids.length; i += HISTORY_BATCH_SIZE) {
+    const batch = ids.slice(i, i + HISTORY_BATCH_SIZE);
+    const reply = await fetchExperimentComparison(batch, signal);
+    const loaded = (reply && reply.experiments) || [];
+    const byId = new Map(
+      loaded.map((experiment) => [experiment.env_id, experiment])
+    );
+    const experiments = batch.map((id) => {
+      if (!byId.has(id)) {
+        throw new Error('Could not load history for ' + id + '.');
+      }
+      return byId.get(id);
+    });
+    const chunk = buildMetricHistoryCsv(experiments);
+    if (chunk) chunks.push(chunk);
+  }
+  return chunks.join('\r\n');
 }
 
 export function buildJson(records, paramKeys, metricKeys, tagKeys) {
