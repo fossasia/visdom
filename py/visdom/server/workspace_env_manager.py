@@ -120,6 +120,8 @@ class WorkspaceState(ServerState):
 
         Thread-safe: protects workspace metrics alongside the dirty counter.
         """
+        import tornado.ioloop
+
         now = time.time()
         # Protect workspace metrics with the same lock as the counter
         with self._dirty_lock:
@@ -133,7 +135,23 @@ class WorkspaceState(ServerState):
 
         # Check threshold outside the lock to avoid holding it during flush
         if 0 < self.save_threshold <= count:
-            self.flush_envs([eid])
+            # Dispatch flush to server IOLoop if called from worker thread
+            try:
+                loop = tornado.ioloop.IOLoop.current(instance=False)
+            except RuntimeError:
+                loop = None
+
+            if loop is not None and loop.asyncio_loop.is_running():
+                # Already on the server loop, flush directly
+                self.flush_envs([eid])
+            else:
+                # On a worker thread, dispatch to server loop
+                server_loop = getattr(self, "_server_loop", None)
+                if server_loop is not None:
+                    server_loop.add_callback(self.flush_envs, [eid])
+                else:
+                    # Fallback: flush directly if no server loop reference
+                    self.flush_envs([eid])
 
     def mark_active_minute(self, now):
         """Record that this minute of the hour had work in it.

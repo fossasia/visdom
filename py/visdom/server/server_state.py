@@ -198,6 +198,7 @@ class ServerState:
         self._socket_wrap_monitor = None
         self.dirty_envs = Counter()
         self._dirty_lock = threading.Lock()
+        self._server_loop = None  # Set by Application after IOLoop initialization
         self._pending_save_counts = {}
         # When each environment last took a write, on the monotonic clock. Read
         # by ``evict_idle_envs`` to tell an env that is merely resident from one
@@ -298,7 +299,25 @@ class ServerState:
 
         # Check threshold outside the lock to avoid holding it during flush
         if 0 < self.save_threshold <= count:
-            self.flush_envs([eid])
+            # Dispatch flush to server IOLoop if called from worker thread
+            # This ensures callbacks run on the correct loop
+            try:
+                loop = tornado.ioloop.IOLoop.current(instance=False)
+            except RuntimeError:
+                loop = None
+
+            if loop is not None and loop.asyncio_loop.is_running():
+                # Already on the server loop, flush directly
+                self.flush_envs([eid])
+            else:
+                # On a worker thread, dispatch to server loop
+                # Use the IOLoop stored during initialization
+                server_loop = getattr(self, "_server_loop", None)
+                if server_loop is not None:
+                    server_loop.add_callback(self.flush_envs, [eid])
+                else:
+                    # Fallback: flush directly if no server loop reference
+                    self.flush_envs([eid])
 
     def flush_envs(self, eids):
         """Persist the named environments off the loop; return the write future.
@@ -313,25 +332,34 @@ class ServerState:
         which case the copy on disk is already current and the mark is dropped.
         Environments with a write already in flight keep their mark and are
         picked up by the next pass instead of queueing a second write.
+
+        Thread-safe: protects saving_envs check and snapshot to prevent
+        overlapping saves of the same environment.
         """
         pending = {}
         snapshots = {}
-        for eid in eids:
-            marked = self.dirty_envs.get(eid)
-            if not marked or eid in self.saving_envs:
-                continue
-            env = self.state.get(eid)
-            snapshot = None if env is None else snapshot_env(env)
-            if snapshot is None:
-                del self.dirty_envs[eid]
-                continue
-            pending[eid] = marked
-            snapshots[eid] = snapshot
+
+        # Protect the check-snapshot-register sequence with the lock
+        # to prevent two threads from both deciding to save the same env
+        with self._dirty_lock:
+            for eid in eids:
+                marked = self.dirty_envs.get(eid)
+                if not marked or eid in self.saving_envs:
+                    continue
+                env = self.state.get(eid)
+                snapshot = None if env is None else snapshot_env(env)
+                if snapshot is None:
+                    del self.dirty_envs[eid]
+                    continue
+                # Register as saving BEFORE releasing lock
+                self.saving_envs.add(eid)
+                pending[eid] = marked
+                snapshots[eid] = snapshot
 
         if not snapshots:
             return None
 
-        self.saving_envs.update(snapshots)
+        # Note: saving_envs already updated inside the lock above
         future = run_on_storage_executor(
             self, self.storage.save_envs, snapshots, list(snapshots)
         )
