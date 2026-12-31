@@ -36,6 +36,21 @@ def _logger(**kwargs):
     return VisdomKerasLogger(viz, env="test_env", **kwargs)
 
 
+def _refuse(viz):
+    """A send the server refuses: its error body comes back as a string."""
+
+    def send(*args, **kwargs):
+        viz._last_response_status = 503
+        return "Service Unavailable"
+
+    return send
+
+
+def _removed_traces(logger):
+    calls = [call.kwargs for call in logger.viz.line.call_args_list]
+    return [kw["name"] for kw in calls if kw.get("update") == "remove"]
+
+
 class TestInit(unittest.TestCase):
     def test_tracked_loggers_created_in_the_same_second_get_distinct_envs(self):
         viz = Mock(env="main")
@@ -464,6 +479,45 @@ class TestOnTrainBatchEnd(unittest.TestCase):
         kwargs = logger.viz.line.call_args.kwargs
         self.assertNotIn("win", kwargs)
         self.assertIn("loss", logger._step_wins)
+
+
+class TestRefusedSends(unittest.TestCase):
+    def test_epoch_window_is_created_again_after_a_refusal(self):
+        logger = _logger()
+        accept = logger.viz.line.side_effect
+        logger.viz.line.side_effect = _refuse(logger.viz)
+        logger.on_epoch_end(0, logs={"loss": 0.9})
+        self.assertEqual(logger._wins, {})
+        logger.viz.line.side_effect = accept
+        logger.on_epoch_end(1, logs={"loss": 0.8})
+        self.assertNotIn("win", logger.viz.line.call_args.kwargs)
+        self.assertIn("loss", logger._wins)
+
+    def test_step_window_is_created_again_after_a_refusal(self):
+        logger = _logger(log_every=1)
+        accept = logger.viz.line.side_effect
+        logger.viz.line.side_effect = _refuse(logger.viz)
+        logger.on_train_batch_end(0, logs={"loss": 0.9})
+        self.assertEqual(logger._step_wins, {})
+        logger.viz.line.side_effect = accept
+        logger.on_train_batch_end(1, logs={"loss": 0.8})
+        self.assertNotIn("win", logger.viz.line.call_args.kwargs)
+        self.assertIn("loss", logger._step_wins)
+
+    def test_refused_removal_of_an_old_trace_stays_pending(self):
+        logger = _logger()
+        logger.on_epoch_end(0, logs={"loss": 0.9, "val_loss": 1.0})
+        accept = logger.viz.line.side_effect
+        logger.viz.line.side_effect = _refuse(logger.viz)
+        logger.viz.line.reset_mock()
+        logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.assertIn("val", _removed_traces(logger))
+        self.assertIn(("loss", "val"), logger._pending_removals)
+        logger.viz.line.side_effect = accept
+        logger.viz.line.reset_mock()
+        logger.on_epoch_end(1, logs={"loss": 0.6})
+        self.assertIn("val", _removed_traces(logger))
+        self.assertEqual(logger._pending_removals, set())
 
 
 if __name__ == "__main__":
