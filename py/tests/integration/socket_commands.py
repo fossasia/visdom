@@ -517,6 +517,119 @@ def test_in_flight_save_dropped_when_environment_deleted(env):
     assert commands(sub).count("env_update") == heard + 1
 
 
+def test_failed_fork_save_preserves_overlapping_pane_and_announces_on_next_save(env):
+    """A failed fork save does not roll back an overlapping pane write, and a
+    subsequent successful save still announces the environment once."""
+    forker = open_sub(env)
+    other = open_sub(env)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    orig_save = env.storage.save_env
+    calls = 0
+
+    def controlled_save(eid, env_data):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            release_first.wait(timeout=2.0)
+            return False
+        return orig_save(eid, env_data)
+
+    fork_msg = json.dumps(
+        {"cmd": "save", "eid": "overlap_pane", "prev_eid": "expt", "data": {}}
+    )
+    retry_msg = json.dumps(
+        {"cmd": "save", "eid": "overlap_pane", "prev_eid": "overlap_pane", "data": {}}
+    )
+
+    async def run_overlap():
+        with mock.patch.object(env.storage, "save_env", side_effect=controlled_save):
+            t1 = asyncio.create_task(forker.on_message(fork_msg))
+            while not first_started.is_set():
+                await asyncio.sleep(0.005)
+            # Register a new pane in the forked env while the initial save is pending.
+            env.state["overlap_pane"]["jsons"]["win_overlap"] = pane("win_overlap")
+            release_first.set()
+            await t1
+            assert "overlap_pane" in env.state
+            assert "win_overlap" in env.state["overlap_pane"]["jsons"]
+            for sub in (forker, other):
+                assert commands(sub).count("env_update") == heard[sub]
+
+            await forker.on_message(retry_msg)
+
+    asyncio.run(run_overlap())
+
+    assert env.storage.env_exists("overlap_pane")
+    assert "win_overlap" in env.state["overlap_pane"]["jsons"]
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub] + 1
+        assert last(sub, "env_update")["data"] == ["main", "expt", "overlap_pane"]
+
+
+def test_overlapping_second_save_announces_after_first_fails(env):
+    """If a second save overlaps a failing initial fork save and succeeds,
+    subscribers still receive exactly one env_update."""
+    forker = open_sub(env)
+    other = open_sub(env)
+    heard = {sub: commands(sub).count("env_update") for sub in (forker, other)}
+
+    first_started = threading.Event()
+    second_done = threading.Event()
+    orig_save = env.storage.save_env
+    calls = 0
+
+    def controlled_save(eid, env_data):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            second_done.wait(timeout=2.0)
+            return False
+        res = orig_save(eid, env_data)
+        second_done.set()
+        return res
+
+    fork_msg = json.dumps(
+        {"cmd": "save", "eid": "overlap_save", "prev_eid": "expt", "data": {}}
+    )
+    second_msg = json.dumps(
+        {"cmd": "save", "eid": "overlap_save", "prev_eid": "expt", "data": {"v": 2}}
+    )
+
+    async def run_overlap():
+        with mock.patch.object(env.storage, "save_env", side_effect=controlled_save):
+            t1 = asyncio.create_task(forker.on_message(fork_msg))
+            while not first_started.is_set():
+                await asyncio.sleep(0.005)
+            t2 = asyncio.create_task(forker.on_message(second_msg))
+            await asyncio.gather(t1, t2)
+
+    asyncio.run(run_overlap())
+
+    assert "overlap_save" in env.state
+    assert env.storage.env_exists("overlap_save")
+    for sub in (forker, other):
+        assert commands(sub).count("env_update") == heard[sub] + 1
+        assert last(sub, "env_update")["data"] == ["main", "expt", "overlap_save"]
+
+
+@pytest.mark.parametrize("layout", [[], None, "wide"], ids=["list", "null", "string"])
+def test_save_with_a_layout_that_is_not_an_object_is_refused(env, layout):
+    sub = open_sub(env)
+
+    send(sub, cmd="save", eid="copy", prev_eid="expt", data=layout)
+
+    assert "copy" not in env.state
+    assert not env.storage.env_exists("copy")
+    note = last(sub, "notification")
+    assert note["data"]["type"] == "error"
+    assert "layout" in note["data"]["message"]
+
+
 def test_save_without_a_known_source_is_a_noop(env):
     sub = open_sub(env)
 
@@ -1203,3 +1316,115 @@ def test_a_dropped_command_leaves_the_environment_clean(env):
     send(sub, cmd="update_comment", eid="expt", win="ghost", data="hi")
 
     assert env.dirty_envs == {}
+
+
+@pytest.mark.parametrize(
+    "op,data",
+    [
+        ("edit_cell", {"row": True, "col": 0, "value": "bad"}),
+        ("edit_cell", {"row": False, "col": 0, "value": "bad"}),
+        ("edit_cell", {"row": 0, "col": True, "value": "bad"}),
+        ("edit_cell", {"row": 0.5, "col": 0, "value": "bad"}),
+        ("edit_cell", {"row": 1.0, "col": 0, "value": "bad"}),
+        ("edit_cell", {"row": float("inf"), "col": 0, "value": "bad"}),
+        ("edit_header", {"col": False, "value": "bad"}),
+        ("edit_header", {"col": True, "value": "bad"}),
+        ("edit_header", {"col": 0.9, "value": "bad"}),
+        ("edit_header", {"col": float("nan"), "value": "bad"}),
+        ("delete_row", {"row": True}),
+        ("delete_row", {"row": False}),
+        ("delete_row", {"row": 0.5}),
+        ("delete_col", {"col": True}),
+        ("delete_col", {"col": False}),
+        ("delete_col", {"col": 1.0}),
+    ],
+)
+def test_table_edit_rejects_bool_and_float_indices(app, op, data):
+    content = {"headers": ["a", "b"], "rows": [["r0c0", "r0c1"], ["r1c0", "r1c1"]]}
+    app.state["expt"] = {
+        "jsons": {"win_0": pane(ptype="table", content=content)},
+        "reload": {},
+    }
+    sub = open_sub(app)
+    source = open_source(app)
+
+    send(sub, cmd="table_edit", eid="expt", win="win_0", op=op, data=data)
+
+    assert app.state["expt"]["jsons"]["win_0"]["content"] == {
+        "headers": ["a", "b"],
+        "rows": [["r0c0", "r0c1"], ["r1c0", "r1c1"]],
+    }
+    assert app.dirty_envs == {}
+    assert "window_update" not in commands(sub)
+    assert [m for m in sent(source) if m.get("event_type") == "TableEdit"] == []
+
+
+def test_table_edit_still_accepts_integer_strings(app):
+    app.state["expt"] = {
+        "jsons": {
+            "win_0": pane(ptype="table", content={"headers": ["a"], "rows": [["x"]]})
+        },
+        "reload": {},
+    }
+    sub = open_sub(app)
+
+    send(
+        sub,
+        cmd="table_edit",
+        eid="expt",
+        win="win_0",
+        op="edit_cell",
+        data={"row": "0", "col": "0", "value": "y"},
+    )
+
+    assert app.state["expt"]["jsons"]["win_0"]["content"]["rows"] == [["y"]]
+    assert app.dirty_envs["expt"] == 1
+
+
+@pytest.mark.parametrize("values", [[], "", False, 0, {}, ["only_one"]])
+def test_table_edit_add_row_rejects_invalid_values(app, values):
+    app.state["expt"] = {
+        "jsons": {
+            "win_0": pane(
+                ptype="table", content={"headers": ["a", "b"], "rows": [["x", "y"]]}
+            )
+        },
+        "reload": {},
+    }
+    sub = open_sub(app)
+    source = open_source(app)
+
+    send(
+        sub,
+        cmd="table_edit",
+        eid="expt",
+        win="win_0",
+        op="add_row",
+        data={"values": values},
+    )
+
+    assert app.state["expt"]["jsons"]["win_0"]["content"]["rows"] == [["x", "y"]]
+    assert app.dirty_envs == {}
+    assert "window_update" not in commands(sub)
+    assert [m for m in sent(source) if m.get("event_type") == "TableEdit"] == []
+
+
+@pytest.mark.parametrize("data", [{}, {"values": None}])
+def test_table_edit_add_row_defaults_missing_values_to_blank_row(app, data):
+    app.state["expt"] = {
+        "jsons": {
+            "win_0": pane(
+                ptype="table", content={"headers": ["a", "b"], "rows": [["x", "y"]]}
+            )
+        },
+        "reload": {},
+    }
+    sub = open_sub(app)
+
+    send(sub, cmd="table_edit", eid="expt", win="win_0", op="add_row", data=data)
+
+    assert app.state["expt"]["jsons"]["win_0"]["content"]["rows"] == [
+        ["x", "y"],
+        ["", ""],
+    ]
+    assert app.dirty_envs["expt"] == 1

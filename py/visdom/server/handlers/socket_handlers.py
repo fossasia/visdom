@@ -18,6 +18,7 @@ import logging
 import time
 import types
 from collections import deque
+from collections.abc import Mapping
 from enum import Enum
 
 import tornado.ioloop
@@ -40,6 +41,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     escape_eid,
     hold_envs,
+    metadata_write_lock,
     push_deleted_off_loop,
     pop_deleted_off_loop,
     broadcast_undo_state,
@@ -55,6 +57,18 @@ from visdom.experiments import retarget_experiment
 WS_POLICY_VIOLATION = 1008
 WS_TRY_AGAIN_LATER = 1013
 WS_REASON_BYTES = 123
+
+POLL_QUEUE_OVERFLOW = "Polling queue limit exceeded"
+
+
+def _message_size(msg):
+    """Return the approximate wire byte size of a queued polling message."""
+    if isinstance(msg, (bytes, bytearray)):
+        return len(msg)
+    if not isinstance(msg, str):
+        msg = str(msg)
+    return len(msg) if msg.isascii() else len(msg.encode("utf-8"))
+
 
 STORAGE_LIMITED_CMDS = (
     "save",
@@ -91,6 +105,18 @@ STORAGE_LIMITED_TABLE_OPS = ("edit_cell", "edit_header", "add_row", "add_col")
 
 def close_reason(message):
     return message.encode("utf-8")[:WS_REASON_BYTES].decode("utf-8", "ignore")
+
+
+def _decode_socket_message(message):
+    try:
+        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError):
+        logging.warning("ignoring malformed socket message")
+        return None
+    if not isinstance(msg, dict):
+        logging.warning("ignoring non-object socket message")
+        return None
+    return msg
 
 
 class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
@@ -157,7 +183,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         yields the loop to everyone else while the file is being written.
         """
         logging.info(f"from visdom client: {message}")
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
 
         cmd = msg.get("cmd")
         if self.readonly:
@@ -252,6 +280,21 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             # save localStorage window metadata
             if "data" in msg and "eid" in msg:
                 msg["eid"] = escape_eid(msg["eid"])
+                if not isinstance(msg["data"], Mapping):
+                    # Saved as the env's ``reload``, which every reader of the
+                    # env assumes is an object.
+                    logging.warning(
+                        f"save: layout for env {msg['eid']!r} is not an object,"
+                        " dropping save"
+                    )
+                    notify(
+                        self,
+                        f"Environment '{msg['eid']}' was not saved: its layout"
+                        " is not an object.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
                 prev_eid = escape_eid(msg["prev_eid"]) if msg.get("prev_eid") else None
                 if prev_eid not in self.state:
                     return
@@ -260,16 +303,27 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # it was cloned from. The source is read off the loop first:
                 # copying a cold env carries its source's id rather than its
                 # data, and the retarget below would then reach for the file
-                # from here, on the loop.
-                source = await ensure_env_loaded(self, prev_eid)
-                if source is None:
-                    # the env being saved under a new id was deleted while it
-                    # was being read; there is nothing left to copy.
-                    return
-                is_new_env = msg["eid"] not in self.state
-                new_env = retarget_experiment(snapshot_env(source), msg["eid"])
-                new_env["reload"] = msg["data"]
-                self.state[msg["eid"]] = new_env
+                # from here, on the loop. It waits for a pending metadata save,
+                # so a change that is rolled back is not cloned.
+                pending_announcements = getattr(
+                    self.server_state, "_pending_env_announcements", None
+                )
+                if pending_announcements is None:
+                    pending_announcements = set()
+                    self.server_state._pending_env_announcements = pending_announcements
+                async with metadata_write_lock(self, prev_eid):
+                    source = await ensure_env_loaded(self, prev_eid)
+                    if source is None:
+                        # the env being saved under a new id was deleted while
+                        # it was being read; there is nothing left to copy.
+                        return
+                    is_new_env = msg["eid"] not in self.state
+                    new_env = retarget_experiment(snapshot_env(source), msg["eid"])
+                    new_env["reload"] = msg["data"]
+                    self.state[msg["eid"]] = new_env
+                    if is_new_env:
+                        pending_announcements.add(msg["eid"])
+                initial_snapshot = snapshot_env(new_env)
                 prev_self_eid = self.eid
                 self.eid = msg["eid"]
                 saved = False
@@ -280,15 +334,22 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     logging.error(f"failed to save environment {self.eid}: {e}")
                     saved = False
                 if saved:
-                    if is_new_env and msg["eid"] in self.state:
+                    if msg["eid"] in pending_announcements and msg["eid"] in self.state:
+                        pending_announcements.discard(msg["eid"])
                         # The browser that forked adds the env to its own list;
                         # every other one only learns of it from this. Sent once
                         # the copy is saved, in the order /fork_env uses.
                         broadcast_envs(self)
-                elif is_new_env and self.state.get(msg["eid"]) is new_env:
-                    # Undo the failed new entry if nothing else replaced it, so
-                    # retrying the same fork still announces once it saves.
+                elif (
+                    is_new_env
+                    and self.state.get(msg["eid"]) is new_env
+                    and new_env == initial_snapshot
+                ):
+                    # Undo the failed new entry only if nothing else replaced or
+                    # mutated it, so retrying the same fork still announces once
+                    # it saves without dropping an overlapping write.
                     self.state.pop(msg["eid"], None)
+                    pending_announcements.discard(msg["eid"])
                     if self.eid == msg["eid"]:
                         self.eid = prev_self_eid
 
@@ -302,6 +363,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     return
                 logging.info(f"closing environment {eid}")
                 self.state.pop(eid, None)
+                pending_announcements = getattr(
+                    self.server_state, "_pending_env_announcements", None
+                )
+                if pending_announcements is not None:
+                    pending_announcements.discard(eid)
                 removal = delete_env_off_loop(self, eid)
                 broadcast_envs(self)
                 # subscribers hear about the shorter env list at once, but the
@@ -573,10 +639,16 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 return
 
             def _as_int(v):
-                try:
-                    return int(v)
-                except (TypeError, ValueError):
+                if isinstance(v, bool):
                     return None
+                if isinstance(v, int):
+                    return v
+                if isinstance(v, str):
+                    try:
+                        return int(v)
+                    except ValueError:
+                        return None
+                return None
 
             patch = []
 
@@ -617,7 +689,8 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 ]
 
             elif op == "add_row":
-                new_row = payload.get("values") or [""] * len(headers)
+                raw_values = payload.get("values")
+                new_row = [""] * len(headers) if raw_values is None else raw_values
                 if not isinstance(new_row, list) or len(new_row) != len(headers):
                     logging.warning(
                         "table_edit: add_row values must be a list matching"
@@ -758,6 +831,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
 
 class AnySocketWrapper(AnySocketHandlerOrWrapper):
+    _poll_closed = False
+    queued_bytes = 0
+
     def __init__(self, *args, **kwargs):
         self.polling = True
         super().__init__(*args, **kwargs)
@@ -766,25 +842,48 @@ class AnySocketWrapper(AnySocketHandlerOrWrapper):
         super().initialize(server_state)
 
         self.messages = deque()
+        self.queued_bytes = 0
         self.last_read_time = time.time()
         self.open()
-        self.server_state.ensure_socket_monitor()
+        if not self._poll_closed:
+            self.server_state.ensure_socket_monitor()
 
     def socket_wrap_monitor_thread(self):
         """Compatibility entry point for the ServerState polling reaper."""
         return self.server_state.reap_stale_connections()
 
     def close(self, code=None, reason=None):
+        self._poll_closed = True
+        self.messages.clear()
+        self.queued_bytes = 0
         self.on_close()
 
     def write_message(self, msg):
+        # A handshake or environment load can keep writing after overflow.
+        if self._poll_closed:
+            return
+        max_bytes = self.server_state.max_poll_queue_bytes
+        max_messages = self.server_state.max_poll_queue_messages
+        size = _message_size(msg) if max_bytes else 0
+        if (max_messages and len(self.messages) >= max_messages) or (
+            max_bytes and self.queued_bytes + size > max_bytes
+        ):
+            # Discarding individual patches would leave a connected viewer
+            # applying updates against the wrong version. Fail the handshake
+            # too if the initial state itself exceeds the limit.
+            self.refusal = POLL_QUEUE_OVERFLOW
+            logging.warning("%s, closing session", self.refusal)
+            self.close(code=WS_TRY_AGAIN_LATER, reason=self.refusal)
+            return
         self.messages.append(msg)
+        self.queued_bytes += size
 
     def get_messages(self):
         to_send = []
         while len(self.messages) > 0:
             message = self.messages.popleft()
             to_send.append(message)
+        self.queued_bytes = 0
         self.last_read_time = time.time()
         return to_send
 
@@ -811,7 +910,9 @@ class VisSocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
             self.sources.pop(self.sid, None)
 
     async def on_message(self, message):
-        msg = tornado.escape.json_decode(tornado.escape.to_basestring(message))
+        msg = _decode_socket_message(message)
+        if msg is None:
+            return
         cmd = msg.get("cmd")
 
         if cmd == "echo":
