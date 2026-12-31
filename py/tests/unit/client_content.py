@@ -35,10 +35,14 @@ Two behaviours pinned here are current, not desired:
 import json
 import math
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+
+from visdom.server.handlers.web_handlers import UpdateHandler
+from visdom.utils.server_utils import update_window, window
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -754,6 +758,32 @@ def test_learning_curve_promotes_scalars_to_one_point(capture_send):
     assert sent["payload"]["data"][0]["x"] == [3]
 
 
+def test_learning_curve_masked_value_is_sent_as_a_gap(capture_send):
+    loss = np.ma.array([1.0, 999.0, 0.5], mask=[False, True, False])
+    sent = capture_send(
+        lambda v: v.learning_curve({"train": loss, "val": [1.5, 1.2, 1.0]})
+    )
+    train, val = sent["payload"]["data"]
+    assert train["y"] == [1.0, None, 0.5]
+    assert val["y"] == [1.5, 1.2, 1.0]
+
+
+def test_learning_curve_masked_step_is_sent_as_a_gap(capture_send):
+    step = np.ma.array([1, 999, 3], mask=[False, True, False])
+    sent = capture_send(lambda v: v.learning_curve({"loss": [1.0, 0.8, 0.5]}, step))
+    assert sent["payload"]["data"][0]["x"] == [1, None, 3]
+
+
+def test_learning_curve_append_keeps_a_masked_value_hidden(capture_send):
+    loss = np.ma.array([1.0, 999.0], mask=[False, True])
+    sent = capture_send(
+        lambda v: v.learning_curve({"loss": loss}, [1, 2], win="w", update="append")
+    )
+    assert sent["endpoint"] == "update"
+    assert sent["payload"]["append"] is True
+    assert sent["payload"]["data"][0]["y"] == [1.0, None]
+
+
 def test_learning_curve_legend_defaults_to_the_metric_names(capture_send):
     sent = capture_send(lambda v: v.learning_curve({"a": [1], "b": [2]}))
     assert [t["name"] for t in sent["payload"]["data"]] == ["a", "b"]
@@ -1181,9 +1211,83 @@ def test_embeddings_registers_events_by_default_and_needs_a_socket(offline_clien
     """Pinned: the default opt makes the offline case the failing one."""
     with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
         offline_client, "_send", return_value="w"
-    ):
+    ) as send:
         with pytest.raises(AssertionError):
             offline_client.embeddings(FEATURES, LABELS)
+    assert "data" in send.call_args.args[0]["data"][0]["content"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_refresh_embedding_replaces_only_its_builtin_callback(offline_client, enabled):
+    offline_client.use_socket = True
+    old, latest, user = Mock(), Mock(return_value="new preview"), Mock()
+    options = dict(win="features", data_type="html")
+    event = dict(
+        target="features",
+        eid=offline_client.env,
+        event_type="EntitySelected",
+        idx=1,
+        entityId=1,
+    )
+    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(
+        offline_client, "features"
+    ) as send:
+        offline_client.embeddings(FEATURES, LABELS, data_getter=old, **options)
+        offline_client.register_event_handler(user, "features")
+        offline_client.embeddings(
+            FEATURES,
+            LABELS,
+            env=offline_client.env,
+            data_getter=latest,
+            opts={"register_embedding_events": enabled},
+            **options,
+        )
+        send.reset_mock()
+        offline_client._handle_incoming_message(json.dumps(event))
+        user.assert_called_once_with(event)
+        old.assert_not_called()
+        if enabled:
+            latest.assert_called_once_with(1)
+            send.assert_called_once()
+            assert send.call_args.args[0]["data"]["selected"]["html"] == "new preview"
+        else:
+            latest.assert_not_called()
+            send.assert_not_called()
+            assert "features" not in offline_client.win_data
+
+
+def test_embedding_handles_hover_before_publish_returns_and_cleans_up_on_failure(
+    offline_client,
+):
+    offline_client.use_socket = True
+    getter = Mock(return_value="preview")
+    event = dict(
+        target="w",
+        eid=offline_client.env,
+        event_type="EntitySelected",
+        idx=0,
+        entityId=0,
+    )
+
+    def send(message, endpoint):
+        if endpoint == "events" and "data" in message["data"][0]["content"]:
+            offline_client._handle_incoming_message(json.dumps(event))
+            getter.assert_called_once_with(0)
+            raise ConnectionError("publication response failed")
+        return "w"
+
+    with patch("visdom.do_tsne", return_value=TSNE_XY), replies(offline_client, "w"):
+        offline_client.embeddings(FEATURES, LABELS, win="w")
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client, "_send", side_effect=send
+    ):
+        with pytest.raises(ConnectionError):
+            offline_client.embeddings(
+                FEATURES, LABELS, win="w", data_getter=getter, data_type="html"
+            )
+        offline_client._handle_incoming_message(json.dumps(event))
+    getter.assert_called_once_with(0)
+    assert "w" not in offline_client.win_data
 
 
 def test_register_embeddings_stores_the_window_state(offline_client):
@@ -1918,3 +2022,183 @@ def test_embeddings_reuses_groups_when_registering_events(offline_client, labels
     ), patch.object(offline_client, "_send", return_value="w"):
         offline_client.embeddings(FEATURES, labels, env="e")
     normalize.assert_called_once_with(labels)
+
+
+def updated_axis(capture_send, dims, axis, created, updated, prefix=None):
+    """The axis after a client update went through the server's merge."""
+    created = {axis + key: value for key, value in created.items()}
+    prefix = axis if prefix is None else prefix
+    updated = {prefix + key: value for key, value in updated.items()}
+    points = np.arange(1.0, 1 + 2 * dims).reshape(2, dims)
+    sent = capture_send(lambda v: v.scatter(points, opts=created))
+    pane = window(json.loads(json.dumps(sent["payload"])))
+    sent = capture_send(lambda v: v.update_window_opts("w1", updated))
+    update_window(pane, json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder)))
+    layout = pane["content"]["layout"]
+    return (layout["scene"] if dims == 3 else layout)[axis + "axis"]
+
+
+LOG_LIMITS = {"type": "log", "tickmin": 1, "tickmax": 100}
+every_axis = pytest.mark.parametrize(
+    "dims, axis", [(2, "x"), (2, "y"), (3, "x"), (3, "y"), (3, "z")]
+)
+with_and_without_type = pytest.mark.parametrize("retyped", [{}, {"type": "log"}])
+
+
+@every_axis
+@with_and_without_type
+def test_new_limits_on_a_log_axis_become_exponents(capture_send, dims, axis, retyped):
+    updated = dict(retyped, tickmin=1, tickmax=1000, tickstep=1)
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated)
+    assert merged["type"] == "log"
+    assert merged["range"] == pytest.approx([0, 3])
+    if dims == 3:
+        assert merged["nticks"] == pytest.approx(3)
+
+
+@every_axis
+@with_and_without_type
+@pytest.mark.filterwarnings("ignore:.*tickmin and:UserWarning")
+def test_limits_a_log_axis_cannot_show_reset_its_range(
+    capture_send, dims, axis, retyped
+):
+    updated = dict(retyped, tickmin=0, tickmax=1000)
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated)
+    assert merged["type"] == "log"
+    assert "range" not in merged
+
+
+@every_axis
+@with_and_without_type
+@pytest.mark.parametrize("low", [float("nan"), float("inf")])
+@pytest.mark.filterwarnings("ignore:.*tickmin and:UserWarning")
+def test_non_finite_limits_reset_a_log_range(capture_send, dims, axis, retyped, low):
+    updated = dict(retyped, tickmin=low, tickmax=1000)
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated)
+    assert merged["type"] == "log"
+    assert "range" not in merged
+
+
+@every_axis
+@pytest.mark.parametrize(
+    "override, expected",
+    [({"range": [1, 3]}, [1, 3]), ({"title": {"text": "new"}}, [0, 2])],
+)
+def test_an_explicit_plotly_axis_is_not_fitted(
+    capture_send, dims, axis, override, expected
+):
+    plotly = {axis + "axis": override}
+    updated = {
+        axis + "tickmin": 1,
+        axis + "tickmax": 3,
+        "layoutopts": {"plotly": {"scene": plotly} if dims == 3 else plotly},
+    }
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, updated, prefix="")
+    assert merged["range"] == expected
+
+
+@every_axis
+def test_an_update_without_limits_keeps_a_log_range(capture_send, dims, axis):
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, {"label": "depth"})
+    assert merged["range"] == [0, 2]
+
+
+@every_axis
+@pytest.mark.parametrize("old_type", [{}, {"type": "linear"}])
+def test_changing_only_the_type_to_log_converts_the_range(
+    capture_send, dims, axis, old_type
+):
+    created = dict(old_type, tickmin=10, tickmax=1000)
+    merged = updated_axis(capture_send, dims, axis, created, {"type": "log"})
+    assert merged["type"] == "log"
+    assert merged["range"] == pytest.approx([1, 3])
+
+
+@every_axis
+def test_changing_only_the_type_to_linear_converts_the_range(capture_send, dims, axis):
+    created = {"type": "log", "tickmin": 10, "tickmax": 1000, "tickstep": 1}
+    merged = updated_axis(capture_send, dims, axis, created, {"type": "linear"})
+    assert merged["type"] == "linear"
+    assert merged["range"] == pytest.approx([10, 1000])
+    assert "nticks" not in merged
+
+
+@every_axis
+@pytest.mark.parametrize(
+    "created, new_type",
+    [
+        ({"type": "linear", "tickmin": 0, "tickmax": 10}, "log"),
+        ({"type": "log", "tickmin": 1, "tickmax": 100}, "category"),
+        ({"type": "date", "tickmin": "2026-01-01", "tickmax": "2026-02-01"}, "log"),
+    ],
+)
+def test_a_range_the_new_type_cannot_show_is_cleared(
+    capture_send, dims, axis, created, new_type
+):
+    merged = updated_axis(capture_send, dims, axis, created, {"type": new_type})
+    assert merged["type"] == new_type
+    assert "range" not in merged
+
+
+@every_axis
+def test_naming_the_type_of_an_untyped_axis_keeps_the_range(capture_send, dims, axis):
+    created = {"tickmin": 1, "tickmax": 100}
+    merged = updated_axis(capture_send, dims, axis, created, {"type": "linear"})
+    assert merged["range"] == [1, 100]
+
+
+@every_axis
+def test_repeating_the_type_keeps_the_range(capture_send, dims, axis):
+    merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, {"type": "log"})
+    assert merged["range"] == [0, 2]
+
+
+def test_changing_the_type_of_a_secondary_axis_converts_its_range(capture_send):
+    axis = {"type": "log", "range": [1, 3]}
+    data = [{"type": "scatter", "x": [1], "y": [10], "yaxis": "y2"}]
+    pane = window({"data": data, "layout": {"yaxis2": axis}, "opts": {}})
+    opts = {"layoutopts": {"plotly": {"yaxis2": {"type": "linear"}}}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    update_window(pane, json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder)))
+    merged = pane["content"]["layout"]["yaxis2"]
+    assert merged["range"] == pytest.approx([10, 1000])
+
+
+@every_axis
+def test_new_limits_on_a_linear_axis_stay_as_given(capture_send, dims, axis):
+    limits = {"tickmin": 1, "tickmax": 100}
+    updated = dict(limits, tickmax=1000)
+    merged = updated_axis(capture_send, dims, axis, limits, updated)
+    assert merged["range"] == [1, 1000]
+
+
+def test_a_content_update_fits_its_limits_to_the_3d_log_axis():
+    axis = {"type": "log", "range": [0, 2]}
+    data = [{"type": "scatter3d", "x": [1], "y": [1], "z": [1]}]
+    pane = window({"data": data, "layout": {"scene": {"zaxis": axis}}, "opts": {}})
+    args = {
+        "data": data,
+        "layout": {"scene": {"zaxis": {"range": [1, 1000]}}},
+        "opts": {"ztickmin": 1, "ztickmax": 1000},
+    }
+    update_window(pane, args)
+    merged = pane["content"]["layout"]["scene"]["zaxis"]
+    assert merged["range"] == pytest.approx([0, 3])
+    assert UpdateHandler.window_args_are_noops(pane, args)
+
+
+def test_a_content_update_keeps_an_explicit_scene_range():
+    axis = {"type": "log", "range": [0, 2]}
+    data = [{"type": "scatter3d", "x": [1], "y": [1], "z": [1]}]
+    pane = window({"data": data, "layout": {"scene": {"zaxis": axis}}, "opts": {}})
+    scene = {"zaxis": {"range": [1, 3]}}
+    opts = {"ztickmin": 1, "ztickmax": 3, "layoutopts": {"plotly": {"scene": scene}}}
+    update_window(pane, {"data": data, "layout": {"scene": scene}, "opts": opts})
+    assert pane["content"]["layout"]["scene"]["zaxis"]["range"] == [1, 3]
+
+
+def test_a_scene_update_with_nothing_set_adds_no_scene():
+    data = [{"type": "scatter3d", "x": [1], "y": [1], "z": [1]}]
+    pane = window({"data": data, "layout": {}, "opts": {}})
+    update_window(pane, {"layout": {"scene": {"zaxis": {"range": None}}}})
+    assert "scene" not in pane["content"]["layout"]

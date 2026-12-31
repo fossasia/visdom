@@ -223,6 +223,7 @@ def test_log_experiment_persists_to_disk(experiments, env_path):
         {"env_id": "bad", "status": "cancelled"},
         {"env_id": "bad", "params": None},
         {"env_id": "bad", "metrics": {}},
+        {"env_id": "bad", "alerts": {}},
         {"env_id": "bad", "tags": [{"value": "missing key"}]},
         {"env_id": "bad", "params": [{"key": []}]},
     ],
@@ -241,7 +242,14 @@ def test_unreadable_experiment_is_skipped_without_losing_healthy_runs(
         experiments.compare(["good", "bad"])
 
 
-@pytest.mark.parametrize("blob", [{"params": [{"key": "lr", "value": 0.1}]}, "broken"])
+@pytest.mark.parametrize(
+    "blob",
+    [
+        {"params": [{"key": "lr", "value": 0.1}]},
+        "broken",
+        {"env_id": "bad", "alerts": ""},
+    ],
+)
 def test_unreadable_experiment_cannot_be_overwritten(experiments, store, blob):
     env = {"jsons": {"w": {"id": "w"}}, "reload": {"zoom": 1}, "experiment": blob}
     store.save_env("bad", env)

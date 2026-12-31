@@ -1109,6 +1109,13 @@ def test_audio_all_minimum_int16_stays_negative(capture_send):
     assert np.all(decoded == -32767)
 
 
+def test_audio_float16_peak_keeps_its_sign(capture_send):
+    """float16 rounds 32767 up to 32768, which wrapped to -32768 in int16."""
+    samples = np.array([0.5, 1.0, -1.0, 0.25], dtype=np.float16)
+    sent = capture_send(lambda v: v.audio(tensor=samples))
+    np.testing.assert_array_equal(_wav(sent), [16383, 32767, -32767, 8191])
+
+
 def test_audio_keeps_extended_precision_floats(capture_send):
     if np.finfo(np.longdouble).max <= np.finfo(np.float64).max:
         pytest.skip("platform longdouble is not wider than float64")
@@ -1597,7 +1604,10 @@ def test_svg_reads_an_inkscape_style_file(capture_send, tmp_path):
         '<svg\n   width="2"\n   xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg>'
     )
     path = tmp_path / "drawing.svg"
-    path.write_text('<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup)
+    path.write_text(
+        '<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup,
+        newline="\n",
+    )
     sent = capture_send(lambda v: v.svg(svgfile=str(path)))
     assert content(sent) == markup
 
@@ -1632,7 +1642,9 @@ def test_svg_reads_pathlike_and_bytes_paths(capture_send, tmp_path, wrap):
     assert content(sent) == "<svg width='2'><rect/></svg>"
 
 
-@pytest.mark.parametrize("text", ["line one\nline two", "研究 café", r"literal \n path"])
+@pytest.mark.parametrize(
+    "text", ["line one\nline two", "研究 café", r"literal \n path"]
+)
 def test_svg_file_preserves_text(capture_send, tmp_path, text):
     """File input must produce the same SVG text as the string API."""
     markup = "<svg width='2'>\n<text>{}</text>\n</svg>".format(text)
