@@ -225,6 +225,7 @@ Requires `-enable_login`.
 10. `-eager_data_loading` : By default visdom loads environments lazily upon user request. Setting this flag lets visdom pre-fetch all environments upon startup.
 11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
+13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 
@@ -510,12 +511,26 @@ viz.compare_experiments(["my_run", "my_other_run"])
 
 Tracking is opt-in: without `params`, `VisdomLogger` only ever calls `viz.line()`, unchanged from before this existed. With `params`, the run's status is recorded as `finished` on a normal exit or `failed` if the `with`-block raised, and every logged metric is mirrored into the experiment alongside the chart it's plotted on.
 
+**Local run record with `run`** — pass a `visdom.tracking.RunTracker` to also record every plotted point on that run as a `metric` event (name, value, x, xlabel and window):
+
+```python
+from visdom.tracking import RunTracker
+
+with RunTracker("exp1", params={"lr": 1e-2}) as run:
+    with VisdomLogger(viz, env="my_run", run=run) as tracker:
+        for epoch in range(num_epochs):
+            tracker.log("Train Loss", train_loss)
+```
+
+Only points the server accepted are recorded, and only on the main process. Open the run outside the logger, so the values flushed on exit are recorded before the run finishes. To also keep the plots replayable, pass `run.track(viz)` as `viz`: it records the plot calls as separate events, so nothing is recorded twice.
+
 **Parameters:**
 - `viz`: a connected `visdom.Visdom()` instance
 - `env`: environment name (default: auto-generated from timestamp)
 - `log_every`: send every N calls per metric — use with per-batch logging on large datasets (default: `1`)
 - `params`: dict of hyperparameters; opts into experiment tracking (default: `None`, tracking off)
 - `is_main_process`: `True` or `False` to choose whether this process plots (default: `None`, only global rank 0 plots); any other type raises `TypeError`
+- `run`: a `visdom.tracking.RunTracker` to record every plotted point on (default: `None`); anything else raises `TypeError`
 
 **Distributed training:** under `torchrun`, SLURM or `mp.spawn`, only global rank 0 plots and tracks; other ranks just validate their inputs, so one window is created per metric and nothing extra needs to be passed. The plotted value is whatever rank 0 logs, so to log a global average every rank must call `dist.all_reduce` and divide by `dist.get_world_size()` before `tracker.log()`. An `mp.spawn` worker has no rank to go by until `dist.init_process_group` has run, so create the logger after it or pass `is_main_process=(rank == 0)`. Pass `is_main_process=True` or `False` to pick the plotting process yourself, for example the last stage of a pipeline-parallel job, or when SLURM starts independent runs with `srun -n N`. Single-GPU and `nn.DataParallel` scripts run as one process and plot as before.
 
@@ -921,7 +936,7 @@ vis.image(img2, win=win, opts=dict(store_history=True))
 vis.update_image_slider(win, index=1)  # show second frame
 ```
 
-The `index` is 0-based and is clamped to the valid range by the server. NumPy integer scalars (e.g. `np.int64`) are accepted and coerced automatically. Passing a non-integer or a non-`image_history` window raises an error.
+The `index` is 0-based and is clamped to the valid range by the server. NumPy integer scalars, single-element NumPy arrays, and single-element PyTorch tensors (including `bfloat16`, quantized, and sparse tensors) are accepted and coerced automatically. Passing a non-integer or a non-`image_history` window raises an error.
 
 > **Note** You can use alt on an image pane to view the x/y coordinates of the cursor. You can also ctrl-scroll to zoom, alt scroll to pan vertically, and alt-shift scroll to pan horizontally. Double click inside the pane to restore the image to default.
 
@@ -1318,6 +1333,7 @@ The following `opts` are supported:
 #### vis.calibration_curve
 This function draws a calibration curve (reliability diagram) for binary
 classification from labels `y_true` and predicted probabilities `y_prob`.
+Masked entries in either NumPy input raise `ValueError`.
 
 `y_true` and `y_prob` are 1-D, or `(n, 1)` columns, and the labels are
 numbers or strings. The probabilities are grouped into `n_bins` bins (default
@@ -1431,6 +1447,14 @@ are either stacked or grouped (depending on how `opts.stacked` is
 set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
 that contains the corresponding x-axis values.
 
+Datetime positions are serialized as ISO strings and bytes positions as decoded
+text. Fixed-length NumPy and Python durations are normalized to floating-point
+seconds, including fractional and negative values, with normal float precision.
+Generic unitless NumPy durations retain native integer counts; no seconds unit is
+assumed. Calendar-dependent month/year durations require explicit conversion to
+fixed-length units (or `opts.rownames`). Temporal NaT values and masked entries
+become JSON null. Explicit `opts.rownames` take precedence over `Y` positions.
+
 The following plot-specific `opts` are currently supported:
 
 - `opts.rownames`: `list` or `ndarray` containing x-axis labels
@@ -1441,7 +1465,7 @@ The following plot-specific `opts` are currently supported:
 #### vis.histogram
 This function draws a histogram of the specified data. It takes as input
 an `N` tensor `X` that specifies the data of which to construct the
-histogram.
+histogram. Masked entries in a NumPy masked array are not counted.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1477,7 +1501,9 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
-Masked entries in a NumPy masked array are excluded from each violin's samples.
+PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached and moved to
+CPU automatically), and masked entries in a NumPy masked array are excluded
+from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1485,9 +1511,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.showbox`: overlay a mini box plot inside the violin (`bool`; default = `True`)
 - `opts.showmeanline`: overlay the mean line (`bool`; default = `True`)
 - `opts.points`: which raw points to show alongside the violin, one of `'all'`, `'outliers'`, `'suspectedoutliers'`, or `False` (default = `False`)
-- `opts.jitter`: amount of jitter applied to displayed points (`float` in `[0, 1]`; default = `0.3`)
+- `opts.jitter`: amount of jitter applied to displayed points (finite number in `[0, 1]`; default = `0.3`)
 - `opts.orientation`: `'v'` for vertical or `'h'` for horizontal violins (default = `'v'`)
-- `opts.bandwidth`: bandwidth of the kernel density estimate (`None` lets Plotly choose automatically)
+- `opts.bandwidth`: bandwidth of the kernel density estimate (positive finite number, or `None` to let Plotly choose automatically)
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
@@ -1559,7 +1585,7 @@ equal-length arrays:
 
 - `source`: source node index of each link (`N` array of ints)
 - `target`: target node index of each link (`N` array of ints)
-- `value` : magnitude of each link (`N` array of finite, non-negative numbers)
+- `value` : magnitude of each link (`N` array of finite, non-negative real numbers)
 
 `labels` is an optional list of node names. If omitted, nodes are referenced
 by their index alone.
@@ -1584,6 +1610,7 @@ This function will create a line plot using plotly with different Y-Axis.
 `Y2` = A numpy array of the same count as `X`.
 
 Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+A masked value in `X` leaves a gap in both.
 
 The following `opts` are supported:
 
@@ -1659,6 +1686,8 @@ The following `opts` are generic in the sense that they are the same for all vis
 - `opts.margintop`   : top margin (in pixels)
 - `opts.marginbottom`: bottom margin (in pixels)
 - `opts.caption`     : caption displayed below the plot (`string`; optional)
+
+On a log axis, `xtickmin`, `xtickmax`, `ytickmin` and `ytickmax` are data values, not exponents: use `10` and `1000`, not `1` and `3`.
 
 `opts` are passed as dictionary in python scripts.You can pass `opts` like:
 
@@ -1931,6 +1960,14 @@ Arguments:
 - `env`: Environment (study) to suggest against. Defaults to the client's env.
 
 #### vis.hparams
+
+Use **History CSV** in the hyperparameter pane to download every recorded
+metric observation for selected runs, or visible runs when none are selected.
+The CSV includes environment ID, run name, metric name, step, value and
+timestamp. The **CSV** button exports the summary table.
+History CSV uses the same visible selection as the summary CSV. Exports
+include all observations returned for the selected runs. The export times out
+after 30 seconds.
 
 This function opens a hyper-parameter pane over the experiments logged on the server. The selection is resolved server-side: the matching runs are flattened into one record each — the run's hyper-parameters, the latest value of each of its metrics, and its tags — and registered as an `hparams` window, so the pane appears in the browser like any other visualization and reloads with its environment. The environment is saved as soon as the pane exists, so it survives a server restart without an explicit save. The pane heads the window with how many runs, params, metrics and tags the selection holds and lists the runs by name with their status; its download button saves the records as JSON.
 

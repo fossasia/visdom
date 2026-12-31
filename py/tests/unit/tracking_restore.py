@@ -751,6 +751,15 @@ class TestLoadRunEvents(unittest.TestCase):
         events = load_run_events(run.path)
         self.assertTrue(all(isinstance(e, dict) for e in events))
 
+    def test_skips_invalid_utf8_between_valid_events(self):
+        path = self._write_metadata("exp", "exp.events.jsonl")
+        with open(os.path.join(self.out_dir, "exp.events.jsonl"), "wb") as f:
+            f.write(b'{"type":"created"}\n')
+            f.write(b'{"type":"broken-\x81"}\n')
+            f.write('{"type":"café"}\n'.encode("utf-8"))
+
+        self.assertEqual(load_run_events(path), [{"type": "created"}, {"type": "café"}])
+
     def _write_metadata(self, run_id, events_file):
         path = os.path.join(self.out_dir, run_id + ".json")
         with open(path, "w") as f:
