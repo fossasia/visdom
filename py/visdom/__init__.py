@@ -6067,14 +6067,20 @@ class Visdom(object):
         opts = {} if opts is None else opts.copy()
         explicit_bounds = opts.get("xmin") is not None or opts.get("xmax") is not None
         if stype == "surface" or explicit_bounds:
-            # Only visible numbers set the limits; a masked X may have none.
-            visible = X
-            if np.ma.isMaskedArray(X):
-                visible = X.compressed()
-                visible = visible[visible == visible]  # NaN != NaN
-            for key, limit in (("xmin", np.nanmin), ("xmax", np.nanmax)):
+            # Only visible finite numbers set missing limits; X may have none.
+            if opts.get("xmin") is None or opts.get("xmax") is None:
+                visible = X.compressed() if np.ma.isMaskedArray(X) else X
+                if visible.dtype == object:
+                    visible = np.asarray(visible, dtype=float)
+                bounds = _finite_range(visible)
+                default_min, default_max = (
+                    bounds if bounds is not None else (np.nan, np.nan)
+                )
+            else:
+                default_min = default_max = np.nan
+            for key, default in (("xmin", default_min), ("xmax", default_max)):
                 if opts.get(key) is None:
-                    opts[key] = limit(visible) if visible.size else np.nan
+                    opts[key] = default
                 opts[key] = float(opts[key])
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
@@ -6761,6 +6767,7 @@ class Visdom(object):
         `Y2` = A numpy array of the same count as `X`.
 
         Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+        A masked value in `X` leaves a gap in both.
 
         The following `opts` are supported:
 
@@ -6801,7 +6808,7 @@ class Visdom(object):
         # Convert after preserving the raw sequence so mixed inputs like
         # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
         raw_X = X
-        X = np.asarray(_to_numpy(X))
+        X = _plain_array(_to_numpy(X))
         Y1 = _to_numpy(Y1)
         Y2 = _to_numpy(Y2)
         Y1 = np.ma.array(np.asarray(Y1), mask=np.ma.getmask(Y1), copy=False)
@@ -6816,6 +6823,10 @@ class Visdom(object):
             # assertion below.
             X, Y1, Y2 = X.reshape(-1), Y1.reshape(-1), Y2.reshape(-1)
         assert X.ndim == 1, "values of X should be one-dimensional"
+
+        # Hidden values must not affect the inferred axis type.
+        hidden = np.ma.getmaskarray(X)
+        X = np.ma.getdata(X)[~hidden]
 
         if isinstance(raw_X, (list, tuple)) and any(
             isinstance(
@@ -6867,6 +6878,10 @@ class Visdom(object):
             raise TypeError(
                 "values of X must be numeric, datetime, or string categories"
             )
+
+        if hidden.any():
+            visible = iter(X)
+            X = [None if gap else next(visible) for gap in hidden]
 
         # Skip conversion of hidden values while serializing their gaps as nulls.
         Y1 = np.ma.array(Y1.filled(0), mask=Y1.mask, dtype=float).tolist()
