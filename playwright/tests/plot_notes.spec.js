@@ -130,6 +130,28 @@ test('a note stays when the answer to an older save arrives', async ({
   }
 });
 
+test('saving an unchanged note keeps shapes that are not saved yet', async ({
+  page,
+  request,
+}) => {
+  await delaySaves(page, [0, 4000, 2000]);
+  const data = [trace({ x: [1, 2, 3], y: [1, 2, 3] })];
+  const graph = await openPlot(page, request, data, {});
+  await addNote(page, graph, 0, 0, 'note');
+  await page.waitForTimeout(800);
+  const line = (y) => ({ type: 'line', x0: 1, x1: 3, y0: y, y1: y });
+  for (const shapes of [[line(1.5)], [line(1.5), line(2.5)]]) {
+    await graph.evaluate((el, s) => Plotly.relayout(el, { shapes: s }), shapes);
+  }
+  await graph.locator('.annotation-text').click();
+  await page.locator('.annotate-editor input').press('Enter');
+  // the save of the first shape is answered in between
+  for (let i = 0; i < 14; i++) {
+    expect(await graph.evaluate((el) => el.layout.shapes.length)).toBe(2);
+    await page.waitForTimeout(500);
+  }
+});
+
 test('notes far apart on a log axis do not stack', async ({
   page,
   request,

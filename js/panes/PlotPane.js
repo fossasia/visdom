@@ -272,11 +272,13 @@ var PlotPane = (props) => {
 
   const frame = isHistory ? actualSelected : undefined;
 
-  // Save an edit, and remember it until the server answers.
+  // Save an edit, and remember it until the server answers, together with the
+  // unanswered edits before it.
   const saveLayout = (patch) => {
-    const saved = {};
-    for (const key in patch) saved[key] = JSON.stringify(patch[key]);
-    unansweredSaves.current.push({ frame, patch: saved });
+    const saves = unansweredSaves.current;
+    const edited = { ...saves.findLast((s) => s.frame === frame)?.edited };
+    for (const key in patch) edited[key] = JSON.stringify(patch[key]);
+    saves.push({ frame, edited });
     sendPlotLayoutUpdate(props.envID, props.id, patch, frame);
   };
 
@@ -453,15 +455,14 @@ var PlotPane = (props) => {
       seenLayouts.current.add(layout);
       const isOfFrame = (save) => save.frame === frame;
       const saves = unansweredSaves.current.filter(isOfFrame);
-      const answered = saves.findLastIndex(({ patch }) =>
-        Object.entries(patch).every(
+      const answered = saves.findLastIndex(({ edited }) =>
+        Object.entries(edited).every(
           ([key, value]) => JSON.stringify(layout[key]) === value
         )
       );
       const newer = answered === -1 ? [] : saves.slice(answered + 1);
-      for (const { patch } of newer) {
-        for (const key in patch) layout[key] = JSON.parse(patch[key]);
-      }
+      const edited = newer.at(-1)?.edited;
+      for (const key in edited) layout[key] = JSON.parse(edited[key]);
       unansweredSaves.current = unansweredSaves.current
         .filter((save) => !isOfFrame(save))
         .concat(newer);
