@@ -216,6 +216,8 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 refused_data["env_exists"] = bool(
                     escaped_eid and escaped_eid in self.state
                 )
+                if escaped_eid is not None:
+                    refused_data["canonical_eid"] = escaped_eid
             elif cmd == "table_edit":
                 payload = msg.get("data")
                 if isinstance(payload, dict):

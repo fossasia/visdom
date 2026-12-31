@@ -413,13 +413,15 @@ const ApiProvider = ({ children }) => {
   // Update the pane layout item in the backend.
   const sendPaneLayoutUpdate = (
     envID,
-    { i, h, w, x, y, moved, static: staticBool }
+    { i, h, w, x, y, moved, static: staticBool },
+    seq
   ) => {
     sendSocketMessage({
       cmd: 'layout_item_update',
       eid: envID,
       win: i,
       data: { i, h, w, x, y, moved, static: staticBool },
+      ...(seq !== undefined ? { seq } : {}),
     });
   };
 

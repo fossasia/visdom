@@ -1033,22 +1033,23 @@ def test_a_full_workspace_still_allows_table_deletes(
 
 
 @pytest.mark.parametrize(
-    "eid,present,expected_exists",
+    "eid,present,expected_exists,expected_canonical",
     [
-        ("new_fork", False, False),
-        ("main", True, True),
-        ("a/b", True, True),
-        ("", False, False),
-        (123, False, False),
+        ("new_fork", False, False, "new_fork"),
+        ("main", True, True, "main"),
+        ("a/b", True, True, "a_b"),
+        ("main ", True, True, "main"),
+        ("", False, False, ""),
+        (123, False, False, None),
     ],
 )
 def test_a_full_workspace_refuses_save_and_reports_env_exists(
-    gated_app, inline_executor, eid, present, expected_exists
+    gated_app, inline_executor, eid, present, expected_exists, expected_canonical
 ):
     gated_app.workspace_manager.full["ws-a"] = "out of storage"
     space = gated_app.workspace_env_manager.space("ws-a")
     space.state["main"] = {"jsons": {}, "reload": {}}
-    if present and eid != "main":
+    if present and (not isinstance(eid, str) or eid.strip() != "main"):
         space.state["a_b"] = {"jsons": {}, "reload": {}}
     sub = keyed_socket(
         SocketWrapper, gated_app, {"X-Visdom-Workspace": "alpha", "X-API-KEY": "key-a"}
@@ -1063,15 +1064,18 @@ def test_a_full_workspace_refuses_save_and_reports_env_exists(
     )
 
     msgs = [json.loads(m) for m in sub.messages]
+    expected_entry = {
+        "cmd": "save",
+        "eid": eid,
+        "win": None,
+        "op": None,
+        "prev_eid": "main",
+        "env_exists": expected_exists,
+    }
+    if expected_canonical is not None:
+        expected_entry["canonical_eid"] = expected_canonical
     assert [m["data"] for m in msgs if m["command"] == "storage_refused"] == [
-        {
-            "cmd": "save",
-            "eid": eid,
-            "win": None,
-            "op": None,
-            "prev_eid": "main",
-            "env_exists": expected_exists,
-        }
+        expected_entry
     ]
 
 
@@ -1104,6 +1108,7 @@ def test_a_full_workspace_save_refusal_reports_cold_lazy_env_exists(
             "op": None,
             "prev_eid": "main",
             "env_exists": True,
+            "canonical_eid": "cold_env",
         }
     ]
 
@@ -1113,6 +1118,7 @@ def test_a_full_workspace_save_refusal_reports_cold_lazy_env_exists(
     [
         ("update_comment", 7, 7),
         ("table_edit", 0, 0),
+        ("layout_item_update", 3, 3),
         ("update_comment", True, None),
         ("update_comment", "7", None),
         ("update_comment", 7.5, None),

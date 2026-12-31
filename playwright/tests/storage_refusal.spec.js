@@ -16,13 +16,16 @@ function buildRefusalFrames(msg, savedLayouts, extra = {}) {
     win: msg.win !== undefined ? msg.win : null,
     op: msg.op !== undefined ? msg.op : null,
   };
-  if (msg.seq !== undefined) {
+  if (msg.seq !== undefined && !extra.omitSeq) {
     data.seq = msg.seq;
   }
   if (msg.cmd === 'save') {
     data.prev_eid = msg.prev_eid !== undefined ? msg.prev_eid : null;
     if (extra.envExists !== undefined) {
       data.env_exists = extra.envExists;
+    }
+    if (extra.canonicalEid !== undefined) {
+      data.canonical_eid = extra.canonicalEid;
     }
   }
   if (msg.cmd === 'layout_item_update' && extra.item !== undefined) {
@@ -62,6 +65,7 @@ async function interceptStorageRefusal(
     getSavedLayouts = null,
     getRefusalExtra = null,
     gate = null,
+    getGate = null,
     onServerMessage = null,
   } = {}
 ) {
@@ -96,8 +100,9 @@ async function interceptStorageRefusal(
             getSavedLayouts ? getSavedLayouts() : savedLayouts,
             getRefusalExtra ? getRefusalExtra(msg) : {}
           );
-          if (gate) {
-            gate.then(() => queued.push(...frames));
+          const frameGate = getGate ? getGate(msg) : gate;
+          if (frameGate) {
+            frameGate.then(() => queued.push(...frames));
           } else {
             queued.push(...frames);
           }
@@ -157,7 +162,8 @@ async function interceptStorageRefusal(
           getRefusalExtra ? getRefusalExtra(msg) : {}
         );
         const deliver = () => frames.forEach((f) => ws.send(f));
-        if (gate) gate.then(deliver);
+        const frameGate = getGate ? getGate(msg) : gate;
+        if (frameGate) frameGate.then(deliver);
         else deliver();
         return;
       }
@@ -1759,6 +1765,401 @@ test.describe('Storage refusal UI rollback', () => {
         );
       })
       .toBe(true);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('preserves saved view across overlapping refused resizes on two panes', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-two-pane-view-' + Date.now();
+    for (const [win, content] of [
+      ['paneA', 'pane A text'],
+      ['paneB', 'pane B text'],
+    ]) {
+      const res = await request.post('/events', {
+        data: { eid, win, data: [{ type: 'text', content }] },
+      });
+      expect(res.ok()).toBeTruthy();
+    }
+
+    let markViewSaved;
+    const viewSaved = new Promise((resolve) => {
+      markViewSaved = resolve;
+    });
+    const releaseByWin = {};
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'layout_item_update',
+      {
+        getGate: (msg) =>
+          new Promise((resolve) => {
+            releaseByWin[msg.win] = resolve;
+          }),
+        onServerMessage: (raw) => {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.command === 'layout_update') {
+              const layouts = JSON.parse(parsed.data || '{}');
+              if (layouts[eid] && layouts[eid].wide) {
+                markViewSaved();
+              }
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        },
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const panes = page.locator('.layout .react-grid-item');
+    await expect(panes).toHaveCount(2);
+    const paneA = panes.filter({ hasText: 'pane A text' }).first();
+    const paneB = panes.filter({ hasText: 'pane B text' }).first();
+    await expect(paneA).toBeVisible();
+    await expect(paneB).toBeVisible();
+    const baseA = await paneA.boundingBox();
+    const baseB = await paneB.boundingBox();
+
+    // Save current layout as view "wide" (becomes active).
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('wide');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSaved;
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+
+    // Resize pane A, leaving its refusal held so view flips to "current".
+    const hA = await paneA.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(hA.x + hA.width / 2, hA.y + hA.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(hA.x + hA.width / 2 + 120, hA.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect.poll(() => Boolean(releaseByWin.paneA)).toBe(true);
+    await expect(page.locator('#viewDropdown')).toContainText('current');
+    await expect
+      .poll(async () => (await paneA.boundingBox()).width)
+      .toBeGreaterThan(baseA.width + 40);
+
+    // Resize pane B while pane A's refusal is still held.
+    const hB = await paneB.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(hB.x + hB.width / 2, hB.y + hB.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(hB.x + hB.width / 2 + 120, hB.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect.poll(() => Boolean(releaseByWin.paneB)).toBe(true);
+    await expect
+      .poll(async () => (await paneB.boundingBox()).width)
+      .toBeGreaterThan(baseB.width + 40);
+
+    // Release refusals in order: A then B.
+    releaseByWin.paneA();
+    await expect
+      .poll(async () =>
+        Math.abs((await paneA.boundingBox()).width - baseA.width)
+      )
+      .toBeLessThan(10);
+    releaseByWin.paneB();
+    await expect
+      .poll(async () =>
+        Math.abs((await paneB.boundingBox()).width - baseB.width)
+      )
+      .toBeLessThan(10);
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+    expect(refused).toHaveLength(2);
+    expect(Number.isInteger(refused[0].seq)).toBe(true);
+    expect(Number.isInteger(refused[1].seq)).toBe(true);
+    expect(refused[0].seq).not.toBe(refused[1].seq);
+  });
+
+  test('removes unsaved raw env alias when canonical env already exists', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const stamp = Date.now();
+    const srcEnv = 'refusal-alias-src-' + stamp;
+    const canonicalEnv = 'refusal-alias-' + stamp + '_tgt';
+    const rawAliasEnv = 'refusal-alias-' + stamp + '/tgt';
+    for (const [target, content] of [
+      [srcEnv, 'source alias env'],
+      [canonicalEnv, 'existing canonical env'],
+    ]) {
+      const res = await request.post('/events', {
+        data: { eid: target, win: 'txt', data: [{ type: 'text', content }] },
+      });
+      expect(res.ok()).toBeTruthy();
+    }
+
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => msg.cmd === 'save',
+      {
+        getRefusalExtra: () => ({
+          envExists: true,
+          canonicalEid: canonicalEnv,
+        }),
+      }
+    );
+
+    await page.goto('/env/' + srcEnv);
+    const pane = page.locator('.layout .window').first();
+    await expect(pane).toContainText('source alias env');
+
+    await page.locator('button[title="Manage Environments"]').click();
+    const envModal = page.locator('.env-manager');
+    const saveRow = envModal.locator('#env-save-name').locator('..');
+    await envModal.locator('#env-save-name').fill(rawAliasEnv);
+    await saveRow.getByRole('button').click();
+
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText([srcEnv]);
+    await expect(
+      envModal.locator('#env-tags-target option', { hasText: rawAliasEnv })
+    ).toHaveCount(0);
+    await expect(
+      envModal.locator('#env-tags-target option', { hasText: canonicalEnv })
+    ).toHaveCount(1);
+    expect(refused).toHaveLength(1);
+  });
+
+  test('does not let delayed superseded resize refusal undo newer accepted resize', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-resize-superseded-seq-' + Date.now();
+    const res = await request.post('/events', {
+      data: { eid, win: 'txt', data: [{ type: 'text', content: 'seq resize' }] },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = true;
+    let releaseFirst;
+    let firstItem = null;
+    let markViewsSaved;
+    const viewsSaved = new Promise((resolve) => {
+      markViewsSaved = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        getGate: () =>
+          new Promise((resolve) => {
+            releaseFirst = resolve;
+          }),
+        getRefusalExtra: () => (firstItem ? { item: firstItem } : {}),
+        onServerMessage: (raw) => {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.command === 'layout_update') {
+              const layouts = JSON.parse(parsed.data || '{}');
+              if (layouts[eid] && layouts[eid].narrow && layouts[eid].wide) {
+                markViewsSaved();
+              }
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        },
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+          eid + '_txt'
+        )
+      )
+      .not.toBeNull();
+    firstItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+    const initialBox = await gridItem.boundingBox();
+
+    // Save "narrow" and "wide" views, then select "narrow".
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('narrow');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSection.locator('#view-name').fill('wide');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewsSaved;
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'narrow' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('narrow');
+
+    // Refused resize #1 on "narrow" (held).
+    const h1 = await gridItem.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 90, h1.y + 30, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => Boolean(releaseFirst)).toBe(true);
+
+    // Switch to "wide" (supersedes resize #1), then accept a newer resize #2.
+    refuseEnabled = false;
+    await page.locator('#viewDropdown').click();
+    await page.locator('.dropdown-menu li', { hasText: 'wide' }).click();
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+
+    const h2 = await gridItem.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 180, h2.y + 70, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(initialBox.width + 80);
+    const acceptedBox = await gridItem.boundingBox();
+    await expect
+      .poll(async () => {
+        const r = await request.get(
+          '/download_env?eid=' + encodeURIComponent(eid)
+        );
+        if (!r.ok()) return 0;
+        const body = await r.json();
+        return body.reload && body.reload.txt ? body.reload.txt.w : 0;
+      })
+      .toBeGreaterThan(firstItem.w);
+
+    // Now release the stale refusal for superseded resize #1.
+    releaseFirst();
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await page.waitForTimeout(300);
+    expect(
+      Math.abs((await gridItem.boundingBox()).width - acceptedBox.width)
+    ).toBeLessThan(10);
+    await expect(page.locator('#viewDropdown')).toContainText('current');
+    expect(refused).toHaveLength(1);
+    expect(Number.isInteger(refused[0].seq)).toBe(true);
+  });
+
+  test('preserves accepted resize when older server omits seq', async ({
+    page,
+    request,
+  }, testInfo) => {
+    const eid = 'refusal-resize-no-seq-' + Date.now();
+    const res = await request.post('/events', {
+      data: { eid, win: 'txt', data: [{ type: 'text', content: 'no seq' }] },
+    });
+    expect(res.ok()).toBeTruthy();
+
+    let refuseEnabled = false;
+    let savedItem = null;
+    let markViewSaved;
+    const viewSaved = new Promise((resolve) => {
+      markViewSaved = resolve;
+    });
+    const refused = await interceptStorageRefusal(
+      page,
+      testInfo,
+      (msg) => refuseEnabled && msg.cmd === 'layout_item_update',
+      {
+        getRefusalExtra: () =>
+          savedItem ? { item: savedItem, omitSeq: true } : { omitSeq: true },
+        onServerMessage: (raw) => {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed.command === 'layout_update') {
+              const layouts = JSON.parse(parsed.data || '{}');
+              if (layouts[eid] && layouts[eid].wide) {
+                markViewSaved();
+              }
+            }
+          } catch {
+            // ignore non-JSON frames
+          }
+        },
+      }
+    );
+
+    await page.goto('/env/' + eid);
+    const gridItem = page.locator('.layout .react-grid-item').first();
+    await expect(gridItem).toBeVisible();
+    const initialBox = await gridItem.boundingBox();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+          eid + '_txt'
+        )
+      )
+      .not.toBeNull();
+    const initialItem = await page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || 'null'),
+      eid + '_txt'
+    );
+
+    // Save "wide" view (active), accept resize #1, then refuse resize #2
+    // with seq omitted (older server behavior).
+    const viewSection = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"] section[aria-label="Views"]'
+    );
+    await page.locator('button[title="Manage Views"]').click();
+    await viewSection.locator('#view-name').fill('wide');
+    await viewSection.getByRole('button', { name: 'Fork' }).click();
+    await viewSaved;
+    await viewSection.locator('#view-name').press('Escape');
+    await expect(viewSection).toHaveCount(0);
+    await expect(page.locator('#viewDropdown')).toContainText('wide');
+
+    const h1 = await gridItem.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(h1.x + h1.width / 2, h1.y + h1.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h1.x + h1.width / 2 + 120, h1.y + 40, { steps: 5 });
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await gridItem.boundingBox()).width)
+      .toBeGreaterThan(initialBox.width + 40);
+    const acceptedBox = await gridItem.boundingBox();
+    await expect
+      .poll(async () => {
+        const r = await request.get(
+          '/download_env?eid=' + encodeURIComponent(eid)
+        );
+        if (!r.ok()) return 0;
+        const body = await r.json();
+        return body.reload && body.reload.txt ? body.reload.txt.w : 0;
+      })
+      .toBeGreaterThan(initialItem.w);
+    const dl = await (
+      await request.get('/download_env?eid=' + encodeURIComponent(eid))
+    ).json();
+    savedItem = dl.reload.txt;
+
+    refuseEnabled = true;
+    const h2 = await gridItem.locator('.react-resizable-handle').boundingBox();
+    await page.mouse.move(h2.x + h2.width / 2, h2.y + h2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h2.x + h2.width / 2 + 160, h2.y + 60, { steps: 5 });
+    await page.mouse.up();
+
+    await expect(page.getByText('out of storage').first()).toBeVisible();
+    await expect
+      .poll(async () =>
+        Math.abs((await gridItem.boundingBox()).width - acceptedBox.width)
+      )
+      .toBeLessThan(10);
+    await expect(page.locator('#viewDropdown')).toContainText('current');
     expect(refused).toHaveLength(1);
   });
 });
