@@ -1,5 +1,7 @@
 import { POLLING_INTERVAL } from '../settings.js';
 
+const HANDSHAKE_TIMEOUT_MS = 10000;
+
 /**
  * Dispatch an array of raw server messages through a handler.
  *
@@ -58,12 +60,51 @@ class Poller {
     this.target =
       url.protocol + '//' + url.host + correctPathname() + 'socket_wrap';
     this.onmessage = _handleMessage;
-    fetch(this.target)
+    this.closed = false;
+    this.handshakeController =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.handshakeTimer = window.setTimeout(() => {
+      if (!this.closed) {
+        // eslint-disable-next-line no-console
+        console.error('[Visdom API] Polling handshake timed out.');
+        this.close();
+      }
+    }, HANDSHAKE_TIMEOUT_MS);
+    fetch(
+      this.target,
+      this.handshakeController
+        ? { signal: this.handshakeController.signal }
+        : undefined
+    )
       .then((res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         return res.json();
       })
       .then((data) => {
+        window.clearTimeout(this.handshakeTimer);
+        if (this.closed) {
+          return;
+        }
+        if (!data || !data.success || !data.sid) {
+          // eslint-disable-next-line no-console
+          console.error(
+            '[Visdom API] Polling handshake failed: missing or unsuccessful session ID.',
+            data
+          );
+          this.close();
+          return;
+        }
         this.finishSetup(data.sid);
+      })
+      .catch((err) => {
+        window.clearTimeout(this.handshakeTimer);
+        if (!this.closed) {
+          // eslint-disable-next-line no-console
+          console.error('[Visdom API] Polling handshake failed:', err);
+          this.close();
+        }
       });
   }
 
@@ -74,6 +115,11 @@ class Poller {
   };
 
   close = () => {
+    this.closed = true;
+    window.clearTimeout(this.handshakeTimer);
+    if (this.handshakeController) {
+      this.handshakeController.abort();
+    }
     this.onDisconnect();
     window.clearInterval(this.poller_id);
   };

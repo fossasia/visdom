@@ -26,10 +26,12 @@ const ApiProvider = ({ children }) => {
   // Send a low-level message to the server
   const sendSocketMessage = useCallback((data) => {
     const socket = _socket.current;
-    if (
-      !socket ||
-      (socket.readyState !== undefined && socket.readyState !== WebSocket.OPEN)
-    ) {
+    const isReady =
+      socket &&
+      (socket.readyState !== undefined
+        ? socket.readyState === WebSocket.OPEN
+        : Boolean(socket.sid));
+    if (!isReady) {
       // eslint-disable-next-line no-console
       console.error(
         '[Visdom API] Cannot send message: WebSocket is not connected.',
@@ -186,7 +188,19 @@ const ApiProvider = ({ children }) => {
   };
 
   const handleMessage = (evt) => {
-    var cmd = JSON.parse(evt.data);
+    var cmd;
+    try {
+      cmd = JSON.parse(evt.data);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('[Visdom API] Failed to parse WebSocket message:', e);
+      return;
+    }
+    if (!cmd || typeof cmd !== 'object') {
+      // eslint-disable-next-line no-console
+      console.error('[Visdom API] Ignoring non-object WebSocket message:', cmd);
+      return;
+    }
     switch (cmd.command) {
       case 'register':
         setSessionInfo((prev) => ({
@@ -236,8 +250,28 @@ const ApiProvider = ({ children }) => {
         break;
       }
       case 'tags_update': {
+        if (
+          !cmd.data ||
+          typeof cmd.data !== 'object' ||
+          Array.isArray(cmd.data)
+        ) {
+          // eslint-disable-next-line no-console
+          console.error(
+            '[Visdom API] Ignoring malformed tags_update message:',
+            cmd
+          );
+          break;
+        }
         const { eid, tags } = cmd.data;
-        if (pendingTagSync.current && eid && tags && typeof tags === 'object') {
+        if (!eid || !tags || typeof tags !== 'object' || Array.isArray(tags)) {
+          // eslint-disable-next-line no-console
+          console.error(
+            '[Visdom API] Ignoring malformed tags_update message:',
+            cmd
+          );
+          break;
+        }
+        if (pendingTagSync.current) {
           pendingTagSync.current.updates.set(eid, cmd.data);
         }
         apiHandlers.current.onTagsUpdate(cmd.data);
