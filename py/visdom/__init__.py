@@ -6588,29 +6588,38 @@ class Visdom(object):
             | np.ma.getmaskarray(target)
             | np.ma.getmaskarray(value)
         )
+        # Keep per-link colors aligned with the filtered link arrays.
+        link_colors = opts.get("linkcolor")
+        if isinstance(link_colors, list) and len(link_colors) == len(valid):
+            opts["linkcolor"] = [
+                color for color, keep in zip(link_colors, valid) if keep
+            ]
         source = np.asarray(source)[valid]
         target = np.asarray(target)[valid]
         value = np.asarray(value)[valid]
 
-        assert (source >= 0).all(), "sankey source indices must be non-negative"
-        assert (target >= 0).all(), "sankey target indices must be non-negative"
-        assert (
-            source == source.astype(int)
-        ).all(), "sankey source indices must be integers"
-        assert (
-            target == target.astype(int)
-        ).all(), "sankey target indices must be integers"
-        if (value.size and np.iscomplexobj(value)) or (
-            value.dtype == object
-            and any(
-                isinstance(weight, (complex, np.complexfloating)) for weight in value
-            )
-        ):
-            raise AssertionError("sankey link values must be real numbers")
-        if not (value >= 0).all():
-            raise AssertionError("sankey link values must be non-negative")
-        if np.any(value == np.inf):
-            raise AssertionError("sankey link values must be finite")
+        # No links remain, so there are no link values to validate.
+        if source.size:
+            assert (source >= 0).all(), "sankey source indices must be non-negative"
+            assert (target >= 0).all(), "sankey target indices must be non-negative"
+            assert (
+                source == source.astype(int)
+            ).all(), "sankey source indices must be integers"
+            assert (
+                target == target.astype(int)
+            ).all(), "sankey target indices must be integers"
+            if (value.size and np.iscomplexobj(value)) or (
+                value.dtype == object
+                and any(
+                    isinstance(weight, (complex, np.complexfloating))
+                    for weight in value
+                )
+            ):
+                raise AssertionError("sankey link values must be real numbers")
+            if not (value >= 0).all():
+                raise AssertionError("sankey link values must be non-negative")
+            if np.any(value == np.inf):
+                raise AssertionError("sankey link values must be finite")
 
         labels = labels if labels is not None else opts.get("labels")
         if labels is not None and len(source) > 0:
