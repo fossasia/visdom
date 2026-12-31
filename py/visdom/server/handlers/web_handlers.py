@@ -163,6 +163,10 @@ class UpdateHandler(BaseHandler):
     #: Per-point properties as (parent key, property, value Plotly defaults to).
     POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
 
+    #: Line properties an update can restyle. The client leaves them out unless
+    #: the caller chose them, so a missing one never resets an existing trace.
+    LINE_STYLE_PROPS = ("color", "dash")
+
     @staticmethod
     def point_prop(trace, parent, prop):
         """Read a per-point property, or None when the trace does not have it."""
@@ -205,6 +209,20 @@ class UpdateHandler(BaseHandler):
             if "text" not in current.split("+"):
                 return current + "+text"
         return current
+
+    @staticmethod
+    def changed_line_style(trace, new_trace):
+        """The line color and dash of ``new_trace`` that differ from ``trace``."""
+        new, current = new_trace.get("line"), trace.get("line")
+        if not isinstance(new, dict):
+            return {}
+        if not isinstance(current, dict):
+            current = {}
+        return {
+            prop: new[prop]
+            for prop in UpdateHandler.LINE_STYLE_PROPS
+            if isinstance(new.get(prop), str) and new[prop] != current.get(prop)
+        }
 
     @staticmethod
     def point_props_are_appendable(target, new_trace, args):
@@ -427,6 +445,9 @@ class UpdateHandler(BaseHandler):
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
             if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
+                return False
+            if UpdateHandler.changed_line_style(target, new_trace):
+                # A restyle is a change of its own, so let the diff describe it.
                 return False
             for key in ("error_x", "error_y", "error_z"):
                 incoming = new_trace.get(key)
@@ -867,6 +888,12 @@ class UpdateHandler(BaseHandler):
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )
+            line_style = UpdateHandler.changed_line_style(pdata[idx], new_trace)
+            if line_style:
+                line = pdata[idx].get("line")
+                if not isinstance(line, dict):
+                    line = pdata[idx]["line"] = {}
+                line.update(line_style)
             previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
