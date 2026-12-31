@@ -48,7 +48,7 @@ import ToastContainer from './toasts/ToastContainer';
 import { showToast } from './toasts/toastEvents';
 import ConnectionIndicator from './topbar/ConnectionIndicator';
 import EnvControls from './topbar/EnvControls';
-import FilterControls from './topbar/FilterControls';
+import FilterControls, { parseFilterRegex } from './topbar/FilterControls';
 import ViewControls from './topbar/ViewControls';
 import WorkspaceBadge from './topbar/WorkspaceBadge';
 import WidthProvider from './Width';
@@ -212,6 +212,7 @@ const App = () => {
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
+  const tagsSaveVersionRef = useRef({});
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
@@ -251,13 +252,12 @@ const App = () => {
   const keyLS = (key) => selection.envIDs[0] + '_' + key;
 
   // Ensure the regex filter is valid
-  const getValidFilter = (filter) => {
-    try {
-      return new RegExp(filter, 'i');
-    } catch (e) {
-      return new RegExp('', 'i');
-    }
-  };
+  const getValidFilter = (filter) => parseFilterRegex(filter).regex;
+
+  const filterValidation = useMemo(
+    () => parseFilterRegex(filterString),
+    [filterString]
+  );
 
   const showSavedStateRecoveryToast = () => {
     if (savedStateRecoveryToastShown.current) return;
@@ -652,8 +652,12 @@ const App = () => {
   };
 
   const onTagsSave = (env, tags) => {
+    const version = (tagsSaveVersionRef.current[env] || 0) + 1;
+    tagsSaveVersionRef.current[env] = version;
     return sendTagsUpdate(env, tags).done((savedTags) => {
-      onTagsUpdate({ eid: env, tags: savedTags });
+      if (tagsSaveVersionRef.current[env] === version) {
+        onTagsUpdate({ eid: env, tags: savedTags });
+      }
     });
   };
 
@@ -911,7 +915,7 @@ const App = () => {
     }
     let layoutLists = new Map();
     for (let envName of Object.keys(layoutsObj)) {
-      let layoutList = new Map();
+      let layoutList = new Map([[DEFAULT_LAYOUT, new Map()]]);
       for (let layoutName of Object.keys(layoutsObj[envName])) {
         let layoutMap = new Map();
         for (let contentID of Object.keys(layoutsObj[envName][layoutName])) {
@@ -921,7 +925,7 @@ const App = () => {
       }
       layoutLists.set(envName, layoutList);
     }
-    let currList = getCurrLayoutList();
+    let currList = layoutLists.get(selection.envIDs[0]) || new Map();
     let layoutID = selection.layoutID;
     if (!currList.has(selection.layoutID)) {
       // If the current view was deleted by someone else (eek)
@@ -1046,7 +1050,7 @@ const App = () => {
       if (item !== undefined) layoutById.set(item.i, item);
     }
 
-    let filter = getValidFilter(filterString);
+    let filter = filterValidation.regex;
 
     return Object.keys(storeData.panes).map((id) => {
       let pane = storeData.panes[id];
@@ -1106,7 +1110,7 @@ const App = () => {
   }, [
     storeData.panes,
     storeData.layout,
-    filterString,
+    filterValidation,
     focusedPaneID,
     selection.envIDs,
   ]);
@@ -1241,6 +1245,7 @@ const App = () => {
   let filterControl = (
     <FilterControls
       filter={filterString}
+      error={filterValidation.error}
       onFilterChange={(ev) => {
         let nextFilterString = ev.target.value;
         setFilterString(nextFilterString);
