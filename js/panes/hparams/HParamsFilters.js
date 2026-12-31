@@ -30,21 +30,23 @@ const entryFor = (spec, entry) =>
     : { values: [], includeMissing: true });
 
 const RangeFilter = ({ spec, entry, onChange }) => {
-  const scale = spec.scale || 1;
+  const normalized = spec.normalized;
   const bounds = [entry ? entry.lo : spec.min, entry ? entry.hi : spec.max];
-  const normalizedMin = spec.min / scale;
-  const normalizedSpan = spec.max / scale - normalizedMin;
-  const sliderMin = scale > 1 ? 0 : spec.min;
-  const sliderMax = scale > 1 ? 100 : spec.max;
+  const span = spec.max - spec.min;
+  const sliderMin = normalized ? 0 : spec.min;
+  const sliderMax = normalized ? 100 : spec.max;
   const toSliderValue = (value) =>
-    scale > 1
-      ? ((value / scale - normalizedMin) / normalizedSpan) * 100
-      : value;
+    !normalized
+      ? value
+      : Number.isFinite(span)
+        ? ((value - spec.min) / span) * 100
+        : ((value / 2 - spec.min / 2) / (spec.max / 2 - spec.min / 2)) * 100;
   const fromSliderValue = (value) => {
-    if (scale <= 1) return value;
+    if (!normalized) return value;
     if (value <= sliderMin) return spec.min;
     if (value >= sliderMax) return spec.max;
-    return (normalizedMin + (value / 100) * normalizedSpan) * scale;
+    const proportion = value / 100;
+    return spec.min * (1 - proportion) + spec.max * proportion;
   };
   const [dragging, setDragging] = useState(null);
   const sliderValue = dragging || bounds.map(toSliderValue);
@@ -56,10 +58,8 @@ const RangeFilter = ({ spec, entry, onChange }) => {
 
   const commit = (next) => {
     const toOriginalValue = (value, index) => {
-      if (scale <= 1) return value;
-      const current = toSliderValue(bounds[index]);
-      const tolerance = Number.EPSILON * Math.max(1, Math.abs(current)) * 4;
-      if (Math.abs(value - current) <= tolerance) return bounds[index];
+      if (!normalized) return value;
+      if (value === toSliderValue(bounds[index])) return bounds[index];
       return fromSliderValue(value);
     };
     setDragging(null);

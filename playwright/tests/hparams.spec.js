@@ -87,6 +87,7 @@ test.describe('HParams Pane', () => {
     additionalEnvs = [wideEid, ...wideEnvs];
     const wideIntegerValues = [-1e308, 0, 1e308, 2e307, -2e307];
     const ordinaryLargeValues = [1e16, 1e16 + 2, 1e16 + 4, 1e16 + 6, 1e16 + 8];
+    const learningRates = [2e-5, 3e-5, 5e-5, 4e-5, 2.5e-5];
     for (const [index, env] of wideEnvs.entries()) {
       const response = await request.post('/experiments/log', {
         data: {
@@ -95,6 +96,7 @@ test.describe('HParams Pane', () => {
             wide_range: wideValues[index],
             wide_integer_range: wideIntegerValues[index],
             ordinary_large_range: ordinaryLargeValues[index],
+            learning_rate: learningRates[index],
           },
         },
       });
@@ -114,9 +116,8 @@ test.describe('HParams Pane', () => {
       const integerRange = label === 'wide_integer_range';
       const min = integerRange ? -1e308 : wideValues[0];
       const max = integerRange ? 1e308 : wideValues[2];
-      const scale = Math.max(Math.abs(min), Math.abs(max));
-      const sliderMin = scale > 1 ? '0' : String(min);
-      const sliderMax = scale > 1 ? '100' : String(max);
+      const sliderMin = '0';
+      const sliderMax = '100';
       await expect(handles).toHaveCount(2);
       await expect(handles.first()).toHaveAttribute('aria-valuemin', sliderMin);
       await expect(handles.first()).toHaveAttribute('aria-valuemax', sliderMax);
@@ -151,6 +152,30 @@ test.describe('HParams Pane', () => {
         ).toHaveText(String(min));
       }
     }
+
+    const learningRateFilter = page
+      .locator('.hparams-filter-row')
+      .filter({ hasText: 'learning_rate' });
+    const learningRateHandles = learningRateFilter.locator('.rc-slider-handle');
+    await expect(learningRateHandles.first()).toHaveAttribute(
+      'aria-valuemin',
+      '0'
+    );
+    await expect(learningRateHandles.first()).toHaveAttribute(
+      'aria-valuemax',
+      '100'
+    );
+    await learningRateHandles.first().focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(learningRateHandles.first()).toHaveAttribute(
+      'aria-valuenow',
+      '1'
+    );
+    await expect(learningRateHandles.first()).toHaveAttribute(
+      'aria-valuetext',
+      '2.030e-5'
+    );
+    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(1);
 
     const ordinaryFilter = page
       .locator('.hparams-filter-row')
