@@ -1334,9 +1334,7 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        args = _decode_json_body(self.request.body)
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))

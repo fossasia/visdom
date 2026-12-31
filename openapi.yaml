@@ -323,31 +323,35 @@ paths:
     post:
       operationId: listEnvironments
       tags: [Environment]
-      summary: List all available environments
+      summary: List environments or read an environment's windows
       description: >
-        Returns a JSON array of all environment IDs currently loaded in
-        the server state. The request body is ignored but must be valid
-        JSON (an empty object `{}` is sufficient).
+        An empty body or JSON whitespace alone lists the environment IDs.
+        An object with an eid returns that environment's windows.
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
               type: object
-              description: Request body is ignored. Send an empty object.
+              properties:
+                eid: {type: [string, "null"]}
       responses:
         "200":
-          description: JSON array of environment IDs.
+          description: Environment IDs or a map of window IDs to pane data.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  type: string
-                examples:
-                  - ["main", "experiment_1", "experiment_2"]
+                oneOf:
+                  - type: array
+                    items: {type: string}
+                  - type: object
+                    additionalProperties: {type: object}
         "400":
-          description: Authentication required but not provided (when login is enabled).
+          description: Malformed JSON or a JSON value other than an object.
+        "401":
+          description: Login required.
+        "404":
+          description: Unknown environment.
 
   /fork_env:
     post:
