@@ -218,12 +218,16 @@ LOGGED_ENDPOINTS = frozenset(
         "events",
         "update",
         "delete_env",
+        "fork_env",
         "experiments/log",
         "experiments/tags",
         "experiments/hparams",
         "experiments/hparams/update",
     }
 )
+
+# Held while a line is added, so threads sharing a log don't mix theirs.
+_LOG_LOCK = threading.Lock()
 
 # requests' (connect, read) for a POST. The read half is unbounded because a
 # send can carry a video the server is still writing out; a caller that
@@ -2425,7 +2429,7 @@ class Visdom(object):
         self.socket_thread.start()
 
     # Utils
-    def _log(self, msg, endpoint):
+    def _log(self, msg, endpoint, at=None):
         if self.log_to_filename is None or endpoint not in LOGGED_ENDPOINTS:
             return
         # get_tags shares its endpoint with set_tags; only the write is kept.
@@ -2433,18 +2437,15 @@ class Visdom(object):
             return
         if endpoint in ("experiments/log", "experiments/tags"):
             # keep when the write was made, so a replay uses that time
-            msg = dict(msg, timestamp=time.time())
-        with open(self.log_to_filename, "a+") as log_file:
-            log_file.write(
-                json.dumps(
-                    [
-                        endpoint,
-                        msg,
-                    ],
-                    cls=NanSafeEncoder,
-                )
-                + "\n"
-            )
+            msg = dict(msg, timestamp=time.time() if at is None else at)
+        line = json.dumps([endpoint, msg], cls=NanSafeEncoder).encode() + b"\n"
+        with _LOG_LOCK, open(self.log_to_filename, "ab+") as log_file:
+            if log_file.seek(0, os.SEEK_END):
+                log_file.seek(-1, os.SEEK_END)
+                if log_file.read(1) != b"\n":
+                    # a crash cut the last line short: don't join this one to it
+                    line = b"\n" + line
+            log_file.write(line)
 
     @property
     def _last_response_status(self):
@@ -2580,7 +2581,15 @@ class Visdom(object):
         if "win" in msg and msg["win"] is None and create:
             msg["win"] = get_new_window_id()
 
-        if not from_log:
+        # The server can turn an experiment call down, so it is logged after the
+        # reply, and only if a replay should make it.
+        judged = not (from_log or self.offline) and (
+            endpoint == "fork_env" or endpoint.startswith("experiments/")
+        )
+        if judged:
+            sent_at = time.time()
+            self._last_response_status = None
+        elif not from_log:
             self._log(msg, endpoint)
 
         # A tracked plot in another thread can restore the hook during a send.
@@ -2634,6 +2643,15 @@ class Visdom(object):
                     print("-" * 60)
                     traceback.print_exc()
                 return False
+        finally:
+            # Refused as invalid (400), or as the run is over (409): not logged. A
+            # finish is, since a retry gets 409 for the finish that went through.
+            status = self._last_response_status
+            if judged and (
+                status not in (400, 409)
+                or (status == 409 and msg.get("action") == "finish")
+            ):
+                self._log(msg, endpoint, sent_at)
 
     def save(self, envs):
         """
@@ -3209,7 +3227,8 @@ class Visdom(object):
 
         Experiment calls are replayed too, metric, log and tag writes stamped
         with the time they were made. An env deleted in the log is deleted at
-        the same point, so a run started in it again begins afresh. Metrics are
+        the same point, so a run started in it again begins afresh, and a fork is
+        made again where it was made. Metrics are
         appended, so a run still running gets them again if the log is
         replayed twice; a run the server already has finished keeps its
         metrics and status (its tags are set again, since tags can change
@@ -3218,21 +3237,27 @@ class Visdom(object):
         run missing some of its calls would look complete. An hparams pane
         that can't be written is warned about too; it shows runs rather than
         recording one, so it doesn't hold a finish back. A line that can't be
-        read, such as one cut short by a crash, is skipped with a warning.
+        read, such as one cut short by a crash, is skipped with a warning; if it
+        held an experiment call, the runs going at that point aren't finished.
         """
         with open(log_filename, encoding="utf-8", errors="replace") as f:
             log_entries = f.readlines()
-        failed = Counter()
-        finished = set()
+        failed = Counter()  # calls each env's run is missing
+        dropped = Counter()  # window calls that failed
+        late = Counter()  # calls refused after this replay finished the run
+        running, done, finished = set(), set(), set()
         for number, entry in enumerate(log_entries, 1):
+            cut = False
             try:
                 endpoint, msg = json.loads(entry)
             except (ValueError, TypeError, RecursionError):
                 endpoint = msg = None
+                cut = entry.startswith('["experiments/')
             if (
                 not isstr(endpoint)
                 or not isinstance(msg, dict)
                 or not (msg.get("eid") is None or isstr(msg.get("eid")))
+                or (endpoint == "fork_env" and not isstr(msg.get("prev_eid")))
             ):
                 if entry.strip():
                     logger.warning(
@@ -3241,22 +3266,11 @@ class Visdom(object):
                         number,
                         log_filename,
                     )
+                if cut:
+                    # it can't say which run lost the call, so none looks complete
+                    failed.update(running)
                 continue
-            if not endpoint.startswith("experiments/"):
-                eid = msg.get("eid")
-                self._last_response_status = None
-                self._send(msg, endpoint, from_log=True)
-                # a new run starts here only if the env really went (main never does)
-                if (
-                    endpoint == "delete_env"
-                    and self._last_response_status == 200
-                    and isstr(eid)
-                    and eid.strip() != "main"
-                ):
-                    failed.pop(eid, None)
-                    finished.discard(eid)
-                continue
-            eid = msg.get("eid")
+            eid = _url_eid(self.env if msg.get("eid") is None else msg["eid"])
             finish = endpoint == "experiments/log" and msg.get("action") == "finish"
             if finish and failed[eid]:
                 logger.warning(
@@ -3268,9 +3282,54 @@ class Visdom(object):
                 continue
             self._last_response_status = None
             reply = self._send(msg, endpoint, from_log=True)
-            if self.offline or _replay_recorded(endpoint, msg, reply):
+            status = self._last_response_status
+            refused = reply is False or (status is not None and status >= 400)
+            if endpoint == "delete_env":
+                if refused:
+                    logger.warning("replay_log: deleting the env %r failed", eid)
+                    failed[eid] += 1  # a run started again is mixed with the old one
+                elif status == 200 and eid != "main":
+                    # a new run starts here only if the env really went (main
+                    # never does)
+                    for seen in (failed, late):
+                        seen.pop(eid, None)
+                    for seen in (running, done, finished):
+                        seen.discard(eid)
                 continue
-            if self._last_response_status == 409:
+            if endpoint == "fork_env":
+                if not self.offline and reply != eid:  # the server names the fork
+                    logger.warning(
+                        "replay_log: forking the env %r into %r failed",
+                        msg["prev_eid"],
+                        eid,
+                    )
+                    failed[eid] += 1
+                    continue
+                # the fork is a copy, so its run is missing what the source's is
+                source = _url_eid(msg["prev_eid"])
+                failed[eid] = failed[source]
+                late.pop(eid, None)
+                for seen in (running, done, finished):
+                    if source in seen:
+                        seen.add(eid)
+                    else:
+                        seen.discard(eid)
+                continue
+            if not endpoint.startswith("experiments/"):
+                if refused or reply == "win does not exist":
+                    dropped[eid] += 1
+                continue
+            if self.offline or _replay_recorded(endpoint, msg, reply):
+                if finish:
+                    running.discard(eid)
+                    done.add(eid)
+                elif not endpoint.startswith("experiments/hparams"):
+                    running.add(eid)
+                continue
+            if status == 409 and eid in done:
+                if not finish:
+                    late[eid] += 1
+            elif status == 409:
                 # the server has this run finished already, so nothing is lost
                 finished.add(eid)
             elif finish:
@@ -3288,16 +3347,20 @@ class Visdom(object):
                 )
             else:
                 failed[eid] += 1
-        for eid in sorted(finished, key=str):
+        for eid in sorted(finished):
             logger.warning(
                 "replay_log: the experiment for %r is already finished on the"
                 " server, so the logged calls it refused were not applied again",
                 eid,
             )
-        for eid, count in failed.items():
-            logger.warning(
-                "replay_log: %d logged experiment call(s) for %r failed", count, eid
-            )
+        for counts, text in (
+            (late, "%d call(s) logged after the run in %r finished were refused"),
+            (failed, "%d logged experiment call(s) for %r failed"),
+            (dropped, "%d logged window call(s) for %r failed"),
+        ):
+            for eid, count in counts.items():
+                if count:  # a fork copies a count of 0 too
+                    logger.warning("replay_log: " + text, count, eid)
 
     def restore_run(self, json_path, env=None, delay=None):
         """Replay plots from a run recorded with ``record_data=True``.
