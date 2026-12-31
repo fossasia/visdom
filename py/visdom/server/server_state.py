@@ -16,6 +16,7 @@ the "accessor functions on the state" abstraction referenced by the handler
 TODOs, and a natural future home for the data_model classes.
 """
 
+import json
 import logging
 import threading
 import time
@@ -33,7 +34,7 @@ from visdom.utils.server_utils import (
     run_on_storage_executor,
     snapshot_env,
 )
-from visdom.utils.shared_utils import warn_once
+from visdom.utils.shared_utils import NanSafeEncoder, warn_once
 
 
 class StateAccessorsMixin:
@@ -212,6 +213,7 @@ class ServerState:
         # the reason this facade exists: a value copied onto a handler would go
         # stale, but a call through ``server_state`` never does.
         self._layouts = self._load_layouts()
+        self._layouts_acks = {}
         self._socket_wrap_monitor = None
         self.dirty_envs = Counter()
         self._pending_save_counts = {}
@@ -269,6 +271,70 @@ class ServerState:
 
     def set_layouts(self, layouts):
         self._layouts = layouts
+
+    def get_layouts_ack(self, client_id):
+        return self._layouts_acks.get(client_id)
+
+    def record_layouts_ack(self, client_id, save_id):
+        if not isinstance(client_id, str) or not client_id:
+            return
+        if not isinstance(save_id, int) or isinstance(save_id, bool) or save_id <= 0:
+            return
+        if save_id > self._layouts_acks.get(client_id, 0):
+            self._layouts_acks[client_id] = save_id
+
+    def clear_layouts_ack(self, client_id):
+        self._layouts_acks.pop(client_id, None)
+
+    def remove_env_layouts(self, env):
+        """Drop saved views for a deleted environment.
+
+        Returns ``True`` when an entry was removed, ``False`` otherwise.
+        """
+        if not self._layouts or not isinstance(env, str):
+            return False
+        try:
+            layouts = json.loads(self._layouts)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(layouts, dict) or env not in layouts:
+            return False
+        del layouts[env]
+        self._layouts = json.dumps(layouts, cls=NanSafeEncoder)
+        return True
+
+    def apply_layout_op(self, op):
+        """Apply a single saved-view set/delete operation to ``self._layouts``.
+
+        Returns ``True`` when the op is valid and applied, ``False`` otherwise.
+        """
+        if not isinstance(op, dict):
+            return False
+        env = op.get("env")
+        name = op.get("name")
+        if not isinstance(env, str) or not isinstance(name, str) or not name:
+            return False
+        try:
+            layouts = json.loads(self._layouts) if self._layouts else {}
+        except (TypeError, ValueError):
+            layouts = {}
+        if not isinstance(layouts, dict):
+            layouts = {}
+        env_layouts = layouts.get(env)
+        if not isinstance(env_layouts, dict):
+            env_layouts = {}
+        if op.get("delete"):
+            if name == "current":
+                return False
+            env_layouts.pop(name, None)
+        else:
+            layout_val = op.get("layout")
+            if not isinstance(layout_val, dict):
+                return False
+            env_layouts[name] = layout_val
+        layouts[env] = env_layouts
+        self._layouts = json.dumps(layouts, cls=NanSafeEncoder)
+        return True
 
     def save_layouts(self, layouts=None):
         """Persist the layout blob, defaulting to the one held in memory.

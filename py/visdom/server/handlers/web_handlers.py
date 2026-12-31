@@ -52,6 +52,7 @@ from visdom.utils.server_utils import (
     run_on_storage_executor,
     save_env_off_loop,
     save_envs_off_loop,
+    save_layouts_off_loop,
     snapshot_env,
     warm_env,
     window,
@@ -1365,6 +1366,17 @@ class DeleteEnvHandler(BaseHandler):
             return None
         handler.state.pop(eid, None)
         removal = delete_env_off_loop(handler, eid)
+        if handler.server_state.remove_env_layouts(eid):
+            save_layouts_off_loop(handler)
+            message = json.dumps(
+                {
+                    "command": "layout_update",
+                    "data": handler.server_state.get_layouts(),
+                },
+                cls=NanSafeEncoder,
+            )
+            for sub in list(handler.subs.values()):
+                sub.write_message(message)
         broadcast_envs(handler)
         return removal
 

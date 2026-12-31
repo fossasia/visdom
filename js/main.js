@@ -212,6 +212,8 @@ const App = () => {
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
+  const layoutSaveSeq = useRef(0);
+  const pendingSaveId = useRef(null);
   const tagsSaveVersionRef = useRef({});
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
@@ -483,8 +485,8 @@ const App = () => {
     }
   };
 
-  const onLayoutMessage = ({ data, update }) => {
-    if (update) parseLayoutsFromServer(data);
+  const onLayoutMessage = ({ data, update, saveId, rejectedSaveId }) => {
+    if (update) parseLayoutsFromServer(data, saveId, rejectedSaveId);
     else relayout();
   };
 
@@ -936,16 +938,30 @@ const App = () => {
     }
   };
 
-  const parseLayoutsFromServer = (layoutJSON) => {
+  const parseLayoutsFromServer = (layoutJSON, saveId, rejectedSaveId) => {
     // Handles syncing layout state from the server
-    if (layoutJSON.length == 0) {
+    const isAck = typeof saveId === 'number';
+    const isRejected = typeof rejectedSaveId === 'number';
+    const pendingId = pendingSaveId.current;
+    if (pendingId !== null) {
+      if (
+        (isAck && saveId === pendingId) ||
+        (isRejected && rejectedSaveId === pendingId)
+      ) {
+        pendingSaveId.current = null;
+      } else {
+        // Ignore older or concurrent broadcasts until our latest save is
+        // answered.
+        return;
+      }
+    }
+    if (layoutJSON.length == 0 && !isRejected) {
       return; // Skip totally blank updates, these are empty inits
     }
-    let layoutsObj = safeJsonParse(
-      layoutJSON,
-      null,
-      showServerLayoutErrorToast
-    );
+    let layoutsObj =
+      layoutJSON.length == 0
+        ? {}
+        : safeJsonParse(layoutJSON, null, showServerLayoutErrorToast);
     if (!layoutsObj) {
       return;
     }
@@ -961,20 +977,25 @@ const App = () => {
       }
       layoutLists.set(envName, layoutList);
     }
-    let currList = layoutLists.get(selection.envIDs[0]) || new Map();
-    let layoutID = selection.layoutID;
-    if (!currList.has(selection.layoutID)) {
-      // If the current view was deleted by someone else (eek)
-      layoutID = DEFAULT_LAYOUT;
-    }
-    setStoreMeta((prev) => ({
-      ...prev,
-      layoutLists: layoutLists,
-    }));
-    setSelection((prev) => ({
-      ...prev,
-      layoutID: layoutID,
-    }));
+    setStoreMeta((prev) => {
+      const nextLayoutLists = new Map(layoutLists);
+      prev.envList.forEach((env) => {
+        if (!nextLayoutLists.has(env)) {
+          nextLayoutLists.set(env, new Map([[DEFAULT_LAYOUT, new Map()]]));
+        }
+      });
+      return {
+        ...prev,
+        layoutLists: nextLayoutLists,
+      };
+    });
+    setSelection((prev) => {
+      const currList = layoutLists.get(prev.envIDs[0]) || new Map();
+      const layoutID = currList.has(prev.layoutID)
+        ? prev.layoutID
+        : DEFAULT_LAYOUT;
+      return prev.layoutID === layoutID ? prev : { ...prev, layoutID };
+    });
   };
 
   const publishEvent = (event) => {
@@ -985,17 +1006,40 @@ const App = () => {
     // Saves the current view as a new layout, pushes to the server
     let sorted = sortLayout(storeData.layout);
     let layoutMap = new Map();
+    let layoutObj = {};
     for (var idx = 0; idx < sorted.length; idx++) {
       let pane = storeData.panes[sorted[idx].i];
       let currLayout = getLayoutItem(storeData.layout, pane.id);
-      layoutMap.set(sorted[idx].i, [idx, currLayout.h, currLayout.w]);
+      const tuple = [idx, currLayout.h, currLayout.w];
+      layoutMap.set(sorted[idx].i, tuple);
+      layoutObj[sorted[idx].i] = tuple;
     }
-    let layoutLists = storeMeta.layoutLists;
-    layoutLists.get(selection.envIDs[0]).set(layoutName, layoutMap);
-    sendLayoutsSave(layoutLists);
+    const env = selection.envIDs[0];
+    const nextLayoutLists = new Map(storeMeta.layoutLists);
+    const envLayouts = new Map(nextLayoutLists.get(env));
+    if (!envLayouts.has(DEFAULT_LAYOUT)) {
+      envLayouts.set(DEFAULT_LAYOUT, new Map());
+    }
+    envLayouts.set(layoutName, layoutMap);
+    nextLayoutLists.set(env, envLayouts);
+    const seq = layoutSaveSeq.current + 1;
+    if (
+      !sendLayoutsSave(nextLayoutLists, {
+        saveId: seq,
+        op: { env, name: layoutName, layout: layoutObj },
+      })
+    ) {
+      showToast(
+        'Unable to save view because the server connection is unavailable.',
+        'error'
+      );
+      return;
+    }
+    layoutSaveSeq.current = seq;
+    pendingSaveId.current = seq;
     setStoreMeta((prev) => ({
       ...prev,
-      layoutLists: layoutLists,
+      layoutLists: nextLayoutLists,
     }));
     setSelection((prev) => ({
       ...prev,
@@ -1004,21 +1048,44 @@ const App = () => {
   };
 
   const onLayoutDelete = (name) => {
-    const layoutLists = new Map(storeMeta.layoutLists);
     const env = selection.envIDs[0];
-    const views = new Map(layoutLists.get(env));
-    if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
-    layoutLists.set(env, views);
-    sendLayoutsSave(layoutLists);
-    setStoreMeta((prev) => ({ ...prev, layoutLists }));
-    if (!views.has(selection.layoutID)) {
+    const views = storeMeta.layoutLists.get(env);
+    if (name === DEFAULT_LAYOUT || !views || !views.has(name)) return false;
+    const nextLayoutLists = new Map(storeMeta.layoutLists);
+    const nextViews = new Map(views);
+    nextViews.delete(name);
+    nextLayoutLists.set(env, nextViews);
+    const seq = layoutSaveSeq.current + 1;
+    if (
+      !sendLayoutsSave(nextLayoutLists, {
+        saveId: seq,
+        op: { env, name, delete: true },
+      })
+    ) {
+      showToast(
+        'Unable to delete view because the server connection is unavailable.',
+        'error'
+      );
+      return false;
+    }
+    layoutSaveSeq.current = seq;
+    pendingSaveId.current = seq;
+    setStoreMeta((prev) => ({ ...prev, layoutLists: nextLayoutLists }));
+    if (!nextViews.has(selection.layoutID)) {
       setSelection((prev) => ({ ...prev, layoutID: DEFAULT_LAYOUT }));
     }
+    return true;
   };
 
   // -------
   // effects
   // -------
+
+  useEffect(() => {
+    if (!connected) {
+      pendingSaveId.current = null;
+    }
+  }, [connected]);
 
   useEffect(() => {
     if (recoveredInvalidStateAtStartup) {

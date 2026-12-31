@@ -218,6 +218,8 @@ const ApiProvider = ({ children }) => {
         apiHandlers.current.onLayoutMessage({
           data: cmd.data,
           update: cmd.command === 'layout_update',
+          saveId: cmd.save_id,
+          rejectedSaveId: cmd.rejected_save_id,
         });
         break;
       case 'env_update': {
@@ -454,7 +456,7 @@ const ApiProvider = ({ children }) => {
   };
 
   // Save layout lists to the server
-  const sendLayoutsSave = (layoutLists) => {
+  const sendLayoutsSave = (layoutLists, options = {}) => {
     // pushes layouts to the server
     let objForm = {};
     for (let [envName, layoutList] of layoutLists) {
@@ -467,10 +469,17 @@ const ApiProvider = ({ children }) => {
       }
     }
     let exportForm = JSON.stringify(objForm);
-    sendSocketMessage({
+    const message = {
       cmd: 'save_layouts',
       data: exportForm,
-    });
+    };
+    if (options.saveId !== undefined) {
+      message.save_id = options.saveId;
+    }
+    if (options.op !== undefined) {
+      message.op = options.op;
+    }
+    return sendSocketMessage(message);
   };
 
   // ------- //

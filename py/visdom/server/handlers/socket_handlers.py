@@ -145,7 +145,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
             register_list[self.sid] = self
         return True
 
-    def broadcast_layouts(self, target_subs=None):
+    def broadcast_layouts(self, target_subs=None, save_id=None, rejected_save_id=None):
         """Push the saved layouts to subscribers.
 
         Lives on the base class because ``save_layouts`` is handled here, for
@@ -168,10 +168,15 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         # subscriber already registered: encoding per recipient made opening the
         # Nth tab re-encode the layouts for the N-1 tabs whose layouts had not
         # changed. (``open`` sends to ``[self]`` and was never the problem.)
-        message = json.dumps(
-            {"command": "layout_update", "data": self.server_state.get_layouts()},
-            cls=NanSafeEncoder,
-        )
+        payload = {
+            "command": "layout_update",
+            "data": self.server_state.get_layouts(),
+        }
+        if save_id is not None:
+            payload["save_id"] = save_id
+        if rejected_save_id is not None:
+            payload["rejected_save_id"] = rejected_save_id
+        message = json.dumps(payload, cls=NanSafeEncoder)
         for sub in target_subs:
             sub.write_message(message)
 
@@ -201,6 +206,14 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         )
         if refusal:
             notify(self, refusal, type="error", target_subs=[self])
+            if cmd == "save_layouts":
+                save_id = msg.get("save_id")
+                if (
+                    isinstance(save_id, int)
+                    and not isinstance(save_id, bool)
+                    and save_id > 0
+                ):
+                    self.broadcast_layouts([self], rejected_save_id=save_id)
             return
 
         elif cmd == "close":
@@ -331,6 +344,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 logging.info(f"closing environment {eid}")
                 self.state.pop(eid, None)
                 removal = delete_env_off_loop(self, eid)
+                if self.server_state.remove_env_layouts(eid):
+                    await save_layouts_off_loop(self)
+                    self.broadcast_layouts()
                 broadcast_envs(self)
                 # subscribers hear about the shorter env list at once, but the
                 # command is not finished until the files are gone: the polling
@@ -339,10 +355,35 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 await removal
 
         elif cmd == "save_layouts":
-            if "data" in msg:
+            save_op = msg.get("op")
+            save_id = msg.get("save_id")
+            has_save_id = (
+                isinstance(save_id, int)
+                and not isinstance(save_id, bool)
+                and save_id > 0
+            )
+            if save_op is not None:
+                applied = self.server_state.apply_layout_op(save_op)
+            elif "data" in msg:
                 self.server_state.set_layouts(msg.get("data"))
+                applied = True
+            else:
+                applied = False
+            if applied:
+                if has_save_id:
+                    self.server_state.record_layouts_ack(self.sid, save_id)
                 await save_layouts_off_loop(self)
-                self.broadcast_layouts()
+                if has_save_id and self in self.subs.values():
+                    others = [sub for sub in self.subs.values() if sub is not self]
+                    self.broadcast_layouts(others)
+                    self.broadcast_layouts(
+                        [self],
+                        save_id=self.server_state.get_layouts_ack(self.sid),
+                    )
+                else:
+                    self.broadcast_layouts()
+            elif has_save_id:
+                self.broadcast_layouts([self], rejected_save_id=save_id)
 
         elif cmd == "forward_to_vis":
             packet = msg.get("data")
@@ -942,6 +983,7 @@ class SocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
     def on_close(self):
         if self in list(self.subs.values()):
             self.subs.pop(self.sid, None)
+            self.server_state.clear_layouts_ack(self.sid)
 
 
 class SocketHandler(SocketHandlerOrWrapper):

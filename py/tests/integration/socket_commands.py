@@ -481,6 +481,88 @@ def test_save_layouts_without_data_is_a_noop(env):
     assert env.layouts == before
 
 
+def test_save_layouts_with_op_and_save_id_acks_and_merges(env):
+    tab_a = open_sub(env)
+    tab_b = open_sub(env)
+
+    send(
+        tab_a,
+        cmd="save_layouts",
+        save_id=1,
+        op={"env": "main", "name": "view_a", "layout": {"w1": [0, 10, 10]}},
+    )
+    a_after_a = last(tab_a, "layout_update")
+    b_after_a = last(tab_b, "layout_update")
+    assert a_after_a["save_id"] == 1
+    assert "save_acks" not in a_after_a
+    # Other subscribers must not see the sender's save_id or any socket id.
+    assert "save_id" not in b_after_a
+    assert "save_acks" not in b_after_a
+    assert tab_a.sid not in json.dumps(b_after_a)
+
+    send(
+        tab_b,
+        cmd="save_layouts",
+        save_id=1,
+        op={"env": "main", "name": "view_b", "layout": {"w2": [1, 10, 10]}},
+    )
+
+    msg_b = last(tab_b, "layout_update")
+    msg_a = last(tab_a, "layout_update")
+    data = json.loads(msg_b["data"])
+    assert data["main"]["view_a"] == {"w1": [0, 10, 10]}
+    assert data["main"]["view_b"] == {"w2": [1, 10, 10]}
+    assert msg_b["save_id"] == 1
+    assert "save_id" not in msg_a
+    assert "save_acks" not in msg_a
+    assert tab_b.sid not in json.dumps(msg_a)
+
+    # Deleting one view preserves the sibling view added by the other tab.
+    send(
+        tab_a,
+        cmd="save_layouts",
+        save_id=2,
+        op={"env": "main", "name": "view_a", "delete": True},
+    )
+    msg_after_del = last(tab_a, "layout_update")
+    data_after_del = json.loads(msg_after_del["data"])
+    assert "view_a" not in data_after_del["main"]
+    assert data_after_del["main"]["view_b"] == {"w2": [1, 10, 10]}
+    assert msg_after_del["save_id"] == 2
+    assert "save_acks" not in msg_after_del
+
+
+def test_save_layouts_invalid_op_returns_rejected_save_id(env):
+    sub = open_sub(env)
+
+    send(
+        sub,
+        cmd="save_layouts",
+        save_id=7,
+        op={"env": "main", "name": "current", "delete": True},
+    )
+
+    msg = last(sub, "layout_update")
+    assert msg["rejected_save_id"] == 7
+    assert "save_acks" not in msg
+
+
+def test_delete_env_removes_saved_views_from_layouts(env, inline_executor):
+    sub = open_sub(env)
+    send(
+        sub,
+        cmd="save_layouts",
+        save_id=1,
+        op={"env": "expt", "name": "saved", "layout": {"w1": [0, 10, 10]}},
+    )
+    assert "expt" in json.loads(env.layouts)
+
+    send(sub, cmd="delete_env", eid="expt")
+
+    assert "expt" not in json.loads(env.layouts)
+    assert "expt" not in json.loads(env.storage.load_layouts())
+
+
 # -- layout_item_update ------------------------------------------------------
 
 
