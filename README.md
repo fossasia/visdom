@@ -104,11 +104,13 @@ From the main page it is possible to toggle between different environments using
 #### Downloading an Environment
 
 Select one environment and click **Download Environment JSON** to back up its
-panes and layout, even in read-only mode. The authenticated endpoint
-`GET /download_env?eid=main` returns the same JSON file for `main`. Use the
-exact environment ID from the selector; unknown IDs return 404. Upload the
-file on a writable server with `/upload_env` to restore it under a new ID
-without overwriting the original.
+panes, layout, and experiment metadata (when present), even in read-only mode.
+The authenticated endpoint `GET /download_env?eid=main` returns the same JSON
+file for `main`. Use the exact environment ID from the selector; unknown IDs
+return 404. Upload the file on a writable server with `/upload_env` to restore
+it (including validated experiment metadata retargeted to the new ID) without
+overwriting the original. Legacy exports containing only panes and layout remain
+supported.
 
 #### Comparing Environments
 

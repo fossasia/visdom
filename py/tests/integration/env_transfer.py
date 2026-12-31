@@ -202,6 +202,116 @@ class TestUploadEnvRejections(UploadTestCase):
                 self.assertIn("Visdom JSON", body["error"])
                 self.assertEqual(set(self.get_envs()), before)
 
+    def test_malformed_experiment_metadata_is_rejected_without_creating_env(self):
+        bad_experiments = (
+            None,
+            "not an object",
+            [],
+            {},
+            {"env_id": 123},
+            {"env_id": "run", "status": "bogus"},
+            {"env_id": "run", "name": 42},
+            {"env_id": "run", "created_at": "yesterday"},
+            {"env_id": "run", "created_at": 10**400},
+            {"env_id": "run", "params": "not-a-list"},
+            {"env_id": "run", "params": [{"value": 1}]},
+            {
+                "env_id": "run",
+                "params": [{"key": "lr", "value": 0.1}, {"key": "lr", "value": 0.2}],
+            },
+            {"env_id": "run", "metrics": ["not-a-dict"]},
+            {"env_id": "run", "metrics": [{"key": "loss"}]},
+            {"env_id": "run", "metrics": [{"key": "loss", "value": "bad"}]},
+            {"env_id": "run", "metrics": [{"key": "loss", "value": 1.0, "step": True}]},
+            {"env_id": "run", "tags": [{"key": "k", "value": ["nested"]}]},
+            {"env_id": "run", "tags": [{"key": "k", "value": 123}]},
+            {
+                "env_id": "run",
+                "tags": [{"key": "k", "value": "a"}, {"key": "k", "value": "b"}],
+            },
+            {
+                "env_id": "run",
+                "tags": [{"key": f"k{i}", "value": "v"} for i in range(21)],
+            },
+            {"env_id": "run", "alerts": [{"key": "loss", "condition": "invalid"}]},
+            {
+                "env_id": "run",
+                "alerts": [
+                    {"key": "loss", "condition": ">", "threshold": 1.0},
+                    {"key": "loss", "condition": ">", "threshold": 2.0},
+                ],
+            },
+        )
+        for bad in bad_experiments:
+            with self.subTest(experiment=bad):
+                before = set(self.get_envs())
+                payload = {**self.exported_env(), "experiment": bad}
+                resp, body = self.upload_json("run.json", payload)
+                self.assertEqual(resp.code, 400)
+                self.assertFalse(body["success"])
+                self.assertIn("experiment", body["error"].lower())
+                self.assertEqual(set(self.get_envs()), before)
+
+
+class TestUploadEnvExperimentMetadata(UploadTestCase):
+    """Experiment metadata survives upload, is retargeted, and broadcasts tags."""
+
+    def _experiment_blob(self, env_id="original_run"):
+        return {
+            "env_id": env_id,
+            "name": "ResNet50",
+            "description": "exported run",
+            "status": "finished",
+            "created_at": 1700000000.0,
+            "finished_at": 1700000100.0,
+            "params": [{"key": "lr", "value": 0.001, "dtype": "float"}],
+            "metrics": [
+                {"key": "loss", "value": 0.25, "step": 1, "timestamp": 1700000050.0}
+            ],
+            "tags": [{"key": "model", "value": "resnet"}],
+            "alerts": [],
+        }
+
+    def test_uploaded_experiment_is_preserved_retargeted_and_searchable(self):
+        payload = {**self.exported_env(), "experiment": self._experiment_blob("src")}
+        resp, body = self.upload_json("src.json", payload)
+        self.assertEqual(resp.code, 200)
+        new_eid = body["eid"]
+
+        stored = self._app.state[new_eid]["experiment"]
+        self.assertEqual(stored["env_id"], new_eid)
+        self.assertEqual(stored["name"], "ResNet50")
+        self.assertEqual(
+            stored["params"], [{"key": "lr", "value": 0.001, "dtype": "float"}]
+        )
+
+        search_resp = self.post_json(
+            "/experiments/search", {"query": 'tag.model = "resnet"'}
+        )
+        self.assertEqual(search_resp.code, 200)
+        found_ids = [
+            item["env_id"] for item in json.loads(search_resp.body)["experiments"]
+        ]
+        self.assertIn(new_eid, found_ids)
+        self.assertNotIn("src", found_ids)
+
+    def test_uploaded_tags_are_broadcast_to_connected_subscribers(self):
+        socket = FakeSocket(sid="sub_tags", eid="main")
+        self._app.subs["sub_tags"] = socket
+
+        payload = {**self.exported_env(), "experiment": self._experiment_blob("src")}
+        resp, body = self.upload_json("src.json", payload)
+        self.assertEqual(resp.code, 200)
+        new_eid = body["eid"]
+
+        tag_messages = [
+            msg for msg in socket.sent if msg.get("command") == "tags_update"
+        ]
+        self.assertTrue(tag_messages)
+        self.assertEqual(
+            tag_messages[-1]["data"], {"eid": new_eid, "tags": {"model": "resnet"}}
+        )
+
 
 class TestForkEnvTransfer(VisdomHTTPTestCase):
     def test_the_new_id_is_returned(self):

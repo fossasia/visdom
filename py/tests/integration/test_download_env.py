@@ -135,3 +135,68 @@ class TestDownloadEnv(AsyncHTTPTestCase):
 
             oversized_upload = upload_bytes(serialized)
             assert oversized_upload.code == 413
+
+    def test_experiment_metadata_round_trip(self):
+        experiment = {
+            "env_id": "exp_run",
+            "name": "ResNet50",
+            "description": "baseline run",
+            "status": "finished",
+            "created_at": 1700000000.0,
+            "finished_at": 1700000100.0,
+            "params": [{"key": "lr", "value": 0.001, "dtype": "float"}],
+            "metrics": [
+                {"key": "loss", "value": 0.25, "step": 1, "timestamp": 1700000050.0}
+            ],
+            "tags": [{"key": "model", "value": "resnet"}],
+            "alerts": [
+                {
+                    "key": "loss",
+                    "condition": ">",
+                    "threshold": 1.0,
+                    "for_steps": 1,
+                    "patience": None,
+                    "goal": None,
+                    "action": "toast",
+                    "message": "",
+                    "created_at": 1700000010.0,
+                    "streak": 0,
+                    "fire_count": 0,
+                    "last_fired_at": None,
+                    "last_fired_step": None,
+                    "best": None,
+                    "since_best": 0,
+                }
+            ],
+        }
+        payload = {**self.dashboard, "experiment": experiment}
+        (self.env_path / "exp_run.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        self._app.state["exp_run"] = payload
+
+        response = self.download("exp_run")
+        assert response.code == 200
+        exported = json.loads(response.body)
+        assert exported["experiment"] == experiment
+
+        body = (
+            b"--dashboard\r\n"
+            b'Content-Disposition: form-data; name="file"; '
+            b'filename="visdom-exp_run.json"\r\n'
+            b"Content-Type: application/json\r\n\r\n"
+            + response.body
+            + b"\r\n--dashboard--\r\n"
+        )
+        upload = self.fetch(
+            "/vis/upload_env",
+            method="POST",
+            headers={"Content-Type": "multipart/form-data; boundary=dashboard"},
+            body=body,
+        )
+        assert upload.code == 200
+        restored = json.loads(upload.body)["eid"]
+
+        re_downloaded = json.loads(self.download(restored).body)
+        expected_experiment = {**experiment, "env_id": restored}
+        assert re_downloaded["experiment"] == expected_experiment
