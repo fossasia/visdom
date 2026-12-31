@@ -290,6 +290,12 @@ function renderContent(id, pane, pc) {
       )
       : [];
     if (dataPts.length) {
+      const escText = (s) => String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
       const palette = [
         '#1f78b4', '#b2df8a', '#33a02c', '#fb9a99', '#e31a1c',
         '#fdbf6f', '#ff7f00', '#6a3d9a', '#cab2d6', '#cccc00',
@@ -311,20 +317,30 @@ function renderContent(id, pane, pc) {
           && groupKey >= 0
           ? Math.floor(groupKey) % palette.length
           : 0;
-        const texts = pts.map((p) => {
+        const rawTexts = pts.map((p) => {
           const parts = [];
-          if (p.name != null) parts.push(String(p.name));
-          if (p.label != null) parts.push('Label: ' + String(p.label));
+          if (p.name != null) parts.push(escText(p.name));
+          if (p.label != null) parts.push('Label: ' + escText(p.label));
           return parts.join(' - ');
         });
+        const hasAnyText = rawTexts.some((s) => s.length);
+        const texts = hasAnyText
+          ? rawTexts.map((s, idx) => (
+            s.length
+              ? s
+              : '(' + pts[idx].position[0] + ', ' + pts[idx].position[1] + ')'
+          ))
+          : rawTexts;
         traces.push({
           type: 'scatter',
           mode: 'markers',
-          name: uniformLabel ? String(firstLabel) : 'Group ' + String(groupKey),
+          name: uniformLabel
+            ? escText(firstLabel)
+            : 'Group ' + escText(groupKey),
           x: pts.map((p) => p.position[0]),
           y: pts.map((p) => p.position[1]),
           text: texts,
-          hoverinfo: texts.some((s) => s.length) ? 'text' : 'x+y',
+          hoverinfo: hasAnyText ? 'text' : 'x+y',
           marker: {
             size: 6,
             opacity: 0.85,
@@ -339,6 +355,7 @@ function renderContent(id, pane, pc) {
         autosize: true,
         margin: { t: 20, b: 30, l: 30, r: 10 },
         showlegend: traces.length > 1,
+        yaxis: { scaleanchor: 'x', scaleratio: 1 },
       }, { responsive: true, modeBarButtonsToRemove: ['sendDataToCloud'] });
       plotEls[id] = w;
       return;

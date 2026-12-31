@@ -7,6 +7,7 @@
  *
  */
 
+const crypto = require('crypto');
 const { test, expect } = require('@playwright/test');
 const { runDemo, closeEnvs } = require('../support/helpers');
 
@@ -87,21 +88,43 @@ test.describe('Test Export Env as HTML', () => {
     context,
     request,
   }) => {
-    const env = `export_embeddings_${Math.floor(Math.random() * 1e6)}`;
+    const env = `export_embeddings_${crypto.randomUUID()}`;
     const posted = await request.post('/events', {
       data: {
         eid: env,
         win: 'emb-export',
-        opts: { title: 'Embeddings export' },
+        opts: { title: 'Embeddings export', width: 800, height: 280 },
         data: [
           {
             type: 'embeddings',
             content: {
               data: [
-                { position: [-0.5, 0.25], group: 0, name: 'Entity 0', label: 'cat', idx: 0 },
-                { position: [-0.25, 0.5], group: 0, name: 'Entity 1', label: 'cat', idx: 1 },
-                { position: [0.5, -0.25], group: 1, name: 'Entity 2', label: 'dog', idx: 2 },
-                { position: [0.75, -0.5], group: 1, name: 'Entity 3', label: 'dog', idx: 3 },
+                {
+                  position: [-0.5, 0.25],
+                  group: 0,
+                  name: 'Entity 0',
+                  label: '<b>cat</b>',
+                  idx: 0,
+                },
+                {
+                  position: [-0.25, 0.5],
+                  group: 0,
+                  name: 'Entity 1',
+                  label: '<b>cat</b>',
+                  idx: 1,
+                },
+                {
+                  position: [0.5, -0.25],
+                  group: 1,
+                  name: 'A & B',
+                  label: 'dog & wolf',
+                  idx: 2,
+                },
+                {
+                  position: [0.75, -0.5],
+                  group: 1,
+                  idx: 3,
+                },
               ],
             },
           },
@@ -121,18 +144,24 @@ test.describe('Test Export Env as HTML', () => {
         })
       );
       await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
-      await expect(page.getByText('Embeddings export', { exact: true })).toBeVisible();
+      await expect(
+        page.getByText('Embeddings export', { exact: true })
+      ).toBeVisible();
 
       await stubBlobCapture(page);
       await page.locator(EXPORT_BUTTON).click();
-      const html = await readCapturedHtml(page);
+      const rawHtml = await readCapturedHtml(page);
+      // Force a non-square 800x280 exported pane to exercise aspect ratio lock.
+      const html = rawHtml
+        .replace(/"initW":\d+/, '"initW":800')
+        .replace(/"initH":\d+/, '"initH":280');
 
       const exportPage = await context.newPage();
       try {
         await exportPage.route('https://cdn.plot.ly/**', (route) =>
           route.fulfill({
             contentType: 'application/javascript',
-            body: 'window.__plotlyCalls=[];window.Plotly={newPlot:(el,traces,layout,cfg)=>{window.__plotlyCalls.push({traces,layout,cfg});el.classList.add("js-plotly-plot");},Plots:{resize:()=>{}}};',
+            body: 'window.__plotlyCalls=[];window.Plotly={newPlot:(el,traces,layout,cfg)=>{window.__plotlyCalls.push({traces,layout,cfg,w:el.parentElement.parentElement.style.width,h:el.parentElement.parentElement.style.height});el.classList.add("js-plotly-plot");},Plots:{resize:()=>{}}};',
           })
         );
         await exportPage.setContent(html, { waitUntil: 'load' });
@@ -141,9 +170,18 @@ test.describe('Test Export Env as HTML', () => {
         expect(text).not.toContain('unsupported data format');
         const calls = await exportPage.evaluate(() => window.__plotlyCalls);
         expect(calls).toHaveLength(1);
+        expect(calls[0].w).toBe('800px');
+        expect(calls[0].h).toBe('280px');
         expect(calls[0].layout.showlegend).toBe(true);
+        expect(calls[0].layout.yaxis).toEqual({
+          scaleanchor: 'x',
+          scaleratio: 1,
+        });
         expect(calls[0].traces).toHaveLength(2);
-        expect(calls[0].traces.map((tr) => tr.name)).toEqual(['cat', 'dog']);
+        expect(calls[0].traces.map((tr) => tr.name)).toEqual([
+          '&lt;b&gt;cat&lt;/b&gt;',
+          'Group 1',
+        ]);
         expect(calls[0].traces.map((tr) => tr.marker.color)).toEqual([
           '#1f78b4',
           '#b2df8a',
@@ -152,14 +190,14 @@ test.describe('Test Export Env as HTML', () => {
         expect(calls[0].traces[0].y).toEqual([0.25, 0.5]);
         expect(calls[0].traces[0].hoverinfo).toBe('text');
         expect(calls[0].traces[0].text).toEqual([
-          'Entity 0 - Label: cat',
-          'Entity 1 - Label: cat',
+          'Entity 0 - Label: &lt;b&gt;cat&lt;/b&gt;',
+          'Entity 1 - Label: &lt;b&gt;cat&lt;/b&gt;',
         ]);
         expect(calls[0].traces[1].x).toEqual([0.5, 0.75]);
         expect(calls[0].traces[1].y).toEqual([-0.25, -0.5]);
         expect(calls[0].traces[1].text).toEqual([
-          'Entity 2 - Label: dog',
-          'Entity 3 - Label: dog',
+          'A &amp; B - Label: dog &amp; wolf',
+          '(0.75, -0.5)',
         ]);
       } finally {
         await exportPage.close();
