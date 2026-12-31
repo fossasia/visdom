@@ -170,6 +170,12 @@ class TestContains(unittest.TestCase):
             ("flags contains true", [True], True),
             ("flags contains 1", [1], True),
             ("flags contains 1", ["1"], True),
+            ("flags contains 1", ["1.0000000000000001"], False),
+            ("flags contains 1", ["1.0"], False),
+            ("flags contains 1", [1.0], True),
+            ("flags contains false", [0], False),
+            ("flags contains 0", [False], False),
+            ("flags contains false", ["false"], True),
             ('flags contains "cat"', "catfish", True),
         ]
         for query, value, expected in cases:
