@@ -413,13 +413,13 @@ function distinctValues(records, accessor) {
   return { values: Array.from(seen.values()), missing };
 }
 
-function integerRangeStep(min, max) {
+function integerRangeStep(values, min, max) {
   const span = max - min;
-  let step = Number.isSafeInteger(min) && Number.isSafeInteger(max) ? 1 : 2;
+  let step = 1;
   while (
     Number.isFinite(step) &&
     step < span &&
-    (min + step === min || max - step === max)
+    values.some((value) => value + step === value || value - step === value)
   ) {
     step *= 2;
   }
@@ -440,7 +440,9 @@ export function buildFilterSpecs(records, columns) {
       const span = extent.max - extent.min;
       const finiteSpan = Number.isFinite(span);
       const rawStep =
-        integral && finiteSpan ? integerRangeStep(extent.min, extent.max) : 1;
+        integral && finiteSpan
+          ? integerRangeStep(values, extent.min, extent.max)
+          : 1;
       const canStepExact =
         integral &&
         finiteSpan &&

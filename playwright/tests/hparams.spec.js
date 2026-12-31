@@ -39,7 +39,7 @@ test.describe('HParams Pane', () => {
   });
 
   test.afterEach(async ({ request }) => {
-    for (const env of [eid, ...envs, ...additionalEnvs]) {
+    for (const env of [eid, ...(envs || []), ...(additionalEnvs || [])]) {
       await request.post('/delete_env', { data: { eid: env } });
     }
   });
@@ -88,6 +88,9 @@ test.describe('HParams Pane', () => {
     const wideIntegerValues = [-1e308, 0, 1e308, 2e307, -2e307];
     const ordinaryLargeValues = [1e16, 1e16 + 2, 1e16 + 4, 1e16 + 6, 1e16 + 8];
     const learningRates = [2e-5, 3e-5, 5e-5, 4e-5, 2.5e-5];
+    const integerOffsetValues = [4, 8, 12, 16, 20].map(
+      (offset) => 2 ** 54 + offset
+    );
     for (const [index, env] of wideEnvs.entries()) {
       const response = await request.post('/experiments/log', {
         data: {
@@ -97,6 +100,7 @@ test.describe('HParams Pane', () => {
             wide_integer_range: wideIntegerValues[index],
             ordinary_large_range: ordinaryLargeValues[index],
             learning_rate: learningRates[index],
+            integer_offset_range: integerOffsetValues[index],
           },
         },
       });
@@ -200,6 +204,41 @@ test.describe('HParams Pane', () => {
       '10000000000000008'
     );
     await expect(page.getByLabel('Select ' + wideEnvs[3])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
+
+    const integerOffsetFilter = page
+      .locator('.hparams-filter-row')
+      .filter({ hasText: 'integer_offset_range' });
+    const integerOffsetHandles =
+      integerOffsetFilter.locator('.rc-slider-handle');
+    await expect(integerOffsetHandles.first()).toHaveAttribute(
+      'aria-valuemin',
+      String(integerOffsetValues[0])
+    );
+    await expect(integerOffsetHandles.first()).toHaveAttribute(
+      'aria-valuemax',
+      String(integerOffsetValues[4])
+    );
+    await expect(integerOffsetHandles.first()).toHaveAttribute(
+      'aria-valuenow',
+      String(integerOffsetValues[0])
+    );
+    await integerOffsetHandles.first().focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(integerOffsetHandles.first()).toHaveAttribute(
+      'aria-valuenow',
+      String(integerOffsetValues[1])
+    );
+    await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(1);
+    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
+    await page.keyboard.press('ArrowRight');
+    await expect(integerOffsetHandles.first()).toHaveAttribute(
+      'aria-valuenow',
+      String(integerOffsetValues[2])
+    );
+    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + wideEnvs[2])).toHaveCount(1);
     await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
   });
 
