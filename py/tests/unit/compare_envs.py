@@ -119,6 +119,75 @@ def _trace_names(win):
     return [trace.get("name") for trace in win["content"]["data"]]
 
 
+def test_named_trace_validation_scales_with_input_not_merged_output(
+    fake_socket, store, monkeypatch
+):
+    from visdom.utils import server_utils
+
+    env_count, trace_count = 50, 5
+    names = tuple(f"metric-{i}" for i in range(trace_count))
+    state = {
+        f"env-{i}": _env(_plot_pane("w", "loss", names=names)) for i in range(env_count)
+    }
+    before = copy.deepcopy(state)
+    original = server_utils._is_named_trace
+    checks = 0
+
+    def counted(trace):
+        nonlocal checks
+        checks += 1
+        return original(trace)
+
+    monkeypatch.setattr(server_utils, "_is_named_trace", counted)
+    compare_envs(state, list(state), fake_socket, store)
+    result = _by_title(fake_socket, "loss")
+    assert _trace_names(result) == [f"{eid}_{name}" for eid in state for name in names]
+    assert state == before
+    assert checks <= 2 * env_count * trace_count
+
+
+@pytest.mark.parametrize("missing_at", [0, 4])
+def test_invalid_base_validation_is_not_repeated(
+    fake_socket, store, monkeypatch, missing_at
+):
+    from visdom.utils import server_utils
+
+    names = [f"metric-{i}" for i in range(5)]
+    names[missing_at] = None
+    state = {"base": _env(_plot_pane("w", "loss", names=names))}
+    state.update({f"run-{i}": _env(_plot_pane("w", "loss")) for i in range(50)})
+    original = server_utils._is_named_trace
+    checks = 0
+
+    def counted(trace):
+        nonlocal checks
+        checks += 1
+        return original(trace)
+
+    monkeypatch.setattr(server_utils, "_is_named_trace", counted)
+    compare_envs(state, list(state), fake_socket, store)
+    assert _by_title(fake_socket, "loss") is None
+    assert checks <= len(names)
+
+
+def test_validation_cache_is_per_plot_and_per_comparison(fake_socket, store):
+    state = {
+        "a": _env(
+            _plot_pane("good", "loss"), _plot_pane("bad", "accuracy", names=(None,))
+        ),
+        "b": _env(_plot_pane("good", "loss"), _plot_pane("bad", "accuracy")),
+    }
+    compare_envs(state, list(state), fake_socket, store)
+    assert _by_title(fake_socket, "loss") is not None
+    assert _by_title(fake_socket, "accuracy") is None
+    fake_socket.messages.clear()
+    state["a"]["jsons"]["good"]["content"]["data"][0].pop("name")
+    state["a"]["jsons"]["bad"]["content"]["data"][0]["name"] = "accuracy"
+    compare_envs(state, list(state), fake_socket, store)
+    assert _by_title(fake_socket, "loss") is None
+    assert _trace_names(_by_title(fake_socket, "accuracy")) == ["a_accuracy", "b_loss"]
+
+
 # -- Envs that cannot be compared --------------------------------------------
 
 

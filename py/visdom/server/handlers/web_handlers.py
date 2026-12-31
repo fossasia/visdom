@@ -138,6 +138,17 @@ class ExistsHandler(BaseHandler):
         self.wrap_func(self, args)
 
 
+def _heatmap_labels_overlap(existing, incoming):
+    """Check batch labels in linear time, retaining legacy unhashable labels."""
+    if len(incoming) > 1:
+        try:
+            # Index only the new batch, not the growing stored axis.
+            return not set(incoming).isdisjoint(existing)
+        except TypeError:
+            pass
+    return any(label in existing for label in incoming)
+
+
 class UpdateHandler(BaseHandler):
     #: Trace types whose append is a plain push onto the end of each axis.
     #: ``heatmap`` is not one of them: its own branch rewrites ``z`` and the
@@ -780,9 +791,7 @@ class UpdateHandler(BaseHandler):
                 updateNames = False
                 if plot[checkdir] is not None and new_data[checkdir] is not None:
                     updateNames = True
-                    if plot[checkdir] is not None and any(
-                        label in plot[checkdir] for label in new_data[checkdir]
-                    ):
+                    if _heatmap_labels_overlap(plot[checkdir], new_data[checkdir]):
                         logging.error(
                             "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
                         )
