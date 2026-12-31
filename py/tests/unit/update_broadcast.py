@@ -725,7 +725,11 @@ def test_the_append_after_a_marker_container_exists_takes_the_fast_path():
     args = trace_append_args(marker=True)
 
     pane, _ = UpdateHandler.update_packet(pane, copy.deepcopy(args), *CAPS)
-    assert pane["content"]["data"][0]["marker"]["color"] == [None, None, "#abcdef"]
+    assert pane["content"]["data"][0]["marker"]["color"] == [
+        "#000000",
+        "#000000",
+        "#abcdef",
+    ]
 
     assert UpdateHandler.appendable(pane, args) is True
     ops = assert_patches_agree(pane, args)
@@ -739,8 +743,8 @@ def test_the_append_after_a_marker_container_exists_takes_the_fast_path():
 @pytest.mark.parametrize(
     "limit, xs, colors",
     [
-        (None, [0, 1, 2], ["#000000", None, "#abcdef"]),
-        (2, [1, 2], [None, "#abcdef"]),
+        (None, [0, 1, 2], ["#000000", "#000000", "#abcdef"]),
+        (2, [1, 2], ["#000000", "#abcdef"]),
         (1, [2], ["#abcdef"]),
     ],
 )
@@ -764,7 +768,7 @@ def test_marker_colors_follow_points_across_an_uncolored_append(limit, xs, color
 @pytest.mark.parametrize(
     "old, new, expected",
     [
-        (["red"], ["blue"], ["red", None, "blue"]),
+        (["red"], ["blue"], ["red", "#000000", "blue"]),
         ("red", ["blue"], ["red", "red", "blue"]),
         (["red", "green"], "blue", ["red", "green", "blue"]),
     ],

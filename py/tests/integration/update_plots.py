@@ -408,7 +408,7 @@ class TestMarkerUpdates(PlotUpdateTestCase):
         self.assertEqual(self.append_colour(win, "blue").code, 200)
         trace = self.traces(win)[0]
         self.assertEqual(trace["x"], [1, 2, 3])
-        self.assertEqual(trace["marker"]["color"], [None, None, "blue"])
+        self.assertEqual(trace["marker"]["color"], ["#000000", "#000000", "blue"])
 
     def test_replace_swaps_the_colours(self):
         win = self.create_coloured_scatter(["red"])

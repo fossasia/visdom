@@ -143,8 +143,12 @@ class UpdateHandler(BaseHandler):
     APPENDABLE_TRACE_TYPES = frozenset(("scatter", "scatter3d", "scattergl", "custom"))
 
     #: Per-point properties as (parent key, property, fill for a missing value).
-    #: A null color reserves the point's index without choosing a trace palette.
-    POINT_PROPS = ((None, "text", ""), ("marker", "size", 6), ("marker", "color", None))
+    #: A real color fills the gap: Plotly's WebGL and 3D traces reject null.
+    POINT_PROPS = (
+        (None, "text", ""),
+        ("marker", "size", 6),
+        ("marker", "color", "#000000"),
+    )
 
     @staticmethod
     def point_prop(trace, parent, prop):
