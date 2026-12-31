@@ -85,19 +85,23 @@ function readPdf(buffer) {
   const page = all.find(({ dict }) => /\/Type \/Page\b(?!s)/.test(dict));
   const contentId = /\/Contents (\d+) 0 R/.exec(page.dict)[1];
   const texts = [];
+  const hiddenTexts = [];
   let font = null;
-  for (const [, name, hex] of objects[contentId].text.matchAll(
-    /\/(F\d+) [\d.]+ Tf|<([0-9a-f]+)> Tj/gi
+  let mode = '0';
+  for (const [, name, newMode, hex] of objects[contentId].text.matchAll(
+    /\/(F\d+) [\d.]+ Tf|(\d) Tr\b|<([0-9a-f]+)> Tj/gi
   )) {
     if (name) {
       font = name;
+    } else if (newMode) {
+      mode = newMode;
     } else {
-      texts.push(
-        hex
-          .match(/.{4}/g)
-          .map((glyph) => glyphMaps[font][parseInt(glyph, 16)])
-          .join('')
-      );
+      const text = hex
+        .match(/.{4}/g)
+        .map((glyph) => glyphMaps[font][parseInt(glyph, 16)])
+        .join('');
+      texts.push(text);
+      if (mode === '3') hiddenTexts.push(text);
     }
   }
 
@@ -111,6 +115,8 @@ function readPdf(buffer) {
     height,
     ...readDrawings(objects[contentId].text),
     texts,
+    // written without being painted: it lies over an image of the same words
+    hiddenTexts,
     // the transparency of an image is stored as a second image, its mask
     images:
       images.length -

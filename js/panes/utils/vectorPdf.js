@@ -156,22 +156,28 @@ function textNodesOf(el) {
   return nodes;
 }
 
-function canEmbed(text, nodes, glyphs) {
-  if (NEEDS_SHAPING.test(text.textContent) || hasTextEffects(text)) {
-    return false;
-  }
+// Whether the PDF font can write these characters.
+function canWrite(text, nodes, glyphs) {
+  return (
+    !NEEDS_SHAPING.test(text.textContent) &&
+    nodes.every((node) =>
+      [...node.data].every((c) => c === '\n' || glyphs[c.codePointAt(0)])
+    )
+  );
+}
+
+// Whether the PDF text would also look like the text on screen.
+function looksTheSame(text, nodes) {
+  if (hasTextEffects(text)) return false;
   return nodes.every((node) => {
     const family = getComputedStyle(node.parentNode).fontFamily.split(',')[0];
-    return (
-      SANS_FAMILY.test(family.replace(/["']/g, '').trim()) &&
-      [...node.data].every((c) => c === '\n' || glyphs[c.codePointAt(0)])
-    );
+    return SANS_FAMILY.test(family.replace(/["']/g, '').trim());
   });
 }
 
 async function textToImage(text) {
   const box = text.getBBox();
-  if (!box.width || !box.height) return;
+  if (!box.width || !box.height) return null;
   const shadow = getComputedStyle(text).textShadow;
   const shadowLengths = (shadow.match(/[\d.]+px/g) || []).map(parseFloat);
   // the bounding box does not include the shadow: its offset plus its blur
@@ -217,13 +223,22 @@ async function textToImage(text) {
   if (text.hasAttribute('transform')) {
     image.setAttribute('transform', text.getAttribute('transform'));
   }
-  text.replaceWith(image);
+  return image;
+}
+
+// How much `words` in `font` have to be scaled to become `width` px wide.
+function scaleToWidth(words, font, width) {
+  const context = document.createElement('canvas').getContext('2d');
+  context.font = font;
+  context.fontKerning = 'none';
+  return width / context.measureText(words).width;
 }
 
 // svg2pdf drops nested tspans, which is how Plotly writes the exponent of a log
 // axis tick. Write every run as a text element of its own, at the position the
-// browser gave it.
-function splitTextRuns(text, nodes) {
+// browser gave it. Invisible runs lie over an image of the same text, so that
+// it can still be selected and searched.
+function splitTextRuns(text, nodes, invisible = false) {
   const group = document.createElementNS(SVG_NS, 'g');
   if (text.hasAttribute('transform')) {
     group.setAttribute('transform', text.getAttribute('transform'));
@@ -241,22 +256,40 @@ function splitTextRuns(text, nodes) {
       el.setAttribute('x', start.x);
       el.setAttribute('y', start.y);
       el.setAttribute('font-family', PDF_FONT);
-      el.setAttribute('font-size', style.fontSize);
-      el.setAttribute(
-        'font-weight',
-        Number(style.fontWeight) >= 600 ? 'bold' : 'normal'
-      );
-      el.setAttribute(
-        'font-style',
-        style.fontStyle === 'normal' ? 'normal' : 'italic'
-      );
-      el.setAttribute('fill', style.fill);
-      el.setAttribute('fill-opacity', style.fillOpacity);
+      const weight = Number(style.fontWeight) >= 600 ? 'bold' : 'normal';
+      const slant = style.fontStyle === 'normal' ? 'normal' : 'italic';
+      el.setAttribute('font-weight', weight);
+      el.setAttribute('font-style', slant);
+      let size = style.fontSize;
+      if (invisible) {
+        // the run has to be as wide as in the image, whose font may differ
+        const end = text.getEndPositionOfChar(offset + node.data.length - 1);
+        const font = `${slant} ${weight} ${size} ${PDF_FONT}`;
+        const scale = scaleToWidth(node.data, font, end.x - start.x);
+        size = `${parseFloat(size) * scale}px`;
+        el.setAttribute('fill', 'none');
+      } else {
+        el.setAttribute('fill', style.fill);
+        el.setAttribute('fill-opacity', style.fillOpacity);
+      }
+      el.setAttribute('font-size', size);
       group.appendChild(el);
     }
     offset += node.data.length;
   });
-  text.replaceWith(group);
+  return group;
+}
+
+async function replaceWithImage(text, nodes, glyphs) {
+  const image = await textToImage(text);
+  if (!image) return;
+  if (!canWrite(text, nodes, glyphs)) {
+    text.replaceWith(image);
+    return;
+  }
+  // measured in the label's own font, so the runs lie where the image has them
+  const runs = splitTextRuns(text, nodes, true);
+  text.replaceWith(image, runs);
 }
 
 async function prepareText(root, glyphs) {
@@ -270,8 +303,11 @@ async function prepareText(root, glyphs) {
       node.data = node.data.replace(ZERO_WIDTH, '');
     });
     const nodes = textNodesOf(text);
-    if (canEmbed(text, nodes, glyphs)) embedded.push([text, nodes]);
-    else await textToImage(text);
+    if (canWrite(text, nodes, glyphs) && looksTheSame(text, nodes)) {
+      embedded.push([text, nodes]);
+    } else {
+      await replaceWithImage(text, nodes, glyphs);
+    }
   }
   embedded.forEach(([text]) => {
     [text, ...text.querySelectorAll('tspan')].forEach((el) => {
@@ -280,7 +316,9 @@ async function prepareText(root, glyphs) {
       el.style.fontVariantLigatures = 'none';
     });
   });
-  embedded.forEach(([text, nodes]) => splitTextRuns(text, nodes));
+  embedded.forEach(([text, nodes]) =>
+    text.replaceWith(splitTextRuns(text, nodes))
+  );
 }
 
 // `plot` is a copy made by copyPlot().

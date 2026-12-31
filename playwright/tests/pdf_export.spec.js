@@ -139,9 +139,9 @@ test('keeps the look of underlined or shadowed text and repeated spaces', async 
   const pdf = readPdf(await exportPdf(page));
 
   expect(pdf.texts).toContain('loss    accuracy');
-  expect(pdf.texts).not.toContain('epoch');
-  expect(pdf.texts).not.toContain('score');
+  // drawn as images, with invisible text over them for search and selection
   expect(pdf.images).toBe(2);
+  expect(pdf.hiddenTexts).toEqual(['epoch', 'score']);
 });
 
 for (const [name, alpha, vector] of [
