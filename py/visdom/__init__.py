@@ -4528,6 +4528,9 @@ class Visdom(object):
         cannot match another metric's mapped label. List/tuple legends are
         positional at creation. Updates use metric names and warn if the supplied
         labels differ from the current metric names.
+
+        `opts.linecolor` and `opts.dash` hold one row per metric, in the same order
+        as `metrics`. When a subset is updated, pass only the rows of that subset.
         """
         _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
@@ -4614,12 +4617,27 @@ class Visdom(object):
 
         if update is not None:
             result = None
+            # Validate the whole palette before sending the first update.
+            # A single style still applies to every metric.
+            styles = {}
+            if update != "remove":
+                for key, check in (
+                    ("linecolor", _lineColorCheck),
+                    ("dash", _dashCheck),
+                ):
+                    style = opts.get(key)
+                    if isndarray(style) and style.ndim and len(style) > 1:
+                        check(style, len(series))
+                        styles[key] = style
+
             # A keyed legend keeps custom trace names stable across updates.
-            for name, values in zip(legend, series):
+            for i, (name, values) in enumerate(zip(legend, series)):
                 metric_opts = None
                 if update != "remove":
                     metric_opts = dict(opts)
                     metric_opts["legend"] = [name]
+                    for key, style in styles.items():
+                        metric_opts[key] = style[i : i + 1]
                     if update == "append":
                         # Used only if this append ends up creating the window.
                         metric_opts["_create_defaults"] = create_defaults
