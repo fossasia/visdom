@@ -4,15 +4,19 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import io
 import os
 from typing import (
     Any,
     Callable,
     Dict,
     List,
+    List,
     Literal,
     Mapping,
     Optional,
+    Protocol,
+    Set,
     Set,
     Text,
     Tuple,
@@ -25,7 +29,16 @@ from typing import (
 # See  http://mypy.readthedocs.io/en/latest/more_types.html#typeddict.
 _OptOps = Optional[Mapping[Text, Any]]
 _OptStr = Optional[Text]  # For optional string parameters, like 'window' and 'env'.
-_OptPath = Optional[Union[Text, bytes, os.PathLike[str], os.PathLike[bytes]]]
+# A required file path, with `Path`, custom `os.PathLike`, and `bytes` accepted.
+_Path = Union[Text, bytes, os.PathLike[str], os.PathLike[bytes]]
+_OptPath = Optional[_Path]
+
+class _WritableBinary(Protocol):
+    def write(self, s: bytes, /) -> Any: ...
+
+# Plotly's write_image also accepts writable binary streams and file-like targets.
+_PlotlyTarget = Union[_Path, io.BufferedIOBase, io.RawIOBase, _WritableBinary]
+_OptPlotlyTarget = Optional[_PlotlyTarget]
 
 # For the list of environments to compare. Spelled out rather than Sequence[Text]
 # because a bare str is itself a Sequence[str]: 'compare_experiments' rejects one
@@ -69,6 +82,10 @@ _EventKey = Tuple[_OptStr, Text]
 # An iframe dimension for 'Visdom.show': a number is pixels, a string is CSS.
 _EmbedSize = Union[int, float, Text]
 
+# requests' timeout for a POST: one number for both halves, or the
+# (connect, read) pair, either half of which may be None for 'no limit'.
+_PostTimeout = Union[float, Tuple[Optional[float], Optional[float]]]
+
 class _NotebookEmbed:
     # What 'show' hands back: a URL that renders as an iframe in a notebook and
     # prints as the URL itself anywhere else. 'url' is None for an offline
@@ -100,6 +117,9 @@ class Visdom:
     socket_alive: bool
     use_preflight_checks: bool
     event_handlers: Dict[_EventKey, List[_EventHandler]]
+    # A class attribute: the constructor POSTs, so a caller that cannot wait
+    # on an unbounded read has to set this before there is an instance.
+    post_timeout: _PostTimeout
 
     def __init__(
         self,
@@ -207,7 +227,7 @@ class Visdom:
     def delete_env(self, env: Text) -> _SendReturn: ...
     def delete_envs(self, env_list: _EnvIds) -> _SendReturn: ...
     def fork_env(self, prev_eid: Text, eid: Text) -> _SendReturn: ...
-    def get_env_list(self) -> List[Text]: ...
+    def get_env_list(self) -> Optional[List[Text]]: ...
     def get_env_state(self, env: Text) -> Optional[Mapping[Text, Any]]: ...
     def win_exists(self, win: Text, env: _OptStr = ...) -> Optional[bool]: ...
     def check_connection(self, timeout_seconds: Union[int, float] = ...) -> bool: ...
@@ -234,7 +254,7 @@ class Visdom:
     def svg(
         self,
         svgstr: _OptStr = ...,
-        svgfile: _OptStr = ...,
+        svgfile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -243,14 +263,14 @@ class Visdom:
         self, plot: Any, opts: _OptOps = ..., env: _OptStr = ..., win: _OptStr = ...
     ) -> _SendReturn: ...
     def save_plotly_figure(
-        self, figure: Any, filepath: Text, **kwargs: Any
+        self, figure: Any, filepath: _PlotlyTarget, **kwargs: Any
     ) -> None: ...
     def plotlyplot(
         self,
         figure: Any,
         win: _OptStr = ...,
         env: _OptStr = ...,
-        save_path: _OptStr = ...,
+        save_path: _OptPlotlyTarget = ...,
         save_kwargs: Optional[Mapping[Text, Any]] = ...,
     ) -> _SendReturn: ...
     def image(
@@ -268,7 +288,7 @@ class Visdom:
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
     def update_image_slider(
-        self, win: Text, index: Union[int, float], env: _OptStr = ...
+        self, win: Text, index: Union[int, float, Tensor], env: _OptStr = ...
     ) -> _SendReturn: ...
     def images(
         self,
@@ -292,6 +312,15 @@ class Visdom:
         tensor: Tensor = ...,
         dim: Text = ...,
         videofile: _OptPath = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
+    def gif(
+        self,
+        tensor: Optional[Tensor] = ...,
+        dim: Text = ...,
+        giffile: _OptPath = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -378,6 +407,17 @@ class Visdom:
         precision: Optional[Tensor] = ...,
         recall: Optional[Tensor] = ...,
         pos_label: Union[int, float] = ...,
+        win: _OptStr = ...,
+        env: _OptStr = ...,
+        opts: _OptOps = ...,
+    ) -> _SendReturn: ...
+    def calibration_curve(
+        self,
+        y_true: Tensor,
+        y_prob: Tensor,
+        n_bins: int = ...,
+        strategy: Text = ...,
+        pos_label: Optional[Union[int, float, str, bytes]] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -472,8 +512,8 @@ class Visdom:
     ) -> _SendReturn: ...
     def html_table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
@@ -508,8 +548,8 @@ class Visdom:
     ) -> _SendReturn: ...
     def table(
         self,
-        data: List[Any],
-        headers: Optional[List[Any]] = ...,
+        data: Tensor,
+        headers: Optional[Tensor] = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,

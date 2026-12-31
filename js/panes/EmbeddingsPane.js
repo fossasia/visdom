@@ -116,7 +116,18 @@ class EmbeddingsPane extends React.Component {
   };
 
   componentDidMount() {
-    EventSystem.subscribe('global.event', this.onEvent);
+    if (this.props.isFocused) {
+      EventSystem.subscribe('global.event', this.onEvent);
+    }
+  }
+  componentDidUpdate(prevProps) {
+    if (prevProps.isFocused !== this.props.isFocused) {
+      if (this.props.isFocused) {
+        EventSystem.subscribe('global.event', this.onEvent);
+      } else {
+        EventSystem.unsubscribe('global.event', this.onEvent);
+      }
+    }
   }
   componentWillUnmount() {
     EventSystem.unsubscribe('global.event', this.onEvent);
