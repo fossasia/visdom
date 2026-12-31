@@ -1659,10 +1659,16 @@ class DataHandler(BaseHandler):
             written = data if win is None else {win: data}
             closed = [key for key in env["jsons"] if win is None and key not in data]
             for key, pane in written.items():
+                # Pages find a pane by its id, updates name it by its key.
+                pane["id"] = key
                 if key in env["jsons"]:
                     # Pages redraw a pane they already show only if these change.
                     pane["version"] = env["jsons"][key].get("version", 1) + 1
                     pane["contentID"] = get_rand_id()
+                else:
+                    # The patch of a later update replaces both.
+                    pane.setdefault("version", 1)
+                    pane.setdefault("contentID", get_rand_id())
             if win is None:
                 env["jsons"] = data
             else:

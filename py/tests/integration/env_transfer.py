@@ -387,6 +387,7 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         page, other = self._open_page(), FakeSocket(sid="other", eid="other")
         self._app.subs["other"] = other
         pane = {"command": "window", "id": "w1", "type": "text", "content": "set"}
+        pane.update(version=3, contentID="c1")
         self._set(pane, win="w1")
         self.assertEqual(page.last("window"), dict(pane, eid="main"))
         self.assertNotIn("window", other.commands())
@@ -425,6 +426,29 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         shown = jsonpatch.apply_patch(shown, patch["content"])
         self.assertEqual(shown["content"]["data"][0]["x"], x[50:] + [100])
         self.assertEqual(shown["content"], self.get_win_data(win)["content"])
+
+    def test_a_page_can_follow_a_new_pane_written_by_hand(self):
+        """The patch of an append replaces fields the written pane may not have."""
+        page = self._open_page()
+        x = list(range(100))
+        trace = {"type": "scatter", "x": x, "y": x, "name": "a"}
+        content = {"data": [trace], "layout": {}}
+        self._set({"command": "window", "type": "plot", "content": content}, win="w1")
+        self.update("w1", [{"type": "scatter", "x": [100], "y": [1]}], append=True)
+
+        shown = page.last("window")
+        patch = page.last("window_update")
+        self.assertEqual(patch["version"], shown["version"] + 1)
+        shown = jsonpatch.apply_patch(shown, patch["content"])
+        self.assertEqual(shown["content"], self.get_win_data("w1")["content"])
+
+    def test_a_pane_written_under_another_name_takes_that_name(self):
+        self.create_text_window(win="w1", content="copied")
+        page = self._open_page()
+        self._set(self.get_win_data("w1"), win="w2")
+        self.assertEqual(page.last("window")["id"], "w2")
+        self.assertEqual(self.get_win_data("w2")["id"], "w2")
+        self.assertEqual(self.get_win_data("w1")["id"], "w1")
 
     def test_reading_an_unknown_pane_is_a_bad_request(self):
         resp = self.post_json("/win_data", {"eid": "main", "win": "ghost"})
