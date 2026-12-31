@@ -459,6 +459,7 @@ test.describe('Test Pane Double-Click Reset', () => {
         .toBe(true);
       await page.waitForTimeout(250);
       const movedBox = await pane.boundingBox();
+      expect(movedBox).not.toBeNull();
 
       await resizePane(page, pane, 120, 100);
       await expect

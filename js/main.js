@@ -748,11 +748,18 @@ const App = () => {
         : PANE_SIZE[pane.type][1];
       if (pane.content && pane.content.caption) defaultH += 1;
 
-      const updatedItem = { ...panelayout, w: defaultW, h: defaultH };
       const currentStoreData = latestRef.current.storeData;
-      const updatedLayout = currentStoreData.layout.map((item) =>
-        item.i === panelayout.i ? updatedItem : item
-      );
+      let updatedItem;
+      const updatedLayout = currentStoreData.layout.map((item) => {
+        if (item.i === panelayout.i) {
+          updatedItem = { ...item, w: defaultW, h: defaultH };
+          return updatedItem;
+        }
+        return item;
+      });
+      if (!updatedItem) {
+        return;
+      }
       latestRef.current.storeData = {
         ...currentStoreData,
         layout: updatedLayout,
