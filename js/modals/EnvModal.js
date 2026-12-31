@@ -10,7 +10,7 @@
 import './EnvModal.css';
 
 import { Folder, LayoutGrid, Tags, Trash2 } from 'lucide-react';
-import React, { useContext, useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import ReactModal from 'react-modal';
 
 import ApiContext from '../api/ApiContext';
@@ -67,7 +67,12 @@ function EnvModal(props) {
   const [tagSaveStatus, setTagSaveStatus] = useState('idle');
   const [tagSaveError, setTagSaveError] = useState('');
   const [selectedEnvs, setSelectedEnvs] = useState([]);
+  const tagSaveRequestRef = useRef(0);
+  const tagDraftDirtyRef = useRef(false);
+  const tagBaseSnapshotRef = useRef({});
+  const prevTagContextRef = useRef({ tagEnv, show });
   useEffect(() => {
+    tagSaveRequestRef.current += 1;
     setInputText(activeEnv);
     setTagEnv(activeEnv || envList[0] || '');
     setTagSaveStatus('idle');
@@ -78,11 +83,23 @@ function EnvModal(props) {
     setSelectedEnvs([]);
   }, [show]);
 
+  const activeTagValues = tags[tagEnv];
   useEffect(() => {
-    setTagRows(rowsFromTags(tags[tagEnv]));
-  }, [tagEnv, tags, show]);
+    const contextChanged =
+      prevTagContextRef.current.tagEnv !== tagEnv ||
+      prevTagContextRef.current.show !== show;
+    prevTagContextRef.current = { tagEnv, show };
+    if (contextChanged) {
+      tagDraftDirtyRef.current = false;
+    }
+    if (contextChanged || !tagDraftDirtyRef.current) {
+      tagBaseSnapshotRef.current = { ...(activeTagValues || {}) };
+      setTagRows(rowsFromTags(activeTagValues));
+    }
+  }, [tagEnv, activeTagValues, show]);
 
   const updateTagRow = (id, field, value) => {
+    tagDraftDirtyRef.current = true;
     setTagSaveStatus('idle');
     setTagSaveError('');
     setTagRows((prev) =>
@@ -91,6 +108,7 @@ function EnvModal(props) {
   };
 
   const removeTagRow = (id) => {
+    tagDraftDirtyRef.current = true;
     setTagSaveStatus('idle');
     setTagSaveError('');
     setTagRows((prev) => prev.filter((row) => row.id !== id));
@@ -117,25 +135,69 @@ function EnvModal(props) {
   const handleTagsSave = () => {
     if (hasInvalidTags) return;
 
-    const nextTags = {};
+    const draftTags = {};
     tagRows.forEach((row) => {
       const name = row.name.trim();
       if (name.length > 0) {
-        nextTags[name] = row.value;
+        draftTags[name] = row.value;
       }
     });
 
+    // Preserve concurrent updates from other users to tags we did not edit.
+    const targetEnv = tagEnv;
+    const baseTags = tagBaseSnapshotRef.current;
+    const latestTags = tags[targetEnv] || {};
+    const nextTags = { ...latestTags };
+    const hasOwn = Object.prototype.hasOwnProperty;
+    Object.keys(baseTags).forEach((name) => {
+      if (
+        !hasOwn.call(draftTags, name) &&
+        hasOwn.call(latestTags, name) &&
+        latestTags[name] === baseTags[name]
+      ) {
+        delete nextTags[name];
+      }
+    });
+    Object.keys(draftTags).forEach((name) => {
+      if (!hasOwn.call(baseTags, name) || draftTags[name] !== baseTags[name]) {
+        nextTags[name] = draftTags[name];
+      }
+    });
+
+    const mergedTagCount = Object.keys(nextTags).length;
+    if (mergedTagCount > MAX_TAGS_PER_ENV) {
+      setTagSaveStatus('error');
+      setTagSaveError(
+        `Saving with concurrent tag updates would result in ` +
+          `${mergedTagCount} tags (maximum is ${MAX_TAGS_PER_ENV}). ` +
+          `Please remove a tag before saving.`
+      );
+      return;
+    }
+
+    const requestID = ++tagSaveRequestRef.current;
     setTagSaveStatus('saving');
     setTagSaveError('');
-    onTagsSave(tagEnv, nextTags)
+    onTagsSave(targetEnv, nextTags)
       .done(() => {
-        setTagSaveStatus('saved');
+        if (tagSaveRequestRef.current === requestID) {
+          tagDraftDirtyRef.current = false;
+          tagBaseSnapshotRef.current = { ...nextTags };
+          setTagSaveStatus('saved');
+        }
       })
       .fail((xhr) => {
-        setTagSaveStatus('error');
-        setTagSaveError(
-          xhr.statusText || 'The server rejected the environment tags.'
-        );
+        const message =
+          xhr.statusText || 'The server rejected the environment tags.';
+        if (tagSaveRequestRef.current === requestID) {
+          setTagSaveStatus('error');
+          setTagSaveError(message);
+        } else {
+          showToast(
+            `Unable to update tags for "${targetEnv}": ${message}`,
+            'error'
+          );
+        }
       });
   };
 
@@ -215,6 +277,7 @@ function EnvModal(props) {
               disabled={!connected || tagSaveStatus === 'saving'}
               value={tagEnv || ''}
               onChange={(ev) => {
+                tagSaveRequestRef.current += 1;
                 setTagEnv(ev.target.value);
                 setTagSaveStatus('idle');
                 setTagSaveError('');
@@ -244,6 +307,7 @@ function EnvModal(props) {
                   tagRows.length >= MAX_TAGS_PER_ENV
                 }
                 onClick={() => {
+                  tagDraftDirtyRef.current = true;
                   setTagRows((prev) => [...prev, createTagRow()]);
                   setTagSaveStatus('idle');
                   setTagSaveError('');
@@ -408,6 +472,7 @@ function EnvModal(props) {
                   requestedDeletionSet.has(tagEnv) &&
                   !requestedDeletionSet.has(activeEnv)
                 ) {
+                  tagSaveRequestRef.current += 1;
                   setTagEnv(activeEnv || 'main');
                   setTagSaveStatus('idle');
                   setTagSaveError('');
