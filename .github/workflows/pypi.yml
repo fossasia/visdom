@@ -1,11 +1,19 @@
-name: Deploy to PyPI
+name: Python distributions
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/pypi.yml'
+      - 'py/visdom/**'
+      - 'setup.py'
+      - 'pyproject.toml'
+      - 'MANIFEST.in'
+      - 'README.md'
   push:
     branches:
       - main
     paths:
-        - 'py/visdom/VERSION'
+      - 'py/visdom/VERSION'
   release:
     types: [published]
   workflow_dispatch:
@@ -14,76 +22,117 @@ on:
         description: 'Existing tag to build and upload, e.g. v0.3.0'
         required: true
 
+permissions:
+  contents: read
+
 jobs:
-  deploy:
+  build:
+    name: Build and test Python distributions
     runs-on: ubuntu-latest
-    name: "Deploy to PyPI"
-    permissions:
-      contents: write
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+      tag: ${{ steps.gate.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}
-      - name: Get git-tags
-        run: |
-          git fetch --prune --unshallow --tags
-          git tag --list
-      - name: Retrieve version
-        run: |
-          echo "TAG_NAME=$(cat py/visdom/VERSION)" >> $GITHUB_OUTPUT
-          echo "TAG_EXISTS=$(git tag | grep -Fxc "v$(cat py/visdom/VERSION)")" >> $GITHUB_OUTPUT
-        id: version
-      - name: Decide whether to publish
+      - name: Check release tag
         id: gate
+        if: github.event_name != 'pull_request' && github.repository == 'fossasia/visdom'
+        env:
+          SELECTED_TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            [ "${{ steps.version.outputs.TAG_EXISTS }}" = "0" ] && echo "publish=true" >> $GITHUB_OUTPUT || echo "publish=false" >> $GITHUB_OUTPUT
-          else
-            SELECTED_TAG="${{ inputs.tag || github.event.release.tag_name }}"
-            if [ "$SELECTED_TAG" = "v${{ steps.version.outputs.TAG_NAME }}" ] && git show-ref --verify --quiet "refs/tags/$SELECTED_TAG"; then
-              echo "publish=true" >> $GITHUB_OUTPUT
-            else
-              echo "publish=false" >> $GITHUB_OUTPUT
-            fi
+          git fetch --tags origin refs/heads/dev
+          # Manual releases run the workflow from dev against a selected tag.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]] &&
+             ! git diff --quiet FETCH_HEAD HEAD -- .github/workflows/pypi.yml; then
+            echo "The release workflow must match the one merged into dev." >&2
+            exit 1
           fi
-      - name: Verify the selected tag
-        if: ${{ github.event_name != 'push' && steps.gate.outputs.publish != 'true' }}
-        run: |
-          echo "Refusing to publish." >&2
-          echo "Selected tag: ${{ inputs.tag || github.event.release.tag_name }}" >&2
-          echo "Version at that ref: v${{ steps.version.outputs.TAG_NAME }}" >&2
-          echo "The tag must exist and match the version in py/visdom/VERSION." >&2
-          exit 1
-      - name: Show version
-        run: |
-          echo "Event: ${{ github.event_name }}"
-          echo "Version name: ${{ steps.version.outputs.TAG_NAME }}"
-          echo "Existing Matching Tags: ${{ steps.version.outputs.TAG_EXISTS }}"
-          echo "Publishing: ${{ steps.gate.outputs.publish }}"
-      - name: Create Release
-        if: ${{ github.event_name == 'push' && steps.gate.outputs.publish == 'true' }}
-        id: create_release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ steps.version.outputs.TAG_NAME }}
-          name: "Visdom v${{ steps.version.outputs.TAG_NAME }}"
-          generate_release_notes: true
+          tag="v$(cat py/visdom/VERSION)"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              echo "$tag already exists. Skipping publication."
+              exit 0
+            fi
+          elif [[ "$SELECTED_TAG" != "$tag" ]] || ! git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "Expected an existing tag matching $tag, got $SELECTED_TAG" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
       - name: Set up Python
-        if: ${{ steps.gate.outputs.publish == 'true' }}
         uses: actions/setup-python@v7
         with:
-            python-version: '3.12'
-      - name: Install dependencies
-        if: ${{ steps.gate.outputs.publish == 'true' }}
+          python-version: '3.12'
+      - name: Build source distribution and wheel
         run: |
           python -m pip install --upgrade pip build
-          python -m build --sdist
-      - name: Publish a Python distribution to PyPI
-        if: ${{ steps.gate.outputs.publish == 'true' }}
+          # The default build creates the wheel from the newly built source archive.
+          python -m build
+      - name: Test the installed wheel outside the checkout
+        run: |
+          version=$(cat py/visdom/VERSION)
+          test -s "dist/visdom-$version.tar.gz"
+          dist="$PWD/dist"
+          cd "$(mktemp -d "$RUNNER_TEMP/visdom.XXXXXXXX")"
+          python -m venv venv
+          source venv/bin/activate
+          python -m pip download --no-index --find-links "$dist" --no-deps --only-binary=visdom "visdom==$version"
+          python -m pip install ./visdom-*.whl
+          python -m pip check
+          test -x venv/bin/visdom
+          python -I - "$version" <<'PY'
+          import sys
+          from importlib.metadata import distribution
+          from pathlib import Path
+
+          import visdom
+
+          package = distribution("visdom")
+          assert package.version == visdom.__version__ == sys.argv[1]
+          # Running the command itself downloads third-party assets before parsing --help.
+          cli = package.entry_points.select(group="console_scripts", name="visdom")
+          assert callable(cli["visdom"].load())
+          for asset in ("index.html", "js/main.js", "css/style.css"):
+              path = Path(visdom.__file__).parent / "static" / asset
+              assert path.stat().st_size > 0, path
+          PY
+      - name: Save tested distributions
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to PyPI
+    needs: build
+    if: >-
+      github.repository == 'fossasia/visdom' &&
+      needs.build.outputs.publish == 'true' &&
+      (github.event_name == 'release' || github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions
+          path: dist/
+      - name: Create Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v3
+        with:
+          target_commitish: ${{ github.sha }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: "Visdom ${{ needs.build.outputs.tag }}"
+          generate_release_notes: true
+      - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-            user: __token__
-            password: ${{ secrets.pypi_password }}
-
-# Guide: https://help.github.com/en/actions/language-and-framework-guides/using-python-with-github-actions
+          user: __token__
+          password: ${{ secrets.pypi_password }}
