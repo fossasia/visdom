@@ -538,6 +538,39 @@ def _float_image_to_uint8(img, normalize):
     return img
 
 
+def _pil_to_chw(img, normalize=False):
+    """The pixels of a PIL image as a CxHxW array, drawn by the array rules."""
+    if img.mode in ("I", "F") or img.mode.startswith("I;"):
+        # 32-bit int, float and 16-bit modes, in native byte order
+        arr = np.asarray(img)
+        arr = arr.astype(arr.dtype.newbyteorder("="), copy=False)
+        if img.mode != "F" and not normalize and arr.size:
+            if arr.min() < 0 or arr.max() > 255:
+                warnings.warn(
+                    "PIL image values outside [0, 255] are clipped; set"
+                    " opts.normalize=True to scale them",
+                    stacklevel=3,
+                )
+    else:
+        # A converted copy (no format) keeps the key, but visible pixels may
+        # share its colour. A palette's key is an index, so it's always exact.
+        has_key = "transparency" in img.info and (
+            img.mode == "P" or img.format is not None
+        )
+        if img.mode not in ("L", "RGB", "RGBA") or has_key:
+            # Read alpha from the mode, not band names: LAB has an "A" colour band.
+            alpha = (
+                img.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+                or has_key
+                or (img.mode == "P" and getattr(img.palette, "mode", "") == "RGBA")
+            )
+            if img.mode == "La":
+                img = img.convert("LA")  # Pillow can't convert La to RGBA directly
+            img = img.convert("RGBA" if alpha else "L" if img.mode == "1" else "RGB")
+        arr = np.asarray(img)
+    return arr[None] if arr.ndim == 2 else arr.transpose(2, 0, 1)
+
+
 def _json_strings(value):
     """``value`` with an ndarray turned into a list and bytes decoded to text."""
     if isndarray(value):
@@ -3763,13 +3796,14 @@ class Visdom(object):
     def image(self, img, win=None, env=None, opts=None):
         """
         This function draws an img. It takes as input a `CxHxW` (where C is 1, 3, or 4)
-        or `HxW` tensor `img` that contains the image. The array values can be uint8 in
+        or `HxW` tensor `img` that contains the image, or a PIL image, which is drawn
+        as its pixel array would be. The array values can be uint8 in
         [0, 255] or float. Float arrays are converted as follows: images whose
         full range is within [0, 1] are scaled to [0, 255]; images whose full
         range is within [-1, 1] but includes negative values are mapped from
         [-1, 1] to [0, 255]; all other float values are clipped to [0, 255].
         Pass `opts.normalize=True` to min-max scale the image to fill [0, 255]
-        instead.
+        instead. 16-bit and 32-bit integers are read by value, as floats are.
 
         The following `opts` are supported:
 
@@ -3782,6 +3816,10 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        if isinstance(img, Image.Image):
+            img = _pil_to_chw(img, opts.get("normalize", False))
+        if np.issubdtype(img.dtype, np.integer) and img.dtype != np.uint8:
+            img = img.astype(np.float64)  # by value, as in images()
         if np.issubdtype(img.dtype, np.floating):
             img = _float_image_to_uint8(img, opts.get("normalize", False))
 
@@ -3887,6 +3925,8 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        if isinstance(img, Image.Image):
+            img = _pil_to_chw(img, opts.get("normalize", False))
         img = np.asarray(img)
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
             img = img.astype(np.float64)
@@ -4054,18 +4094,30 @@ class Visdom(object):
             endpoint="update",
         )
 
-    @pytorch_wrap
     def images(self, tensor, nrow=8, padding=2, win=None, env=None, opts=None):
         """
         Given a 4D tensor of shape (B x C x H x W),
         or a list of images all of the same size,
         makes a grid of images of size (B / nrow, nrow).
 
+        A PIL image, alone or in the list, is drawn as its CxHxW array would be.
 
         This is a modified from `make_grid()`
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
         """
+        # Before pytorch_wrap, which would stack a list of PIL images as HxWxC.
+        normalize = opts is not None and opts.get("normalize", False)
+        if isinstance(tensor, Image.Image):
+            tensor = _pil_to_chw(tensor, normalize)
+        elif isinstance(tensor, list):
+            tensor = [
+                _pil_to_chw(x, normalize) if isinstance(x, Image.Image) else x
+                for x in tensor
+            ]
+        return self._images(tensor, nrow, padding, win, env, opts)
 
+    @pytorch_wrap
+    def _images(self, tensor, nrow, padding, win, env, opts):
         # If list of images, convert to a 4D tensor
         if isinstance(tensor, list):
             tensor = np.stack(tensor, 0)

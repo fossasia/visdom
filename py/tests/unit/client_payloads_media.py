@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import types
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -263,6 +264,359 @@ def test_image_store_history_without_a_window_id_stays_an_event(capture_send):
         win_exists=True,
     )
     assert sent["endpoint"] == "events"
+
+
+@pytest.mark.parametrize(
+    "mode, shown_as",
+    [
+        ("RGB", "RGB"),
+        ("L", "L"),
+        ("RGBA", "RGBA"),
+        ("P", "RGB"),
+        ("1", "L"),
+        ("LA", "RGBA"),
+        ("CMYK", "RGB"),
+        ("YCbCr", "RGB"),
+    ],
+)
+def test_image_accepts_a_pil_image(capture_send, mode, shown_as):
+    """Image.open() gives a PIL image, which crashed on .dtype before."""
+    pixels = np.random.RandomState(0).randint(0, 256, (6, 9, 3), dtype=np.uint8)
+    img = Image.fromarray(pixels).convert(mode)
+    shown = decode(capture_send(lambda v: v.image(img)))[1]
+    np.testing.assert_array_equal(shown, np.asarray(img.convert(shown_as)))
+
+
+def _outcome(capture_send, call):
+    """The pixels a call sends, or the error it raises."""
+    try:
+        return decode(capture_send(call))[1]
+    except Exception as error:  # noqa: BLE001
+        return type(error), str(error)
+
+
+def _same(a, b):
+    if isinstance(a, tuple) or isinstance(b, tuple):
+        assert a == b
+    else:
+        np.testing.assert_array_equal(a, b)
+
+
+def _chw(values):
+    return values[None] if values.ndim == 2 else values.transpose(2, 0, 1)
+
+
+_RNG = np.random.RandomState(7)
+_PIXELS = {
+    "uint16": _RNG.randint(0, 65536, (6, 9)).astype(np.uint16),
+    "int32": _RNG.randint(-50, 100000, (6, 9)).astype(np.int32),
+    "int32_bytes": _RNG.randint(0, 256, (6, 9)).astype(np.int32),
+    "float32": _RNG.rand(6, 9).astype(np.float32),
+    "float32_wide": (_RNG.rand(6, 9) * 1000).astype(np.float32),
+    "gray": _RNG.randint(0, 256, (6, 9)).astype(np.uint8),
+    "rgb": _RNG.randint(0, 256, (6, 9, 3)).astype(np.uint8),
+    "rgba": _RNG.randint(0, 256, (6, 9, 4)).astype(np.uint8),
+}
+
+
+@pytest.mark.parametrize("normalize", [False, True], ids=["plain", "normalize"])
+@pytest.mark.parametrize("kind", sorted(_PIXELS))
+def test_a_pil_image_is_drawn_as_the_array_it_holds(capture_send, kind, normalize):
+    """Same pixels or same error, for image(), image_heatmap() and images()."""
+    values = _PIXELS[kind]
+    img, array = Image.fromarray(values), _chw(values)
+    opts = {"normalize": normalize}
+    heat = np.linspace(0, 1, 54).reshape(6, 9)
+    for call in (
+        lambda v, x: v.image(x, opts=opts),
+        lambda v, x: v.image_heatmap(x, heat, opts=opts),
+        lambda v, x: v.images(x, opts=opts),
+        lambda v, x: v.images([x, x], padding=1, opts=opts),
+    ):
+        _same(
+            _outcome(capture_send, lambda v: call(v, img)),
+            _outcome(capture_send, lambda v: call(v, array)),
+        )
+
+
+_WIDE = {
+    "I;16": np.array([[0, 1, 128], [255, 256, 65535]], np.uint16),
+    "I": np.array([[-70000, 0, 128], [255, 256, 2**31 - 1]], np.int32),
+}
+_IMAGE_CALLS = {
+    "image": lambda v, x, opts: v.image(x, opts=opts),
+    "images": lambda v, x, opts: v.images([x], padding=0, opts=opts),
+    "image_heatmap": lambda v, x, opts: v.image_heatmap(
+        x, np.zeros((2, 3)), opts=dict(opts, alpha=0.0)
+    ),
+}
+
+
+def _gray(shown):
+    return shown if shown.ndim == 2 else shown[..., 0]
+
+
+@pytest.mark.parametrize("call", sorted(_IMAGE_CALLS))
+@pytest.mark.parametrize("mode", sorted(_WIDE))
+def test_a_wide_integer_pil_image_is_read_by_value(capture_send, mode, call):
+    """image() raised on recent Pillow and drew garbage on older ones."""
+    values = _WIDE[mode]
+    img = Image.fromarray(values)
+    assert img.mode == mode
+    with pytest.warns(UserWarning, match="normalize"):
+        sent = capture_send(lambda v: _IMAGE_CALLS[call](v, img, {}))
+    np.testing.assert_array_equal(_gray(decode(sent)[1]), np.clip(values, 0, 255))
+
+
+@pytest.mark.parametrize("call", sorted(_IMAGE_CALLS))
+@pytest.mark.parametrize("mode", sorted(_WIDE))
+def test_normalize_scales_a_wide_integer_pil_image(capture_send, mode, call):
+    values = _WIDE[mode].astype(np.float64)
+    expected = (values - values.min()) / (values.max() - values.min()) * 255
+    img = Image.fromarray(_WIDE[mode])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sent = capture_send(lambda v: _IMAGE_CALLS[call](v, img, {"normalize": True}))
+    np.testing.assert_array_equal(_gray(decode(sent)[1]), expected.astype(np.uint8))
+
+
+def test_a_16_bit_png_file_is_drawn(capture_send, tmp_path):
+    depth = np.linspace(0, 65535, 54).reshape(6, 9).astype(np.uint16)
+    path = tmp_path / "depth.png"
+    Image.fromarray(depth).save(path)
+    img = Image.open(path)
+    assert img.mode == "I;16"
+    sent = capture_send(lambda v: v.image(img, opts={"normalize": True}))
+    np.testing.assert_array_equal(
+        decode(sent)[1], (depth / 65535 * 255).astype(np.uint8)
+    )
+
+
+@pytest.mark.parametrize("mode", ["I;16", "I;16L", "I;16B"])
+def test_the_16_bit_byte_orders_give_the_native_array(capture_send, mode):
+    values = np.linspace(0, 60000, 54).reshape(6, 9).astype(np.uint16)
+    order = ">" if mode == "I;16B" else "<"
+    img = Image.frombytes(mode, (9, 6), values.astype(order + "u2").tobytes())
+    _same(
+        _outcome(capture_send, lambda v: v.images([img, img])),
+        _outcome(capture_send, lambda v: v.images([values[None], values[None]])),
+    )
+
+
+def test_images_accepts_a_list_of_pil_images(capture_send):
+    """A list of PIL images used to become NxHxWxC and was read as NxCxHxW."""
+    rng = np.random.RandomState(0)
+    tiles = [
+        Image.fromarray(rng.randint(0, 256, (6, 9, 3), dtype=np.uint8))
+        for _ in range(2)
+    ]
+    shown = decode(capture_send(lambda v: v.images(tiles, padding=0)))[1]
+    np.testing.assert_array_equal(shown[:, :9], np.asarray(tiles[0]))
+    np.testing.assert_array_equal(shown[:, 9:], np.asarray(tiles[1]))
+
+
+@pytest.mark.parametrize("order", ["pil_first", "array_first"])
+def test_images_accepts_pil_images_mixed_with_arrays(capture_send, order):
+    rng = np.random.RandomState(0)
+    pil = Image.fromarray(rng.randint(0, 256, (6, 9, 3), dtype=np.uint8))
+    array = rng.randint(0, 256, (3, 6, 9), dtype=np.uint8)
+    tiles = [pil, array] if order == "pil_first" else [array, pil]
+    shown = decode(capture_send(lambda v: v.images(tiles, padding=0)))[1]
+    as_hwc = [np.asarray(pil), array.transpose(1, 2, 0)]
+    if order == "array_first":
+        as_hwc.reverse()
+    np.testing.assert_array_equal(shown, np.concatenate(as_hwc, axis=1))
+
+
+def test_images_accepts_a_pil_image_next_to_a_torch_tensor(capture_send):
+    torch = pytest.importorskip("torch")
+    rng = np.random.RandomState(0)
+    pil = Image.fromarray(rng.randint(0, 256, (6, 9, 3), dtype=np.uint8))
+    tensor = torch.tensor(np.asarray(pil).transpose(2, 0, 1))
+    shown = decode(capture_send(lambda v: v.images([pil, tensor], padding=0)))[1]
+    np.testing.assert_array_equal(shown, np.concatenate([np.asarray(pil)] * 2, axis=1))
+
+
+def test_images_accepts_a_list_of_grayscale_pil_images(capture_send):
+    rng = np.random.RandomState(0)
+    gray = [rng.randint(0, 256, (6, 9), dtype=np.uint8) for _ in range(3)]
+    tiles = [Image.fromarray(g) for g in gray]
+    shown = decode(capture_send(lambda v: v.images(tiles, padding=0)))[1]
+    expected = np.repeat(np.concatenate(gray, axis=1)[:, :, None], 3, axis=2)
+    np.testing.assert_array_equal(shown, expected)
+
+
+def test_images_mixing_pil_channel_counts_fails_as_arrays_do(capture_send):
+    gray = Image.new("L", (9, 6), 70)
+    rgb = Image.new("RGB", (9, 6), (200, 200, 200))
+    with pytest.raises(ValueError) as from_array:
+        capture_send(
+            lambda v: v.images([_chw(np.asarray(gray)), _chw(np.asarray(rgb))])
+        )
+    with pytest.raises(ValueError) as from_pil:
+        capture_send(lambda v: v.images([gray, rgb]))
+    assert str(from_pil.value) == str(from_array.value)
+
+
+def test_image_heatmap_accepts_a_pil_image(capture_send):
+    """The blend is the same as for the equivalent CxHxW array."""
+    rng = np.random.RandomState(0)
+    pixels = rng.randint(0, 256, (6, 9, 3), dtype=np.uint8)
+    heat = rng.rand(6, 9)
+    from_pil = capture_send(lambda v: v.image_heatmap(Image.fromarray(pixels), heat))
+    from_array = capture_send(
+        lambda v: v.image_heatmap(pixels.transpose(2, 0, 1), heat)
+    )
+    np.testing.assert_array_equal(decode(from_pil)[1], decode(from_array)[1])
+
+
+def test_image_keeps_a_float_pil_image_as_floats(capture_send):
+    """Mode F in [0, 1] is scaled like a float array, not truncated to black."""
+    values = np.random.RandomState(0).rand(6, 9).astype(np.float32)
+    shown = decode(capture_send(lambda v: v.image(Image.fromarray(values, mode="F"))))[
+        1
+    ]
+    expected = decode(capture_send(lambda v: v.image(values)))[1]
+    np.testing.assert_array_equal(shown, expected)
+    assert shown.max() > 200
+
+
+def _half_transparent_rgba():
+    alpha = np.tile([0, 255], 27).reshape(6, 9).astype(np.uint8)
+    return Image.fromarray(
+        np.dstack([np.full((6, 9, 3), 200, np.uint8), alpha]), "RGBA"
+    )
+
+
+def test_image_keeps_the_alpha_of_an_rgba_palette(capture_send):
+    """A palette can carry alpha with no transparency key."""
+    img = Image.new("P", (9, 6))
+    img.putpalette([255, 0, 0, 0] + [0, 255, 0, 255] * 255, rawmode="RGBA")
+    img.putdata([0, 1] * 27)
+    shown = decode(capture_send(lambda v: v.image(img)))[1]
+    np.testing.assert_array_equal(shown, np.asarray(img.convert("RGBA")))
+    assert sorted(np.unique(shown[..., 3]).tolist()) == [0, 255]
+
+
+@pytest.mark.parametrize("mode", ["RGBa", "La", "PA"])
+def test_image_keeps_premultiplied_and_palette_alpha(capture_send, mode):
+    """RGBa and La name their alpha band 'a'; La can't be converted to RGBA directly."""
+    source = _half_transparent_rgba()
+    img = source.convert("LA").convert("La") if mode == "La" else source.convert(mode)
+    shown = decode(capture_send(lambda v: v.image(img)))[1]
+    assert shown.shape == (6, 9, 4)
+    # Older Pillow drops the alpha in the conversion to PA, so ask the image.
+    np.testing.assert_array_equal(
+        shown[..., 3], np.asarray(img.getchannel(img.getbands()[-1]))
+    )
+
+
+def test_image_shows_a_lab_image_without_an_alpha_channel(capture_send):
+    """LAB's "a" band is a colour channel, not alpha."""
+    img = _half_transparent_rgba().convert("RGB").convert("LAB")
+    assert decode(capture_send(lambda v: v.image(img)))[1].shape == (6, 9, 3)
+
+
+def _reopened(img, kind, **save):
+    buf = io.BytesIO()
+    img.save(buf, kind, **save)
+    buf.seek(0)
+    return Image.open(buf)
+
+
+@pytest.mark.parametrize("mode", ["1", "L", "RGB"])
+def test_image_keeps_the_colour_key_of_a_png(capture_send, mode):
+    pixels = np.zeros((6, 9, 3), np.uint8)
+    pixels[:, 4:] = 255
+    key = (0, 0, 0) if mode == "RGB" else 0
+    img = _reopened(Image.fromarray(pixels).convert(mode), "PNG", transparency=key)
+    assert img.mode == mode
+    shown = decode(capture_send(lambda v: v.image(img)))[1]
+    np.testing.assert_array_equal(shown[..., 3], pixels[..., 0])
+
+
+def _gif_with_a_colour_twice():
+    """Black is both a visible colour (0) and the transparent one (2)."""
+    img = Image.new("P", (3, 1))
+    img.putpalette([0, 0, 0, 255, 0, 0, 0, 0, 0] + [9, 9, 9] * 253)
+    img.putdata([0, 1, 2])
+    return _reopened(img, "GIF", transparency=2, optimize=False)
+
+
+def test_a_gif_hides_only_its_transparent_pixels(capture_send):
+    img = _gif_with_a_colour_twice()
+    assert img.mode == "P"
+    shown = decode(capture_send(lambda v: v.image(img)))[1]
+    assert shown[0].tolist() == [[0, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0]]
+
+
+@pytest.mark.parametrize("call", ["image", "images"])
+@pytest.mark.parametrize("mode", ["RGB", "L"])
+def test_a_converted_gif_keeps_its_visible_pixels(capture_send, mode, call):
+    """The copy still has the key, which would hide every black pixel."""
+    img = _gif_with_a_colour_twice().convert(mode)
+    assert "transparency" in img.info
+    shown = decode(capture_send(lambda v: _IMAGE_CALLS[call](v, img, {})))[1]
+    drawn_as = "L" if shown.ndim == 2 else "RGB"
+    np.testing.assert_array_equal(shown, np.asarray(img.convert(drawn_as)))
+
+
+def _shown(capture_send, call):
+    return decode(capture_send(call))[1]
+
+
+@pytest.mark.parametrize("value", [0, 1, 2, 255])
+@pytest.mark.parametrize("mode", ["L", "RGB", "RGBA"])
+@pytest.mark.parametrize("count", [1, 3])
+def test_images_keeps_the_bytes_of_a_constant_pil_image(
+    capture_send, mode, value, count
+):
+    """A byte of 1 stays 1, even when no pixel in the grid is brighter."""
+    size = (9, 6)
+    pixels = Image.new(mode, size, value if mode == "L" else (value,) * len(mode))
+    shown = _shown(capture_send, lambda v: v.images([pixels] * count, padding=0))
+    assert (shown == value).all()
+
+
+def test_images_accepts_a_pil_image_that_is_not_in_a_list(capture_send):
+    img = Image.fromarray(np.arange(162).reshape(6, 9, 3).astype(np.uint8))
+    shown = _shown(capture_send, lambda v: v.images(img))
+    np.testing.assert_array_equal(shown, np.asarray(img))
+
+
+def test_images_stretches_a_list_of_8_bit_pil_images_to_normalize(capture_send):
+    tiles = [Image.new("L", (9, 6), value) for value in (100, 150, 200)]
+    grid = _shown(capture_send, lambda v: v.images(tiles, opts={"normalize": True}))
+    values = [grid[3, 3 + k * 13, 0] for k in range(3)]
+    assert values == [0, 127, 255]
+
+
+# image_heatmap() and images() read integer arrays as they did before.
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.int32, np.int64])
+def test_image_heatmap_still_reads_an_integer_array_by_value(capture_send, dtype):
+    img = np.array([[0, 128, 255]], dtype=dtype)
+    sent = capture_send(
+        lambda v: v.image_heatmap(img, np.zeros((1, 3)), opts={"alpha": 0.0})
+    )
+    assert decode(sent)[1][0, :, 0].tolist() == [0, 128, 255]
+
+
+def test_to_numpy_does_not_walk_a_list_looking_for_images():
+    """Every plot call converts its list arguments; only images() looks inside."""
+    from visdom import _to_numpy
+
+    class Probe:
+        checks = 0
+
+        @property
+        def __class__(self):
+            type(self).checks += 1
+            return Probe
+
+    _to_numpy([Probe() for _ in range(100)])
+    assert Probe.checks == 0
 
 
 @pytest.mark.parametrize(
