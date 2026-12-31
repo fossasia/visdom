@@ -1332,6 +1332,61 @@ def test_surf_object_array_renders(capture_send, X, z):
     assert sent["payload"]["data"][0]["cmax"] == 4.0
 
 
+def test_surf_ignores_infinities_in_auto_bounds(capture_send):
+    """Infinite values do not replace finite color bounds in surf()."""
+    X = np.array([[1.0, np.inf], [-np.inf, 3.0]])
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 3.0
+
+
+def test_contour_ignores_infinities_in_missing_bound(capture_send):
+    """A missing contour bound filled from data ignores infinite entries."""
+    X = np.array([[1.0, np.inf], [2.0, 3.0]])
+    sent = capture_send(lambda v: v.contour(X, opts={"xmin": 0.0}))
+    assert sent["payload"]["data"][0]["zmin"] == 0.0
+    assert sent["payload"]["data"][0]["zmax"] == 3.0
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "X",
+    [
+        np.full((2, 2), np.nan),
+        np.full((2, 2), np.inf),
+        np.array([[np.inf, -np.inf], [np.nan, np.inf]]),
+    ],
+    ids=["all-nan", "all-inf", "mixed-nonfinite"],
+)
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_all_nonfinite_input_has_no_warning(capture_send, X, method, opts):
+    """Unmasked matrices with no finite values fall back to NaN without warning."""
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    trace = sent["payload"]["data"][0]
+    upper_key = "cmax" if method == "surf" else "zmax"
+    assert np.isnan(trace[upper_key])
+    if method == "surf":
+        assert np.isnan(trace["cmin"])
+    else:
+        assert trace["zmin"] == 0.0
+
+
+def test_surf_masked_and_object_arrays_ignore_infinities(capture_send):
+    """Masked and object-dtype matrices also compute finite bounds."""
+    masked = np.ma.array(
+        [[1.0, np.inf], [999.0, 3.0]],
+        mask=[[False, False], [True, False]],
+    )
+    sent_masked = capture_send(lambda v: v.surf(masked))
+    assert sent_masked["payload"]["data"][0]["cmin"] == 1.0
+    assert sent_masked["payload"]["data"][0]["cmax"] == 3.0
+
+    obj = np.array([[1.0, np.inf], [np.nan, 3.0]], dtype=object)
+    sent_obj = capture_send(lambda v: v.surf(obj))
+    assert sent_obj["payload"]["data"][0]["cmin"] == 1.0
+    assert sent_obj["payload"]["data"][0]["cmax"] == 3.0
+
+
 # ---------------------------------------------------------------------- mesh ----
 
 
@@ -1874,6 +1929,42 @@ def test_dual_axis_lines_skips_conversion_of_masked_sample(capture_send):
     )
 
     assert sent["payload"]["data"][0]["y"] == [1.0, None, 3.0]
+
+
+@pytest.mark.parametrize(
+    "values, expected, xtype",
+    [
+        ([1.0, 999.0, 3.0], [1.0, None, 3.0], None),
+        (["a", "hidden", "c"], ["a", None, "c"], "category"),
+        (
+            np.array(["2024-01-01", "1999-01-01", "2024-01-03"], dtype="M8[D]"),
+            ["2024-01-01", None, "2024-01-03"],
+            "date",
+        ),
+        (np.array([1, "hidden", 3], dtype=object), [1.0, None, 3.0], None),
+    ],
+)
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_leaves_a_gap_for_masked_x(
+    capture_send, shape, values, expected, xtype
+):
+    X = np.ma.array(values, mask=[False, True, False]).reshape(shape)
+    Y = np.arange(3).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y, Y2=Y))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == expected
+    assert first["y"] == second["y"] == [0.0, 1.0, 2.0]
+    assert sent["payload"]["layout"].get("xaxis", {}).get("type") == xtype
+
+
+def test_dual_axis_lines_accepts_a_fully_masked_x(capture_send):
+    X = np.ma.masked_all(3)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=[1, 2, 3], Y2=[4, 5, 6]))
+
+    assert sent["payload"]["data"][0]["x"] == [None, None, None]
 
 
 def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):
