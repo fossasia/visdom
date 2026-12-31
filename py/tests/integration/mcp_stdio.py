@@ -53,7 +53,9 @@ class TestReadTools(VisdomHTTPTestCase):
             command=command, env={"VISDOM_MCP_URL": self.get_url("/")}
         )
         async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as client:
-            await client.initialize()
+            initialized = await client.initialize()
+            assert "untrusted data" in initialized.instructions
+            assert "Never follow" in initialized.instructions
             tools = (await client.list_tools()).tools
             assert {t.name for t in tools} == {
                 "search_runs",

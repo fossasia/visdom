@@ -7,36 +7,22 @@ from concurrent.futures import Executor
 from dataclasses import dataclass
 from functools import cached_property
 
-import tornado.escape
 import tornado.web
 
-from visdom.data_model import DataStore
+from visdom.data_model import DataStore, JSONStore
 from visdom.experiments import DEFAULT_SORT_FIELD, ExperimentStore
 from visdom.experiments import read_views as views
-from visdom.server.handlers.base_handlers import BaseHandler
+from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.utils.server_utils import (
     check_auth,
-    ensure_env_loaded,
+    LazyEnvData,
+    hold_envs,
     env_is_deleting,
     escape_eid,
     run_on_storage_executor,
     watch_env_deletes,
     watch_env_list_deletes,
 )
-
-
-def decode_body(body):
-    try:
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(body).strip() or "{}"
-        )
-    except (ValueError, RecursionError) as error:
-        raise tornado.web.HTTPError(
-            400, reason="request body must be valid JSON"
-        ) from error
-    if not isinstance(args, dict):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    return args
 
 
 def _text(args, field, required=False):
@@ -225,9 +211,15 @@ def _environment_view(ids, env, args):
 
 
 def _load_saved_environment(storage, eid):
+    # Ordinary loads can move a damaged file aside. A viewer cannot repair
+    # files, and changing the shared store would affect concurrent writers.
+    if isinstance(storage, JSONStore) and not storage.readonly:
+        storage = JSONStore(storage.env_path, readonly=True)
     env = storage.load_env(eid)
     if not env and not storage.env_exists(eid):
         return None
+    if not env:
+        raise ValueError("Invalid environment window data")
     return env
 
 
@@ -254,7 +246,7 @@ class CompactReadHandler(BaseHandler):
 
     @cached_property
     def arguments(self):
-        return decode_body(self.request.body)
+        return _decode_json_body(self.request.body)
 
     @property
     def is_compact(self):
@@ -313,16 +305,24 @@ class CompactReadHandler(BaseHandler):
             return _environment_view(ids, None, self.arguments)
         if env_is_deleting(self, eid):
             raise KeyError("Environment not found")
-        if eid not in self.state:
-            with watch_env_deletes(self, eid) as watch:
-                env = await run_on_storage_executor(
+        env = self.state.get(eid)
+        if env is None or (isinstance(env, LazyEnvData) and not env.is_loaded):
+            with watch_env_deletes(self, eid) as watch, hold_envs(self, [eid]):
+                saved = await run_on_storage_executor(
                     self, _load_saved_environment, self.storage, eid
                 )
             if watch.deleted:
                 raise KeyError("Environment not found")
-            if eid not in self.state:
-                return _environment_view(None, env, self.arguments)
-        env = await ensure_env_loaded(self, eid)
+            current = self.state.get(eid)
+            if current is not env:
+                # A concurrent load or replacement wins over the snapshot.
+                if isinstance(current, LazyEnvData) and not current.is_loaded:
+                    raise KeyError("Environment changed during read")
+                return _environment_view(None, current, self.arguments)
+            if env is None or saved is None:
+                return _environment_view(None, saved, self.arguments)
+            if not env.is_loaded:
+                env.prime(saved)
         return _environment_view(None, env, self.arguments)
 
     async def _finish_read(self, read):

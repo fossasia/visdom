@@ -15,9 +15,13 @@ class Recorded(requests.adapters.BaseAdapter):
     def __init__(self, replies):
         self.replies = iter(replies)
         self.calls = []
+        self.proxies = []
 
     def send(self, request, **kwargs):
         self.calls.append(request)
+        self.proxies.append(
+            requests.utils.select_proxy(request.url, kwargs.get("proxies"))
+        )
         status, headers, body = next(self.replies)
         response = requests.Response()
         response.status_code = status
@@ -35,6 +39,35 @@ VERSION = {"X-Visdom-Read-Version": "1"}
 OK = (200, VERSION, {"status": "ok"})
 
 
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_loopback_ignores_environment_proxies(monkeypatch, host):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    for name in ("http_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    reader = Reader(f"http://{host}:8097", api_key="test-key", workspace="alpha")
+    scope = {**VERSION, "X-Visdom-Workspace": "alpha"}
+    wire = Recorded([OK, (200, scope, {"environments": []})])
+    reader.session.mount("http://", wire)
+    try:
+        reader.read("env_state", {})
+        assert wire.proxies == [None, None]
+        assert all(r.headers["X-API-KEY"] == "test-key" for r in wire.calls)
+    finally:
+        reader.close()
+
+
+def test_local_tls_keeps_custom_ca_without_using_a_proxy(monkeypatch):
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/custom/local-ca.pem")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    reader = Reader("https://localhost:8097")
+    try:
+        assert not reader.session.trust_env
+        assert reader.session.verify == "/custom/local-ca.pem"
+    finally:
+        reader.close()
+
+
 def test_discovery_is_lazy_and_hosted_requests_keep_scope():
     reader = Reader("https://example.test/vis/", api_key="key", workspace="alpha")
     scope = {**VERSION, "X-Visdom-Workspace": "alpha"}
@@ -42,6 +75,7 @@ def test_discovery_is_lazy_and_hosted_requests_keep_scope():
         [OK, (200, scope, {"runs": []}), (200, scope, {"environments": []})]
     )
     reader.session.mount("https://", wire)
+    assert reader.session.trust_env
     assert wire.calls == []
     reader.read("experiments/search", {})
     reader.read("env_state", {})

@@ -107,8 +107,8 @@ paths:
         embeddings selections, adding/removing traces, and modifying plot
         options or layout properties. If `append` is true and the window does
         not exist, a new window is created -- laid out with `layout_create`
-        when the request carries it, since an append itself sends an empty
-        `layout` by design.
+        and named with `opts_create` when the request carries them, since an
+        append itself sends an empty `layout` by design.
       requestBody:
         required: true
         content:
@@ -325,7 +325,7 @@ paths:
       tags: [Environment]
       summary: List environments or read an environment's windows
       description: >
-        An empty or whitespace-only body is treated as an empty object and lists
+        An empty body or JSON whitespace alone is treated as an empty object and lists
         environment IDs. An eid alone returns its pane data. Malformed JSON and
         JSON values other than objects return 400.
         Summary mode pages through IDs, windows, traces or numeric points.
@@ -455,8 +455,17 @@ paths:
         after the fact.
         Every action writes, so the endpoint is rejected with `403` when the
         server is running in readonly mode.
+
+
+        An empty body, or a body of only JSON whitespace (space, tab, line
+        feed, carriage return), is read as `{}`. That request returns `200`
+        and logs the default experiment on `main`. A missing or null `eid`
+        still means `main`.
       requestBody:
-        required: true
+        required: false
+        description: >
+          Optional. An empty body is accepted and logged as the default
+          experiment on `main`.
         content:
           application/json:
             schema:
@@ -487,10 +496,12 @@ paths:
                 metrics:
                   type: object
                   additionalProperties:
-                    type: number
+                    type: [number, "null"]
                   description: >
                     Metric observations as `{name: value}` (action `metrics`).
-                    Must be a non-empty object.
+                    Must be a non-empty object. `null` is how a NaN or an
+                    infinity reaches the server, and is what a `nan` alert
+                    rule watches for.
                 step:
                   type: integer
                   description: Optional training step for the metrics (action `metrics`).
@@ -508,9 +519,13 @@ paths:
                 $ref: "#/components/schemas/Experiment"
         "400":
           description: >
-            Invalid request — unknown `action`, non-object `params`/`tags`/`metrics`,
-            empty `metrics`, or a non-terminal `finish` status. Also returned when
-            authentication is required but not provided.
+            Invalid request — malformed JSON, a JSON value that is not an
+            object, Unicode whitespace that JSON does not permit (such as a
+            non-breaking space), JSON nested too deeply to decode, a
+            non-string `eid`, an unknown `action`, non-object
+            `params`/`tags`/`metrics`, empty `metrics`, or a non-terminal
+            `finish` status. A refused request does not store an experiment.
+            Also returned when authentication is required but not provided.
         "403":
           description: >
             Experiment logging is disabled because the server is in readonly
@@ -531,8 +546,9 @@ paths:
         Returns the experiments matching `query`, sorted and paged. The query is
         a small readable syntax of comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`,
         `contains`) combined with `AND`/`OR` and parentheses, for example
-        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Omitting `query`
-        matches every experiment.
+        `lr < 0.01 AND (acc > 0.9 OR status = finished)`. Quote a name that is
+        not a plain identifier, for example `"Train Loss" < 0.5`. Omitting
+        `query` matches every experiment.
 
 
         Comparison names are the experiment's built-in fields (`name`,
@@ -549,7 +565,7 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to search.
-        An empty or whitespace-only body is treated as an empty object. Malformed
+        An empty body or JSON whitespace alone is treated as an empty object. Malformed
         JSON and JSON values other than objects return 400.
         Summary mode accepts 1–50 rows, defaults to 20, and returns only run
         metadata and the sort value. It requires integer JSON literals for
@@ -680,7 +696,7 @@ paths:
 
         Experiments are read back through the server's data store, so a server
         running with no persistence path configured has nothing to compare.
-        An empty or whitespace-only body is treated as an empty object. This
+        An empty body or JSON whitespace alone is treated as an empty object. This
         returns 400 because env_ids is required. Malformed JSON and JSON values
         other than objects also return 400.
         Summary mode accepts 1–10 distinct IDs. One ID returns its details.
@@ -936,6 +952,196 @@ paths:
           description: Authentication required but not provided.
         "403":
           description: Tag writes are disabled in readonly mode.
+
+  /experiments/alerts:
+    get:
+      operationId: getMetricAlerts
+      tags: [Experiments]
+      summary: Read the metric alert rules attached to an environment
+      description: >
+        Returns the environment's alert rules as a list, each carrying what it
+        watches and the state behind it — the streak of matching observations,
+        how many times it has fired, and the step it last fired at. Rules are
+        stored inside the existing `Experiment` metadata; no separate rule
+        index or persistence format is maintained. An environment without
+        rules returns an empty list.
+      parameters:
+        - in: query
+          name: eid
+          schema:
+            type: string
+          description: Environment ID. Defaults to `main`.
+      responses:
+        "200":
+          description: The environment's alert rules.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AlertRule"
+        "401":
+          description: Authentication required but not provided.
+    post:
+      operationId: updateMetricAlerts
+      tags: [Experiments]
+      summary: Read, define, or drop an environment's metric alert rules
+      description: >
+        With `action: get` (the default) this reads the same data as GET.
+        `action: set` defines one rule from the `alert` object, replacing any
+        rule already watching that metric with that condition; the experiment
+        is created if the environment has none, so a rule can be set before
+        the run logs anything. `action: clear` drops the rules watching
+        `metric`, or only the one whose `condition` is named.
+
+        A rule is evaluated where the metrics it watches arrive, in
+        `POST /experiments/log` with `action: metrics`, and a rule that fires
+        broadcasts a `notification` command to the WebSocket and polling
+        clients watching that environment. Defining a rule on an experiment
+        that has finished is refused with 409: it would never record another
+        observation for the rule to judge. Clearing one is allowed.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [get, set, clear]
+                  default: get
+                eid:
+                  type: string
+                  description: Target environment. Defaults to `main`.
+                metric:
+                  type: string
+                  description: >
+                    Required for `action: clear`. The watched metric whose
+                    rules are to be dropped.
+                condition:
+                  type: string
+                  description: >
+                    Optional for `action: clear`. Which of that metric's rules
+                    to drop, written either as it was set (`"> 2.0"`) or as
+                    the bare condition (`">"`). Absent drops all of them.
+                alert:
+                  type: object
+                  description: >
+                    Required for `action: set`.
+                  required: [metric, condition]
+                  properties:
+                    metric:
+                      type: string
+                      description: The metric to watch, as it is logged.
+                    condition:
+                      type: string
+                      description: >
+                        `"> <number>"`, `"< <number>"`, `"== <number>"`,
+                        `"nan"` (an observation that is not a finite number,
+                        including the `null` a NaN or an infinity becomes on
+                        the wire) or `"stalled"` (no improvement for
+                        `patience` observations). A fixed enum with a numeric
+                        operand, never an expression. The operand is read as
+                        the kind of number it is written as: one written as an
+                        integer is read with `int()` and keeps every digit it
+                        was written with, so `== 9007199254740993` watches
+                        that integer and not its neighbour, while a decimal or
+                        exponent operand is read with `float()`. An integer
+                        too long for Python to read exactly -- padded with
+                        leading zeros, or with digit separators, past the
+                        interpreter's conversion limit -- is refused rather
+                        than rounded onto the float path. `>=` and `<=` are
+                        not accepted. The number can also be sent as
+                        `threshold` beside a bare `">"`, `"<"` or `"=="`.
+                    threshold:
+                      type: [number, "null"]
+                      description: >
+                        The number to compare against, when `condition` is a
+                        bare operator. It must match when `condition` carries
+                        the number too, and is refused for `nan` and
+                        `stalled`.
+                    for_steps:
+                      type: integer
+                      minimum: 1
+                      default: 1
+                      description: >
+                        Consecutive matching observations before the rule
+                        fires. It fires on the one that completes the streak
+                        and not again until the streak breaks.
+
+                        "Consecutive" counts the observations the rule can
+                        judge, and that depends on the condition. For `>`,
+                        `<`, `==` and `stalled`, an observation that is not a
+                        finite number -- a NaN, an infinity, the `null` either
+                        becomes on the wire, or an integer too wide for a
+                        float -- leaves the streak exactly where it is,
+                        neither advancing nor breaking it, because a run that
+                        is already over its threshold is the one that starts
+                        logging nulls and re-arming there would spend a second
+                        notification on it. So `2, null, 2` completes a
+                        two-step streak, while a finite observation that does
+                        not match -- `2, 0, 2` -- starts it over.
+
+                        For `nan` the same observation is the match rather
+                        than the exception, so `null, null` completes a
+                        two-step streak and a finite observation is what
+                        starts it over.
+
+                        For `stalled` the two knobs are sequential rather than
+                        alternatives: `patience` decides when the metric counts
+                        as having stopped improving, and only then does the
+                        streak `for_steps` counts begin. A rule with
+                        `patience: 2` and `for_steps: 3` fires on the fourth
+                        observation without an improvement.
+                    patience:
+                      type: [integer, "null"]
+                      minimum: 1
+                      default: 10
+                      description: >
+                        Observations without an improvement before `stalled`
+                        fires. Refused on any other condition.
+                    goal:
+                      type: [string, "null"]
+                      enum: [min, max, null]
+                      default: min
+                      description: >
+                        Which direction improves, for `stalled`. Refused on
+                        any other condition.
+                    action:
+                      type: string
+                      enum: [toast]
+                      default: toast
+                      description: >
+                        How a firing is delivered. `toast` notifies every
+                        browser watching the environment.
+                    message:
+                      type: [string, "null"]
+                      maxLength: 200
+                      description: >
+                        Replaces the generated notification text.
+      responses:
+        "200":
+          description: The environment's alert rules after the change.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AlertRule"
+        "400":
+          description: >
+            Unknown action, a missing or malformed `alert` object, an
+            unparseable condition, or a knob that does not apply to the
+            condition given.
+        "401":
+          description: Authentication required but not provided.
+        "403":
+          description: Alert writes are disabled in readonly mode.
+        "404":
+          description: Clearing a rule on an environment with no experiment.
+        "409":
+          description: Defining a rule on an experiment that has finished.
 
   /experiments/hparams:
     post:
@@ -1828,6 +2034,95 @@ components:
                 type: string
               value:
                 type: string
+        alerts:
+          type: array
+          description: >-
+            The environment's metric alert rules, stored on the experiment
+            record so they are forked and reloaded with it.
+          items:
+            $ref: "#/components/schemas/AlertRule"
+
+    AlertRule:
+      type: object
+      description: >-
+        One stored metric alert rule: what it watches, when it fires, and the
+        fold state that decides. Both alert operations answer with the whole
+        of an environment's list.
+
+        One of these objects can be sent straight back as the `alert` of a
+        `set` request. The fold state and `created_at` are ignored there:
+        re-stating a rule starts it over.
+
+        An integer `threshold` keeps every digit it was set with, which can be
+        more than a JSON decoder that reads every number as a double can hold:
+        JavaScript's `JSON.parse` reads `9007199254740993` as
+        `9007199254740992`, and a rule re-stated from that would silently
+        watch the neighbouring integer. Re-state such a threshold from the
+        condition string it was originally set with, or decode the reply with
+        a JSON decoder that preserves integers exactly.
+      properties:
+        metric:
+          type: string
+          description: >-
+            The metric watched, exactly as the rule was set with it. Matched
+            against logged metric names with `==` and never trimmed, so a
+            name is the same name on both paths.
+        condition:
+          type: string
+          enum: [">", "<", "==", "nan", "stalled"]
+          description: The canonical condition, without its operand.
+        threshold:
+          type: [number, "null"]
+          description: >-
+            The number the three comparing conditions judge against, and
+            `null` for the two that watch the shape of the series. An integer
+            threshold is stored as an integer so it keeps every digit it was
+            written with.
+        for_steps:
+          type: integer
+          minimum: 1
+          description: >-
+            Consecutive matching observations required before the rule fires.
+        patience:
+          type: [integer, "null"]
+          description: Observations without improvement; `stalled` only.
+        goal:
+          type: [string, "null"]
+          enum: [min, max, null]
+          description: Which direction improves; `stalled` only.
+        action:
+          type: string
+          enum: [toast]
+          description: How a firing is delivered.
+        message:
+          type: string
+          description: The caller's own notification text, or empty.
+        created_at:
+          type: number
+          description: Unix timestamp when the rule was set.
+        streak:
+          type: integer
+          description: >-
+            Consecutive matching observations so far. Persisted, so a
+            restarted server picks a streak up where it left off.
+        fire_count:
+          type: integer
+          description: How many times the rule has fired.
+        last_fired_at:
+          type: [number, "null"]
+          description: Unix timestamp of the last firing, or `null`.
+        last_fired_step:
+          type: [integer, "null"]
+          description: >-
+            The step the last firing was recorded at. Only a whole number is
+            kept; a step of any other kind is stored as `null` rather than
+            written into a record that could not be read back.
+        best:
+          type: [number, "null"]
+          description: Best value seen; `stalled` only.
+        since_best:
+          type: integer
+          description: Observations since `best` improved; `stalled` only.
 
     UploadErrorResponse:
       type: object
@@ -1958,6 +2253,26 @@ components:
             lets a client append and create in one call instead of asking
             `/win_exists` first. Ignored when the window already exists, and
             ignored when a non-empty `layout` is also present.
+        explicit_opts:
+          type: array
+          items:
+            type: string
+            enum: [mode, markersize]
+          description: >
+            Which of the trace's `mode` and marker `size` the caller chose,
+            as opposed to a default the client filled in. Only these replace
+            what an existing trace already has. When omitted, the existing
+            values are kept.
+        opts_create:
+          allOf:
+            - $ref: "#/components/schemas/WindowOptions"
+          description: >
+            Options to use only if this request has to create the window, as
+            `layout_create` is for the layout: defaults such as a pane title,
+            which must never rename a window that is already there. Keys in
+            `opts` win over them. When the window already exists, these keys
+            are dropped from `opts` as well, so a client can also send them in
+            `opts` for servers that don't read `opts_create`.
 
     GetWindowDataRequest:
       type: object

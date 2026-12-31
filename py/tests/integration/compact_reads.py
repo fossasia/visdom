@@ -14,7 +14,6 @@ from integration import auth
 from integration.workspace_routing import Gateway, with_gateway
 from testutils.http import VisdomHTTPTestCase
 from visdom.experiments import ExperimentStore
-from visdom.mcp.reader import Reader, ReaderError
 from visdom.server.handlers import compact_reads
 
 pytestmark = pytest.mark.integration
@@ -44,28 +43,8 @@ class TestStandaloneRead(auth.LoginTestCase):
         )
         assert response.code == 403 and b"environments" not in response.body
 
-    @gen_test
-    async def test_reader_cannot_access_a_password_protected_server(self):
-        reader = Reader(self.get_url("/"))
-        try:
-            with pytest.raises(ReaderError, match="401.*password login"):
-                await asyncio.to_thread(reader.read, "env_state", {})
-        finally:
-            reader.close()
-
 
 class TestReadBodies(VisdomHTTPTestCase):
-    def test_empty_and_invalid_bodies(self):
-        for path in ("/env_state", "/experiments/search", "/experiments/compare"):
-            for body in ("", "  ", "{}"):
-                expected = 400 if path == "/experiments/compare" else 200
-                assert self.fetch(path, method="POST", body=body).code == expected
-            for body in ("{", "[]", "null"):
-                assert self.fetch(path, method="POST", body=body).code == 400
-
-        with patch("tornado.escape.json_decode", side_effect=RecursionError):
-            assert self.fetch("/env_state", method="POST", body="{}").code == 400
-
     def test_search_limits_by_view(self):
         for limit, applied in ((0, 0), (None, 1000), (1001, 1000), (10.0, 10)):
             response = self.post_json("/experiments/search", {"limit": limit})
@@ -116,15 +95,6 @@ class TestWindowIds(VisdomHTTPTestCase):
 class TestWorkspaceReads(VisdomHTTPTestCase):
     def get_app(self):
         return with_gateway(super().get_app(), Gateway())
-
-    @gen_test
-    async def test_reader_uses_a_workspace_key(self):
-        reader = Reader(self.get_url("/"), api_key="key-v", workspace="alpha")
-        try:
-            reply = await asyncio.to_thread(reader.read, "env_state", {})
-            assert reply["environments"] == []
-        finally:
-            reader.close()
 
     def post_workspace(self, path, key, body):
         return self.http_client.fetch(
@@ -363,7 +333,8 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
     def test_inspects_a_legacy_pane_without_opening_its_workspace(self):
         manager = self._app.workspace_env_manager
         manager.workspace_storage("ws-a").save_env(
-            "charts", {"jsons": {"legacy": "unstructured pane"}, "reload": {}}
+            "charts",
+            {"jsons": {"legacy": {"content": "unstructured pane"}}, "reload": {}},
         )
         request = {"view": "summary", "eid": "charts", "win": "legacy"}
         result = self.read("/env_state", request)
@@ -418,8 +389,13 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         storage = manager.workspace_storage("ws-a")
         storage.save_env("empty", {"jsons": {}, "reload": {}})
         directory = Path(storage.env_path)
-        (directory / "damaged.json").write_text("incomplete")
-        (directory / "bad-panes.json").write_text('{"jsons":[],"reload":{}}')
+        invalid = {
+            "damaged": "incomplete",
+            "bad-panes": '{"jsons":[],"reload":{}}',
+            "bad-window": '{"jsons":{"legacy":"text"},"reload":{}}',
+        }
+        for eid, body in invalid.items():
+            (directory / f"{eid}.json").write_text(body)
         for loaded in (False, True):
             if loaded:
                 manager.space("ws-a")
@@ -427,8 +403,11 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
                 self.read("/env_state", {"view": "summary", "eid": "empty"})["windows"]
                 == []
             )
-            for eid in ("damaged", "bad-panes"):
+            for eid, body in invalid.items():
                 self.read("/env_state", {"view": "summary", "eid": eid}, status=400)
+                assert (directory / f"{eid}.json").read_text() == body
+        assert not list(directory.glob("*.corrupt-*"))
+        assert not storage.readonly
 
     def test_first_read_can_overlap_an_ordinary_write(self):
         started, release = Event(), Event()

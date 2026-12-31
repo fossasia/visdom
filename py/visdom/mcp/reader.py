@@ -50,7 +50,8 @@ class Reader:
             )
         if bool(workspace) != bool(api_key):
             raise ValueError("Set VISDOM_WORKSPACE and VISDOM_API_KEY together")
-        if not _is_loopback(parts.hostname):
+        local = _is_loopback(parts.hostname)
+        if not local:
             if not api_key:
                 raise ValueError(
                     "Remote Visdom requires VISDOM_WORKSPACE and VISDOM_API_KEY"
@@ -60,7 +61,16 @@ class Reader:
         self.base = url.rstrip("/") + "/"
         self.workspace = workspace
         self.session = _KeySession()
-        # Prevent implicit .netrc login while retaining proxy and CA settings.
+        if local:
+            # A loopback key must stay on this machine even without NO_PROXY.
+            self.session.trust_env = False
+            # Requests also ignores custom CA bundles when trust_env is false.
+            self.session.verify = (
+                os.environ.get("REQUESTS_CA_BUNDLE")
+                or os.environ.get("CURL_CA_BUNDLE")
+                or True
+            )
+        # Never sign in implicitly via .netrc on a hosted connection.
         self.session.auth = lambda request: request
         if api_key:
             self.session.headers.update(
