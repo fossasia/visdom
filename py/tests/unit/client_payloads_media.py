@@ -962,6 +962,14 @@ def test_image_heatmap_cleans_a_coarse_grid_before_stretching_it(capture_send):
     assert decode(nan)[1].tolist() == decode(cold)[1].tolist()
 
 
+def test_image_heatmap_keeps_close_float64_values_of_a_coarse_grid(capture_send):
+    """1e8 and 1e8 + 1 are the same float32, so rescaling has to come first."""
+    img = np.zeros((4, 4), dtype=np.uint8)
+    raw = capture_send(lambda v: v.image_heatmap(img, [[1e8, 1e8 + 1]] * 2))
+    unit = capture_send(lambda v: v.image_heatmap(img, [[0.0, 1.0]] * 2))
+    assert decode(raw)[1].tolist() == decode(unit)[1].tolist()
+
+
 def test_image_heatmap_sizes_the_pane_from_the_image_not_the_heatmap(capture_send):
     sent = capture_send(
         lambda v: v.image_heatmap(np.zeros((3, 224, 160)), np.ones((7, 5)))
