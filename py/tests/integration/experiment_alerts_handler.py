@@ -190,11 +190,7 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual([rule["condition"] for rule in rules], ["nan"])
 
     def test_set_and_clear_agree_on_a_metric_with_whitespace_around_it(self):
-        # Whichever way a rule treats a padded metric name, both halves of
-        # this endpoint have to treat it the same way: a rule that can be set
-        # is a rule that can be cleared under the name it was set with. The
-        # handler holds no opinion of its own about what names a series, and
-        # this is what says so if it ever starts to.
+        # A rule must be clearable under the exact name it was set with.
         self.set_alert(metric="  loss  ", condition="> 2.0")
         self.assertEqual(len(self.stored_alerts()), 1)
 
@@ -231,9 +227,7 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual(self.stored_alerts(), [])
 
     def test_a_rule_that_does_not_make_sense_is_400(self):
-        # One request each, in a loop rather than a parametrize: these are
-        # ``AsyncHTTPTestCase`` methods, and pytest cannot parametrize a
-        # unittest one -- it silently never passes the argument.
+        # pytest cannot parametrize a unittest method.
         refused = [
             {"metric": "loss", "condition": ">= 2.0"},
             {"metric": "loss", "condition": "> abc"},
@@ -273,11 +267,7 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertIn(">=", answer["error"])
 
     def test_a_condition_outside_latin_1_is_refused_rather_than_breaking(self):
-        # The explanation names what the caller sent, and tornado puts a
-        # reason= on the HTTP status line, which is latin-1 and cannot carry
-        # it. A 400 whose body holds the text can.
-        # U+4E2D, not a degree sign: latin-1 can carry U+00B0, so only a
-        # character outside it exercises the encoding this is about.
+        # The body can carry U+4E2D; the latin-1 HTTP status line cannot.
         response = self.set_alert(condition="> 2.0\u4e2d")
 
         self.assertEqual(response.code, 400)
@@ -459,10 +449,7 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
 
     def test_a_diverged_metric_fires_the_nan_rule_and_not_the_threshold(self):
-        # ``null`` is what the client actually sends for a diverged metric:
-        # standard JSON cannot spell a non-finite number, so visdom's own
-        # encoder writes one as null. Posting a float('inf') here instead
-        # would be testing a body no visdom client ever produces.
+        # Visdom's encoder sends a non-finite metric as null.
         sub = self.subscribe()
         self.set_alert(condition="> 2.0")
         self.set_alert(condition="nan")
@@ -485,11 +472,7 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertEqual(self.notifications(sub), ["main: loss is inf at step 4"])
 
     def test_an_integer_too_wide_for_a_float_does_not_break_the_request(self):
-        # JSON has no bound on integer length, and both the comparison and
-        # the conversion behind it raise OverflowError on one this wide. The
-        # threshold rule cannot judge it and stays quiet; the 'nan' rule is
-        # the one that catches it, because an integer a float cannot hold is
-        # a metric whose arithmetic ran away just as an infinity is.
+        # Too wide for a float: only the 'nan' rule catches it.
         sub = self.subscribe()
         self.set_alert(condition="> 2.0")
         self.set_alert(condition="nan")
@@ -502,9 +485,7 @@ class TestAlertNotifications(AlertsTestCase):
         )
 
     def test_an_eid_that_is_not_a_string_is_refused_rather_than_raising(self):
-        # ``extract_eid`` escapes what it is given, which means calling
-        # ``strip`` on it: a JSON number would raise AttributeError out of
-        # the handler and answer 500, telling its sender nothing.
+        # A numeric eid must not raise out of ``extract_eid`` as a 500.
         response = self.post_json("/experiments/alerts", {"action": "get", "eid": 42})
         self.assertEqual(response.code, 400)
         self.assertIn("eid", json.loads(response.body)["error"])
@@ -548,9 +529,7 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertEqual(self.notifications(sub), ["main: the loss diverged"])
 
     def test_every_subscriber_gets_the_same_notification(self):
-        # ``notify`` writes one message to whatever is subscribed, so there is
-        # nothing transport-shaped in the path; the polling route itself is
-        # covered by TestAlertsOverPolling.
+        # Polling itself is covered by TestAlertsOverPolling.
         websocket = self.subscribe(sid="websocket")
         polling = self.subscribe(sid="polling")
         self.set_alert(condition="> 2.0")
@@ -587,9 +566,7 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertEqual(self.notifications(sub), [])
 
     def test_a_refused_observation_notifies_nothing(self):
-        # The rule is folded inside the mutation and the toast is sent after
-        # the write is on its way, so a request the store refuses leaves
-        # neither a notification nor a recorded streak behind.
+        # A refused request leaves neither a toast nor a streak behind.
         sub = self.subscribe()
         self.set_alert(condition="> 2.0")
         self.log_metric(1.0)
@@ -610,9 +587,7 @@ class TestAlertNotifications(AlertsTestCase):
 
         self.assertEqual(response.code, 200)
         self.assertEqual(self.notifications(sub), [])
-        # A 200 and a silent socket are also what dropping the observation
-        # would look like, so the point of this test is the third assertion:
-        # the metric reached the record the way it does without any rules.
+        # A dropped metric would also give a 200 and no toast.
         experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
         self.assertEqual(experiment.latest_metric("loss").value, 2.5)
 
@@ -739,9 +714,7 @@ class TestAWriteThatFails(AlertsTestCase):
         real_save = self.spy.save_env
 
         self.holding = None
-        # Whether a manual ``/save`` raises. It writes through ``save_envs``,
-        # which the store's own ``save_env`` is built on, so a write that came
-        # in through that is let by.
+        # Whether a manual ``/save`` raises; ``save_env`` calls are let by.
         self.break_manual_saves = False
         real_save_envs = self.spy.save_envs
         saving_one = False
@@ -808,11 +781,7 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
 
     def test_a_failed_metric_save_takes_the_observation_back_out(self):
-        # The streak goes back to zero, so the observation that built it has
-        # to go too: left in the history it would be saved next to a rule that
-        # never counted it, and the retry would record it twice.
-        # A committed observation comes first, so a rollback that emptied the
-        # history rather than cutting it back would show.
+        # The observation is rolled back with its streak; earlier ones stay.
         sub = self.subscribe()
         self.set_alert(condition="> 2.0", for_steps=2)
         self.assertEqual(self.log_metric(1.0, step=0).code, 200)
@@ -829,10 +798,7 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(len(self.notifications(sub)), 1)
 
     def test_a_failed_first_rule_is_not_left_on_the_environment(self):
-        # The environment had no record at all, so there is no earlier rule
-        # list to go back to -- and a rule left in memory regardless would be
-        # read back by the next GET and folded by the next metric, with
-        # nothing on disk having ever heard of it.
+        # With no record before the write, no rule may stay in memory.
         sub = self.subscribe()
         self.break_next_save()
         failed = self.set_alert(condition="> 2.0")
@@ -921,9 +887,7 @@ class TestAWriteThatFails(AlertsTestCase):
                 for count, request in enumerate((second,) + later, start=1):
                     race_id = str(count)
                     pending.append(send_later(*request, {self.RACE_ID: race_id}))
-                    # this very request has reached the server -- waiting on
-                    # the lock, or holding its snapshot -- before the next goes
-                    # or the first save is let go
+                    # wait for this request to arrive before sending the next
                     await wait_until(
                         lambda race_id=race_id: arrived(race_id),
                         "request {0} never reached the server".format(count),
@@ -954,9 +918,7 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual([r["metric"] for r in json.loads(read_back.body)], ["loss"])
 
     def test_a_fork_over_a_pending_rule_keeps_the_forked_rules(self):
-        # A set on main is still waiting on its save when a fork puts a copy
-        # of other in main's place. The fork's own save must write other's
-        # rules, not main's rules from before the set.
+        # The fork's save must write other's rules, not main's old ones.
         self.set_alert(metric="accuracy", condition="< 0.5", eid="main")
         self.set_alert(metric="loss", condition="> 2.0", eid="other")
 
@@ -1039,9 +1001,7 @@ class TestAWriteThatFails(AlertsTestCase):
             self.alert_request("accuracy", "< 0.5"),
         )
 
-        # The other request has been answered with a 200, so its rule has to
-        # be there, in memory and on disk, while the failed metric's streak is
-        # put back so the retry it was asked for still fires.
+        # The accepted rule stays, and the failed metric's streak is put back.
         self.assertEqual(failed.code, 500)
         self.assertEqual(answered.code, 200)
         self.assertEqual(self.live_alerts(), ["loss", "accuracy"])
@@ -1158,9 +1118,7 @@ class TestAWriteThatFails(AlertsTestCase):
             self.alert_request("loss", "> 2.0"), self.manual_save_request()
         )
 
-        # Both were answered with a 200. The manual save was queued while the
-        # set was uncommitted and landed after it; the rule must still be on
-        # disk once both are done, without waiting on an autosave.
+        # The rule must be on disk without waiting for an autosave.
         self.assertEqual(answered.code, 200)
         self.assertEqual(saved.code, 200)
         self.assertEqual(self.live_alerts(), ["loss"])
@@ -1175,9 +1133,7 @@ class TestAWriteThatFails(AlertsTestCase):
         return os.path.exists(path)
 
     def test_a_manual_save_during_a_failed_first_set_leaves_no_empty_env(self):
-        # The set is the env's first write, so the manual save meanwhile
-        # wrote it with nothing in it. Once the set fails, nothing asked for
-        # that env, and it must not come back empty on the next start.
+        # A failed first write must not leave an empty env on disk.
         # Not main, which the server files at startup.
         failed, saved = self.race_a_failing_save(
             (
@@ -1197,9 +1153,7 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertFalse(self.env_file_exists("fresh"))
 
     def test_a_failed_first_set_keeps_an_env_that_was_used_meanwhile(self):
-        # A window opened and closed while the set was in flight leaves the
-        # env as empty as the set found it, but with a close to undo. Taking
-        # the env back out would take that with it.
+        # The env is empty again, but it has a close to undo.
         pane = {"type": "text", "content": "kept"}
         failed, *others = self.race_a_failing_save(
             (

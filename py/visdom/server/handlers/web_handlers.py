@@ -1373,16 +1373,12 @@ class ForkEnvHandler(BaseHandler):
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
         #
-        # A metadata change still waiting on its save may yet be rolled back,
-        # and nothing would take it back out of the fork, so the copy waits
-        # its turn behind it.
+        # Wait for a pending metadata save, so a change that is rolled back
+        # is not copied into the fork.
         async with metadata_write_lock(handler, prev_eid):
             source = await ensure_env_loaded(handler, prev_eid)
             if source is None:
-                # the source was deleted while it was being read off the
-                # worker, so answer as though it had never been there --
-                # indexing it here would raise, and forking whatever replaced
-                # it is not what was asked for.
+                # the source was deleted while it was being read
                 raise tornado.web.HTTPError(
                     400, reason="env to be forked doesn't exist"
                 )
@@ -2064,17 +2060,9 @@ async def _write_experiment_metadata(handler, eid, mutate):
         if filed_here:
             handler.state[eid] = env
 
-        # Until this save succeeds the change can still be rolled back, so any
-        # other save of this env made meanwhile -- the autosave, a manual save,
-        # a full save_all -- copies the metadata as it was before it, which is
-        # what a failed save puts back. This save's own copy is taken as it is
-        # queued, before the rewind is registered, so it alone carries the
-        # change.
-        #
-        # Those copies are written after this one, by the same single worker.
-        # So once this write succeeds, and before the worker starts the next,
-        # ``commit`` puts the change into each of them: they neither write the
-        # old rules over the new ones nor need a further save to repair it.
+        # Until this save succeeds, other saves of this env copy the metadata
+        # without the change. ``commit`` then adds it to those copies, which the
+        # single storage worker writes after this one.
         settling = threading.Lock()
         committed = False
         rewound = []
@@ -2259,9 +2247,7 @@ class ExperimentLogHandler(BaseHandler):
 
         eid = extract_eid(args)
 
-        # The alert rules these observations set off, collected by the mutation
-        # below and dispatched once the record carrying their new state is on
-        # its way to disk.
+        # Alert rules these observations fire, sent once the save is queued.
         fired = []
 
         if action == "metrics":
@@ -2998,10 +2984,7 @@ class AlertsHandler(BaseHandler):
             AlertsHandler._refuse(handler, 400, "unknown action {0!r}".format(action))
             return
 
-        # Checked before ``extract_eid``, which escapes the value and would
-        # raise ``AttributeError`` on anything without ``strip`` -- answering
-        # a request that named its environment as a number with a 500 rather
-        # than telling its sender what was wrong with it.
+        # ``extract_eid`` would raise on a non-string and answer 500.
         if args.get("eid") is not None and not isinstance(args.get("eid"), str):
             AlertsHandler._refuse(
                 handler, 400, "'eid' must be a string naming an environment"
@@ -3037,16 +3020,7 @@ class AlertsHandler(BaseHandler):
             metric, condition = target
 
             def mutate(store):
-                # ``None`` is how a mutation says it changed nothing, and a
-                # clear that matched no rule is the one metadata change that
-                # routinely does. The store already declines to write an
-                # unchanged record, but it answers with the experiment either
-                # way, and ``_write_experiment_metadata`` cannot tell that
-                # from a change -- so it would queue a whole environment file
-                # for a request that removed nothing, and the handler would
-                # mark it dirty for the autosave to write again. Counted
-                # rather than compared: clearing only ever removes, so the
-                # list shrinking is the change.
+                # ``None`` means nothing changed, so no save is queued.
                 before = len(store.get_alerts(eid))
                 experiment = store.clear_alerts(eid, metric, condition)
                 if len(experiment.get_alerts()) == before:
@@ -3054,10 +3028,6 @@ class AlertsHandler(BaseHandler):
                 return experiment
 
         try:
-            # A rule shares the environment file with the experiment it watches
-            # and with every window in it, so it goes through the same single
-            # writer as the rest: applied to the live env on the loop, with the
-            # file write queued onto the storage worker behind it.
             experiment, is_new_env, _ = await _write_experiment_metadata(
                 handler, eid, mutate
             )
@@ -3074,11 +3044,7 @@ class AlertsHandler(BaseHandler):
             return
 
         if experiment is None:
-            # A clear that matched nothing. Nothing was written and nothing
-            # is dirty, so the answer is simply the list as it stands -- the
-            # same answer ``get`` gives, and the same 200 a clear that did
-            # remove a rule gives, because asking for a rule to be gone and
-            # finding it already gone is not an error.
+            # The clear matched nothing, so answer with the list as it stands.
             await AlertsHandler._write_alerts(handler, eid)
             return
 

@@ -303,9 +303,8 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # it was cloned from. The source is read off the loop first:
                 # copying a cold env carries its source's id rather than its
                 # data, and the retarget below would then reach for the file
-                # from here, on the loop. The copy waits behind a metadata
-                # change still being saved, as a fork does: one that is rolled
-                # back must not live on in the clone.
+                # from here, on the loop. It waits for a pending metadata save,
+                # so a change that is rolled back is not cloned.
                 async with metadata_write_lock(self, prev_eid):
                     source = await ensure_env_loaded(self, prev_eid)
                     if source is None:

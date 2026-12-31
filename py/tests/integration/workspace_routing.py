@@ -244,9 +244,7 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
         return "loss"
 
     def test_a_viewer_can_read_alert_rules_over_post(self):
-        # The endpoint carries its operation in its body, so the path alone
-        # says "write" for the read this same handler answers over GET. A
-        # viewer watching a run is exactly who reads the rules on it.
+        # A viewer may read the rules over GET.
         key = self.seed_alert_rule()
         for body in [{"action": "get", "eid": "main"}, {"eid": "main"}]:
             with self.subTest(body=body):

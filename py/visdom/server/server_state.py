@@ -232,10 +232,8 @@ class ServerState:
         # these are told as the delete starts and keep saying so until their
         # holder is done.
         self.env_delete_watches = {}
-        # Metadata writes still waiting on their own save, keyed by env id,
-        # each with the rewind that takes its change back out of a copy. Every
-        # other save of that env applies it, so a change that may yet be rolled
-        # back never reaches disk through somebody else's write.
+        # Pending metadata writes by env id, each with the rewind that other
+        # saves of that env apply to their copies.
         self.provisional_metadata = {}
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
