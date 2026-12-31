@@ -142,12 +142,26 @@ class UpdateHandler(BaseHandler):
     #: axis labels rather than extending a series.
     APPENDABLE_TRACE_TYPES = frozenset(("scatter", "scatter3d", "scattergl", "custom"))
 
+    #: Plotly.js's default layout.colorway, also used when no template supplies it.
+    PLOTLY_COLORWAY = (
+        "#1f77b4",
+        "#ff7f0e",
+        "#2ca02c",
+        "#d62728",
+        "#9467bd",
+        "#8c564b",
+        "#e377c2",
+        "#7f7f7f",
+        "#bcbd22",
+        "#17becf",
+    )
+
     #: Per-point properties as (parent key, property, fill for a missing value).
-    #: A real color fills the gap: Plotly's WebGL and 3D traces reject null.
+    #: The color fill is resolved separately for each trace.
     POINT_PROPS = (
         (None, "text", ""),
         ("marker", "size", 6),
-        ("marker", "color", "#000000"),
+        ("marker", "color", None),
     )
 
     @staticmethod
@@ -155,6 +169,46 @@ class UpdateHandler(BaseHandler):
         """Read a per-point property, or None when the trace does not have it."""
         owner = trace if parent is None else trace.get(parent)
         return owner.get(prop) if isinstance(owner, dict) else None
+
+    @staticmethod
+    def trace_color_defaults(traces, layout):
+        """Find each trace's palette color and default styles from its template."""
+        layout = layout if isinstance(layout, dict) else {}
+        template = layout.get("template")
+        template = template if isinstance(template, dict) else {}
+        template_layout = template.get("layout")
+        template_traces = template.get("data")
+        template_traces = template_traces if isinstance(template_traces, dict) else {}
+        template_colorway = (
+            template_layout.get("colorway")
+            if isinstance(template_layout, dict)
+            else None
+        )
+        palette = UpdateHandler.PLOTLY_COLORWAY
+        for colors in (layout.get("colorway"), template_colorway):
+            if (
+                isinstance(colors, list)
+                and colors
+                and all(isinstance(color, str) and color for color in colors)
+            ):
+                palette = colors
+                break
+
+        palette_index = 0
+        type_counts = {}
+        for trace in traces:
+            trace_type = trace.get("type", "scatter")
+            templates = template_traces.get(trace_type)
+            style = {}
+            if isinstance(templates, list) and templates:
+                type_index = type_counts.get(trace_type, 0)
+                style = templates[type_index % len(templates)]
+                style = style if isinstance(style, dict) else {}
+                type_counts[trace_type] = type_index + 1
+            yield palette[palette_index % len(palette)], style
+            # An explicitly hidden trace does not consume a Plotly palette slot.
+            if trace.get("visible") is not False:
+                palette_index += 1
 
     @staticmethod
     def point_count(trace):
@@ -201,7 +255,7 @@ class UpdateHandler(BaseHandler):
             return False
         plotted = UpdateHandler.point_count(target)
         resized = UpdateHandler.is_explicit(args, "markersize")
-        marker = new_trace.get("marker", {})
+        marker = new_trace.get("marker") or {}
         if not isinstance(marker, dict):
             return False
         if "color" in marker and not isinstance(marker["color"], list):
@@ -229,7 +283,7 @@ class UpdateHandler(BaseHandler):
         )
 
     @staticmethod
-    def update_point_props(trace, idx, new_trace, args, record_ops=None):
+    def update_point_props(trace, idx, new_trace, args, color_defaults, record_ops):
         """Align per-point properties before the coordinates change."""
         append = args.get("append")
         mode = UpdateHandler.updated_mode(trace, new_trace, args)
@@ -238,15 +292,16 @@ class UpdateHandler(BaseHandler):
         resized = UpdateHandler.is_explicit(args, "markersize")
         plotted = UpdateHandler.point_count(trace)
         added = UpdateHandler.point_count(new_trace)
-        marker = new_trace.get("marker", {})
+        marker = new_trace.get("marker") or {}
         if append and "color" in marker and marker["color"] is None:
-            # An omitted color is a gap. An explicit null array is invalid.
-            raise TypeError("Cannot append a null marker color")
+            raise tornado.web.HTTPError(400, reason="Cannot append a null marker color")
         for parent, prop, default in UpdateHandler.POINT_PROPS:
             if prop == "color" and not append:
                 # A replacement may explicitly clear the color with null.
                 if "color" in marker:
-                    trace.setdefault("marker", {})["color"] = marker["color"]
+                    if not isinstance(trace.get("marker"), dict):
+                        trace["marker"] = {}
+                    trace["marker"]["color"] = marker["color"]
                 continue
             new = UpdateHandler.point_prop(new_trace, parent, prop)
             current = UpdateHandler.point_prop(trace, parent, prop)
@@ -256,9 +311,44 @@ class UpdateHandler(BaseHandler):
             if not isinstance(new, list) and not isinstance(current, list):
                 if not chosen or new == current:
                     continue
-            owner = trace if parent is None else trace.setdefault(parent, {})
+            owner = trace if parent is None else trace.get(parent)
+            if not isinstance(owner, dict):
+                owner = trace[parent] = {}
+            if prop == "color":
+                palette_color, template = color_defaults
+                line_color = UpdateHandler.point_prop(trace, "line", "color")
+                template_marker = UpdateHandler.point_prop(template, "marker", "color")
+                template_line = UpdateHandler.point_prop(template, "line", "color")
+                default = next(
+                    (
+                        color
+                        for color in (current, template_marker, line_color)
+                        if isinstance(color, str) and color
+                    ),
+                    palette_color,
+                )
+                # A line can inherit a scalar marker color, but an array would
+                # make it revert to the palette. Keep the inherited stroke.
+                if (
+                    isinstance(current, str)
+                    and current
+                    and not (line_color or template_line)
+                    and (not isinstance(mode, str) or "lines" in mode.split("+"))
+                ):
+                    line = trace.get("line")
+                    if not isinstance(line, dict):
+                        line = trace["line"] = {}
+                    line["color"] = current
+                if current is None and isinstance(template_marker, list):
+                    current = [
+                        default if value is None else value
+                        for value in template_marker[:plotted]
+                    ]
+                    owner[prop] = current
             if isinstance(new, list):
                 values = new[:added]
+                if prop == "color":
+                    values = [default if value is None else value for value in values]
                 values += [default] * (added - len(values))
             elif append:
                 values = [default if new is None else new] * added
@@ -836,11 +926,25 @@ class UpdateHandler(BaseHandler):
         # Update traces. An unnamed update may carry fewer entries than the plot
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
+        colors = (
+            list(
+                UpdateHandler.trace_color_defaults(
+                    pdata, p["content"].get("layout") or {}
+                )
+            )
+            if append
+            else None
+        )
         for idx, new_trace in zip(idxs, new_data):
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
             UpdateHandler.update_point_props(
-                pdata[idx], idx, new_trace, args, record_ops
+                pdata[idx],
+                idx,
+                new_trace,
+                args,
+                colors[idx] if append else None,
+                record_ops,
             )
             previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting

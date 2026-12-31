@@ -408,7 +408,15 @@ class TestMarkerUpdates(PlotUpdateTestCase):
         self.assertEqual(self.append_colour(win, "blue").code, 200)
         trace = self.traces(win)[0]
         self.assertEqual(trace["x"], [1, 2, 3])
-        self.assertEqual(trace["marker"]["color"], ["#000000", "#000000", "blue"])
+        self.assertEqual(trace["marker"]["color"], ["#1f77b4", "#1f77b4", "blue"])
+
+    def test_append_rejects_a_null_color_without_changing_the_plot(self):
+        win = self.create_coloured_scatter(["red"])
+        before = self.get_win_data(win)
+        trace = {"type": "scatter", "x": [3], "y": [4], "marker": {"color": None}}
+        response = self.update(win, [trace], append=True)
+        self.assertEqual(response.code, 400)
+        self.assertEqual(self.get_win_data(win), before)
 
     def test_replace_swaps_the_colours(self):
         win = self.create_coloured_scatter(["red"])
