@@ -294,7 +294,7 @@ function renderContent(id, pane, pc) {
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
+        .replace(/"/g, '&#34;')
         .replace(/'/g, '&#39;');
       const palette = [
         '#1f78b4', '#b2df8a', '#33a02c', '#fb9a99', '#e31a1c',

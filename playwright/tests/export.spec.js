@@ -116,7 +116,7 @@ test.describe('Test Export Env as HTML', () => {
                 {
                   position: [0.5, -0.25],
                   group: 1,
-                  name: 'A & B',
+                  name: 'A & "B"',
                   label: 'dog & wolf',
                   idx: 2,
                 },
@@ -196,7 +196,7 @@ test.describe('Test Export Env as HTML', () => {
         expect(calls[0].traces[1].x).toEqual([0.5, 0.75]);
         expect(calls[0].traces[1].y).toEqual([-0.25, -0.5]);
         expect(calls[0].traces[1].text).toEqual([
-          'A &amp; B - Label: dog &amp; wolf',
+          'A &amp; &#34;B&#34; - Label: dog &amp; wolf',
           '(0.75, -0.5)',
         ]);
       } finally {
