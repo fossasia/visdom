@@ -470,6 +470,76 @@ class TestRestoreRunDelay(RestoreRunCase):
     async def test_replace_while_target_is_saving(self):
         await self._check_delete_at_io_boundary("save_env_off_loop", fork=True)
 
+    @gen_test
+    async def test_pane_map_replacement_during_cold_load_stops_replay(self):
+        await self._check_concurrent_cold_load(replace=True)
+
+    @gen_test
+    async def test_reader_priming_during_cold_load_allows_replay(self):
+        await self._check_concurrent_cold_load(replace=False)
+
+    async def _check_concurrent_cold_load(self, replace):
+        post = self._post_async
+        eid = "cold"
+        created = await post(
+            "/events", content_args("text", "existing", win="existing", eid=eid)
+        )
+        self.assertEqual(created.code, 200)
+        self.assertEqual((await post("/save", {"data": [eid]})).code, 200)
+        original_panes = self._app.storage.load_env(eid)["jsons"]
+        target = server_utils.LazyEnvData(self._app.storage, eid)
+        self._app.state[eid] = target
+        rel_path = self.write_run("run_cold", self._calls(2))
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        original_load = server_utils.load_env_off_loop
+
+        async def pause_first_load(handler, env_id):
+            raw = await original_load(handler, env_id)
+            if not paused.is_set():
+                paused.set()
+                await resume.wait()
+            return raw
+
+        with patch.object(
+            server_utils, "load_env_off_loop", side_effect=pause_first_load
+        ):
+            replay = asyncio.ensure_future(
+                post("/restore_run", {"path": rel_path, "eid": eid})
+            )
+            try:
+                await paused.wait()
+                self.assertFalse(target.is_loaded)
+                request = {"eid": eid, "win": None}
+                if replace:
+                    replacement = {
+                        "w1": dict(
+                            original_panes["existing"], id="w1", content="replacement"
+                        )
+                    }
+                    request["data"] = json.dumps(replacement)
+                response = await post("/win_data", request)
+                self.assertEqual(response.code, 200)
+                self.assertIs(self._app.state[eid], target)
+                self.assertTrue(target.is_loaded)
+                if replace:
+                    self.assertEqual((await post("/save", {"data": [eid]})).code, 200)
+            finally:
+                resume.set()
+                response = await replay
+
+        if replace:
+            self.assertEqual(response.code, 409, response.body)
+            self.assertIn("replaced during replay", json.loads(response.body)["error"])
+            self.assertEqual(self.panes(eid), replacement)
+            self.assertEqual(self._app.storage.load_env(eid)["jsons"], replacement)
+        else:
+            self.assertEqual(response.code, 200, response.body)
+            self.assertEqual(json.loads(response.body)["replayed"], 2)
+            self.assertEqual(set(self.panes(eid)), {"existing", "w0", "w1"})
+        self.assertNotIn(eid, self._app.server_state.env_delete_watches)
+        self.assertNotIn(eid, self._app.server_state.held_envs)
+
     async def _check_delete_at_io_boundary(self, boundary, fork=False):
         post = self._post_async
         created = await post(
