@@ -370,20 +370,43 @@ def metadata_write_lock(handler, eid):
     return lock
 
 
-def snapshot_envs(state, eids):
-    """Deep-copy the named envs, dropping the unknown and the still-cold ones."""
+def rewind_provisional(provisional, eid, copied, source=None):
+    """Take an uncommitted metadata change of ``eid`` back out of ``copied``.
+
+    ``provisional`` maps an env id to the rewind of a metadata write that is
+    still waiting on its own save. Until that save succeeds the change may yet
+    be rolled back, so a copy taken by any other save -- the autosave, a manual
+    save, a full ``save_all`` -- must not carry it to disk: a failed write would
+    otherwise still reach the file and come back after a restart.
+
+    ``source`` is the env ``copied`` was taken from. The rewind is handed it so
+    it can leave alone a different env filed under the same id meanwhile, such
+    as one a fork put in its place.
+    """
+    rewind = provisional.get(eid) if provisional else None
+    if rewind is not None and copied is not None:
+        rewind(copied, source)
+    return copied
+
+
+def snapshot_envs(state, eids, provisional=None):
+    """Deep-copy the named envs, dropping the unknown and the still-cold ones.
+
+    Metadata changes listed in ``provisional`` are left out of the copies; see
+    :func:`rewind_provisional`.
+    """
     snapshot = {}
     for eid in eids:
         env = state.get(eid)
         copied = None if env is None else snapshot_env(env)
         if copied is not None:
-            snapshot[eid] = copied
+            snapshot[eid] = rewind_provisional(provisional, eid, copied, env)
     return snapshot
 
 
-def snapshot_state(state):
+def snapshot_state(state, provisional=None):
     """Deep-copy every materialised env, dropping the ones still cold."""
-    return snapshot_envs(state, list(state))
+    return snapshot_envs(state, list(state), provisional)
 
 
 def run_on_storage_executor(handler, func, *args):
@@ -461,14 +484,32 @@ def _covered_dirty_counts(handler, eids):
     return {eid: dirty[eid] for eid in eids if eid in dirty}
 
 
-def save_env_off_loop(handler, eid):
-    """Persist one env off the loop, or ``None`` when there is nothing to write."""
-    snapshot = snapshot_env(handler.state[eid])
+def _save_env_then(on_saved, save_env, eid, snapshot):
+    """Write one env, then run ``on_saved`` before the worker's next task."""
+    written = save_env(eid, snapshot)
+    on_saved()
+    return written
+
+
+def save_env_off_loop(handler, eid, on_saved=None):
+    """Persist one env off the loop, or ``None`` when there is nothing to write.
+
+    ``on_saved`` runs on the storage worker once the write has succeeded, ahead
+    of every write queued behind this one.
+    """
+    env = handler.state[eid]
+    snapshot = snapshot_env(env)
     if snapshot is None:
         return None
+    rewind_provisional(
+        getattr(handler, "provisional_metadata", None), eid, snapshot, env
+    )
     release = _hold_unsaved(handler, [eid])
     covered = _covered_dirty_counts(handler, [eid])
-    future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    write = handler.storage.save_env
+    if on_saved is not None:
+        write = functools.partial(_save_env_then, on_saved, write)
+    future = run_on_storage_executor(handler, write, eid, snapshot)
     future.add_done_callback(release)
     if covered:
         handler.track_saved_changes(future, covered)
@@ -484,7 +525,9 @@ def save_envs_off_loop(handler, eids):
     save ran inline.
     """
     eids = list(eids)
-    snapshots = snapshot_envs(handler.state, eids)
+    snapshots = snapshot_envs(
+        handler.state, eids, getattr(handler, "provisional_metadata", None)
+    )
     release = _hold_unsaved(handler, list(snapshots))
     covered = _covered_dirty_counts(handler, snapshots)
     future = run_on_storage_executor(
@@ -498,7 +541,9 @@ def save_envs_off_loop(handler, eids):
 
 def save_all_off_loop(handler):
     """Persist every materialised env off the loop."""
-    snapshots = snapshot_state(handler.state)
+    snapshots = snapshot_state(
+        handler.state, getattr(handler, "provisional_metadata", None)
+    )
     covered = _covered_dirty_counts(handler, snapshots)
     future = run_on_storage_executor(handler, handler.storage.save_all, snapshots)
     if covered:
@@ -593,7 +638,7 @@ def env_is_deleting(handler, eid):
     return eid in handler.deleting_envs
 
 
-def delete_env_off_loop(handler, eid):
+def delete_env_off_loop(handler, eid, keep_undo=False):
     """Remove one env from disk off the loop, behind any write already queued.
 
     Deleting here on the loop is what let a deleted environment come back: an
@@ -607,10 +652,14 @@ def delete_env_off_loop(handler, eid):
     The undo stack goes with it, on the worker rather than on the loop, for the
     same reason: a close or an undo already on its way to disk would otherwise
     save the stack back after a clear that ran here, leaving a deleted env's
-    undo history behind for whoever next takes its name.
+    undo history behind for whoever next takes its name. ``keep_undo`` is for a
+    caller that only withdraws a file, not an env somebody deleted.
     """
     _note_env_deleting(handler, eid)
-    future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
+    if keep_undo:
+        future = run_on_storage_executor(handler, handler.storage.delete_env, eid)
+    else:
+        future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
 
     def _settle(done):
         _note_env_deleted(handler, eid)
@@ -1394,10 +1443,12 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     user just deleted, back on the loop.
     """
     logging.info("comparing envs")
-    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in eids)
-    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(eids)}
+    # Preserve the requested eids for socket subscriptions, but merge each env once.
+    compare_eids = list(dict.fromkeys(eids))
+    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in compare_eids)
+    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(compare_eids)}
     envs = {}
-    for eid in eids:
+    for eid in compare_eids:
         if eid in state:
             envs[eid] = state.get(eid)
         elif not warmed:
@@ -1410,7 +1461,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         if not env_is_valid(env):
             raise ValueError("environment {!r} is not a valid environment".format(eid))
 
-    valid_eids = [eid for eid in eids if eid in envs]
+    valid_eids = [eid for eid in compare_eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
         socket.eid = eids
@@ -1429,6 +1480,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    named_plot_data = {}
     seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
@@ -1505,7 +1557,13 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 base_data = destWidJson["content"].get("data")
                 if not isinstance(base_data, list) or not base_data:
                     continue  # Skip windows with no usable data
-                if not all(_is_named_trace(trace) for trace in base_data):
+                if destWid not in named_plot_data:
+                    # Only named incoming traces are appended below. Rechecking
+                    # the growing merged list for every env is quadratic work.
+                    named_plot_data[destWid] = all(
+                        _is_named_trace(trace) for trace in base_data
+                    )
+                if not named_plot_data[destWid]:
                     continue  # Skip windows with unnamed data
                 if is_seed:
                     destWidJson["has_compare"] = False
