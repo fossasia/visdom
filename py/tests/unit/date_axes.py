@@ -163,6 +163,19 @@ def test_a_missing_date_is_sent_as_null(capture_send, days):
     assert trace["y"] == [1.0, 2.0, 4.0]
 
 
+def test_a_missing_pandas_date_is_sent_as_null(capture_send):
+    """``pandas.NaT`` is a ``datetime`` whose text would be ``"NaT"``."""
+
+    class NaT(datetime.datetime):
+        def __ne__(self, other):
+            return True
+
+    days = [datetime.date(2026, 1, 1), NaT(2026, 1, 2), datetime.date(2026, 1, 5)]
+    (trace,) = _traces(capture_send, lambda v: v.line(Y=Y, X=days))
+
+    assert trace["x"] == ["2026-01-01", None, "2026-01-05"]
+
+
 @pytest.mark.parametrize(
     "values",
     [np.array([1.0, np.nan, 4.0]), np.ma.array(Y, mask=[False, True, False])],
@@ -207,6 +220,27 @@ def test_booleans_in_an_object_array_with_dates_are_sent_as_numbers(
 
     assert trace["x"][step] == TEXT
     assert json.dumps(trace["y"][step]) == "[0, 1, 1]"
+
+
+@pytest.mark.parametrize("dtype", [bool, object, "category"])
+def test_pandas_booleans_next_to_dates_are_sent_as_numbers(capture_send, dtype):
+    """``scatter`` gets them as a ``Series``, which can be read-only."""
+    pandas = pytest.importorskip("pandas")
+    flags = pandas.Series([False, True, True], dtype=dtype)
+    (trace,) = _traces(
+        capture_send,
+        lambda v: v.scatter(
+            pandas.Series(TEXT).map(datetime.date.fromisoformat),
+            flags,
+            win="w",
+            update="append",
+            name="a",
+        ),
+        win_exists=True,
+    )
+
+    assert trace["x"] == TEXT
+    assert json.dumps(trace["y"]) == "[0, 1, 1]"
 
 
 def test_a_masked_boolean_next_to_dates_stays_hidden(capture_send):
@@ -329,6 +363,14 @@ def test_stem_series_share_dates(capture_send):
     assert traces[0]["x"][::3] == TEXT
 
 
+@pytest.mark.parametrize("days", [DAYS, DAYS.astype(object)], ids=["dates", "object"])
+@pytest.mark.parametrize("timestamps", [None, Y], ids=["alone", "with-timestamps"])
+def test_stem_rejects_dates_as_values(capture_send, days, timestamps):
+    """A stem starts at zero, which is no date. They were meant as ``Y``."""
+    with pytest.raises(AssertionError, match="pass dates as Y"):
+        capture_send(lambda v: v.stem(X=days, Y=timestamps))
+
+
 def test_learning_curve_accepts_dates(capture_send):
     traces = _traces(
         capture_send,
@@ -338,12 +380,12 @@ def test_learning_curve_accepts_dates(capture_send):
     assert [trace["x"] for trace in traces] == [TEXT, TEXT]
 
 
-def test_the_callers_dates_are_not_changed(capture_send):
-    days = DAYS.astype(object)
-    before = days.copy()
-    capture_send(lambda v: v.line(Y=Y, X=days))
+def test_the_callers_arrays_are_not_changed(capture_send):
+    days, flags = DAYS.astype(object), (Y > 1).astype(object)
+    capture_send(lambda v: v.line(Y=flags, X=days))
 
-    assert days.tolist() == before.tolist()
+    assert days.tolist() == DAYS.tolist()
+    assert [type(flag) for flag in flags] == [bool] * 3
 
 
 def test_numbers_and_text_are_sent_as_before(capture_send):

@@ -1014,7 +1014,8 @@ def _dates_to_text(values):
 
 
 def _booleans_to_numbers(values):
-    """Return the array ``values`` with ``True`` and ``False`` as 1 and 0."""
+    """Return ``values`` as an array with ``True`` and ``False`` as 1 and 0."""
+    values = _plain_array(values)
     if values.dtype.kind == "b":
         return values.astype(int)
     if values.dtype.kind != "O":
@@ -6257,6 +6258,7 @@ class Visdom(object):
             X.ndim == 0 or X.ndim == 1 or X.ndim == 2
         ), "X should be one or two-dimensional"
         assert X.size > 0, "X should have at least one point"
+        assert _dates_to_text(X) is X, "X should be values, pass dates as Y"
 
         # A (1, M) row matrix (M > 1) with a single-value Y specifies one
         # timestamp across M series (#2051). Otherwise preserve legacy behavior
