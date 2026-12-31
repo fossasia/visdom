@@ -12,6 +12,7 @@ Contain the basic web request handlers that all other handlers derive from
 
 import json
 import logging
+import re
 import traceback
 import http.client
 import time
@@ -274,6 +275,23 @@ class BaseWebSocketHandler(
         return await super().get(*args, **kwargs)
 
 
+def _reason_phrase(text):
+    """Return ``text`` as a reason phrase that is safe on the status line.
+
+    A reason can name what the client sent: an env id, a window, a query.
+    Depending on its version, Tornado sends other characters than ASCII as
+    UTF-8 or replaces the whole phrase with "Unknown". So whitespace with a line
+    break or a tab in it becomes one space, and anything else outside printable
+    ASCII is escaped.
+    """
+    text = re.sub(
+        r"\s+", lambda run: " " if re.search(r"[\t\n\v\f\r]", run[0]) else run[0], text
+    )
+    return re.sub(
+        r"[^ -~]", lambda c: c[0].encode("unicode_escape").decode("ascii"), text
+    )
+
+
 class BaseHandler(
     WorkspaceScopedMixin, StateAccessorsMixin, tornado.web.RequestHandler
 ):
@@ -295,6 +313,12 @@ class BaseHandler(
         such handlers simply never touch the state accessors.
         """
         self.server_state = server_state
+
+    def set_status(self, status_code, reason=None):
+        """Set the status, with a reason that is safe on the status line."""
+        if reason is not None:
+            reason = _reason_phrase(reason)
+        super().set_status(status_code, reason)
 
     def write_json(self, payload):
         """Answer with ``payload`` as a JSON body, typed and inert.
