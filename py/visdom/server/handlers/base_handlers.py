@@ -12,15 +12,19 @@ Contain the basic web request handlers that all other handlers derive from
 
 import json
 import logging
+import re
 import traceback
 import http.client
 import time
+from collections.abc import Mapping
 
+import tornado.escape
 import tornado.web
 import tornado.websocket
 
 from visdom.server.server_state import StateAccessorsMixin
 from visdom.server.workspace_manager import WorkspaceAuthError
+from visdom.utils.server_utils import current_session_user
 from visdom.utils.shared_utils import NanSafeEncoder
 
 # POST endpoints that mutate environment state; viewers are denied these.
@@ -33,9 +37,99 @@ WRITE_ENDPOINTS = {
     "fork_env",
     "upload_env",
     "restore_run",
+    # Viewers read alert rules over GET, which this does not block.
+    "alerts",
 }
 
-FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log"}
+FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log", "hparams"}
+
+# Methods that must not change server state, so they need no origin check.
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+# Sec-Fetch-Site values a browser sends for a request made by the visdom page
+# itself ("same-origin") or typed by the user ("none").
+TRUSTED_FETCH_SITES = {"same-origin", "none"}
+
+
+def is_cross_site_request(request, get_changes_state=False):
+    """True when a browser sent this request from another site's page.
+
+    Non-browser clients send neither header and are not affected.
+    """
+    if request.method in SAFE_METHODS and not get_changes_state:
+        return False
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site is not None:
+        # Compares no host names, so it holds behind a reverse proxy too.
+        return fetch_site not in TRUSTED_FETCH_SITES
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return False
+    if origin == "null":
+        return True
+    # Older browsers send only Origin. Compare it with our own origin, taking
+    # scheme, host and port from X-Forwarded-* when a proxy sets them.
+    wanted = _parse_origin(origin)
+    if wanted is None:
+        return True
+    scheme = _first_forwarded(request, "X-Forwarded-Proto") or request.protocol
+    forwarded_port = _first_forwarded(request, "X-Forwarded-Port")
+    ours = set()
+    for host in (request.host, _first_forwarded(request, "X-Forwarded-Host")):
+        own = _parse_origin("{0}://{1}".format(scheme, host), forwarded_port)
+        if host and own is not None:
+            ours.add(own)
+    if wanted in ours:
+        return False
+    if any(wanted[1] == hostname for _, hostname, _ in ours):
+        _warn_unmatched_proxy_origin(origin)
+    return True
+
+
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _parse_origin(origin, port_if_missing=""):
+    """``(scheme, hostname, port)`` of an origin, or None if malformed."""
+    scheme, sep, authority = origin.lower().partition("://")
+    if not sep or scheme not in DEFAULT_PORTS or not authority:
+        return None
+    if any(c in authority for c in "/?#@\\"):
+        return None
+    hostname, colon, port = authority.rpartition(":")
+    if not colon or hostname.endswith(":") or "]" in port:
+        hostname, port = authority, port_if_missing
+    if not hostname:
+        return None
+    try:
+        port = int(port) if port else DEFAULT_PORTS[scheme]
+    except ValueError:
+        return None
+    return scheme, hostname, port
+
+
+_warned_unmatched_proxy_origin = False
+
+
+def _warn_unmatched_proxy_origin(origin):
+    """Say once why a page on this server's own hostname was refused."""
+    global _warned_unmatched_proxy_origin
+    if _warned_unmatched_proxy_origin:
+        return
+    _warned_unmatched_proxy_origin = True
+    logging.warning(
+        "Refused a request from %s: the host name matches this server, but "
+        "the scheme or port the browser used does not reach Visdom. If Visdom "
+        "runs behind a proxy, have it pass them on, e.g. for nginx: "
+        "proxy_set_header X-Forwarded-Proto $scheme; "
+        "proxy_set_header X-Forwarded-Port $server_port;",
+        origin,
+    )
+
+
+def _first_forwarded(request, header):
+    """First value of a proxy header, which may list one entry per hop."""
+    return request.headers.get(header, "").split(",")[0].strip().lower()
 
 
 def build_cloud_context(slug, role):
@@ -160,10 +254,11 @@ class BaseWebSocketHandler(
         based the value of cookies that set in POST method
         at IndexHandler by self.set_secure_cookie
         """
-        app = getattr(self, "application", None)
-        if not app or not app.settings.get("cookie_secret"):
-            return None
-        return self.get_secure_cookie("user_password")
+        return current_session_user(self)
+
+    def check_origin(self, origin):
+        """Check the socket handshake like the HTTP handlers do."""
+        return not is_cross_site_request(self.request, get_changes_state=True)
 
     def write_message(self, message, binary=False):
         try:
@@ -178,6 +273,23 @@ class BaseWebSocketHandler(
         except WorkspaceAuthError:
             pass
         return await super().get(*args, **kwargs)
+
+
+def _reason_phrase(text):
+    """Return ``text`` as a reason phrase that is safe on the status line.
+
+    A reason can name what the client sent: an env id, a window, a query.
+    Depending on its version, Tornado sends other characters than ASCII as
+    UTF-8 or replaces the whole phrase with "Unknown". So whitespace with a line
+    break or a tab in it becomes one space, and anything else outside printable
+    ASCII is escaped.
+    """
+    text = re.sub(
+        r"\s+", lambda run: " " if re.search(r"[\t\n\v\f\r]", run[0]) else run[0], text
+    )
+    return re.sub(
+        r"[^ -~]", lambda c: c[0].encode("unicode_escape").decode("ascii"), text
+    )
 
 
 class BaseHandler(
@@ -201,6 +313,12 @@ class BaseHandler(
         such handlers simply never touch the state accessors.
         """
         self.server_state = server_state
+
+    def set_status(self, status_code, reason=None):
+        """Set the status, with a reason that is safe on the status line."""
+        if reason is not None:
+            reason = _reason_phrase(reason)
+        super().set_status(status_code, reason)
 
     def write_json(self, payload):
         """Answer with ``payload`` as a JSON body, typed and inert.
@@ -256,6 +374,9 @@ class BaseHandler(
             return False
         return True
 
+    # True on handlers whose GET creates server-side state.
+    get_changes_state = False
+
     def __init__(self, *request, **kwargs):
         self.include_host = False
         super(BaseHandler, self).__init__(*request, **kwargs)
@@ -273,6 +394,10 @@ class BaseHandler(
         handler's state/storage/subs/sources at that workspace's isolated space so
         all subsequent handler logic operates on that workspace's environments.
         """
+        if is_cross_site_request(self.request, self.get_changes_state):
+            self.set_status(403)
+            self.finish({"error": "Cross-site requests are not allowed."})
+            return
         try:
             resolved = await self.resolve_workspace_off_loop()
         except WorkspaceAuthError as exc:
@@ -290,7 +415,7 @@ class BaseHandler(
             self.finish({"error": "Your role is read-only in this workspace."})
             return
         refusal = self.workspace_manager.storage_refusal(workspace_id)
-        if refusal and self._writes(FILL_ENDPOINTS):
+        if refusal and self._writes(FILL_ENDPOINTS) and self.body_fills():
             self.set_status(402)
             self.finish({"error": refusal})
             return
@@ -303,7 +428,38 @@ class BaseHandler(
             self.request.method == "POST"
             and not self.path_args
             and endpoint in endpoints
+            and self.body_writes()
         )
+
+    def body_fills(self):
+        """Whether this write can add data, for a handler whose path cannot say.
+
+        A write that only removes is what lets a full workspace be cleaned up,
+        which is why ``close`` and ``delete_env`` are left out of
+        :data:`FILL_ENDPOINTS`. An endpoint that carries the operation in its
+        body overrides this to exempt its removals the same way. Like
+        :meth:`body_writes`, it decides on the request body alone, must not
+        raise, and answers yes for a body it cannot read.
+        """
+        return True
+
+    def body_writes(self):
+        """Whether this POST's body asks for a change, for a handler whose path cannot say.
+
+        Every other endpoint in :data:`WRITE_ENDPOINTS` is a write by virtue of
+        being posted to at all, so the default answer is yes and the question
+        never comes up. An endpoint that carries the operation in its body --
+        ``/experiments/alerts`` reads with ``action: get`` and writes with the
+        other two -- would otherwise have its reads refused for a viewer and for
+        a workspace that is out of storage, which is the same read that answers
+        from GET on the same handler.
+
+        A handler overriding this answers for the body it is about to be given,
+        before it has been given it, so it must decide on the request body alone
+        and must not raise: a body it cannot read is not a read it can vouch
+        for, and the safe answer there is the default one.
+        """
+        return True
 
     def get_current_user(self):
         """
@@ -311,10 +467,7 @@ class BaseHandler(
         based the value of cookies that set in POST method
         at IndexHandler by self.set_secure_cookie
         """
-        app = getattr(self, "application", None)
-        if not app or not app.settings.get("cookie_secret"):
-            return None
-        return self.get_secure_cookie("user_password")
+        return current_session_user(self)
 
     def write_error(self, status_code, **kwargs):
         logging.error("ERROR: %s: %s" % (status_code, kwargs))
@@ -351,3 +504,51 @@ class BaseHandler(
                 <h1>{status_code} - {title}</h1>
                 """
             )
+
+
+# JSON permits only space, tab, line feed, and carriage return (RFC 8259).
+# ``str.strip()`` also drops a non-breaking space and other Unicode spaces,
+# which would turn a body of those into ``{}`` and let a write proceed.
+_JSON_WHITESPACE = " \t\r\n"
+
+
+def _decode_json_body(body, blank_body_reason=None, *, label="request body"):
+    """Return a request body decoded into a dict of arguments.
+
+    Shared by handlers whose bodies are JSON objects, so an empty body is read
+    as an empty object and each handler decides on its own whether the arguments
+    it needs are missing. Only JSON whitespace is trimmed, so a non-breaking
+    space or any other Unicode space stays in the text and is rejected.
+    Anything else that is not a JSON object is the caller's error: without
+    this check, malformed JSON, a bare list, or nesting past the decoder's
+    recursion limit would surface as an unhandled exception and a 500 rather
+    than a 400 naming what was wrong with the request.
+
+    ``blank_body_reason`` names the reason a blank body -- empty, or nothing
+    but JSON whitespace once decoded -- is refused instead of read as an empty
+    object. Routes such as ``/close`` and ``/socket_wrap`` pass it so an empty
+    body is not accepted. Refusing the body here, where it is decoded, is what
+    keeps what the guard refuses from ever differing from what the decoder
+    would read.
+    """
+    if body is None:
+        if blank_body_reason is not None:
+            raise tornado.web.HTTPError(400, reason=blank_body_reason)
+        return {}
+    try:
+        text = tornado.escape.to_basestring(body).strip(_JSON_WHITESPACE)
+        if not text:
+            if blank_body_reason is not None:
+                raise tornado.web.HTTPError(400, reason=blank_body_reason)
+            return {}
+        args = tornado.escape.json_decode(text)
+    except (ValueError, TypeError, RecursionError) as error:
+        # A body nested past the recursion limit is as unreadable as one that
+        # is not JSON at all; without the second catch it escaped the handler
+        # and reached the client as a 500.
+        raise tornado.web.HTTPError(
+            400, reason=f"{label} must be valid JSON"
+        ) from error
+    if not isinstance(args, Mapping):
+        raise tornado.web.HTTPError(400, reason=f"{label} must be an object")
+    return args

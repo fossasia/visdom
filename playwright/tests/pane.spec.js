@@ -281,6 +281,96 @@ test.describe('Test Pane Filter', () => {
     await filter.fill('pane3|pane2', { force: true });
     await expect(visibleWindows).toHaveCount(2);
   });
+
+  test('shows and clears regex validation feedback for invalid filters', async ({
+    page,
+  }) => {
+    const env = `pane_filter_err_${Math.floor(Math.random() * 1e6)}`;
+    const filter = page.locator('[data-cy="filter"]');
+    const clearButton = page.locator('button[title="Clear filter"]');
+    const filterAlert = page.locator('#filter-regex-error[role="alert"]');
+    const visibleWindows = page.locator(`${windowSelector}:visible`);
+
+    await runDemo(page, 'text_basic', {
+      env: env,
+      open: false,
+      args: ['"pane1 alpha"'],
+    });
+    await runDemo(page, 'text_basic', {
+      env: env,
+      open: false,
+      args: ['"pane2 beta"'],
+    });
+    await runDemo(page, 'text_basic', {
+      env: env,
+      args: ['"pane3 gamma"'],
+    });
+    await expect(page.locator(windowSelector)).toHaveCount(3);
+
+    // Valid filter starts without any error state
+    await expect(filter).toHaveAttribute('aria-invalid', 'false');
+    await expect(filterAlert).toHaveCount(0);
+
+    // Invalid regex marks the input invalid, exposes error details, and
+    // keeps all panes predictably visible
+    await filter.fill('[unclosed', { force: true });
+    await expect(filter).toHaveAttribute('aria-invalid', 'true');
+    await expect(filter).toHaveAttribute(
+      'title',
+      /Invalid regular expression/i
+    );
+    await expect(filterAlert).toBeVisible();
+    await expect(filterAlert).toContainText(/Invalid regular expression/i);
+    await expect(visibleWindows).toHaveCount(3);
+
+    // Fixing the regex immediately clears the error state and applies filtering
+    await filter.fill('pane1|pane2', { force: true });
+    await expect(filter).toHaveAttribute('aria-invalid', 'false');
+    await expect(filter).not.toHaveAttribute('title');
+    await expect(filterAlert).toHaveCount(0);
+    await expect(visibleWindows).toHaveCount(2);
+
+    // Clearing via the clear button also clears an invalid regex error state
+    await filter.fill('(unclosed', { force: true });
+    await expect(filter).toHaveAttribute('aria-invalid', 'true');
+    await expect(filterAlert).toBeVisible();
+    await expect(visibleWindows).toHaveCount(3);
+
+    // Long unbroken invalid patterns wrap inside the tooltip without overflowing
+    const longInvalid = `${'a'.repeat(150)}[`;
+    await filter.fill(longInvalid, { force: true });
+    await expect(filter).toHaveAttribute('aria-invalid', 'true');
+    await expect(filterAlert).toBeVisible();
+    await expect(filterAlert).toContainText(/Invalid regular expression/i);
+    const overflowMetrics = await filterAlert.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const textSpan = el.querySelector('span');
+      return {
+        tooltipOverflows: el.scrollWidth > el.clientWidth,
+        spanOverflows: textSpan
+          ? textSpan.scrollWidth > textSpan.clientWidth
+          : false,
+        pageOverflows: document.documentElement.scrollWidth > window.innerWidth,
+        left: rect.left,
+        right: rect.right,
+        viewportWidth: window.innerWidth,
+      };
+    });
+    expect(overflowMetrics.tooltipOverflows).toBe(false);
+    expect(overflowMetrics.spanOverflows).toBe(false);
+    expect(overflowMetrics.pageOverflows).toBe(false);
+    expect(overflowMetrics.left).toBeGreaterThanOrEqual(0);
+    expect(overflowMetrics.right).toBeLessThanOrEqual(
+      overflowMetrics.viewportWidth
+    );
+
+    await clearButton.click();
+    await expect(filter).toHaveValue('');
+    await expect(filter).toHaveAttribute('aria-invalid', 'false');
+    await expect(filter).not.toHaveAttribute('title');
+    await expect(filterAlert).toHaveCount(0);
+    await expect(visibleWindows).toHaveCount(3);
+  });
 });
 
 test.describe('Test Plot Rendering Errors', () => {
