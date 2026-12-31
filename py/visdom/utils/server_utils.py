@@ -14,6 +14,7 @@ At the moment, this just inherited all of the floating functions
 in the previous server.py class.
 """
 
+import asyncio
 import contextlib
 import functools
 import hashlib
@@ -25,6 +26,7 @@ import os
 import errno
 import secrets
 import time
+import weakref
 from collections import OrderedDict
 
 import tornado.escape
@@ -46,6 +48,7 @@ from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
     get_new_window_id,
+    log_axis_range,
     NanSafeEncoder,
 )
 
@@ -340,20 +343,70 @@ def snapshot_env(env):
     return copy_json_data(dict(env))
 
 
-def snapshot_envs(state, eids):
-    """Deep-copy the named envs, dropping the unknown and the still-cold ones."""
+# One lock per environment for the metadata writes, keyed by the state mapping
+# the environment lives in (each workspace has its own) and the env id. Held
+# weakly, so an environment nobody is writing to costs no entry here.
+_METADATA_WRITE_LOCKS = weakref.WeakValueDictionary()
+
+
+def metadata_write_lock(handler, eid):
+    """The lock serialising ``eid``'s metadata writes, from fold to saved file.
+
+    Without it, a second request can fold its change into the record while the
+    first one's save is still off the loop. If the first save then fails there
+    is no rollback that is right for both: restoring the first request's
+    snapshot would erase the second request's answered change, and declining to
+    restore would leave the first request's failed rule live, or its spent
+    firing unrecoverable. Holding the lock across the save means the second
+    request folds only once the first has either committed or been rolled back.
+    The storage worker already writes one environment at a time, so the wait
+    costs a request no more disk time than it was going to spend anyway.
+    """
+    key = (id(handler.state), eid)
+    lock = _METADATA_WRITE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _METADATA_WRITE_LOCKS[key] = lock
+    return lock
+
+
+def rewind_provisional(provisional, eid, copied, source=None):
+    """Take an uncommitted metadata change of ``eid`` back out of ``copied``.
+
+    ``provisional`` maps an env id to the rewind of a metadata write that is
+    still waiting on its own save. Until that save succeeds the change may yet
+    be rolled back, so a copy taken by any other save -- the autosave, a manual
+    save, a full ``save_all`` -- must not carry it to disk: a failed write would
+    otherwise still reach the file and come back after a restart.
+
+    ``source`` is the env ``copied`` was taken from. The rewind is handed it so
+    it can leave alone a different env filed under the same id meanwhile, such
+    as one a fork put in its place.
+    """
+    rewind = provisional.get(eid) if provisional else None
+    if rewind is not None and copied is not None:
+        rewind(copied, source)
+    return copied
+
+
+def snapshot_envs(state, eids, provisional=None):
+    """Deep-copy the named envs, dropping the unknown and the still-cold ones.
+
+    Metadata changes listed in ``provisional`` are left out of the copies; see
+    :func:`rewind_provisional`.
+    """
     snapshot = {}
     for eid in eids:
         env = state.get(eid)
         copied = None if env is None else snapshot_env(env)
         if copied is not None:
-            snapshot[eid] = copied
+            snapshot[eid] = rewind_provisional(provisional, eid, copied, env)
     return snapshot
 
 
-def snapshot_state(state):
+def snapshot_state(state, provisional=None):
     """Deep-copy every materialised env, dropping the ones still cold."""
-    return snapshot_envs(state, list(state))
+    return snapshot_envs(state, list(state), provisional)
 
 
 def run_on_storage_executor(handler, func, *args):
@@ -431,14 +484,32 @@ def _covered_dirty_counts(handler, eids):
     return {eid: dirty[eid] for eid in eids if eid in dirty}
 
 
-def save_env_off_loop(handler, eid):
-    """Persist one env off the loop, or ``None`` when there is nothing to write."""
-    snapshot = snapshot_env(handler.state[eid])
+def _save_env_then(on_saved, save_env, eid, snapshot):
+    """Write one env, then run ``on_saved`` before the worker's next task."""
+    written = save_env(eid, snapshot)
+    on_saved()
+    return written
+
+
+def save_env_off_loop(handler, eid, on_saved=None):
+    """Persist one env off the loop, or ``None`` when there is nothing to write.
+
+    ``on_saved`` runs on the storage worker once the write has succeeded, ahead
+    of every write queued behind this one.
+    """
+    env = handler.state[eid]
+    snapshot = snapshot_env(env)
     if snapshot is None:
         return None
+    rewind_provisional(
+        getattr(handler, "provisional_metadata", None), eid, snapshot, env
+    )
     release = _hold_unsaved(handler, [eid])
     covered = _covered_dirty_counts(handler, [eid])
-    future = run_on_storage_executor(handler, handler.storage.save_env, eid, snapshot)
+    write = handler.storage.save_env
+    if on_saved is not None:
+        write = functools.partial(_save_env_then, on_saved, write)
+    future = run_on_storage_executor(handler, write, eid, snapshot)
     future.add_done_callback(release)
     if covered:
         handler.track_saved_changes(future, covered)
@@ -454,7 +525,9 @@ def save_envs_off_loop(handler, eids):
     save ran inline.
     """
     eids = list(eids)
-    snapshots = snapshot_envs(handler.state, eids)
+    snapshots = snapshot_envs(
+        handler.state, eids, getattr(handler, "provisional_metadata", None)
+    )
     release = _hold_unsaved(handler, list(snapshots))
     covered = _covered_dirty_counts(handler, snapshots)
     future = run_on_storage_executor(
@@ -468,7 +541,9 @@ def save_envs_off_loop(handler, eids):
 
 def save_all_off_loop(handler):
     """Persist every materialised env off the loop."""
-    snapshots = snapshot_state(handler.state)
+    snapshots = snapshot_state(
+        handler.state, getattr(handler, "provisional_metadata", None)
+    )
     covered = _covered_dirty_counts(handler, snapshots)
     future = run_on_storage_executor(handler, handler.storage.save_all, snapshots)
     if covered:
@@ -563,7 +638,7 @@ def env_is_deleting(handler, eid):
     return eid in handler.deleting_envs
 
 
-def delete_env_off_loop(handler, eid):
+def delete_env_off_loop(handler, eid, keep_undo=False):
     """Remove one env from disk off the loop, behind any write already queued.
 
     Deleting here on the loop is what let a deleted environment come back: an
@@ -577,10 +652,14 @@ def delete_env_off_loop(handler, eid):
     The undo stack goes with it, on the worker rather than on the loop, for the
     same reason: a close or an undo already on its way to disk would otherwise
     save the stack back after a clear that ran here, leaving a deleted env's
-    undo history behind for whoever next takes its name.
+    undo history behind for whoever next takes its name. ``keep_undo`` is for a
+    caller that only withdraws a file, not an env somebody deleted.
     """
     _note_env_deleting(handler, eid)
-    future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
+    if keep_undo:
+        future = run_on_storage_executor(handler, handler.storage.delete_env, eid)
+    else:
+        future = run_on_storage_executor(handler, purge_env, handler.storage, eid)
 
     def _settle(done):
         _note_env_deleted(handler, eid)
@@ -981,7 +1060,67 @@ def _scene_of(content):
     return None
 
 
-def _merged_scene_entry(current, key, val):
+def _generated_opts(opts, name):
+    """``opts``, or nothing if ``layoutopts`` replaced the layout's ``name``."""
+    opts = opts or {}
+    layoutopts = opts.get("layoutopts")
+    plotly = layoutopts.get("plotly") if isinstance(layoutopts, dict) else None
+    return {} if isinstance(plotly, dict) and name in plotly else opts
+
+
+def _convert_range(old_type, merged, val):
+    """Keep ``merged``'s range in view when ``val`` changes only the axis type."""
+    new_type = merged.get("type")
+    if "type" not in val or "range" in val or new_type == old_type:
+        return
+    linear = (None, "-", "linear")
+    if old_type in linear and new_type in linear:
+        return
+    limits = merged.pop("range", None)
+    merged.pop("nticks", None)
+    if not isinstance(limits, (list, tuple)) or len(limits) != 2:
+        return
+    converted = None
+    if new_type == "log" and old_type in linear:
+        converted = log_axis_range(limits)
+    elif new_type == "linear" and old_type == "log":
+        try:
+            converted = [10.0**limit for limit in limits]
+        except (TypeError, OverflowError):
+            pass
+    if converted is not None:
+        merged["range"] = converted
+
+
+def _fit_log_limits(axis, merged, val, opts, null_is_rejected=False):
+    """Fit the tick limits in ``opts`` to ``merged``, if that is a log axis.
+
+    ``val`` is the update of the axis. Without a ``type`` the client cannot tell
+    that the axis is log, so it sends the limits as they are. With one, it
+    leaves out a range it had to refuse. ``null_is_rejected`` tells a NaN or Inf
+    limit, which arrives as null, from one that was not given.
+    """
+    names = [axis[0] + end for end in ("tickmin", "tickmax")]
+    if merged.get("type") != "log" or any(name not in opts for name in names):
+        return
+    limits = [opts[name] for name in names]
+    if None in limits and not null_is_rejected:
+        return
+    if "type" not in val and val.get("range") == limits:
+        exponents = log_axis_range(limits)
+        if exponents is not None:
+            merged["range"] = exponents
+            step = val.get("dtick")
+            if "nticks" in val and isinstance(step, (int, float)) and step:
+                merged["nticks"] = (exponents[1] - exponents[0]) / step
+            return
+    elif "range" in val:
+        return
+    merged.pop("range", None)
+    merged.pop("nticks", None)
+
+
+def _merged_scene_entry(current, key, val, opts):
     """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
     old = current.get(key)
     if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
@@ -989,11 +1128,13 @@ def _merged_scene_entry(current, key, val):
         # ``nticks`` is worked out from the step, so it goes when the step does.
         if "dtick" in val and "nticks" not in val:
             merged.pop("nticks", None)
+        _convert_range(old.get("type"), merged, val)
+        _fit_log_limits(key, merged, val, _generated_opts(opts, "scene"))
         return merged
     return val
 
 
-def _merge_scene(content, scene):
+def _merge_scene(content, scene, opts=None):
     """Merge a ``scene`` update into a 3D window one key at a time.
 
     ``update_window_opts`` cannot know whether its window is 3D, so it sends
@@ -1006,19 +1147,19 @@ def _merge_scene(content, scene):
     current = _scene_of(content)
     if current is not None and isinstance(scene, dict):
         for key, val in scene.items():
-            current[key] = _merged_scene_entry(current, key, val)
+            current[key] = _merged_scene_entry(current, key, val, opts)
         content["layout"]["scene"] = current
 
 
-def scene_update_is_noop(content, scene):
-    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+def scene_update_is_noop(content, scene, opts=None):
+    """Whether ``_merge_scene(content, scene, opts)`` would leave ``content`` as it is."""
     current = _scene_of(content)
     if current is None or not isinstance(scene, dict):
         return True
     if "scene" not in content["layout"]:
         return False
     return all(
-        key in current and current[key] == _merged_scene_entry(current, key, val)
+        key in current and current[key] == _merged_scene_entry(current, key, val, opts)
         for key, val in scene.items()
     )
 
@@ -1044,6 +1185,38 @@ def _merge_layout_options(layout, updates):
                 layout[name] = nested_layout
         else:
             layout[name] = value
+
+
+def _axis_types(layout, name):
+    """The type of each axis in ``layout``'s entry ``name``, before an update."""
+    entry = layout.get(name)
+    axes = (entry or {}) if name == "scene" else {name: entry}
+    return {
+        axis: value.get("type")
+        for axis, value in axes.items()
+        if isinstance(value, dict)
+    }
+
+
+def _fit_merged_axes(layout, name, val, args, old_types):
+    """Fit the axes an options-only update has just merged into ``layout``."""
+    opts = _generated_opts(args.get("opts"), name)
+    if name == "scene":
+        layout, updates = layout.get("scene") or {}, val
+    else:
+        updates = {name: val}
+    for axis, update in updates.items():
+        merged = layout.get(axis)
+        if (
+            axis.rstrip("0123456789") not in _SCENE_AXES
+            or not isinstance(merged, dict)
+            or not isinstance(update, dict)
+        ):
+            continue
+        _convert_range(old_types.get(axis), merged, update)
+        if axis in _SCENE_AXES:
+            # update_window_opts drops None, so a null here was NaN or Inf.
+            _fit_log_limits(axis, merged, update, opts, null_is_rejected=True)
 
 
 def update_window(p, args):
@@ -1073,9 +1246,12 @@ def update_window(p, args):
                     not isinstance(layout_val, dict) or _scene_of(content) is None
                 ):
                     continue
-                _merge_layout_options(content["layout"], {layout_name: layout_val})
+                layout = content["layout"]
+                old_types = _axis_types(layout, layout_name)
+                _merge_layout_options(layout, {layout_name: layout_val})
+                _fit_merged_axes(layout, layout_name, layout_val, args, old_types)
             elif layout_name == "scene":
-                _merge_scene(content, layout_val)
+                _merge_scene(content, layout_val, args.get("opts"))
             else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
@@ -1267,10 +1443,12 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     user just deleted, back on the loop.
     """
     logging.info("comparing envs")
-    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in eids)
-    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(eids)}
+    # Preserve the requested eids for socket subscriptions, but merge each env once.
+    compare_eids = list(dict.fromkeys(eids))
+    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in compare_eids)
+    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(compare_eids)}
     envs = {}
-    for eid in eids:
+    for eid in compare_eids:
         if eid in state:
             envs[eid] = state.get(eid)
         elif not warmed:
@@ -1283,7 +1461,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         if not env_is_valid(env):
             raise ValueError("environment {!r} is not a valid environment".format(eid))
 
-    valid_eids = [eid for eid in eids if eid in envs]
+    valid_eids = [eid for eid in compare_eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
         socket.eid = eids
@@ -1302,6 +1480,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    named_plot_data = {}
     seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
@@ -1378,7 +1557,13 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 base_data = destWidJson["content"].get("data")
                 if not isinstance(base_data, list) or not base_data:
                     continue  # Skip windows with no usable data
-                if not all(_is_named_trace(trace) for trace in base_data):
+                if destWid not in named_plot_data:
+                    # Only named incoming traces are appended below. Rechecking
+                    # the growing merged list for every env is quadratic work.
+                    named_plot_data[destWid] = all(
+                        _is_named_trace(trace) for trace in base_data
+                    )
+                if not named_plot_data[destWid]:
                     continue  # Skip windows with unnamed data
                 if is_seed:
                     destWidJson["has_compare"] = False
@@ -1392,9 +1577,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     # Every base trace was validated above, so the rename
                     # cannot stop half way and leave the pane part renamed.
                     for dataIdx, data in enumerate(destWidJson["content"]["data"]):
-                        destWidJson["content"]["data"][dataIdx][
-                            "name"
-                        ] = "{}_{}".format(eidNums[eid], data["name"])
+                        destWidJson["content"]["data"][dataIdx]["name"] = (
+                            "{}_{}".format(eidNums[eid], data["name"])
+                        )
                 else:
                     # has_compare will be set to True only if the window title is
                     # shared by at least 2 envs.

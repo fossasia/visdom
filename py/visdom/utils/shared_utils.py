@@ -94,7 +94,11 @@ def get_visdom_path(filename=None):
 
 def _coerce_image_slider_index(index):
     """Validate and normalize a slider index to a plain Python int."""
-    if isinstance(index, np.ndarray):
+    if _is_torch_tensor(index):
+        if index.numel() != 1:
+            raise TypeError("image slider index must be a single integer value")
+        index = _prepare_tensor(index).item()
+    elif isinstance(index, np.ndarray):
         if index.size != 1:
             raise TypeError("image slider index must be a single integer value")
         index = index.item()
@@ -478,6 +482,18 @@ def _is_non_finite_float_error(error):
     a ``RecursionError``. Only the non-finite report is worth a retry.
     """
     return str(error).startswith(_NON_FINITE_FLOAT_ERROR)
+
+
+def log_axis_range(limits):
+    """``limits`` as the powers of ten Plotly wants, or None if one has none."""
+    # A bool would pass for 0 or 1.
+    if any(isinstance(limit, (bool, np.bool_)) for limit in limits):
+        return None
+    try:
+        exponents = [math.log10(limit) for limit in limits]
+    except (TypeError, ValueError):
+        return None
+    return exponents if all(math.isfinite(e) for e in exponents) else None
 
 
 def _is_missing_value(value):
