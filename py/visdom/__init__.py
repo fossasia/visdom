@@ -6068,6 +6068,12 @@ class Visdom(object):
         assert gridX.shape == X.shape, "X and gridX should have the same size"
         assert gridY.shape == Y.shape, "Y and gridY should have the same size"
 
+        # stacking drops masks, so leave out masked arrows with NaNs:
+        X, Y, gridX, gridY = (
+            a.astype(float).filled(np.nan) if np.ma.isMaskedArray(a) else a
+            for a in (X, Y, gridX, gridY)
+        )
+
         # default options:
         opts = {} if opts is None else opts
         opts["mode"] = "lines"
