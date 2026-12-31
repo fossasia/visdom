@@ -1977,7 +1977,7 @@ def test_gif_accepts_numpy_integer_loop_count(capture_send):
     "opts,message",
     [
         ({"fps": float("inf")}, "fps should be finite"),
-        ({"fps": float("nan")}, "fps must be greater than 0"),
+        ({"fps": float("nan")}, "fps should be finite"),
         ({"duration": float("inf")}, "duration should be finite"),
         ({"duration": float("nan")}, "duration should be finite"),
     ],
