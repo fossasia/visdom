@@ -20,6 +20,7 @@ import logging
 import os
 import unittest
 from unittest import mock
+import urllib.parse
 
 try:
     import numpy as np
@@ -241,6 +242,34 @@ class TestRenderedPages(VisdomHTTPTestCase):
     def test_compare_page_escapes_environment_ids(self):
         """Compare page sanitizes environment IDs containing surrounding whitespace."""
         self.assertEqual(self.fetch("/compare/%20main%20+main").code, 200)
+
+    def test_missing_env_pages_name_the_env_in_ascii(self):
+        """The 404 names the missing env, with non-ASCII characters escaped."""
+        for eid, shown in (
+            ("missing_env", "missing_env"),
+            ("two  spaces", "two  spaces"),
+            ("tab \t and  spaces", "tab and  spaces"),
+            ("测试", r"\u6d4b\u8bd5"),
+            ("🚀", r"\U0001f680"),
+            ("éàü", r"\xe9\xe0\xfc"),
+            ("a\x01b", r"a\x01b"),
+        ):
+            quoted = urllib.parse.quote(eid)
+            for path in (
+                f"/env/{quoted}",
+                f"/compare/main+{quoted}",
+                f"/compare/{quoted}+main",
+            ):
+                with self.subTest(path=path):
+                    resp = self.fetch(path)
+                    self.assertEqual(resp.code, 404)
+                    self.assertEqual(resp.reason, f"Environment '{shown}' not found")
+
+    def test_existing_non_ascii_env_pages_render(self):
+        self.create_text_window(eid="测试", content="ok")
+        quoted = urllib.parse.quote("测试")
+        self.assertEqual(self.fetch(f"/env/{quoted}").code, 200)
+        self.assertEqual(self.fetch(f"/compare/main+{quoted}").code, 200)
 
 
 class TestCompareEndpoint(VisdomHTTPTestCase):
@@ -636,27 +665,79 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
             self.assertEqual(resp_update.code, 400)
             self.assertIn("invalid required field: win", resp_update.reason)
 
-    def test_empty_or_whitespace_win_returns_400(self):
-        """Empty string stays valid for /win_exists (v0.3.1 check_connection); whitespace and other win endpoints reject."""
-        resp_empty_exists = self.post_json("/win_exists", {"win": "", "eid": "main"})
+    def test_empty_win_lifecycle_and_whitespace_win_returns_400(self):
+        """Empty string win works across all win routes; whitespace-only returns 400."""
+        eid = "empty_win_env"
+        resp_empty_exists = self.post_json("/win_exists", {"win": "", "eid": eid})
         self.assertEqual(resp_empty_exists.code, 200)
         self.assertEqual(resp_empty_exists.body.decode(), "false")
 
-        for empty_win in ("   ", "\t\n"):
-            resp_exists = self.post_json(
-                "/win_exists", {"win": empty_win, "eid": "main"}
-            )
-            self.assertEqual(resp_exists.code, 400)
-            self.assertIn("invalid required field: win", resp_exists.reason)
+        # Create via /events (e.g. vis.text("a", win=""))
+        resp_create = self.post_json(
+            "/events",
+            {
+                "eid": eid,
+                "win": "",
+                "data": [{"type": "text", "content": "blank-pane"}],
+            },
+        )
+        self.assertEqual(resp_create.code, 200)
+        self.assertEqual(resp_create.body.decode(), "")
+        self.assertIn("", self.panes(eid))
 
-        for empty_win in ("", "   ", "\t\n"):
-            resp_data = self.post_json("/win_data", {"win": empty_win, "eid": "main"})
-            self.assertEqual(resp_data.code, 400)
-            self.assertIn("invalid required field: win", resp_data.reason)
+        resp_exists_after = self.post_json("/win_exists", {"win": "", "eid": eid})
+        self.assertEqual(resp_exists_after.code, 200)
+        self.assertEqual(resp_exists_after.body.decode(), "true")
 
-            resp_close = self.post_json("/close", {"win": empty_win, "eid": "main"})
-            self.assertEqual(resp_close.code, 400)
-            self.assertIn("invalid required field: win", resp_close.reason)
+        resp_read = self.post_json("/win_data", {"win": "", "eid": eid})
+        self.assertEqual(resp_read.code, 200)
+        self.assertEqual(json.loads(resp_read.body.decode())["content"], "blank-pane")
+
+        resp_write = self.post_json(
+            "/win_data",
+            {
+                "win": "",
+                "eid": eid,
+                "data": json.dumps(
+                    {"id": "", "type": "text", "content": "blank-overwritten"}
+                ),
+            },
+        )
+        self.assertEqual(resp_write.code, 200)
+        self.assertEqual(self.panes(eid)[""]["content"], "blank-overwritten")
+
+        resp_update = self.post_json(
+            "/update",
+            {
+                "win": "",
+                "eid": eid,
+                "append": True,
+                "data": [{"type": "text", "content": " +more"}],
+            },
+        )
+        self.assertEqual(resp_update.code, 200)
+        self.assertEqual(resp_update.body.decode(), "")
+        self.assertIn("+more", self.panes(eid)[""]["content"])
+
+        resp_close = self.post_json("/close", {"win": "", "eid": eid})
+        self.assertEqual(resp_close.code, 200)
+        self.assertNotIn("", self.panes(eid))
+
+        # Whitespace-only strings remain rejected on every win route
+        for ws_win in ("   ", "\t\n"):
+            for path, payload in (
+                ("/events", {"win": ws_win, "eid": "main", "data": []}),
+                ("/win_exists", {"win": ws_win, "eid": "main"}),
+                ("/win_data", {"win": ws_win, "eid": "main"}),
+                (
+                    "/update",
+                    {"win": ws_win, "eid": "main", "opts": {"title": "t"}},
+                ),
+                ("/close", {"win": ws_win, "eid": "main"}),
+            ):
+                resp = self.post_json(path, payload)
+                self.assertEqual(resp.code, 400, f"{path} win={ws_win!r}")
+                self.assertIn("invalid required field: win", resp.reason)
 
     def test_string_win_ids_match_verbatim(self):
         """Numeric-looking string IDs must not alias a different pane ID."""
@@ -693,9 +774,12 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(resp.code, 400)
         self.assertIn("invalid required field: win", resp.reason)
 
-        resp2 = self.post_json("/close", {"eid": "nonexistent_env", "win": ""})
+        resp2 = self.post_json("/close", {"eid": "nonexistent_env", "win": "   "})
         self.assertEqual(resp2.code, 400)
         self.assertIn("invalid required field: win", resp2.reason)
+
+        resp_empty = self.post_json("/close", {"eid": "nonexistent_env", "win": ""})
+        self.assertEqual(resp_empty.code, 200)
 
     def test_client_check_connection_succeeds_against_validated_server(self):
         """Visdom.check_connection() succeeds against /win_exists validation."""
@@ -778,7 +862,7 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
 
     def test_win_data_validates_win_before_env_lookup(self):
         """/win_data rejects invalid win with HTTP 400 even when eid does not exist."""
-        for invalid_win in ([], {"a": 1}, "", True):
+        for invalid_win in ([], {"a": 1}, "   ", True):
             resp = self.post_json(
                 "/win_data", {"eid": "nonexistent_env", "win": invalid_win}
             )
@@ -1009,14 +1093,19 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(set(self.panes("123")), {"42.5", "42", "042"})
         self.assertIn("frac-updated", self.panes("123")["42.5"]["content"])
 
-        # Integral float 42.0 does not fall through to literal key "42.0"
+        # Legacy literal float-string pane "42.0" resolves via float 42.0
+        # without touching "42" first, and string "42.0" still matches verbatim.
         self.create_text_window(eid="123", content="dotzero", win="42.0")
-        resp_close_42 = self.post_json("/close", {"eid": 123, "win": 42.0})
-        self.assertEqual(resp_close_42.code, 200)
-        self.assertEqual(set(self.panes("123")), {"42.5", "042", "42.0"})
-        resp_close_42_again = self.post_json("/close", {"eid": 123, "win": 42.0})
-        self.assertEqual(resp_close_42_again.code, 200)
-        self.assertIn("42.0", self.panes("123"))
+        resp_data_42_0 = self.post_json("/win_data", {"eid": 123, "win": 42.0})
+        self.assertEqual(resp_data_42_0.code, 200)
+        self.assertEqual(json.loads(resp_data_42_0.body.decode())["content"], "dotzero")
+        resp_close_42_0 = self.post_json("/close", {"eid": 123, "win": 42.0})
+        self.assertEqual(resp_close_42_0.code, 200)
+        self.assertEqual(set(self.panes("123")), {"42.5", "42", "042"})
+        # Once "42.0" is gone, float 42.0 resolves to canonical "42".
+        resp_close_42_canon = self.post_json("/close", {"eid": 123, "win": 42.0})
+        self.assertEqual(resp_close_42_canon.code, 200)
+        self.assertEqual(set(self.panes("123")), {"42.5", "042"})
 
         # Exact string eids "042" and "42" stay distinct
         self.create_text_window(eid="042", content="zero-padded", win="w")
@@ -1041,7 +1130,7 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         # /close with numeric eid and fractional win removes only "42.5"
         resp_close = self.post_json("/close", {"eid": 123, "win": 42.5})
         self.assertEqual(resp_close.code, 200)
-        self.assertEqual(set(self.panes("123")), {"042", "42.0"})
+        self.assertEqual(set(self.panes("123")), {"042"})
         resp_gone = self.post_json("/win_exists", {"eid": 123, "win": 42.5})
         self.assertEqual(resp_gone.code, 200)
         self.assertEqual(resp_gone.body.decode(), "false")
@@ -1064,26 +1153,235 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
                 )
                 self.assertEqual(resp.code, 400, f"{path} body={body}")
 
-    def test_win_data_rejects_json_constants_in_data_string(self):
-        """NaN/Infinity/-Infinity and overflowing floats inside data return 400."""
-        for bad_data in (
-            '{"x": NaN}',
-            '{"x": Infinity}',
-            '{"x": -Infinity}',
-            '{"w1": {"x": NaN}}',
-            '{"x": 1e309}',
-            '{"x": -1e309}',
-            '{"x": 1e99999999999999999999}',
-            '{"w1": {"x": 1e309}}',
+    def test_win_data_accepts_non_finite_values_and_saves_strict_json(self):
+        """/win_data accepts NaN/Infinity/-Infinity/overflowing floats and persists null."""
+
+        def _forbid_const(c):
+            raise ValueError(f"non-standard JSON constant: {c}")
+
+        eid = "nonfinite_win_data_env"
+        for idx, (win, payload, expected) in enumerate(
+            (
+                ("w_nan", '{"id": "w_nan", "x": NaN}', {"id": "w_nan", "x": None}),
+                (
+                    "w_inf",
+                    '{"id": "w_inf", "x": Infinity}',
+                    {"id": "w_inf", "x": None},
+                ),
+                (
+                    "w_ninf",
+                    '{"id": "w_ninf", "x": -Infinity}',
+                    {"id": "w_ninf", "x": None},
+                ),
+                (
+                    "w_huge",
+                    '{"id": "w_huge", "x": 1e309, "y": -1e309, "z": 1e99999999999999999999}',
+                    {"id": "w_huge", "x": None, "y": None, "z": None},
+                ),
+                (
+                    None,
+                    '{"w1": {"id": "w1", "x": NaN, "y": Infinity, "z": 1e309}}',
+                    {"w1": {"id": "w1", "x": None, "y": None, "z": None}},
+                ),
+            )
         ):
-            for win in ("w1", None):
-                resp = self.post_json(
-                    "/win_data",
-                    {"eid": "ghost_nan_env", "win": win, "data": bad_data},
-                )
-                self.assertEqual(resp.code, 400, f"win={win!r} data={bad_data}")
-                self.assertIn("invalid required field: data", resp.reason)
-                self.assertNotIn("ghost_nan_env", self.get_envs())
+            case_eid = f"{eid}_{idx}"
+            resp = self.post_json(
+                "/win_data", {"eid": case_eid, "win": win, "data": payload}
+            )
+            self.assertEqual(resp.code, 200, f"win={win!r} data={payload}")
+
+            # Reading back over HTTP produces strict RFC 8259 JSON with null
+            resp_read = self.post_json("/win_data", {"eid": case_eid, "win": win})
+            self.assertEqual(resp_read.code, 200)
+            decoded = json.loads(resp_read.body.decode(), parse_constant=_forbid_const)
+            self.assertEqual(decoded, expected)
+
+            # Saving and reloading persists strict RFC 8259 JSON with null
+            self._app.storage.save_env(case_eid, self._app.state[case_eid])
+            env_file = os.path.join(self.env_path, f"{case_eid}.json")
+            with open(env_file, "r", encoding="utf-8") as fn:
+                on_disk = json.loads(fn.read(), parse_constant=_forbid_const)
+            reloaded = self._app.storage.load_env(case_eid)
+            if win is None:
+                self.assertEqual(on_disk["jsons"], expected)
+                self.assertEqual(reloaded["jsons"], expected)
+            else:
+                self.assertEqual(on_disk["jsons"][win], expected)
+                self.assertEqual(reloaded["jsons"][win], expected)
+
+    def test_legacy_float_window_ids_resolve_across_routes(self):
+        """Pre-existing '42.0', '-0.0', and float dict keys stay reachable across routes."""
+        eid = "legacy_float_env"
+        # Legacy literal string keys created by POST /events on dev
+        self.create_text_window(eid=eid, content="legacy-42.0", win="42.0")
+        self.create_text_window(eid=eid, content="legacy-negzero", win="-0.0")
+
+        for win, expected_key, expected_content in (
+            (42.0, "42.0", "legacy-42.0"),
+            (-0.0, "-0.0", "legacy-negzero"),
+        ):
+            self.assertEqual(
+                self.post_json("/win_exists", {"eid": eid, "win": win}).body.decode(),
+                "true",
+            )
+            resp_read = self.post_json("/win_data", {"eid": eid, "win": win})
+            self.assertEqual(resp_read.code, 200)
+            self.assertEqual(
+                json.loads(resp_read.body.decode())["content"], expected_content
+            )
+            resp_wd = self.post_json(
+                "/win_data",
+                {
+                    "eid": eid,
+                    "win": win,
+                    "data": json.dumps(
+                        {
+                            "id": expected_key,
+                            "type": "text",
+                            "i": self.panes(eid)[expected_key]["i"],
+                            "content": f"{expected_content}-wd",
+                        }
+                    ),
+                },
+            )
+            self.assertEqual(resp_wd.code, 200)
+            self.assertEqual(
+                self.panes(eid)[expected_key]["content"], f"{expected_content}-wd"
+            )
+            resp_upd = self.post_json(
+                "/update",
+                {
+                    "eid": eid,
+                    "win": win,
+                    "append": True,
+                    "data": [{"type": "text", "content": " +up"}],
+                },
+            )
+            self.assertEqual(resp_upd.code, 200)
+            self.assertEqual(resp_upd.body.decode(), expected_key)
+            resp_ev = self.post_json(
+                "/events",
+                {
+                    "eid": eid,
+                    "win": win,
+                    "data": [{"type": "text", "content": f"{expected_content}-ev"}],
+                },
+            )
+            self.assertEqual(resp_ev.code, 200)
+            self.assertEqual(resp_ev.body.decode(), expected_key)
+            self.assertEqual(
+                self.panes(eid)[expected_key]["content"], f"{expected_content}-ev"
+            )
+            self.assertEqual(
+                self.post_json("/close", {"eid": eid, "win": win}).code, 200
+            )
+            self.assertNotIn(expected_key, self.panes(eid))
+
+        # Integer win 42 must not match legacy string "42.0"
+        self.create_text_window(eid=eid, content="still-42.0", win="42.0")
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": eid, "win": 42}).body.decode(),
+            "false",
+        )
+        self.assertEqual(self.post_json("/close", {"eid": eid, "win": 42}).code, 200)
+        self.assertIn("42.0", self.panes(eid))
+
+        # Pre-existing Python float dict key (from legacy /win_data on dev) resolves too
+        self._app.state[eid]["jsons"][66.0] = {
+            "id": 66.0,
+            "type": "text",
+            "content": "float-key",
+        }
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": eid, "win": 66.0}).body.decode(),
+            "true",
+        )
+        self.assertEqual(
+            json.loads(
+                self.post_json("/win_data", {"eid": eid, "win": 66.0}).body.decode()
+            )["content"],
+            "float-key",
+        )
+        resp_fk_upd = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": 66.0,
+                "append": True,
+                "data": [{"type": "text", "content": " +fk"}],
+            },
+        )
+        self.assertEqual(resp_fk_upd.code, 200)
+        self.assertEqual(resp_fk_upd.body.decode(), "66")
+        self.assertEqual(self.post_json("/close", {"eid": eid, "win": 66.0}).code, 200)
+        self.assertNotIn(66.0, self.panes(eid))
+
+        # POST /events against legacy non-string keys (66.0, 77, 42.5) migrates
+        # in place to canonical string keys without duplicating keys on save/reload.
+        ev_legacy_eid = "legacy_events_numeric_keys"
+        self._app.state[ev_legacy_eid] = {
+            "jsons": {
+                66.0: {
+                    "id": 66.0,
+                    "type": "text",
+                    "content": "f66",
+                    "i": 2,
+                    "comment": "keep-66",
+                },
+                77: {
+                    "id": 77,
+                    "type": "text",
+                    "content": "i77",
+                    "i": 4,
+                    "comment": "keep-77",
+                },
+                42.5: {
+                    "id": 42.5,
+                    "type": "text",
+                    "content": "f42.5",
+                    "i": 6,
+                    "comment": "keep-42.5",
+                },
+            },
+            "reload": {},
+        }
+        for req_win, expected_key, expected_i, expected_comment in (
+            (66.0, "66", 2, "keep-66"),
+            ("77", "77", 4, "keep-77"),
+            (42.5, "42.5", 6, "keep-42.5"),
+        ):
+            resp_ev = self.post_json(
+                "/events",
+                {
+                    "eid": ev_legacy_eid,
+                    "win": req_win,
+                    "data": [{"type": "text", "content": f"replaced-{expected_key}"}],
+                },
+            )
+            self.assertEqual(resp_ev.code, 200)
+            self.assertEqual(resp_ev.body.decode(), expected_key)
+            self.assertEqual(self.panes(ev_legacy_eid)[expected_key]["i"], expected_i)
+            self.assertEqual(
+                self.panes(ev_legacy_eid)[expected_key]["comment"], expected_comment
+            )
+        self.assertEqual(list(self.panes(ev_legacy_eid).keys()), ["66", "77", "42.5"])
+        self.assertTrue(
+            all(isinstance(k, str) for k in self.panes(ev_legacy_eid).keys())
+        )
+        self._app.storage.save_env(ev_legacy_eid, self._app.state[ev_legacy_eid])
+        env_file = os.path.join(self.env_path, f"{ev_legacy_eid}.json")
+        with open(env_file, "r", encoding="utf-8") as fn:
+            raw_json = fn.read()
+
+        def _check_unique_keys(pairs):
+            keys = [k for k, _ in pairs]
+            self.assertEqual(len(keys), len(set(keys)), f"duplicate keys: {keys}")
+            return dict(pairs)
+
+        json.loads(raw_json, object_pairs_hook=_check_unique_keys)
+        reloaded = self._app.storage.load_env(ev_legacy_eid)
+        self.assertEqual(set(reloaded["jsons"].keys()), {"66", "77", "42.5"})
 
     def test_extreme_tiny_and_huge_numbers_return_400_without_aliasing(self):
         """Subnormal/underflowing/overflowing literals return 400, never 500 or '0'."""

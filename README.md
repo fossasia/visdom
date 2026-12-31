@@ -225,6 +225,7 @@ Requires `-enable_login`.
 10. `-eager_data_loading` : By default visdom loads environments lazily upon user request. Setting this flag lets visdom pre-fetch all environments upon startup.
 11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
+13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 
@@ -1493,7 +1494,9 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
-Masked entries in a NumPy masked array are excluded from each violin's samples.
+PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached and moved to
+CPU automatically), and masked entries in a NumPy masked array are excluded
+from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1501,9 +1504,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.showbox`: overlay a mini box plot inside the violin (`bool`; default = `True`)
 - `opts.showmeanline`: overlay the mean line (`bool`; default = `True`)
 - `opts.points`: which raw points to show alongside the violin, one of `'all'`, `'outliers'`, `'suspectedoutliers'`, or `False` (default = `False`)
-- `opts.jitter`: amount of jitter applied to displayed points (`float` in `[0, 1]`; default = `0.3`)
+- `opts.jitter`: amount of jitter applied to displayed points (finite number in `[0, 1]`; default = `0.3`)
 - `opts.orientation`: `'v'` for vertical or `'h'` for horizontal violins (default = `'v'`)
-- `opts.bandwidth`: bandwidth of the kernel density estimate (`None` lets Plotly choose automatically)
+- `opts.bandwidth`: bandwidth of the kernel density estimate (positive finite number, or `None` to let Plotly choose automatically)
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
@@ -1676,6 +1679,8 @@ The following `opts` are generic in the sense that they are the same for all vis
 - `opts.marginbottom`: bottom margin (in pixels)
 - `opts.caption`     : caption displayed below the plot (`string`; optional)
 
+On a log axis, `xtickmin`, `xtickmax`, `ytickmin` and `ytickmax` are data values, not exponents: use `10` and `1000`, not `1` and `3`.
+
 `opts` are passed as dictionary in python scripts.You can pass `opts` like:
 
     opts=dict(title="my title", xlabel="x axis",ylabel="y axis")
@@ -1691,7 +1696,7 @@ documentation of the functions.
 
 #### vis.close
 
-This function closes a specific window. It takes input window id `win` (non-whitespace string, safe finite number, or `None`) and environment id `eid` (string or safe finite number). Use `win` as `None` to close all windows in an environment; invalid request payloads or invalid `win`/`eid` types return HTTP 400.
+This function closes a specific window. It takes input window id `win` (string — `""` allowed, whitespace-only rejected — safe finite number, or `None`) and environment id `eid` (string or safe finite number). Use `win` as `None` to close all windows in an environment; invalid request payloads or invalid `win`/`eid` types return HTTP 400.
 
 #### vis.delete_env
 
@@ -1712,7 +1717,7 @@ Arguments:
 
 #### vis.win_exists
 
-This function returns a bool indicating whether or not a window `win` (string, safe finite number, or `None`; `None` always returns `False`, while `""` is allowed and matched verbatim so older clients checking an absent empty ID get `False`; whitespace-only strings return HTTP 400) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
+This function returns a bool indicating whether or not a window `win` (string — `""` allowed and matched verbatim, whitespace-only strings return HTTP 400 — safe finite number, or `None`; `None` always returns `False`) exists on the server already. Invalid request bodies or window/environment IDs return HTTP 400. Returns None if something went wrong.
 
 Optional arguments:
 - `env`: Environment to search for the window in. Default is `None`.
@@ -1727,14 +1732,14 @@ This function returns the window data for the given window. Returns data for all
 
 Arguments:
 - `env`: Environment ID (string or safe finite number).
-- `win`: Window ID (non-whitespace string or safe finite number) to return data for. Set to `None` to retrieve all the windows in an environment.
+- `win`: Window ID (string — `""` allowed, whitespace-only rejected — or safe finite number) to return data for. Set to `None` to retrieve all the windows in an environment.
 
 #### vis.set_window_data
-This function replaces the window data for a specified window, or replaces all window data in the environment when `win` is `None`. Invalid request payloads (malformed JSON, deeply nested JSON, missing `win`, invalid JSON in `data`, non-standard constants such as `NaN`/`Infinity` or overflowing floats inside `data`, non-object pane `data`, or non-mapping-of-objects `data` when `win` is `None`) and invalid `win`/`eid` types return HTTP 400.
+This function replaces the window data for a specified window, or replaces all window data in the environment when `win` is `None`. Invalid request payloads (malformed JSON, deeply nested JSON, missing `win`, invalid JSON in `data`, non-object pane `data`, or non-mapping-of-objects `data` when `win` is `None`) and invalid `win`/`eid` types return HTTP 400. Non-finite values (`NaN`, `Infinity`, `-Infinity`, or overflowing floats) inside the encoded `data` string remain accepted and are serialized as `null` when persisted or returned.
 
 Arguments:
 - `data`: JSON-encoded payload as returned by `get_window_data` (must decode to a JSON object for a window, or a JSON object mapping window IDs to pane objects when `win` is `None`).
-- `win`: Window ID (non-whitespace string, safe finite number, or `None` to replace the entire environment).
+- `win`: Window ID (string — `""` allowed, whitespace-only rejected — safe finite number, or `None` to replace the entire environment).
 - `env`: Environment ID (string or safe finite number).
 
 #### vis.set_tags

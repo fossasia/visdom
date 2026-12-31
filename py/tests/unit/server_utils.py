@@ -641,10 +641,12 @@ def test_resolve_win_key_fractional_and_integral_float_types():
     env_jsons = {"42.5": "frac", "42.0": "dotzero", 100: "int_key", "0": "zero"}
     assert _resolve_win_key(env_jsons, 42.5) == "42.5"
     assert _resolve_win_key(env_jsons, "42.5") == "42.5"
-    assert _resolve_win_key(env_jsons, 42.0) == 42.0
+    assert _resolve_win_key(env_jsons, 42.0) == "42.0"
+    assert _resolve_win_key(env_jsons, 42) == 42
     resolved_100 = _resolve_win_key(env_jsons, 100.0)
     assert resolved_100 == 100 and type(resolved_100) is int
     assert _resolve_win_key(env_jsons, -0.0) == "0"
+    assert _resolve_win_key({"0": "zero", "-0.0": "negzero"}, -0.0) == "-0.0"
 
 
 def test_extract_eid_validates_numeric_and_rejects_bad_types():
