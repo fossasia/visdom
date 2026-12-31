@@ -909,6 +909,33 @@ def test_show_all_does_not_repeat_the_matching_text(fake_socket, store):
     assert panes[:3] == panes[3:]
 
 
+@pytest.mark.parametrize("show_all", [False, True])
+def test_a_copied_pane_has_comments_disabled(fake_socket, store, show_all):
+    """No env has a pane with the copy's id, so a comment on it was lost."""
+    state = {
+        "a": _env(_text_pane("w1", "notes"), _plot_pane("w2", "loss")),
+        "b": _env(_text_pane("w1", "notes"), _plot_pane("w2", "loss")),
+    }
+    compare_envs(state, ["a", "b"], fake_socket, store, show_all=show_all)
+
+    copies = [win for win in _windows(fake_socket) if "_env_" in win["id"]]
+    assert len(copies) == (4 if show_all else 2)
+    assert all(win["commentsDisabled"] is True for win in copies)
+    # The merged plot keeps the id of the first env's pane, which can save one.
+    assert "commentsDisabled" not in _by_title(fake_socket, "loss")
+
+
+@pytest.mark.parametrize("show_all", [False, True])
+def test_show_all_still_shows_an_existing_comment(fake_socket, store, show_all):
+    noted = dict(_text_pane("w1", "notes"), comment="best run")
+    state = {"a": _env(noted), "b": _env(dict(_text_pane("w1", "notes"), comment=""))}
+    compare_envs(state, ["a", "b"], fake_socket, store, show_all=show_all)
+
+    assert _by_title(fake_socket, "[a] notes")["comment"] == "best run"
+    assert _by_title(fake_socket, "[a] notes")["commentsDisabled"] is not show_all
+    assert _by_title(fake_socket, "[b] notes")["commentsDisabled"] is True
+
+
 def test_comparing_text_does_not_change_the_source_envs(fake_socket, store):
     state = {
         "a": _env(_text_pane("w1", "x", i=1)),

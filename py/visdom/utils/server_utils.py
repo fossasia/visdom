@@ -1500,6 +1500,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     new_wid += "_"  # another pane can have this id already
                 win_copy = copy_json_data(win)
                 win_copy["id"] = new_wid
+                # No env has a pane with this id, so a comment could not be saved.
+                # ``show_all`` still shows the comment a pane already has.
+                win_copy["commentsDisabled"] = not (show_all and win.get("comment"))
                 if is_shared_text:
                     # Panes of one title share the position of the first one, and
                     # a number of their own that separates equal positions.
