@@ -20,8 +20,9 @@ import jsonpatch
 import logging
 import math
 import os
-import re
 import posixpath
+import re
+import threading
 import uuid
 from collections import OrderedDict
 
@@ -79,6 +80,7 @@ from visdom.utils.server_utils import (
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
+from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
     Experiment,
@@ -136,6 +138,17 @@ class ExistsHandler(BaseHandler):
         self.wrap_func(self, args)
 
 
+def _heatmap_labels_overlap(existing, incoming):
+    """Check batch labels in linear time, retaining legacy unhashable labels."""
+    if len(incoming) > 1:
+        try:
+            # Index only the new batch, not the growing stored axis.
+            return not set(incoming).isdisjoint(existing)
+        except TypeError:
+            pass
+    return any(label in existing for label in incoming)
+
+
 class UpdateHandler(BaseHandler):
     #: Trace types whose append is a plain push onto the end of each axis.
     #: ``heatmap`` is not one of them: its own branch rewrites ``z`` and the
@@ -149,6 +162,10 @@ class UpdateHandler(BaseHandler):
 
     #: Per-point properties as (parent key, property, value Plotly defaults to).
     POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
+
+    #: Line properties an update can restyle. The client leaves them out unless
+    #: the caller chose them, so a missing one never resets an existing trace.
+    LINE_STYLE_PROPS = ("color", "dash")
 
     @staticmethod
     def point_prop(trace, parent, prop):
@@ -192,6 +209,20 @@ class UpdateHandler(BaseHandler):
             if "text" not in current.split("+"):
                 return current + "+text"
         return current
+
+    @staticmethod
+    def changed_line_style(trace, new_trace):
+        """The line color and dash of ``new_trace`` that differ from ``trace``."""
+        new, current = new_trace.get("line"), trace.get("line")
+        if not isinstance(new, dict):
+            return {}
+        if not isinstance(current, dict):
+            current = {}
+        return {
+            prop: new[prop]
+            for prop in UpdateHandler.LINE_STYLE_PROPS
+            if isinstance(new.get(prop), str) and new[prop] != current.get(prop)
+        }
 
     @staticmethod
     def point_props_are_appendable(target, new_trace, args):
@@ -414,6 +445,9 @@ class UpdateHandler(BaseHandler):
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
             if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
+                return False
+            if UpdateHandler.changed_line_style(target, new_trace):
+                # A restyle is a change of its own, so let the diff describe it.
                 return False
             for key in ("error_x", "error_y", "error_z"):
                 incoming = new_trace.get(key)
@@ -778,9 +812,7 @@ class UpdateHandler(BaseHandler):
                 updateNames = False
                 if plot[checkdir] is not None and new_data[checkdir] is not None:
                     updateNames = True
-                    if plot[checkdir] is not None and any(
-                        label in plot[checkdir] for label in new_data[checkdir]
-                    ):
+                    if _heatmap_labels_overlap(plot[checkdir], new_data[checkdir]):
                         logging.error(
                             "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
                         )
@@ -856,6 +888,12 @@ class UpdateHandler(BaseHandler):
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )
+            line_style = UpdateHandler.changed_line_style(pdata[idx], new_trace)
+            if line_style:
+                line = pdata[idx].get("line")
+                if not isinstance(line, dict):
+                    line = pdata[idx]["line"] = {}
+                line.update(line_style)
             previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
@@ -1370,14 +1408,17 @@ class ForkEnvHandler(BaseHandler):
         # env it was forked from held. The copy also carries the source env's
         # experiment metadata, whose env_id still names the env it was forked
         # from; retarget it so the fork does not answer to its parent's id.
-        source = await ensure_env_loaded(handler, prev_eid)
-        if source is None:
-            # the source was deleted while it was being read off the worker,
-            # so answer as though it had never been there -- indexing it here
-            # would raise, and forking whatever replaced it is not what was
-            # asked for.
-            raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        forked_env = retarget_experiment(snapshot_env(source), eid)
+        #
+        # Wait for a pending metadata save, so a change that is rolled back
+        # is not copied into the fork.
+        async with metadata_write_lock(handler, prev_eid):
+            source = await ensure_env_loaded(handler, prev_eid)
+            if source is None:
+                # the source was deleted while it was being read
+                raise tornado.web.HTTPError(
+                    400, reason="env to be forked doesn't exist"
+                )
+            forked_env = retarget_experiment(snapshot_env(source), eid)
         # Read only tags, and capture them before another write can replace
         # the live metadata while the fork's own snapshot is being saved.
         metadata = forked_env.get("experiment")
@@ -1430,6 +1471,10 @@ class EnvHandler(BaseHandler):
         # Check both fields before acting on either: a sid loads an environment
         # and an eid creates one, so a bad eid must not slip in after a good sid.
         sid = msg_args.get("sid")
+        if msg_args.keys() == {"sid"} and sid is None:
+            # The dashboard can ask for its environment before its socket has
+            # registered. It asks again once it has a sid, so do nothing here.
+            return
         if "sid" in msg_args and not isinstance(sid, str):
             raise tornado.web.HTTPError(400, reason="sid must be a string")
         if "eid" in msg_args:
@@ -1919,17 +1964,6 @@ def _alert_state_of(env):
     A copy of each rule, because the rules are folded in place: the list on the
     record is the same list the next write serialises, so holding a reference
     would hold the state after the change rather than the state before it.
-
-    Only the rules are copied, not the record. The rest of it is what the
-    request carried and what a retry carries again, while a rule's streak and
-    ``fire_count`` are derived state a retry cannot rebuild -- a firing that
-    has been spent is spent until the streak breaks.
-
-    An environment with no record yet answers with no rules rather than with
-    "nothing to go back to". Its first write creating the record is somebody
-    else's problem, but a rule *inside* that record is this one's: left there
-    by a write that failed, it would be read back by the next GET and folded
-    by the next metric, while nothing on disk has ever heard of it.
     """
     blob = env.get(METADATA_KEY)
     if not isinstance(blob, dict):
@@ -1940,27 +1974,7 @@ def _alert_state_of(env):
     return [dict(rule) if isinstance(rule, dict) else rule for rule in alerts]
 
 
-def _metric_count_of(env):
-    """How many observations ``env``'s record holds.
-
-    Metrics are only ever appended, so this count is all it takes to take a
-    request's observations back out again.
-    """
-    blob = env.get(METADATA_KEY)
-    if not isinstance(blob, dict):
-        return 0
-    metrics = blob.get("metrics")
-    return len(metrics) if isinstance(metrics, list) else 0
-
-
-def _drop_metrics_after(blob, count):
-    """Cut ``blob``'s metric history back to its first ``count`` observations."""
-    metrics = blob.get("metrics")
-    if isinstance(metrics, list) and len(metrics) > count:
-        blob["metrics"] = metrics[:count]
-
-
-def _restore_alert_state(env, before, after, metric_count):
+def _restore_alert_state(env, before, after):
     """Put ``before`` back on ``env``'s record, after a write of it failed.
 
     The fold runs on the loop and the write of what it produced runs off it, so
@@ -1973,10 +1987,6 @@ def _restore_alert_state(env, before, after, metric_count):
     request set is taken back out the same way, so a write answered with a 500
     never leaves its rule live for the next GET to read or the next write to
     persist.
-
-    The observations the request appended are taken out with them. Left in,
-    they would reach disk with the next save next to rules that never counted
-    them, and a retry would log them a second time.
 
     Every metadata write of one environment holds that environment's
     :func:`metadata_write_lock` from before ``before`` is read until the save
@@ -1994,7 +2004,40 @@ def _restore_alert_state(env, before, after, metric_count):
     if not isinstance(live, list) or live != after:
         return
     blob["alerts"] = before
-    _drop_metrics_after(blob, metric_count)
+
+
+def _metadata_snapshot(env):
+    """``env``'s metadata blob, and a copy of the metric series it holds.
+
+    The series has to be copied, not referenced: an experiment read from the
+    blob wraps the very list the blob holds, so the observations a request
+    appends go into that list in place, and the blob it came from is changed
+    by the request even though the request replaces the blob itself.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return blob, None
+    metrics = blob.get("metrics")
+    return blob, (list(metrics) if isinstance(metrics, list) else None)
+
+
+def _restore_metadata(env, written, snapshot):
+    """Put back the metadata blob a failed save left behind, observations and all.
+
+    ``written`` is the blob the request installed on ``env``. It is restored
+    only while it is still the one installed, so a record replaced from outside
+    this path is left as it is, as :func:`_restore_alert_state` leaves it.
+    """
+    blob, metrics = snapshot
+    if env.get(METADATA_KEY) is not written:
+        return
+    if not isinstance(blob, dict):
+        if METADATA_KEY in env:
+            del env[METADATA_KEY]
+        return
+    if metrics is not None and isinstance(blob.get("metrics"), list):
+        blob["metrics"][:] = metrics
+    env[METADATA_KEY] = blob
 
 
 async def _write_experiment_metadata(handler, eid, mutate):
@@ -2020,9 +2063,9 @@ async def _write_experiment_metadata(handler, eid, mutate):
     rejects leaves behind neither a new environment nor a write.
 
     A write that is attempted and *fails* is the other case: see
-    :func:`_restore_alert_state` for what is put back. The whole of it, from
-    the read to the saved file, runs under :func:`metadata_write_lock`, so
-    writes to one environment commit or roll back one at a time.
+    :func:`_restore_metadata` for what is put back. The whole of it, from the
+    read to the saved file, runs under :func:`metadata_write_lock`, so writes
+    to one environment commit or roll back one at a time.
     """
     async with metadata_write_lock(handler, eid):
         is_new_env = eid not in handler.state
@@ -2033,7 +2076,7 @@ async def _write_experiment_metadata(handler, eid, mutate):
 
         # read before the change, so a failed write has something to put back
         alerts_before = _alert_state_of(env)
-        metrics_before = _metric_count_of(env)
+        metadata_before = _metadata_snapshot(env)
 
         # the env is handed over directly rather than through ``state.get``: it
         # has just been materialised, and a store that went looking for it
@@ -2051,14 +2094,82 @@ async def _write_experiment_metadata(handler, eid, mutate):
         # and read again after it, so the rollback can tell a record replaced
         # from outside this path from the one this request left behind
         alerts_after = _alert_state_of(env)
+        metadata_after = env.get(METADATA_KEY)
 
-        if eid not in handler.state:
+        filed_here = eid not in handler.state
+        if filed_here:
             handler.state[eid] = env
+
+        # Until this save succeeds, other saves of this env copy the metadata
+        # without the change. ``commit`` then adds it to those copies, which the
+        # single storage worker writes after this one.
+        settling = threading.Lock()
+        committed = False
+        rewound = []
+        # Whether anything else changed this env while the save was in flight.
+        edited = False
+
+        def rewind(copied, source=None):
+            nonlocal edited
+            # Only a copy of this env: one a fork or a reload filed under the
+            # same id meanwhile has rules of its own, not these.
+            if source is not None and source is not env:
+                return
+            edited = edited or eid in handler.dirty_envs
+            with settling:
+                if committed:
+                    return
+                rewound.append((copied, copied.get(METADATA_KEY)))
+                blob, metrics = metadata_before
+                if not isinstance(blob, dict):
+                    copied.pop(METADATA_KEY, None)
+                    return
+                restored = copy_json_data(blob)
+                if metrics is not None:
+                    restored["metrics"] = copy_json_data(metrics)
+                # the rules are folded in place, so the blob's own list already
+                # holds this request's change
+                restored["alerts"] = copy_json_data(alerts_before)
+                copied[METADATA_KEY] = restored
+
+        def commit():
+            nonlocal committed
+            with settling:
+                committed = True
+                for copied, changed in rewound:
+                    copied[METADATA_KEY] = changed
+
+        def drop_unused_env():
+            """Remove an env only this failed request filed, and any file of it."""
+            if (
+                not filed_here
+                or handler.state.get(eid) is not env
+                or env.get("jsons")
+                or env.get("reload")
+                or edited
+                # One mark is this save's own: a write that fails marks its env dirty.
+                or handler.dirty_envs.get(eid, 0) > 1
+            ):
+                return
+            handler.state.pop(eid, None)
+            if rewound:
+                # Queued behind the overlapping save, so it removes the empty file that wrote.
+                delete_env_off_loop(handler, eid, keep_undo=True)
+
+        provisional = getattr(handler, "provisional_metadata", None)
+        saving = save_env_off_loop(handler, eid, on_saved=commit)
+        if provisional is not None:
+            provisional[eid] = rewind
         try:
-            await save_env_off_loop(handler, eid)
+            await saving
         except Exception:
-            _restore_alert_state(env, alerts_before, alerts_after, metrics_before)
+            _restore_alert_state(env, alerts_before, alerts_after)
+            _restore_metadata(env, metadata_after, metadata_before)
+            drop_unused_env()
             raise
+        finally:
+            if provisional is not None and provisional.get(eid) is rewind:
+                del provisional[eid]
         return experiment, is_new_env, handler.state.get(eid) is env
 
 
@@ -2176,6 +2287,9 @@ class ExperimentLogHandler(BaseHandler):
 
         eid = extract_eid(args)
 
+        # Alert rules these observations fire, sent once the save is queued.
+        fired = []
+
         if action == "metrics":
             metrics = ExperimentLogHandler._require_mapping(args, "metrics")
             if not metrics:
@@ -2219,9 +2333,18 @@ class ExperimentLogHandler(BaseHandler):
                     so that a refused request leaves the environment exactly
                     as every other refused write leaves it: unfiled, unqueued,
                     and answered from the one place that chooses a status.
+
+                    The alert rules watching these metrics are folded in by
+                    the same call, which is what keeps their state in the
+                    write this request was already making. ``fired`` collects
+                    what went off; nothing is dispatched from in here, because
+                    a notification sent from inside the mutation would have
+                    announced a record that a later rejection never stored.
                     """
                     try:
-                        return store.log_metrics(eid, metrics, args.get("step"))
+                        return store.log_metrics(
+                            eid, metrics, args.get("step"), fired=fired
+                        )
                     except (
                         ExperimentFinishedError,
                         TypeError,
@@ -2271,7 +2394,37 @@ class ExperimentLogHandler(BaseHandler):
         if live_updates is not None:
             live_updates.mark(eid)
 
+        ExperimentLogHandler._dispatch_alerts(handler, eid, fired)
+
         handler.write_json(experiment.to_dict())
+
+    @staticmethod
+    def _dispatch_alerts(handler, eid, fired):
+        """Deliver the notifications for the rules that just fired.
+
+        Dispatched here rather than from inside the mutation so that a toast
+        is only ever sent for a record the server has committed to writing: a
+        request that is refused after a rule matched sends nothing, and the
+        rule's streak goes unwritten with the rest of the refused record.
+
+        ``notify`` already reaches both WebSocket and polling clients, and
+        scoping the broadcast to ``eid`` means the people watching this run
+        hear about it rather than everyone with a browser open. A socket that
+        has gone away between the append and here must not take the request
+        down with it -- the observation is already recorded, and the caller
+        asked for a metric to be logged, not for an audience.
+        """
+        for event in fired:
+            message = alert_rules.describe(event, env_id=eid)
+            try:
+                notify(handler, message, type="warning", eid=eid)
+            except Exception:
+                logger.warning(
+                    "could not deliver the alert %r for env %r",
+                    message,
+                    eid,
+                    exc_info=True,
+                )
 
     @check_auth
     @check_readonly_message(
@@ -2575,38 +2728,42 @@ class ExperimentSuggestHandler(BaseHandler):
         self.wrap_func(self, _decode_json_body(self.request.body))
 
 
+def _experiment_from_env(eid, env):
+    """Return an experiment from one materialized in-memory environment."""
+    blob = env.get("experiment")
+    if not isinstance(blob, Mapping):
+        return None
+    experiment = Experiment.from_dict(blob)
+    experiment.env_id = eid
+    return experiment
+
+
+async def _read_one_experiment(handler, eid):
+    """Read one experiment without materializing unrelated environments.
+
+    An env the server is already holding answers from memory, on the loop,
+    for nothing. Only the fall-through goes to disk, and it goes there on
+    the storage worker: reading it here would park the loop behind a file
+    read for the whole of every other request the server has in flight.
+
+    Shared by the two endpoints that read one environment's metadata without
+    writing it -- its tags and its alert rules -- because both want exactly
+    this: the live env when there is one, and the worker otherwise.
+    """
+    env = handler.state.get(eid)
+    if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
+        experiment = _experiment_from_env(eid, env)
+        if experiment is not None:
+            return experiment
+    return await run_on_storage_executor(
+        handler, _read_stored_experiment, handler.storage, eid
+    )
+
+
 class TagsHandler(BaseHandler):
     """Read and update environment tags backed by experiment metadata."""
 
     VALID_ACTIONS = ("get", "set")
-
-    @staticmethod
-    def _experiment_from_env(eid, env):
-        """Return an experiment from one materialized in-memory environment."""
-        blob = env.get("experiment")
-        if not isinstance(blob, Mapping):
-            return None
-        experiment = Experiment.from_dict(blob)
-        experiment.env_id = eid
-        return experiment
-
-    @staticmethod
-    async def _read_experiment(handler, eid):
-        """Read one experiment without materializing unrelated environments.
-
-        An env the server is already holding answers from memory, on the loop,
-        for nothing. Only the fall-through goes to disk, and it goes there on
-        the storage worker: reading it here would park the loop behind a file
-        read for the whole of every other request the server has in flight.
-        """
-        env = handler.state.get(eid)
-        if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
-            experiment = TagsHandler._experiment_from_env(eid, env)
-            if experiment is not None:
-                return experiment
-        return await run_on_storage_executor(
-            handler, _read_stored_experiment, handler.storage, eid
-        )
 
     @staticmethod
     async def _experiment_map(handler):
@@ -2623,7 +2780,7 @@ class TagsHandler(BaseHandler):
         for eid, env in handler.state.items():
             if isinstance(env, LazyEnvData) and not env.is_loaded:
                 continue
-            experiment = TagsHandler._experiment_from_env(eid, env)
+            experiment = _experiment_from_env(eid, env)
             if experiment is not None:
                 experiments[eid] = experiment
         return experiments
@@ -2631,7 +2788,7 @@ class TagsHandler(BaseHandler):
     @staticmethod
     async def _write_tags(handler, eid=None):
         if eid is not None:
-            experiment = await TagsHandler._read_experiment(handler, eid)
+            experiment = await _read_one_experiment(handler, eid)
             tags = tags_to_mapping(experiment.tags) if experiment else {}
             handler.write_json(tags)
             return
@@ -2697,6 +2854,244 @@ class TagsHandler(BaseHandler):
         if still_current:
             broadcast_tags(handler, eid, tags)
         handler.write_json(tags)
+
+    @check_auth
+    async def get(self):
+        eid = self.get_query_argument("eid", default=None)
+        await self.wrap_func(self, {"action": "get", "eid": eid})
+
+    @check_auth
+    async def post(self):
+        await self.wrap_func(self, _decode_json_body(self.request.body))
+
+
+class AlertsHandler(BaseHandler):
+    """Read, set and clear the metric alert rules attached to an environment.
+
+    The JSON body carries an ``action``:
+
+    * ``"get"`` (the default) -- this environment's rules, as a list. An
+      unnamed environment is ``main``, as it is everywhere else; there is no
+      read of every environment's rules, because a rule is something you set
+      on the run you are watching rather than something you browse.
+    * ``"set"`` -- define one rule, given as the ``alert`` object. A rule from
+      ``"get"`` can be sent back as it is. A repeat of the same metric and
+      condition replaces that rule rather than adding a second one.
+    * ``"clear"`` -- drop the rules watching ``metric``, or only the one whose
+      ``condition`` is named.
+
+    Rules live on the experiment record, so they are written through the same
+    single writer as every other change to an environment and are persisted,
+    forked and restored with it. Reading them is allowed on a readonly server
+    -- it is a read -- while defining and dropping them are not.
+
+    A rule is evaluated where the metrics it watches arrive, in
+    :class:`ExperimentLogHandler`; nothing here fires one.
+    """
+
+    VALID_ACTIONS = ("get", "set", "clear")
+
+    # The actions that only read. Named apart from ``VALID_ACTIONS`` because
+    # ``prepare`` has to tell a read from a write before the handler runs.
+    READ_ACTIONS = ("get",)
+
+    def body_writes(self):
+        """Whether this POST changes anything, which is its ``action`` and nothing else.
+
+        The endpoint is in ``WRITE_ENDPOINTS`` because two of its three actions
+        write, which is what denies a viewer and a workspace that is out of
+        storage the rules they must not change. Read off the path alone that
+        also denies them ``action: get`` -- the read this very handler answers
+        over GET, for the same caller, from the same state. A viewer reading the
+        rules on a run they are watching is the whole point of their role.
+
+        The body is decoded the same way :meth:`post` decodes it, and a body
+        that cannot be decoded is treated as a write: ``post`` is about to
+        refuse it with a 400, and a request nobody can read is not one to
+        exempt from the role check on the strength of a guess. An action that
+        is not one of :data:`READ_ACTIONS` -- including an unknown one -- is a
+        write for the same reason.
+
+        ``clear`` stays a write, so a viewer cannot drop a rule; whether a full
+        workspace may still run it is :meth:`body_fills`.
+        """
+        action = self._body_action()
+        return action is None or action not in AlertsHandler.READ_ACTIONS
+
+    def body_fills(self):
+        """Whether this write can add data: ``clear`` only removes rules.
+
+        A full workspace still lets its writers clear a rule, as it lets them
+        ``close`` a window or ``delete_env``: refusing a removal is refusing
+        the cleanup the refusal asks for. ``set`` stays refused there.
+        """
+        return self._body_action() != "clear"
+
+    def _body_action(self):
+        """The body's ``action``, or ``None`` for a body that cannot be decoded."""
+        try:
+            args = _decode_json_body(self.request.body)
+        except tornado.web.HTTPError:
+            return None
+        return args.get("action", "get")
+
+    @staticmethod
+    def _as_list(alerts):
+        return [alert.to_dict() for alert in alerts]
+
+    @staticmethod
+    def _refuse(handler, status, error):
+        """Answer ``status`` with the explanation in the body, not the reason.
+
+        Every refusal here names what the caller sent -- the condition it
+        could not read, the metric it asked to clear, the environment holding
+        a finished run -- and all three are free-form unicode. Tornado puts
+        ``HTTPError(reason=...)`` on the HTTP status line, which is latin-1
+        and cannot carry a newline, so a condition written with a degree sign
+        in it would turn a clean 400 into an encoding failure. The body has
+        no such limit, and ``reject_readonly`` already answers in this shape.
+        """
+        handler.set_status(status)
+        handler.write_json({"success": False, "error": str(error)})
+
+    @staticmethod
+    async def _write_alerts(handler, eid):
+        """Answer with ``eid``'s rules, reading no environment it need not.
+
+        A write still waiting on its save may yet be rolled back, so the read
+        waits its turn behind it and answers only with rules that committed.
+        With nothing in flight the lock is free and costs nothing.
+        """
+        async with metadata_write_lock(handler, eid):
+            experiment = await _read_one_experiment(handler, eid)
+        alerts = [] if experiment is None else experiment.get_alerts()
+        handler.write_json(AlertsHandler._as_list(alerts))
+
+    @staticmethod
+    def _build(args):
+        """The rule the request describes, as ``(alert, error)``."""
+        spec = args.get("alert")
+        if not isinstance(spec, Mapping):
+            return None, "'alert' must be an object describing the rule"
+        try:
+            return (
+                alert_rules.build_alert(
+                    key=spec.get("metric"),
+                    condition=spec.get("condition"),
+                    threshold=spec.get("threshold"),
+                    for_steps=spec.get("for_steps"),
+                    patience=spec.get("patience"),
+                    goal=spec.get("goal"),
+                    action=spec.get("action"),
+                    message=spec.get("message"),
+                ),
+                None,
+            )
+        except (TypeError, ValueError) as error:
+            return None, str(error)
+
+    @staticmethod
+    def _target(args):
+        """What a clear names, as ``((metric, condition), error)``.
+
+        The condition may be absent, which names every rule on the metric.
+
+        The metric is passed through exactly as sent, because that is what
+        :class:`Alert` does with its own ``key`` and ``clear_alerts`` matches
+        the two with ``==``: a rule that can be set is a rule that has to be
+        clearable by the name it was set under. Trimming here while the rule
+        keeps its name verbatim is what turns a padded metric name into a
+        rule nobody can remove. A name that is only whitespace is still
+        refused -- it names no series either way. The two halves are kept
+        honest by ``test_set_and_clear_agree_on_a_metric_with_whitespace_
+        around_it`` rather than by this comment.
+        """
+        metric = args.get("metric")
+        if not isinstance(metric, str) or not metric.strip():
+            return None, "'metric' is required to clear an alert"
+        condition = args.get("condition")
+        if condition is None:
+            return (metric, None), None
+        try:
+            return (metric, alert_rules.condition_name(condition)), None
+        except ValueError as error:
+            return None, str(error)
+
+    @staticmethod
+    async def wrap_func(handler, args):
+        action = args.get("action", "get")
+        if action not in AlertsHandler.VALID_ACTIONS:
+            AlertsHandler._refuse(handler, 400, "unknown action {0!r}".format(action))
+            return
+
+        # ``extract_eid`` would raise on a non-string and answer 500.
+        if args.get("eid") is not None and not isinstance(args.get("eid"), str):
+            AlertsHandler._refuse(
+                handler, 400, "'eid' must be a string naming an environment"
+            )
+            return
+        eid = extract_eid(args)
+
+        if action == "get":
+            await AlertsHandler._write_alerts(handler, eid)
+            return
+
+        if handler.readonly:
+            reject_readonly(
+                handler,
+                "Alert rules are disabled while the server is in readonly mode",
+            )
+            return
+
+        if action == "set":
+            alert, error = AlertsHandler._build(args)
+            if error is not None:
+                AlertsHandler._refuse(handler, 400, error)
+                return
+
+            def mutate(store):
+                return store.set_alert(eid, alert)
+
+        else:
+            target, error = AlertsHandler._target(args)
+            if error is not None:
+                AlertsHandler._refuse(handler, 400, error)
+                return
+            metric, condition = target
+
+            def mutate(store):
+                # ``None`` means nothing changed, so no save is queued.
+                before = len(store.get_alerts(eid))
+                experiment = store.clear_alerts(eid, metric, condition)
+                if len(experiment.get_alerts()) == before:
+                    return None
+                return experiment
+
+        try:
+            experiment, is_new_env, _ = await _write_experiment_metadata(
+                handler, eid, mutate
+            )
+        except ExperimentFinishedError as error:
+            AlertsHandler._refuse(handler, 409, error)
+            return
+        except KeyError:
+            AlertsHandler._refuse(
+                handler, 404, "no experiment is logged for this environment"
+            )
+            return
+        except (TypeError, ValueError) as error:
+            AlertsHandler._refuse(handler, 400, error)
+            return
+
+        if experiment is None:
+            # The clear matched nothing, so answer with the list as it stands.
+            await AlertsHandler._write_alerts(handler, eid)
+            return
+
+        handler.mark_dirty(eid)
+        if is_new_env:
+            broadcast_envs(handler)
+        handler.write_json(AlertsHandler._as_list(experiment.get_alerts()))
 
     @check_auth
     async def get(self):
