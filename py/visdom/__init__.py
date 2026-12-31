@@ -4516,6 +4516,9 @@ class Visdom(object):
         cannot match another metric's mapped label. List/tuple legends are
         positional at creation. Updates use metric names and warn if the supplied
         labels differ from the current metric names.
+
+        `opts.linecolor` and `opts.dash` hold one row per metric, in the same order
+        as `metrics`. When a subset is updated, pass only the rows of that subset.
         """
         _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
@@ -4602,12 +4605,27 @@ class Visdom(object):
 
         if update is not None:
             result = None
+            # Validate the whole palette before sending the first update.
+            # A single style still applies to every metric.
+            styles = {}
+            if update != "remove":
+                for key, check in (
+                    ("linecolor", _lineColorCheck),
+                    ("dash", _dashCheck),
+                ):
+                    style = opts.get(key)
+                    if isndarray(style) and style.ndim and len(style) > 1:
+                        check(style, len(series))
+                        styles[key] = style
+
             # A keyed legend keeps custom trace names stable across updates.
-            for name, values in zip(legend, series):
+            for i, (name, values) in enumerate(zip(legend, series)):
                 metric_opts = None
                 if update != "remove":
                     metric_opts = dict(opts)
                     metric_opts["legend"] = [name]
+                    for key, style in styles.items():
+                        metric_opts[key] = style[i : i + 1]
                     if update == "append":
                         # Used only if this append ends up creating the window.
                         metric_opts["_create_defaults"] = create_defaults
@@ -7202,7 +7220,9 @@ class Visdom(object):
         This function draws violin plots of the specified data. It takes
         input `N` or `NxM` tensor `X` that specifies the `N` data values
         of which to construct the `M` violin plots.
-        Masked entries in a NumPy masked array are excluded from each violin.
+        PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached
+        and moved to CPU automatically), and masked entries in a NumPy
+        masked array are excluded from each violin.
 
         The following plot-specific `opts` are currently supported:
 
@@ -7265,14 +7285,10 @@ class Visdom(object):
             "opts.points must be one of 'all', 'outliers', "
             "'suspectedoutliers', or False"
         )
-        if jitter is not None:
-            assert (
-                isnum(jitter) and 0 <= jitter <= 1
-            ), "opts.jitter must be a float between 0 and 1"
-        if bandwidth is not None:
-            assert (
-                isnum(bandwidth) and bandwidth > 0
-            ), "opts.bandwidth must be a positive number"
+        if jitter is not None and not (_is_finite_real(jitter) and 0 <= jitter <= 1):
+            raise AssertionError("opts.jitter must be a float between 0 and 1")
+        if bandwidth is not None and not (_is_finite_real(bandwidth) and bandwidth > 0):
+            raise AssertionError("opts.bandwidth must be a positive number")
 
         data = []
         for k in range(X.shape[1]):
