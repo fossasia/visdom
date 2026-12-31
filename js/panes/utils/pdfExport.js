@@ -165,6 +165,17 @@ function buildPdfParts(jpegBytes, info, captureDpi) {
   return parts;
 }
 
+// Copies what is on screen, so that an export shows the plot as it was when the
+// user asked for it, even if it is updated or closed before the file is ready.
+export function copyPlot(graphDiv, scale) {
+  return {
+    data: structuredClone(graphDiv.data),
+    layout: structuredClone(graphDiv.layout),
+    // WebGL plots are images inside the export, this sets their resolution
+    config: { ...graphDiv._context, plotGlPixelRatio: scale },
+  };
+}
+
 export function downloadPdfBlob(blob, filename) {
   const url = window.URL.createObjectURL(blob);
   const link = document.createElement('a');

@@ -11,7 +11,13 @@ const fs = require('fs');
 const { test, expect } = require('@playwright/test');
 const { readPdf } = require('../support/pdf');
 
-const LINE = { type: 'scatter', x: [1, 2, 3], y: [1, 3, 2] };
+const LINE = {
+  type: 'scatter',
+  x: [1, 2, 3],
+  y: [1, 3, 2],
+  line: { color: 'rgb(255, 0, 0)' },
+};
+const RED = '1 0 0';
 
 async function openPlot(page, data, layout) {
   const env = `pdf_export_${Math.floor(Math.random() * 1e6)}`;
@@ -52,11 +58,17 @@ for (const [name, tag] of [
       await openPlot(page, [LINE], { title: { text: 'λ = 0.5 <b>bold</b>' } });
       const pdf = readPdf(await exportPdf(page));
 
+      // the 700 x 450 px of the other export formats, in points
+      expect([pdf.width, pdf.height]).toEqual([525, 337.5]);
       expect(pdf.images).toBe(0);
       expect(pdf.fonts).toBeGreaterThan(0);
       expect(pdf.embeddedFonts).toBe(pdf.fonts);
-      expect(pdf.texts).toContain('λ = 0.5');
-      expect(pdf.texts).toContain('bold');
+      expect(pdf.texts.join('')).toContain('λ = 0.5 bold');
+
+      const [line] = pdf.strokes.filter(({ color }) => color === RED);
+      const [[x1, y1], [x2, y2], [x3, y3]] = line.points;
+      expect(x2 - x1).toBeCloseTo(x3 - x2, 1);
+      expect((y3 - y1) / (y2 - y1)).toBeCloseTo(0.5, 1);
     });
 
     test('keeps the exponents of a log axis and negative ticks', async ({
@@ -81,7 +93,7 @@ test('draws labels the PDF font cannot show as images', async ({ page }) => {
   });
   const pdf = readPdf(await exportPdf(page));
 
-  expect(pdf.images).toBeGreaterThan(0);
+  expect(pdf.images).toBe(1);
   expect(pdf.texts).toContain('epoch');
 });
 
@@ -127,26 +139,45 @@ test('keeps the look of underlined text and repeated spaces', async ({
 
   expect(pdf.texts).toContain('loss    accuracy');
   expect(pdf.texts).not.toContain('epoch');
-  expect(pdf.images).toBeGreaterThan(0);
+  expect(pdf.images).toBe(1);
 });
 
-test('exports a gradient with transparency as an image', async ({ page }) => {
-  const fillgradient = {
-    type: 'vertical',
-    colorscale: [
-      [0, 'rgba(0, 0, 255, 0)'],
-      [1, 'rgba(0, 0, 255, 1)'],
-    ],
-  };
-  await openPlot(page, [{ ...LINE, fill: 'tozeroy', fillgradient }], {});
-  const pdf = (await exportPdf(page)).toString('latin1');
+for (const [name, alpha, vector] of [
+  ['an even gradient as vectors', 0.5, true],
+  ['a gradient that fades out as an image', 0, false],
+]) {
+  test(`exports ${name}`, async ({ page }) => {
+    const fillgradient = {
+      type: 'vertical',
+      colorscale: [
+        [0, `rgba(0, 0, 255, ${alpha})`],
+        [1, 'rgba(0, 255, 0, 0.5)'],
+      ],
+    };
+    await openPlot(page, [{ ...LINE, fill: 'tozeroy', fillgradient }], {});
+    const pdf = await exportPdf(page);
 
-  expect(pdf).toContain('/DCTDecode');
+    expect(pdf.includes('/DCTDecode')).toBe(!vector);
+    expect(pdf.includes('/FontFile2')).toBe(vector);
+  });
+}
+
+test('keeps the size of a LaTeX title', async ({ page }) => {
+  await openPlot(page, [LINE], { title: { text: '$\\alpha + \\beta$' } });
+  const math = page.locator('.g-gtitle g[class$="-math-group"] svg').first();
+  await expect(math).toBeAttached();
+  const pxPerUnit = await math.evaluate(
+    (svg) => svg.getBoundingClientRect().width / svg.viewBox.baseVal.width
+  );
+  const { symbolScales } = readPdf(await exportPdf(page));
+
+  expect(symbolScales).toHaveLength(3);
+  symbolScales.forEach((scale) => {
+    expect(scale / (pxPerUnit * 0.75)).toBeCloseTo(1, 1);
+  });
 });
 
-test('finishes the export when the pane is closed meanwhile', async ({
-  page,
-}) => {
+test('exports the plot as it was when PDF was clicked', async ({ page }) => {
   let loadPdfCode;
   const held = new Promise((resolve) => {
     loadPdfCode = resolve;
@@ -155,13 +186,21 @@ test('finishes the export when the pane is closed meanwhile', async ({
     await held;
     await route.continue();
   });
-  await openPlot(page, [LINE], { title: { text: 'closing' } });
+  await openPlot(page, [LINE], { title: { text: 'before' } });
+  const eid = new URL(page.url()).pathname.split('/').pop();
   const downloaded = page.waitForEvent('download');
   await clickPdf(page);
+
+  const layout = { title: { text: 'after' } };
+  await page.request.post('/events', {
+    data: { data: [LINE], layout, win: 'plot', eid, opts: {} },
+  });
+  await expect(page.locator('.gtitle')).toHaveText('after');
   await page.locator('button[title="close"]').first().click();
   await expect(page.locator('.js-plotly-plot')).toHaveCount(0);
   loadPdfCode();
   const pdf = readPdf(fs.readFileSync(await (await downloaded).path()));
 
-  expect(pdf.texts).toContain('closing');
+  expect(pdf.texts).toContain('before');
+  expect(pdf.texts).not.toContain('after');
 });

@@ -41,6 +41,29 @@ function readGlyphMap(cmap) {
   return glyphs;
 }
 
+// Follows the transforms in a page and notes where something is drawn: the
+// points of every stroked path with its colour, and the scale of every symbol.
+function readDrawings(content) {
+  const strokes = [];
+  const symbolScales = [];
+  const stack = [];
+  let state = { scale: 1, color: null };
+  let points = [];
+  for (const line of content.split(/\r?\n/)) {
+    const values = line.split(' ');
+    const operator = values.pop();
+    if (operator === 'q') stack.push({ ...state });
+    else if (operator === 'Q') state = stack.pop();
+    else if (operator === 'cm') state.scale *= Number(values[0]);
+    else if (operator === 'RG') state.color = values.map(Number).join(' ');
+    else if (operator === 'm') points = [values.map(Number)];
+    else if (operator === 'l') points.push(values.map(Number));
+    else if (operator === 'S') strokes.push({ color: state.color, points });
+    else if (operator === 'Do') symbolScales.push(state.scale);
+  }
+  return { strokes, symbolScales };
+}
+
 /** Reads just enough of a jsPDF file to check what an export contains. */
 function readPdf(buffer) {
   const objects = readObjects(buffer.toString('latin1'));
@@ -78,9 +101,20 @@ function readPdf(buffer) {
     }
   }
 
+  const images = all.filter(({ dict }) => dict.includes('/Subtype /Image'));
+  const [, , width, height] = /\/MediaBox \[([^\]]+)\]/
+    .exec(page.dict)[1]
+    .split(' ')
+    .map(Number);
   return {
+    width,
+    height,
+    ...readDrawings(objects[contentId].text),
     texts,
-    images: all.filter(({ dict }) => dict.includes('/Subtype /Image')).length,
+    // the transparency of an image is stored as a second image, its mask
+    images:
+      images.length -
+      images.filter(({ dict }) => dict.includes('/SMask')).length,
     fonts: Object.keys(fontIds).length,
     embeddedFonts: all.filter(({ dict }) => dict.includes('/FontFile2')).length,
   };

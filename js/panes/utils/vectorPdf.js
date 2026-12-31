@@ -18,7 +18,7 @@ import { svg2pdf } from 'svg2pdf.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const PX_TO_PT = 72 / 96;
-const RASTER_DPI = 300;
+const TEXT_IMAGE_DPI = 600;
 const PDF_FONT = 'VisdomPdf';
 const FONT_FACES = [
   { data: openSans, weight: 'normal', style: 'normal', pdf: 'normal' },
@@ -69,19 +69,8 @@ function addPdfFonts(doc) {
   return doc.getFont().metadata.cmap.unicode.codeMap;
 }
 
-function plotToSvg(graphDiv) {
-  const layout = graphDiv._fullLayout;
-  const hasWebGl = ['gl3d', 'gl2d', 'regl'].some((kind) => layout._has(kind));
-  // WebGL scenes are images inside the SVG, 192 DPI unless asked otherwise.
-  const source = hasWebGl
-    ? {
-        // unlike a graph div, a plain object is not copied by Plotly
-        data: structuredClone(graphDiv.data),
-        layout: structuredClone(graphDiv.layout),
-        config: { plotGlPixelRatio: RASTER_DPI / 96 },
-      }
-    : graphDiv;
-  return Plotly.toImage(source, { format: 'svg' }).then((url) => {
+function plotToSvg(plot) {
+  return Plotly.toImage(plot, { format: 'svg' }).then((url) => {
     const markup = decodeURIComponent(url.slice(url.indexOf(',') + 1));
     const svg = new DOMParser().parseFromString(
       markup,
@@ -126,11 +115,18 @@ function separateClipPaths(root) {
 // svg2pdf paints a gradient with a single opacity, so one that fades out would
 // cover the data behind it. The caller falls back to an image.
 function rejectFadingGradients(root) {
-  root.querySelectorAll('stop').forEach((stop) => {
-    if (Number(getComputedStyle(stop).stopOpacity) < 1) {
-      throw new Error('Gradients with transparency need an image export');
-    }
-  });
+  root
+    .querySelectorAll('linearGradient, radialGradient')
+    .forEach((gradient) => {
+      const opacities = new Set(
+        [...gradient.querySelectorAll('stop')].map((stop) =>
+          Number(getComputedStyle(stop).stopOpacity)
+        )
+      );
+      if (opacities.size > 1 || opacities.has(0)) {
+        throw new Error('Gradients that fade out need an image export');
+      }
+    });
 }
 
 function isHidden(text) {
@@ -182,7 +178,7 @@ async function textToImage(text) {
     width: box.width + 2 * pad,
     height: box.height + 2 * pad,
   };
-  const scale = (2 * RASTER_DPI) / 96;
+  const scale = TEXT_IMAGE_DPI / 96;
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('width', area.width * scale);
   svg.setAttribute('height', area.height * scale);
@@ -226,13 +222,11 @@ function splitTextRuns(text, nodes) {
   group.setAttribute('opacity', getComputedStyle(text).opacity);
   let offset = 0;
   nodes.forEach((node) => {
-    const lead = node.data.length - node.data.trimStart().length;
-    const run = node.data.trim();
-    if (run) {
-      const start = text.getStartPositionOfChar(offset + lead);
+    if (node.data.trim()) {
+      const start = text.getStartPositionOfChar(offset);
       const style = getComputedStyle(node.parentNode);
       const el = document.createElementNS(SVG_NS, 'text');
-      el.textContent = run;
+      el.textContent = node.data;
       el.setAttribute('xml:space', 'preserve');
       el.setAttribute('text-anchor', 'start');
       el.setAttribute('x', start.x);
@@ -280,8 +274,9 @@ async function prepareText(root, glyphs) {
   embedded.forEach(([text, nodes]) => splitTextRuns(text, nodes));
 }
 
-export async function plotToPdfBlob(graphDiv) {
-  const [svg] = await Promise.all([plotToSvg(graphDiv), loadFonts()]);
+// `plot` is a copy made by copyPlot().
+export async function plotToPdfBlob(plot) {
+  const [svg] = await Promise.all([plotToSvg(plot), loadFonts()]);
   const width = svg.width.baseVal.value;
   const height = svg.height.baseVal.value;
   const size = [width * PX_TO_PT, height * PX_TO_PT];
