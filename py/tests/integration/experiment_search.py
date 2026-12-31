@@ -294,6 +294,22 @@ class TestSearchEndpoint(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(len(body["experiments"]), 3)
         self.assertEqual(body["limit"], ExperimentSearchHandler.MAX_LIMIT)
 
+    def test_null_offset_starts_at_the_first_result(self):
+        """A null offset is an unset one: the first page, not a 500."""
+        body = self.search_ok({"offset": None})
+        self.assertEqual(
+            [e["env_id"] for e in body["experiments"]], ["run-c", "run-b", "run-a"]
+        )
+        self.assertEqual(body["offset"], 0)
+        self.assertEqual(body["total"], 3)
+
+    def test_null_offset_and_null_limit_together(self):
+        """Both unset is the first page at the cap."""
+        body = self.search_ok({"offset": None, "limit": None})
+        self.assertEqual(len(body["experiments"]), 3)
+        self.assertEqual(body["offset"], 0)
+        self.assertEqual(body["limit"], ExperimentSearchHandler.MAX_LIMIT)
+
     def test_limit_above_the_cap_is_coerced_down(self):
         """An over-large page is answered at the cap, not refused."""
         body = self.search_ok({"limit": ExperimentSearchHandler.MAX_LIMIT * 10})
