@@ -46,6 +46,11 @@ def _refuse(viz):
     return send
 
 
+def _removed_traces(logger):
+    calls = [call.kwargs for call in logger.viz.line.call_args_list]
+    return [kw["name"] for kw in calls if kw.get("update") == "remove"]
+
+
 class TestInit(unittest.TestCase):
     def test_tracked_loggers_created_in_the_same_second_get_distinct_envs(self):
         viz = Mock(env="main")
@@ -504,10 +509,14 @@ class TestRefusedSends(unittest.TestCase):
         logger.on_epoch_end(0, logs={"loss": 0.9, "val_loss": 1.0})
         accept = logger.viz.line.side_effect
         logger.viz.line.side_effect = _refuse(logger.viz)
+        logger.viz.line.reset_mock()
         logger.on_epoch_end(0, logs={"loss": 0.7})
+        self.assertIn("val", _removed_traces(logger))
         self.assertIn(("loss", "val"), logger._pending_removals)
         logger.viz.line.side_effect = accept
+        logger.viz.line.reset_mock()
         logger.on_epoch_end(1, logs={"loss": 0.6})
+        self.assertIn("val", _removed_traces(logger))
         self.assertEqual(logger._pending_removals, set())
 
 

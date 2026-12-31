@@ -297,6 +297,14 @@ class TestRefusedSends(unittest.TestCase):
         self.assertNotIn("win", self.viz.properties.call_args.kwargs)
         self.assertIsNotNone(self.logger._hparam_win)
 
+    def test_an_empty_window_id_is_not_kept(self):
+        self.viz.line.side_effect = lambda *a, **kw: ""
+        self.viz.properties.side_effect = lambda *a, **kw: ""
+        self.logger.log_metrics({"loss": 0.9}, step=0)
+        self.logger.log_hyperparams({"lr": 0.1})
+        self.assertEqual(self.logger._wins, {})
+        self.assertFalse(self.logger._hparam_win)
+
 
 class TestFinalize(unittest.TestCase):
     def setUp(self):

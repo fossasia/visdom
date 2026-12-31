@@ -133,7 +133,7 @@ class VisdomLightningLogger(Logger):
             env=self.env,
             opts={"title": key, "xlabel": "step", "ylabel": key},
         )
-        if _send_accepted(self.viz, win):
+        if win and _send_accepted(self.viz, win):
             self._wins[key] = win
 
     @rank_zero_only
@@ -189,7 +189,7 @@ class VisdomLightningLogger(Logger):
                 win = self.viz.properties(
                     content, env=self.env, opts={"title": "hyperparameters"}
                 )
-                if _send_accepted(self.viz, win):
+                if win and _send_accepted(self.viz, win):
                     self._hparam_win = win
         except Exception as e:
             warnings.warn(
