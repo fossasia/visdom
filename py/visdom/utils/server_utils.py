@@ -48,6 +48,7 @@ from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
     get_new_window_id,
+    log_axis_range,
     NanSafeEncoder,
 )
 
@@ -1059,7 +1060,67 @@ def _scene_of(content):
     return None
 
 
-def _merged_scene_entry(current, key, val):
+def _generated_opts(opts, name):
+    """``opts``, or nothing if ``layoutopts`` replaced the layout's ``name``."""
+    opts = opts or {}
+    layoutopts = opts.get("layoutopts")
+    plotly = layoutopts.get("plotly") if isinstance(layoutopts, dict) else None
+    return {} if isinstance(plotly, dict) and name in plotly else opts
+
+
+def _convert_range(old_type, merged, val):
+    """Keep ``merged``'s range in view when ``val`` changes only the axis type."""
+    new_type = merged.get("type")
+    if "type" not in val or "range" in val or new_type == old_type:
+        return
+    linear = (None, "-", "linear")
+    if old_type in linear and new_type in linear:
+        return
+    limits = merged.pop("range", None)
+    merged.pop("nticks", None)
+    if not isinstance(limits, (list, tuple)) or len(limits) != 2:
+        return
+    converted = None
+    if new_type == "log" and old_type in linear:
+        converted = log_axis_range(limits)
+    elif new_type == "linear" and old_type == "log":
+        try:
+            converted = [10.0**limit for limit in limits]
+        except (TypeError, OverflowError):
+            pass
+    if converted is not None:
+        merged["range"] = converted
+
+
+def _fit_log_limits(axis, merged, val, opts, null_is_rejected=False):
+    """Fit the tick limits in ``opts`` to ``merged``, if that is a log axis.
+
+    ``val`` is the update of the axis. Without a ``type`` the client cannot tell
+    that the axis is log, so it sends the limits as they are. With one, it
+    leaves out a range it had to refuse. ``null_is_rejected`` tells a NaN or Inf
+    limit, which arrives as null, from one that was not given.
+    """
+    names = [axis[0] + end for end in ("tickmin", "tickmax")]
+    if merged.get("type") != "log" or any(name not in opts for name in names):
+        return
+    limits = [opts[name] for name in names]
+    if None in limits and not null_is_rejected:
+        return
+    if "type" not in val and val.get("range") == limits:
+        exponents = log_axis_range(limits)
+        if exponents is not None:
+            merged["range"] = exponents
+            step = val.get("dtick")
+            if "nticks" in val and isinstance(step, (int, float)) and step:
+                merged["nticks"] = (exponents[1] - exponents[0]) / step
+            return
+    elif "range" in val:
+        return
+    merged.pop("range", None)
+    merged.pop("nticks", None)
+
+
+def _merged_scene_entry(current, key, val, opts):
     """The value ``key`` takes when ``val`` is merged into the scene ``current``."""
     old = current.get(key)
     if key in _SCENE_AXES and isinstance(old, dict) and isinstance(val, dict):
@@ -1067,11 +1128,13 @@ def _merged_scene_entry(current, key, val):
         # ``nticks`` is worked out from the step, so it goes when the step does.
         if "dtick" in val and "nticks" not in val:
             merged.pop("nticks", None)
+        _convert_range(old.get("type"), merged, val)
+        _fit_log_limits(key, merged, val, _generated_opts(opts, "scene"))
         return merged
     return val
 
 
-def _merge_scene(content, scene):
+def _merge_scene(content, scene, opts=None):
     """Merge a ``scene`` update into a 3D window one key at a time.
 
     ``update_window_opts`` cannot know whether its window is 3D, so it sends
@@ -1084,19 +1147,19 @@ def _merge_scene(content, scene):
     current = _scene_of(content)
     if current is not None and isinstance(scene, dict):
         for key, val in scene.items():
-            current[key] = _merged_scene_entry(current, key, val)
+            current[key] = _merged_scene_entry(current, key, val, opts)
         content["layout"]["scene"] = current
 
 
-def scene_update_is_noop(content, scene):
-    """Whether ``_merge_scene(content, scene)`` would leave ``content`` as it is."""
+def scene_update_is_noop(content, scene, opts=None):
+    """Whether ``_merge_scene(content, scene, opts)`` would leave ``content`` as it is."""
     current = _scene_of(content)
     if current is None or not isinstance(scene, dict):
         return True
     if "scene" not in content["layout"]:
         return False
     return all(
-        key in current and current[key] == _merged_scene_entry(current, key, val)
+        key in current and current[key] == _merged_scene_entry(current, key, val, opts)
         for key, val in scene.items()
     )
 
@@ -1122,6 +1185,38 @@ def _merge_layout_options(layout, updates):
                 layout[name] = nested_layout
         else:
             layout[name] = value
+
+
+def _axis_types(layout, name):
+    """The type of each axis in ``layout``'s entry ``name``, before an update."""
+    entry = layout.get(name)
+    axes = (entry or {}) if name == "scene" else {name: entry}
+    return {
+        axis: value.get("type")
+        for axis, value in axes.items()
+        if isinstance(value, dict)
+    }
+
+
+def _fit_merged_axes(layout, name, val, args, old_types):
+    """Fit the axes an options-only update has just merged into ``layout``."""
+    opts = _generated_opts(args.get("opts"), name)
+    if name == "scene":
+        layout, updates = layout.get("scene") or {}, val
+    else:
+        updates = {name: val}
+    for axis, update in updates.items():
+        merged = layout.get(axis)
+        if (
+            axis.rstrip("0123456789") not in _SCENE_AXES
+            or not isinstance(merged, dict)
+            or not isinstance(update, dict)
+        ):
+            continue
+        _convert_range(old_types.get(axis), merged, update)
+        if axis in _SCENE_AXES:
+            # update_window_opts drops None, so a null here was NaN or Inf.
+            _fit_log_limits(axis, merged, update, opts, null_is_rejected=True)
 
 
 def update_window(p, args):
@@ -1151,9 +1246,12 @@ def update_window(p, args):
                     not isinstance(layout_val, dict) or _scene_of(content) is None
                 ):
                     continue
-                _merge_layout_options(content["layout"], {layout_name: layout_val})
+                layout = content["layout"]
+                old_types = _axis_types(layout, layout_name)
+                _merge_layout_options(layout, {layout_name: layout_val})
+                _fit_merged_axes(layout, layout_name, layout_val, args, old_types)
             elif layout_name == "scene":
-                _merge_scene(content, layout_val)
+                _merge_scene(content, layout_val, args.get("opts"))
             else:
                 content["layout"][layout_name] = layout_val
     opts = args.get("opts", {})
