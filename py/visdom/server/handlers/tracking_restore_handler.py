@@ -388,8 +388,19 @@ class RestoreRunHandler(BaseHandler):
             delay=delay,
         )
 
-        await save_env_off_loop(self, eid)
-        broadcast_envs(self)
+        warning = run_event_consistency_warning(metadata, event_count)
+        # If every write failed, saving an unchanged or missing environment
+        # can mask the replay errors (for example when the disk is full).
+        if summary["replayed"] and eid in self.state:
+            try:
+                await save_env_off_loop(self, eid)
+            except OSError:
+                # Retain the error status and tell the caller which calls
+                # already ran so it can avoid repeating successful appends.
+                self.set_status(500)
+                unsaved = "The replayed plots are in memory but could not be saved."
+                warning = f"{warning} {unsaved}" if warning else unsaved
+            broadcast_envs(self)
 
         summary.update(
             {
@@ -397,7 +408,7 @@ class RestoreRunHandler(BaseHandler):
                 "name": metadata.get("name"),
                 "status": metadata.get("status"),
                 "eid": eid,
-                "warning": run_event_consistency_warning(metadata, event_count),
+                "warning": warning,
             }
         )
         self.write_json(summary)

@@ -121,6 +121,27 @@ class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
         points = json.loads(page.body)["points"]
         assert [(p["x"], p["y"]) for p in points] == list(zip(xs, ys))
 
+    def test_failed_archive_creation_returns_summary_without_saving(self):
+        create = window_args(
+            win="loss", opts={"max_points": 2, "archive_history": True}
+        )
+        path = self.write_run("rolling", [{"endpoint": "events", "msg": create}])
+        for eid in ("new", "main"):
+            with self.subTest(eid=eid), patch(
+                "visdom.server.scalar_history._append", side_effect=OSError("disk full")
+            ), patch.object(
+                tracking_restore_handler,
+                "save_env_off_loop",
+                side_effect=OSError("disk full"),
+            ) as save:
+                response = self.post_json("/restore_run", {"path": path, "eid": eid})
+                assert response.code == 200
+                result = json.loads(response.body)
+                assert result["failed"] == 1 and result["replayed"] == 0
+                assert "loss" in result["errors"][0]
+                save.assert_not_called()
+        assert "new" not in self._app.state
+
     def test_restore_reports_a_failed_archive_write_and_continues(self):
         create = window_args(
             win="loss", opts={"max_points": 2, "archive_history": True}
@@ -141,6 +162,21 @@ class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
         assert result["replayed"] == 1 and result["failed"] == 1
         assert "loss" in result["errors"][0]
         assert set(self.panes("restored")) == {"ok"}
+
+        with patch(
+            "visdom.server.scalar_history._append", side_effect=OSError("disk full")
+        ), patch.object(
+            tracking_restore_handler,
+            "save_env_off_loop",
+            side_effect=OSError("disk full"),
+        ):
+            response = self.post_json("/restore_run", {"path": path, "eid": "unsaved"})
+        assert response.code == 500
+        result = json.loads(response.body)
+        assert result["replayed"] == 1 and result["failed"] == 1
+        assert "loss" in result["errors"][0]
+        assert "could not be saved" in result["warning"]
+        assert set(self.panes("unsaved")) == {"ok"}
 
     def test_a_create_and_an_append_replay_into_a_fresh_env(self):
         calls = [

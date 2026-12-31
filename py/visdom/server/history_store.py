@@ -175,8 +175,8 @@ class ScalarHistoryStore:
     def append(self, eid, win_id, trace_name, xs, ys):
         """Append scalar ``(x, y)`` pairs for *trace_name* and return the count written.
 
-        Writes are not atomic. If an I/O error interrupts a batch, complete
-        records may remain readable. Retrying the whole batch can duplicate them.
+        Roll back a failed write before releasing the lock so a retry does
+        not repeat the prefix of a batch. This does not cover process crashes.
         """
         if len(xs) != len(ys):
             raise ValueError("xs and ys must have the same length")
@@ -197,19 +197,33 @@ class ScalarHistoryStore:
         with self._lock:
             path = self._window_path(eid, win_id)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            # Keep damaged bytes intact. A missing newline must never join
-            # the next batch to a torn write or to a valid final record.
-            with open(path, "a+b") as handle:
-                index = self._index(path)
-                index.check(handle)
-                handle.seek(0, os.SEEK_END)
-                if handle.tell():
-                    handle.seek(-1, os.SEEK_END)
-                    if handle.read(1) != b"\n":
-                        handle.write(b"\n")
-                start = handle.tell()
-                handle.write((os.linesep.join(lines) + os.linesep).encode("utf-8"))
-                index.appended(handle, start, lines)
+            before = None
+            try:
+                with open(path, "a+b", buffering=0) as handle:
+                    index = self._index(path)
+                    index.check(handle)
+                    # Don't join the next batch to a torn or unterminated line.
+                    original_size = handle.seek(0, os.SEEK_END)
+                    separator = b""
+                    if original_size:
+                        handle.seek(-1, os.SEEK_END)
+                        if handle.read(1) != b"\n":
+                            separator = b"\n"
+                    batch = separator + (os.linesep.join(lines) + os.linesep).encode(
+                        "utf-8"
+                    )
+                    before = index.stamp
+                    if handle.write(batch) != len(batch):
+                        raise OSError("Incomplete scalar history write")
+                    index.appended(handle, original_size + len(separator), lines)
+            except OSError:
+                # Close can report a delayed write failure. Roll back only
+                # our file, never a replacement at the same path.
+                if before is not None:
+                    with open(self._window_path(eid, win_id), "r+b") as rollback:
+                        if _stamp(rollback)[:2] == before[:2]:
+                            rollback.truncate(original_size)
+                raise
         return len(lines)
 
     def read(self, eid, win_id, trace_name=None, offset=0, limit=None):
