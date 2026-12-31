@@ -118,19 +118,29 @@ async function interceptStorageRefusal(
         body.message_type === 'query' &&
         (queued.length > 0 || onServerMessage)
       ) {
-        const res = await route.fetch();
-        const data = await res.json();
+        let res;
+        let data;
+        try {
+          res = await route.fetch();
+          data = await res.json();
+        } catch {
+          return;
+        }
         const incoming = data.messages || [];
         if (onServerMessage) {
           incoming.forEach((raw) => onServerMessage(raw));
         }
         const extra = queued.splice(0, queued.length);
         data.messages = incoming.concat(extra);
-        await route.fulfill({
-          response: res,
-          contentType: 'application/json',
-          body: JSON.stringify(data),
-        });
+        try {
+          await route.fulfill({
+            response: res,
+            contentType: 'application/json',
+            body: JSON.stringify(data),
+          });
+        } catch {
+          return;
+        }
         return;
       }
       await route.continue();
@@ -1848,7 +1858,27 @@ test.describe('Storage refusal UI rollback', () => {
       .toBeGreaterThan(baseA.width + 40);
 
     // Resize pane B while pane A's refusal is still held.
-    const hB = await paneB.locator('.react-resizable-handle').boundingBox();
+    // Wait for React Grid Layout to finish repositioning pane B after pane A
+    // expanded, otherwise mouse.down() can miss the moving resize handle.
+    let prevB = await paneB.boundingBox();
+    await expect
+      .poll(
+        async () => {
+          const nextB = await paneB.boundingBox();
+          const settled =
+            nextB &&
+            prevB &&
+            Math.abs(nextB.x - prevB.x) < 1 &&
+            Math.abs(nextB.y - prevB.y) < 1;
+          prevB = nextB;
+          return Boolean(settled);
+        },
+        { intervals: [250, 250, 250, 500] }
+      )
+      .toBe(true);
+    const handleB = paneB.locator('.react-resizable-handle');
+    await handleB.scrollIntoViewIfNeeded();
+    const hB = await handleB.boundingBox();
     await page.mouse.move(hB.x + hB.width / 2, hB.y + hB.height / 2);
     await page.mouse.down();
     await page.mouse.move(hB.x + hB.width / 2 + 120, hB.y + 40, { steps: 5 });
