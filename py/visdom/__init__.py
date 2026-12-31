@@ -890,11 +890,8 @@ def _assert_opts(opts):
 
     if opts.get("fps"):
         assert isnum(opts.get("fps")), "fps should be a number"
-        # A valid explicit duration overrides fps (see gif()), so only
-        # validate fps when it is the effective frame timing.
-        if opts.get("duration") is None:
-            assert math.isfinite(float(opts.get("fps"))), "fps should be finite"
-            assert opts.get("fps") > 0, "fps must be greater than 0"
+        assert math.isfinite(float(opts.get("fps"))), "fps should be finite"
+        assert opts.get("fps") > 0, "fps must be greater than 0"
 
     if "title" in opts and opts.get("title") is not None:
         assert isstr(opts.get("title")), "title should be a string"
@@ -4296,6 +4293,21 @@ class Visdom(object):
         """
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
+        # A valid explicit duration overrides fps for GIF encoding, so fps
+        # is not the effective frame timing here. Keep this exception inside
+        # gif(): duration is GIF-specific, and _assert_opts must still reject
+        # invalid fps for video().
+        if opts.get("duration") is not None:
+            try:
+                duration_ms = float(opts["duration"])
+            except (TypeError, ValueError):
+                duration_ms = None
+            if (
+                duration_ms is not None
+                and math.isfinite(duration_ms)
+                and duration_ms > 0
+            ):
+                opts.pop("fps", None)
         _assert_opts(opts)
         assert (
             tensor is not None or giffile is not None
