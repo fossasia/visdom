@@ -384,7 +384,7 @@ class AsyncVisdom:
         self,
         tensor: Tensor,
         nrow: int = ...,
-        padding: Union[SupportsIndex, Tensor] = ...,
+        padding: SupportsIndex = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,

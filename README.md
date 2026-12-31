@@ -977,7 +977,7 @@ This function draws a list of `images`. It takes an input `B x C x H x W` tensor
 The following arguments and `opts` are supported:
 
 - `nrow`: Number of images in a row
-- `padding`: Padding around the image, equal padding around all 4 sides
+- `padding`: Padding around each image in the grid, equal on all 4 sides (non-negative integer index, default = `2`; invalid values raise `ValueError`, including for single images)
 - `opts.jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
 - `opts.compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `opts.caption`: Caption for the image
