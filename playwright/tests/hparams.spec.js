@@ -186,12 +186,20 @@ test.describe('HParams Pane', () => {
       '10000000000000000'
     );
     await ordinaryHandles.first().focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(ordinaryHandles.first()).toHaveAttribute(
+      'aria-valuenow',
+      '10000000000000002'
+    );
+    await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(1);
+    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
     await page.keyboard.press('End');
     await expect(ordinaryHandles.first()).toHaveAttribute(
       'aria-valuenow',
       '10000000000000008'
     );
-    await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + wideEnvs[3])).toHaveCount(0);
     await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
   });
 

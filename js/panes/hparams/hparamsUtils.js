@@ -413,6 +413,19 @@ function distinctValues(records, accessor) {
   return { values: Array.from(seen.values()), missing };
 }
 
+function integerRangeStep(min, max) {
+  const span = max - min;
+  let step = Number.isSafeInteger(min) && Number.isSafeInteger(max) ? 1 : 2;
+  while (
+    Number.isFinite(step) &&
+    step < span &&
+    (min + step === min || max - step === max)
+  ) {
+    step *= 2;
+  }
+  return Number.isFinite(step) ? Math.min(step, span) : 1;
+}
+
 export function buildFilterSpecs(records, columns) {
   const specs = [];
   (columns || []).forEach((col) => {
@@ -425,7 +438,19 @@ export function buildFilterSpecs(records, columns) {
       const extent = numericExtent(records, col.accessor);
       const integral = values.every((value) => Number.isInteger(value));
       const span = extent.max - extent.min;
-      const normalized = !integral || !Number.isFinite(span);
+      const finiteSpan = Number.isFinite(span);
+      const rawStep =
+        integral && finiteSpan ? integerRangeStep(extent.min, extent.max) : 1;
+      const canStepExact =
+        integral &&
+        finiteSpan &&
+        rawStep <= span &&
+        Number.isSafeInteger(Math.round(span / rawStep)) &&
+        extent.min + rawStep !== extent.min &&
+        extent.max - rawStep !== extent.max &&
+        extent.min + Math.round((span - rawStep) / rawStep) * rawStep !==
+          extent.max;
+      const normalized = !canStepExact;
       specs.push({
         id: col.id,
         label: col.label,
@@ -434,7 +459,7 @@ export function buildFilterSpecs(records, columns) {
         kind: 'range',
         min: extent.min,
         max: extent.max,
-        step: 1,
+        step: normalized ? 1 : rawStep,
         normalized,
         missing,
       });
