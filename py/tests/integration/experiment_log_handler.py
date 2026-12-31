@@ -174,8 +174,8 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         self._app.subs[socket.sid] = socket
         save = web_handlers.save_env_off_loop
 
-        async def save_then_replace(handler, eid):
-            await save(handler, eid)
+        async def save_then_replace(handler, eid, **kwargs):
+            await save(handler, eid, **kwargs)
             handler.state[eid] = {"jsons": {}, "reload": {}}
 
         with mock.patch.object(web_handlers, "save_env_off_loop", save_then_replace):

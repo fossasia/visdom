@@ -120,6 +120,75 @@ def _trace_names(win):
     return [trace.get("name") for trace in win["content"]["data"]]
 
 
+def test_named_trace_validation_scales_with_input_not_merged_output(
+    fake_socket, store, monkeypatch
+):
+    from visdom.utils import server_utils
+
+    env_count, trace_count = 50, 5
+    names = tuple(f"metric-{i}" for i in range(trace_count))
+    state = {
+        f"env-{i}": _env(_plot_pane("w", "loss", names=names)) for i in range(env_count)
+    }
+    before = copy.deepcopy(state)
+    original = server_utils._is_named_trace
+    checks = 0
+
+    def counted(trace):
+        nonlocal checks
+        checks += 1
+        return original(trace)
+
+    monkeypatch.setattr(server_utils, "_is_named_trace", counted)
+    compare_envs(state, list(state), fake_socket, store)
+    result = _by_title(fake_socket, "loss")
+    assert _trace_names(result) == [f"{eid}_{name}" for eid in state for name in names]
+    assert state == before
+    assert checks <= 2 * env_count * trace_count
+
+
+@pytest.mark.parametrize("missing_at", [0, 4])
+def test_invalid_base_validation_is_not_repeated(
+    fake_socket, store, monkeypatch, missing_at
+):
+    from visdom.utils import server_utils
+
+    names = [f"metric-{i}" for i in range(5)]
+    names[missing_at] = None
+    state = {"base": _env(_plot_pane("w", "loss", names=names))}
+    state.update({f"run-{i}": _env(_plot_pane("w", "loss")) for i in range(50)})
+    original = server_utils._is_named_trace
+    checks = 0
+
+    def counted(trace):
+        nonlocal checks
+        checks += 1
+        return original(trace)
+
+    monkeypatch.setattr(server_utils, "_is_named_trace", counted)
+    compare_envs(state, list(state), fake_socket, store)
+    assert _by_title(fake_socket, "loss") is None
+    assert checks <= len(names)
+
+
+def test_validation_cache_is_per_plot_and_per_comparison(fake_socket, store):
+    state = {
+        "a": _env(
+            _plot_pane("good", "loss"), _plot_pane("bad", "accuracy", names=(None,))
+        ),
+        "b": _env(_plot_pane("good", "loss"), _plot_pane("bad", "accuracy")),
+    }
+    compare_envs(state, list(state), fake_socket, store)
+    assert _by_title(fake_socket, "loss") is not None
+    assert _by_title(fake_socket, "accuracy") is None
+    fake_socket.messages.clear()
+    state["a"]["jsons"]["good"]["content"]["data"][0].pop("name")
+    state["a"]["jsons"]["bad"]["content"]["data"][0]["name"] = "accuracy"
+    compare_envs(state, list(state), fake_socket, store)
+    assert _by_title(fake_socket, "loss") is None
+    assert _trace_names(_by_title(fake_socket, "accuracy")) == ["a_accuracy", "b_loss"]
+
+
 # -- Envs that cannot be compared --------------------------------------------
 
 
@@ -138,6 +207,45 @@ def test_unknown_envs_are_dropped_and_the_rest_compared(fake_socket, store):
     }
     compare_envs(state, ["a", "ghost", "b"], fake_socket, store)
     assert _by_title(fake_socket, "loss") is not None
+
+
+def test_repeated_environment_ids_contribute_each_trace_once(fake_socket, store):
+    first, second = _png_src(10), _png_src(20)
+    state = {
+        "a": _env(
+            _plot_pane("w1", "loss"),
+            _image_pane("i1", "sample", caption="first", src=first),
+        ),
+        "b": _env(
+            _plot_pane("w2", "loss"),
+            _image_pane("i2", "sample", caption="second", src=second),
+        ),
+    }
+    eids = ["a", "b", "a"]
+    original_eids = eids.copy()
+
+    compare_envs(state, eids, fake_socket, store)
+
+    assert _trace_names(_by_title(fake_socket, "loss")) == ["a_loss", "b_loss"]
+    images = _by_title(fake_socket, "sample")
+    assert images["type"] == "image_compare"
+    assert images["content"] == [
+        {"src": first, "caption": "a_first"},
+        {"src": second, "caption": "b_second"},
+    ]
+    assert eids == original_eids
+    assert fake_socket.eid == original_eids
+
+
+def test_repeating_only_one_environment_does_not_create_a_comparison(
+    fake_socket, store
+):
+    state = {"a": _env(_plot_pane("w1", "loss"), _image_pane("i1", "sample"))}
+
+    compare_envs(state, ["a", "a"], fake_socket, store)
+
+    assert _by_title(fake_socket, "loss") is None
+    assert _by_title(fake_socket, "sample") is None
 
 
 def test_an_env_only_on_disk_is_loaded_and_cached(fake_socket, store):
