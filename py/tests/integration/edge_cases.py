@@ -1883,5 +1883,201 @@ class TestMalformedEnvFile(VisdomHTTPTestCase):
         )
 
 
+class TestArchivedHistoryNumericWinCompat(VisdomHTTPTestCase):
+    """Numeric and legacy win IDs stay consistent with scalar archive history."""
+
+    def test_archived_plot_numeric_win_routes_and_legacy_migration(self):
+        eid = "archive_num_win"
+        # Create archived plot with float win 77.0 -> canonical "77"
+        resp_create = self.post_json(
+            "/events",
+            {
+                "eid": eid,
+                "win": 77.0,
+                "opts": {"archive_history": True, "max_points": 2},
+                "layout": {},
+                "data": [{"type": "scatter", "x": [1, 2], "y": [10, 20], "name": "s"}],
+            },
+        )
+        self.assertEqual(resp_create.code, 200)
+        self.assertEqual(resp_create.body.decode(), "77")
+        self.assertEqual(list(self.panes(eid).keys()), ["77"])
+        orig_history_id = self.panes(eid)["77"]["history_id"]
+
+        # Append via int 77 (without archive_history opt) and float 77.0 (with opt)
+        resp_upd_int = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": 77,
+                "append": True,
+                "data": [{"type": "scatter", "x": [3], "y": [30], "name": "s"}],
+            },
+        )
+        self.assertEqual(resp_upd_int.code, 200)
+        resp_upd_float = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": 77.0,
+                "append": True,
+                "opts": {"archive_history": True},
+                "data": [{"type": "scatter", "x": [4], "y": [40], "name": "s"}],
+            },
+        )
+        self.assertEqual(resp_upd_float.code, 200)
+        self.assertEqual(list(self.panes(eid).keys()), ["77"])
+        self.assertEqual(self.panes(eid)["77"]["history_id"], orig_history_id)
+
+        # Non-append update with float win 77.0 enforces append-only (not false error)
+        resp_non_append = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": 77.0,
+                "append": False,
+                "opts": {"archive_history": True},
+                "data": [{"type": "scatter", "x": [5], "y": [50], "name": "s"}],
+            },
+        )
+        self.assertEqual(resp_non_append.code, 400)
+        self.assertIn("append-only", resp_non_append.reason)
+
+        # History read accepts numeric win 77 and 77.0 and returns all 4 points
+        for win in (77, 77.0):
+            resp_hist = self.post_json(
+                "/win_data",
+                {"eid": eid, "win": win, "history": {"offset": 0, "limit": 10}},
+            )
+            self.assertEqual(resp_hist.code, 200, f"win={win!r}")
+            page = json.loads(resp_hist.body.decode())
+            self.assertEqual(
+                page["points"],
+                [
+                    {"trace": "s", "x": 1, "y": 10},
+                    {"trace": "s", "x": 2, "y": 20},
+                    {"trace": "s", "x": 3, "y": 30},
+                    {"trace": "s", "x": 4, "y": 40},
+                ],
+            )
+            self.assertFalse(page["has_more"])
+
+        # Create-on-append with opts_create and float win 42.0 stays canonical "42"
+        for step, yval in ((1, 100), (2, 200)):
+            resp_co = self.post_json(
+                "/update",
+                {
+                    "eid": eid,
+                    "win": 42.0,
+                    "append": True,
+                    "opts_create": {"archive_history": True, "max_points": 2},
+                    "data": [
+                        {"type": "scatter", "x": [step], "y": [yval], "name": "c"}
+                    ],
+                },
+            )
+            self.assertEqual(resp_co.code, 200)
+            self.assertEqual(resp_co.body.decode(), "42")
+        self.assertIn("42", self.panes(eid))
+        self.assertNotIn("42.0", self.panes(eid))
+        hist_42 = json.loads(
+            self.post_json(
+                "/win_data",
+                {"eid": eid, "win": 42.0, "history": {"offset": 0, "limit": 10}},
+            ).body.decode()
+        )
+        self.assertEqual(
+            hist_42["points"],
+            [
+                {"trace": "c", "x": 1, "y": 100},
+                {"trace": "c", "x": 2, "y": 200},
+            ],
+        )
+
+        # POST /events with archive_history=True against legacy key 66.0 migrates cleanly
+        self._app.state[eid]["jsons"][66.0] = {
+            "id": 66.0,
+            "type": "text",
+            "content": "legacy",
+            "i": 9,
+            "comment": "keep-66",
+        }
+        resp_mig = self.post_json(
+            "/events",
+            {
+                "eid": eid,
+                "win": 66.0,
+                "opts": {"archive_history": True, "max_points": 2},
+                "layout": {},
+                "data": [{"type": "scatter", "x": [1], "y": [7], "name": "m"}],
+            },
+        )
+        self.assertEqual(resp_mig.code, 200)
+        self.assertEqual(resp_mig.body.decode(), "66")
+        self.assertIn("66", self.panes(eid))
+        self.assertNotIn(66.0, self.panes(eid))
+        self.assertEqual(self.panes(eid)["66"]["i"], 9)
+        self.assertEqual(self.panes(eid)["66"]["comment"], "keep-66")
+
+        # Save produces unique JSON keys
+        self._app.storage.save_env(eid, self._app.state[eid])
+        with open(
+            os.path.join(self.env_path, f"{eid}.json"), "r", encoding="utf-8"
+        ) as fn:
+            raw_json = fn.read()
+
+        def _check_unique(pairs):
+            keys = [k for k, _ in pairs]
+            self.assertEqual(len(keys), len(set(keys)), f"duplicate keys: {keys}")
+            return dict(pairs)
+
+        json.loads(raw_json, object_pairs_hook=_check_unique)
+
+    def test_close_numeric_win_waits_for_canonical_archive_lock(self):
+        import asyncio
+        import types
+        from visdom.server.handlers.web_handlers import CloseHandler
+
+        eid = "archive_close_lock"
+        resp_create = self.post_json(
+            "/events",
+            {
+                "eid": eid,
+                "win": "77",
+                "opts": {"archive_history": True, "max_points": 2},
+                "layout": {},
+                "data": [{"type": "scatter", "x": [1], "y": [10], "name": "s"}],
+            },
+        )
+        self.assertEqual(resp_create.code, 200)
+
+        async def _run():
+            lock = asyncio.Lock()
+            await lock.acquire()
+            self._app.server_state.history_locks[(eid, "77")] = lock
+            handler = types.SimpleNamespace(
+                state=self._app.state,
+                storage=self._app.storage,
+                subs=self._app.subs,
+                sources=self._app.sources,
+                env_path=self._app.env_path,
+                history_locks=self._app.server_state.history_locks,
+                dirty_envs={},
+                mark_dirty=lambda _e: None,
+            )
+            close_task = asyncio.create_task(
+                CloseHandler.wrap_func(handler, {"eid": eid, "win": 77.0})
+            )
+            await asyncio.sleep(0.05)
+            # Close must still be blocked on the canonical ("77") lock
+            self.assertFalse(close_task.done())
+            self.assertIn("77", self._app.state[eid]["jsons"])
+            lock.release()
+            await close_task
+            self.assertNotIn("77", self._app.state[eid]["jsons"])
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

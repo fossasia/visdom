@@ -138,13 +138,32 @@ def check_readonly_message(message):
     return _decorate
 
 
+def restrict_to_owner(path):
+    """Take away other users' access to ``path``, if it exists.
+
+    A refusal is only logged: the file may belong to another user or be on a
+    read-only disk, and that must not keep the server from starting.
+    """
+    try:
+        if os.stat(path).st_mode & 0o077:
+            os.chmod(path, 0o600)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logging.warning("Other users may be able to read a private file: %s", e)
+
+
 def set_cookie(value=None):
-    """Create cookie secret key for authentication"""
+    """Create cookie secret key for authentication, readable by its owner only"""
     if value is not None:
         cookie_secret = value
     else:
         cookie_secret = input("Please input your cookie secret key here: ")
-    with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "w") as cookie_file:
+    path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+    # The mode below only applies to a new file, so tighten an old one first.
+    restrict_to_owner(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with open(fd, "w") as cookie_file:
         cookie_file.write(cookie_secret)
 
 
@@ -562,7 +581,10 @@ def purge_env(store, eid):
     Both files go in the one visit to the worker, so nothing the loop schedules
     in between can land between them.
     """
+    from visdom.server.scalar_history import delete_history
+
     clear_deleted(store, eid)
+    delete_history(getattr(store, "env_path", None), eid)
     store.delete_env(eid)
 
 
@@ -1456,10 +1478,12 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     user just deleted, back on the loop.
     """
     logging.info("comparing envs")
-    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in eids)
-    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(eids)}
+    # Preserve the requested eids for socket subscriptions, but merge each env once.
+    compare_eids = list(dict.fromkeys(eids))
+    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in compare_eids)
+    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(compare_eids)}
     envs = {}
-    for eid in eids:
+    for eid in compare_eids:
         if eid in state:
             envs[eid] = state.get(eid)
         elif not warmed:
@@ -1472,7 +1496,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         if not env_is_valid(env):
             raise ValueError("environment {!r} is not a valid environment".format(eid))
 
-    valid_eids = [eid for eid in eids if eid in envs]
+    valid_eids = [eid for eid in compare_eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
         socket.eid = eids
@@ -2011,6 +2035,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
 
 def register_window(self, p, eid):
+    publish_window(self, p, eid)
+    self.write_text(p["id"])
+
+
+def publish_window(self, p, eid):
+    """Register and broadcast a pane without finishing the HTTP response."""
     # in case env doesn't exist
     is_new_env = False
     if eid not in self.state:
@@ -2035,7 +2065,6 @@ def register_window(self, p, eid):
     broadcast(self, json.dumps(broadcast_msg, cls=NanSafeEncoder), eid)
     if is_new_env:
         broadcast_envs(self)
-    self.write(p["id"])
 
 
 # ----- Json patch helpers ---------- #

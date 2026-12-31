@@ -80,7 +80,7 @@ from visdom.utils.server_utils import (
     trim_plot_points,
     with_default_colorscale,
 )
-from visdom.server import internal, metrics
+from visdom.server import internal, metrics, scalar_history
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -255,9 +255,17 @@ class PostHandler(BaseHandler):
                 ),
             )
 
-        p = window(req)
+        await self.dispatch(self, req, eid, target_key=target_key)
+
+    @staticmethod
+    async def dispatch(handler, args, eid, *, target_key=None):
+        if await scalar_history.write_if_archived(
+            handler, args, eid, target_key=target_key
+        ):
+            return
+        p = window(args)
         if target_key is not None and target_key != p["id"]:
-            env_jsons = self.state[eid]["jsons"]
+            env_jsons = handler.state[eid]["jsons"]
             if p["id"] not in env_jsons:
                 existing = dict(env_jsons.pop(target_key))
                 if "i" not in existing:
@@ -266,7 +274,7 @@ class PostHandler(BaseHandler):
                         + 1
                     )
                 env_jsons[p["id"]] = existing
-        register_window(self, p, eid)
+        register_window(handler, p, eid)
 
 
 class ExistsHandler(BaseHandler):
@@ -324,6 +332,10 @@ class UpdateHandler(BaseHandler):
     #: Per-point properties as (parent key, property, value Plotly defaults to).
     POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
 
+    #: Line properties an update can restyle. The client leaves them out unless
+    #: the caller chose them, so a missing one never resets an existing trace.
+    LINE_STYLE_PROPS = ("color", "dash")
+
     @staticmethod
     def point_prop(trace, parent, prop):
         """Read a per-point property, or None when the trace does not have it."""
@@ -366,6 +378,20 @@ class UpdateHandler(BaseHandler):
             if "text" not in current.split("+"):
                 return current + "+text"
         return current
+
+    @staticmethod
+    def changed_line_style(trace, new_trace):
+        """The line color and dash of ``new_trace`` that differ from ``trace``."""
+        new, current = new_trace.get("line"), trace.get("line")
+        if not isinstance(new, dict):
+            return {}
+        if not isinstance(current, dict):
+            current = {}
+        return {
+            prop: new[prop]
+            for prop in UpdateHandler.LINE_STYLE_PROPS
+            if isinstance(new.get(prop), str) and new[prop] != current.get(prop)
+        }
 
     @staticmethod
     def point_props_are_appendable(target, new_trace, args):
@@ -588,6 +614,9 @@ class UpdateHandler(BaseHandler):
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
             if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
+                return False
+            if UpdateHandler.changed_line_style(target, new_trace):
+                # A restyle is a change of its own, so let the diff describe it.
                 return False
             for key in ("error_x", "error_y", "error_z"):
                 incoming = new_trace.get(key)
@@ -1023,11 +1052,20 @@ class UpdateHandler(BaseHandler):
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
         for idx, new_trace in zip(idxs, new_data):
-            if all(_is_missing_value(i) for i in new_trace["x"]):
+            # Archived gaps occupy a position in both the file and the live tail.
+            if not p.get("archive_history") and all(
+                _is_missing_value(i) for i in new_trace["x"]
+            ):
                 continue
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )
+            line_style = UpdateHandler.changed_line_style(pdata[idx], new_trace)
+            if line_style:
+                line = pdata[idx].get("line")
+                if not isinstance(line, dict):
+                    line = pdata[idx]["line"] = {}
+                line.update(line_style)
             previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
@@ -1185,7 +1223,17 @@ class UpdateHandler(BaseHandler):
         return total
 
     @staticmethod
-    def wrap_func(handler, args):
+    def existing_window_args(args):
+        create_only = args.get("opts_create")
+        if create_only and isinstance(args.get("opts"), dict):
+            # Defaults for creating the window; it exists, so they must not
+            # rename it. A client also sends them in opts for older servers.
+            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
+            args = dict(args, opts=opts)
+        return args
+
+    @staticmethod
+    def validate_request(args):
         if not isinstance(args, Mapping):
             raise tornado.web.HTTPError(400, reason="request body must be an object")
         if "win" not in args:
@@ -1200,8 +1248,12 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
+        _validate_win(args["win"], allow_empty=True)
+
+    @staticmethod
+    def wrap_func(handler, args):
+        UpdateHandler.validate_request(args)
         win = args["win"]
-        _validate_win(win, allow_empty=True)
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -1228,12 +1280,7 @@ class UpdateHandler(BaseHandler):
             return
 
         p = handler.state[eid]["jsons"][win_key]
-        create_only = args.get("opts_create")
-        if create_only and isinstance(args.get("opts"), dict):
-            # Defaults for creating the window; it exists, so they must not
-            # rename it. A client also sends them in opts for older servers.
-            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
-            args = dict(args, opts=opts)
+        args = UpdateHandler.existing_window_args(args)
         data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
@@ -1308,6 +1355,10 @@ class UpdateHandler(BaseHandler):
                 handler.write(str(exc))
                 return
             raise
+        UpdateHandler.publish_update(handler, args, eid, p, diff_packet)
+
+    @staticmethod
+    def publish_update(handler, args, eid, p, diff_packet):
         # An empty patch means ``update_packet`` refused the update and left the
         # pane on the version the browser already holds. A ``window_update``
         # repeating that version fails the frontend's "exactly one ahead" check
@@ -1340,8 +1391,29 @@ class UpdateHandler(BaseHandler):
             return
         args = _decode_json_body(self.request.body)
         _check_id_float_precision(self.request.body, args)
-        await ensure_env_loaded(self, extract_eid(args))
-        self.wrap_func(self, args)
+        eid = extract_eid(args)
+        await ensure_env_loaded(self, eid)
+        await self.dispatch(self, args, eid)
+
+    @staticmethod
+    async def dispatch(handler, args, eid):
+        UpdateHandler.validate_request(args)
+        env_jsons = handler.state.get(eid, {}).get("jsons", {})
+        win_key = _resolve_win_key(env_jsons, args["win"], allow_empty=True)
+        if win_key not in env_jsons and args.get("append"):
+            legacy_key = _existing_canonical_int_key(env_jsons, win_key)
+            if legacy_key is not None:
+                win_key = legacy_key
+        if win_key in env_jsons:
+            resolved_args = dict(args, win=win_key)
+        elif args.get("append"):
+            resolved_args = dict(args, win=_canonical_win_key(args["win"]))
+        else:
+            resolved_args = args
+        if not await scalar_history.write_if_archived(
+            handler, resolved_args, eid, update_handler=UpdateHandler
+        ):
+            UpdateHandler.wrap_func(handler, args)
 
 
 class CloseHandler(BaseHandler):
@@ -1375,10 +1447,18 @@ class CloseHandler(BaseHandler):
         win = args.get("win")
         if win is not None:
             _validate_win(win, allow_empty=True)
-        if eid not in handler.state:
+        if win is None:
+            env = await scalar_history.settled_env(handler, eid, None)
+        else:
+            pre_env = await ensure_env_loaded(handler, eid)
+            if pre_env is None:
+                return
+            lock_win = _resolve_win_key(pre_env["jsons"], win, allow_empty=True)
+            if lock_win not in pre_env["jsons"]:
+                lock_win = _canonical_win_key(win)
+            env = await scalar_history.settled_env(handler, eid, lock_win)
+        if env is None:
             return
-
-        env = handler.state[eid]
         if win is None:
             keys = list(env["jsons"].keys())
         else:
@@ -1471,7 +1551,6 @@ class CloseHandler(BaseHandler):
             self.request.body, blank_body_reason="request body must be valid JSON"
         )
         _check_id_float_precision(self.request.body, args)
-        await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
 
@@ -1572,13 +1651,15 @@ class ForkEnvHandler(BaseHandler):
         # Wait for a pending metadata save, so a change that is rolled back
         # is not copied into the fork.
         async with metadata_write_lock(handler, prev_eid):
-            source = await ensure_env_loaded(handler, prev_eid)
+            source = await scalar_history.settled_env(handler, prev_eid)
             if source is None:
                 # the source was deleted while it was being read
                 raise tornado.web.HTTPError(
                     400, reason="env to be forked doesn't exist"
                 )
             forked_env = retarget_experiment(snapshot_env(source), eid)
+            if prev_eid != eid:
+                scalar_history.detach(forked_env["jsons"])
         # Read only tags, and capture them before another write can replace
         # the live metadata while the fork's own snapshot is being saved.
         metadata = forked_env.get("experiment")
@@ -1631,6 +1712,10 @@ class EnvHandler(BaseHandler):
         # Check both fields before acting on either: a sid loads an environment
         # and an eid creates one, so a bad eid must not slip in after a good sid.
         sid = msg_args.get("sid")
+        if msg_args.keys() == {"sid"} and sid is None:
+            # The dashboard can ask for its environment before its socket has
+            # registered. It asks again once it has a sid, so do nothing here.
+            return
         if "sid" in msg_args and not isinstance(sid, str):
             raise tornado.web.HTTPError(400, reason="sid must be a string")
         if "eid" in msg_args:
@@ -1838,6 +1923,8 @@ class DataHandler(BaseHandler):
 
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
+
+            scalar_history.detach(data if win is None else {win: data})
             if win is None:
                 handler.state[eid]["jsons"] = data
             else:
@@ -1888,7 +1975,18 @@ class DataHandler(BaseHandler):
     async def post(self):
         args = _decode_json_body(self.request.body)
         _check_id_float_precision(self.request.body, args)
-        await ensure_env_loaded(self, _validated_eid(args))
+        eid = _validated_eid(args)
+        await ensure_env_loaded(self, eid)
+        if "history" in args:
+            if "data" in args:
+                raise tornado.web.HTTPError(400, reason="history is read-only")
+            if "win" not in args:
+                raise tornado.web.HTTPError(400, reason="missing required field: win")
+            _validate_win(args["win"], allow_empty=True)
+            env_jsons = self.state.get(eid, {}).get("jsons", {})
+            win_key = _resolve_win_key(env_jsons, args["win"], allow_empty=True)
+            await scalar_history.read_page(self, eid, win_key, args["history"])
+            return
         self.wrap_func(self, args)
 
 
@@ -2081,6 +2179,7 @@ class UploadEnvHandler(BaseHandler):
             if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
+        scalar_history.detach(data["jsons"])
         self.state[new_eid] = {"jsons": data["jsons"], "reload": data["reload"]}
 
         await save_env_off_loop(self, new_eid)

@@ -724,7 +724,7 @@ def _opts2layout(opts, is3d=False, *, partial=False):
         layout["xaxis"] = _axisformat("x", opts)
         layout["yaxis"] = _axisformat("y", opts)
 
-    if opts.get("stacked"):
+    if opts.get("stacked") or (partial and opts.get("stacked") is not None):
         layout["barmode"] = "stack" if opts.get("stacked") else "group"
 
     layout_opts = opts.get("layoutopts")
@@ -2989,6 +2989,28 @@ class Visdom(object):
             create=False,
         )
 
+    def get_window_history(self, win, env=None, *, offset=0, limit=1000):
+        """Read a page from a plot created with `opts.archive_history=True`.
+
+        Returns raw JSON with `points`, `offset` and `has_more`, or None offline.
+        Points are ordered by arrival, starting at zero. Missing and nonfinite
+        coordinates are JSON null. Advance the offset by the number of points
+        returned, including gaps, to read the next page.
+        """
+        if not isstr(win) or not win:
+            raise ValueError("win must be a non-empty window id")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("limit must be an integer between 1 and 10000")
+        if self.offline:
+            return None
+        return self._send(
+            msg={"win": win, "eid": env, "history": {"offset": offset, "limit": limit}},
+            endpoint="win_data",
+            create=False,
+        )
+
     def set_window_data(self, data, win=None, env=None):
         """
         This function sets all the window data for a specified window in
@@ -4680,6 +4702,8 @@ class Visdom(object):
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
         - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
+        - `opts.archive_history`  : archive all points of one 2D trace on disk
+                                    when using `opts.max_points`
         - `opts.legend`           : `list` or `tuple` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
@@ -4687,6 +4711,12 @@ class Visdom(object):
                                     `aspectmode` is `'manual'`
         """
         _check_line_update(update)
+        if opts and opts.get("archive_history"):
+            if opts.get("store_history"):
+                raise ValueError("archive_history and store_history cannot be combined")
+            limit = opts.get("max_points")
+            if update is None and (type(limit) is not int or limit < 1):
+                raise ValueError("archive_history requires a positive max_points")
         if opts and opts.get("store_history") and update is not None:
             raise ValueError(
                 "Cannot use store_history=True together with the update parameter"
@@ -5036,6 +5066,8 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.fillarea`    : fill area below line (`boolean`; not supported for 3D)
+        - `opts.archive_history`: archive all points of a single 2D line on
+                                  disk when using `opts.max_points`
         - `opts.markers`     : show markers (`boolean`; default = `false`)
         - `opts.markersymbol`: marker symbol (`string`; default = `'dot'`)
         - `opts.markersize`  : marker size (`number` or `np.array`; default = `'10'`)
@@ -5784,7 +5816,12 @@ class Visdom(object):
         set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
         that contains the corresponding x-axis values. When a NumPy masked
         array is passed directly as `X` or `Y`, masked entries are sent as JSON
-        nulls, not as their hidden backing values.
+        nulls, not as their hidden backing values. NumPy timedelta64 and Python
+        timedelta positions use floating-point seconds (with normal float precision),
+        including fractional and negative values. Temporal NaT values become nulls.
+        Calendar-dependent month/year durations require explicit conversion to
+        fixed-length units (or opts.rownames). Generic unitless NumPy durations
+        retain native integer counts; no seconds unit is assumed.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5850,7 +5887,34 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns in X"
 
-        positions = Y.tolist() if rownames is None else rownames
+        positions = rownames
+        if rownames is None:
+            positions = []
+            seconds = {"W": 604800, "D": 86400, "h": 3600, "m": 60, "s": 1}
+            powers = {"ms": 3, "us": 6, "ns": 9, "ps": 12, "fs": 15, "as": 18}
+            for raw in Y.flat:
+                if isinstance(raw, (np.datetime64, np.timedelta64)) and np.isnat(raw):
+                    label = None
+                elif isinstance(raw, np.timedelta64):
+                    unit, multiplier = np.datetime_data(raw.dtype)
+                    if unit in ("M", "Y"):
+                        raise ValueError("bar Y: calendar-dependent durations")
+                    # NumPy unit conversion can overflow int64; use native counts
+                    # and Python integers, rounding only at the final float conversion.
+                    count = int(raw.view("i8")) * multiplier
+                    if unit == "generic":
+                        label = int(raw.view("i8"))
+                    elif unit in seconds:
+                        label = float(count * seconds[unit])
+                    else:
+                        label = count / 10 ** powers[unit]
+                elif isinstance(raw, datetime.timedelta):
+                    label = raw.total_seconds()
+                elif isinstance(raw, np.datetime64) and np.datetime_data(raw)[0] == "Y":
+                    label = str(np.datetime64(raw, "D"))
+                else:
+                    label = _json_legend_label(raw)
+                positions.append(label)
         data = []
         for k in range(X.shape[1]):
             _data = {
@@ -6067,14 +6131,20 @@ class Visdom(object):
         opts = {} if opts is None else opts.copy()
         explicit_bounds = opts.get("xmin") is not None or opts.get("xmax") is not None
         if stype == "surface" or explicit_bounds:
-            # Only visible numbers set the limits; a masked X may have none.
-            visible = X
-            if np.ma.isMaskedArray(X):
-                visible = X.compressed()
-                visible = visible[visible == visible]  # NaN != NaN
-            for key, limit in (("xmin", np.nanmin), ("xmax", np.nanmax)):
+            # Only visible finite numbers set missing limits; X may have none.
+            if opts.get("xmin") is None or opts.get("xmax") is None:
+                visible = X.compressed() if np.ma.isMaskedArray(X) else X
+                if visible.dtype == object:
+                    visible = np.asarray(visible, dtype=float)
+                bounds = _finite_range(visible)
+                default_min, default_max = (
+                    bounds if bounds is not None else (np.nan, np.nan)
+                )
+            else:
+                default_min = default_max = np.nan
+            for key, default in (("xmin", default_min), ("xmax", default_max)):
                 if opts.get(key) is None:
-                    opts[key] = limit(visible) if visible.size else np.nan
+                    opts[key] = default
                 opts[key] = float(opts[key])
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
@@ -6667,9 +6737,11 @@ class Visdom(object):
             if opts.get(key) is not None:
                 opts[key] = _json_strings(opts[key])
 
-        source = np.asarray(source)
-        target = np.asarray(target)
-        value = np.array(value, copy=True)
+        # Keep masks until all three inputs can be filtered together. A link
+        # is valid only when its source, target, and weight are all unmasked.
+        source = np.ma.asarray(source)
+        target = np.ma.asarray(target)
+        value = np.ma.asarray(value).copy()
         for name, arr in (("source", source), ("target", target), ("value", value)):
             assert arr.ndim <= 1, "sankey {} must be 1-D, got shape {}".format(
                 name, arr.shape
@@ -6680,25 +6752,44 @@ class Visdom(object):
         assert (
             len(source) == len(target) == len(value)
         ), "source, target and value must have the same length"
-        assert (source >= 0).all(), "sankey source indices must be non-negative"
-        assert (target >= 0).all(), "sankey target indices must be non-negative"
-        assert (
-            source == source.astype(int)
-        ).all(), "sankey source indices must be integers"
-        assert (
-            target == target.astype(int)
-        ).all(), "sankey target indices must be integers"
-        if (value.size and np.iscomplexobj(value)) or (
-            value.dtype == object
-            and any(
-                isinstance(weight, (complex, np.complexfloating)) for weight in value
-            )
-        ):
-            raise AssertionError("sankey link values must be real numbers")
-        if not (value >= 0).all():
-            raise AssertionError("sankey link values must be non-negative")
-        if np.any(value == np.inf):
-            raise AssertionError("sankey link values must be finite")
+
+        valid = ~(
+            np.ma.getmaskarray(source)
+            | np.ma.getmaskarray(target)
+            | np.ma.getmaskarray(value)
+        )
+        # Keep per-link colors aligned with the filtered link arrays.
+        link_colors = opts.get("linkcolor")
+        if isinstance(link_colors, list) and len(link_colors) == len(valid):
+            opts["linkcolor"] = [
+                color for color, keep in zip(link_colors, valid) if keep
+            ]
+        source = np.asarray(source)[valid]
+        target = np.asarray(target)[valid]
+        value = np.asarray(value)[valid]
+
+        # No links remain, so there are no link values to validate.
+        if source.size:
+            assert (source >= 0).all(), "sankey source indices must be non-negative"
+            assert (target >= 0).all(), "sankey target indices must be non-negative"
+            assert (
+                source == source.astype(int)
+            ).all(), "sankey source indices must be integers"
+            assert (
+                target == target.astype(int)
+            ).all(), "sankey target indices must be integers"
+            if (value.size and np.iscomplexobj(value)) or (
+                value.dtype == object
+                and any(
+                    isinstance(weight, (complex, np.complexfloating))
+                    for weight in value
+                )
+            ):
+                raise AssertionError("sankey link values must be real numbers")
+            if not (value >= 0).all():
+                raise AssertionError("sankey link values must be non-negative")
+            if np.any(value == np.inf):
+                raise AssertionError("sankey link values must be finite")
 
         labels = labels if labels is not None else opts.get("labels")
         if labels is not None and len(source) > 0:
@@ -6761,6 +6852,7 @@ class Visdom(object):
         `Y2` = A numpy array of the same count as `X`.
 
         Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+        A masked value in `X` leaves a gap in both.
 
         The following `opts` are supported:
 
@@ -6801,7 +6893,7 @@ class Visdom(object):
         # Convert after preserving the raw sequence so mixed inputs like
         # [1, True] or ["Jan", True] cannot coerce booleans via np.array(...).
         raw_X = X
-        X = np.asarray(_to_numpy(X))
+        X = _plain_array(_to_numpy(X))
         Y1 = _to_numpy(Y1)
         Y2 = _to_numpy(Y2)
         Y1 = np.ma.array(np.asarray(Y1), mask=np.ma.getmask(Y1), copy=False)
@@ -6816,6 +6908,10 @@ class Visdom(object):
             # assertion below.
             X, Y1, Y2 = X.reshape(-1), Y1.reshape(-1), Y2.reshape(-1)
         assert X.ndim == 1, "values of X should be one-dimensional"
+
+        # Hidden values must not affect the inferred axis type.
+        hidden = np.ma.getmaskarray(X)
+        X = np.ma.getdata(X)[~hidden]
 
         if isinstance(raw_X, (list, tuple)) and any(
             isinstance(
@@ -6867,6 +6963,10 @@ class Visdom(object):
             raise TypeError(
                 "values of X must be numeric, datetime, or string categories"
             )
+
+        if hidden.any():
+            visible = iter(X)
+            X = [None if gap else next(visible) for gap in hidden]
 
         # Skip conversion of hidden values while serializing their gaps as nulls.
         Y1 = np.ma.array(Y1.filled(0), mask=Y1.mask, dtype=float).tolist()
