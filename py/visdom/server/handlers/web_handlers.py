@@ -680,14 +680,8 @@ class UpdateHandler(BaseHandler):
             )
         # Update text in window, separated by a line break
         if p["type"] == "text":
-            incoming = args["data"][0]["content"]
-            p["content"] += "<br>" + incoming
-            if max_text_lines > 0 and incoming.count("<br>") >= max_text_lines:
-                # The new batch alone exceeds retention; do not split its
-                # discarded prefix into a separate string for every line.
-                lines = p["content"].rsplit("<br>", max_text_lines)
-            else:
-                lines = p["content"].split("<br>")
+            p["content"] += "<br>" + args["data"][0]["content"]
+            lines = p["content"].rsplit("<br>", max_text_lines)
             if len(lines) > max_text_lines:
                 p["content"] = "<br>".join(lines[-max_text_lines:])
             return p

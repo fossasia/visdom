@@ -12,7 +12,15 @@ from visdom.server.handlers.web_handlers import UpdateHandler
 pytestmark = pytest.mark.unit
 
 
-def test_text_append_bounds_materialized_segments():
+@pytest.mark.parametrize(
+    "old,incoming",
+    [
+        ("initial", "<br>".join(f"line-{i}" for i in range(10000))),
+        ("<br>".join(f"old-{i}" for i in range(10000)), "last"),
+    ],
+    ids=["large-incoming-batch", "retention-limit-reduced"],
+)
+def test_text_append_bounds_materialized_segments(old, incoming):
     segments = 0
 
     class CountedText(str):
@@ -31,11 +39,11 @@ def test_text_append_bounds_materialized_segments():
             segments += len(result)
             return result
 
-    pane = {"type": "text", "content": CountedText("initial")}
-    incoming = "<br>".join(f"line-{i}" for i in range(10000))
+    pane = {"type": "text", "content": CountedText(old)}
     args = {"data": [{"content": incoming}]}
     UpdateHandler.update(pane, args, 5, 100, 100, 100)
-    assert pane["content"] == "<br>".join(f"line-{i}" for i in range(9995, 10000))
+    expected = "<br>".join((old + "<br>" + incoming).split("<br>")[-5:])
+    assert pane["content"] == expected
     assert 0 < segments <= 6
 
 
