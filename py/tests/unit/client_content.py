@@ -1242,6 +1242,25 @@ def test_embeddings_reads_labels_by_position(offline_client, index):
     assert [point["label"] for point in selected] == ["cat", "ant"]
 
 
+def test_embeddings_lasso_uses_labels_edited_after_plotting(offline_client):
+    """The lasso reads the caller's labels when it happens, not when plotted."""
+    offline_client.use_socket = True
+    labels = [1, 2, 1]
+    with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
+        offline_client, "_send", return_value="w"
+    ):
+        offline_client.embeddings(FEATURES, labels, env="e")
+    labels[0] = 2
+
+    handler = offline_client.event_handlers[("e", "w")][0]
+    with patch("visdom.do_tsne", return_value=TSNE_XY[:2]), patch.object(
+        offline_client, "_send"
+    ) as send:
+        handler({"target": "w", "event_type": "RegionSelected", "selectedIdxs": [0, 2]})
+    selected = send.call_args.args[0]["data"]["points"]
+    assert [point["label"] for point in selected] == [2, 1]
+
+
 def test_embeddings_reuses_the_win_id_from_the_loading_send(offline_client):
     with patch("visdom.do_tsne", return_value=TSNE_XY), patch.object(
         offline_client, "_send", return_value="assigned"

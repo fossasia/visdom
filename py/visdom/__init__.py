@@ -3551,8 +3551,6 @@ class Visdom(object):
         if label_groups is None:
             labels_normalized, _, _ = _normalize_labels(labels)
             _, label_groups = np.unique(labels_normalized, return_inverse=True)
-        # Read labels by position, but keep the caller's object in win_data.
-        label_list = list(labels)
 
         def embedding_event_handler(event):
             window = event["target"]
@@ -3583,6 +3581,8 @@ class Visdom(object):
                 # lasso events give us a subset of the data to re-run tsne on
                 # so we generate
                 selection = event["selectedIdxs"]
+                # Read the labels by position, as they are now.
+                label_list = list(labels)
                 sub_features = np.take(features, selection, axis=0)
                 Y = do_tsne(sub_features)
                 points = [
