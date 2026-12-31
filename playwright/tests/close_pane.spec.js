@@ -133,3 +133,183 @@ test.describe('Deleting an env from a script', () => {
     }
   });
 });
+
+test.describe('Deleting an env made with Save As', () => {
+  let src, dst;
+
+  test.beforeEach(() => {
+    const id = Math.floor(Math.random() * 1e6);
+    [src, dst] = [`saveas_src_${id}`, `saveas_dst_${id}`];
+    run(src, "viz.text('original', win='old_win', opts={'title': 'SRC run'})");
+  });
+
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    run(src, `viz.delete_env('${src}'); viz.delete_env('${dst}')`);
+  });
+
+  async function openAndSaveAs(page) {
+    const panes = page.locator('.layout .window');
+    await page.goto(`/env/${src}`);
+    await expect(panes).toHaveCount(1);
+    // counts every pane change from here on, so a clear that a re-query
+    // undoes still shows up as a minimum of 0
+    await page.evaluate(() => {
+      const count = () => document.querySelectorAll('.layout .window').length;
+      window.fewestPanes = count();
+      new MutationObserver(() => {
+        window.fewestPanes = Math.min(window.fewestPanes, count());
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+    await page.locator('button[title="Manage Environments"]').click();
+    const dialog = page.locator(
+      '[role="dialog"][aria-labelledby="env-manager-title"]'
+    );
+    await dialog.locator('input[type="text"]').fill(dst);
+    await page.locator('button', { hasText: 'fork' }).click();
+    await dialog.press('Escape');
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText(dst);
+    await expect
+      .poll(() => run(dst, 'print(sys.argv[1] in viz.get_env_list())'))
+      .toBe('True');
+    return panes;
+  }
+
+  async function expectDeletionClears(page, panes) {
+    run(dst, 'viz.delete_env(sys.argv[1])');
+    await expect(panes).toHaveCount(0);
+
+    run(dst, "viz.text('fresh', win='new_win', opts={'title': 'NEW run'})");
+    await expect(panes).toHaveCount(1);
+    await expect(panes.locator('.bar')).toContainText('NEW run');
+    await expect(page.getByText('SRC run')).toHaveCount(0);
+  }
+
+  test('clears it when a script deletes it', async ({ page }) => {
+    const panes = await openAndSaveAs(page);
+    await expectDeletionClears(page, panes);
+  });
+
+  test('ignores an older list that omits it, then clears it on delete', async ({
+    page,
+  }, testInfo) => {
+    // A list the server built before the save, handed to the page just ahead
+    // of the list that Save As sends, so the page has already added and
+    // selected the fork when it arrives. The notification after it shows, as
+    // a toast, that the page has handled it.
+    const staleList = JSON.parse(
+      run(src, 'print(json.dumps(viz.get_env_list()))')
+    );
+    expect(staleList).not.toContain(dst);
+    const older = [
+      { command: 'env_update', data: staleList },
+      {
+        command: 'notification',
+        data: { message: 'older list delivered', type: 'info' },
+      },
+    ].map((msg) => JSON.stringify(msg));
+
+    // Env lists do not say what caused them, so the one Save As sends is told
+    // apart by when it arrives. Right after the save, the server is sent a
+    // probe that only the sender hears back about: forwarding an event for an
+    // env that does not exist. The server carries out one command of a client
+    // before the next, so a list the save sent reaches the page ahead of the
+    // probe's answer, and one that anything later caused reaches it after.
+    const probeEnv = `${dst}_probe`;
+    const probe = JSON.stringify({
+      cmd: 'forward_to_vis',
+      data: { eid: probeEnv, target: 'probe' },
+    });
+    let saveFinished = false;
+    let confirmation = null;
+    const parse = (message) => {
+      try {
+        return typeof message === 'string' ? JSON.parse(message) : message;
+      } catch (e) {
+        return null;
+      }
+    };
+    const isSave = (message) => (parse(message) || {}).cmd === 'save';
+    // the messages the page gets in place of `message`, from the server
+    const deliver = (message) => {
+      const msg = parse(message);
+      if (
+        msg &&
+        msg.command === 'notification' &&
+        String(msg.data && msg.data.message).includes(probeEnv)
+      ) {
+        saveFinished = true;
+        return [];
+      }
+      if (
+        msg &&
+        msg.command === 'env_update' &&
+        confirmation === null &&
+        msg.data.includes(dst)
+      ) {
+        confirmation = saveFinished ? 'after the save' : 'from the save';
+        return [...older, message];
+      }
+      return [message];
+    };
+
+    if (testInfo.project.name.includes('polling')) {
+      // one query at a time, so the page gets messages in the order the
+      // server queued them
+      let queries = Promise.resolve();
+      await page.route('**/socket_wrap', async (route) => {
+        const req = route.request();
+        const body = req.method() === 'POST' ? req.postDataJSON() : null;
+        if (body && body.message_type === 'send' && isSave(body.message)) {
+          // a send is answered once its command has been carried out
+          const response = await route.fetch();
+          await page.request.post(req.url(), {
+            data: { message_type: 'send', sid: body.sid, message: probe },
+          });
+          return route.fulfill({ response });
+        }
+        if (!body || body.message_type !== 'query') {
+          return route.fallback();
+        }
+        const turn = queries.then(async () => {
+          const response = await route.fetch();
+          const json = await response.json();
+          json.messages = (json.messages || []).flatMap(deliver);
+          await route.fulfill({ response, json });
+        });
+        queries = turn.catch(() => {});
+        await turn;
+      });
+    } else {
+      await page.routeWebSocket(/\/socket$/, (ws) => {
+        const server = ws.connectToServer();
+        ws.onMessage((message) => {
+          server.send(message);
+          if (isSave(message)) {
+            server.send(probe);
+          }
+        });
+        server.onMessage((message) => {
+          deliver(message).forEach((msg) => ws.send(msg));
+        });
+      });
+    }
+
+    const panes = await openAndSaveAs(page);
+    await expect(page.getByText('older list delivered')).toBeVisible();
+    // The older list took the fork out of the page's env list, and with it out
+    // of the selector, so the selector shows it again only once the page has
+    // handled a list after it that has the fork.
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText(dst);
+    await expect.poll(() => saveFinished).toBe(true);
+    expect(confirmation).toBe('from the save');
+    await expect(panes).toHaveCount(1);
+    expect(await page.evaluate(() => window.fewestPanes)).toBe(1);
+
+    await expectDeletionClears(page, panes);
+  });
+});

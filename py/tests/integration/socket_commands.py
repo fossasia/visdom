@@ -354,6 +354,55 @@ def test_save_repoints_the_socket_at_the_new_environment(env):
     assert sub.eid == "copy"
 
 
+def env_lists(sock):
+    """The env list of every ``env_update`` written to ``sock``, oldest first."""
+    return [m["data"] for m in sent(sock) if m.get("command") == "env_update"]
+
+
+def test_save_announces_a_new_environment_to_every_subscriber(env):
+    saver, other = open_sub(env), open_sub(env)
+    seen = len(env_lists(saver)), len(env_lists(other))
+
+    send(saver, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    # the browser that saved needs it too: it only treats an env as deleted
+    # once a server list has shown it
+    for sock, before in zip((saver, other), seen):
+        lists = env_lists(sock)[before:]
+        assert len(lists) == 1
+        assert "copy" in lists[0]
+
+
+def test_save_onto_an_existing_environment_announces_nothing(env):
+    env.state["copy"] = {"jsons": {}, "reload": {}}
+    sub = open_sub(env)
+    before = len(env_lists(sub))
+
+    send(sub, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    assert len(env_lists(sub)) == before
+
+
+def test_save_announces_a_new_environment_before_a_delete_during_its_write(
+    env, monkeypatch
+):
+    saver, deleter = open_sub(env), open_sub(env)
+    before = len(env_lists(saver))
+
+    async def delete_during_write(handler, eid):
+        # another client deletes the new env while its file is being written
+        await deleter.on_message(json.dumps({"cmd": "delete_env", "eid": eid}))
+
+    monkeypatch.setattr(socket_handlers, "save_env_off_loop", delete_during_write)
+    send(saver, cmd="save", eid="copy", prev_eid="expt", data={})
+
+    lists = env_lists(saver)[before:]
+    assert len(lists) == 2
+    assert "copy" in lists[0]
+    assert "copy" not in lists[1]
+    assert "copy" not in env.state
+
+
 @pytest.mark.parametrize("layout", [[], None, "wide"], ids=["list", "null", "string"])
 def test_save_with_a_layout_that_is_not_an_object_is_refused(env, layout):
     sub = open_sub(env)
