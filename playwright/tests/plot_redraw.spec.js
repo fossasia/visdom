@@ -545,31 +545,46 @@ test('shapes drawn in quick succession are saved in order', async ({
   await request.post('/events', {
     data: { eid, win, opts: {}, layout: {}, data },
   });
-  // Over polling every save is a request of its own. Hold up the first one.
-  let delayed = false;
+  // Hold up the first two saves on their way to the server.
+  const delays = [1000, 1500];
+  const holdSave = async (message) => {
+    if (!String(message).includes('update_plot_layout')) return;
+    await new Promise((resolve) => setTimeout(resolve, delays.shift() ?? 0));
+  };
   await page.route('**/socket_wrap', async (route) => {
-    const body = route.request().postData() || '';
-    if (!delayed && body.includes('update_plot_layout')) {
-      delayed = true;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
+    await holdSave(route.request().postData());
     await route.continue();
+  });
+  await page.routeWebSocket('**/socket', (socket) => {
+    const server = socket.connectToServer();
+    let last = Promise.resolve();
+    socket.onMessage((message) => {
+      last = last
+        .then(() => holdSave(message))
+        .then(() => server.send(message));
+    });
   });
   await page.goto('/env/' + eid);
   const graph = page.locator(plotSelector);
   await waitForPlotRender(page);
+  const shown = () => graph.evaluate((el) => el.layout.shapes?.length);
+  const saved = async () => {
+    const pane = await request.post('/win_data', { data: { eid, win } });
+    return (await pane.json()).content.layout.shapes?.length;
+  };
 
   await drawShape(page, graph);
   await dragOnPlot(page, graph, 80);
-  await page.waitForTimeout(2000);
-  const savedShapes = async () => {
-    const saved = await request.post('/win_data', { data: { eid, win } });
-    return (await saved.json()).content.layout.shapes.length;
-  };
-  expect(await savedShapes()).toBe(2);
-  // the draw tool is still on after the plot was redrawn with both
+  await expect.poll(saved).toBe(1);
+  // the answer to the first save must not remove the second shape
+  await page.waitForTimeout(300);
+  expect(await shown()).toBe(2);
+  // the plot was redrawn, and the draw tool is still on
   await dragOnPlot(page, graph, 120);
-  await expect.poll(savedShapes).toBe(3);
+  await expect.poll(saved).toBe(3);
+  await page.waitForTimeout(700);
+  expect(await saved()).toBe(3);
+  expect(await shown()).toBe(3);
 });
 
 test('a live rolling trace keeps its newest samples', async ({

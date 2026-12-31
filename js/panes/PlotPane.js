@@ -245,6 +245,8 @@ var PlotPane = (props) => {
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const userCameras = useRef({});
   const userDragmode = useRef(undefined);
+  const unansweredSaves = useRef([]);
+  const receivedLayout = useRef(null);
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -434,6 +436,24 @@ var PlotPane = (props) => {
     };
   }, []);
   useEffect(() => {
+    // The server answers every save with the layout it stored. Put back the
+    // edits made since the save that is answered here.
+    const layout = content?.layout;
+    if (layout && layout !== receivedLayout.current) {
+      receivedLayout.current = layout;
+      const saves = unansweredSaves.current;
+      const answered = saves.findLastIndex((save) =>
+        Object.entries(save).every(
+          ([key, value]) => JSON.stringify(layout[key]) === value
+        )
+      );
+      unansweredSaves.current =
+        answered === -1 ? [] : saves.slice(answered + 1);
+      for (const save of unansweredSaves.current) {
+        for (const key in save) layout[key] = JSON.parse(save[key]);
+      }
+    }
+
     if (previousContent && content) {
       // Retain trace visibility between old and new plots
       let trace_visibility_by_name = {};
@@ -532,6 +552,9 @@ var PlotPane = (props) => {
         }
       }
 
+      const save = {};
+      for (const key in patch) save[key] = JSON.stringify(patch[key]);
+      unansweredSaves.current.push(save);
       sendPlotLayoutUpdate(
         props.envID,
         props.id,
