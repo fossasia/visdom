@@ -1463,10 +1463,12 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     user just deleted, back on the loop.
     """
     logging.info("comparing envs")
-    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in eids)
-    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(eids)}
+    # Preserve the requested eids for socket subscriptions, but merge each env once.
+    compare_eids = list(dict.fromkeys(eids))
+    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in compare_eids)
+    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(compare_eids)}
     envs = {}
-    for eid in eids:
+    for eid in compare_eids:
         if eid in state:
             envs[eid] = state.get(eid)
         elif not warmed:
@@ -1479,7 +1481,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         if not env_is_valid(env):
             raise ValueError("environment {!r} is not a valid environment".format(eid))
 
-    valid_eids = [eid for eid in eids if eid in envs]
+    valid_eids = [eid for eid in compare_eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
         socket.eid = eids
@@ -1498,6 +1500,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    named_plot_data = {}
     seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
@@ -1574,7 +1577,13 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 base_data = destWidJson["content"].get("data")
                 if not isinstance(base_data, list) or not base_data:
                     continue  # Skip windows with no usable data
-                if not all(_is_named_trace(trace) for trace in base_data):
+                if destWid not in named_plot_data:
+                    # Only named incoming traces are appended below. Rechecking
+                    # the growing merged list for every env is quadratic work.
+                    named_plot_data[destWid] = all(
+                        _is_named_trace(trace) for trace in base_data
+                    )
+                if not named_plot_data[destWid]:
                     continue  # Skip windows with unnamed data
                 if is_seed:
                     destWidJson["has_compare"] = False
