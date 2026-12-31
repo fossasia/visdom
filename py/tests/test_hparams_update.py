@@ -147,6 +147,14 @@ class TestHparamsUpdateEndpoint(tornado.testing.AsyncHTTPTestCase):
     def test_unknown_env_is_404(self):
         self.assertEqual(self.update({"win": "hp1", "eid": "ghost"}).code, 404)
 
+    def test_unknown_env_and_window_are_named_in_ascii(self):
+        resp = self.update({"win": "hp1", "eid": "测试"})
+        self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, r"unknown env '\u6d4b\u8bd5'")
+        resp = self.update({"win": "é"})
+        self.assertEqual(resp.code, 404)
+        self.assertEqual(resp.reason, r"no window '\xe9' in env 'main'")
+
     def test_non_hparams_window_is_400(self):
         """The endpoint refuses to become a generic write path."""
         self._app.state["main"]["jsons"]["plot1"] = {"id": "plot1", "type": "plot"}
