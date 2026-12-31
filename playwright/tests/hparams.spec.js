@@ -194,4 +194,69 @@ test.describe('HParams Pane', () => {
     await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(0);
     await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
   });
+
+  test('range filters preserve close high-magnitude fractional values', async ({
+    page,
+    request,
+  }) => {
+    const precisionEid = `${eid}-precision`;
+    const values = [
+      1e14 + 0.25,
+      1e14 + 0.75,
+      1e14 + 1.25,
+      1e14 + 1.75,
+      1e14 + 2.25,
+    ];
+    const precisionEnvs = values.map(
+      (_, index) => `${precisionEid}-run${index}`
+    );
+    additionalEnvs = [precisionEid, ...precisionEnvs];
+    for (const [index, env] of precisionEnvs.entries()) {
+      const response = await request.post('/experiments/log', {
+        data: {
+          eid: env,
+          params: {
+            precise_range: values[index],
+          },
+        },
+      });
+      expect(response.ok()).toBeTruthy();
+    }
+    const response = await request.post('/experiments/hparams', {
+      data: { eid: precisionEid, env_ids: precisionEnvs },
+    });
+    expect(response.ok()).toBeTruthy();
+    await page.goto(`/env/${precisionEid}`);
+
+    const filter = page
+      .locator('.hparams-filter-row')
+      .filter({ hasText: 'precise_range' });
+    const handles = filter.locator('.rc-slider-handle');
+    const shown = page.locator('.hparams-filters-count');
+    await expect(handles).toHaveCount(2);
+    await expect(handles.first()).toHaveAttribute('aria-valuemin', '0');
+    await expect(handles.first()).toHaveAttribute('aria-valuemax', '100');
+
+    await handles.first().focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(shown).toHaveText('showing 4 of 5 runs');
+    await expect(page.getByLabel('Select ' + precisionEnvs[0])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + precisionEnvs[4])).toHaveCount(1);
+    const lowSliderValue = Number(
+      await handles.first().getAttribute('aria-valuenow')
+    );
+    expect(lowSliderValue).toBeGreaterThan(0);
+    expect(lowSliderValue).toBeLessThan(2);
+
+    await handles.last().focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(shown).toHaveText('showing 3 of 5 runs');
+    await expect(page.getByLabel('Select ' + precisionEnvs[4])).toHaveCount(0);
+    await expect(page.getByLabel('Select ' + precisionEnvs[2])).toHaveCount(1);
+    const highSliderValue = Number(
+      await handles.last().getAttribute('aria-valuenow')
+    );
+    expect(highSliderValue).toBeLessThan(100);
+    expect(highSliderValue).toBeGreaterThan(98);
+  });
 });

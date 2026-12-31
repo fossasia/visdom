@@ -33,6 +33,7 @@ const RangeFilter = ({ spec, entry, onChange }) => {
   const normalized = spec.normalized;
   const bounds = [entry ? entry.lo : spec.min, entry ? entry.hi : spec.max];
   const span = spec.max - spec.min;
+  const halfSpan = spec.max / 2 - spec.min / 2;
   const sliderMin = normalized ? 0 : spec.min;
   const sliderMax = normalized ? 100 : spec.max;
   const toSliderValue = (value) =>
@@ -40,14 +41,27 @@ const RangeFilter = ({ spec, entry, onChange }) => {
       ? value
       : Number.isFinite(span)
         ? ((value - spec.min) / span) * 100
-        : ((value / 2 - spec.min / 2) / (spec.max / 2 - spec.min / 2)) * 100;
+        : ((value / 2 - spec.min / 2) / halfSpan) * 100;
   const fromSliderValue = (value) => {
     if (!normalized) return value;
     if (value <= sliderMin) return spec.min;
     if (value >= sliderMax) return spec.max;
     const proportion = value / 100;
-    const interpolated = spec.min * (1 - proportion) + spec.max * proportion;
-    return Number(interpolated.toPrecision(15));
+    const raw = Number.isFinite(span)
+      ? spec.min + proportion * span
+      : spec.min * (1 - proportion) + spec.max * proportion;
+    const interpolated = Math.min(spec.max, Math.max(spec.min, raw));
+    const rounded = Number(interpolated.toPrecision(15));
+    const stepSize = Number.isFinite(span) ? span / 100 : halfSpan / 50;
+    if (
+      Number.isFinite(rounded) &&
+      rounded >= spec.min &&
+      rounded <= spec.max &&
+      Math.abs(rounded - interpolated) <= stepSize * 1e-12
+    ) {
+      return rounded;
+    }
+    return interpolated;
   };
   const [dragging, setDragging] = useState(null);
   const sliderValue = dragging || bounds.map(toSliderValue);
@@ -55,7 +69,7 @@ const RangeFilter = ({ spec, entry, onChange }) => {
 
   useEffect(() => {
     setDragging(null);
-  }, [entry, spec.min, spec.max]);
+  }, [entry, spec.min, spec.max, spec.normalized]);
 
   const commit = (next) => {
     const toOriginalValue = (value, index) => {
