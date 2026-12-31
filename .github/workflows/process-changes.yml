@@ -60,6 +60,8 @@ jobs:
           path: |
             ./py/visdom/static/js/main.js
             ./py/visdom/static/js/main.js.map
+            ./py/visdom/static/js/vectorPdf.js
+            ./py/visdom/static/js/vectorPdf.js.map
 
   playwright-visual-regression-test-init:
     name: "Initialize Playwright Visual Regression Test"

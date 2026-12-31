@@ -1,0 +1,314 @@
+/**
+ * Copyright 2017-present, The Visdom Authors
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ *
+ */
+
+// Loaded on demand by PlotPane: jsPDF and the fonts are large, and only needed
+// when someone exports a PDF.
+import openSans from '@expo-google-fonts/open-sans/400Regular/OpenSans_400Regular.ttf';
+import openSansItalic from '@expo-google-fonts/open-sans/400Regular_Italic/OpenSans_400Regular_Italic.ttf';
+import openSansBold from '@expo-google-fonts/open-sans/700Bold/OpenSans_700Bold.ttf';
+import openSansBoldItalic from '@expo-google-fonts/open-sans/700Bold_Italic/OpenSans_700Bold_Italic.ttf';
+import { jsPDF } from 'jspdf';
+import { svg2pdf } from 'svg2pdf.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const PX_TO_PT = 72 / 96;
+const RASTER_DPI = 300;
+const PDF_FONT = 'VisdomPdf';
+const FONT_FACES = [
+  { data: openSans, weight: 'normal', style: 'normal', pdf: 'normal' },
+  { data: openSansItalic, weight: 'normal', style: 'italic', pdf: 'italic' },
+  { data: openSansBold, weight: 'bold', style: 'normal', pdf: 'bold' },
+  {
+    data: openSansBoldItalic,
+    weight: 'bold',
+    style: 'italic',
+    pdf: 'bolditalic',
+  },
+];
+// Families drawn with the embedded font. Text in any other family is kept as
+// an image, so that it still looks the way its author asked for.
+const SANS_FAMILY =
+  /^(open sans|verdana|arial|helvetica|helvetica neue|sans-serif)$/i;
+// Combining marks and right-to-left scripts need shaping, which jsPDF lacks.
+const NEEDS_SHAPING = /[\u0300-\u036f\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
+const ZERO_WIDTH = /[\u200b\u200e\u200f]/g;
+
+let fontsReady = null;
+
+// The browser lays the text out with the font that ends up in the PDF, so the
+// positions read back from it are the ones the PDF needs.
+function loadFonts() {
+  if (!fontsReady) {
+    fontsReady = Promise.all(
+      FONT_FACES.map(({ data, weight, style }) =>
+        new FontFace(PDF_FONT, `url(${data})`, { weight, style })
+          .load()
+          .then((face) => document.fonts.add(face))
+      )
+    ).catch((err) => {
+      fontsReady = null;
+      throw err;
+    });
+  }
+  return fontsReady;
+}
+
+function addPdfFonts(doc) {
+  FONT_FACES.forEach(({ data, pdf }) => {
+    const file = `${PDF_FONT}-${pdf}.ttf`;
+    doc.addFileToVFS(file, data.slice(data.indexOf(',') + 1));
+    doc.addFont(file, PDF_FONT, pdf);
+  });
+  doc.setFont(PDF_FONT, 'normal');
+  return doc.getFont().metadata.cmap.unicode.codeMap;
+}
+
+function plotToSvg(graphDiv) {
+  const layout = graphDiv._fullLayout;
+  const hasWebGl = ['gl3d', 'gl2d', 'regl'].some((kind) => layout._has(kind));
+  // WebGL scenes are images inside the SVG, 192 DPI unless asked otherwise.
+  const source = hasWebGl
+    ? {
+        // unlike a graph div, a plain object is not copied by Plotly
+        data: structuredClone(graphDiv.data),
+        layout: structuredClone(graphDiv.layout),
+        config: { plotGlPixelRatio: RASTER_DPI / 96 },
+      }
+    : graphDiv;
+  return Plotly.toImage(source, { format: 'svg' }).then((url) => {
+    const markup = decodeURIComponent(url.slice(url.indexOf(',') + 1));
+    const svg = new DOMParser().parseFromString(
+      markup,
+      'image/svg+xml'
+    ).documentElement;
+    if (svg.nodeName !== 'svg') throw new Error('Plotly returned no SVG');
+    return document.importNode(svg, true);
+  });
+}
+
+// Plotly gives MathJax labels a width in ex, which svg2pdf reads as px. MathJax
+// also strokes glyphs with width 0, which PDF draws as a hairline.
+function fixMathLabels(root) {
+  root.querySelectorAll('svg').forEach((el) => {
+    const width = el.width.baseVal.value;
+    const height = el.height.baseVal.value;
+    el.setAttribute('width', width);
+    el.setAttribute('height', height);
+  });
+  root.querySelectorAll('[stroke-width="0"]').forEach((el) => {
+    el.setAttribute('stroke', 'none');
+  });
+}
+
+// svg2pdf applies the transform inside a clipPath once more on every reuse of
+// that clipPath, so each use gets its own copy.
+function separateClipPaths(root) {
+  const uses = {};
+  root.querySelectorAll('[clip-path]').forEach((el) => {
+    const match = /#([^"')]+)/.exec(el.getAttribute('clip-path'));
+    const clip = match && root.querySelector(`#${CSS.escape(match[1])}`);
+    if (!clip || !clip.querySelector('[transform]')) return;
+    uses[clip.id] = (uses[clip.id] || 0) + 1;
+    if (uses[clip.id] === 1) return;
+    const copy = clip.cloneNode(true);
+    copy.id = `${clip.id}-${uses[clip.id]}`;
+    clip.after(copy);
+    el.setAttribute('clip-path', `url(#${copy.id})`);
+  });
+}
+
+// svg2pdf paints a gradient with a single opacity, so one that fades out would
+// cover the data behind it. The caller falls back to an image.
+function rejectFadingGradients(root) {
+  root.querySelectorAll('stop').forEach((stop) => {
+    if (Number(getComputedStyle(stop).stopOpacity) < 1) {
+      throw new Error('Gradients with transparency need an image export');
+    }
+  });
+}
+
+function isHidden(text) {
+  return (
+    text.getClientRects().length === 0 ||
+    getComputedStyle(text).visibility !== 'visible'
+  );
+}
+
+// Styles that would be lost in the PDF text.
+function hasTextEffects(text) {
+  return [text, ...text.querySelectorAll('*')].some((el) => {
+    const style = getComputedStyle(el);
+    return (
+      style.textDecorationLine !== 'none' ||
+      style.textTransform !== 'none' ||
+      style.fontVariantCaps !== 'normal'
+    );
+  });
+}
+
+function textNodesOf(el) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  return nodes;
+}
+
+function canEmbed(text, nodes, glyphs) {
+  if (NEEDS_SHAPING.test(text.textContent) || hasTextEffects(text)) {
+    return false;
+  }
+  return nodes.every((node) => {
+    const family = getComputedStyle(node.parentNode).fontFamily.split(',')[0];
+    return (
+      SANS_FAMILY.test(family.replace(/["']/g, '').trim()) &&
+      [...node.data].every((c) => c === '\n' || glyphs[c.codePointAt(0)])
+    );
+  });
+}
+
+async function textToImage(text) {
+  const box = text.getBBox();
+  if (!box.width || !box.height) return;
+  const pad = 2;
+  const area = {
+    x: box.x - pad,
+    y: box.y - pad,
+    width: box.width + 2 * pad,
+    height: box.height + 2 * pad,
+  };
+  const scale = (2 * RASTER_DPI) / 96;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', area.width * scale);
+  svg.setAttribute('height', area.height * scale);
+  svg.setAttribute(
+    'viewBox',
+    `${area.x} ${area.y} ${area.width} ${area.height}`
+  );
+  const copy = text.cloneNode(true);
+  copy.removeAttribute('transform');
+  svg.appendChild(copy);
+
+  const picture = new Image();
+  picture.src =
+    'data:image/svg+xml;charset=utf-8,' +
+    encodeURIComponent(new XMLSerializer().serializeToString(svg));
+  await picture.decode();
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(area.width * scale);
+  canvas.height = Math.ceil(area.height * scale);
+  canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
+
+  const image = document.createElementNS(SVG_NS, 'image');
+  image.setAttribute('href', canvas.toDataURL('image/png'));
+  Object.entries(area).forEach(([name, value]) =>
+    image.setAttribute(name, value)
+  );
+  if (text.hasAttribute('transform')) {
+    image.setAttribute('transform', text.getAttribute('transform'));
+  }
+  text.replaceWith(image);
+}
+
+// svg2pdf drops nested tspans, which is how Plotly writes the exponent of a log
+// axis tick. Write every run as a text element of its own, at the position the
+// browser gave it.
+function splitTextRuns(text, nodes) {
+  const group = document.createElementNS(SVG_NS, 'g');
+  if (text.hasAttribute('transform')) {
+    group.setAttribute('transform', text.getAttribute('transform'));
+  }
+  group.setAttribute('opacity', getComputedStyle(text).opacity);
+  let offset = 0;
+  nodes.forEach((node) => {
+    const lead = node.data.length - node.data.trimStart().length;
+    const run = node.data.trim();
+    if (run) {
+      const start = text.getStartPositionOfChar(offset + lead);
+      const style = getComputedStyle(node.parentNode);
+      const el = document.createElementNS(SVG_NS, 'text');
+      el.textContent = run;
+      el.setAttribute('xml:space', 'preserve');
+      el.setAttribute('text-anchor', 'start');
+      el.setAttribute('x', start.x);
+      el.setAttribute('y', start.y);
+      el.setAttribute('font-family', PDF_FONT);
+      el.setAttribute('font-size', style.fontSize);
+      el.setAttribute(
+        'font-weight',
+        Number(style.fontWeight) >= 600 ? 'bold' : 'normal'
+      );
+      el.setAttribute(
+        'font-style',
+        style.fontStyle === 'normal' ? 'normal' : 'italic'
+      );
+      el.setAttribute('fill', style.fill);
+      el.setAttribute('fill-opacity', style.fillOpacity);
+      group.appendChild(el);
+    }
+    offset += node.data.length;
+  });
+  text.replaceWith(group);
+}
+
+async function prepareText(root, glyphs) {
+  const embedded = [];
+  for (const text of root.querySelectorAll('text')) {
+    if (isHidden(text)) {
+      text.remove();
+      continue;
+    }
+    textNodesOf(text).forEach((node) => {
+      node.data = node.data.replace(ZERO_WIDTH, '');
+    });
+    const nodes = textNodesOf(text);
+    if (canEmbed(text, nodes, glyphs)) embedded.push([text, nodes]);
+    else await textToImage(text);
+  }
+  embedded.forEach(([text]) => {
+    [text, ...text.querySelectorAll('tspan')].forEach((el) => {
+      el.style.fontFamily = PDF_FONT;
+      el.style.fontKerning = 'none';
+      el.style.fontVariantLigatures = 'none';
+    });
+  });
+  embedded.forEach(([text, nodes]) => splitTextRuns(text, nodes));
+}
+
+export async function plotToPdfBlob(graphDiv) {
+  const [svg] = await Promise.all([plotToSvg(graphDiv), loadFonts()]);
+  const width = svg.width.baseVal.value;
+  const height = svg.height.baseVal.value;
+  const size = [width * PX_TO_PT, height * PX_TO_PT];
+  const doc = new jsPDF({
+    unit: 'pt',
+    format: size,
+    orientation: width > height ? 'landscape' : 'portrait',
+    compress: true,
+    putOnlyUsedFonts: true,
+  });
+  const glyphs = addPdfFonts(doc);
+
+  // Measuring text needs a rendered element. The shadow root keeps the page's
+  // styles off it, and the font matches the one a standalone SVG starts from.
+  const host = document.createElement('div');
+  host.style.cssText =
+    'all: initial; position: fixed; left: -99999px; top: 0; font: 16px serif;';
+  host.attachShadow({ mode: 'open' }).appendChild(svg);
+  document.body.appendChild(host);
+  try {
+    rejectFadingGradients(svg);
+    fixMathLabels(svg);
+    separateClipPaths(svg);
+    await prepareText(svg, glyphs);
+    await svg2pdf(svg, doc, { x: 0, y: 0, width: size[0], height: size[1] });
+  } finally {
+    host.remove();
+  }
+  return doc.output('blob');
+}

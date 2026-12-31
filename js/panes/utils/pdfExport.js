@@ -165,6 +165,17 @@ function buildPdfParts(jpegBytes, info, captureDpi) {
   return parts;
 }
 
+export function downloadPdfBlob(blob, filename) {
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+}
+
 export function downloadImageAsPdf(
   dataUrl,
   filename,
@@ -174,15 +185,7 @@ export function downloadImageAsPdf(
     const jpegBytes = dataUrlToBytes(dataUrl);
     const info = readJpegInfo(jpegBytes);
     const parts = buildPdfParts(jpegBytes, info, captureDpi);
-    const blob = new Blob(parts, { type: 'application/pdf' });
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    downloadPdfBlob(new Blob(parts, { type: 'application/pdf' }), filename);
   } catch (err) {
     showToast('Failed to build PDF', 'error', { duration: 4000 });
     // eslint-disable-next-line no-console
