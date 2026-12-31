@@ -1210,12 +1210,21 @@ def test_update_window_opts_casts_numeric_title_to_string(capture_send, caplog):
         ({"title": True}, "title should be a string"),
         ({"opacity": 2}, "opacity should be a number between 0 and 1"),
         ({"colormap": 123}, "colormap should be string"),
+        ({"aspectratio": {"x": -1}}, "finite positive numbers"),
+        ({"aspectratio": {"w": 1}}, "aspectratio keys should be in"),
         ("not-a-dict", "opts should be a dict"),
     ],
 )
 def test_update_window_opts_rejects_invalid_opts(offline_client, opts, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.update_window_opts("w1", opts)
+
+
+def test_update_window_opts_allows_partial_aspectratio(capture_send):
+    opts = {"aspectratio": {"x": 2}}
+    sent = capture_send(lambda v: v.update_window_opts("w1", opts))
+    assert sent["payload"]["layout"]["scene"] == opts
+    assert sent["payload"]["opts"] == opts
 
 
 # ------------------------------------------------------------ embeddings ----

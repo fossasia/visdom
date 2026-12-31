@@ -884,7 +884,7 @@ def _dashCheck(dash, K):
     return dash
 
 
-def _assert_opts(opts):
+def _assert_opts(opts, *, partial=False):
     remove_nones = ["title"]
     for to_remove in remove_nones:
         if to_remove in opts and opts[to_remove] is None:
@@ -913,11 +913,18 @@ def _assert_opts(opts):
 
     if opts.get("aspectratio") is not None:
         ar = opts.get("aspectratio")
-        assert isinstance(ar, dict) and all(
-            k in ar for k in ("x", "y", "z")
-        ), "aspectratio should be a dict with 'x', 'y' and 'z' keys"
+        assert isinstance(ar, dict), "aspectratio should be a dict"
+        if partial:
+            invalid = set(ar) - {"x", "y", "z"}
+            assert not invalid, "aspectratio keys should be in 'x', 'y' and 'z'"
+            keys = [k for k in ar if ar[k] is not None]
+        else:
+            assert all(
+                k in ar for k in ("x", "y", "z")
+            ), "aspectratio should be a dict with 'x', 'y' and 'z' keys"
+            keys = ("x", "y", "z")
         assert all(
-            isnum(ar[k]) and math.isfinite(ar[k]) and ar[k] > 0 for k in ("x", "y", "z")
+            isnum(ar[k]) and math.isfinite(ar[k]) and ar[k] > 0 for k in keys
         ), "aspectratio values should be finite positive numbers"
 
     if opts.get("markersymbol"):
@@ -4511,7 +4518,7 @@ class Visdom(object):
             assert isinstance(opts, Mapping), "opts should be a dict"
             opts = {key: value for key, value in opts.items() if value is not None}
         _title2str(opts)
-        _assert_opts(opts)
+        _assert_opts(opts, partial=True)
         layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D

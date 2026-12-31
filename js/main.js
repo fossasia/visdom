@@ -78,8 +78,23 @@ const isComparePage = () => {
   return compare !== -1 && (env === -1 || compare < env);
 };
 
-const paneTitle = (pane) =>
-  pane && pane.title != null ? String(pane.title) : '';
+const paneTitle = (pane) => {
+  if (!pane || pane.title == null) {
+    return '';
+  }
+  if (typeof pane.title === 'string') {
+    return pane.title;
+  }
+  try {
+    return String(pane.title);
+  } catch {
+    try {
+      return JSON.stringify(pane.title) || '';
+    } catch {
+      return '';
+    }
+  }
+};
 
 var use_envs = null;
 if (ACTIVE_ENV !== '') {
@@ -117,12 +132,14 @@ const PaneWrapper = React.memo(
     const finalHeight =
       (height !== undefined && height > 0 ? height - 2 : defaultHeight) -
       PANE_TITLE_BAR_HEIGHT;
+    const safeTitle = paneTitle(pane);
 
     return (
       <div ref={ref} style={{ width: '100%', height: '100%' }}>
         <Comp
           key={pane.id}
           {...pane}
+          title={safeTitle}
           envID={envID}
           onClose={onClose}
           onFocus={onFocus}
@@ -1195,7 +1212,7 @@ const App = () => {
       if (!li) return;
       paneData[id] = {
         type: pane.type,
-        title: pane.title || pane.type,
+        title: paneTitle(pane) || pane.type,
         content: pane.content,
         selected: pane.selected,
         initW: Math.max(280, Math.round(w2p(li.w))),
