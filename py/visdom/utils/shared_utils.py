@@ -484,6 +484,18 @@ def _is_non_finite_float_error(error):
     return str(error).startswith(_NON_FINITE_FLOAT_ERROR)
 
 
+def log_axis_range(limits):
+    """``limits`` as the powers of ten Plotly wants, or None if one has none."""
+    # A bool would pass for 0 or 1.
+    if any(isinstance(limit, (bool, np.bool_)) for limit in limits):
+        return None
+    try:
+        exponents = [math.log10(limit) for limit in limits]
+    except (TypeError, ValueError):
+        return None
+    return exponents if all(math.isfinite(e) for e in exponents) else None
+
+
 def _is_missing_value(value):
     """Whether a plotted coordinate carries no value.
 
