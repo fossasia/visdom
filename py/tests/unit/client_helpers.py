@@ -912,8 +912,9 @@ def test_assert_opts_accepts_scalar_and_sequence_marker_sizes(markersize):
         ({"markerborderwidth": "x"}, "marker border width should be a nonnegative"),
         ({"columnnames": "abc"}, "columnnames should be a list"),
         ({"rownames": "abc"}, "rownames should be a list"),
-        ({"jpgquality": "high"}, "JPG quality should be a number"),
-        ({"jpgquality": 101}, "JPG quality should be number between 0 and 100"),
+        ({"jpgquality": "high"}, "JPG quality must be an integer between 0 and 100"),
+        ({"jpgquality": -1}, "JPG quality must be an integer between 0 and 100"),
+        ({"jpgquality": 101}, "JPG quality must be an integer between 0 and 100"),
         ({"compresslevel": 6.5}, "PNG compress level should be an integer"),
         ({"compresslevel": "fast"}, "PNG compress level should be an integer"),
         ({"compresslevel": True}, "PNG compress level should be an integer"),
@@ -952,8 +953,8 @@ def test_assert_opts_rejects_bad_input(opts, message):
 def test_assert_opts_accepts_the_boundaries(opts):
     """The inclusive ends of each range are valid.
 
-    ``opacity=0`` and ``jpgquality=0`` reach no assertion at all, since the
-    guards are ``if opts.get(...)`` and zero is falsy. ``compresslevel`` is
+    ``opacity=0`` reaches no assertion at all, since its guard tests truthiness
+    and zero is falsy. ``compresslevel`` is
     guarded on ``is not None`` instead, precisely because 0 is a level there
     rather than an unset value, so its boundary really is validated.
     """
