@@ -5088,7 +5088,7 @@ class Visdom(object):
         - `opts.ylabel`     : y-axis label (`string`; default = `True Positive Rate`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5121,7 +5121,6 @@ class Visdom(object):
 
         auc = _trapz_area(tpr, fpr)
 
-        opts = dict(opts)
         opts["xlabel"] = opts.get("xlabel", "False Positive Rate")
         opts["ylabel"] = opts.get("ylabel", "True Positive Rate")
         opts["legend"] = _curve_legend(opts.get("legend"), ["ROC", "Chance"])
@@ -5184,7 +5183,7 @@ class Visdom(object):
         - `opts.ylabel`     : y-axis label (`string`; default = `Precision`)
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
-        opts = {} if opts is None else opts
+        opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5236,7 +5235,6 @@ class Visdom(object):
 
         baseline = [positive_rate, positive_rate] if positive_rate is not None else None
 
-        opts = dict(opts)
         opts["xlabel"] = opts.get("xlabel", "Recall")
         opts["ylabel"] = opts.get("ylabel", "Precision")
         opts["legend"] = _curve_legend(

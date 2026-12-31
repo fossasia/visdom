@@ -289,7 +289,7 @@ def test_learning_curve_ndarray_legend_on_update(offline_client):
 )
 def test_curve_plots_accept_ndarray_legend(capture_send, method, call_kwargs):
     legend = np.array([b"Model", b"Reference"])
-    opts = {"legend": legend}
+    opts = {"title": 5, "legend": legend}
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         sent = capture_send(lambda v: getattr(v, method)(opts=opts, **call_kwargs))
@@ -301,6 +301,7 @@ def test_curve_plots_accept_ndarray_legend(capture_send, method, call_kwargs):
     ]
     assert sent["payload"]["opts"]["legend"] == ["Model", "Reference"]
     assert opts["legend"] is legend
+    assert opts["title"] == 5
     json.dumps(sent["payload"], cls=NanSafeEncoder)
 
 
