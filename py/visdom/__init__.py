@@ -1408,7 +1408,11 @@ def _curve_legend(legend, default_legend, required=None):
                 UserWarning,
             )
         return list(default_legend[:required])
-    return list(legend[:required])
+    normalized = []
+    for label in legend[:required]:
+        label = _json_legend_label(label)
+        normalized.append(None if label is None else str(label))
+    return normalized
 
 
 def _column_legend_opts(opts):

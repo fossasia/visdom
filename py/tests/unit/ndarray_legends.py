@@ -2,6 +2,7 @@
 # https://www.apache.org/licenses/LICENSE-2.0
 """Legends given as NumPy arrays across Visdom plot methods."""
 
+from decimal import Decimal
 import json
 from unittest.mock import patch
 import warnings
@@ -388,4 +389,43 @@ def test_scatter_matches_numeric_traceopts_key_with_ndarray_legend(capture_send)
     assert [trace["name"] for trace in traces] == ["10", "20"]
     assert traces[0]["mode"] == "lines"
     assert traces[1]["mode"] == "markers"
+    json.dumps(sent["payload"], cls=NanSafeEncoder)
+
+
+@pytest.mark.parametrize(
+    "method, call_kwargs",
+    [
+        (
+            "roc_curve",
+            {
+                "y_true": np.array([0, 0, 1, 1]),
+                "y_score": np.array([0.1, 0.4, 0.35, 0.8]),
+            },
+        ),
+        (
+            "pr_curve",
+            {
+                "y_true": np.array([0, 0, 1, 1]),
+                "y_score": np.array([0.1, 0.4, 0.35, 0.8]),
+            },
+        ),
+        (
+            "calibration_curve",
+            {
+                "y_true": np.array([0, 0, 1, 1]),
+                "y_prob": np.array([0.1, 0.4, 0.6, 0.9]),
+            },
+        ),
+    ],
+)
+def test_curve_plots_serialize_decimal_object_ndarray_legend(
+    capture_send, method, call_kwargs
+):
+    legend = np.array([Decimal("0.1"), Decimal("0.2")], dtype=object)
+    sent = capture_send(
+        lambda v: getattr(v, method)(opts={"legend": legend}, **call_kwargs)
+    )
+
+    assert [trace["name"] for trace in sent["payload"]["data"]] == ["0.1", "0.2"]
+    assert sent["payload"]["opts"]["legend"] == ["0.1", "0.2"]
     json.dumps(sent["payload"], cls=NanSafeEncoder)
