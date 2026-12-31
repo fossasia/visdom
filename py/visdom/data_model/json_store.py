@@ -15,9 +15,13 @@ import locale
 import logging
 import os
 import re
+import shutil
+import stat
 import threading
+import time
 
 from visdom.data_model.base import (
+    CORRUPT_JSON,
     DataStore,
     EnvSaveError,
     read_json_file,
@@ -139,15 +143,20 @@ class JSONStore(DataStore):
     as a no-op (matching Visdom's in-memory-only mode).
     """
 
-    def __init__(self, env_path, meta_cache_bytes=DEFAULT_META_CACHE_BYTES):
+    def __init__(
+        self, env_path, meta_cache_bytes=DEFAULT_META_CACHE_BYTES, readonly=False
+    ):
         """Create a store rooted at ``env_path`` (``None`` disables persistence).
 
         ``meta_cache_bytes`` caps the metadata cache (see :meth:`_read_meta`);
         it is a constructor argument rather than only a module constant so a
         test can set a budget small enough to evict in a handful of reads.
+        ``readonly`` is the server's ``-readonly`` flag: saves then write
+        nothing, and reads leave a damaged env file where it is.
         """
         self.env_path = env_path
-        self._layouts_unreadable = None
+        self._layouts_backup_suffix = None
+        self.readonly = readonly
         # Parsed metadata per env file, keyed by the file's stat identity, in
         # least-recently-used order: dicts keep insertion order, a hit moves its
         # entry to the end, and eviction takes from the front. See
@@ -174,6 +183,8 @@ class JSONStore(DataStore):
         self._meta_bytes = 0
         self._meta_cache_bytes = meta_cache_bytes
         self._meta_lock = threading.Lock()
+        # Shared by saves and set-asides, so a save can't be moved aside.
+        self._replace_lock = threading.Lock()
 
     def __deepcopy__(self, memo):
         """Return a store on the same path with an empty metadata cache.
@@ -189,6 +200,7 @@ class JSONStore(DataStore):
         twin = type(self)(
             copy.deepcopy(self.env_path, memo),
             meta_cache_bytes=self._meta_cache_bytes,
+            readonly=self.readonly,
         )
         memo[id(self)] = twin
         return twin
@@ -270,7 +282,7 @@ class JSONStore(DataStore):
         filename, so a crafted id cannot write outside ``env_path``. The real
         (unsanitised) ids are returned, matching how callers refer to them.
         """
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return []
         os.makedirs(os.path.abspath(self.env_path), exist_ok=True)
         written = []
@@ -303,7 +315,8 @@ class JSONStore(DataStore):
         tmp = path + ".tmp"
         with open(tmp, "w") as fn:
             fn.write(payload)
-        os.replace(tmp, path)
+        with self._replace_lock:
+            os.replace(tmp, path)
         # Every write this process makes passes through here, so dropping the
         # record is what keeps the metadata cache honest about our own saves.
         # The stat key in :meth:`_read_meta` then only has to catch edits made
@@ -376,7 +389,16 @@ class JSONStore(DataStore):
         path = self._resolve_existing(eid)
         if path is None:
             return {}
-        data = read_json_file(path, default=None)
+        data = read_json_file(path, default=None, corrupt=CORRUPT_JSON)
+        if data is CORRUPT_JSON:
+            if self.readonly:
+                # A readonly server changes nothing on disk.
+                return {}
+            set_aside = self._set_aside_corrupt_env(eid, path)
+            if set_aside is not None:
+                return set_aside
+            # A save replaced the file after it was read; read the new one.
+            data = read_json_file(path, default=None)
         if not env_is_valid(data):
             logging.warning("Environment file %s is not a valid environment", path)
             return {}
@@ -384,6 +406,73 @@ class JSONStore(DataStore):
         if "experiment" in data:
             env["experiment"] = data["experiment"]
         return env
+
+    def _set_aside_corrupt_env(self, eid, path):
+        """Move a file that no longer parses aside and start the env empty.
+
+        Returns None if a save replaced the file meanwhile.
+        """
+        with self._replace_lock:
+            again = read_json_file(path, corrupt=CORRUPT_JSON)
+            if again is CORRUPT_JSON:
+                return self._move_corrupt_env(eid, path)
+            if not os.path.exists(path):
+                # Another reader of the same env moved it aside first.
+                return {"jsons": {}, "reload": {}}
+            return None
+
+    def _move_corrupt_env(self, eid, path):
+        """Rename a damaged env file aside and log it. Caller holds the lock."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = self._corrupt_target(path, stamp)
+        try:
+            try:
+                os.rename(path, target)
+            except OSError as e:
+                # No room for the suffix: use a short name instead.
+                if (
+                    e.errno != errno.ENAMETOOLONG
+                    and getattr(e, "winerror", None) != 206
+                ):
+                    raise
+                target = self._corrupt_target(path, stamp, short=True)
+                os.rename(path, target)
+        except OSError as e:
+            if os.path.exists(path):
+                logging.error(
+                    "Environment %r cannot be read: %s is not valid JSON, and "
+                    "could not be moved aside (%s). Writes to it will fail "
+                    "until the file is fixed or moved.",
+                    eid,
+                    path,
+                    e,
+                )
+                return {}
+            # Another reader moved it first; it has already been logged.
+        else:
+            logging.error(
+                "Environment %r could not be read: %s is not valid JSON. It was "
+                "moved to %s and the environment starts empty.",
+                eid,
+                path,
+                target,
+            )
+        self._forget_meta(path)
+        return {"jsons": {}, "reload": {}}
+
+    @staticmethod
+    def _corrupt_target(path, stamp, short=False):
+        """A free name next to ``path`` for a damaged env file."""
+        directory, name = os.path.split(path)
+        if short:
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+            name = "env-" + digest
+        base = os.path.join(directory, "{0}.corrupt-{1}".format(name, stamp))
+        target, n = base, 1
+        while os.path.exists(target):
+            target = "{0}-{1}".format(base, n)
+            n += 1
+        return target
 
     def _forget_meta(self, path):
         """Drop ``path``'s cached metadata, if any."""
@@ -661,7 +750,7 @@ class JSONStore(DataStore):
         return os.path.join(self.env_path, "view", LAYOUT_FILE)
 
     def save_layouts(self, layouts):
-        """Write the saved-views layout string; no-op when persistence is off.
+        """Write the saved-views layout string; no-op if off or readonly.
 
         The string names every environment, so it can hold characters the
         system encoding cannot. They are written as JSON escapes, as
@@ -669,150 +758,133 @@ class JSONStore(DataStore):
         The write is atomic (see :meth:`_atomic_write`), so a failed save keeps
         the views already on disk.
         """
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return
         layout_path = self._layout_path()
-        unreadable = self._layouts_unreadable is not None
-        aside = None
-        if unreadable:
-            aside = self._stash_unreadable_layouts(layout_path)
         ensure_dir_exists(os.path.dirname(layout_path))
         escaped = NON_ASCII_RE.sub(lambda char: json.dumps(char[0])[1:-1], layouts)
-        try:
-            self._atomic_write(layout_path, escaped)
-        except OSError:
-            if aside is not None:
-                os.replace(aside, layout_path)
-            raise
-        if unreadable:
-            self._layouts_unreadable = None
-
-    @staticmethod
-    def _reserve_aside_path(layout_path, suffix):
-        """Reserve the first unused ``layouts.json.<suffix>*`` name next to it.
-
-        The name is created exclusively, so a second process cannot pick the
-        same backup and overwrite it.
-        """
-        base = f"{layout_path}.{suffix}"
-        candidate = base
-        index = 1
-        while True:
-            try:
-                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                candidate = f"{base}.{index}"
-                index += 1
-                continue
-            os.close(fd)
-            return candidate
-
-    def _move_aside(self, layout_path, suffix):
-        """Move ``layout_path`` to a reserved backup name and return it."""
-        aside = self._reserve_aside_path(layout_path, suffix)
-        try:
-            os.replace(layout_path, aside)
-        except OSError:
-            try:
-                os.remove(aside)
-            except OSError:
-                pass
-            raise
-        return aside
+        if self._layouts_backup_suffix is not None:
+            self._stash_unreadable_layouts(layout_path)
+        self._atomic_write(layout_path, escaped)
+        self._layouts_backup_suffix = None
 
     def _stash_unreadable_layouts(self, layout_path):
-        """Keep views a failed read left behind before a save replaces them.
+        """Preserve the old file under an unused name before replacing it."""
+        try:
+            if not stat.S_ISREG(os.stat(layout_path).st_mode):
+                raise OSError(
+                    errno.EINVAL,
+                    "saved layouts path is not a regular file",
+                    layout_path,
+                )
+        except FileNotFoundError:
+            return
+        suffix = self._layouts_backup_suffix
+        base = f"{layout_path}.{suffix}"
+        index = 0
+        while True:
+            aside = f"{base}.{index}" if index else base
+            try:
+                self._backup_layout(layout_path, aside)
+            except FileExistsError:
+                # A previous write may have failed after linking this file.
+                try:
+                    saved = os.lstat(aside)
+                    if stat.S_ISREG(saved.st_mode) and os.path.samestat(
+                        os.lstat(layout_path), saved
+                    ):
+                        return
+                except FileNotFoundError:
+                    pass
+                index += 1
+                continue
+            except FileNotFoundError:
+                return
+            break
+        logging.warning("Preserved saved layouts from %s in %s", layout_path, aside)
 
-        The file is moved under a ``layouts.json.unreadable*`` name even if it
-        reads again, and an error is raised when that cannot be done, so a save
-        never destroys views that were not loaded. Returns the backup name, or
-        ``None`` when there was nothing to move.
-        """
-        if not os.path.exists(layout_path):
-            return None
-        aside = self._move_aside(layout_path, "unreadable")
-        logging.warning(
-            f"Saved layouts in {layout_path} could not be read; moving them to {aside}"
-        )
-        return aside
+    def _backup_layout(self, layout_path, aside):
+        if not os.path.islink(layout_path):
+            try:
+                os.link(layout_path, aside)
+                return
+            except OSError as error:
+                if error.errno not in (
+                    errno.EPERM,
+                    errno.ENOSYS,
+                    errno.ENOTSUP,
+                    errno.EXDEV,
+                ) and getattr(error, "winerror", None) not in (1, 50):
+                    raise
+
+        # Copy the contents of symlinks and files on systems without hard links.
+        # Exclusive creation avoids overwriting a previous backup.
+        with open(layout_path, "rb", opener=self._open_regular_layout) as source:
+            backup = open(aside, "xb")
+            try:
+                with backup:
+                    shutil.copyfileobj(source, backup)
+            except OSError:
+                try:
+                    os.remove(aside)
+                except OSError:
+                    logging.warning(
+                        "Could not remove incomplete layout backup %s", aside
+                    )
+                raise
+
+    @staticmethod
+    def _open_regular_layout(path, flags):
+        """Reject special files, including a FIFO swapped in before open."""
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise OSError(
+                errno.EINVAL, "saved layouts path is not a regular file", path
+            )
+        fd = os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(
+                    errno.EINVAL, "saved layouts path is not a regular file", path
+                )
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
 
     def load_layouts(self):
         """Read the saved-views layout string; return ``""`` if none is stored.
 
-        A path that is not a regular file (missing, a directory, or a special
-        file such as a FIFO), or one the process cannot read, means there are no
-        saved views to load. A file the default encoding cannot decode is
-        retried with UTF-8 and cp1252 before it is treated as corrupt and moved
-        aside to a free ``layouts.json.corrupt*`` name, so the next save cannot
-        overwrite the views it holds; if that move fails, the error is raised
-        rather than hiding the file.
+        Read the file once and try the default encoding, UTF-8 and cp1252
+        against the same bytes. A failed read leaves the file on disk and
+        requires a backup before a subsequent save can replace it.
         """
         if self.env_path is None:
             return ""
         layout_path = self._layout_path()
-        if not os.path.isfile(layout_path):
-            if os.path.exists(layout_path):
-                logging.warning(
-                    f"Saved layouts path {layout_path} is not a regular file; ignoring it"
-                )
-            return ""
         try:
-            with open(layout_path, "r") as fn:
-                return fn.read()
-        except UnicodeDecodeError:
-            return self._read_with_other_encodings(layout_path)
-        except OSError as e:
-            logging.warning(f"Could not read saved layouts from {layout_path}: {e}")
-            self._layouts_unreadable = layout_path
+            with open(layout_path, "rb", opener=self._open_regular_layout) as fn:
+                data = fn.read()
+        except (FileNotFoundError, NotADirectoryError):
             return ""
-
-    def _read_with_other_encodings(self, layout_path):
-        """Decode a layouts file the default encoding refused, or move it aside.
-
-        A fallback encoding is only trusted when it also yields layout JSON:
-        most byte strings decode as cp1252, and keeping arbitrary bytes would
-        let a corrupt file skip the backup path. The file is only moved aside
-        when it is still the same file that failed to decode, so a layouts
-        file another process saved meanwhile is left alone.
-        """
-        try:
-            rejected = os.stat(layout_path)
-        except OSError:
-            return ""
-        for encoding in ("utf-8", locale.getpreferredencoding(False), "cp1252"):
-            try:
-                with open(layout_path, "r", encoding=encoding) as fn:
-                    text = fn.read()
-            except (UnicodeDecodeError, LookupError):
-                continue
-            except OSError as e:
-                logging.warning(f"Could not read saved layouts from {layout_path}: {e}")
-                self._layouts_unreadable = layout_path
-                return ""
-            try:
-                json.loads(text)
-            except (ValueError, RecursionError):
-                continue
-            return text
-
-        try:
-            current = os.stat(layout_path)
-        except OSError:
-            return ""
-        if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
-            rejected.st_dev,
-            rejected.st_ino,
-            rejected.st_mtime_ns,
-            rejected.st_size,
-        ):
+        except OSError as error:
             logging.warning(
-                f"Saved layouts in {layout_path} changed while reading; leaving them"
+                "Could not read saved layouts from %s: %s", layout_path, error
             )
+            self._layouts_backup_suffix = "unreadable"
             return ""
-        aside = self._move_aside(layout_path, "corrupt")
-        logging.warning(
-            f"Could not decode saved layouts in {layout_path}; moving it to {aside}"
-        )
+
+        if not data:
+            return ""
+        for encoding in (locale.getpreferredencoding(False), "utf-8", "cp1252"):
+            try:
+                text = data.decode(encoding)
+                json.loads(text)
+            except (ValueError, LookupError, RecursionError):
+                continue
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+
+        self._layouts_backup_suffix = "corrupt"
+        logging.warning("Could not decode saved layouts in %s", layout_path)
         return ""
 
     def _undo_paths(self, eid):
@@ -844,7 +916,7 @@ class JSONStore(DataStore):
 
     def save_undo(self, eid, stack):
         """Atomically persist ``eid``'s undo stack; no-op when persistence is off."""
-        if self.env_path is None:
+        if self.env_path is None or self.readonly:
             return
         undo_dir, plain, hashed = self._undo_paths(eid)
         os.makedirs(undo_dir, exist_ok=True)
