@@ -25,6 +25,8 @@ import sys
 
 import numpy as np
 
+_LEARNING_CURVE_METRIC = "_visdom_learning_curve_metric"
+
 # The colormap a heatmap is created with when ``opts.colormap`` is not given.
 DEFAULT_HEATMAP_COLORMAP = "Viridis"
 

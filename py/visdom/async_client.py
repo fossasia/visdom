@@ -68,7 +68,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 from tornado.simple_httpclient import HTTPTimeoutError
 from tornado.websocket import websocket_connect
 
-from visdom import Visdom, _is_loopback
+from visdom import Visdom, _is_loopback, _post_response_body
 
 logger = logging.getLogger(__name__)
 
@@ -339,7 +339,7 @@ class _AsyncTransport(object):
         text = response.body.decode("utf-8") if response.body else ""
         if self.on_refusal is not None and self.on_refusal != skip_refusal:
             self.on_refusal(response.code, text)
-        return response.code, text
+        return response.code, _post_response_body(response.code, text)
 
     async def post(self, url, data=None):
         """POST ``data`` to ``url`` and return the response body as text.
@@ -918,7 +918,7 @@ class _BridgedVisdom(Visdom):
                 # A custom or shared-transport on_refusal callback already ran
                 # on the event-loop thread; only record the worker's status.
                 self._last_response_status = status
-            return text
+            return _post_response_body(status, text)
         return result
 
     def _start_session_reaper(self):

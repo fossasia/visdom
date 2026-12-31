@@ -642,6 +642,30 @@ def test_a_name_matches_only_the_traces_carrying_it():
     assert UpdateHandler.resolve_trace_idxs(pdata, "missing") == []
 
 
+def test_learning_curve_metric_key_wins_over_a_shared_or_wrong_label():
+    """Metric identity selects the trace even when the lookup name is wrong."""
+    metric = shared_utils._LEARNING_CURVE_METRIC
+    pdata = [
+        {"type": "scatter", "name": "Training loss", metric: "train"},
+        {"type": "scatter", "name": "Validation loss", metric: "val"},
+    ]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "Training loss", "val") == [1]
+    assert UpdateHandler.resolve_trace_idxs(pdata, "val", "val") == [1]
+
+
+def test_legacy_learning_curve_lookup_does_not_guess_another_metrics_label():
+    """Without metric keys, a metric-name lookup must not hit a custom label."""
+    pdata = [
+        {"type": "scatter", "name": "Training loss"},
+        {"type": "scatter", "name": "Validation loss"},
+    ]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "val", "val") == []
+    assert UpdateHandler.resolve_trace_idxs(pdata, "train", "train") == []
+    assert UpdateHandler.resolve_trace_idxs(pdata, "Training loss", "val") == [0]
+
+
 def test_append_with_fewer_entries_than_traces_patches_the_ones_it_reaches():
     """``update`` walks ``zip(idxs, data)``, so a short update is a short patch."""
     pane = plot_pane(traces=3)

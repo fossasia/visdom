@@ -12,28 +12,39 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize("update", ["append", "replace", "remove"])
 @pytest.mark.parametrize("legend_type", [list, tuple])
 @pytest.mark.parametrize(
-    "metrics, labels",
+    "metrics, labels, expected_names",
     [
-        ({"val": [0.9]}, ["train", "val"]),
-        ({"val": [0.9], "train": [0.8]}, ["train", "val"]),
-        ({"train": [0.8], "val": [0.9]}, ["train", 1]),
+        # No recorded window: a list legend is not matched to this call's
+        # metric order, so each update keeps its own metric name.
+        ({"val": [0.9]}, ["train", "val"], ["val"]),
+        ({"val": [0.9], "train": [0.8]}, ["train", "val"], ["val", "train"]),
+        (
+            {"train": [0.8], "val": [0.9]},
+            ["Training loss", "Validation loss"],
+            ["train", "val"],
+        ),
+        ({"train": [0.8], "val": [0.9]}, ["train", 1], ["train", "val"]),
     ],
 )
-def test_positional_updates_warn_and_use_metric_names(
-    offline_client, update, legend_type, metrics, labels
+def test_positional_updates_without_a_creation_keep_metric_names(
+    offline_client, update, legend_type, metrics, labels, expected_names
 ):
+    """A list legend does not retarget an update this client did not create.
+
+    Matching those labels to the current metric order can put one metric on
+    another metric's trace when the window has no metric keys.
+    """
     opts = {"legend": legend_type(labels)}
     with (
         patch.object(offline_client, "_send", return_value="losses") as send,
         patch.object(offline_client, "win_exists", return_value=True),
-        pytest.warns(UserWarning, match="metric-name mapping"),
     ):
         offline_client.learning_curve(
             metrics, step=[1], win="losses", opts=opts, update=update
         )
 
     messages = [call.args[0] for call in send.call_args_list]
-    assert [message["name"] for message in messages] == list(metrics)
+    assert [message["name"] for message in messages] == expected_names
     assert opts == {"legend": legend_type(labels)}
     if update == "remove":
         assert all(message["delete"] and message["data"] == [] for message in messages)
