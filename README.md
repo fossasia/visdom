@@ -225,6 +225,7 @@ Requires `-enable_login`.
 10. `-eager_data_loading` : By default visdom loads environments lazily upon user request. Setting this flag lets visdom pre-fetch all environments upon startup.
 11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
+13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 
@@ -1492,7 +1493,9 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
-Masked entries in a NumPy masked array are excluded from each violin's samples.
+PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached and moved to
+CPU automatically), and masked entries in a NumPy masked array are excluded
+from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1500,9 +1503,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.showbox`: overlay a mini box plot inside the violin (`bool`; default = `True`)
 - `opts.showmeanline`: overlay the mean line (`bool`; default = `True`)
 - `opts.points`: which raw points to show alongside the violin, one of `'all'`, `'outliers'`, `'suspectedoutliers'`, or `False` (default = `False`)
-- `opts.jitter`: amount of jitter applied to displayed points (`float` in `[0, 1]`; default = `0.3`)
+- `opts.jitter`: amount of jitter applied to displayed points (finite number in `[0, 1]`; default = `0.3`)
 - `opts.orientation`: `'v'` for vertical or `'h'` for horizontal violins (default = `'v'`)
-- `opts.bandwidth`: bandwidth of the kernel density estimate (`None` lets Plotly choose automatically)
+- `opts.bandwidth`: bandwidth of the kernel density estimate (positive finite number, or `None` to let Plotly choose automatically)
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
@@ -1574,7 +1577,7 @@ equal-length arrays:
 
 - `source`: source node index of each link (`N` array of ints)
 - `target`: target node index of each link (`N` array of ints)
-- `value` : magnitude of each link (`N` array of finite, non-negative numbers)
+- `value` : magnitude of each link (`N` array of finite, non-negative real numbers)
 
 `labels` is an optional list of node names. If omitted, nodes are referenced
 by their index alone.
@@ -1674,6 +1677,8 @@ The following `opts` are generic in the sense that they are the same for all vis
 - `opts.margintop`   : top margin (in pixels)
 - `opts.marginbottom`: bottom margin (in pixels)
 - `opts.caption`     : caption displayed below the plot (`string`; optional)
+
+On a log axis, `xtickmin`, `xtickmax`, `ytickmin` and `ytickmax` are data values, not exponents: use `10` and `1000`, not `1` and `3`.
 
 `opts` are passed as dictionary in python scripts.You can pass `opts` like:
 
