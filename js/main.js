@@ -343,6 +343,8 @@ const App = () => {
   // process single pane
   const processPane = (newPane, newPanes, newLayout) => {
     if (newPane.command == 'window_update') {
+      // the pane was closed after this patch was queued
+      if (!(newPane.win in newPanes)) return false;
       let mutated = jsonpatch.applyPatch(
         newPanes[newPane.win],
         newPane.content,
@@ -572,7 +574,12 @@ const App = () => {
     if (sessionInfo.readonly) {
       return;
     }
-    Object.keys(storeData.panes).map((paneID) => {
+    // include new panes that are queued but not shown yet
+    const paneIDs = new Set([
+      ...Object.keys(storeData.panes),
+      ...Object.keys(_pendingPanesVersions.current),
+    ]);
+    paneIDs.forEach((paneID) => {
       closePane(paneID, false, false);
     });
     setStoreData((prev) => ({
@@ -1225,6 +1232,7 @@ const App = () => {
         setShowAllEnvWindows(newVal);
         localStorage.setItem('showAllEnvWindows', newVal.toString());
         if (selection.envIDs.length > 1) {
+          dropPendingPanes();
           setStoreData((prev) => ({ ...prev, panes: {}, layout: [] }));
           sendEnvQuery(selection.envIDs, newVal);
         }

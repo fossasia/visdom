@@ -315,6 +315,29 @@ test('a pane closed while updates stream stays closed', async ({ page }) => {
   await expect(page.locator(gridItem)).toHaveCount(2);
 });
 
+// Keeps updates queued until releaseBatch, so that a test does not depend on
+// what happens to arrive within the 100 ms before a batch is processed.
+async function holdBatch(page) {
+  await page.evaluate(() => {
+    const original = window.setTimeout;
+    const held = [];
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 100) return original(callback, delay, ...args);
+      return held.push(() => callback(...args));
+    };
+    window.heldBatches = () => held.length;
+    window.releaseBatch = () => {
+      window.setTimeout = original;
+      held.forEach((run) => original(run, 0));
+    };
+  });
+}
+
+const batchIsHeld = (page) =>
+  expect.poll(() => page.evaluate(() => window.heldBatches())).toBe(1);
+
+const releaseBatch = (page) => page.evaluate(() => window.releaseBatch());
+
 test('closing a pane keeps the updates queued for the others', async ({
   page,
 }) => {
@@ -322,11 +345,40 @@ test('closing a pane keeps the updates queued for the others', async ({
   await openThreePanes(page, env);
 
   const before = await plottedPoints(page, 'batching 1');
+  await holdBatch(page);
   runPython(appendAndCloseScript, [env]);
-
+  await batchIsHeld(page);
   await expect(page.locator(gridItem)).toHaveCount(2);
+  await releaseBatch(page);
+
   await expect.poll(() => plottedPoints(page, 'batching 1')).toBe(before + 2);
   await expect(page.locator(gridItem)).toHaveCount(2);
+});
+
+test('clearing an environment also closes a pane that is still queued', async ({
+  page,
+  request,
+}) => {
+  const env = newEnv();
+  await openThreePanes(page, env);
+
+  await holdBatch(page);
+  runPython(captionScript, [env, 'queued', '0', '1']);
+  await batchIsHeld(page);
+  await page.locator('#clear-button').click();
+  await page.locator('#clear-button').click();
+  await expect(page.locator(gridItem)).toHaveCount(0);
+  await releaseBatch(page);
+
+  const panes = async () => {
+    const response = await request.post('/win_data', {
+      data: { eid: env, win: null },
+    });
+    return Object.keys(await response.json());
+  };
+  await expect.poll(panes).toEqual([]);
+  await page.waitForTimeout(500);
+  await expect(page.locator(gridItem)).toHaveCount(0);
 });
 
 test('switching environments while updates stream shows the new one', async ({
@@ -336,14 +388,22 @@ test('switching environments while updates stream shows the new one', async ({
   runPython(createScript, [`${env}b`]);
   await openThreePanes(page, `${env}a`);
 
+  // a different number of points tells the two environments apart
   const before = await plottedPoints(page, 'batching 0');
-  streamPython(appendScript, [`${env}a`, 'pane0', '160', '0.01']);
-  await expect
-    .poll(() => plottedPoints(page, 'batching 0'))
-    .toBeGreaterThan(before);
+  runPython(appendScript, [`${env}b`, 'pane0', '5', '0']);
 
+  await holdBatch(page);
+  runPython(appendScript, [`${env}a`, 'pane0', '2', '0']);
+  await batchIsHeld(page);
   await page.locator('button[title="Next Environment"]').click();
+  await expect(
+    page.locator('.navbar-form .rc-tree-select-selection-item')
+  ).toHaveAttribute('title', `${env}b`);
+  await expect(page.locator(gridItem)).toHaveCount(0);
+  // let the panes of the new environment join the queue
+  await page.waitForTimeout(1000);
+  await releaseBatch(page);
 
   await expect(page.locator(gridItem)).toHaveCount(3);
-  expect(await plottedPoints(page, 'batching 0')).toBe(before);
+  await expect.poll(() => plottedPoints(page, 'batching 0')).toBe(before + 5);
 });
