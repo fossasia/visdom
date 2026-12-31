@@ -982,7 +982,8 @@ def _dates_to_text(values):
         if np.datetime_data(data.dtype)[0] == "Y":
             # "2026" alone would be read as a number, "2026-01-01" is a date.
             data = data.astype("datetime64[D]")
-        text = np.datetime_as_string(data).astype(object)
+        # A single date gives a plain string here, asarray makes it an array.
+        text = np.asarray(np.datetime_as_string(data), dtype=object)
         text[np.isnat(data)] = None
     elif data.dtype.kind == "O":
         dates = [
@@ -1010,8 +1011,8 @@ def _dates_to_text(values):
 def _stackable_dates(*columns):
     """Return ``columns`` ready to be stacked, with dates as text.
 
-    Stacking next to numbers turns booleans into 0 and 1. Next to text it
-    would not, so they are converted here. Columns can be None.
+    Stacking a boolean array next to numbers gives 0 and 1. Next to text it
+    would not, so it is converted here. Columns can be None.
     """
     texts = [None if column is None else _dates_to_text(column) for column in columns]
     if all(text is column for text, column in zip(texts, columns)):

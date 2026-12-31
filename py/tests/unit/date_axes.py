@@ -180,6 +180,27 @@ def test_dates_can_be_appended(capture_send, name):
     assert sent["data"][0]["y"] == [1.0]
 
 
+def test_append_with_dates_creates_a_missing_window(capture_send):
+    sent = _sent(
+        capture_send,
+        lambda v: v.line(Y=Y, X=DAYS, win="w", update="append"),
+        win_exists=False,
+    )
+
+    assert sent["data"][0]["x"] == TEXT
+
+
+@pytest.mark.parametrize("update", ["replace", "insert", "new"])
+def test_a_named_line_can_be_replaced_with_dates(capture_send, update):
+    sent = _sent(
+        capture_send,
+        lambda v: v.line(Y=Y, X=DAYS, win="w", update=update, name="loss"),
+    )
+
+    assert sent["append"] is False
+    assert sent["data"][0]["x"] == TEXT
+
+
 def test_scatter_accepts_dates_with_labels(capture_send):
     points = np.array(list(zip(DAYS, Y)), dtype=object)
     first, second = _traces(capture_send, lambda v: v.scatter(points, [1, 2, 1]))
@@ -206,6 +227,23 @@ def test_stem_accepts_dates(capture_send):
 
     assert trace["x"] == [TEXT[0], TEXT[0], None, TEXT[1], TEXT[1], None]
     assert trace["y"] == [0.0, 1.0, None, 0.0, 2.0, None]
+
+
+@pytest.mark.parametrize(
+    "day, expected",
+    [
+        (np.datetime64("2026-01-01"), "2026-01-01"),
+        (np.datetime64("2026", "Y"), "2026-01-01"),
+        (np.datetime64("NaT", "D"), None),
+        (datetime.date(2026, 1, 1), "2026-01-01"),
+    ],
+    ids=["datetime64", "year", "nat", "date"],
+)
+def test_stem_accepts_a_single_date(capture_send, day, expected):
+    (trace,) = _traces(capture_send, lambda v: v.stem(X=Y[:1], Y=day))
+
+    assert trace["x"] == [expected, expected, None]
+    assert trace["y"] == [0.0, 1.0, None]
 
 
 def test_stem_series_share_dates(capture_send):
