@@ -614,6 +614,111 @@ class TestJsonSafe(unittest.TestCase):
         self.assertEqual(_json_safe(True), True)
         self.assertIsNone(_json_safe(None))
 
+    def test_builtin_scalar_leaves_do_not_add_numpy_type_lookups(self):
+        from visdom.tracking import core
+
+        class CountingNumpy:
+            def __init__(self):
+                self.lookups = []
+
+            def __getattr__(self, name):
+                self.lookups.append(name)
+                return getattr(real_numpy, name)
+
+        real_numpy = core.np
+        proxy = CountingNumpy()
+        scalars = [None, False, True, 0, 42, "label", 1.5, -0.0]
+        nonfinite = [float("nan"), float("inf"), float("-inf")]
+        original = {"data": [{"x": (scalars + nonfinite) * 32}]}
+        skeleton = {"data": [{"x": []}]}
+        for as_null in (False, True):
+            with self.subTest(non_finite_as_null=as_null):
+                with patch.object(core, "np", proxy):
+                    proxy.lookups.clear()
+                    core._json_safe(skeleton, non_finite_as_null=as_null)
+                    container_lookups = proxy.lookups[:]
+                    proxy.lookups.clear()
+                    safe = core._json_safe(original, non_finite_as_null=as_null)
+                expected_nonfinite = (
+                    [None] * 3 if as_null else ["NaN", "Infinity", "-Infinity"]
+                )
+                self.assertEqual(
+                    safe, {"data": [{"x": (scalars + expected_nonfinite) * 32}]}
+                )
+                json.dumps(safe, allow_nan=False)
+                self.assertIsNot(safe, original)
+                self.assertIsNot(safe["data"], original["data"])
+                self.assertIsNot(safe["data"][0], original["data"][0])
+                self.assertIsNot(safe["data"][0]["x"], original["data"][0]["x"])
+                safe["data"][0]["x"][0] = "changed"
+                self.assertIsNone(original["data"][0]["x"][0])
+                self.assertIs(original["data"][0]["x"][8], nonfinite[0])
+                self.assertEqual(proxy.lookups, container_lookups)
+
+    def test_scalar_fast_path_respects_depth_boundary(self):
+        from visdom.tracking.core import _json_safe
+
+        marker = "<max nesting depth exceeded>"
+        for value in (None, True, 1, "s", 1.5, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                self.assertEqual(_json_safe(value, _depth=2, _max_depth=1), marker)
+                self.assertEqual(
+                    _json_safe({"x": [value]}, _max_depth=1), {"x": [marker]}
+                )
+                expected = _json_safe(value)
+                self.assertEqual(
+                    _json_safe({"x": [value]}, _max_depth=2), {"x": [expected]}
+                )
+
+    def test_scalar_subclasses_keep_existing_coercion_order(self):
+        import numpy as np
+        from visdom.tracking.core import _json_safe
+
+        class IntSubclass(int):
+            pass
+
+        class StrSubclass(str):
+            pass
+
+        class FloatSubclass(float):
+            pass
+
+        class NumpyFloatSubclass(np.float64):
+            def item(self):
+                return 7.5
+
+        for value in (IntSubclass(42), StrSubclass("s"), FloatSubclass(1.5)):
+            self.assertIs(_json_safe(value), value)
+        self.assertEqual(_json_safe(FloatSubclass("inf")), "Infinity")
+        self.assertIsNone(_json_safe(FloatSubclass("nan"), non_finite_as_null=True))
+        self.assertEqual(_json_safe(NumpyFloatSubclass(1.5)), 7.5)
+        for value in (np.float64(1.5), np.float32(1.5)):
+            result = _json_safe(value)
+            self.assertIs(type(result), float)
+            self.assertEqual(result, 1.5)
+
+    def test_numpy_nonfinite_nulls_are_copied_recursively(self):
+        import numpy as np
+        from visdom.tracking.core import _json_safe
+
+        array = np.array([[1.5, np.nan, np.inf, -np.inf]])
+        original = {"array": array, "scalars": (np.int64(42), np.bool_(True))}
+        for as_null in (False, True):
+            with self.subTest(non_finite_as_null=as_null):
+                safe = _json_safe(original, non_finite_as_null=as_null)
+                expected = [None] * 3 if as_null else ["NaN", "Infinity", "-Infinity"]
+                self.assertEqual(
+                    safe, {"array": [[1.5] + expected], "scalars": [42, True]}
+                )
+                self.assertIs(type(safe["scalars"][0]), int)
+                self.assertIs(type(safe["scalars"][1]), bool)
+                json.dumps(safe, allow_nan=False)
+                safe["array"][0][0] = 9
+                self.assertEqual(array[0, 0], 1.5)
+                self.assertTrue(np.isnan(array[0, 1]))
+                self.assertTrue(np.isposinf(array[0, 2]))
+                self.assertTrue(np.isneginf(array[0, 3]))
+
     def test_nested_dict_and_list_are_rebuilt_not_aliased(self):
         from visdom.tracking.core import _json_safe
 
