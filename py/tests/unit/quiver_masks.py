@@ -29,5 +29,7 @@ def test_masked_arrow_is_not_drawn(capture_send, masked, normalize):
     # Two shafts of three points come first, then two heads of four. Only the
     # first arrow has a line: its shaft, and the two sides of its head.
     assert np.flatnonzero(finite[:-1] & finite[1:]).tolist() == [0, 6, 7]
+    # The hidden arrow is longer, but must not change the length of this one.
+    assert points[1].tolist() == [normalize or 1, 0]
     np.testing.assert_array_equal(arrows[masked].data, original.data)
     np.testing.assert_array_equal(arrows[masked].mask, original.mask)
