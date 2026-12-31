@@ -347,9 +347,9 @@ const App = () => {
 
   const unescapePointer = (seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~');
 
-  // Copy-on-write only along patched JSON Pointer paths so applyPatch never
-  // mutates React's previous pane snapshot without cloning whole trace arrays.
-  const clonePatchedPaths = (doc, ops) => {
+  // Copy-on-write per op along patched JSON Pointer paths so earlier removals
+  // shifting array indices cannot cause a later nested edit to mutate prevDoc.
+  const applyPatchCopyOnWrite = (doc, ops) => {
     const root = shallowClone(doc);
     if (!Array.isArray(ops)) return root;
     const cloned = new Set([root]);
@@ -362,10 +362,11 @@ const App = () => {
       parent[key] = copy;
       return copy;
     };
+    let current = root;
     const clonePointer = (pointer) => {
       if (typeof pointer !== 'string' || !pointer.startsWith('/')) return;
       const segments = pointer.slice(1).split('/').map(unescapePointer);
-      let cursor = root;
+      let cursor = current;
       for (let i = 0; i < segments.length - 1; i++) {
         if (cursor === null || typeof cursor !== 'object') return;
         const seg = segments[i];
@@ -382,11 +383,14 @@ const App = () => {
       }
     };
     ops.forEach((op) => {
-      if (!op || typeof op !== 'object') return;
-      clonePointer(op.path);
-      if (op.from) clonePointer(op.from);
+      if (op && typeof op === 'object') {
+        clonePointer(op.path);
+        if (op.from) clonePointer(op.from);
+      }
+      current = jsonpatch.applyPatch(current, [op], false, true).newDocument;
+      if (current && typeof current === 'object') cloned.add(current);
     });
-    return root;
+    return current;
   };
 
   // process single pane
@@ -394,13 +398,26 @@ const App = () => {
     if (newPane.command == 'window_update') {
       // the pane was closed after this patch was queued
       if (!(newPane.win in newPanes)) return false;
-      const docCopy = clonePatchedPaths(newPanes[newPane.win], newPane.content);
-      newPane = jsonpatch.applyPatch(
-        docCopy,
-        newPane.content,
-        false,
-        true
-      ).newDocument;
+      const prevDoc = newPanes[newPane.win];
+      if (prevDoc.type === 'embeddings') {
+        newPane = applyPatchCopyOnWrite(prevDoc, newPane.content);
+      } else {
+        // Keep PlotPane's layout-reference invariants intact for non-embedding
+        // panes (seenLayouts and 3D camera checks rely on nextLayout === prev).
+        let mutated = jsonpatch.applyPatch(
+          prevDoc,
+          newPane.content,
+          false,
+          true
+        ).newDocument;
+        let contentCopy = mutated.content;
+        if (contentCopy !== null && typeof contentCopy === 'object') {
+          contentCopy = Array.isArray(contentCopy)
+            ? contentCopy.slice()
+            : Object.assign({}, contentCopy);
+        }
+        newPane = Object.assign({}, mutated, { content: contentCopy });
+      }
     }
 
     let exists = newPane.id in newPanes;
