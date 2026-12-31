@@ -456,6 +456,9 @@ Track experiment metadata (hyper-parameters, metrics, tags) alongside your plots
 
 Framework-specific logging bridges that wrap the Visdom API so training loops stay focused on training. Each logger lives in its own submodule and handles window creation, step tracking, and throttling internally. None of the framework packages below are part of Visdom's own install — each logger imports its framework lazily and raises a clear `ImportError` with the `pip install` command if it's missing.
 
+
+
+
 ### PyTorch
 
 **Requirements:** `pip install visdom torch`
@@ -580,6 +583,64 @@ def on_before_optimizer_step(self, optimizer):
 **Note:** values that don't convert to a float (non-numeric strings, multi-element tensors, `None`) are skipped with a warning rather than raising.
 
 See `example/train_lightning_example.py` for a full working example.
+
+### PyTorch Profiler
+
+**Requirements:** `pip install visdom torch`
+
+`visdom.loggers.VisdomProfilerLogger` visualizes operator-level performance statistics collected by `torch.profiler`.
+
+It displays:
+- An operator summary table with call counts, CPU timing, device timing, and memory usage.
+- A bar chart of the top operators by CPU execution time.
+- A device execution-time chart when device profiling data is available.
+- A memory chart when memory statistics are available.
+
+PyTorch is not imported by Visdom's profiler logger. Users who do not use PyTorch do not need to install it.
+
+```python
+import torch
+import visdom
+from torch.profiler import ProfilerActivity, profile
+from visdom.loggers import VisdomProfilerLogger
+
+viz = visdom.Visdom()
+logger = VisdomProfilerLogger(
+    viz,
+    env="model-profiling",
+    top_k=20,
+)
+
+activities = [ProfilerActivity.CPU]
+if torch.cuda.is_available():
+    activities.append(ProfilerActivity.CUDA)
+
+model = torch.nn.Linear(128, 10)
+inputs = torch.randn(32, 128)
+
+with profile(
+    activities=activities,
+    record_shapes=True,
+    profile_memory=True,
+) as prof:
+    model(inputs)
+
+# Log the completed profiling session.
+logger.log(prof)
+```
+
+**Parameters:**
+- `viz`: connected `visdom.Visdom()` client.
+- `env`: Visdom environment name (default: generated profiler environment).
+- `top_k`: maximum number of operators to display (default: `20`).
+- `summary_win`: summary table window ID.
+- `cpu_win`: CPU timing chart window ID.
+- `device_win`: device timing chart window ID.
+- `memory_win`: memory chart window ID.
+
+Device timing and memory charts are only created when the profiler provides corresponding nonzero statistics. CPU-only profiling is supported.
+
+See `example/train_profiler_example.py` for a complete example.
 
 ### scikit-learn
 

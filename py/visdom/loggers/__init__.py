@@ -8,9 +8,14 @@
 from visdom.pytorch import VisdomLogger
 from visdom.loggers.sklearn import VisdomSklearnLogger
 from visdom.loggers.system_monitor import VisdomSystemMonitor
+from visdom.loggers.profiler import VisdomProfilerLogger
 
-__all__ = ["VisdomLogger", "VisdomSklearnLogger", "VisdomSystemMonitor"]
-
+__all__ = [
+    "VisdomLogger",
+    "VisdomSklearnLogger",
+    "VisdomSystemMonitor",
+    "VisdomProfilerLogger",
+]
 try:
     from visdom.loggers.xgboost import VisdomXGBLogger
 
