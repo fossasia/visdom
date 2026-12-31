@@ -39,6 +39,7 @@ from visdom.tracking.restore import (
     validate_delay,
 )
 from visdom.utils.server_utils import (
+    LazyEnvData,
     broadcast_envs,
     check_auth,
     check_readonly_message,
@@ -391,14 +392,25 @@ class RestoreRunHandler(BaseHandler):
                 target = self.state.get(eid)
                 # /win_data can replace all panes without replacing the env.
                 panes = None
+                # Read the marker without materialising a cold env on the loop.
+                pane_revision = (
+                    target.pane_map_revision
+                    if isinstance(target, LazyEnvData)
+                    else None
+                )
 
                 def check_target():
                     if delete_watch.deleted:
                         raise _RunTargetChangedError(
                             "target environment was deleted during replay"
                         )
-                    if self.state.get(eid) is not target or (
-                        panes is not None and target["jsons"] is not panes
+                    if (
+                        self.state.get(eid) is not target
+                        or (
+                            pane_revision is not None
+                            and target.pane_map_revision != pane_revision
+                        )
+                        or (panes is not None and target["jsons"] is not panes)
                     ):
                         raise _RunTargetChangedError(
                             "target environment was replaced during replay"
