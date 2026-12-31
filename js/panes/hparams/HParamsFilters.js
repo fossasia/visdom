@@ -46,7 +46,8 @@ const RangeFilter = ({ spec, entry, onChange }) => {
     if (value <= sliderMin) return spec.min;
     if (value >= sliderMax) return spec.max;
     const proportion = value / 100;
-    return spec.min * (1 - proportion) + spec.max * proportion;
+    const interpolated = spec.min * (1 - proportion) + spec.max * proportion;
+    return Number(interpolated.toPrecision(15));
   };
   const [dragging, setDragging] = useState(null);
   const sliderValue = dragging || bounds.map(toSliderValue);
