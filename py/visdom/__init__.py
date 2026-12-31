@@ -3683,6 +3683,8 @@ class Visdom(object):
 
         labels_normalized, _, _ = _normalize_labels(labels)
         _, label_groups = np.unique(labels_normalized, return_inverse=True)
+        # A pandas Series looks labels[i] up by index, not by position.
+        labels = list(labels)
         points = [
             {
                 "group": int(label_groups[i]),
