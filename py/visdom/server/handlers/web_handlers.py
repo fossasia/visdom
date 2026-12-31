@@ -12,7 +12,6 @@ and processing the web events themselves and interfacing with the server as
 necessary, but defers underlying manipulations of the server's data to
 the data_model itself.
 """
-
 import asyncio
 import getpass
 import hmac
@@ -21,12 +20,15 @@ import jsonpatch
 import logging
 import math
 import os
+import re
+import posixpath
 import uuid
 from collections import OrderedDict
 
 from collections.abc import Mapping, Sequence
 
 import tornado.escape
+import tornado.web
 from visdom.utils.shared_utils import (
     copy_json_data,
     get_rand_id,
@@ -41,6 +43,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     ensure_env_loaded,
     ensure_env_present,
+    metadata_write_lock,
     hold_envs,
     check_readonly_message,
     reject_readonly,
@@ -72,6 +75,7 @@ from visdom.utils.server_utils import (
     LazyEnvData,
     check_max_points,
     trim_plot_points,
+    with_default_colorscale,
 )
 from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
@@ -80,6 +84,7 @@ from visdom.experiments import (
     Experiment,
     ExperimentStore,
     ExperimentFinishedError,
+    METADATA_KEY,
     QueryParseError,
     retarget_experiment,
     STATUS_FINISHED,
@@ -305,7 +310,7 @@ class UpdateHandler(BaseHandler):
                 if val is None:
                     continue
                 if key == "scene":
-                    if not scene_update_is_noop(content, val):
+                    if not scene_update_is_noop(content, val, args.get("opts")):
                         return False
                 elif current.get(key) != val:
                     return False
@@ -709,9 +714,16 @@ class UpdateHandler(BaseHandler):
         pdata = p["content"]["data"]
 
         new_data = args.get("data")
-        p = update_window(p, args)
         name = args.get("name")
         delete = args.get("delete")
+        if name is not None and not delete and len(new_data) != 1:
+            raise tornado.web.HTTPError(
+                400, reason="a named trace update takes exactly one data entry"
+            )
+        # Resolve target traces before update_window() so any legend rename in
+        # opts does not hide the existing trace from this update's own lookup.
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the
         # deletion. Ask about the delete flag first. ``not new_data`` also covers
@@ -719,12 +731,6 @@ class UpdateHandler(BaseHandler):
         if not delete and name is None and not new_data:
             return p  # we only updated the opts or layout
         append = args.get("append")
-
-        if name is not None and not delete and len(new_data) != 1:
-            raise tornado.web.HTTPError(
-                400, reason="a named trace update takes exactly one data entry"
-            )
-        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
 
         # Delete a trace
         if delete:
@@ -734,10 +740,12 @@ class UpdateHandler(BaseHandler):
 
         # add new heatmap data if plot has been deleted previously
         if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            trace = dict(new_data[0])
-            if name is not None:
-                trace["name"] = name
-            pdata.append(trace)
+            # ``opts.nancolor`` sends a background trace ahead of the values.
+            for trace in new_data:
+                trace = dict(with_default_colorscale(trace))
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
         # update heatmap
@@ -1369,9 +1377,25 @@ class ForkEnvHandler(BaseHandler):
             # would raise, and forking whatever replaced it is not what was
             # asked for.
             raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
-        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        forked_env = retarget_experiment(snapshot_env(source), eid)
+        # Read only tags, and capture them before another write can replace
+        # the live metadata while the fork's own snapshot is being saved.
+        metadata = forked_env.get("experiment")
+        raw_tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+        tags = {}
+        if isinstance(raw_tags, list):
+            for tag in raw_tags:
+                if isinstance(tag, Mapping) and isinstance(tag.get("key"), str):
+                    value = tag.get("value", "")
+                    # The dashboard interpolates tag values into text labels.
+                    if value is None or isinstance(value, (str, int, float, bool)):
+                        tags[tag["key"]] = value
+        handler.state[eid] = forked_env
         await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
+        # A pending tag snapshot may still refer to the previous use of this ID.
+        if handler.state.get(eid) is forked_env:
+            broadcast_tags(handler, eid, tags)
 
         handler.write(eid)
 
@@ -1402,12 +1426,23 @@ class EnvHandler(BaseHandler):
 
     @check_auth
     async def post(self, args):
-        msg_args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        msg_args = _decode_json_body(self.request.body)
+        # Check both fields before acting on either: a sid loads an environment
+        # and an eid creates one, so a bad eid must not slip in after a good sid.
+        sid = msg_args.get("sid")
+        if "sid" in msg_args and not isinstance(sid, str):
+            raise tornado.web.HTTPError(400, reason="sid must be a string")
+        if "eid" in msg_args:
+            new_eid = msg_args["eid"]
+            if not isinstance(new_eid, str) or not new_eid.strip():
+                raise tornado.web.HTTPError(
+                    400, reason="eid must be a non-empty string"
+                )
         if "sid" in msg_args:
-            sid = msg_args["sid"]
-            if sid in self.subs:
+            # A queue overflow can unregister this viewer while warm_env runs.
+            # Keep the original socket, which ignores writes once closed.
+            socket = self.subs.get(sid)
+            if socket is not None:
                 eid = escape_eid(args)
                 try:
                     with hold_envs(self, [eid]):
@@ -1415,7 +1450,7 @@ class EnvHandler(BaseHandler):
                     load_env(
                         self.state,
                         eid,
-                        self.subs[sid],
+                        socket,
                         self.storage,
                         undo_count,
                         warmed=True,
@@ -1425,11 +1460,11 @@ class EnvHandler(BaseHandler):
                         self,
                         "Could not load environment: invalid environment JSON format",
                         type="error",
-                        target_subs=[self.subs[sid]],
+                        target_subs=[socket],
                     )
                     return
         if "eid" in msg_args:
-            eid = escape_eid(msg_args["eid"])
+            eid = escape_eid(new_eid)
             if eid not in self.state:
                 if self.readonly:
                     reject_readonly(self)
@@ -1486,7 +1521,8 @@ class CompareHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="invalid required field: 'sid'")
 
         show_all = body.get("show_all", False)
-        if sid and sid in self.subs:
+        socket = self.subs.get(sid) if sid else None
+        if socket is not None:
             eids = [escape_eid(eid) for eid in args.split("+")]
             try:
                 # comparison reads every named env in full, and reads it from
@@ -1498,7 +1534,7 @@ class CompareHandler(BaseHandler):
                     compare_envs(
                         self.state,
                         eids,
-                        self.subs[sid],
+                        socket,
                         self.storage,
                         show_all=show_all,
                         warmed=True,
@@ -1508,7 +1544,7 @@ class CompareHandler(BaseHandler):
                     self,
                     "Could not compare environments: invalid environment JSON format",
                     type="error",
-                    target_subs=[self.subs[sid]],
+                    target_subs=[socket],
                 )
                 return
 
@@ -1750,12 +1786,64 @@ class ErrorHandler(BaseHandler):
         raise tornado.web.HTTPError(status_code)
 
 
+#: Maximum serialized size (100 MiB) shared by ``/download_env`` and ``/upload_env``.
+MAX_ENV_JSON_BYTES = 100 * 1024 * 1024
+
+
+def _format_env_size_limit(max_bytes):
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)}MB"
+    return f"{max_bytes} bytes"
+
+
+class DownloadEnvHandler(BaseHandler):
+    @check_auth
+    async def get(self):
+        # Require the exact ID shown in the selector. Normalizing a missing ID
+        # could otherwise serve a different environment (e.g. a/b -> a_b).
+        requested = self.get_query_argument("eid", "", strip=False)
+        eid = escape_eid(requested)
+        if not eid or eid != requested:
+            raise tornado.web.HTTPError(404)
+
+        env = await ensure_env_loaded(self, eid)
+        if env is None:
+            raise tornado.web.HTTPError(404)
+
+        # Only export the two fields consumed by UploadEnvHandler.
+        payload = snapshot_env({"jsons": env["jsons"], "reload": env["reload"]})
+        body = await asyncio.to_thread(
+            json.dumps, payload, cls=NanSafeEncoder, separators=(",", ":")
+        )
+        max_bytes = MAX_ENV_JSON_BYTES
+        if len(body.encode("utf-8")) > max_bytes:
+            self.set_status(413)
+            self.set_header("Content-Type", "application/json; charset=UTF-8")
+            self.set_header("Cache-Control", "no-store")
+            self.write(
+                {
+                    "success": False,
+                    "error": (
+                        "Environment JSON is too large to restore via upload. "
+                        f"Max {_format_env_size_limit(max_bytes)}"
+                    ),
+                }
+            )
+            return
+        name = re.sub(r"[^a-zA-Z0-9_-]", "_", eid)[:200]
+        self.set_header("Content-Type", "application/json; charset=UTF-8")
+        self.set_header(
+            "Content-Disposition", f'attachment; filename="visdom-{name}.json"'
+        )
+        self.set_header("Cache-Control", "no-store")
+        self.write(body)
+
+
 class UploadEnvHandler(BaseHandler):
     @check_auth
     @check_readonly_message("Uploads are disabled while the server is in readonly mode")
     async def post(self):
-        # 100mb file size limit
-        MAX_SIZE = 100 * 1024 * 1024
+        max_bytes = MAX_ENV_JSON_BYTES
 
         if "file" not in self.request.files:
             self.set_status(400)
@@ -1766,12 +1854,14 @@ class UploadEnvHandler(BaseHandler):
         filename = file_info["filename"]
         body = file_info["body"]
 
-        if len(body) > MAX_SIZE:
+        if len(body) > max_bytes:
             self.set_status(413)
             self.write(
                 {
                     "success": False,
-                    "error": f"File is too large. Max {MAX_SIZE//(1024*1024)}MB",
+                    "error": (
+                        f"File is too large. Max {_format_env_size_limit(max_bytes)}"
+                    ),
                 }
             )
             return
@@ -1791,7 +1881,9 @@ class UploadEnvHandler(BaseHandler):
         uid = uuid.uuid4().hex[:8]
         new_eid = f"uploaded_{uid}"
         if filename.endswith(".json"):
-            suggested_name = escape_eid(os.path.basename(filename[:-5]))
+            suggested_name = escape_eid(
+                posixpath.basename(filename[:-5]).replace(":", "_")
+            )
             if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
@@ -1821,8 +1913,92 @@ def _no_write(eid, env):
     """
 
 
+def _alert_state_of(env):
+    """``env``'s alert rules as they stand, in the shape they go back in.
+
+    A copy of each rule, because the rules are folded in place: the list on the
+    record is the same list the next write serialises, so holding a reference
+    would hold the state after the change rather than the state before it.
+
+    Only the rules are copied, not the record. The rest of it is what the
+    request carried and what a retry carries again, while a rule's streak and
+    ``fire_count`` are derived state a retry cannot rebuild -- a firing that
+    has been spent is spent until the streak breaks.
+
+    An environment with no record yet answers with no rules rather than with
+    "nothing to go back to". Its first write creating the record is somebody
+    else's problem, but a rule *inside* that record is this one's: left there
+    by a write that failed, it would be read back by the next GET and folded
+    by the next metric, while nothing on disk has ever heard of it.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return []
+    alerts = blob.get("alerts")
+    if not isinstance(alerts, list):
+        return []
+    return [dict(rule) if isinstance(rule, dict) else rule for rule in alerts]
+
+
+def _metric_count_of(env):
+    """How many observations ``env``'s record holds.
+
+    Metrics are only ever appended, so this count is all it takes to take a
+    request's observations back out again.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return 0
+    metrics = blob.get("metrics")
+    return len(metrics) if isinstance(metrics, list) else 0
+
+
+def _drop_metrics_after(blob, count):
+    """Cut ``blob``'s metric history back to its first ``count`` observations."""
+    metrics = blob.get("metrics")
+    if isinstance(metrics, list) and len(metrics) > count:
+        blob["metrics"] = metrics[:count]
+
+
+def _restore_alert_state(env, before, after, metric_count):
+    """Put ``before`` back on ``env``'s record, after a write of it failed.
+
+    The fold runs on the loop and the write of what it produced runs off it, so
+    a save that raises leaves behind a rule that has counted an observation
+    nobody will ever be told about: ``observe`` fires on the streak reaching
+    ``for_steps`` exactly, so a streak left standing at ``for_steps`` cannot
+    fire again until something breaks it, and the notification for that run is
+    gone rather than merely late. Putting the rules back means the retry the
+    500 asks for folds the observation again and fires on it. A rule the failed
+    request set is taken back out the same way, so a write answered with a 500
+    never leaves its rule live for the next GET to read or the next write to
+    persist.
+
+    The observations the request appended are taken out with them. Left in,
+    they would reach disk with the next save next to rules that never counted
+    them, and a retry would log them a second time.
+
+    Every metadata write of one environment holds that environment's
+    :func:`metadata_write_lock` from before ``before`` is read until the save
+    has returned, so no other alert change can land between the two: ``before``
+    is the last committed rule list, and restoring it reverts this request's
+    change and nothing else. ``after`` is checked all the same, for a record
+    replaced wholesale by something outside this path -- an environment
+    reloaded or overwritten while the save was in flight -- where the rules on
+    it are no longer this request's to put back.
+    """
+    blob = env.get(METADATA_KEY)
+    if not isinstance(blob, dict):
+        return
+    live = blob.get("alerts")
+    if not isinstance(live, list) or live != after:
+        return
+    blob["alerts"] = before
+    _drop_metrics_after(blob, metric_count)
+
+
 async def _write_experiment_metadata(handler, eid, mutate):
-    """Apply one metadata change to ``eid``'s env; return it and whether it is new.
+    """Return the experiment, whether the env is new, and whether it survived the save.
 
     Both trips to disk stay off the loop -- the env is read through
     ``ensure_env_present`` and written through ``save_env_off_loop`` -- but the
@@ -1842,30 +2018,48 @@ async def _write_experiment_metadata(handler, eid, mutate):
     worker in the order the loop made them. ``mutate`` runs before the env is
     filed under ``state`` and before anything is queued, so a change the store
     rejects leaves behind neither a new environment nor a write.
+
+    A write that is attempted and *fails* is the other case: see
+    :func:`_restore_alert_state` for what is put back. The whole of it, from
+    the read to the saved file, runs under :func:`metadata_write_lock`, so
+    writes to one environment commit or roll back one at a time.
     """
-    is_new_env = eid not in handler.state
-    await ensure_env_present(handler, eid)
-    env = handler.state.get(eid)
-    if env is None:
-        env = {"jsons": {}, "reload": {}}
+    async with metadata_write_lock(handler, eid):
+        is_new_env = eid not in handler.state
+        await ensure_env_present(handler, eid)
+        env = handler.state.get(eid)
+        if env is None:
+            env = {"jsons": {}, "reload": {}}
 
-    # the env is handed over directly rather than through ``state.get``: it has
-    # just been materialised, and a store that went looking for it again would
-    # read the file for an env that has none -- on the loop.
-    experiment = mutate(
-        ExperimentStore(
-            handler.storage,
-            env_provider=lambda _eid, _env=env: _env,
-            persist=_no_write,
+        # read before the change, so a failed write has something to put back
+        alerts_before = _alert_state_of(env)
+        metrics_before = _metric_count_of(env)
+
+        # the env is handed over directly rather than through ``state.get``: it
+        # has just been materialised, and a store that went looking for it
+        # again would read the file for an env that has none -- on the loop.
+        experiment = mutate(
+            ExperimentStore(
+                handler.storage,
+                env_provider=lambda _eid, _env=env: _env,
+                persist=_no_write,
+            )
         )
-    )
-    if experiment is None:
-        return None, is_new_env
+        if experiment is None:
+            return None, is_new_env, False
 
-    if eid not in handler.state:
-        handler.state[eid] = env
-    await save_env_off_loop(handler, eid)
-    return experiment, is_new_env
+        # and read again after it, so the rollback can tell a record replaced
+        # from outside this path from the one this request left behind
+        alerts_after = _alert_state_of(env)
+
+        if eid not in handler.state:
+            handler.state[eid] = env
+        try:
+            await save_env_off_loop(handler, eid)
+        except Exception:
+            _restore_alert_state(env, alerts_before, alerts_after, metrics_before)
+            raise
+        return experiment, is_new_env, handler.state.get(eid) is env
 
 
 # ---- Experiment reads, as they run on the storage worker ---- #
@@ -1948,6 +2142,12 @@ class ExperimentLogHandler(BaseHandler):
 
     All three actions write, so the endpoint is rejected with 403 while the
     server runs in readonly mode.
+
+    The body is decoded by the shared ``_decode_json_body``. Malformed JSON, a
+    non-object body, Unicode whitespace JSON does not permit, and JSON nested
+    past the decoder's recursion limit are a 400 and store nothing. An empty
+    body, including one that holds only JSON whitespace, is read as ``{}`` and
+    logs the default experiment on ``main``.
     """
 
     VALID_ACTIONS = ("log", "metrics", "finish")
@@ -1970,6 +2170,10 @@ class ExperimentLogHandler(BaseHandler):
                 400, reason="unknown action {0!r}".format(action)
             )
 
+        raw_eid = args.get("eid")
+        if raw_eid is not None and not isinstance(raw_eid, str):
+            raise tornado.web.HTTPError(400, reason="'eid' must be a string")
+
         eid = extract_eid(args)
 
         if action == "metrics":
@@ -1984,7 +2188,11 @@ class ExperimentLogHandler(BaseHandler):
 
         try:
             if action == "log":
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.log_experiment(
@@ -2022,13 +2230,19 @@ class ExperimentLogHandler(BaseHandler):
                         rejected.append(error)
                         return None
 
-                experiment, is_new_env = await _write_experiment_metadata(
-                    handler, eid, apply_metrics
-                )
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(handler, eid, apply_metrics)
                 if rejected:
                     raise rejected[0]
             else:
-                experiment, is_new_env = await _write_experiment_metadata(
+                (
+                    experiment,
+                    is_new_env,
+                    still_current,
+                ) = await _write_experiment_metadata(
                     handler,
                     eid,
                     lambda store: store.finish_experiment(
@@ -2050,6 +2264,8 @@ class ExperimentLogHandler(BaseHandler):
         handler.mark_dirty(eid)
         if is_new_env:
             broadcast_envs(handler)
+        if still_current and action == "log" and tags is not None:
+            broadcast_tags(handler, eid, tags_to_mapping(experiment.tags))
 
         live_updates = getattr(handler, "live_updates", None)
         if live_updates is not None:
@@ -2062,10 +2278,7 @@ class ExperimentLogHandler(BaseHandler):
         "Experiment logging is disabled while the server is in readonly mode"
     )
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await self.wrap_func(self, args)
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentSearchHandler(BaseHandler):
@@ -2114,14 +2327,16 @@ class ExperimentSearchHandler(BaseHandler):
         A JSON body has no int/float distinction, so a client that sends ``10.0``
         means the index 10; anything with a fractional part is a mistake.
 
-        ``None`` means "as many as allowed": with a ``maximum`` it becomes that
-        maximum, and without one it stays unbounded. A value above ``maximum``
-        is coerced down rather than rejected, so raising a page size can never
-        turn a working request into a failing one.
+        ``None`` means "as many as allowed" where there is a ``maximum``, and
+        becomes that maximum. Without one (``offset``) it means the field was
+        left unset, and becomes ``default``: returning ``None`` there left the
+        caller adding it to an int, which raised and answered with a 500. A
+        value above ``maximum`` is coerced down rather than rejected, so raising
+        a page size can never turn a working request into a failing one.
         """
         value = args.get(field, default)
         if value is None:
-            return maximum
+            return default if maximum is None else maximum
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -2468,7 +2683,7 @@ class TagsHandler(BaseHandler):
             # and with every window in it, so setting one goes through the same
             # single writer as the rest: applied to the live env here, queued
             # onto the storage worker behind whatever the loop queued before it.
-            experiment, is_new_env = await _write_experiment_metadata(
+            experiment, is_new_env, still_current = await _write_experiment_metadata(
                 handler,
                 eid,
                 lambda store: store.update_tags(eid, args["tags"], append=append),
@@ -2479,7 +2694,8 @@ class TagsHandler(BaseHandler):
         tags = tags_to_mapping(experiment.tags)
         if is_new_env:
             broadcast_envs(handler)
-        broadcast_tags(handler, eid, tags)
+        if still_current:
+            broadcast_tags(handler, eid, tags)
         handler.write_json(tags)
 
     @check_auth
@@ -2723,7 +2939,7 @@ class RetireHandler(InternalHandler):
         older_than_days = payload.get("older_than_days")
         try:
             older_than_days = float(older_than_days)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.set_status(400)
             self.write({"error": "older_than_days must be a number"})
             return
@@ -2771,6 +2987,12 @@ class DropHandler(InternalHandler):
         if payload is None:
             return
 
+        workspace_id = payload.get("workspace_id")
+        if workspace_id is not None and not isinstance(workspace_id, str):
+            self.set_status(400)
+            self.write({"error": "workspace_id must be a string"})
+            return
+
         drop = getattr(self._app, "drop_workspace", None)
         if drop is None:
             self.set_status(503)
@@ -2778,7 +3000,7 @@ class DropHandler(InternalHandler):
             return
 
         try:
-            answer, pending = drop(payload.get("workspace_id"))
+            answer, pending = drop(workspace_id)
         except ValueError:
             self.set_status(400)
             self.write({"error": "workspace_id is not a workspace id"})

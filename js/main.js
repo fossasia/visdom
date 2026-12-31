@@ -34,7 +34,6 @@ import ApiContext from './api/ApiContext';
 import ApiProvider from './api/ApiProvider';
 import EventSystem from './EventSystem';
 import EnvModal from './modals/EnvModal';
-import ViewModal from './modals/ViewModal';
 import TextPane from './panes/TextPane';
 import {
   DEFAULT_LAYOUT,
@@ -49,7 +48,7 @@ import ToastContainer from './toasts/ToastContainer';
 import { showToast } from './toasts/toastEvents';
 import ConnectionIndicator from './topbar/ConnectionIndicator';
 import EnvControls from './topbar/EnvControls';
-import FilterControls from './topbar/FilterControls';
+import FilterControls, { parseFilterRegex } from './topbar/FilterControls';
 import ViewControls from './topbar/ViewControls';
 import WorkspaceBadge from './topbar/WorkspaceBadge';
 import WidthProvider from './Width';
@@ -193,8 +192,7 @@ const App = () => {
   const [undoCounts, setUndoCounts] = useState({});
 
   // user-changeable
-  const [showEnvModal, setShowEnvModal] = useState(false);
-  const [showViewModal, setShowViewModal] = useState(false);
+  const [envTask, setEnvTask] = useState(null);
   const [focusedPaneID, setFocusedPaneID] = useState(null);
   const [selection, setSelection] = useState({
     envIDs: use_envs,
@@ -253,13 +251,12 @@ const App = () => {
   const keyLS = (key) => selection.envIDs[0] + '_' + key;
 
   // Ensure the regex filter is valid
-  const getValidFilter = (filter) => {
-    try {
-      return new RegExp(filter, 'i');
-    } catch (e) {
-      return new RegExp('', 'i');
-    }
-  };
+  const getValidFilter = (filter) => parseFilterRegex(filter).regex;
+
+  const filterValidation = useMemo(
+    () => parseFilterRegex(filterString),
+    [filterString]
+  );
 
   const showSavedStateRecoveryToast = () => {
     if (savedStateRecoveryToastShown.current) return;
@@ -908,7 +905,7 @@ const App = () => {
     }
     let layoutLists = new Map();
     for (let envName of Object.keys(layoutsObj)) {
-      let layoutList = new Map();
+      let layoutList = new Map([[DEFAULT_LAYOUT, new Map()]]);
       for (let layoutName of Object.keys(layoutsObj[envName])) {
         let layoutMap = new Map();
         for (let contentID of Object.keys(layoutsObj[envName][layoutName])) {
@@ -918,7 +915,7 @@ const App = () => {
       }
       layoutLists.set(envName, layoutList);
     }
-    let currList = getCurrLayoutList();
+    let currList = layoutLists.get(selection.envIDs[0]) || new Map();
     let layoutID = selection.layoutID;
     if (!currList.has(selection.layoutID)) {
       // If the current view was deleted by someone else (eek)
@@ -960,20 +957,17 @@ const App = () => {
     }));
   };
 
-  const onLayoutDelete = (layoutName) => {
-    // Deletes the selected view, pushes to server
-    let layoutLists = storeMeta.layoutLists;
-    let layoutKeys = Array.from(layoutLists.get(selection.envIDs[0]).keys());
-    layoutLists.get(selection.envIDs[0]).delete(layoutName);
+  const onLayoutDelete = (name) => {
+    const layoutLists = new Map(storeMeta.layoutLists);
+    const env = selection.envIDs[0];
+    const views = new Map(layoutLists.get(env));
+    if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
+    layoutLists.set(env, views);
     sendLayoutsSave(layoutLists);
-    setStoreMeta((prev) => ({
-      ...prev,
-      layoutLists: layoutLists,
-    }));
-    setSelection((prev) => ({
-      ...prev,
-      layoutID: layoutKeys[0] == layoutName ? layoutKeys[1] : layoutKeys[0],
-    }));
+    setStoreMeta((prev) => ({ ...prev, layoutLists }));
+    if (!views.has(selection.layoutID)) {
+      setSelection((prev) => ({ ...prev, layoutID: DEFAULT_LAYOUT }));
+    }
   };
 
   // -------
@@ -1046,7 +1040,7 @@ const App = () => {
       if (item !== undefined) layoutById.set(item.i, item);
     }
 
-    let filter = getValidFilter(filterString);
+    let filter = filterValidation.regex;
 
     return Object.keys(storeData.panes).map((id) => {
       let pane = storeData.panes[id];
@@ -1106,7 +1100,7 @@ const App = () => {
   }, [
     storeData.panes,
     storeData.layout,
-    filterString,
+    filterValidation,
     focusedPaneID,
     selection.envIDs,
   ]);
@@ -1177,28 +1171,23 @@ const App = () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  let modals = [
+  const envModal = (
     <EnvModal
-      key="EnvModal"
       activeEnv={selection.envIDs[0]}
       envList={storeMeta.envList}
       onEnvDelete={onEnvDelete}
       onEnvSave={onEnvSave}
       onTagsSave={onTagsSave}
       tags={storeMeta.tagsByEnv}
-      onModalClose={() => setShowEnvModal(false)}
-      show={showEnvModal}
-    />,
-    <ViewModal
-      key="ViewModal"
+      task={envTask}
+      onTaskChange={setEnvTask}
+      onModalClose={() => setEnvTask(null)}
       activeLayout={selection.layoutID}
       layoutList={getCurrLayoutList()}
-      onModalClose={() => setShowViewModal(false)}
-      onLayoutDelete={onLayoutDelete.bind(this)}
-      onLayoutSave={onLayoutSave.bind(this)}
-      show={showViewModal}
-    />,
-  ];
+      onLayoutDelete={onLayoutDelete}
+      onLayoutSave={onLayoutSave}
+    />
+  );
 
   let envControls = (
     <EnvControls
@@ -1210,7 +1199,7 @@ const App = () => {
         wordBreak: 'break-all',
       }}
       onEnvClear={closeAllPanes}
-      onEnvManageButton={() => setShowEnvModal(!showEnvModal)}
+      onEnvManageButton={() => setEnvTask('General')}
       onEnvSelect={onEnvSelect}
       showAllEnvWindows={showAllEnvWindows}
       onToggleShowAll={() => {
@@ -1233,7 +1222,7 @@ const App = () => {
         relayout();
       }}
       onViewChange={updateToLayout}
-      onViewManageButton={() => setShowViewModal(!showViewModal)}
+      onViewManageButton={() => setEnvTask('Views')}
       canUndo={
         selection.envIDs.length === 1 &&
         (undoCounts[selection.envIDs[0]] || 0) > 0
@@ -1246,6 +1235,7 @@ const App = () => {
   let filterControl = (
     <FilterControls
       filter={filterString}
+      error={filterValidation.error}
       onFilterChange={(ev) => {
         let nextFilterString = ev.target.value;
         setFilterString(nextFilterString);
@@ -1259,15 +1249,6 @@ const App = () => {
   );
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
-  const onDisconnect = (_socket) => {
-    // check if is mounted. error can appear on unmounted component
-    if (mounted.current) {
-      callbacks.current.push(() => {
-        _socket.current = null;
-      });
-    }
-  };
-
   // Sending the close back would delete a pane that a script has already
   // created again under the same id.
   const onCloseMessage = (paneID) => closePane(paneID, false, true, false);
@@ -1280,13 +1261,12 @@ const App = () => {
     onTagsSync,
     onCloseMessage,
     onUndoState,
-    onDisconnect,
   };
 
   return (
     <div>
       <ToastContainer />
-      {modals}
+      {envModal}
       <div className="navbar-form navbar-default">
         <span className="navbar-brand visdom-title">visdom</span>
         <span className="topbar-divider" />

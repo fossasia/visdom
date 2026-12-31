@@ -465,7 +465,8 @@ class RunTracker:
     ) -> None:
         """Mark the run finished or failed and save it.
 
-        Wait up to ``timeout`` seconds for active plot calls to finish.
+        Wait up to ``timeout`` seconds for active plot calls to finish,
+        or until another finalizer marks the run terminal.
         Pass ``None`` to wait indefinitely or ``0`` to skip the wait.
         """
         if status not in (STATUS_FINISHED, STATUS_FAILED):
@@ -477,14 +478,16 @@ class RunTracker:
         with self._active_calls_cv:
             self._reject_if_terminal("finish")
             self._wait_for_active_calls_locked(timeout)
+            # Waiting releases the lock; another finalizer may have finished.
+            self._reject_if_terminal("finish")
             self._finish_locked(status, reason)
 
     def _wait_for_active_calls_locked(self, timeout: Optional[float]) -> None:
-        """Wait for active calls to finish. The condition lock must be held."""
+        """Wait for active calls or terminal state with the condition lock held."""
         if timeout is not None and timeout <= 0:
             return
         deadline = None if timeout is None else time.monotonic() + timeout
-        while self._active_calls > 0:
+        while self._active_calls > 0 and self.status not in _TERMINAL_STATUSES:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 break
@@ -509,6 +512,8 @@ class RunTracker:
         self.stop_reason = reason
         self.end_time = end_time
         self._end_monotonic = end_monotonic
+        # The terminal metadata is durable; wake competing finalizers now.
+        self._active_calls_cv.notify_all()
         self._commit_event(event, now_mono)
         try:
             self._append_event_line(event)
@@ -550,6 +555,8 @@ class RunTracker:
             if self.status in _TERMINAL_STATUSES:
                 return False
             self._wait_for_active_calls_locked(DEFAULT_FINISH_WAIT_TIMEOUT)
+            if self.status in _TERMINAL_STATUSES:
+                return False
             if exc_type is None:
                 self._finish_locked(STATUS_FINISHED, None)
             else:

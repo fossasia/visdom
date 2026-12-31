@@ -79,6 +79,7 @@ from visdom.server.handlers.web_handlers import (
     SaveHandler,
     TagsHandler,
     UpdateHandler,
+    DownloadEnvHandler,
     UploadEnvHandler,
     UserSettingsHandler,
 )
@@ -109,7 +110,6 @@ tornado_settings = {
     "debug": "/dbg/" in __file__,
     "static_path": get_visdom_path("static"),
     "template_path": get_visdom_path("static"),
-    "compiled_template_cache": False,
 }
 
 
@@ -185,6 +185,9 @@ class Application(tornado.web.Application):
         save_interval=DEFAULT_SAVE_INTERVAL,
         save_threshold=DEFAULT_SAVE_THRESHOLD,
         env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+        *,
+        max_poll_queue_bytes=0,
+        max_poll_queue_messages=0,
     ):
         self.eager_data_loading = eager_data_loading
         self.max_image_history = DEFAULT_MAX_IMAGE_HISTORY
@@ -202,7 +205,7 @@ class Application(tornado.web.Application):
         self.subs = {}
         self.sources = {}
         self.port = port
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.readonly = readonly
         # Copy, so the caller's dict is left alone.
         if user_credential:
@@ -249,6 +252,8 @@ class Application(tornado.web.Application):
             save_interval=save_interval,
             save_threshold=save_threshold,
             env_idle_seconds=env_idle_seconds,
+            max_poll_queue_bytes=max_poll_queue_bytes,
+            max_poll_queue_messages=max_poll_queue_messages,
         )
         self.server_state.live_updates = make_live_queue(self.server_state)
 
@@ -288,6 +293,7 @@ class Application(tornado.web.Application):
             (r"%s/compare/(.*)" % self.base_url, CompareHandler, server_state_args),
             (r"%s/save" % self.base_url, SaveHandler, server_state_args),
             (r"%s/upload_env" % self.base_url, UploadEnvHandler, server_state_args),
+            (r"%s/download_env" % self.base_url, DownloadEnvHandler, server_state_args),
             (r"%s/error/(.*)" % self.base_url, ErrorHandler, server_state_args),
             (r"%s/win_exists" % self.base_url, ExistsHandler, server_state_args),
             (r"%s/win_data" % self.base_url, DataHandler, server_state_args),

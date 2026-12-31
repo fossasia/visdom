@@ -162,6 +162,8 @@ class ServerState:
         save_interval,
         save_threshold,
         env_idle_seconds=0,
+        max_poll_queue_bytes=0,
+        max_poll_queue_messages=0,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
@@ -190,6 +192,11 @@ class ServerState:
                 % MIN_ENV_IDLE_SECONDS
             )
         self.env_idle_seconds = env_idle_seconds
+        for limit in (max_poll_queue_bytes, max_poll_queue_messages):
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValueError("polling queue limits must be non-negative integers")
+        self.max_poll_queue_bytes = max_poll_queue_bytes
+        self.max_poll_queue_messages = max_poll_queue_messages
 
         # Runtime values that get reassigned while the server runs. These are
         # the reason this facade exists: a value copied onto a handler would go
