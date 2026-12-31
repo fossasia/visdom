@@ -14,7 +14,9 @@ payload, and on ``offline_client`` where only the input validation is under
 test. Neither opens a socket or reaches a server.
 """
 
+import datetime
 import json
+from fractions import Fraction
 import math
 import subprocess
 import sys
@@ -24,6 +26,7 @@ import numpy as np
 import pytest
 from testutils import recording_array
 import visdom
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -884,6 +887,165 @@ def test_bar_stacked_sets_barmode(capture_send):
     X = np.array([[1.0, 2.0], [3.0, 4.0]])
     sent = capture_send(lambda v: v.bar(X, opts={"stacked": True}))
     assert sent["payload"]["layout"]["barmode"] == "stack"
+
+
+@pytest.mark.parametrize(
+    "positions, expected",
+    [
+        *[
+            (
+                np.array(["2026-01-01", "2026-01-02"], dtype=f"datetime64[{unit}]"),
+                [f"2026-01-01{suffix}", f"2026-01-02{suffix}"],
+            )
+            for unit, suffix in zip(
+                ["D", "s", "ms", "ns"],
+                ["", "T00:00:00", "T00:00:00.000", "T00:00:00.000000000"],
+            )
+        ],
+        *[
+            pytest.param(
+                np.array(
+                    [-(2**63 - 1), -1, 0, 1, 2**63 - 1], dtype=f"timedelta64[{unit}]"
+                ),
+                [
+                    float(Fraction(count) * Fraction(seconds))
+                    for count in [-(2**63 - 1), -1, 0, 1, 2**63 - 1]
+                ],
+                id=f"duration-{unit}",
+            )
+            for unit, seconds in [
+                ("W", "604800"),
+                ("D", "86400"),
+                ("h", "3600"),
+                ("m", "60"),
+                ("s", "1"),
+                ("ms", ".001"),
+                ("us", ".000001"),
+                ("ns", ".000000001"),
+                ("ps", ".000000000001"),
+                ("fs", ".000000000000001"),
+                ("as", ".000000000000000001"),
+                ("3h", "10800"),
+                ("2ms", ".002"),
+            ]
+        ],
+        (
+            np.array(
+                [datetime.timedelta(milliseconds=n) for n in [-1500, 250, 0]],
+                dtype=object,
+            ),
+            [-1.5, 0.25, 0.0],
+        ),
+        *[
+            (
+                np.ma.array(
+                    ["NaT", 1], dtype=f"timedelta64[{unit}]", mask=[False, True]
+                ),
+                [None, None],
+            )
+            for unit in ["M", "Y"]
+        ],
+        *[
+            (np.ma.array([1, 2], dtype=f"timedelta64[{unit}]", mask=True), [None, None])
+            for unit in ["M", "Y"]
+        ],
+        (np.array([1, 2, "NaT"], dtype="timedelta64"), [1, 2, None]),
+        (np.ma.array([1, 2], dtype="timedelta64", mask=[0, 1]), [1, None]),
+        (np.ma.array([1, 2], dtype="timedelta64", mask=True), [None, None]),
+        (np.array([10, 20, 50], dtype="timedelta64[s]"), [10.0, 20.0, 50.0]),
+        (np.array([1, 2], dtype="timedelta64[h]"), [3600.0, 7200.0]),
+        (np.array([60, 120], dtype="timedelta64[m]"), [3600.0, 7200.0]),
+        (np.array([-1500, 250], dtype="timedelta64[ms]"), [-1.5, 0.25]),
+        *[
+            (np.ma.array([10, 20], dtype="timedelta64[s]", mask=mask), expected)
+            for mask, expected in [
+                ([False, True], [10.0, None]),
+                (False, [10.0, 20.0]),
+                (True, [None, None]),
+            ]
+        ],
+        (
+            np.array([np.timedelta64(1500, "ms"), np.timedelta64("NaT")], dtype=object),
+            [1.5, None],
+        ),
+        (
+            np.array(["2026", "2027"], dtype="datetime64[Y]"),
+            ["2026-01-01", "2027-01-01"],
+        ),
+        (np.array(["2026-01-01", "NaT"], dtype="datetime64[D]"), ["2026-01-01", None]),
+        (np.array([10, "NaT"], dtype="timedelta64[s]"), [10.0, None]),
+        (np.array(["NaT", "ok"]), ["NaT", "ok"]),
+        (
+            np.array(
+                [np.datetime64("NaT", "D"), np.datetime64("2026", "Y"), "NaT"],
+                dtype=object,
+            ),
+            [None, "2026-01-01", "NaT"],
+        ),
+        (np.array([b"a", b"b"]), ["a", "b"]),
+        (np.array([10, 20], dtype=np.int64), [10, 20]),
+        (np.array([1.5, 2.5], dtype=np.float64), [1.5, 2.5]),
+    ],
+)
+@pytest.mark.parametrize("as_object", [False, True])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_bar_y_serializes_positions_as_json_safe(
+    capture_send, positions, expected, as_object, stacked
+):
+    if as_object:
+        positions = np.ma.array(list(positions.flat), dtype=object)
+    original = positions.copy()
+    heights = np.ma.array(np.ones((len(positions), 2)), mask=False)
+    heights[0, 1] = np.ma.masked
+    original_heights = heights.copy()
+    sent = capture_send(
+        lambda v: v.bar(
+            heights, Y=positions, opts={"legend": ["A", "B"], "stacked": stacked}
+        )
+    )
+    # Byte comparisons also handle NaT and inspect masked backing values.
+    for value, before in [(positions, original), (heights, original_heights)]:
+        assert np.ma.getdata(value).tobytes() == np.ma.getdata(before).tobytes()
+        np.testing.assert_array_equal(
+            np.ma.getmaskarray(value), np.ma.getmaskarray(before)
+        )
+    assert sent["payload"]["opts"]["stacked"] is stacked
+    assert [trace["name"] for trace in sent["payload"]["data"]] == ["A", "B"]
+    assert sent["payload"]["data"][1]["y"] == [None] + [1.0] * (len(positions) - 1)
+    assert all(trace["x"] == expected for trace in sent["payload"]["data"])
+    actual = sent["payload"]["data"][0]["x"]
+    assert actual == expected
+    assert [type(v) for v in actual] == [type(v) for v in expected]
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == expected
+    assert [type(v) for v in encoded["data"][0]["x"]] == [type(v) for v in expected]
+
+
+@pytest.mark.parametrize("unit", ["M", "Y", "3M", "2Y"])
+@pytest.mark.parametrize("mask", [False, [True, False]])
+@pytest.mark.parametrize("as_object", [False, True])
+def test_bar_calendar_durations_require_explicit_conversion(
+    offline_client, unit, mask, as_object
+):
+    positions = np.ma.array([1, 2], dtype=f"timedelta64[{unit}]", mask=mask)
+    if as_object:
+        positions = np.ma.array(list(positions.flat), dtype=object)
+    with pytest.raises(ValueError, match="calendar-dependent"):
+        offline_client.bar(np.ones(2), Y=positions)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["datetime64[ns]", "timedelta64[s]", "timedelta64[M]"]
+)
+def test_bar_explicit_rownames_override_temporal_y(capture_send, dtype):
+    """Explicit opts.rownames take precedence over Y."""
+    Y = np.array([1, 2], dtype=dtype)
+    sent = capture_send(
+        lambda v: v.bar(np.array([1.0, 2.0]), Y=Y, opts={"rownames": ["r1", "r2"]})
+    )
+    assert sent["payload"]["data"][0]["x"] == ["r1", "r2"]
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == ["r1", "r2"]
 
 
 # ----------------------------------------------------------------- histogram ----
