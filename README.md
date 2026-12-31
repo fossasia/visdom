@@ -911,7 +911,7 @@ This function draws an `img`. It takes as input an `CxHxW` tensor `img` that con
 or a PIL image (e.g. `Image.open("photo.png")`).
 Most other Python image libraries (e.g. OpenCV, matplotlib) return arrays in `HxWxC` format.
 Passing arrays in that format will raise errors or lead to incorrect rendering.
-A PIL image is drawn as its pixel array would be.
+A PIL image is drawn as its pixel array would be. 16-bit and 32-bit pixels are read by value, so set `opts.normalize=True` to scale the ones above 255 instead of clipping them.
 
 For example:
 

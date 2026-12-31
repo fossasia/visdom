@@ -456,18 +456,30 @@ def _float_image_to_uint8(img, normalize):
     return img
 
 
-def _pil_to_chw(img):
+def _pil_to_chw(img, normalize=False):
     """The pixels of a PIL image as a CxHxW array, drawn by the array rules."""
     if img.mode in ("I", "F") or img.mode.startswith("I;"):
         # 32-bit int, float and 16-bit modes, in native byte order
         arr = np.asarray(img)
         arr = arr.astype(arr.dtype.newbyteorder("="), copy=False)
+        if img.mode != "F" and not normalize and arr.size:
+            if arr.min() < 0 or arr.max() > 255:
+                warnings.warn(
+                    "PIL image values outside [0, 255] are clipped; set"
+                    " opts.normalize=True to scale them",
+                    stacklevel=3,
+                )
     else:
-        if img.mode not in ("L", "RGB", "RGBA") or "transparency" in img.info:
+        # A converted copy (no format) keeps the key, but visible pixels may
+        # share its colour. A palette's key is an index, so it's always exact.
+        has_key = "transparency" in img.info and (
+            img.mode == "P" or img.format is not None
+        )
+        if img.mode not in ("L", "RGB", "RGBA") or has_key:
             # Read alpha from the mode, not band names: LAB has an "A" colour band.
             alpha = (
                 img.mode in ("RGBA", "LA", "PA", "RGBa", "La")
-                or "transparency" in img.info
+                or has_key
                 or (img.mode == "P" and getattr(img.palette, "mode", "") == "RGBA")
             )
             if img.mode == "La":
@@ -3709,7 +3721,7 @@ class Visdom(object):
         range is within [-1, 1] but includes negative values are mapped from
         [-1, 1] to [0, 255]; all other float values are clipped to [0, 255].
         Pass `opts.normalize=True` to min-max scale the image to fill [0, 255]
-        instead.
+        instead. 16-bit and 32-bit integers are read by value, as floats are.
 
         The following `opts` are supported:
 
@@ -3723,7 +3735,9 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
         if isinstance(img, Image.Image):
-            img = _pil_to_chw(img)
+            img = _pil_to_chw(img, opts.get("normalize", False))
+        if np.issubdtype(img.dtype, np.integer) and img.dtype != np.uint8:
+            img = img.astype(np.float64)  # by value, as in images()
         if np.issubdtype(img.dtype, np.floating):
             img = _float_image_to_uint8(img, opts.get("normalize", False))
 
@@ -3830,7 +3844,7 @@ class Visdom(object):
         _assert_opts(opts)
 
         if isinstance(img, Image.Image):
-            img = _pil_to_chw(img)
+            img = _pil_to_chw(img, opts.get("normalize", False))
         img = np.asarray(img)
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
             img = img.astype(np.float64)
@@ -4010,11 +4024,13 @@ class Visdom(object):
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
         """
         # Before pytorch_wrap, which would stack a list of PIL images as HxWxC.
+        normalize = opts is not None and opts.get("normalize", False)
         if isinstance(tensor, Image.Image):
-            tensor = _pil_to_chw(tensor)
+            tensor = _pil_to_chw(tensor, normalize)
         elif isinstance(tensor, list):
             tensor = [
-                _pil_to_chw(x) if isinstance(x, Image.Image) else x for x in tensor
+                _pil_to_chw(x, normalize) if isinstance(x, Image.Image) else x
+                for x in tensor
             ]
         return self._images(tensor, nrow, padding, win, env, opts)
 

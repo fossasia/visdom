@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import types
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -338,20 +339,56 @@ def test_a_pil_image_is_drawn_as_the_array_it_holds(capture_send, kind, normaliz
         )
 
 
-def test_a_16_bit_png_is_drawn_as_its_array(capture_send, tmp_path):
-    """Not scaled to 65535: a uint16 array isn't, so neither is its PNG.
+_WIDE = {
+    "I;16": np.array([[0, 1, 128], [255, 256, 65535]], np.uint16),
+    "I": np.array([[-70000, 0, 128], [255, 256, 2**31 - 1]], np.int32),
+}
+_IMAGE_CALLS = {
+    "image": lambda v, x, opts: v.image(x, opts=opts),
+    "images": lambda v, x, opts: v.images([x], padding=0, opts=opts),
+    "image_heatmap": lambda v, x, opts: v.image_heatmap(
+        x, np.zeros((2, 3)), opts=dict(opts, alpha=0.0)
+    ),
+}
 
-    Recent Pillow refuses uint16 as mode L, older Pillow truncates it; either
-    way the PIL image ends the same as the array.
-    """
+
+def _gray(shown):
+    return shown if shown.ndim == 2 else shown[..., 0]
+
+
+@pytest.mark.parametrize("call", sorted(_IMAGE_CALLS))
+@pytest.mark.parametrize("mode", sorted(_WIDE))
+def test_a_wide_integer_pil_image_is_read_by_value(capture_send, mode, call):
+    """image() raised on recent Pillow and drew garbage on older ones."""
+    values = _WIDE[mode]
+    img = Image.fromarray(values)
+    assert img.mode == mode
+    with pytest.warns(UserWarning, match="normalize"):
+        sent = capture_send(lambda v: _IMAGE_CALLS[call](v, img, {}))
+    np.testing.assert_array_equal(_gray(decode(sent)[1]), np.clip(values, 0, 255))
+
+
+@pytest.mark.parametrize("call", sorted(_IMAGE_CALLS))
+@pytest.mark.parametrize("mode", sorted(_WIDE))
+def test_normalize_scales_a_wide_integer_pil_image(capture_send, mode, call):
+    values = _WIDE[mode].astype(np.float64)
+    expected = (values - values.min()) / (values.max() - values.min()) * 255
+    img = Image.fromarray(_WIDE[mode])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sent = capture_send(lambda v: _IMAGE_CALLS[call](v, img, {"normalize": True}))
+    np.testing.assert_array_equal(_gray(decode(sent)[1]), expected.astype(np.uint8))
+
+
+def test_a_16_bit_png_file_is_drawn(capture_send, tmp_path):
     depth = np.linspace(0, 65535, 54).reshape(6, 9).astype(np.uint16)
     path = tmp_path / "depth.png"
     Image.fromarray(depth).save(path)
     img = Image.open(path)
     assert img.mode == "I;16"
-    _same(
-        _outcome(capture_send, lambda v: v.image(img)),
-        _outcome(capture_send, lambda v: v.image(depth)),
+    sent = capture_send(lambda v: v.image(img, opts={"normalize": True}))
+    np.testing.assert_array_equal(
+        decode(sent)[1], (depth / 65535 * 255).astype(np.uint8)
     )
 
 
@@ -480,13 +517,48 @@ def test_image_shows_a_lab_image_without_an_alpha_channel(capture_send):
     assert decode(capture_send(lambda v: v.image(img)))[1].shape == (6, 9, 3)
 
 
+def _reopened(img, kind, **save):
+    buf = io.BytesIO()
+    img.save(buf, kind, **save)
+    buf.seek(0)
+    return Image.open(buf)
+
+
 @pytest.mark.parametrize("mode", ["1", "L", "RGB"])
-def test_image_keeps_a_colour_key_transparency(capture_send, mode):
-    img = Image.fromarray(np.zeros((6, 9, 3), np.uint8)).convert(mode)
-    img.info["transparency"] = (0, 0, 0) if mode == "RGB" else 0
+def test_image_keeps_the_colour_key_of_a_png(capture_send, mode):
+    pixels = np.zeros((6, 9, 3), np.uint8)
+    pixels[:, 4:] = 255
+    key = (0, 0, 0) if mode == "RGB" else 0
+    img = _reopened(Image.fromarray(pixels).convert(mode), "PNG", transparency=key)
+    assert img.mode == mode
     shown = decode(capture_send(lambda v: v.image(img)))[1]
-    assert shown.shape == (6, 9, 4)
-    assert not shown[..., 3].any()
+    np.testing.assert_array_equal(shown[..., 3], pixels[..., 0])
+
+
+def _gif_with_a_colour_twice():
+    """Black is both a visible colour (0) and the transparent one (2)."""
+    img = Image.new("P", (3, 1))
+    img.putpalette([0, 0, 0, 255, 0, 0, 0, 0, 0] + [9, 9, 9] * 253)
+    img.putdata([0, 1, 2])
+    return _reopened(img, "GIF", transparency=2, optimize=False)
+
+
+def test_a_gif_hides_only_its_transparent_pixels(capture_send):
+    img = _gif_with_a_colour_twice()
+    assert img.mode == "P"
+    shown = decode(capture_send(lambda v: v.image(img)))[1]
+    assert shown[0].tolist() == [[0, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0]]
+
+
+@pytest.mark.parametrize("call", ["image", "images"])
+@pytest.mark.parametrize("mode", ["RGB", "L"])
+def test_a_converted_gif_keeps_its_visible_pixels(capture_send, mode, call):
+    """The copy still has the key, which would hide every black pixel."""
+    img = _gif_with_a_colour_twice().convert(mode)
+    assert "transparency" in img.info
+    shown = decode(capture_send(lambda v: _IMAGE_CALLS[call](v, img, {})))[1]
+    drawn_as = "L" if shown.ndim == 2 else "RGB"
+    np.testing.assert_array_equal(shown, np.asarray(img.convert(drawn_as)))
 
 
 def _shown(capture_send, call):
@@ -519,7 +591,7 @@ def test_images_stretches_a_list_of_8_bit_pil_images_to_normalize(capture_send):
     assert values == [0, 127, 255]
 
 
-# PIL images are the only new input: arrays are still drawn as before.
+# image_heatmap() and images() read integer arrays as they did before.
 
 
 @pytest.mark.parametrize("dtype", [np.uint16, np.int32, np.int64])
