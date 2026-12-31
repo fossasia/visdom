@@ -541,6 +541,29 @@ def test_opts2layout_omits_barmode_when_not_stacked(stacked):
     assert "barmode" not in _opts2layout({"stacked": stacked})
 
 
+def test_opts2layout_partial_sets_group_barmode_when_unstacking():
+    """Partial updates (update_window_opts) must emit 'group' to undo 'stack'."""
+    assert _opts2layout({"stacked": False}, partial=True)["barmode"] == "group"
+    assert _opts2layout({"stacked": True}, partial=True)["barmode"] == "stack"
+    assert "barmode" not in _opts2layout({}, partial=True)
+
+
+def test_update_window_opts_unstacking_sends_group_barmode():
+    """update_window_opts(win, {'stacked': False}) sends barmode='group'."""
+    import visdom as visdom_mod
+
+    sent = []
+    client = visdom_mod.Visdom.__new__(visdom_mod.Visdom)
+    client._send = lambda data, endpoint="events": sent.append((endpoint, data))
+    client.update_window_opts("b1", {"stacked": False})
+
+    assert len(sent) == 1
+    endpoint, payload = sent[0]
+    assert endpoint == "update"
+    assert payload["win"] == "b1"
+    assert payload["layout"]["barmode"] == "group"
+
+
 def test_opts2layout_merges_plotly_layoutopts():
     """layoutopts['plotly'] is the escape hatch for raw Plotly settings.
 

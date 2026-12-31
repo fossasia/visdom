@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import unittest
+import urllib.parse
 
 import pytest
 
@@ -234,6 +235,34 @@ class TestRenderedPages(VisdomHTTPTestCase):
     def test_compare_page_escapes_environment_ids(self):
         """Compare page sanitizes environment IDs containing surrounding whitespace."""
         self.assertEqual(self.fetch("/compare/%20main%20+main").code, 200)
+
+    def test_missing_env_pages_name_the_env_in_ascii(self):
+        """The 404 names the missing env, with non-ASCII characters escaped."""
+        for eid, shown in (
+            ("missing_env", "missing_env"),
+            ("two  spaces", "two  spaces"),
+            ("tab \t and  spaces", "tab and  spaces"),
+            ("测试", r"\u6d4b\u8bd5"),
+            ("🚀", r"\U0001f680"),
+            ("éàü", r"\xe9\xe0\xfc"),
+            ("a\x01b", r"a\x01b"),
+        ):
+            quoted = urllib.parse.quote(eid)
+            for path in (
+                f"/env/{quoted}",
+                f"/compare/main+{quoted}",
+                f"/compare/{quoted}+main",
+            ):
+                with self.subTest(path=path):
+                    resp = self.fetch(path)
+                    self.assertEqual(resp.code, 404)
+                    self.assertEqual(resp.reason, f"Environment '{shown}' not found")
+
+    def test_existing_non_ascii_env_pages_render(self):
+        self.create_text_window(eid="测试", content="ok")
+        quoted = urllib.parse.quote("测试")
+        self.assertEqual(self.fetch(f"/env/{quoted}").code, 200)
+        self.assertEqual(self.fetch(f"/compare/main+{quoted}").code, 200)
 
 
 class TestCompareEndpoint(VisdomHTTPTestCase):
