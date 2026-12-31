@@ -75,24 +75,13 @@ VALID_MODES = ("query", "env_ids", "both")
 UNKNOWN_IDS_SHOWN = 5
 
 
-def _reason(text):
-    """Return ``text`` as a reason phrase that is safe to put on the status line.
-
-    Reason phrases are latin-1 encoded by Tornado and cannot span lines, so
-    anything built from the request body — an env id, a query — is escaped to
-    ASCII and flattened onto one line first. A run named with an emoji should
-    come back as the 404 it is rather than a 500 from the error path itself.
-    """
-    return " ".join(text.split()).encode("ascii", "backslashreplace").decode("ascii")
-
-
 def _unknown_env_ids(unknown):
     """Return the 404 naming the ``env_ids`` that have no experiment."""
     named = ", ".join("'{0}'".format(env_id) for env_id in unknown[:UNKNOWN_IDS_SHOWN])
     if len(unknown) > UNKNOWN_IDS_SHOWN:
         named += " (and {0} more)".format(len(unknown) - UNKNOWN_IDS_SHOWN)
     return tornado.web.HTTPError(
-        404, reason=_reason("no experiment for env_ids: {0}".format(named))
+        404, reason="no experiment for env_ids: {0}".format(named)
     )
 
 
@@ -362,7 +351,7 @@ class ExperimentHparamsHandler(BaseHandler):
         try:
             experiments = store.search(query=spec.get("query"))
         except QueryParseError as e:
-            raise tornado.web.HTTPError(400, reason=_reason(str(e)))
+            raise tornado.web.HTTPError(400, reason=str(e))
         if wanted is not None:
             by_id = {experiment.env_id: experiment for experiment in experiments}
             unknown = [
