@@ -30,6 +30,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from stat import S_ISREG
 
 from visdom.data_model.json_store import HASHED_ENV_RE, JSONStore
 from visdom.server.server_state import ServerState
@@ -299,20 +300,23 @@ class WorkspaceEnvManager:
             entries = []
 
         for entry in entries:
-            if not entry.is_dir():
+            if not entry.is_dir(follow_symlinks=False):
                 continue
             total = 0
             newest = 0.0
-            try:
-                for item in os.scandir(entry.path):
+            # Scalar archives live below history/<environment>/. Count actual
+            # files, including their last write, without following links out.
+            for directory, _, files in os.walk(entry.path):
+                for name in files:
                     try:
-                        stat = item.stat()
+                        stat = os.stat(
+                            os.path.join(directory, name), follow_symlinks=False
+                        )
                     except OSError:
                         continue
-                    total += stat.st_size
-                    newest = max(newest, stat.st_mtime)
-            except OSError:
-                continue
+                    if S_ISREG(stat.st_mode):
+                        total += stat.st_size
+                        newest = max(newest, stat.st_mtime)
             found[entry.name] = {"bytes": total, "last_active_at": newest or None}
 
         with self._disk_lock:
