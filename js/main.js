@@ -296,6 +296,20 @@ const App = () => {
     ] = pane.version;
   };
 
+  // Forget what is queued for a pane, or for all of them. A queued patch has
+  // nothing to apply to once its pane is gone, and would fail the whole batch.
+  const dropPendingPanes = (paneID = null) => {
+    if (paneID === null) {
+      _pendingPanes.current = [];
+      _pendingPanesVersions.current = {};
+      return;
+    }
+    _pendingPanes.current = _pendingPanes.current.filter(
+      (pane) => (pane.win ?? pane.id) !== paneID
+    );
+    delete _pendingPanesVersions.current[paneID];
+  };
+
   // run processing on queue
   const processBatchedPanes = () => {
     // wait until app is mounted
@@ -329,6 +343,8 @@ const App = () => {
   // process single pane
   const processPane = (newPane, newPanes, newLayout) => {
     if (newPane.command == 'window_update') {
+      // the pane was closed after this patch was queued
+      if (!(newPane.win in newPanes)) return false;
       let mutated = jsonpatch.applyPatch(
         newPanes[newPane.win],
         newPane.content,
@@ -530,6 +546,7 @@ const App = () => {
     if (latestRef.current.sessionInfo.readonly) {
       return;
     }
+    dropPendingPanes(paneID);
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
       if (tellServer) {
@@ -557,7 +574,12 @@ const App = () => {
     if (sessionInfo.readonly) {
       return;
     }
-    Object.keys(storeData.panes).map((paneID) => {
+    // include new panes that are queued but not shown yet
+    const paneIDs = new Set([
+      ...Object.keys(storeData.panes),
+      ...Object.keys(_pendingPanesVersions.current),
+    ]);
+    paneIDs.forEach((paneID) => {
       closePane(paneID, false, false);
     });
     setStoreData((prev) => ({
@@ -578,6 +600,7 @@ const App = () => {
         }
       }
     }
+    if (!isSameEnv) dropPendingPanes();
     setSelection((prev) => ({
       ...prev,
       envIDs: selectedNodes,
@@ -611,6 +634,7 @@ const App = () => {
     const selectionChanged = remainingEnvIDs.length !== selection.envIDs.length;
 
     if (selectionChanged) {
+      dropPendingPanes();
       setSelection((prev) => ({
         ...prev,
         envIDs: nextEnvIDs,
@@ -1212,6 +1236,7 @@ const App = () => {
         setShowAllEnvWindows(newVal);
         localStorage.setItem('showAllEnvWindows', newVal.toString());
         if (selection.envIDs.length > 1) {
+          dropPendingPanes();
           setStoreData((prev) => ({ ...prev, panes: {}, layout: [] }));
           sendEnvQuery(selection.envIDs, newVal);
         }
