@@ -1231,6 +1231,7 @@ def test_embeddings_reads_labels_by_position(offline_client, index):
         offline_client.embeddings(FEATURES, labels, env="e")
     points = send.call_args.args[0]["data"][0]["content"]["data"]
     assert [point["label"] for point in points] == ["zebra", "ant", "cat"]
+    assert offline_client.win_data["w"]["labels"] is labels
 
     handler = offline_client.event_handlers[("e", "w")][0]
     with patch("visdom.do_tsne", return_value=TSNE_XY[:2]), patch.object(
