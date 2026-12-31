@@ -672,6 +672,7 @@
 
 .hparams-viewtools .hparams-filter {
   flex: 0 1 160px;
+  width: 160px;
   padding: 2px 8px;
 }
 
