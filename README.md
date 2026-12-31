@@ -1882,6 +1882,15 @@ convenience `pip install visdom[notebook]` installs it alongside visdom.
 
 Attach experiment metadata — hyper-parameters, metric observations and tags — to an environment, then search and compare runs across your server. Metadata is stored under the environment's `experiment` key and persisted through the server's data store, so a server started without a persistence path (`env_path=None`) has nothing to store, search or compare. Each function returns the server's reply decoded as a dict.
 
+#### Read a page of experiment data
+
+Send `{"view":"summary"}` to `POST /experiments/search` or `POST /env_state`
+to list runs or environments. Add `env_ids` to a summary request to
+`POST /experiments/compare` to read one run or compare up to ten.
+Use `POST /experiments/history` for a page of samples from one metric.
+Pass the returned `next_offset` as `offset` to read the next page.
+The [HTTP API specification](openapi.yaml) lists the fields and limits.
+
 #### vis.experiment
 
 This function creates or updates the experiment metadata for an environment. Calling it again for the same env merges in new params/tags and overwrites the name/description, so it is safe to call at the start of and again during a run.
