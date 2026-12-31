@@ -12,7 +12,6 @@ and processing the web events themselves and interfacing with the server as
 necessary, but defers underlying manipulations of the server's data to
 the data_model itself.
 """
-
 import asyncio
 import getpass
 import hmac
@@ -22,6 +21,7 @@ import logging
 import math
 import os
 import re
+import posixpath
 import uuid
 from collections import OrderedDict
 
@@ -310,7 +310,7 @@ class UpdateHandler(BaseHandler):
                 if val is None:
                     continue
                 if key == "scene":
-                    if not scene_update_is_noop(content, val):
+                    if not scene_update_is_noop(content, val, args.get("opts")):
                         return False
                 elif current.get(key) != val:
                     return False
@@ -1439,7 +1439,10 @@ class EnvHandler(BaseHandler):
                     400, reason="eid must be a non-empty string"
                 )
         if "sid" in msg_args:
-            if sid in self.subs:
+            # A queue overflow can unregister this viewer while warm_env runs.
+            # Keep the original socket, which ignores writes once closed.
+            socket = self.subs.get(sid)
+            if socket is not None:
                 eid = escape_eid(args)
                 try:
                     with hold_envs(self, [eid]):
@@ -1447,7 +1450,7 @@ class EnvHandler(BaseHandler):
                     load_env(
                         self.state,
                         eid,
-                        self.subs[sid],
+                        socket,
                         self.storage,
                         undo_count,
                         warmed=True,
@@ -1457,7 +1460,7 @@ class EnvHandler(BaseHandler):
                         self,
                         "Could not load environment: invalid environment JSON format",
                         type="error",
-                        target_subs=[self.subs[sid]],
+                        target_subs=[socket],
                     )
                     return
         if "eid" in msg_args:
@@ -1518,7 +1521,8 @@ class CompareHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="invalid required field: 'sid'")
 
         show_all = body.get("show_all", False)
-        if sid and sid in self.subs:
+        socket = self.subs.get(sid) if sid else None
+        if socket is not None:
             eids = [escape_eid(eid) for eid in args.split("+")]
             try:
                 # comparison reads every named env in full, and reads it from
@@ -1530,7 +1534,7 @@ class CompareHandler(BaseHandler):
                     compare_envs(
                         self.state,
                         eids,
-                        self.subs[sid],
+                        socket,
                         self.storage,
                         show_all=show_all,
                         warmed=True,
@@ -1540,7 +1544,7 @@ class CompareHandler(BaseHandler):
                     self,
                     "Could not compare environments: invalid environment JSON format",
                     type="error",
-                    target_subs=[self.subs[sid]],
+                    target_subs=[socket],
                 )
                 return
 
@@ -1877,7 +1881,9 @@ class UploadEnvHandler(BaseHandler):
         uid = uuid.uuid4().hex[:8]
         new_eid = f"uploaded_{uid}"
         if filename.endswith(".json"):
-            suggested_name = escape_eid(os.path.basename(filename[:-5]))
+            suggested_name = escape_eid(
+                posixpath.basename(filename[:-5]).replace(":", "_")
+            )
             if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
