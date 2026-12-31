@@ -53,7 +53,6 @@ from visdom.utils.server_utils import (
     save_envs_off_loop,
     snapshot_env,
     warm_env,
-    watch_env_deletes,
     window,
     register_window,
     _coordinate_rows,
@@ -1439,27 +1438,12 @@ class EnvHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="eid must be a non-empty string"
                 )
-        sid_eid = None
-        deleted_during_warm = False
         if "sid" in msg_args:
             if sid in self.subs:
                 eid = escape_eid(args)
-                sid_eid = eid
                 try:
-                    with (
-                        hold_envs(self, [eid]),
-                        watch_env_deletes(self, eid) as watch,
-                    ):
+                    with hold_envs(self, [eid]):
                         undo_count = await warm_env(self, eid)
-                        deleted_during_warm = watch.deleted
-                    if deleted_during_warm:
-                        notify(
-                            self,
-                            "Could not load environment: environment was deleted",
-                            type="error",
-                            target_subs=[self.subs[sid]],
-                        )
-                        return
                     load_env(
                         self.state,
                         eid,
@@ -1479,16 +1463,6 @@ class EnvHandler(BaseHandler):
         if "eid" in msg_args:
             eid = escape_eid(new_eid)
             if eid not in self.state:
-                if deleted_during_warm and eid == sid_eid:
-                    sub = self.subs.get(msg_args["sid"])
-                    if sub is not None:
-                        notify(
-                            self,
-                            "Could not load environment: environment was deleted",
-                            type="error",
-                            target_subs=[sub],
-                        )
-                    return
                 if self.readonly:
                     reject_readonly(self)
                     return
