@@ -191,7 +191,7 @@ vis.heatmap(
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.colormap` | `'Viridis'` | Colormap (`string`) |
+| `opts.colormap` | `'Viridis'` | Colormap (`string`); appending or prepending keeps the existing one unless given |
 | `opts.xmin` | `X:min()` | Clip minimum value (`number`) |
 | `opts.xmax` | `X:max()` | Clip maximum value (`number`) |
 | `opts.columnnames` | — | `list` or `ndarray` containing x-axis labels |
@@ -206,6 +206,14 @@ vis.bar(X, Y=None, win=None, env=None, opts=None)
 ```
 
 This function draws a regular, stacked, or grouped bar plot. It takes as input an `N` or `NxM` tensor `X` that specifies the height of each bar.
+
+Datetime positions are serialized as ISO strings and bytes positions as decoded
+text. Fixed-length NumPy and Python durations are normalized to floating-point
+seconds, including fractional and negative values, with normal float precision.
+Generic unitless NumPy durations retain native integer counts; no seconds unit is
+assumed. Calendar-dependent month/year durations require explicit conversion to
+fixed-length units (or `opts.rownames`). Temporal NaT values and masked entries
+become JSON null. Explicit `opts.rownames` take precedence over `Y` positions.
 
 ```python
 import numpy as np
@@ -243,7 +251,7 @@ vis.bar(
 vis.histogram(X, win=None, env=None, opts=None)
 ```
 
-This function draws a histogram of the specified data. It takes as input an `N` tensor `X`.
+This function draws a histogram of the specified data. It takes as input an `N` tensor `X`. Masked entries in a NumPy masked array are not counted.
 
 ```python
 import numpy as np
@@ -258,7 +266,7 @@ vis.histogram(
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.numbins` | `30` | Number of bins (`number`) |
+| `opts.numbins` | One bin per sample, capped at 30; one bin for empty input | Number of bins (`number`) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 
 ## vis.boxplot
@@ -372,7 +380,7 @@ vis.quiver(X=U, Y=V, opts=dict(title='Quiver Plot'))
 vis.mesh(X, Y=None, win=None, env=None, opts=None)
 ```
 
-This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`.
+This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two vertices; without `Y`, the vertices outline one filled polygon.
 
 **Supported opts:**
 

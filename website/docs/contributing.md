@@ -29,8 +29,9 @@ for both formats. After each push, review the new diff and update the same comme
 5. Add demos for new features. Ensure the demos work.
 6. Make sure your code lints.
    - For JavaScript files, use `npm lint`
-   - For Python files, use `black py` (`pip install black==23.1`)
-   - To do that automatically before each `git commit`, enable pre-commit hooks: `pre-commit install`.
+   - For Python files, use `black py` (`pip install black==25.11.0`)
+   - [Set up pre-commit hooks](https://github.com/fossasia/visdom/blob/dev/CONTRIBUTING.md#pre-commit-hooks)
+     with Python 3.12 or 3.13 to check staged files before each commit.
 7. If you haven't already, complete the Contributor License Agreement ("CLA").
 
 ## Contributing to the UI
@@ -62,7 +63,7 @@ can check for side effects of your changes.
 
 ### Using the Playwright UI
 
-1. Run `npx playwright install chromium` on first setup
+1. Run `npx playwright install chromium firefox` on first setup
 2. Run `npm run build` or `npm run dev` to compile the frontend
 3. Make sure port `8098` is available; Playwright starts an isolated Visdom
    server automatically
@@ -70,7 +71,7 @@ can check for side effects of your changes.
 
 ### As CLI Tests
 
-1. Run `npx playwright install chromium` on first setup
+1. Run `npx playwright install chromium firefox` on first setup
 2. Run `npm run build` or `npm run dev`
 3. Run the WebSocket suite with `npm test`
 4. Run the polling suite with `npm run test:polling`

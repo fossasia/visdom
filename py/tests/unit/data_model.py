@@ -249,6 +249,38 @@ def test_load_layouts_missing_returns_empty(store):
     assert store.load_layouts() == ""
 
 
+@pytest.fixture
+def cp1252_default(monkeypatch):
+    """Make ``open`` default to cp1252 in the store, as it does on Windows."""
+
+    def windows_open(path, mode="r"):
+        return open(path, mode, encoding="cp1252")
+
+    monkeypatch.setattr(json_store_module, "open", windows_open, raising=False)
+
+
+@pytest.mark.parametrize("eid", ["\u03bb=0.1", "\u8bad\u7ec3", "run \U0001f680"])
+def test_layouts_keep_any_env_name_on_windows(store, env_path, cp1252_default, eid):
+    """The blob names every env, so one non-ASCII name must not stop a save."""
+    blob = json.dumps({eid: {"view A": {}}}, ensure_ascii=False)
+    store.save_layouts(blob)
+    assert json.loads(store.load_layouts()) == json.loads(blob)
+    with open(os.path.join(env_path, "view", "layouts.json"), "rb") as fn:
+        assert fn.read().isascii()
+
+
+@pytest.mark.parametrize("eid", ["caf\u00e9", "\u00c2\u00a3"])
+def test_load_layouts_reads_a_file_with_unescaped_names(
+    store, env_path, cp1252_default, eid
+):
+    """Files from older versions keep their names, even ones that look like UTF-8."""
+    blob = json.dumps({eid: {"view A": {}}}, ensure_ascii=False)
+    os.mkdir(os.path.join(env_path, "view"))
+    with open(os.path.join(env_path, "view", "layouts.json"), "wb") as fn:
+        fn.write(blob.encode("cp1252"))
+    assert store.load_layouts() == blob
+
+
 def test_undo_round_trip(store):
     """A saved undo stack reads back unchanged."""
     stack = [["win_0", {"id": "win_0"}], ["win_1", {"id": "win_1"}]]
@@ -352,6 +384,25 @@ def test_list_recovers_hash_file_unusable_name_field(store, env_path):
     store.save_env("main", _env())
 
     assert store.list_envs() == sorted(["main", stem])
+
+
+@pytest.mark.parametrize("stem", ["exp ", " exp", "win\\run", "a\nb"])
+def test_list_skips_unescaped_filenames(store, env_path, stem):
+    """A file whose stem escapes to another id is not listed as an env."""
+    with open(os.path.join(env_path, stem + ".json"), "w") as fn:
+        json.dump(_env(), fn)
+    store.save_env(stem, _env())
+
+    assert store.list_envs() == [extract_eid({"eid": stem})]
+
+
+def test_list_skips_hash_file_with_unescaped_name(store, env_path):
+    """A hash_<64>.json whose "name" escapes to another id is not listed."""
+    with open(os.path.join(env_path, "hash_" + "d" * 64 + ".json"), "w") as fn:
+        json.dump(dict(_env(), name="exp "), fn)
+    store.save_env("exp", _env())
+
+    assert store.list_envs() == ["exp"]
 
 
 def test_list_skips_unreadable_hash_files(store, env_path):
@@ -528,6 +579,17 @@ def test_interrupted_undo_save_keeps_the_previous_stack(store, monkeypatch):
     assert store.load_undo("main") == [["win_0", {"id": "win_0"}]]
 
 
+def test_interrupted_layout_save_keeps_the_previous_views(store, monkeypatch):
+    """The saved views get the same guarantee as the environments."""
+    store.save_layouts('{"main": {"view A": {}}}')
+
+    _fail_after(monkeypatch, prefix_bytes=4)
+    with pytest.raises(OSError):
+        store.save_layouts('{"main": {"view B": {}}}')
+
+    assert store.load_layouts() == '{"main": {"view A": {}}}'
+
+
 # -- Name collisions ---------------------------------------------------------
 
 
@@ -635,9 +697,9 @@ def test_lazy_env_setitem_materialises_first(store):
 
 
 def test_lazy_env_raises_value_error_for_a_malformed_env(store, env_path):
-    """A file that is not a valid env becomes a ValueError naming the id."""
+    """A file that parses but is not an env becomes a ValueError naming the id."""
     with open(os.path.join(env_path, "broken.json"), "w") as fn:
-        fn.write("{not valid json")
+        fn.write(json.dumps({"windows": {}}))
 
     lazy = LazyEnvData(store, "broken")
     with pytest.raises(ValueError, match="broken"):
@@ -1295,3 +1357,141 @@ def test_a_forked_store_starts_cold(store):
     assert fork.env_path == store.env_path
     assert fork._meta_cache == {}
     assert fork.load_experiment("run") == _experiment_env()["experiment"]
+
+
+# -- An env file that does not parse ------------------------------------------
+
+
+def _write_corrupt_env(store, env_path, eid="run"):
+    """Save a real env, then cut its file short the way a full disk would."""
+    store.save_env(eid, _env())
+    path = os.path.join(env_path, eid + ".json")
+    with open(path, "rb") as fn:
+        damaged = fn.read()[:-10]
+    with open(path, "wb") as fn:
+        fn.write(damaged)
+    return path, damaged
+
+
+def test_a_corrupt_env_file_is_set_aside_and_the_env_starts_empty(store, env_path):
+    """The file is renamed with its bytes untouched, and the env loads empty."""
+    path, damaged = _write_corrupt_env(store, env_path)
+
+    assert store.load_env("run") == {"jsons": {}, "reload": {}}
+
+    assert not os.path.exists(path)
+    (moved,) = [n for n in os.listdir(env_path) if n.startswith("run.json.corrupt-")]
+    with open(os.path.join(env_path, moved), "rb") as fn:
+        assert fn.read() == damaged
+    # The set-aside copy is not mistaken for an env.
+    assert "run" not in store.list_envs()
+
+
+def test_a_readonly_store_leaves_a_corrupt_env_file_alone(env_path):
+    """With ``-readonly`` nothing on disk changes, even for a damaged file."""
+    path, damaged = _write_corrupt_env(JSONStore(env_path), env_path)
+    store = JSONStore(env_path, readonly=True)
+
+    assert store.load_env("run") == {}
+
+    assert os.listdir(env_path) == ["run.json"]
+    with open(path, "rb") as fn:
+        assert fn.read() == damaged
+    # A fork of the store keeps the flag.
+    assert copy.deepcopy(store).readonly is True
+
+
+def test_a_readonly_store_writes_nothing(env_path):
+    """Saving envs, views or undo history on a readonly store leaves no file."""
+    store = JSONStore(env_path, readonly=True)
+
+    assert store.save_envs({"main": {"jsons": {}, "reload": {}}}, ["main"]) == []
+    store.save_layouts('{"main": {"view A": {}}}')
+    store.save_undo("main", [])
+
+    assert not os.path.exists(env_path) or os.listdir(env_path) == []
+
+
+@needs_file_permissions
+def test_a_file_that_cannot_be_opened_is_not_moved(store, env_path):
+    """Only a file that was read and found damaged is set aside."""
+    store.save_env("run", _env())
+    path = os.path.join(env_path, "run.json")
+    os.chmod(path, 0)
+    try:
+        assert store.load_env("run") == {}
+    finally:
+        os.chmod(path, 0o644)
+    assert os.listdir(env_path) == ["run.json"]
+
+
+def test_a_corrupt_file_that_cannot_be_moved_is_left_alone(
+    store, env_path, monkeypatch
+):
+    """If the rename fails the env is not started empty over the old file."""
+    path, damaged = _write_corrupt_env(store, env_path)
+
+    def refuse(src, dst):
+        raise PermissionError(errno.EACCES, "read-only", src)
+
+    monkeypatch.setattr(json_store_module.os, "rename", refuse)
+
+    assert store.load_env("run") == {}
+    with open(path, "rb") as fn:
+        assert fn.read() == damaged
+
+
+def test_json_nested_too_deep_to_decode_counts_as_corrupt(store, env_path, monkeypatch):
+    """A RecursionError from the decoder sets the file aside like a ValueError."""
+    store.save_env("run", _env())
+    path = os.path.join(env_path, "run.json")
+    with open(path, "rb") as fn:
+        original = fn.read()
+
+    def too_deep(fn):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(data_model_base.json, "load", too_deep)
+
+    assert store.load_env("run") == {"jsons": {}, "reload": {}}
+
+    assert not os.path.exists(path)
+    (moved,) = [n for n in os.listdir(env_path) if n.startswith("run.json.corrupt-")]
+    with open(os.path.join(env_path, moved), "rb") as fn:
+        assert fn.read() == original
+
+
+@pytest.mark.skipif(os.name == "nt", reason="long-name limits differ on Windows")
+def test_a_corrupt_file_with_a_long_name_is_set_aside_under_a_short_one(
+    store, env_path
+):
+    """A name with no room left for the suffix still gets set aside."""
+    eid = "x" * 240
+    path, damaged = _write_corrupt_env(store, env_path, eid)
+
+    assert store.load_env(eid) == {"jsons": {}, "reload": {}}
+
+    assert not os.path.exists(path)
+    (moved,) = [n for n in os.listdir(env_path) if ".corrupt-" in n]
+    assert moved.startswith("env-")
+    with open(os.path.join(env_path, moved), "rb") as fn:
+        assert fn.read() == damaged
+
+
+def test_a_file_saved_after_it_was_read_is_not_moved(store, env_path, monkeypatch):
+    """A save between reading a damaged file and moving it wins."""
+    path, _ = _write_corrupt_env(store, env_path)
+    real_read = json_store_module.read_json_file
+    calls = []
+
+    def read_then_save(*args, **kwargs):
+        result = real_read(*args, **kwargs)
+        if not calls:
+            store.save_env("run", _env("saved_meanwhile"))
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(json_store_module, "read_json_file", read_then_save)
+
+    assert list(store.load_env("run")["jsons"]) == ["saved_meanwhile"]
+    assert os.listdir(env_path) == ["run.json"]
