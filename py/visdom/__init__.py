@@ -3067,14 +3067,12 @@ class Visdom(object):
 
     def delete_env(self, env):
         """This function deletes a specific environment."""
-        assert isstr(env), "env should be a string"
-
         result = self._send(msg={"eid": env}, endpoint="delete_env")
         # The server refuses to drop `main`, and a missing env is not dropped
         # either, so its windows are still there and their names are still the
         # ones an update has to address. A request that did not go through
         # deleted nothing either, whatever the body of its answer says.
-        if not self._send_failed(result) and env != "main":
+        if env is not None and env != "main" and not self._send_failed(result):
             self._forget_learning_curve_names(env=env)
         return result
 
@@ -4563,9 +4561,12 @@ class Visdom(object):
         mapping on updates to keep labels attached to their metrics when the
         order changes or only a subset is updated. Missing keys use the metric
         name, which cannot match another metric's mapped label. Mapped labels
-        must be unique strings. A list or tuple legend stays positional: updates
-        address those display labels, and a list that does not line up with the
-        metrics of a window this client did not create uses the metric keys.
+        must be unique strings. A list or tuple legend is positional at
+        creation. Updates reuse the labels this client recorded for that
+        window. A client with no record of the window does not match a list
+        legend to the current metric order, because that order may differ from
+        creation: the update addresses each metric by its key, and falls back
+        to the metric name on an older window.
         """
         _check_line_update(update)
         assert hasattr(metrics, "items"), "metrics should be a mapping"
@@ -4618,10 +4619,12 @@ class Visdom(object):
             # Only a new window gets the defaults; an update would rename it.
             opts.update(create_defaults)
         legend_given = opts.get("legend") is not None
+        legend_is_mapping = False
         if not legend_given:
             legend = names
             opts["legend"] = legend
         elif isinstance(opts["legend"], Mapping):
+            legend_is_mapping = True
             mapping = opts["legend"]
             labels = mapping.values()
             assert all(
@@ -4653,29 +4656,50 @@ class Visdom(object):
             # by its position. That is what lets an update carry the whole
             # legend, only the labels of the metrics it updates, or none.
             stored = None if created is None else dict(created)
-            known = None if stored is None else [stored.get(name) for name in names]
-            # A metric this client created keeps the name it was created under,
-            # whatever the legend of this call says: a legend entry cannot
-            # rename a trace the update did not create. One this client has no
-            # record of is named by this call, one label per metric in the
-            # order the metrics came in. A legend that does not line up with
-            # the metrics one for one names nothing that can be told apart, so
-            # the metric's own key is used: another metric's label would put
-            # these values on that metric's trace, and refusing the call would
-            # strand a client that did not create the window.
-            ordered = legend if legend_given and len(legend) == len(names) else names
-            # Display labels are what the plot shows. A non-string list entry is
-            # still that label, coerced so the named update line() accepts it.
-            trace_names = [
-                str(ordered[index] if label is None else label)
-                for index, label in enumerate(known or [None] * len(names))
-            ]
+            # Lookup names select a legacy trace that has no metric key.
+            # Display names are what a new trace is created with. A list
+            # legend is positional at creation, but matching it to the current
+            # metric order can put one metric on another metric's existing
+            # trace, so an unrecorded window is looked up by metric name.
+            lookup_names = []
+            display_names = []
+            taken_labels = set() if stored is None else set(stored.values())
+            for index, metric in enumerate(names):
+                label = None if stored is None else stored.get(metric)
+                if label is not None:
+                    lookup_names.append(str(label))
+                    display_names.append(str(label))
+                elif legend_is_mapping:
+                    lookup_names.append(str(legend[index]))
+                    display_names.append(str(legend[index]))
+                elif (
+                    legend_given
+                    and len(names) == 1
+                    and len(legend) == 1
+                    and str(legend[0]) not in taken_labels
+                ):
+                    # One unused label can adopt a unique legacy trace. A label
+                    # already recorded for another metric must not be reused.
+                    lookup_names.append(str(legend[0]))
+                    display_names.append(str(legend[0]))
+                else:
+                    lookup_names.append(metric)
+                    if (
+                        legend_given
+                        and not legend_is_mapping
+                        and len(legend) == len(names)
+                    ):
+                        display_names.append(str(legend[index]))
+                    else:
+                        display_names.append(metric)
             result = None
             failed = False
             # A keyed legend keeps custom trace names stable across updates.
-            for metric, trace_name, values in zip(names, trace_names, series):
+            for metric, lookup_name, display_name, values in zip(
+                names, lookup_names, display_names, series
+            ):
                 metric_opts = (
-                    {} if update == "remove" else dict(opts, legend=[trace_name])
+                    {} if update == "remove" else dict(opts, legend=[display_name])
                 )
                 metric_opts[_LEARNING_CURVE_METRIC] = [metric]
                 if update == "append":
@@ -4688,7 +4712,7 @@ class Visdom(object):
                     env=env,
                     opts=metric_opts,
                     update=update,
-                    name=trace_name,
+                    name=lookup_name,
                 )
                 # A metric whose update was refused makes the whole call a
                 # failure. Answering with the last call's result would tell the
@@ -4706,7 +4730,7 @@ class Visdom(object):
             # created under.
             if update != "remove" and win is not None:
                 merged = dict(created or {})
-                merged.update(zip(names, trace_names))
+                merged.update(zip(names, display_names))
                 self._learning_curve_names[(env_key, win)] = list(merged.items())
             return result
 
@@ -4953,6 +4977,15 @@ class Visdom(object):
             if run_lengths[position]:
                 if named_update:
                     trace_name = name
+                    if (
+                        metric_names is not None
+                        and opts
+                        and isinstance(opts.get("legend"), (tuple, list))
+                        and opts["legend"]
+                    ):
+                        # The lookup name selects a legacy trace. The display
+                        # label is what a trace created by this update shows.
+                        trace_name = str(opts["legend"][0])
                 elif opts.get("legend") is not None:
                     trace_name = opts["legend"][k - 1]
                 elif len(labels) == 1 and name is not None:

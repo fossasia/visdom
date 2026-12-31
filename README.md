@@ -1364,7 +1364,7 @@ This function draws named machine-learning metrics as line plots. It accepts a m
 
 The Visdom server uses metric keys for `append`, `replace`, and `remove`. The entries in `opts['legend']` are display labels and may be shared by multiple metrics. Duplicate labels require a current client and server. Recreate older curves with duplicate labels so their traces receive metric keys.
 
-A list or tuple legend is positional. Creation and updates use those entries as display labels. An update can pass the full legend, only the labels of the metrics it changes, or none: labels already recorded for this window stay attached to their metrics. A list that does not line up one-for-one with the metrics of a window this client did not create addresses those metrics by their keys.
+A list or tuple legend is positional at creation. Updates from the client that created the window reuse the labels recorded for each metric, including when the legend is omitted or the metrics arrive in another order. A client with no record of that window does not match a list legend to the current metric order: the update addresses each metric by its key, and falls back to the metric name on an older window that has no metric keys.
 
 For example:
 

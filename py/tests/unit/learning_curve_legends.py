@@ -14,20 +14,25 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize(
     "metrics, labels, expected_names",
     [
-        # More labels than metrics, and no recorded window: the metric key is
-        # used so a label that may belong to another metric is not guessed.
+        # No recorded window: a list legend is not matched to this call's
+        # metric order, so each update keeps its own metric name.
         ({"val": [0.9]}, ["train", "val"], ["val"]),
-        # One label per metric selects those display labels, in metric order.
-        ({"val": [0.9], "train": [0.8]}, ["train", "val"], ["train", "val"]),
-        ({"train": [0.8], "val": [0.9]}, ["train", 1], ["train", "1"]),
+        ({"val": [0.9], "train": [0.8]}, ["train", "val"], ["val", "train"]),
+        (
+            {"train": [0.8], "val": [0.9]},
+            ["Training loss", "Validation loss"],
+            ["train", "val"],
+        ),
+        ({"train": [0.8], "val": [0.9]}, ["train", 1], ["train", "val"]),
     ],
 )
-def test_positional_updates_target_display_labels(
+def test_positional_updates_without_a_creation_keep_metric_names(
     offline_client, update, legend_type, metrics, labels, expected_names
 ):
-    """List and tuple legends select the displayed trace, including on update.
+    """A list legend does not retarget an update this client did not create.
 
-    A label is coerced to text so a non-string entry is still the trace name.
+    Matching those labels to the current metric order can put one metric on
+    another metric's trace when the window has no metric keys.
     """
     opts = {"legend": legend_type(labels)}
     with (

@@ -20,6 +20,8 @@ from unittest.mock import patch
 
 import pytest
 
+from visdom.utils.shared_utils import _LEARNING_CURVE_METRIC
+
 pytestmark = pytest.mark.unit
 
 
@@ -67,6 +69,7 @@ def test_learning_curve_remove_deletes_the_legend_named_trace(offline_client):
 
     (removal,) = updates(send)
     assert removal["name"] == "Training loss"
+    assert removal[_LEARNING_CURVE_METRIC] == "train"
     assert removal["delete"] is True
 
 
@@ -102,10 +105,10 @@ def test_learning_curve_subset_append_resolves_the_full_legend(offline_client):
     assert [m["name"] for m in updates(send)] == ["Validation loss"]
 
 
-def test_learning_curve_update_without_a_creation_reads_the_legend_in_order(
+def test_learning_curve_update_without_a_creation_keeps_the_metric_name(
     offline_client,
 ):
-    """There is no stored label to look a metric up in, so one entry per metric."""
+    """There is no stored label, so a list legend is not applied by position."""
     with patch.object(offline_client, "_send", return_value="w1") as send:
         offline_client.learning_curve(
             {"val": [0.9]},
@@ -115,7 +118,10 @@ def test_learning_curve_update_without_a_creation_reads_the_legend_in_order(
             update="append",
         )
 
-    assert [m["name"] for m in updates(send)] == ["Validation loss"]
+    (message,) = updates(send)
+    assert message["name"] == "Validation loss"
+    assert message["data"][0]["name"] == "Validation loss"
+    assert message["_visdom_learning_curve_metric"] == "val"
 
 
 def test_learning_curve_update_without_a_creation_keeps_the_metric_key(
@@ -151,10 +157,13 @@ def test_learning_curve_append_that_creates_the_window_records_its_names(
             update="append",
         )
 
-    assert [m["name"] for m in updates(created)] == [
+    created_updates = updates(created)
+    assert [m["name"] for m in created_updates] == ["train", "val"]
+    assert [m["data"][0]["name"] for m in created_updates] == [
         "Training loss",
         "Validation loss",
     ]
+    assert [m[_LEARNING_CURVE_METRIC] for m in created_updates] == ["train", "val"]
 
     # The legend is left out, so the names the window carries are the ones to
     # address: the metric keys would add a second set of traces.
@@ -557,3 +566,40 @@ def test_learning_curve_reports_an_update_the_server_refused(offline_client):
     )
 
     assert result is False
+
+
+def test_reordered_list_legend_without_a_record_keeps_metrics_apart(offline_client):
+    """A window this client did not create may have no metric keys.
+
+    Matching ``["Training loss", "Validation loss"]`` to ``{"val", "train"}``
+    by position would look up val under the training label. The lookup names
+    stay the metric keys, so the two updates cannot land on each other's trace.
+    """
+    opts = {"legend": ["Training loss", "Validation loss"]}
+    with patch.object(offline_client, "_send", return_value="w1"):
+        offline_client.learning_curve(
+            {"train": [1.0], "val": [1.2]}, step=[0], win="w1", opts=opts
+        )
+    offline_client._learning_curve_names.clear()
+
+    with patch.object(offline_client, "_send", return_value="w1") as send:
+        offline_client.learning_curve(
+            {"val": [4], "train": [3]},
+            step=[1],
+            win="w1",
+            opts=opts,
+            update="append",
+        )
+
+    sent = {
+        message[_LEARNING_CURVE_METRIC]: (message["name"], message["data"][0]["y"])
+        for message in updates(send)
+    }
+    assert sent == {"val": ("val", [4]), "train": ("train", [3])}
+
+
+def test_delete_env_none_does_not_raise_assertion(offline_client):
+    """``delete_env`` still accepts the same arguments as on ``dev``."""
+    with patch.object(offline_client, "_send", return_value="deleted") as send:
+        assert offline_client.delete_env(None) == "deleted"
+    assert send.call_args[1]["endpoint"] == "delete_env"
