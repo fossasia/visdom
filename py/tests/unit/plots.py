@@ -1876,6 +1876,42 @@ def test_dual_axis_lines_skips_conversion_of_masked_sample(capture_send):
     assert sent["payload"]["data"][0]["y"] == [1.0, None, 3.0]
 
 
+@pytest.mark.parametrize(
+    "values, expected, xtype",
+    [
+        ([1.0, 999.0, 3.0], [1.0, None, 3.0], None),
+        (["a", "hidden", "c"], ["a", None, "c"], "category"),
+        (
+            np.array(["2024-01-01", "1999-01-01", "2024-01-03"], dtype="M8[D]"),
+            ["2024-01-01", None, "2024-01-03"],
+            "date",
+        ),
+        (np.array([1, "hidden", 3], dtype=object), [1.0, None, 3.0], None),
+    ],
+)
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_leaves_a_gap_for_masked_x(
+    capture_send, shape, values, expected, xtype
+):
+    X = np.ma.array(values, mask=[False, True, False]).reshape(shape)
+    Y = np.arange(3).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y, Y2=Y))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == expected
+    assert first["y"] == second["y"] == [0.0, 1.0, 2.0]
+    assert sent["payload"]["layout"].get("xaxis", {}).get("type") == xtype
+
+
+def test_dual_axis_lines_accepts_a_fully_masked_x(capture_send):
+    X = np.ma.masked_all(3)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=[1, 2, 3], Y2=[4, 5, 6]))
+
+    assert sent["payload"]["data"][0]["x"] == [None, None, None]
+
+
 def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):
     sent = capture_send(
         lambda v: v.confusion_matrix(y_true=[3, 7, 9], y_pred=[3, 9, 9])

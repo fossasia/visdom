@@ -1602,6 +1602,7 @@ This function will create a line plot using plotly with different Y-Axis.
 `Y2` = A numpy array of the same count as `X`.
 
 Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+A masked value in `X` leaves a gap in both.
 
 The following `opts` are supported:
 
