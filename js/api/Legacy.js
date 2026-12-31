@@ -31,7 +31,10 @@ function dispatchMessages(messages, handler) {
   });
 }
 
-function postData(url = ``, data = {}) {
+// Give up on a command without an answer, as the next ones wait for it.
+const SEND_TIMEOUT = 60 * 1000;
+
+function postData(url = ``, data = {}, signal = undefined) {
   return fetch(url, {
     method: 'POST',
     mode: 'cors',
@@ -43,6 +46,7 @@ function postData(url = ``, data = {}) {
     redirect: 'follow',
     referrer: 'no-referrer',
     body: JSON.stringify(data),
+    signal,
   });
 }
 
@@ -52,6 +56,7 @@ class Poller {
    * through a POST-based polling loop
    */
   constructor(correctPathname, _handleMessage, onConnect, onDisconnect) {
+    this.closed = false;
     this.lastSend = Promise.resolve();
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
@@ -75,6 +80,7 @@ class Poller {
   };
 
   close = () => {
+    this.closed = true;
     this.onDisconnect();
     window.clearInterval(this.poller_id);
   };
@@ -82,27 +88,27 @@ class Poller {
   send = (msg) => {
     // Post a messge containing the desired command, after the previous one is
     // answered: requests sent side by side can arrive in any order.
-    this.lastSend = this.lastSend
-      .then(() =>
-        postData(this.target, {
-          message_type: 'send',
-          sid: this.sid,
-          message: msg,
-        })
+    this.lastSend = this.lastSend.then(() => {
+      if (this.closed) return undefined;
+      return postData(
+        this.target,
+        { message_type: 'send', sid: this.sid, message: msg },
+        AbortSignal.timeout(SEND_TIMEOUT)
       )
-      .then((res) => res.json())
-      .then(
-        (result) => {
-          if (!result.success) {
+        .then((res) => res.json())
+        .then(
+          (result) => {
+            if (!result.success) {
+              this.close();
+            } else if (!this.closed) {
+              this.poll(); // Get a response right now if there is one
+            }
+          },
+          () => {
             this.close();
-          } else {
-            this.poll(); // Get a response right now if there is one
           }
-        },
-        () => {
-          this.close();
-        }
-      );
+        );
+    });
   };
 
   poll = () => {

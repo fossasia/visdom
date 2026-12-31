@@ -469,7 +469,7 @@ var PlotPane = (props) => {
         }
       }
       // Keep the tool picked in the modebar, or drawing ends with every redraw
-      if (userDragmode.current && !nextLayout.dragmode) {
+      if (nextLayout.dragmode === undefined && userDragmode.current) {
         nextLayout.dragmode = userDragmode.current;
       }
       // an append reuses the layout, with the camera Plotly wrote to it
@@ -499,7 +499,9 @@ var PlotPane = (props) => {
     if (!plotElement) return;
 
     const handleRelayout = (eventdata) => {
-      if (eventdata?.dragmode) userDragmode.current = eventdata.dragmode;
+      if (eventdata && 'dragmode' in eventdata) {
+        userDragmode.current = eventdata.dragmode;
+      }
       for (const key of Object.keys(plotElement.layout).filter(isScene)) {
         userCameras.current[key] = JSON.stringify(
           plotElement.layout[key].camera
