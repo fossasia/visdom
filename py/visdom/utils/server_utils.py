@@ -138,13 +138,32 @@ def check_readonly_message(message):
     return _decorate
 
 
+def restrict_to_owner(path):
+    """Take away other users' access to ``path``, if it exists.
+
+    A refusal is only logged: the file may belong to another user or be on a
+    read-only disk, and that must not keep the server from starting.
+    """
+    try:
+        if os.stat(path).st_mode & 0o077:
+            os.chmod(path, 0o600)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logging.warning("Other users may be able to read a private file: %s", e)
+
+
 def set_cookie(value=None):
-    """Create cookie secret key for authentication"""
+    """Create cookie secret key for authentication, readable by its owner only"""
     if value is not None:
         cookie_secret = value
     else:
         cookie_secret = input("Please input your cookie secret key here: ")
-    with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "w") as cookie_file:
+    path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+    # The mode below only applies to a new file, so tighten an old one first.
+    restrict_to_owner(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with open(fd, "w") as cookie_file:
         cookie_file.write(cookie_secret)
 
 
