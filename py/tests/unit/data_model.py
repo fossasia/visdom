@@ -228,6 +228,71 @@ def test_long_name_hash_fallback_round_trips(store):
     assert store.load_env(long_eid)["jsons"] == _env()["jsons"]
 
 
+def test_near_limit_env_id_uses_short_staging_name(store, env_path):
+    """A fitting env filename is not pushed over the limit by its temp name."""
+    eid = "e" * 230
+    path = os.path.join(env_path, eid + ".json")
+
+    assert store.save_env(eid, _env())
+    assert os.path.isfile(path)
+    assert store.list_envs() == [eid]
+    assert store.load_env(eid) == _env()
+    assert store.delete_env(eid)
+    assert store.list_envs() == []
+
+
+def test_save_removes_legacy_hash_file_for_near_limit_env_id(store, env_path):
+    """A ~248-char id previously hashed is not left as a duplicate file.
+
+    Older staging used ``<eid>.json.tmp``, which pushed this length over the
+    255-character component limit and stored the env as ``hash_<sha256>.json``.
+    Short unique staging names can write the primary file instead; the hashed
+    leftover must be removed only after that write succeeds.
+    """
+    eid = "e" * 248
+    hashed = store._hash_path(eid)
+    unrelated = os.path.join(env_path, "hash_" + "a" * 64 + ".json")
+    with open(hashed, "w") as fn:
+        json.dump(dict(_env("win_stale"), name=eid), fn)
+    with open(unrelated, "w") as fn:
+        json.dump(dict(_env(), name="other"), fn)
+
+    updated = _env("win_new")
+    assert store.save_env(eid, updated)
+
+    primary = store._primary_path(eid)
+    assert os.path.isfile(primary)
+    assert not os.path.exists(hashed)
+    assert os.path.isfile(unrelated)
+    assert store.list_envs() == sorted([eid, "other"])
+    assert store.load_env(eid) == updated
+    assert store.delete_env(eid)
+    assert store.list_envs() == ["other"]
+    assert store.load_env(eid) == {}
+
+
+def test_failed_primary_write_leaves_existing_hash_file(store, env_path, monkeypatch):
+    """A hash file is not removed until the primary replacement is persisted."""
+    eid = "e" * 248
+    hashed = store._hash_path(eid)
+    with open(hashed, "w") as fn:
+        json.dump(dict(_env("win_stale"), name=eid), fn)
+
+    replace = json_store_module.os.replace
+
+    def fail_primary(source, destination):
+        if destination == store._primary_path(eid):
+            raise OSError(errno.EIO, "disk failed")
+        return replace(source, destination)
+
+    monkeypatch.setattr(json_store_module.os, "replace", fail_primary)
+    with pytest.raises(OSError):
+        store.save_env(eid, _env("win_new"))
+
+    assert os.path.isfile(hashed)
+    assert store.load_env(eid)["jsons"] == _env("win_stale")["jsons"]
+
+
 def test_layouts_round_trip(store):
     """Saved layouts read back byte-for-byte as the same string."""
     blob = '[["view A", {"win_0": [0, 0, 3, 3]}]]'
@@ -312,6 +377,18 @@ def test_undo_long_name_hash_fallback_round_trips(store):
     stack = [["win_0", {"id": "win_0"}]]
     store.save_undo(long_eid, stack)
     assert store.load_undo(long_eid) == stack
+
+
+def test_near_limit_undo_id_uses_short_staging_name(store):
+    """A fitting undo filename is not lengthened by its temp name."""
+    eid = "e" * 230
+    stack = [["win_0", {"id": "win_0"}]]
+    _, plain, _ = store._undo_paths(eid)
+
+    store.save_undo(eid, stack)
+
+    assert os.path.isfile(plain)
+    assert store.load_undo(eid) == stack
 
 
 @pytest.mark.parametrize("eid", ["../evil", "subdir/../evil", "/etc/evil"])
@@ -532,6 +609,15 @@ def test_failed_write_removes_its_staging_file(store, env_path, monkeypatch):
         store.save_env("main", _env("win_replacement"))
 
     assert [name for name in os.listdir(env_path) if name.endswith(".tmp")] == []
+    assert store.list_envs() == ["main"]
+
+
+def test_stranded_staging_file_is_not_an_env(store, env_path):
+    """A temp file left by a hard stop is not listed as an environment."""
+    store.save_env("main", _env())
+    with open(os.path.join(env_path, ".visdom-abandoned.tmp"), "w") as fn:
+        fn.write("partial write")
+
     assert store.list_envs() == ["main"]
 
 

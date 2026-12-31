@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import re
-import stat
+import shutil
 import threading
 import time
 import uuid
@@ -297,44 +297,53 @@ class JSONStore(DataStore):
         Writing straight to ``path`` truncates the previous contents before the
         new ones are complete, so an interrupted write leaves a half-file that
         :meth:`load_env` cannot parse and silently reports as an empty
-        environment. Staging into an exclusive file in the same directory and
-        calling :func:`os.replace` keeps the old file readable until the new
-        one is whole, even when another store writes the same environment.
+        environment. Staging into a uniquely named file in the same directory
+        and calling :func:`os.replace` keeps the old file readable until the
+        new one is whole, even when another store writes the same environment.
+        The short staging name does not extend the environment filename, so
+        ids near a filesystem's component-length limit can still use the
+        primary path.
         """
         directory = os.path.dirname(path)
         tmp = os.path.join(directory, ".visdom-{0}.tmp".format(uuid.uuid4().hex))
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
         try:
-            try:
-                mode = stat.S_IMODE(os.stat(path).st_mode)
-            except OSError as error:
-                if error.errno not in (errno.ENOENT, errno.ENAMETOOLONG) and getattr(
-                    error, "winerror", None
-                ) not in (2, 3, 123, 206):
-                    raise
-                mode = None
-
-            os.close(fd)
-            fd = None
             with open(tmp, "w") as fn:
+                try:
+                    # Apply the existing mode before writing private contents.
+                    shutil.copymode(path, tmp)
+                except FileNotFoundError:
+                    # A new file keeps the mode selected by open() and umask.
+                    pass
+                except OSError as error:
+                    # A refused or unsupported chmod must not fail the save.
+                    logging.warning(
+                        "Could not copy permissions from %s onto %s: %s",
+                        path,
+                        tmp,
+                        error,
+                    )
                 fn.write(payload)
-            if mode is not None:
-                os.chmod(tmp, mode)
             for attempt in range(10):
                 try:
                     os.replace(tmp, path)
                     break
                 except PermissionError as error:
-                    if getattr(error, "winerror", None) != 32 or attempt == 9:
+                    if getattr(error, "winerror", None) not in (5, 32) or attempt == 9:
                         raise
                     time.sleep(0.01)
-        finally:
-            if fd is not None:
-                os.close(fd)
+        except BaseException:
             try:
                 os.unlink(tmp)
             except FileNotFoundError:
                 pass
+            except OSError as cleanup_error:
+                logging.warning(
+                    "Failed to remove temporary file %s after a write failure: %s",
+                    tmp,
+                    cleanup_error,
+                    exc_info=True,
+                )
+            raise
         # Every write this process makes passes through here, so dropping the
         # record is what keeps the metadata cache honest about our own saves.
         # The stat key in :meth:`_read_meta` then only has to catch edits made
@@ -383,7 +392,25 @@ class JSONStore(DataStore):
             self._atomic_write(
                 self._hash_path(eid), json.dumps(data_to_save, cls=NanSafeEncoder)
             )
+        else:
+            # Short staging names can write a primary file for ids that older
+            # ``<eid>.json.tmp`` staging pushed over the component-length
+            # limit and stored as ``hash_<sha256>.json``. Drop that leftover
+            # only after the replacement is on disk.
+            self._remove_obsolete_hash_file(eid)
         return True
+
+    def _remove_obsolete_hash_file(self, eid):
+        """Delete ``eid``'s hashed fallback file if a primary file replaced it."""
+        path = self._hash_path(eid)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            logging.warning("Failed to remove obsolete hash file %s: %s", path, error)
+            return
+        self._forget_meta(path)
 
     def save_all(self, state):
         """Persist every environment in ``state``; return the ids written."""
