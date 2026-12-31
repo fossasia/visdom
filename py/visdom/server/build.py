@@ -8,6 +8,7 @@
 
 import errno
 import hashlib
+import logging
 import os
 import stat
 import tempfile
@@ -373,10 +374,9 @@ def download_scripts(proxies=None, install_dir=None):
             build_version = build_file.read().strip()
         if build_version == build_marker:
             is_built = True
-        else:
-            os.remove(built_path)
     if not is_built:
         print("Downloading scripts, this may take a little while")
+    all_downloads_succeeded = True
 
     # download files one-by-one:
     for key, val in ext_files.items():
@@ -395,46 +395,61 @@ def download_scripts(proxies=None, install_dir=None):
             or os.path.getsize(filename) == 0
             or not is_built
         ):
-            req = request.Request(key, headers={"User-Agent": "Chrome/30.0.0.0"})
-            deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
             try:
-                with opener.open(req, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as response:
-                    status = response.getcode()
-                    if status != 200:
-                        raise RuntimeError(
-                            "Unexpected HTTP status {} while downloading {}; "
-                            "expected HTTP 200 for full-resource asset downloads.".format(
-                                status, key
+                req = request.Request(key, headers={"User-Agent": "Chrome/30.0.0.0"})
+                deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
+                try:
+                    with opener.open(
+                        req, timeout=_DOWNLOAD_TIMEOUT_SECONDS
+                    ) as response:
+                        status = response.getcode()
+                        if status != 200:
+                            raise RuntimeError(
+                                "Unexpected HTTP status {} while downloading {}; "
+                                "expected HTTP 200 for full-resource asset downloads.".format(
+                                    status, key
+                                )
                             )
+                        data = _read_response_chunks(
+                            _urllib_response_chunks(response), key, deadline
                         )
-                    data = _read_response_chunks(
-                        _urllib_response_chunks(response), key, deadline
-                    )
-            except HTTPError as exc:
-                raise RuntimeError(
-                    "HTTP {} while downloading {}; check the CDN URL, network "
-                    "access, and proxy settings.".format(exc.code, key)
-                ) from exc
-            except URLError as exc:
-                if isinstance(exc.reason, TimeoutError):
+                except HTTPError as exc:
+                    raise RuntimeError(
+                        "HTTP {} while downloading {}; check the CDN URL, network "
+                        "access, and proxy settings.".format(exc.code, key)
+                    ) from exc
+                except URLError as exc:
+                    if isinstance(exc.reason, TimeoutError):
+                        raise RuntimeError(
+                            "Download timed out after {} seconds for {}; check network "
+                            "connectivity or proxy settings and retry.".format(
+                                _DOWNLOAD_TIMEOUT_SECONDS, key
+                            )
+                        ) from exc
+                    raise RuntimeError(
+                        "Unable to download {}: {}. Check network connectivity or "
+                        "proxy settings and retry.".format(key, exc.reason)
+                    ) from exc
+                except TimeoutError as exc:
                     raise RuntimeError(
                         "Download timed out after {} seconds for {}; check network "
                         "connectivity or proxy settings and retry.".format(
                             _DOWNLOAD_TIMEOUT_SECONDS, key
                         )
                     ) from exc
-                raise RuntimeError(
-                    "Unable to download {}: {}. Check network connectivity or "
-                    "proxy settings and retry.".format(key, exc.reason)
-                ) from exc
-            except TimeoutError as exc:
-                raise RuntimeError(
-                    "Download timed out after {} seconds for {}; check network "
-                    "connectivity or proxy settings and retry.".format(
-                        _DOWNLOAD_TIMEOUT_SECONDS, key
+                _write_asset_atomically(filename, key, data)
+            except RuntimeError as exc:
+                if os.path.exists(filename) and os.path.getsize(filename) > 0:
+                    logging.warning(
+                        "Failed to download %s (%s); retaining existing cached "
+                        "file at %s.",
+                        key,
+                        exc,
+                        filename,
                     )
-                ) from exc
-            _write_asset_atomically(filename, key, data)
+                    all_downloads_succeeded = False
+                    continue
+                raise
 
     # Download MathJax Js Files
     mathjax_version = "3.2.2"
@@ -453,62 +468,79 @@ def download_scripts(proxies=None, install_dir=None):
         target = os.path.join(extracted_directory, filename)
         url = cdnjs_url + path
         if not os.path.exists(target) or os.path.getsize(target) == 0:
-            deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
             try:
-                with requests.get(
-                    url, timeout=_DOWNLOAD_TIMEOUT_SECONDS, stream=True
-                ) as js_file:
-                    js_file.raise_for_status()
-                    status = js_file.status_code
-                    if status != 200:
-                        raise RuntimeError(
-                            "Unexpected HTTP status {} while downloading {}; "
-                            "expected HTTP 200 for full-resource asset downloads.".format(
-                                status, url
+                deadline = time.monotonic() + _DOWNLOAD_TOTAL_TIMEOUT_SECONDS
+                try:
+                    with requests.get(
+                        url, timeout=_DOWNLOAD_TIMEOUT_SECONDS, stream=True
+                    ) as js_file:
+                        js_file.raise_for_status()
+                        status = js_file.status_code
+                        if status != 200:
+                            raise RuntimeError(
+                                "Unexpected HTTP status {} while downloading {}; "
+                                "expected HTTP 200 for full-resource asset downloads.".format(
+                                    status, url
+                                )
                             )
+                        data = _read_response_chunks(
+                            _mathjax_response_chunks(js_file, url, deadline),
+                            url,
+                            deadline,
                         )
-                    data = _read_response_chunks(
-                        _mathjax_response_chunks(js_file, url, deadline),
+                except requests.exceptions.Timeout as exc:
+                    if time.monotonic() >= deadline:
+                        raise _download_deadline_error(url) from exc
+                    raise RuntimeError(
+                        "Download timed out after {} seconds for {}; check network "
+                        "connectivity or proxy settings and retry.".format(
+                            _DOWNLOAD_TIMEOUT_SECONDS, url
+                        )
+                    ) from exc
+                except ReadTimeoutError as exc:
+                    if time.monotonic() >= deadline:
+                        raise _download_deadline_error(url) from exc
+                    raise RuntimeError(
+                        "MathJax download read timed out after {} seconds for {}.".format(
+                            _DOWNLOAD_TIMEOUT_SECONDS, url
+                        )
+                    ) from exc
+                except Urllib3HTTPError as exc:
+                    raise RuntimeError(
+                        "Unable to read MathJax asset from {}: {}".format(url, exc)
+                    ) from exc
+                except requests.exceptions.HTTPError as exc:
+                    status = getattr(
+                        getattr(exc, "response", None), "status_code", None
+                    )
+                    detail = (
+                        "HTTP {}".format(status) if status is not None else str(exc)
+                    )
+                    raise RuntimeError(
+                        "{} while downloading {}; check the CDN URL, network access, "
+                        "and proxy settings.".format(detail, url)
+                    ) from exc
+                except requests.exceptions.RequestException as exc:
+                    if time.monotonic() >= deadline:
+                        raise _download_deadline_error(url) from exc
+                    raise RuntimeError(
+                        "Unable to download {}: {}. Check network connectivity or "
+                        "proxy settings and retry.".format(url, exc)
+                    ) from exc
+                _write_asset_atomically(target, url, data)
+            except RuntimeError as exc:
+                if os.path.exists(target) and os.path.getsize(target) > 0:
+                    logging.warning(
+                        "Failed to download %s (%s); retaining existing cached "
+                        "file at %s.",
                         url,
-                        deadline,
+                        exc,
+                        target,
                     )
-            except requests.exceptions.Timeout as exc:
-                if time.monotonic() >= deadline:
-                    raise _download_deadline_error(url) from exc
-                raise RuntimeError(
-                    "Download timed out after {} seconds for {}; check network "
-                    "connectivity or proxy settings and retry.".format(
-                        _DOWNLOAD_TIMEOUT_SECONDS, url
-                    )
-                ) from exc
-            except ReadTimeoutError as exc:
-                if time.monotonic() >= deadline:
-                    raise _download_deadline_error(url) from exc
-                raise RuntimeError(
-                    "MathJax download read timed out after {} seconds for {}.".format(
-                        _DOWNLOAD_TIMEOUT_SECONDS, url
-                    )
-                ) from exc
-            except Urllib3HTTPError as exc:
-                raise RuntimeError(
-                    "Unable to read MathJax asset from {}: {}".format(url, exc)
-                ) from exc
-            except requests.exceptions.HTTPError as exc:
-                status = getattr(getattr(exc, "response", None), "status_code", None)
-                detail = "HTTP {}".format(status) if status is not None else str(exc)
-                raise RuntimeError(
-                    "{} while downloading {}; check the CDN URL, network access, "
-                    "and proxy settings.".format(detail, url)
-                ) from exc
-            except requests.exceptions.RequestException as exc:
-                if time.monotonic() >= deadline:
-                    raise _download_deadline_error(url) from exc
-                raise RuntimeError(
-                    "Unable to download {}: {}. Check network connectivity or "
-                    "proxy settings and retry.".format(url, exc)
-                ) from exc
-            _write_asset_atomically(target, url, data)
+                    all_downloads_succeeded = False
+                    continue
+                raise
 
-    if not is_built:
+    if not is_built and all_downloads_succeeded:
         with open(built_path, "w+") as build_file:
             build_file.write(build_marker)

@@ -738,7 +738,7 @@ def test_valid_downloads_replace_assets_atomically(
 
 
 def test_failed_atomic_replace_cleans_temp_file_and_preserves_asset(
-    offline_downloads, monkeypatch, tmp_path
+    offline_downloads, monkeypatch, tmp_path, caplog
 ):
     target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
     target.parent.mkdir(parents=True)
@@ -746,15 +746,24 @@ def test_failed_atomic_replace_cleans_temp_file_and_preserves_asset(
     (tmp_path / "static" / "version.built").write_text("stale")
     opener = FakeOpener()
     offline_downloads(opener)
+    original_replace = os.replace
 
-    def fail_replace(_source, _target):
-        raise OSError("disk error")
+    def fail_replace(source, destination):
+        if (
+            os.path.samefile(destination, target)
+            if os.path.exists(destination)
+            else False
+        ):
+            raise OSError("disk error")
+        original_replace(source, destination)
 
     monkeypatch.setattr(build.os, "replace", fail_replace)
-    with pytest.raises(RuntimeError, match="Could not safely install downloaded asset"):
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
 
+    assert "Could not safely install downloaded asset" in caplog.text
     assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -803,10 +812,10 @@ def test_a_stale_stamp_forces_a_refetch(offline_downloads, tmp_path):
         URLError("offline"),
     ],
 )
-def test_a_failed_download_raises_and_preserves_existing_asset(
-    offline_downloads, tmp_path, error
+def test_a_failed_download_warns_and_preserves_existing_asset(
+    offline_downloads, tmp_path, caplog, error
 ):
-    """A failed fetch is explicit and never replaces an existing asset."""
+    """A failed fetch logs a warning and retains an existing valid asset."""
     url = "https://d3js.org/d3-selection-multi.v1.js"
     target = tmp_path / "static" / "js" / "d3-selection-multi.v1.js"
     target.parent.mkdir(parents=True)
@@ -815,15 +824,35 @@ def test_a_failed_download_raises_and_preserves_existing_asset(
     opener = FakeOpener(failures={url: error})
     offline_downloads(opener)
 
-    with pytest.raises(RuntimeError) as excinfo:
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
 
     if isinstance(error, HTTPError):
-        assert "HTTP 404" in str(excinfo.value)
+        assert "HTTP 404" in caplog.text
     else:
-        assert "Unable to download" in str(excinfo.value)
+        assert "Unable to download" in caplog.text
     assert url in opener.requested
     assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_failed_download_for_an_empty_cached_asset_raises(
+    offline_downloads, tmp_path
+):
+    url = "https://d3js.org/d3-selection-multi.v1.js"
+    target = tmp_path / "static" / "js" / "d3-selection-multi.v1.js"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"")
+    (tmp_path / "static" / "version.built").write_text("stale")
+    opener = FakeOpener(failures={url: URLError("offline")})
+    offline_downloads(opener)
+
+    with pytest.raises(RuntimeError, match="Unable to download"):
+        build.download_scripts(install_dir=str(tmp_path))
+
+    assert target.read_bytes() == b""
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -838,6 +867,10 @@ def test_a_urllib_timeout_has_an_actionable_error(offline_downloads, tmp_path):
         match="timed out after {} seconds".format(build._DOWNLOAD_TIMEOUT_SECONDS),
     ):
         build.download_scripts(install_dir=str(tmp_path))
+
+    target = tmp_path / "static" / "js" / "d3-selection-multi.v1.js"
+    assert not target.exists()
+    assert not list(tmp_path.rglob("*.tmp"))
 
 
 def test_a_non_2xx_mathjax_response_raises_without_writing_an_asset(
@@ -857,7 +890,7 @@ def test_a_non_2xx_mathjax_response_raises_without_writing_an_asset(
 
 
 def test_urllib_partial_content_is_rejected_without_replacing_asset(
-    offline_downloads, tmp_path
+    offline_downloads, tmp_path, caplog
 ):
     url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
     target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
@@ -871,11 +904,12 @@ def test_urllib_partial_content_is_rejected_without_replacing_asset(
     )
     offline_downloads(FakeOpener(bodies={url: response}))
 
-    with pytest.raises(RuntimeError, match="expected HTTP 200"):
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
 
+    assert "expected HTTP 200" in caplog.text
     assert target.read_bytes() == b"existing-valid-asset"
-    assert not (tmp_path / "static" / "version.built").exists()
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -898,7 +932,7 @@ def test_mathjax_partial_content_is_rejected_without_replacing_asset(
         _run_download(offline_downloads, tmp_path)
 
     assert target.read_bytes() == b"existing-valid-asset"
-    assert not (tmp_path / "static" / "version.built").exists()
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -938,7 +972,7 @@ def test_a_short_read1less_mathjax_response_preserves_the_existing_asset(
 
     assert response.iter_chunk_sizes == [build._MATHJAX_CHUNK_SIZE]
     assert target.read_bytes() == b"existing-valid-asset"
-    assert not (tmp_path / "static" / "version.built").exists()
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -969,7 +1003,7 @@ def test_a_mathjax_timeout_has_an_actionable_error(offline_downloads, tmp_path):
 
 
 def test_an_empty_response_does_not_replace_an_existing_asset(
-    offline_downloads, tmp_path
+    offline_downloads, tmp_path, caplog
 ):
     url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
     target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
@@ -979,10 +1013,12 @@ def test_an_empty_response_does_not_replace_an_existing_asset(
     opener = FakeOpener(bodies={url: b""})
     offline_downloads(opener)
 
-    with pytest.raises(RuntimeError, match="empty response"):
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
 
+    assert "empty response" in caplog.text
     assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -999,7 +1035,7 @@ def test_an_empty_mathjax_response_does_not_leave_an_asset(offline_downloads, tm
 
 
 def test_an_oversized_urllib_response_preserves_existing_asset(
-    offline_downloads, monkeypatch, tmp_path
+    offline_downloads, monkeypatch, tmp_path, caplog
 ):
     monkeypatch.setattr(build, "_MAX_ASSET_BYTES", 16)
     url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
@@ -1010,10 +1046,12 @@ def test_an_oversized_urllib_response_preserves_existing_asset(
     opener = FakeOpener(bodies={url: _FakeResponse(b"x" * 17)})
     offline_downloads(opener)
 
-    with pytest.raises(RuntimeError, match="exceeds the maximum size"):
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
 
+    assert "exceeds the maximum size" in caplog.text
     assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -1033,7 +1071,7 @@ def test_an_oversized_mathjax_response_leaves_no_asset(
 
 
 def test_a_slow_urllib_response_exceeding_the_deadline_preserves_asset(
-    offline_downloads, monkeypatch, tmp_path
+    offline_downloads, monkeypatch, tmp_path, caplog
 ):
     clock = [0.0]
     monkeypatch.setattr(build.time, "monotonic", lambda: clock[0])
@@ -1049,10 +1087,12 @@ def test_a_slow_urllib_response_exceeding_the_deadline_preserves_asset(
     opener = FakeOpener(bodies={url: _FakeResponse(b"asset", on_chunk=exceed_deadline)})
     offline_downloads(opener)
 
-    with pytest.raises(RuntimeError, match="total deadline"):
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
 
+    assert "total deadline" in caplog.text
     assert target.read_bytes() == b"existing-valid-asset"
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -1081,7 +1121,7 @@ def test_a_slow_mathjax_response_exceeding_the_deadline_keeps_empty_cache(
 
 
 def test_slow_trickled_urllib_chunks_observe_the_total_deadline(
-    offline_downloads, monkeypatch, tmp_path
+    offline_downloads, monkeypatch, tmp_path, caplog
 ):
     monkeypatch.setattr(build, "_DOWNLOAD_TOTAL_TIMEOUT_SECONDS", 0.18)
     url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
@@ -1094,16 +1134,17 @@ def test_slow_trickled_urllib_chunks_observe_the_total_deadline(
     offline_downloads(opener)
 
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="total deadline"):
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
     elapsed = time.monotonic() - started
 
+    assert "total deadline" in caplog.text
     assert 0.18 <= elapsed < 1.5
     assert response.read1_calls > 0
     assert response.read_calls == 0
     assert response._offset < len(response._body)
     assert target.read_bytes() == b"existing-valid-asset"
-    assert not (tmp_path / "static" / "version.built").exists()
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
@@ -1137,7 +1178,7 @@ def test_slow_trickled_mathjax_chunks_observe_the_total_deadline(
 
 
 def test_content_length_truncation_preserves_asset_and_does_not_write_stamp(
-    offline_downloads, tmp_path
+    offline_downloads, tmp_path, caplog
 ):
     url = "https://cdn.plot.ly/plotly-3.7.0.min.js"
     target = tmp_path / "static" / "js" / "plotly-plotly.min.js"
@@ -1148,11 +1189,12 @@ def test_content_length_truncation_preserves_asset_and_does_not_write_stamp(
     opener = FakeOpener(bodies={url: response})
     offline_downloads(opener)
 
-    with pytest.raises(RuntimeError, match="Content-Length declared 10 bytes"):
+    with caplog.at_level(logging.WARNING):
         build.download_scripts(install_dir=str(tmp_path))
 
+    assert "Content-Length declared 10 bytes" in caplog.text
     assert target.read_bytes() == b"existing-valid-asset"
-    assert not (tmp_path / "static" / "version.built").exists()
+    assert (tmp_path / "static" / "version.built").read_text() == "stale"
     assert not list(tmp_path.rglob("*.tmp"))
 
 
