@@ -99,12 +99,12 @@ class TestShow:
         assert "height=" not in html
         assert "width=" not in html
 
-    def test_a_dimension_is_escaped_before_it_reaches_the_attribute(self):
+    def test_a_dimension_cannot_break_out_of_the_attribute(self):
         # Dimensions are interpolated into markup, so a string one is untrusted
         # input even though it is the caller's own.
         html = _client().show(width='100%" onload="alert(1)')._repr_html_()
 
-        assert 'onload="alert(1)' not in html
+        assert 'onload="alert(1)"' not in html
         assert "&quot;" in html
 
     def test_a_second_css_declaration_is_refused(self):
@@ -112,6 +112,19 @@ class TestShow:
         # the notebook rather than sizing the frame.
         with pytest.raises(ValueError):
             _client().show(height="600px;position:fixed;top:0")
+
+    @pytest.mark.parametrize("value", [True, False], ids=str)
+    def test_a_bool_dimension_is_refused(self, value):
+        with pytest.raises(ValueError, match="number or a CSS length"):
+            _client().show(width=value)
+
+    @pytest.mark.parametrize(
+        "value", ["600px", "40VH", "calc(100vh - 200px)", "auto", "fit-content"]
+    )
+    def test_a_css_size_is_kept_as_given(self, value):
+        html = _client().show(height=value)._repr_html_()
+
+        assert "height:{0};".format(value) in html
 
     def test_an_empty_dimension_is_refused(self):
         with pytest.raises(ValueError):

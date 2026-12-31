@@ -162,6 +162,8 @@ class ServerState:
         save_interval,
         save_threshold,
         env_idle_seconds=0,
+        max_poll_queue_bytes=0,
+        max_poll_queue_messages=0,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
@@ -190,6 +192,11 @@ class ServerState:
                 % MIN_ENV_IDLE_SECONDS
             )
         self.env_idle_seconds = env_idle_seconds
+        for limit in (max_poll_queue_bytes, max_poll_queue_messages):
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValueError("polling queue limits must be non-negative integers")
+        self.max_poll_queue_bytes = max_poll_queue_bytes
+        self.max_poll_queue_messages = max_poll_queue_messages
 
         # Runtime values that get reassigned while the server runs. These are
         # the reason this facade exists: a value copied onto a handler would go
@@ -536,6 +543,8 @@ class ServerState:
         Draining next stops an already-queued write from landing after the
         final save and putting a stale env back on disk. The final save covers
         whatever was still marked dirty, so the marks are cleared with it.
+        When ``self.readonly`` is set, the final ``save_all`` is skipped while
+        still marking shutdown complete and clearing the dirty marks.
 
         Idempotent: the graceful shutdown calls this, and the ``atexit`` hook
         that covers a teardown which never reaches it calls it again. A second
@@ -564,7 +573,8 @@ class ServerState:
             self.stop_autosave()
             self.stop_env_eviction()
             self.storage_executor.shutdown(wait=True)
-            self.storage.save_all(self.state)
+            if not self.readonly:
+                self.storage.save_all(self.state)
             self._storage_shut_down = True
             self.dirty_envs.clear()
             self.saving_envs.clear()
