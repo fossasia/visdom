@@ -15,6 +15,7 @@ from visdom.utils.shared_utils import (
     _normalize_table_data,
     _prepare_tensor,
     _resolve_torch_types,
+    log_axis_range,
 )
 from visdom import server
 import os
@@ -426,6 +427,88 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _split_i64_u64_to_f64_parts(array):
+    """Split integer values into exact float64 high and low 32-bit parts."""
+    integer = np.uint64 if array.dtype.kind == "u" else np.int64
+    values = array.astype(integer, copy=False)
+    high = (values >> integer(32)).astype(np.float64)
+    high *= 4294967296.0
+    low = (values & integer(0xFFFFFFFF)).astype(np.float64)
+    return high, low
+
+
+def _exact_64bit_sum_to_f64(grid, vectors):
+    """Add integer operands exactly before a single float64 rounding."""
+    grid, vectors = np.broadcast_arrays(grid, vectors)
+    high, low = _split_i64_u64_to_f64_parts(grid)
+    vector_high, vector_low = _split_i64_u64_to_f64_parts(vectors)
+    # Each component sum has at most 33 significant bits, so these additions
+    # are exact in float64. High parts remain multiples of 2**32; only the
+    # final addition rounds, including when opposing integers nearly cancel.
+    high += vector_high
+    low += vector_low
+    high += low
+    return high
+
+
+def _quiver_tips(grid, vectors):
+    """Add offsets without losing masks or exact integer cancellation."""
+    if np.ma.isMaskedArray(grid) or np.ma.isMaskedArray(vectors):
+        tips = grid + vectors
+        grid_data, vector_data = np.ma.getdata(grid), np.ma.getdata(vectors)
+        if grid_data.dtype.kind in "iu" and vector_data.dtype.kind in "iu":
+            mask = np.ma.getmaskarray(tips)
+            exact = _quiver_tips(grid_data, vector_data)
+            # column_stack drops masks later. Preserve masked addition's
+            # backing values too, so hidden shafts still end at their origin.
+            return np.ma.array(
+                np.where(mask, np.ma.getdata(tips), exact), mask=mask, copy=False
+            )
+        return tips
+
+    grid = np.asarray(grid)
+    vectors = np.asarray(vectors)
+    dtype = np.result_type(grid, vectors)
+
+    if grid.dtype.kind in "iu" and vectors.dtype.kind in "iu":
+        if dtype.kind not in "iu":
+            # Mixed signed/unsigned operands can promote to float64.
+            return _exact_64bit_sum_to_f64(grid, vectors)
+    else:
+        return grid + vectors
+
+    # Keep NumPy's vectorized path for integer-promoting combinations.
+    grid, vectors = np.broadcast_arrays(
+        np.asarray(grid, dtype=dtype),
+        np.asarray(vectors, dtype=dtype),
+    )
+
+    with np.errstate(over="ignore"):
+        tips = grid + vectors
+
+    if dtype.kind == "u":
+        wrapped = tips < grid
+    else:
+        wrapped = ((grid >= 0) & (vectors >= 0) & (tips < 0)) | (
+            (grid < 0) & (vectors < 0) & (tips >= 0)
+        )
+
+    if not np.any(wrapped):
+        return tips
+    if dtype.itemsize == 8 and np.all(wrapped):
+        return _exact_64bit_sum_to_f64(grid, vectors)
+
+    result = np.asarray(tips, dtype=np.float64)
+    if dtype.itemsize < 8:
+        # Even the sum of two uint32 values fits exactly in int64 and float64.
+        result[wrapped] = (
+            grid[wrapped].astype(np.int64) + vectors[wrapped].astype(np.int64)
+        ).astype(np.float64)
+    else:
+        result[wrapped] = _exact_64bit_sum_to_f64(grid[wrapped], vectors[wrapped])
+    return result
+
+
 def _float_image_to_uint8(img, normalize):
     """Scale and clip floating-point pixels before encoding."""
     finite_range = _finite_range(img, as_float=False)
@@ -520,22 +603,37 @@ TICK_FIELD_SUFFIXES = (
 )
 
 
+def _axis_range(axis, opts):
+    """Plotly ``range`` for ``opts``' tick limits, or None to autorange.
+
+    Plotly reads the range of a log axis as powers of ten, so the limits, which
+    are data values, are converted. A log axis has no place for a limit that is
+    not positive, so it autoranges instead.
+    """
+    limits = [opts.get(axis + "tickmin"), opts.get(axis + "tickmax")]
+    if any(limit is None for limit in limits):
+        return None
+    if opts.get(axis + "type") != "log":
+        return limits
+    exponents = log_axis_range(limits)
+    if exponents is None:
+        warnings.warn(
+            "{0}tickmin and {0}tickmax should be finite positive numbers on a "
+            "log axis, got {1!r} and {2!r}; ignoring them".format(axis, *limits),
+            UserWarning,
+        )
+        return None
+    return exponents
+
+
 def _axisformat(xy, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xy + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xy + "tickmin") is not None
-            and opts.get(xy + "tickmax") is not None
-        )
         label = opts.get(xy + "label")
         return {
             "type": opts.get(xy + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xy + "tickmin"), opts.get(xy + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": _axis_range(xy, opts),
             "tickvals": opts.get(xy + "tickvals"),
             "ticktext": opts.get(xy + "ticklabels"),
             "dtick": opts.get(xy + "tickstep"),
@@ -548,15 +646,12 @@ def _axisformat(xy, opts):
 def _axisformat3d(xyz, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xyz + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xyz + "tickmin") is not None
-            and opts.get(xyz + "tickmax") is not None
-        )
+        tick_range = _axis_range(xyz, opts)
         # A zero step means automatic ticks to Plotly, so it gets no nticks.
         # Nor do date bounds, which Plotly takes as strings: there is no
         # dividing their span, and the step reaches Plotly as dtick anyway.
         has_step = (
-            has_ticks
+            tick_range is not None
             and bool(opts.get(xyz + "tickstep"))
             and all(
                 isinstance(opts.get(xyz + i), numbers.Real)
@@ -567,18 +662,11 @@ def _axisformat3d(xyz, opts):
         return {
             "type": opts.get(xyz + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xyz + "tickmin"), opts.get(xyz + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": tick_range,
             "tickvals": opts.get(xyz + "tickvals"),
             "ticktext": opts.get(xyz + "ticklabels"),
             "nticks": (
-                (
-                    (opts.get(xyz + "tickmax") - opts.get(xyz + "tickmin"))
-                    / opts.get(xyz + "tickstep")
-                )
+                (tick_range[1] - tick_range[0]) / opts.get(xyz + "tickstep")
                 if has_step
                 else None
             ),
@@ -586,6 +674,11 @@ def _axisformat3d(xyz, opts):
             "showticklabels": opts.get(xyz + "tick"),
             "tickfont": opts.get(xyz + "tickfont"),
         }
+
+
+def _secondary_axes(layout):
+    """Names of the extra x and y axes in ``layout``, such as ``yaxis2``."""
+    return [name for name in layout if re.fullmatch(r"[xy]axis\d+", str(name))]
 
 
 def _opts2layout(opts, is3d=False, *, partial=False):
@@ -640,11 +733,17 @@ def _opts2layout(opts, is3d=False, *, partial=False):
             layout.update(layout_opts["plotly"])
     layout = _normalize_title_strings(layout)
     if not partial:
-        return _scrub_dict(layout)
+        layout = _scrub_dict(layout)
+        if tight and not is3d:
+            for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
+                axis_options = layout.setdefault(axis, {})
+                if isinstance(axis_options, dict):
+                    axis_options.setdefault("automargin", True)
+        return layout
 
     layout = _scrub_layout_update(layout)
     if not is3d and opts.get("tight_layout") is not None:
-        for axis in ("xaxis", "yaxis"):
+        for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
             axis_options = layout.get(axis)
             if axis_options is None:
                 layout[axis] = {"automargin": bool(tight)}
@@ -1610,9 +1709,9 @@ def _normalize_title_strings(layout):
 
 
 def _decode_binary_arrays(obj):
-    """Decode Plotly 6+ binary-encoded arrays back to plain Python lists."""
+    """Decode canonical Plotly array encodings, preserving other mappings."""
     if isinstance(obj, dict):
-        if "dtype" in obj and "bdata" in obj:
+        if {"dtype", "bdata"} <= obj.keys() <= {"dtype", "bdata", "shape"}:
             try:
                 arr = np.frombuffer(
                     base64.b64decode(obj["bdata"]), dtype=np.dtype(obj["dtype"])
@@ -1761,6 +1860,16 @@ def _parse_proxy_url(proxy_url):
     scheme = parsed.scheme.lower()
     proxy_type = None if (not has_scheme or scheme == "http") else scheme
     return host, port, auth, proxy_type
+
+
+class _EmbeddingEventHandler:
+    def __init__(self, eid, callback):
+        self.eid = eid
+        self.callback = callback
+
+    def __call__(self, event):
+        if event.get("eid", self.eid) == self.eid:
+            self.callback(event)
 
 
 class Visdom(object):
@@ -2328,13 +2437,17 @@ class Visdom(object):
         message = "The visdom server refused this request ({0}): {1}".format(
             status, _refusal_reason(body)
         )
-        seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
-        if message in seen:
-            seen.move_to_end(message)
-            return
-        seen[message] = True
-        if len(seen) > REFUSALS_REMEMBERED:
-            seen.popitem(last=False)
+        lock = self.__dict__.get("_refusals_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_refusals_lock", threading.Lock())
+        with lock:
+            seen = self.__dict__.setdefault("_refusals_seen", OrderedDict())
+            if message in seen:
+                seen.move_to_end(message)
+                return
+            seen[message] = True
+            if len(seen) > REFUSALS_REMEMBERED:
+                seen.popitem(last=False)
         logger.warning(message)
 
     def _register_env(self, env):
@@ -3431,17 +3544,10 @@ class Visdom(object):
         env,
         opts,
         label_groups=None,
+        eid=None,
     ):
-        self.win_data[win] = {
-            "features": features,
-            "labels": labels,
-            "points": points,
-            "data": data_getter,
-            "data_type": data_type,
-            "env": env,
-            "opts": opts,
-        }
-
+        if eid is None:
+            eid = _url_eid(self.env if env is None else env)
         if label_groups is None:
             labels_normalized, _, _ = _normalize_labels(labels)
             _, label_groups = np.unique(labels_normalized, return_inverse=True)
@@ -3464,7 +3570,7 @@ class Visdom(object):
                     {
                         "data": send_data,
                         "win": window,
-                        "eid": env,
+                        "eid": eid,
                         "opts": opts,
                     },
                     endpoint="update",
@@ -3497,13 +3603,35 @@ class Visdom(object):
                 {
                     "data": send_data,
                     "win": window,
-                    "eid": env,
+                    "eid": eid,
                     "opts": opts,
                 },
                 endpoint="update",
             )
 
-        self.register_event_handler(embedding_event_handler, win, env=env)
+        self.register_event_handler(
+            _EmbeddingEventHandler(eid, embedding_event_handler), win, env=env
+        )
+        self.win_data[win] = {
+            "features": features,
+            "labels": labels,
+            "points": points,
+            "data": data_getter,
+            "data_type": data_type,
+            "env": eid,
+            "opts": opts,
+        }
+
+    def _remove_embedding_handler(self, win, eid):
+        for (_, target), handlers in list(self.event_handlers.items()):
+            if target != win:
+                continue
+            for handler in handlers:
+                if isinstance(handler, _EmbeddingEventHandler) and handler.eid == eid:
+                    handlers.remove(handler)
+                    break
+        if win in self.win_data and self.win_data[win]["env"] == eid:
+            del self.win_data[win]
 
     def embeddings(
         self,
@@ -3533,6 +3661,7 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        eid = _url_eid(self.env if env is None else env)
         loading_message = {
             "content": {"isLoading": True},
             "type": "embeddings",
@@ -3541,12 +3670,15 @@ class Visdom(object):
             {
                 "data": [loading_message],
                 "win": win,
-                "eid": env,
+                "eid": eid,
                 "opts": opts,
             },
             endpoint="events",
         )
 
+        if not win:
+            return win
+        self._remove_embedding_handler(win, eid)
         Y = do_tsne(features)
 
         labels_normalized, _, _ = _normalize_labels(labels)
@@ -3568,16 +3700,16 @@ class Visdom(object):
             }
         ]
 
-        win = self._send(
-            {
-                "data": send_data,
-                "win": win,
-                "eid": env,
-                "opts": opts,
-            },
-            endpoint="events",
-        )
+        def publish_points():
+            return self._send(
+                {"data": send_data, "win": win, "eid": eid, "opts": opts},
+                endpoint="events",
+            )
 
+        # Outbound-only clients can publish the points even when requesting
+        # a handler raises. With incoming events, install it before publishing.
+        receive_events = self.use_socket
+        published = False if receive_events else publish_points()
         if opts.get("register_embedding_events", True):
             self._register_embeddings(
                 features,
@@ -3589,8 +3721,15 @@ class Visdom(object):
                 env,
                 opts,
                 label_groups=label_groups,
+                eid=eid,
             )
-        return win
+        try:
+            if receive_events:
+                published = publish_points()
+            return published
+        finally:
+            if published != win:
+                self._remove_embedding_handler(win, eid)
 
     def _send_image_payload(self, b64encoded, image_type, win, env, opts):
         data = [
@@ -4048,13 +4187,16 @@ class Visdom(object):
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
             # whole scaled tensor, non-finite. Treat them as silence.
             tensor = np.nan_to_num(tensor, nan=0.0, posinf=0.0, neginf=0.0)
-            # Widen only integer inputs: np.abs(-32768) overflows in int16
+            # Widen integer inputs: np.abs(-32768) overflows in int16
             # and stays negative, which would scale clipped samples to the
             # opposite sign. Float64 represents every int32 sample exactly.
-            # Floating inputs keep their dtype so extended-precision samples
+            # float16 rounds 32767 up to 32768, which wraps; float32 is exact.
+            # Wider floats keep their dtype so extended-precision samples
             # that float64 would underflow or overflow stay intact.
             if np.issubdtype(tensor.dtype, np.integer):
                 work = tensor.astype(np.float64)
+            elif np.issubdtype(tensor.dtype, np.float16):
+                work = tensor.astype(np.float32)
             else:
                 work = tensor
             max_val = np.max(np.abs(work))
@@ -5425,7 +5567,8 @@ class Visdom(object):
         Draw a confusion matrix for classification evaluation.
 
         You can either provide raw label vectors (`y_true`, `y_pred`) or a
-        precomputed confusion matrix (`cm`).
+        precomputed confusion matrix (`cm`). If either label is masked in a
+        NumPy array, the pair is omitted.
 
         The following `opts` are supported:
 
@@ -5464,8 +5607,19 @@ class Visdom(object):
         if has_raw:
             if y_true is None or y_pred is None:
                 raise ValueError("both y_true and y_pred are required")
-            y_true = np.asarray(y_true).ravel()
-            y_pred = np.asarray(y_pred).ravel()
+            y_true_raw = _plain_array(y_true).ravel()
+            y_pred_raw = _plain_array(y_pred).ravel()
+            if y_true_raw.shape[0] != y_pred_raw.shape[0]:
+                raise ValueError("y_true and y_pred must have the same length")
+            if np.ma.is_masked(y_true_raw) or np.ma.is_masked(y_pred_raw):
+                valid = ~(
+                    np.ma.getmaskarray(y_true_raw) | np.ma.getmaskarray(y_pred_raw)
+                )
+                y_true = np.asarray(y_true_raw)[valid]
+                y_pred = np.asarray(y_pred_raw)[valid]
+            else:
+                y_true = np.asarray(y_true_raw)
+                y_pred = np.asarray(y_pred_raw)
             if labels is None:
                 if (
                     y_true.dtype.kind in "iu"
@@ -5610,7 +5764,9 @@ class Visdom(object):
         bar. If `X` contains `M` columns, the values corresponding to each row
         are either stacked or grouped (dependending on how `opts.stacked` is
         set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
-        that contains the corresponding x-axis values.
+        that contains the corresponding x-axis values. When a NumPy masked
+        array is passed directly as `X` or `Y`, masked entries are sent as JSON
+        nulls, not as their hidden backing values.
 
         The following plot-specific `opts` are currently supported:
 
@@ -5622,10 +5778,10 @@ class Visdom(object):
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
-            Y = np.atleast_1d(np.squeeze(np.asarray(Y)))
+            Y = np.atleast_1d(np.squeeze(_plain_array(Y)))
             assert Y.ndim == 1, "Y should be one-dimensional"
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         # A single x-axis position or label identifies one group of bars.
         single_group = (
             X.ndim == 2
@@ -5716,7 +5872,8 @@ class Visdom(object):
             X = X.compressed()
 
         opts = {} if opts is None else dict(opts)
-        opts["numbins"] = opts.get("numbins", max(1, min(30, len(X))))
+        if opts.get("numbins") is None:
+            opts["numbins"] = max(1, min(30, len(X)))
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5890,7 +6047,7 @@ class Visdom(object):
             raise AssertionError("X must not be empty")
 
         opts = {} if opts is None else opts.copy()
-        explicit_bounds = "xmin" in opts or "xmax" in opts
+        explicit_bounds = opts.get("xmin") is not None or opts.get("xmax") is not None
         if stype == "surface" or explicit_bounds:
             # Only visible numbers set the limits; a masked X may have none.
             visible = X
@@ -5898,7 +6055,7 @@ class Visdom(object):
                 visible = X.compressed()
                 visible = visible[visible == visible]  # NaN != NaN
             for key, limit in (("xmin", np.nanmin), ("xmax", np.nanmax)):
-                if key not in opts:
+                if opts.get(key) is None:
                     opts[key] = limit(visible) if visible.size else np.nan
                 opts[key] = float(opts[key])
         opts["colormap"] = opts.get("colormap", "Viridis")
@@ -6049,8 +6206,8 @@ class Visdom(object):
 
         # interleave X and Y with copies / NaNs to get lines:
         nans = np.full((X.shape[0], X.shape[1]), np.nan).flatten()
-        tipX = gridX + X
-        tipY = gridY + Y
+        tipX = _quiver_tips(gridX, X)
+        tipY = _quiver_tips(gridY, Y)
         dX = np.column_stack((gridX.flatten(), tipX.flatten(), nans))
         dY = np.column_stack((gridY.flatten(), tipY.flatten(), nans))
 
@@ -6098,7 +6255,7 @@ class Visdom(object):
         - `opts.legend`  : `list` containing legend names
         """
 
-        X = np.asarray(X)
+        X = _plain_array(X)
         if X.ndim > 2:
             X = np.squeeze(X)
         assert (
@@ -6123,7 +6280,7 @@ class Visdom(object):
         if Y is None:
             Y = np.arange(1, X.shape[0] + 1)[:, None]
         else:
-            Y = np.asarray(Y)
+            Y = _plain_array(Y)
             if Y.ndim > 2:
                 Y = np.squeeze(Y)
             assert (
@@ -6152,10 +6309,17 @@ class Visdom(object):
         Z = np.zeros((Y.shape))  # Zeros
         with np.errstate(divide="ignore", invalid="ignore"):
             N = Z / Z  # NaNs
-        X = np.column_stack((Z, X, N)).reshape((X.shape[0] * 3, X.shape[1]))
-        Y = np.column_stack((Y, Y, N)).reshape((Y.shape[0] * 3, Y.shape[1]))
+        x_stack = np.ma.column_stack if np.ma.isMaskedArray(X) else np.column_stack
+        y_stack = np.ma.column_stack if np.ma.isMaskedArray(Y) else np.column_stack
+        X = x_stack((Z, X, N)).reshape((X.shape[0] * 3, X.shape[1]))
+        Y = y_stack((Y, Y, N)).reshape((Y.shape[0] * 3, Y.shape[1]))
 
-        data = np.column_stack((Y.flatten(), X.flatten()))
+        data_stack = (
+            np.ma.column_stack
+            if np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
+            else np.column_stack
+        )
+        data = data_stack((Y.flatten(), X.flatten()))
         labels = np.arange(1, X.shape[1] + 1)[None, :]
         labels = np.tile(labels, (X.shape[0], 1)).flatten()
 
@@ -6309,6 +6473,17 @@ class Visdom(object):
         X = np.atleast_1d(np.squeeze(X)).copy()
         assert X.ndim == 1, "X should be one-dimensional"
         unmasked = X.compressed() if np.ma.isMaskedArray(X) else X
+        if unmasked.size and (
+            np.iscomplexobj(unmasked)
+            or (
+                unmasked.dtype == object
+                and any(
+                    isinstance(value, (complex, np.complexfloating))
+                    for value in unmasked.flat
+                )
+            )
+        ):
+            raise AssertionError("X must be real numbers")
         if not np.all(np.greater_equal(unmasked, 0)):
             raise AssertionError("X cannot contain negative values")
         if np.any(unmasked == np.inf):
@@ -6450,7 +6625,7 @@ class Visdom(object):
 
         - `source`: source node index of each link (`N` array of ints)
         - `target`: target node index of each link (`N` array of ints)
-        - `value` : magnitude of each link (`N` array of finite, non-negative numbers)
+        - `value` : magnitude of each link (`N` array of finite, non-negative real numbers)
 
         `labels` is an optional list of node names. If omitted, nodes are
         referenced by their index alone.
@@ -6495,6 +6670,13 @@ class Visdom(object):
         assert (
             target == target.astype(int)
         ).all(), "sankey target indices must be integers"
+        if (value.size and np.iscomplexobj(value)) or (
+            value.dtype == object
+            and any(
+                isinstance(weight, (complex, np.complexfloating)) for weight in value
+            )
+        ):
+            raise AssertionError("sankey link values must be real numbers")
         if not (value >= 0).all():
             raise AssertionError("sankey link values must be non-negative")
         if np.any(value == np.inf):
@@ -6849,7 +7031,8 @@ class Visdom(object):
 
         An optional `N`-length vector or scalar (for `N=1`) `Y` supplies
         per-experiment color values (e.g., accuracy or loss) so that the lines
-        are shaded according to a continuous colorscale.
+        are shaded according to a continuous colorscale. Masked scores in
+        NumPy arrays are treated as NaN and rank after measured scores.
 
         The following `opts` are supported:
 
@@ -6878,6 +7061,12 @@ class Visdom(object):
         assert M >= 2, "X must have at least 2 dimensions (columns)"
 
         if Y is not None:
+            if np.ma.is_masked(Y):
+                # Hidden placeholders may not be convertible to float.
+                scores = np.full(Y.shape, np.nan)
+                valid = ~np.ma.getmaskarray(Y)
+                scores[valid] = np.asarray(Y)[valid]
+                Y = scores
             Y = np.atleast_1d(np.squeeze(np.asarray(Y, dtype=float)))
             assert Y.ndim == 1, "Y must be a 1D vector"
             assert (
@@ -7013,7 +7202,9 @@ class Visdom(object):
         This function draws violin plots of the specified data. It takes
         input `N` or `NxM` tensor `X` that specifies the `N` data values
         of which to construct the `M` violin plots.
-        Masked entries in a NumPy masked array are excluded from each violin.
+        PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached
+        and moved to CPU automatically), and masked entries in a NumPy
+        masked array are excluded from each violin.
 
         The following plot-specific `opts` are currently supported:
 
@@ -7076,14 +7267,10 @@ class Visdom(object):
             "opts.points must be one of 'all', 'outliers', "
             "'suspectedoutliers', or False"
         )
-        if jitter is not None:
-            assert (
-                isnum(jitter) and 0 <= jitter <= 1
-            ), "opts.jitter must be a float between 0 and 1"
-        if bandwidth is not None:
-            assert (
-                isnum(bandwidth) and bandwidth > 0
-            ), "opts.bandwidth must be a positive number"
+        if jitter is not None and not (_is_finite_real(jitter) and 0 <= jitter <= 1):
+            raise AssertionError("opts.jitter must be a float between 0 and 1")
+        if bandwidth is not None and not (_is_finite_real(bandwidth) and bandwidth > 0):
+            raise AssertionError("opts.bandwidth must be a positive number")
 
         data = []
         for k in range(X.shape[1]):
