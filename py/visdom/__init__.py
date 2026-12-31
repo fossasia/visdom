@@ -6929,45 +6929,78 @@ class Visdom(object):
             edges : list, required
                 A list of graph edges in one of the following formats (source, destination)
             edgeLabels : list, optional
-                list of custom edge-labels. length should be equal to that of "edges"
+                List of custom edge-labels. Length can match either
+                the original edges or the unique links.
             nodeLabels : list, optional
-                list of custom node-labels. length should be equal to number of nodes and sequence must be in ascending order.
+                List of custom node-labels. Length should be equal to number of nodes.
             opts : dict, optional
-                * `directed` : directed (True) or undirected (False) graph; False by default
-                * `showVertexLabels` : boolean , if True displays vertex labels else hides the label; "True" by default
-                * `showEdgeLabels` :  boolean , if True displays edge labels else hides the label; "False" by default
-                * `scheme` : {"same", "different"} nodes with "same" or "different" colors; "same" by default
+                * `directed` : directed (True) or undirected (False) graph
+                * `showVertexLabels` : boolean
+                * `showEdgeLabels` : boolean
+                * `scheme` : {"same", "different"}
                 * `height` : height of the Pane
                 * `width` : width of the Pane
         """
         opts = {} if opts is None else opts
+
         try:
             import networkx as nx
         except ImportError:
             raise RuntimeError("networkx must be installed to plot Graph figures")
 
         input_edges = list(edges)
-        G = nx.DiGraph() if opts.get("directed", False) else nx.Graph()
+        directed = opts.get("directed", False)
+
+        G = nx.DiGraph() if directed else nx.Graph()
         G.add_edges_from(input_edges)
+
         node_data = list(G.nodes())
-        link_data = list(G.edges())
-        if opts.get("directed", False):
-            link_data = list(dict.fromkeys(tuple(edge[:2]) for edge in input_edges))
-        else:
-            link_data = []
-            seen = set()
-            for edge in input_edges:
-                key = frozenset(edge[:2])
-                if key not in seen:
-                    seen.add(key)
-                    link_data.append(tuple(edge[:2]))
+
+        link_data = []
+        seen = set()
+
+        def edge_key(edge):
+            endpoints = tuple(edge[:2])
+            return endpoints if directed else frozenset(endpoints)
+
+        for edge in input_edges:
+            key = edge_key(edge)
+
+            if key not in seen:
+                seen.add(key)
+                link_data.append(tuple(edge[:2]))
+
         node_data.sort()
+
+        resolved_edge_labels = None
+
         if edgeLabels is not None:
-            assert len(edgeLabels) == len(
-                link_data
-            ), "shape of edgeLabels does not match with the shape of links provided {len1} != {len2}".format(
-                len1=len(edgeLabels), len2=len(link_data)
-            )
+            if len(edgeLabels) == len(input_edges):
+                labels_by_edge = {}
+
+                for edge, label in zip(input_edges, edgeLabels):
+                    key = edge_key(edge)
+
+                    if key not in labels_by_edge:
+                        labels_by_edge[key] = label
+
+                resolved_edge_labels = [
+                    labels_by_edge[edge_key(edge)] for edge in link_data
+                ]
+
+            elif len(edgeLabels) == len(link_data):
+                resolved_edge_labels = list(edgeLabels)
+
+            else:
+                raise AssertionError(
+                    "shape of edgeLabels does not match with the "
+                    "number of input edges or unique links "
+                    "{len1} != {len2} or {len3}".format(
+                        len1=len(edgeLabels),
+                        len2=len(input_edges),
+                        len3=len(link_data),
+                    )
+                )
 
         if nodeLabels is not None:
             assert len(nodeLabels) == len(
@@ -6984,7 +7017,7 @@ class Visdom(object):
                     )
                 )
 
-        opts["directed"] = opts.get("directed", False)
+        opts["directed"] = directed
         opts["showVertexLabels"] = opts.get("showVertexLabels", False)
         opts["showEdgeLabels"] = opts.get("showEdgeLabels", False)
         opts["height"] = opts.get("height", 500)
@@ -6998,21 +7031,26 @@ class Visdom(object):
             edge = {}
             edge["source"] = int(link_data[i][0])
             edge["target"] = int(link_data[i][1])
+
             edge["label"] = (
-                str(edgeLabels[i])
-                if edgeLabels is not None
+                str(resolved_edge_labels[i])
+                if resolved_edge_labels is not None
                 else str(link_data[i][0]) + "-" + str(link_data[i][1])
             )
+
             edges.append(edge)
 
         for i in range(len(node_data)):
             node = {}
             node["name"] = int(node_data[i])
+
             node["label"] = (
                 str(nodeLabels[i]) if nodeLabels is not None else str(node_data[i])
             )
+
             if opts["scheme"] == "different":
                 node["club"] = int(i)
+
             nodes.append(node)
 
         data = [{"content": {"nodes": nodes, "edges": edges}, "type": "network"}]
@@ -7020,6 +7058,7 @@ class Visdom(object):
         return self._send(
             {"data": data, "win": win, "eid": env, "opts": opts}, endpoint="events"
         )
+
 
     @pytorch_wrap
     def parallel_coordinates(self, X, Y=None, win=None, env=None, opts=None):
