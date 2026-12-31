@@ -261,6 +261,8 @@ class LazyEnvData(Mapping):
         self._store = store
         self._eid = eid
         self._raw_dict = None
+        # Replacing all panes is distinct from priming a cold environment.
+        self.pane_map_revision = 0
         self.last_access = time.monotonic()
 
     @property
@@ -306,6 +308,8 @@ class LazyEnvData(Mapping):
 
     def __setitem__(self, key, value):
         self.lazy_load_data()
+        if key == "jsons" and self._raw_dict.get(key) is not value:
+            self.pane_map_revision += 1
         return self._raw_dict.__setitem__(key, value)
 
     def __delitem__(self, key):
