@@ -312,13 +312,15 @@ class _AsyncTransport(object):
 
     # -- Public surface -------------------------------------------------------
 
-    async def post(self, url, data=None):
-        """POST ``data`` to ``url`` and return the response body as text.
+    async def _post_response(self, url, data=None, *, skip_refusal=None):
+        """POST ``data`` to ``url`` and return ``(status_code, reason, body_text)``.
 
         Raises the ``requests`` exception the synchronous ``_send`` expects, so
-        callers cannot tell which transport produced the failure. With
-        ``raise_exceptions`` set, an error status other than a refusal raises
-        ``ServerError``, as it does in the synchronous client.
+        callers cannot tell which transport produced the failure. Any
+        ``on_refusal`` callback other than ``skip_refusal`` runs here on the
+        event-loop thread, preserving thread affinity for custom callbacks and
+        shared transports while letting a bridged client handle its own
+        ``_note_refusal`` on the calling worker thread.
         """
         await self._ensure_login()
         body = "" if data is None else data
@@ -340,10 +342,21 @@ class _AsyncTransport(object):
         # 'replace', as requests does for r.text: an undecodable error page must
         # still surface as a ServerError rather than a UnicodeDecodeError.
         text = response.body.decode("utf-8", errors="replace") if response.body else ""
-        if self.on_refusal is not None:
+        if self.on_refusal is not None and self.on_refusal != skip_refusal:
             self.on_refusal(response.code, text)
+        return response.code, getattr(response, "reason", ""), text
+
+    async def post(self, url, data=None):
+        """POST ``data`` to ``url`` and return the response body as text.
+
+        Raises the ``requests`` exception the synchronous ``_send`` expects, so
+        callers cannot tell which transport produced the failure. With
+        ``raise_exceptions`` set, an error status other than a refusal raises
+        ``ServerError``, as it does in the synchronous client.
+        """
+        status, reason, text = await self._post_response(url, data)
         if self.raise_exceptions:
-            _raise_for_status(response.code, getattr(response, "reason", ""), text)
+            _raise_for_status(status, reason, text)
         return text
 
     def close(self):
@@ -888,16 +901,42 @@ class _BridgedVisdom(Visdom):
         """
         self._last_post_time = time.time()
         call = getattr(self._calls, "current", None)
-        future = asyncio.run_coroutine_threadsafe(
-            self.transport.post(url, data), self._aloop
+        transport = self.transport
+        use_status_path = (
+            isinstance(transport, _AsyncTransport)
+            and type(transport).post is _AsyncTransport.post
+            and "post" not in getattr(transport, "__dict__", ())
         )
+        coro = (
+            transport._post_response(url, data, skip_refusal=self._note_refusal)
+            if use_status_path
+            else transport.post(url, data)
+        )
+        future = asyncio.run_coroutine_threadsafe(coro, self._aloop)
         if call is not None and call.attach(future):
             future.cancel()
         try:
-            return future.result()
+            result = future.result()
         finally:
             if call is not None:
                 call.detach()
+        if use_status_path:
+            status, reason, text = result
+            self._last_post_status = status
+            if (
+                transport.on_refusal is None
+                or transport.on_refusal == self._note_refusal
+            ):
+                self._note_refusal(status, text)
+            else:
+                # A custom or shared-transport on_refusal callback already ran
+                # on the event-loop thread; only record the worker's status.
+                self._last_response_status = status
+            # Raised here, once the status is recorded for this thread.
+            if self.raise_exceptions:
+                _raise_for_status(status, reason, text)
+            return text
+        return result
 
     def _start_session_reaper(self):
         """No-op: there is no ``requests`` session to reap."""
