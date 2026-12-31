@@ -1493,7 +1493,9 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
-Masked entries in a NumPy masked array are excluded from each violin's samples.
+PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached and moved to
+CPU automatically), and masked entries in a NumPy masked array are excluded
+from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1501,9 +1503,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.showbox`: overlay a mini box plot inside the violin (`bool`; default = `True`)
 - `opts.showmeanline`: overlay the mean line (`bool`; default = `True`)
 - `opts.points`: which raw points to show alongside the violin, one of `'all'`, `'outliers'`, `'suspectedoutliers'`, or `False` (default = `False`)
-- `opts.jitter`: amount of jitter applied to displayed points (`float` in `[0, 1]`; default = `0.3`)
+- `opts.jitter`: amount of jitter applied to displayed points (finite number in `[0, 1]`; default = `0.3`)
 - `opts.orientation`: `'v'` for vertical or `'h'` for horizontal violins (default = `'v'`)
-- `opts.bandwidth`: bandwidth of the kernel density estimate (`None` lets Plotly choose automatically)
+- `opts.bandwidth`: bandwidth of the kernel density estimate (positive finite number, or `None` to let Plotly choose automatically)
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
