@@ -970,6 +970,43 @@ def _plain_array(a):
     return np.asarray(a)
 
 
+def _dates_to_text(values):
+    """Return ``values`` with every date as ISO 8601 text.
+
+    Plotly reads that text as dates, while JSON has no date type and NumPy
+    can't stack dates next to numbers. A missing date (``NaT``) becomes None.
+    Anything else is kept, and an array without dates is returned as it is.
+    """
+    data = np.asarray(values)
+    if data.dtype.kind == "M":
+        if np.datetime_data(data.dtype)[0] == "Y":
+            # "2026" alone would be read as a number, "2026-01-01" is a date.
+            data = data.astype("datetime64[D]")
+        text = np.datetime_as_string(data).astype(object)
+        text[np.isnat(data)] = None
+    elif data.dtype.kind == "O":
+        dates = [
+            (index, value)
+            for index, value in np.ndenumerate(data)
+            if isinstance(value, (np.datetime64, datetime.date))
+        ]
+        if not dates:
+            return values
+        text = data.copy()
+        for index, value in dates:
+            if isinstance(value, np.datetime64):
+                text[index] = _dates_to_text(np.array([value]))[0]
+            else:
+                # pandas' NaT is a date too, and the only one not equal to itself.
+                text[index] = value.isoformat() if value == value else None
+    else:
+        return values
+
+    if np.ma.isMaskedArray(values):
+        return np.ma.array(text, mask=np.ma.getmask(values))
+    return text
+
+
 def _plain_scalar(value, what):
     """Turn a one-element tensor or numpy value into a plain Python number.
 
@@ -4559,7 +4596,8 @@ class Visdom(object):
         `Nx3` tensor `X` that specifies the locations of the `N` points in the
         scatter plot. An optional `N` tensor `Y` containing discrete labels that
         range between `1` and `K` can be specified as well -- the labels will be
-        reflected in the colors of the markers.
+        reflected in the colors of the markers. Dates in `X` are drawn on a date
+        axis.
 
         `update` can be used to efficiently update the data of an existing plot.
         Use 'append' to append data, 'replace' to use new data, and 'remove' to
@@ -4616,7 +4654,9 @@ class Visdom(object):
 
             return self._send(data_to_send, endpoint="update")
 
-        elif update is not None:
+        X = _dates_to_text(X)
+
+        if update is not None:
             if win is None:
                 raise ValueError("Must define a window to update")
 
@@ -4645,6 +4685,7 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
+                    Y = _dates_to_text(Y)
                     masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
                     column_stack = np.ma.column_stack if masked else np.column_stack
                     X = column_stack((X, Y))
@@ -4916,7 +4957,8 @@ class Visdom(object):
         corresponding x-axis values; `X` can be an `N` tensor (in which case all
         lines will share the same x-axis values) or have the same size as `Y`.
         An `N x 1` column vector is accepted wherever an `N` tensor is, for
-        `X`, `Y` and `Z`.
+        `X`, `Y` and `Z`. Dates (`datetime64`, `datetime` or `date` values) are
+        drawn on a date axis.
 
         For 3D line plots, an optional `Z` tensor can be provided with the same
         size as `Y` (or as an `N` tensor shared across lines). When `Z` is
@@ -4981,6 +5023,9 @@ class Visdom(object):
             X = _plain_array(X)
         if Z is not None:
             Z = _plain_array(Z)
+
+        # Dates can't be stacked next to numbers below, their text can.
+        X, Y, Z = (a if a is None else _dates_to_text(a) for a in (X, Y, Z))
 
         if Y.ndim == 2 and Y.shape[1] == 1:
             Y = Y.ravel()
@@ -6165,7 +6210,7 @@ class Visdom(object):
         `X` that specifies the values of the `N` points in the `M` time series.
         An optional `N` or `NxM` tensor `Y` containing timestamps can be given
         as well; if `Y` is an `N` tensor then all `M` time series are assumed to
-        have the same timestamps.
+        have the same timestamps. Timestamps can be numbers or dates.
 
         The following `opts` are supported:
 
@@ -6198,7 +6243,7 @@ class Visdom(object):
         if Y is None:
             Y = np.arange(1, X.shape[0] + 1)[:, None]
         else:
-            Y = _plain_array(Y)
+            Y = _dates_to_text(_plain_array(Y))
             if Y.ndim > 2:
                 Y = np.squeeze(Y)
             assert (
