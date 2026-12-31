@@ -1932,3 +1932,46 @@ def test_replace_realigns_kept_labels_and_sizes(text, size, kept_text, kept_size
     trace = pane["content"]["data"][0]
     assert trace["text"] == kept_text
     assert trace["marker"]["size"] == kept_size
+
+
+@pytest.mark.parametrize("append", [True, False])
+@pytest.mark.parametrize(
+    "old, new, expected",
+    [
+        ({"color": "#0000ff"}, {"color": "#ff0000"}, {"color": "#ff0000"}),
+        ({"dash": "solid"}, {"dash": "dot"}, {"dash": "dot"}),
+        (None, {"color": "#ff0000"}, {"color": "#ff0000"}),
+        (
+            {"color": "#0000ff", "dash": "dash", "width": 3},
+            {"color": "#ff0000"},
+            {"color": "#ff0000", "dash": "dash", "width": 3},
+        ),
+    ],
+)
+def test_an_update_restyles_the_line(append, old, new, expected):
+    pane = plot_pane(traces=2, names=["train", "val"])
+    trace, other = pane["content"]["data"]
+    if old is not None:
+        trace["line"] = dict(old)
+    other["line"] = {"color": "#00ff00"}
+    args = trace_append_args(name="train", append=append)
+    args["data"][0]["line"] = new
+    assert not UpdateHandler.appendable(pane, args)
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace, other = pane["content"]["data"]
+    assert trace["line"] == expected
+    assert other["line"] == {"color": "#00ff00"}
+
+
+@pytest.mark.parametrize("line", [None, {}, {"color": "#0000ff", "dash": "dash"}])
+def test_an_append_that_keeps_the_line_style_takes_the_fast_path(line):
+    pane = plot_pane()
+    pane["content"]["data"][0]["line"] = {"color": "#0000ff", "dash": "dash"}
+    args = trace_append_args()
+    if line is not None:
+        args["data"][0]["line"] = line
+    assert UpdateHandler.appendable(pane, args)
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["line"] == {"color": "#0000ff", "dash": "dash"}
