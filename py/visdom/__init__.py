@@ -848,11 +848,12 @@ def _assert_opts(opts):
 
     jpgquality = opts.get("jpgquality")
     if jpgquality is not None:
-        assert (
+        if not (
             _is_finite_real(jpgquality)
-            and 1 <= jpgquality <= 100
+            and 0 <= jpgquality <= 100
             and jpgquality == int(jpgquality)
-        ), "JPG quality must be an integer between 1 and 100"
+        ):
+            raise AssertionError("JPG quality must be an integer between 0 and 100")
         opts["jpgquality"] = int(jpgquality)
 
     if opts.get("compresslevel") is not None:
@@ -3630,7 +3631,7 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.normalize`: min-max scale float image to [0, 255] (`boolean`; default = `False`)
-        - `opts.jpgquality`: JPEG quality (whole number from 1 to 100; default = `None` for PNG)
+        - `opts.jpgquality`: JPEG quality (whole number from 0 to 100; default = `None` for PNG)
         - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.caption`: caption below the image (`string`; optional)
         - `opts.store_history`: append to image history pane (`boolean`)
@@ -3735,7 +3736,7 @@ class Visdom(object):
         - `opts.alpha`:    heatmap blend strength (`float` in [0, 1]; default = 0.5)
         - `opts.colormap`: matplotlib colormap name (`string`; default = `'jet'`)
         - `opts.caption`:  caption below the image (`string`; optional)
-        - `opts.jpgquality`: JPEG quality (whole number from 1 to 100; default = PNG)
+        - `opts.jpgquality`: JPEG quality (whole number from 0 to 100; default = PNG)
         - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.normalize`: min-max scale the base image (`boolean`; default = `False`)
         """
