@@ -7202,7 +7202,9 @@ class Visdom(object):
         This function draws violin plots of the specified data. It takes
         input `N` or `NxM` tensor `X` that specifies the `N` data values
         of which to construct the `M` violin plots.
-        Masked entries in a NumPy masked array are excluded from each violin.
+        PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached
+        and moved to CPU automatically), and masked entries in a NumPy
+        masked array are excluded from each violin.
 
         The following plot-specific `opts` are currently supported:
 
@@ -7265,14 +7267,10 @@ class Visdom(object):
             "opts.points must be one of 'all', 'outliers', "
             "'suspectedoutliers', or False"
         )
-        if jitter is not None:
-            assert (
-                isnum(jitter) and 0 <= jitter <= 1
-            ), "opts.jitter must be a float between 0 and 1"
-        if bandwidth is not None:
-            assert (
-                isnum(bandwidth) and bandwidth > 0
-            ), "opts.bandwidth must be a positive number"
+        if jitter is not None and not (_is_finite_real(jitter) and 0 <= jitter <= 1):
+            raise AssertionError("opts.jitter must be a float between 0 and 1")
+        if bandwidth is not None and not (_is_finite_real(bandwidth) and bandwidth > 0):
+            raise AssertionError("opts.bandwidth must be a positive number")
 
         data = []
         for k in range(X.shape[1]):
