@@ -6921,25 +6921,31 @@ class Visdom(object):
         self, edges, edgeLabels=None, nodeLabels=None, opts=None, env=None, win=None
     ):
         """
-        This function draws interactive network graphs. It takes list of edges as one of the arguments.
-        The user can also provide custom edge Labels and node Labels in edgeLabels and nodeLabels respectively.
-        Along with that we have different parameters in opts for making it more user friendly.
+        This function draws interactive network graphs. It takes a list of
+        edges as one of the arguments. The user can also provide custom edge
+        labels and node labels through edgeLabels and nodeLabels respectively.
+        The opts parameter provides additional customization options.
 
         Args:
             edges : list, required
-                A list of graph edges in one of the following formats (source, destination)
+                A list of graph edges in (source, destination) format.
             edgeLabels : list, optional
-                List of custom edge-labels. Length can match either
-                the original edges or the unique links.
+                List of custom edge labels. Length can match either the
+                original input edges or the unique links. Labels correspond
+                to input order, and when duplicate edges are collapsed, the
+                first occurrence's label is used.
             nodeLabels : list, optional
-                List of custom node-labels. Length should be equal to number of nodes.
+                List of custom node labels. Length should be equal to the
+                number of nodes, and the sequence must follow ascending
+                node-ID order.
             opts : dict, optional
-                * `directed` : directed (True) or undirected (False) graph
-                * `showVertexLabels` : boolean
-                * `showEdgeLabels` : boolean
-                * `scheme` : {"same", "different"}
-                * `height` : height of the Pane
-                * `width` : width of the Pane
+                * `directed` : directed (True) or undirected (False) graph;
+                  False by default.
+                * `showVertexLabels` : boolean; False by default.
+                * `showEdgeLabels` : boolean; False by default.
+                * `scheme` : {"same", "different"}; "same" by default.
+                * `height` : height of the Pane; 500 by default.
+                * `width` : width of the Pane; 500 by default.
         """
         opts = {} if opts is None else opts
 
@@ -7058,7 +7064,6 @@ class Visdom(object):
         return self._send(
             {"data": data, "win": win, "eid": env, "opts": opts}, endpoint="events"
         )
-
 
     @pytorch_wrap
     def parallel_coordinates(self, X, Y=None, win=None, env=None, opts=None):

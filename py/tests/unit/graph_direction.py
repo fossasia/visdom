@@ -102,13 +102,12 @@ def test_undirected_duplicate_edges_keep_unique_label_order(capture_send, opts):
         (frozenset((0, 2)), "third"),
     ]
 
+
 def test_undirected_duplicate_edges_use_first_original_label(capture_send):
     requested = [(0, 1), (1, 0), (0, 1), (1, 2)]
     labels = ["first", "reverse", "repeat", "last"]
 
-    sent = capture_send(
-        lambda client: client.graph(requested, edgeLabels=labels)
-    )
+    sent = capture_send(lambda client: client.graph(requested, edgeLabels=labels))
 
     edges = sent["payload"]["data"][0]["content"]["edges"]
 
