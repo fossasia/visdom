@@ -15,6 +15,7 @@ from visdom.utils.shared_utils import (
     _normalize_table_data,
     _prepare_tensor,
     _resolve_torch_types,
+    log_axis_range,
 )
 from visdom import server
 import os
@@ -541,22 +542,37 @@ TICK_FIELD_SUFFIXES = (
 )
 
 
+def _axis_range(axis, opts):
+    """Plotly ``range`` for ``opts``' tick limits, or None to autorange.
+
+    Plotly reads the range of a log axis as powers of ten, so the limits, which
+    are data values, are converted. A log axis has no place for a limit that is
+    not positive, so it autoranges instead.
+    """
+    limits = [opts.get(axis + "tickmin"), opts.get(axis + "tickmax")]
+    if any(limit is None for limit in limits):
+        return None
+    if opts.get(axis + "type") != "log":
+        return limits
+    exponents = log_axis_range(limits)
+    if exponents is None:
+        warnings.warn(
+            "{0}tickmin and {0}tickmax should be finite positive numbers on a "
+            "log axis, got {1!r} and {2!r}; ignoring them".format(axis, *limits),
+            UserWarning,
+        )
+        return None
+    return exponents
+
+
 def _axisformat(xy, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xy + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xy + "tickmin") is not None
-            and opts.get(xy + "tickmax") is not None
-        )
         label = opts.get(xy + "label")
         return {
             "type": opts.get(xy + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xy + "tickmin"), opts.get(xy + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": _axis_range(xy, opts),
             "tickvals": opts.get(xy + "tickvals"),
             "ticktext": opts.get(xy + "ticklabels"),
             "dtick": opts.get(xy + "tickstep"),
@@ -569,15 +585,12 @@ def _axisformat(xy, opts):
 def _axisformat3d(xyz, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xyz + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xyz + "tickmin") is not None
-            and opts.get(xyz + "tickmax") is not None
-        )
+        tick_range = _axis_range(xyz, opts)
         # A zero step means automatic ticks to Plotly, so it gets no nticks.
         # Nor do date bounds, which Plotly takes as strings: there is no
         # dividing their span, and the step reaches Plotly as dtick anyway.
         has_step = (
-            has_ticks
+            tick_range is not None
             and bool(opts.get(xyz + "tickstep"))
             and all(
                 isinstance(opts.get(xyz + i), numbers.Real)
@@ -588,18 +601,11 @@ def _axisformat3d(xyz, opts):
         return {
             "type": opts.get(xyz + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xyz + "tickmin"), opts.get(xyz + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": tick_range,
             "tickvals": opts.get(xyz + "tickvals"),
             "ticktext": opts.get(xyz + "ticklabels"),
             "nticks": (
-                (
-                    (opts.get(xyz + "tickmax") - opts.get(xyz + "tickmin"))
-                    / opts.get(xyz + "tickstep")
-                )
+                (tick_range[1] - tick_range[0]) / opts.get(xyz + "tickstep")
                 if has_step
                 else None
             ),
@@ -607,6 +613,11 @@ def _axisformat3d(xyz, opts):
             "showticklabels": opts.get(xyz + "tick"),
             "tickfont": opts.get(xyz + "tickfont"),
         }
+
+
+def _secondary_axes(layout):
+    """Names of the extra x and y axes in ``layout``, such as ``yaxis2``."""
+    return [name for name in layout if re.fullmatch(r"[xy]axis\d+", str(name))]
 
 
 def _opts2layout(opts, is3d=False, *, partial=False):
@@ -661,11 +672,17 @@ def _opts2layout(opts, is3d=False, *, partial=False):
             layout.update(layout_opts["plotly"])
     layout = _normalize_title_strings(layout)
     if not partial:
-        return _scrub_dict(layout)
+        layout = _scrub_dict(layout)
+        if tight and not is3d:
+            for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
+                axis_options = layout.setdefault(axis, {})
+                if isinstance(axis_options, dict):
+                    axis_options.setdefault("automargin", True)
+        return layout
 
     layout = _scrub_layout_update(layout)
     if not is3d and opts.get("tight_layout") is not None:
-        for axis in ("xaxis", "yaxis"):
+        for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
             axis_options = layout.get(axis)
             if axis_options is None:
                 layout[axis] = {"automargin": bool(tight)}
