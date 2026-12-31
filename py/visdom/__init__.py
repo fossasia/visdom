@@ -642,7 +642,7 @@ def _opts2layout(opts, is3d=False, *, partial=False):
         layout["xaxis"] = _axisformat("x", opts)
         layout["yaxis"] = _axisformat("y", opts)
 
-    if opts.get("stacked"):
+    if opts.get("stacked") or (partial and opts.get("stacked") is not None):
         layout["barmode"] = "stack" if opts.get("stacked") else "group"
 
     layout_opts = opts.get("layoutopts")
