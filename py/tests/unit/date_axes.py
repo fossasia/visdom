@@ -77,6 +77,51 @@ def test_years_are_not_sent_as_text_that_looks_like_a_number(capture_send, years
     assert trace["x"] == ["2025-01-01", "2026-01-01"]
 
 
+def _at(hour, offset):
+    zone = datetime.timezone(datetime.timedelta(hours=offset))
+    return datetime.datetime(2026, 1, 1, hour, tzinfo=zone)
+
+
+@pytest.mark.parametrize("method", ["line", "scatter", "stem"])
+def test_times_with_a_time_zone_are_sent_in_utc(capture_send, method):
+    """Plotly ignores the zone, so 10:00+02:00 was drawn after 09:00 UTC."""
+    times = [_at(10, 2), _at(9, 0), _at(20, -5)]
+    call = {
+        "line": lambda v: v.line(Y=Y, X=times),
+        "scatter": lambda v: v.scatter(np.array(list(zip(times, Y)), dtype=object)),
+        "stem": lambda v: v.stem(X=Y, Y=times),
+    }[method]
+    (trace,) = _traces(capture_send, call)
+
+    assert trace["x"][:: 3 if method == "stem" else 1] == [
+        "2026-01-01T08:00:00+00:00",
+        "2026-01-01T09:00:00+00:00",
+        "2026-01-02T01:00:00+00:00",
+    ]
+
+
+def test_appended_times_are_sent_in_utc(capture_send):
+    (trace,) = _traces(
+        capture_send,
+        lambda v: v.line(Y=Y[:1], X=[_at(10, 2)], win="w", update="append", name="a"),
+        win_exists=True,
+    )
+
+    assert trace["x"] == ["2026-01-01T08:00:00+00:00"]
+
+
+def test_times_without_a_time_zone_are_not_changed(capture_send):
+    class NoOffset(datetime.tzinfo):
+        def utcoffset(self, when):
+            return None
+
+    plain = datetime.datetime(2026, 1, 1, 10)
+    times = [plain, plain.replace(tzinfo=NoOffset())]
+    (trace,) = _traces(capture_send, lambda v: v.line(Y=Y[:2], X=times))
+
+    assert trace["x"] == ["2026-01-01T10:00:00"] * 2
+
+
 @pytest.mark.parametrize("column", [False, True])
 def test_lines_share_dates(capture_send, column):
     days = DAYS[:, None] if column else DAYS
@@ -143,6 +188,36 @@ def test_booleans_next_to_dates_are_sent_as_numbers(capture_send, method):
 
     assert trace["x"] == TEXT
     assert json.dumps(trace["y"]) == "[0, 1, 1]"
+
+
+@pytest.mark.parametrize("method", ["line", "scatter", "stem"])
+@pytest.mark.parametrize("boolean", [bool, np.bool_])
+def test_booleans_in_an_object_array_with_dates_are_sent_as_numbers(
+    capture_send, method, boolean
+):
+    """``scatter`` keeps dates and values in one array, which has to be object."""
+    flags = np.array([boolean(value > 1) for value in Y], dtype=object)
+    call = {
+        "line": lambda v: v.line(Y=flags, X=DAYS),
+        "scatter": lambda v: v.scatter(np.array(list(zip(DAYS, flags)), dtype=object)),
+        "stem": lambda v: v.stem(X=flags, Y=DAYS),
+    }[method]
+    (trace,) = _traces(capture_send, call)
+    step = slice(1, None, 3) if method == "stem" else slice(None)
+
+    assert trace["x"][step] == TEXT
+    assert json.dumps(trace["y"][step]) == "[0, 1, 1]"
+
+
+def test_a_masked_boolean_next_to_dates_stays_hidden(capture_send):
+    points = np.ma.array(
+        np.array([[DAYS[0], True], [DAYS[1], True]], dtype=object),
+        mask=[[False, False], [False, True]],
+    )
+    (trace,) = _traces(capture_send, lambda v: v.scatter(points))
+
+    assert trace["x"] == TEXT[:2]
+    assert json.dumps(trace["y"]) == "[1, null]"
 
 
 @pytest.mark.parametrize("method", ["line", "stem"])

@@ -975,6 +975,7 @@ def _dates_to_text(values):
 
     Plotly reads that text as dates, while JSON has no date type and NumPy
     can't stack dates next to numbers. A missing date (``NaT``) becomes None.
+    A time with a time zone is converted to UTC, because Plotly ignores the zone.
     Anything else is kept, and an array without dates is returned as it is.
     """
     data = np.asarray(values)
@@ -997,15 +998,34 @@ def _dates_to_text(values):
         for index, value in dates:
             if isinstance(value, np.datetime64):
                 text[index] = _dates_to_text(np.array([value]))[0]
-            else:
+            elif value != value:
                 # pandas' NaT is a date too, and the only one not equal to itself.
-                text[index] = value.isoformat() if value == value else None
+                text[index] = None
+            else:
+                if isinstance(value, datetime.datetime) and value.utcoffset():
+                    value = value.astimezone(datetime.timezone.utc)
+                text[index] = value.isoformat()
     else:
         return values
 
     if np.ma.isMaskedArray(values):
         return np.ma.array(text, mask=np.ma.getmask(values))
     return text
+
+
+def _booleans_to_numbers(values):
+    """Return the array ``values`` with ``True`` and ``False`` as 1 and 0."""
+    if values.dtype.kind == "b":
+        return values.astype(int)
+    if values.dtype.kind != "O":
+        return values
+    numbers = values.copy()
+    # Writing to a masked array would show the hidden points, its data doesn't.
+    data = np.asarray(numbers)
+    for index, value in np.ndenumerate(data):
+        if isinstance(value, (bool, np.bool_)):
+            data[index] = int(value)
+    return numbers
 
 
 def _stackable_dates(*columns):
@@ -1017,10 +1037,7 @@ def _stackable_dates(*columns):
     texts = [None if column is None else _dates_to_text(column) for column in columns]
     if all(text is column for text, column in zip(texts, columns)):
         return columns
-    return [
-        text.astype(int) if text is not None and text.dtype.kind == "b" else text
-        for text in texts
-    ]
+    return [None if text is None else _booleans_to_numbers(text) for text in texts]
 
 
 def _plain_scalar(value, what):
@@ -4613,7 +4630,7 @@ class Visdom(object):
         scatter plot. An optional `N` tensor `Y` containing discrete labels that
         range between `1` and `K` can be specified as well -- the labels will be
         reflected in the colors of the markers. Dates in `X` are drawn on a date
-        axis.
+        axis, and times with a time zone are shown in UTC.
 
         `update` can be used to efficiently update the data of an existing plot.
         Use 'append' to append data, 'replace' to use new data, and 'remove' to
@@ -4705,7 +4722,7 @@ class Visdom(object):
                     X = column_stack((X, Y))
                     Y = None
 
-        X = _dates_to_text(X)
+        (X,) = _stackable_dates(X)
         assert X.ndim == 2, "X should have two dims"
         assert X.shape[1] == 2 or X.shape[1] == 3, "X should have 2 or 3 cols"
         assert X.shape[0] > 0, "X should have at least one point"
@@ -4973,7 +4990,7 @@ class Visdom(object):
         lines will share the same x-axis values) or have the same size as `Y`.
         An `N x 1` column vector is accepted wherever an `N` tensor is, for
         `X`, `Y` and `Z`. Dates (`datetime64`, `datetime` or `date` values) are
-        drawn on a date axis.
+        drawn on a date axis, and times with a time zone are shown in UTC.
 
         For 3D line plots, an optional `Z` tensor can be provided with the same
         size as `Y` (or as an `N` tensor shared across lines). When `Z` is
@@ -6224,7 +6241,8 @@ class Visdom(object):
         `X` that specifies the values of the `N` points in the `M` time series.
         An optional `N` or `NxM` tensor `Y` containing timestamps can be given
         as well; if `Y` is an `N` tensor then all `M` time series are assumed to
-        have the same timestamps. Timestamps can be numbers or dates.
+        have the same timestamps. Timestamps can be numbers or dates,
+        and times with a time zone are shown in UTC.
 
         The following `opts` are supported:
 
@@ -6257,7 +6275,7 @@ class Visdom(object):
         if Y is None:
             Y = np.arange(1, X.shape[0] + 1)[:, None]
         else:
-            Y = _dates_to_text(_plain_array(Y))
+            X, Y = _stackable_dates(X, _plain_array(Y))
             if Y.ndim > 2:
                 Y = np.squeeze(Y)
             assert (
