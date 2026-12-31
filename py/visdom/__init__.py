@@ -6933,7 +6933,11 @@ class Visdom(object):
                 List of custom edge labels. Length can match either the
                 original input edges or the unique links. Labels correspond
                 to input order, and when duplicate edges are collapsed, the
-                first occurrence's label is used.
+                first occurrence's label is used. Labels are accessed using
+                edgeLabels[i]. Dictionary inputs must use integer keys
+                matching these positions. For pandas Series, integer keys
+                are interpreted as index labels rather than positional
+                offsets.
             nodeLabels : list, optional
                 List of custom node labels. Length should be equal to the
                 number of nodes, and the sequence must follow ascending
@@ -6984,18 +6988,18 @@ class Visdom(object):
             if len(edgeLabels) == len(input_edges):
                 labels_by_edge = {}
 
-                for edge, label in zip(input_edges, edgeLabels):
+                for i, edge in enumerate(input_edges):
                     key = edge_key(edge)
 
                     if key not in labels_by_edge:
-                        labels_by_edge[key] = label
+                        labels_by_edge[key] = edgeLabels[i]
 
                 resolved_edge_labels = [
                     labels_by_edge[edge_key(edge)] for edge in link_data
                 ]
 
             elif len(edgeLabels) == len(link_data):
-                resolved_edge_labels = list(edgeLabels)
+                resolved_edge_labels = [edgeLabels[i] for i in range(len(link_data))]
 
             else:
                 raise AssertionError(
