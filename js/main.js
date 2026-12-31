@@ -766,19 +766,36 @@ const App = () => {
       let pane = storeData.panes[panelayout.i];
 
       // resets to default layout (same as during pane creation)
-      panelayout.w = pane.width ? p2w(pane.width) : PANE_SIZE[pane.type][0];
-      panelayout.h = pane.height
+      const defaultW = pane.width ? p2w(pane.width) : PANE_SIZE[pane.type][0];
+      let defaultH = pane.height
         ? Math.ceil(p2h(pane.height + PANE_TITLE_BAR_HEIGHT))
         : PANE_SIZE[pane.type][1];
-      if (pane.content && pane.content.caption) panelayout.h += 1;
+      if (pane.content && pane.content.caption) defaultH += 1;
+
+      const currentStoreData = latestRef.current.storeData;
+      let updatedItem;
+      const updatedLayout = currentStoreData.layout.map((item) => {
+        if (item.i === panelayout.i) {
+          updatedItem = { ...item, w: defaultW, h: defaultH };
+          return updatedItem;
+        }
+        return item;
+      });
+      if (!updatedItem) {
+        return;
+      }
+      latestRef.current.storeData = {
+        ...currentStoreData,
+        layout: updatedLayout,
+      };
 
       setSelection((prev) => ({
         ...prev,
         layoutID: DEFAULT_LAYOUT,
       }));
       focusPane(panelayout.i);
-      updateLayout(storeData.layout);
-      sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], panelayout);
+      updateLayout(updatedLayout);
+      sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], updatedItem);
     }
   };
 
