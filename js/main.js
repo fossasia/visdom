@@ -749,9 +749,14 @@ const App = () => {
       if (pane.content && pane.content.caption) defaultH += 1;
 
       const updatedItem = { ...panelayout, w: defaultW, h: defaultH };
-      const updatedLayout = storeData.layout.map((item) =>
+      const currentStoreData = latestRef.current.storeData;
+      const updatedLayout = currentStoreData.layout.map((item) =>
         item.i === panelayout.i ? updatedItem : item
       );
+      latestRef.current.storeData = {
+        ...currentStoreData,
+        layout: updatedLayout,
+      };
 
       setSelection((prev) => ({
         ...prev,

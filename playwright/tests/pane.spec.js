@@ -449,6 +449,17 @@ test.describe('Test Pane Double-Click Reset', () => {
       const initialBox = await pane.boundingBox();
       expect(initialBox).not.toBeNull();
 
+      // Move the pane to a non-default horizontal position so resetting to x=0 fails.
+      await dragMouse(page, pane.locator('.bar').first(), 200, 0);
+      await expect
+        .poll(async () => {
+          const box = await pane.boundingBox();
+          return box && box.x > initialBox.x + 40;
+        })
+        .toBe(true);
+      await page.waitForTimeout(250);
+      const movedBox = await pane.boundingBox();
+
       await resizePane(page, pane, 120, 100);
       await expect
         .poll(async () => {
@@ -471,8 +482,8 @@ test.describe('Test Pane Double-Click Reset', () => {
         2
       );
       const resetBox = await pane.boundingBox();
-      expect(Math.abs(resetBox.x - initialBox.x)).toBeLessThanOrEqual(2);
-      expect(Math.abs(resetBox.y - initialBox.y)).toBeLessThanOrEqual(2);
+      expect(Math.abs(resetBox.x - movedBox.x)).toBeLessThanOrEqual(2);
+      expect(Math.abs(resetBox.y - movedBox.y)).toBeLessThanOrEqual(2);
     } finally {
       await request.post('/delete_env', { data: { eid: env } });
     }
