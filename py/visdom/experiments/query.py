@@ -120,15 +120,11 @@ class QueryParseError(ValueError):
 
 
 class Token(NamedTuple):
-    """A single lexical token: its kind, parsed value, and source position.
-
-    ``text`` is the source spelling, set only where parsing loses it.
-    """
+    """A single lexical token: its kind, parsed value, and source position."""
 
     kind: str
     value: Any
     pos: int
-    text: Optional[str] = None
 
 
 _TOKEN_RE = re.compile(
@@ -192,7 +188,7 @@ def tokenize(text: str) -> List[Token]:
         if kind == "WS":
             continue
         if kind == "NUMBER":
-            tokens.append(Token("NUMBER", _number(raw), match.start(), raw))
+            tokens.append(Token("NUMBER", _number(raw), match.start()))
         elif kind == "STRING":
             tokens.append(Token("STRING", _unescape(raw), match.start()))
         elif kind == "OP":
@@ -281,8 +277,9 @@ class Comparison(Node):
 class _Parser:
     """Turns a token stream into a :class:`Node` tree by recursive descent."""
 
-    def __init__(self, tokens: List[Token]):
+    def __init__(self, tokens: List[Token], source: str):
         self._tokens = tokens
+        self._source = source
         self._index = 0
         self._depth = 0
 
@@ -331,7 +328,10 @@ class _Parser:
         op_token = self._expect("OP", what="a comparison operator")
         token = self._peek()
         value = self._parse_value()
-        text = token.value if token.text is None else token.text
+        text = token.value
+        if token.kind == "NUMBER":
+            # The token holds the parsed number; its spelling is in the query.
+            text = _TOKEN_RE.match(self._source, token.pos).group()
         return Comparison(key, op_token.value, value, text)
 
     def _parse_field(self) -> str:
@@ -407,7 +407,7 @@ def parse_query(text: str) -> Node:
     Raises :class:`QueryParseError` for an empty or malformed query, and for one
     that exceeds :data:`MAX_QUERY_LENGTH` or :data:`MAX_QUERY_DEPTH`.
     """
-    return _Parser(tokenize(text)).parse()
+    return _Parser(tokenize(text), text).parse()
 
 
 def _lookup(record: dict, key: str) -> Any:

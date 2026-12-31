@@ -57,6 +57,11 @@ class TestTokenizer(unittest.TestCase):
         self.assertEqual(tokenize("1e3")[0].value, 1000.0)
         self.assertIsInstance(tokenize("1e3")[0].value, float)
 
+    def test_tokens_unpack_into_kind_value_and_position(self):
+        """Callers unpack tokens, so a number must not carry extra fields."""
+        kind, value, pos = tokenize("name contains 007")[2]
+        self.assertEqual((kind, value, pos), ("NUMBER", 7, 14))
+
     def test_negative_number(self):
         toks = tokenize("acc > -0.5")
         self.assertEqual([t.kind for t in toks], ["IDENT", "OP", "NUMBER"])
