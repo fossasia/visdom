@@ -1007,6 +1007,21 @@ def _dates_to_text(values):
     return text
 
 
+def _stackable_dates(*columns):
+    """Return ``columns`` ready to be stacked, with dates as text.
+
+    Stacking next to numbers turns booleans into 0 and 1. Next to text it
+    would not, so they are converted here. Columns can be None.
+    """
+    texts = [None if column is None else _dates_to_text(column) for column in columns]
+    if all(text is column for text, column in zip(texts, columns)):
+        return columns
+    return [
+        text.astype(int) if text is not None and text.dtype.kind == "b" else text
+        for text in texts
+    ]
+
+
 def _plain_scalar(value, what):
     """Turn a one-element tensor or numpy value into a plain Python number.
 
@@ -4654,9 +4669,7 @@ class Visdom(object):
 
             return self._send(data_to_send, endpoint="update")
 
-        X = _dates_to_text(X)
-
-        if update is not None:
+        elif update is not None:
             if win is None:
                 raise ValueError("Must define a window to update")
 
@@ -4685,12 +4698,13 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
-                    Y = _dates_to_text(Y)
+                    X, Y = _stackable_dates(X, Y)
                     masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
                     column_stack = np.ma.column_stack if masked else np.column_stack
                     X = column_stack((X, Y))
                     Y = None
 
+        X = _dates_to_text(X)
         assert X.ndim == 2, "X should have two dims"
         assert X.shape[1] == 2 or X.shape[1] == 3, "X should have 2 or 3 cols"
         assert X.shape[0] > 0, "X should have at least one point"
@@ -5024,8 +5038,7 @@ class Visdom(object):
         if Z is not None:
             Z = _plain_array(Z)
 
-        # Dates can't be stacked next to numbers below, their text can.
-        X, Y, Z = (a if a is None else _dates_to_text(a) for a in (X, Y, Z))
+        X, Y, Z = _stackable_dates(X, Y, Z)
 
         if Y.ndim == 2 and Y.shape[1] == 1:
             Y = Y.ravel()

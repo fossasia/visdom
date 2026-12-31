@@ -130,6 +130,35 @@ def test_a_missing_value_stays_a_gap_next_to_dates(capture_send, values):
     assert trace["y"] == [1.0, None, 4.0]
 
 
+@pytest.mark.parametrize("method", ["line", "scatter"])
+def test_booleans_next_to_dates_are_sent_as_numbers(capture_send, method):
+    """As they are next to numbers. Plotly doesn't read ``true`` as 1."""
+    (trace,) = _traces(
+        capture_send,
+        lambda v: getattr(v, method)(
+            X=DAYS, Y=Y > 1, win="w", update="append", name="a"
+        ),
+        win_exists=True,
+    )
+
+    assert trace["x"] == TEXT
+    assert json.dumps(trace["y"]) == "[0, 1, 1]"
+
+
+@pytest.mark.parametrize("method", ["line", "stem"])
+def test_a_masked_date_shared_by_two_series_stays_hidden(capture_send, method):
+    days = np.ma.array(DAYS, mask=[False, True, False])
+    values = np.column_stack((Y, Y))
+    if method == "line":
+        traces = _traces(capture_send, lambda v: v.line(Y=values, X=days))
+        points = [trace["x"] for trace in traces]
+    else:
+        traces = _traces(capture_send, lambda v: v.stem(X=values, Y=days))
+        points = [trace["x"][::3] for trace in traces]
+
+    assert points == [["2026-01-01", None, "2026-01-05"]] * 2
+
+
 def test_3d_line_accepts_dates(capture_send):
     (trace,) = _traces(capture_send, lambda v: v.line(Y=Y, X=DAYS, Z=Y))
 
