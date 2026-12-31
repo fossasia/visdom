@@ -427,8 +427,20 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
-def _float_image_to_uint8(img, normalize):
-    """Scale and clip floating-point pixels before encoding."""
+def _image_as_float64(img, normalize):
+    """Preserve small differences between large integers during normalization."""
+    if normalize and img.size and img.dtype.kind in "iu" and img.dtype.itemsize == 8:
+        # Subtract before float64 can round adjacent values together. Unsigned
+        # subtraction modulo 2**64 gives the exact nonnegative offset even
+        # when the signed range spans both int64 limits.
+        img = np.subtract(img, img.min(), dtype=np.uint64, casting="unsafe")
+    return img.astype(np.float64)
+
+
+def _float_image_to_uint8(img, normalize, source_dtype=None):
+    """Scale float pixels, using the original dtype for integer clipping warnings."""
+    if source_dtype is None:
+        source_dtype = img.dtype
     finite_range = _finite_range(img, as_float=False)
     if finite_range is not None:
         img_min, img_max = finite_range
@@ -450,6 +462,12 @@ def _float_image_to_uint8(img, normalize):
         img = img * 255.0
     elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
         img = (img + 1.0) / 2.0 * 255.0
+    elif source_dtype.kind in "iu" and (img_min < 0 or img_max > 255):
+        warnings.warn(
+            f"{source_dtype} image values outside [0, 255] are clipped. "
+            "Pass opts.normalize=True to scale the image to its own range.",
+            skip_file_prefixes=(os.path.dirname(__file__),),
+        )
     img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
     img = np.uint8(np.clip(img, 0, 255))
 
@@ -3680,18 +3698,23 @@ class Visdom(object):
     @pytorch_wrap
     def image(self, img, win=None, env=None, opts=None):
         """
-        This function draws an img. It takes as input a `CxHxW` (where C is 1, 3, or 4)
-        or `HxW` tensor `img` that contains the image. The array values can be uint8 in
-        [0, 255] or float. Float arrays are converted as follows: images whose
-        full range is within [0, 1] are scaled to [0, 255]; images whose full
-        range is within [-1, 1] but includes negative values are mapped from
-        [-1, 1] to [0, 255]; all other float values are clipped to [0, 255].
-        Pass `opts.normalize=True` to min-max scale the image to fill [0, 255]
-        instead.
+        Draw a `CxHxW` (C = 1, 3, or 4) or `HxW` image. uint8 pixels are
+        displayed unchanged. Other integers and booleans are converted to
+        float64 and follow the same rules as floating-point images.
+
+        Values in [0, 1] are scaled to [0, 255], so binary masks appear
+        black and white. Images in [-1, 1] with negative values are mapped
+        from [-1, 1] to [0, 255]. Other values are clipped to [0, 255],
+        with a warning if clipping changes integer pixels.
+
+        With `opts.normalize=True`, the finite range is scaled to [0, 255].
+        For 64-bit integers, the minimum is subtracted before conversion to
+        float64 to preserve small differences between large values.
+        If that range is empty or constant, the entire image is black.
 
         The following `opts` are supported:
 
-        - `opts.normalize`: min-max scale float image to [0, 255] (`boolean`; default = `False`)
+        - `opts.normalize`: min-max scale a non-uint8 image to [0, 255] (`boolean`; default = `False`)
         - `opts.jpgquality`: quality of the JPEG image (`number` in (0, 100]; default = `None` for PNG)
         - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.caption`: caption below the image (`string`; optional)
@@ -3700,8 +3723,12 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        normalize = opts.get("normalize", False)
+        source_dtype = img.dtype
+        if source_dtype.kind in "biu" and source_dtype != np.uint8:
+            img = _image_as_float64(img, normalize)
         if np.issubdtype(img.dtype, np.floating):
-            img = _float_image_to_uint8(img, opts.get("normalize", False))
+            img = _float_image_to_uint8(img, normalize, source_dtype)
 
         # extract dimensions and process formats
         if img.ndim == 2:
@@ -3783,7 +3810,7 @@ class Visdom(object):
         """
         Overlay a heatmap on an image.
 
-        `img` is a `CxHxW` or `HxW` tensor (uint8 or float, same rules as
+        `img` is a `CxHxW` or `HxW` tensor (integer, bool or float, same rules as
         `image()`). `heatmap` is an `HxW` float array. Values are expected in
         [0, 1] but any finite range is accepted — values outside [0, 1] are
         rescaled via min-max normalization before blending, except for
@@ -3806,32 +3833,12 @@ class Visdom(object):
         _assert_opts(opts)
 
         img = np.asarray(img)
+        normalize = opts.get("normalize", False)
+        source_dtype = img.dtype
         if not np.issubdtype(img.dtype, np.floating) and img.dtype != np.uint8:
-            img = img.astype(np.float64)
+            img = _image_as_float64(img, normalize)
         if np.issubdtype(img.dtype, np.floating):
-            finite_range = _finite_range(img, as_float=False)
-            if finite_range is not None:
-                img_min, img_max = finite_range
-            else:
-                img_min, img_max = 0.0, 0.0
-            if opts.get("normalize", False):
-                if img_max > img_min:
-                    with np.errstate(over="ignore"):
-                        span = img_max - img_min
-                    if span > np.finfo(img.dtype).max.item():
-                        scale = max(abs(img_min), abs(img_max))
-                        img = img / scale
-                        img_min, img_max = img_min / scale, img_max / scale
-                        span = img_max - img_min
-                    img = (img - img_min) / span * 255.0
-                else:
-                    img = np.zeros_like(img)
-            elif img_min >= -1e-5 and img_max <= 1.0 + 1e-5:
-                img = img * 255.0
-            elif img_min >= -1.0 - 1e-5 and img_max <= 1.0 + 1e-5:
-                img = (img + 1.0) / 2.0 * 255.0
-            img = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
-            img = np.uint8(np.clip(img, 0, 255))
+            img = _float_image_to_uint8(img, normalize, source_dtype)
 
         if img.ndim == 2:
             H, W = img.shape
@@ -3979,6 +3986,7 @@ class Visdom(object):
         or a list of images all of the same size,
         makes a grid of images of size (B / nrow, nrow).
 
+        ``opts.normalize`` scales the entire batch before adding white padding.
 
         This is a modified from `make_grid()`
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
@@ -4034,7 +4042,9 @@ class Visdom(object):
         offset = padding
         normalize = opts is not None and opts.get("normalize", False)
         if tensor.dtype != np.uint8 or normalize:
-            tensor = _float_image_to_uint8(tensor.astype(np.float64), normalize)
+            tensor = _float_image_to_uint8(
+                _image_as_float64(tensor, normalize), normalize, tensor.dtype
+            )
         grid = np.full(
             [tensor.shape[1], height * ymaps, width * xmaps], 255, dtype=np.uint8
         )
