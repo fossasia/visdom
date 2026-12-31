@@ -244,6 +244,7 @@ var PlotPane = (props) => {
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
   const userCameras = useRef({});
+  const userDragmode = useRef(undefined);
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -467,6 +468,10 @@ var PlotPane = (props) => {
           nextLayout[axis] = merged;
         }
       }
+      // Keep the tool picked in the modebar, or drawing ends with every redraw
+      if (userDragmode.current && !nextLayout.dragmode) {
+        nextLayout.dragmode = userDragmode.current;
+      }
       // an append reuses the layout, with the camera Plotly wrote to it
       keepCameras(
         fullLayout,
@@ -494,6 +499,7 @@ var PlotPane = (props) => {
     if (!plotElement) return;
 
     const handleRelayout = (eventdata) => {
+      if (eventdata?.dragmode) userDragmode.current = eventdata.dragmode;
       for (const key of Object.keys(plotElement.layout).filter(isScene)) {
         userCameras.current[key] = JSON.stringify(
           plotElement.layout[key].camera

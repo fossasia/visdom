@@ -438,14 +438,18 @@ test('closing a 3D pane waits for its redraw and purges only that plot', async (
   expect(await survivor.evaluate((gl) => gl.isContextLost())).toBe(false);
 });
 
+const dragOnPlot = async (page, graph, offset) => {
+  const area = await graph.locator('.nsewdrag').first().boundingBox();
+  await page.mouse.move(area.x + 40, area.y + offset);
+  await page.mouse.down();
+  await page.mouse.move(area.x + 90, area.y + offset + 20, { steps: 5 });
+  await page.mouse.up();
+};
+
 const drawShape = async (page, graph) => {
   await graph.hover();
   await graph.getByRole('button', { name: 'Draw open freeform' }).click();
-  const area = await graph.locator('.nsewdrag').first().boundingBox();
-  await page.mouse.move(area.x + 40, area.y + 40);
-  await page.mouse.down();
-  await page.mouse.move(area.x + 90, area.y + 60, { steps: 5 });
-  await page.mouse.up();
+  await dragOnPlot(page, graph, 40);
 };
 
 test('a shape drawn while the plot is updating is saved', async ({
@@ -463,19 +467,25 @@ test('a shape drawn while the plot is updating is saved', async ({
   await waitForPlotRender(page);
 
   let updating = true;
+  let refused = 0;
   const updates = (async () => {
     for (let i = 3; updating; i++) {
-      await request.post('/update', {
+      const response = await request.post('/update', {
         data: { eid, win, append: true, data: [trace([i])] },
       });
+      if (!response.ok()) refused += 1;
       await page.waitForTimeout(50);
     }
   })();
 
+  const plottedPoints = () => graph.evaluate((el) => el.data[0].x.length);
+  const before = await plottedPoints();
   await drawShape(page, graph);
   await page.waitForTimeout(1000);
+  expect(await plottedPoints()).toBeGreaterThan(before);
   updating = false;
   await updates;
+  expect(refused).toBe(0);
 
   const saved = await request.post('/win_data', { data: { eid, win } });
   expect((await saved.json()).content.layout.shapes).toHaveLength(1);
@@ -499,16 +509,67 @@ test('a shape is not copied to a plot that replaces the one it is drawn on', asy
     });
     expect(response.ok()).toBeTruthy();
   };
+  const savedShapes = async () => {
+    const saved = await request.post('/win_data', { data: { eid, win } });
+    return (await saved.json()).content.layout.shapes;
+  };
   await send(1);
   await page.goto('/env/' + eid);
   await waitForPlotRender(page);
 
+  // Hold back a save that waits for a timer until the plot is replaced.
+  await page.evaluate(() => {
+    const original = window.setTimeout;
+    const held = [];
+    window.setTimeout = (callback, delay, ...args) =>
+      delay >= 300
+        ? held.push(() => callback(...args))
+        : original(callback, delay, ...args);
+    window.runHeld = () => held.forEach((run) => run());
+  });
   await drawShape(page, page.locator(plotSelector));
+  await expect.poll(async () => (await savedShapes()).length).toBe(2);
   await send(2);
+  await page.evaluate(() => window.runHeld());
   await page.waitForTimeout(1000);
-  const saved = await request.post('/win_data', { data: { eid, win } });
-  const { shapes } = (await saved.json()).content.layout;
-  expect(shapes.map((shape) => shape.y0)).toEqual([2]);
+  expect((await savedShapes()).map((shape) => shape.y0)).toEqual([2]);
+});
+
+test('shapes drawn in quick succession are saved in order', async ({
+  page,
+  request,
+}) => {
+  const eid = 'draw-twice-' + Date.now();
+  const win = 'loss';
+  const data = [{ type: 'scatter', x: [0, 1, 2], y: [0, 1, 2] }];
+  await request.post('/events', {
+    data: { eid, win, opts: {}, layout: {}, data },
+  });
+  // Over polling every save is a request of its own. Hold up the first one.
+  let delayed = false;
+  await page.route('**/socket_wrap', async (route) => {
+    const body = route.request().postData() || '';
+    if (!delayed && body.includes('update_plot_layout')) {
+      delayed = true;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    await route.continue();
+  });
+  await page.goto('/env/' + eid);
+  const graph = page.locator(plotSelector);
+  await waitForPlotRender(page);
+
+  await drawShape(page, graph);
+  await dragOnPlot(page, graph, 80);
+  await page.waitForTimeout(2000);
+  const savedShapes = async () => {
+    const saved = await request.post('/win_data', { data: { eid, win } });
+    return (await saved.json()).content.layout.shapes.length;
+  };
+  expect(await savedShapes()).toBe(2);
+  // the draw tool is still on after the plot was redrawn with both
+  await dragOnPlot(page, graph, 120);
+  await expect.poll(savedShapes).toBe(3);
 });
 
 test('a live rolling trace keeps its newest samples', async ({

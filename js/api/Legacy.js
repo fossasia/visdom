@@ -52,6 +52,7 @@ class Poller {
    * through a POST-based polling loop
    */
   constructor(correctPathname, _handleMessage, onConnect, onDisconnect) {
+    this.lastSend = Promise.resolve();
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
     var url = window.location;
@@ -79,8 +80,16 @@ class Poller {
   };
 
   send = (msg) => {
-    // Post a messge containing the desired command
-    postData(this.target, { message_type: 'send', sid: this.sid, message: msg })
+    // Post a messge containing the desired command, after the previous one is
+    // answered: requests sent side by side can arrive in any order.
+    this.lastSend = this.lastSend
+      .then(() =>
+        postData(this.target, {
+          message_type: 'send',
+          sid: this.sid,
+          message: msg,
+        })
+      )
       .then((res) => res.json())
       .then(
         (result) => {
