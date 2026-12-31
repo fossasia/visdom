@@ -128,18 +128,20 @@ test('keeps the text of a WebGL plot', async ({ page }) => {
   expect(pdf.texts).toContain('webgl');
 });
 
-test('keeps the look of underlined text and repeated spaces', async ({
+test('keeps the look of underlined or shadowed text and repeated spaces', async ({
   page,
 }) => {
   await openPlot(page, [LINE], {
     title: { text: 'loss    accuracy' },
     xaxis: { title: { text: '<u>epoch</u>' } },
+    yaxis: { title: { text: 'score', font: { shadow: 'auto' } } },
   });
   const pdf = readPdf(await exportPdf(page));
 
   expect(pdf.texts).toContain('loss    accuracy');
   expect(pdf.texts).not.toContain('epoch');
-  expect(pdf.images).toBe(1);
+  expect(pdf.texts).not.toContain('score');
+  expect(pdf.images).toBe(2);
 });
 
 for (const [name, alpha, vector] of [

@@ -142,6 +142,7 @@ function hasTextEffects(text) {
     const style = getComputedStyle(el);
     return (
       style.textDecorationLine !== 'none' ||
+      style.textShadow !== 'none' ||
       style.textTransform !== 'none' ||
       style.fontVariantCaps !== 'normal'
     );
@@ -171,7 +172,10 @@ function canEmbed(text, nodes, glyphs) {
 async function textToImage(text) {
   const box = text.getBBox();
   if (!box.width || !box.height) return;
-  const pad = 2;
+  const shadow = getComputedStyle(text).textShadow;
+  const shadowLengths = (shadow.match(/[\d.]+px/g) || []).map(parseFloat);
+  // the bounding box does not include the shadow: its offset plus its blur
+  const pad = 2 + 2 * Math.max(0, ...shadowLengths);
   const area = {
     x: box.x - pad,
     y: box.y - pad,
@@ -188,6 +192,11 @@ async function textToImage(text) {
   );
   const copy = text.cloneNode(true);
   copy.removeAttribute('transform');
+  // browsers do not enlarge the shadow of SVG text along with the text
+  copy.style.textShadow = shadow.replace(
+    /[\d.]+px/g,
+    (length) => `${parseFloat(length) * scale}px`
+  );
   svg.appendChild(copy);
 
   const picture = new Image();
