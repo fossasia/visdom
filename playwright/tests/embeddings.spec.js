@@ -283,3 +283,206 @@ test('embedding pane handles global key events only while focused', async ({
     await request.post('/delete_env', { data: { eid: env } });
   }
 });
+
+test('embedding pane updates hover preview, loading opacity, tooltip visibility, and same-length data', async ({
+  page,
+  request,
+}) => {
+  await page.route('**/circle-sprite.png', (route) =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+        'base64'
+      ),
+    })
+  );
+
+  const selectedEvents = [];
+  const recordEvent = (payload) => {
+    const data = payload && payload.data;
+    if (data && data.event_type === 'EntitySelected') {
+      selectedEvents.push(data);
+    }
+  };
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (frame) => {
+      try {
+        recordEvent(JSON.parse(frame.payload));
+      } catch (_err) {
+        // ignore non-JSON frames
+      }
+    });
+  });
+  page.on('request', (req) => {
+    if (req.method() !== 'POST' || !req.url().includes('/socket_wrap')) {
+      return;
+    }
+    try {
+      const body = JSON.parse(req.postData() || '{}');
+      if (body.message_type === 'send' && body.message) {
+        const msg =
+          typeof body.message === 'string'
+            ? JSON.parse(body.message)
+            : body.message;
+        recordEvent(msg);
+      }
+    } catch (_err) {
+      // ignore non-JSON polling bodies
+    }
+  });
+
+  const env = `embedding-hover-preview-${Date.now()}`;
+  const response = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'embedding-preview',
+      opts: { title: 'Embedding hover preview' },
+      data: [
+        {
+          type: 'embeddings',
+          content: {
+            data: [-0.5, 0.5].map((x, idx) => ({
+              position: [x, 0],
+              group: idx,
+              name: `Entity ${idx}`,
+              label: idx,
+              idx,
+            })),
+          },
+        },
+      ],
+    },
+  });
+  expect(response.ok()).toBe(true);
+
+  try {
+    await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
+    const canvas = page.locator('.content canvas');
+    await expect(canvas).toBeVisible();
+    await page.getByText('Embedding hover preview', { exact: true }).click();
+
+    const box = await canvas.boundingBox();
+    const scale = box.height / (2 * Math.tan((20 * Math.PI) / 180) * 7000);
+    const pt0 = [box.x + box.width / 2 - 1000 * scale, box.y + box.height / 2];
+    const pt1 = [box.x + box.width / 2 + 1000 * scale, box.y + box.height / 2];
+
+    // Hover Entity 0 and return EntitySelected preview; must appear right away.
+    await page.mouse.move(pt0[0], pt0[1]);
+    await expect(page.getByText('Entity 0', { exact: true })).toBeVisible();
+    await expect.poll(() => selectedEvents.length).toBe(1);
+    expect(selectedEvents[0].entityId).toBe('Entity 0');
+
+    const upd0 = await request.post('/update', {
+      data: {
+        win: 'embedding-preview',
+        eid: env,
+        data: {
+          update_type: 'EntitySelected',
+          selected: {
+            html: '<span id="preview-0">Preview Zero</span>',
+            entityId: 'Entity 0',
+          },
+        },
+      },
+    });
+    expect(upd0.ok()).toBe(true);
+    await expect(page.locator('#preview-0')).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const el = document.querySelector('#preview-0');
+          return el && el.parentElement
+            ? getComputedStyle(el.parentElement).opacity
+            : null;
+        })
+      )
+      .toBe('1');
+
+    // Hover Entity 1: previous preview dims while waiting, then Entity 1 shows.
+    await page.mouse.move(pt1[0], pt1[1]);
+    await expect(page.getByText('Entity 1', { exact: true })).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const el = document.querySelector('#preview-0');
+          return el && el.parentElement
+            ? getComputedStyle(el.parentElement).opacity
+            : null;
+        })
+      )
+      .toBe('0.2');
+    await expect.poll(() => selectedEvents.length).toBe(2);
+    expect(selectedEvents[1].entityId).toBe('Entity 1');
+
+    const upd1 = await request.post('/update', {
+      data: {
+        win: 'embedding-preview',
+        eid: env,
+        data: {
+          update_type: 'EntitySelected',
+          selected: {
+            html: '<span id="preview-1">Preview One</span>',
+            entityId: 'Entity 1',
+          },
+        },
+      },
+    });
+    expect(upd1.ok()).toBe(true);
+    await expect(page.locator('#preview-1')).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const el = document.querySelector('#preview-1');
+          return el && el.parentElement
+            ? getComputedStyle(el.parentElement).opacity
+            : null;
+        })
+      )
+      .toBe('1');
+
+    // Moving onto empty space inside the canvas hides the tooltip.
+    await page.mouse.move(box.x + 15, box.y + box.height - 15);
+    await expect(page.getByText('Entity 1', { exact: true })).toBeHidden();
+
+    // Leaving the canvas entirely also hides the tooltip.
+    await page.mouse.move(pt0[0], pt0[1]);
+    await expect(page.getByText('Entity 0', { exact: true })).toBeVisible();
+    await page.mouse.move(0, 0);
+    await expect(page.getByText('Entity 0', { exact: true })).toBeHidden();
+
+    // Replacing content.data with a same-length array updates plotted points.
+    const previousCanvas = await canvas.elementHandle();
+    const replaced = await request.post('/events', {
+      data: {
+        eid: env,
+        win: 'embedding-preview',
+        opts: { title: 'Embedding hover preview' },
+        data: [
+          {
+            type: 'embeddings',
+            content: {
+              data: [-0.5, 0.5].map((x, idx) => ({
+                position: [x, 0],
+                group: idx,
+                name: `Replaced ${idx}`,
+                label: idx + 10,
+                idx,
+              })),
+            },
+          },
+        ],
+      },
+    });
+    expect(replaced.ok()).toBe(true);
+    await expect
+      .poll(() => previousCanvas.evaluate((el) => el.isConnected))
+      .toBe(false);
+    await previousCanvas.dispose();
+    await expect(canvas).toHaveCount(1);
+    await page.mouse.move(pt0[0], pt0[1]);
+    await expect(page.getByText('Replaced 0', { exact: true })).toBeVisible();
+  } finally {
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});

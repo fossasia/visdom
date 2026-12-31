@@ -309,7 +309,7 @@ class EmbeddingsPane extends React.Component {
 }
 
 class Scene extends React.Component {
-  state = { detailsLoading: false };
+  state = { detailsLoading: false, hovered: null };
 
   constructor(props) {
     super(props);
@@ -322,9 +322,12 @@ class Scene extends React.Component {
     return (
       nextProps.content.data !== this.props.content.data ||
       nextProps.content.data.length !== this.props.content.data.length ||
+      nextProps.content.selected !== this.props.content.selected ||
+      nextProps.content.has_previous !== this.props.content.has_previous ||
       Math.round(nextProps.height) !== Math.round(this.props.height) ||
       Math.round(nextProps.width) !== Math.round(this.props.width) ||
       nextProps.interactive !== this.props.interactive ||
+      nextState.hovered !== this.state.hovered ||
       nextState.detailsLoading !== this.state.detailsLoading ||
       nextState.selectMode !== this.state.selectMode ||
       nextState.selectionError !== this.state.selectionError
@@ -332,7 +335,10 @@ class Scene extends React.Component {
   }
 
   componentDidUpdate(prevProps) {
-    if (this.state.detailsLoading !== false) {
+    if (
+      this.props.content.selected !== prevProps.content.selected &&
+      this.state.detailsLoading !== false
+    ) {
       this.setState({ detailsLoading: false });
     }
 
@@ -343,11 +349,13 @@ class Scene extends React.Component {
       } else {
         // remove handlers
         this.removeMouseInteractions();
+        this.hideTooltip();
         this.scheduleRender();
       }
     }
 
-    if (this.props.content.data.length !== prevProps.content.data.length) {
+    if (this.props.content.data !== prevProps.content.data) {
+      this.hideTooltip();
       this.setUpScene();
     }
   }
@@ -400,6 +408,7 @@ class Scene extends React.Component {
 
     view.on('mouseleave', () => {
       this.removeHighlights(hoverContainer);
+      this.hideTooltip();
       this.scheduleRender();
     });
 
@@ -633,16 +642,18 @@ class Scene extends React.Component {
 
   showTooltip(mouse_position, datum) {
     if (!this.state.hovered || this.state.hovered !== datum) {
-      this.setState({ detailsLoading: true });
+      this.setState({ detailsLoading: true, hovered: datum });
       this.debouncedFn(() => {
         this.props.onSelect(datum);
       });
     }
-    this.setState({ hovered: datum });
   }
 
   hideTooltip() {
-    this.setState({ hovered: null });
+    this.debouncedFn?.clear();
+    if (this.state.hovered !== null || this.state.detailsLoading !== false) {
+      this.setState({ hovered: null, detailsLoading: false });
+    }
   }
 
   handleTooFew = (count) => {

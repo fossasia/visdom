@@ -328,20 +328,20 @@ const App = () => {
   // process single pane
   const processPane = (newPane, newPanes, newLayout) => {
     if (newPane.command == 'window_update') {
-      let mutated = jsonpatch.applyPatch(
-        newPanes[newPane.win],
-        newPane.content,
-        false,
-        true
-      ).newDocument;
-
-      let contentCopy = mutated.content;
+      const prevDoc = newPanes[newPane.win];
+      let contentCopy = prevDoc.content;
       if (contentCopy !== null && typeof contentCopy === 'object') {
         contentCopy = Array.isArray(contentCopy)
           ? contentCopy.slice()
           : Object.assign({}, contentCopy);
       }
-      newPane = Object.assign({}, mutated, { content: contentCopy });
+      const docCopy = Object.assign({}, prevDoc, { content: contentCopy });
+      newPane = jsonpatch.applyPatch(
+        docCopy,
+        newPane.content,
+        false,
+        true
+      ).newDocument;
     }
 
     let exists = newPane.id in newPanes;
