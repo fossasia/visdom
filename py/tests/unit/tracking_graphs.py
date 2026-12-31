@@ -357,6 +357,60 @@ class TestTrackedVisdomAutoLogging(unittest.TestCase):
         existing_hook.assert_called_once()
         run.finish()
 
+    def test_record_data_nested_tracked_plot_does_not_deadlock_or_mix_calls(self):
+        """A user _on_send hook triggering another tracked plot on the same
+        client must not deadlock or mix its captured calls into the outer event."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        triggered = False
+        seen = []
+
+        def nested_hook(msg, endpoint):
+            nonlocal triggered
+            seen.append((endpoint, msg.get("win")))
+            if not triggered:
+                triggered = True
+                tvis.bar(X=np.array([1, 2]), win="nested")
+
+        self.vis._on_send = nested_hook
+        try:
+            with patch.object(
+                self.vis,
+                "_handle_post",
+                side_effect=lambda url, data=None, **kw: json.loads(data).get("win"),
+            ):
+                tvis.line(X=np.array([0]), Y=np.array([1.0]), win="outer")
+
+            self.assertIs(self.vis._on_send, nested_hook)
+            self.assertIsNone(tvis._captured_calls)
+            self.assertEqual(seen, [("events", "outer"), ("events", "nested")])
+
+            updates = self._plot_update_events(run)
+            by_win = {e["data"]["win"]: e["data"]["calls"] for e in updates}
+            self.assertEqual(sorted(by_win.keys()), ["nested", "outer"])
+            self.assertEqual([c["msg"]["win"] for c in by_win["outer"]], ["outer"])
+            self.assertEqual([c["msg"]["win"] for c in by_win["nested"]], ["nested"])
+        finally:
+            run.finish()
+
+    def test_record_data_does_not_restore_hook_removed_during_call(self):
+        """If the user hook removes or replaces vis._on_send during the call,
+        TrackedVisdom must not overwrite it with the stale previous hook."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        def self_removing_hook(msg, endpoint):
+            self.vis._on_send = None
+
+        self.vis._on_send = self_removing_hook
+        with patch.object(self.vis, "_handle_post", return_value="loss"):
+            tvis.line(X=np.array([0]), Y=np.array([1.0]), win="loss")
+
+        self.assertIsNone(self.vis._on_send)
+        self.assertIsNone(tvis._captured_calls)
+        run.finish()
+
 
 if __name__ == "__main__":
     unittest.main()
