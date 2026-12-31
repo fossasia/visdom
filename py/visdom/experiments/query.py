@@ -390,6 +390,9 @@ def parse_query(text: str) -> Node:
     return _Parser(tokenize(text)).parse()
 
 
+_NAMESPACES = ("param.", "metric.", "tag.")
+
+
 def _walk(value: Any, path: str) -> Any:
     """Follow the dotted ``path`` into nested dicts, or return ``_MISSING``."""
     for part in path.split("."):
@@ -399,24 +402,38 @@ def _walk(value: Any, path: str) -> Any:
     return value
 
 
+def _walk_prefixed(record: dict, key: str, names: list) -> Any:
+    """Walk the rest of ``key`` from the longest of ``names`` it starts with."""
+    for name in sorted(names, key=len, reverse=True):
+        value = _walk(record[name], key[len(name) + 1 :])
+        if value is not _MISSING:
+            return value
+    return _MISSING
+
+
 def lookup_field(record: dict, key: str, default: Any = None) -> Any:
     """Resolve ``key`` in ``record``: exact key first, then into nested dicts.
 
     A name in the record can have dots itself, as ``param.optimizer`` does, so
     if walking ``key`` part by part finds nothing, the names it starts with are
-    tried, longest first.
+    tried, longest first. A namespaced key such as ``param.optimizer.lr`` tries
+    the namespaced names first, so a param that is itself called ``param``
+    cannot answer for it.
     """
     if not isinstance(record, dict):
         return default
     if key in record:
         return record[key]
-    value = _walk(record, key)
+    names = [n for n in record if isinstance(n, str) and key.startswith(n + ".")]
+    value = _MISSING
+    if key.startswith(_NAMESPACES):
+        value = _walk_prefixed(
+            record, key, [n for n in names if n.startswith(_NAMESPACES)]
+        )
     if value is _MISSING:
-        names = [name for name in record if key.startswith(name + ".")]
-        for name in sorted(names, key=len, reverse=True):
-            value = _walk(record[name], key[len(name) + 1 :])
-            if value is not _MISSING:
-                break
+        value = _walk(record, key)
+    if value is _MISSING:
+        value = _walk_prefixed(record, key, names)
     return default if value is _MISSING else value
 
 

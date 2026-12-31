@@ -1096,3 +1096,16 @@ def test_a_dict_param_with_a_dotted_name_is_reached_namespaced(experiments):
     field = "param.optimizer.schedule.lr"
     found = experiments.search(field + " > 0.005", sort_by=field)
     assert [exp.env_id for exp in found] == ["run_b", "run_a"]
+
+
+def test_a_param_named_param_does_not_answer_for_the_namespace(experiments):
+    """``param.optimizer.lr`` reads the ``optimizer`` param, not ``param``'s."""
+    for env_id, lr, decoy in (("run_a", 0.01, 0.9), ("run_b", 0.5, 0.1)):
+        experiments.log_experiment(
+            env_id,
+            params={"optimizer": {"lr": lr}, "param": {"optimizer": {"lr": decoy}}},
+        )
+    field = "param.optimizer.lr"
+    assert [exp.env_id for exp in experiments.search(field + " > 0.2")] == ["run_b"]
+    found = experiments.search(sort_by=field, descending=True)
+    assert [exp.env_id for exp in found] == ["run_b", "run_a"]
