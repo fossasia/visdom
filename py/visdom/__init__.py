@@ -15,6 +15,7 @@ from visdom.utils.shared_utils import (
     _normalize_table_data,
     _prepare_tensor,
     _resolve_torch_types,
+    log_axis_range,
 )
 from visdom import server
 import os
@@ -426,6 +427,88 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _split_i64_u64_to_f64_parts(array):
+    """Split integer values into exact float64 high and low 32-bit parts."""
+    integer = np.uint64 if array.dtype.kind == "u" else np.int64
+    values = array.astype(integer, copy=False)
+    high = (values >> integer(32)).astype(np.float64)
+    high *= 4294967296.0
+    low = (values & integer(0xFFFFFFFF)).astype(np.float64)
+    return high, low
+
+
+def _exact_64bit_sum_to_f64(grid, vectors):
+    """Add integer operands exactly before a single float64 rounding."""
+    grid, vectors = np.broadcast_arrays(grid, vectors)
+    high, low = _split_i64_u64_to_f64_parts(grid)
+    vector_high, vector_low = _split_i64_u64_to_f64_parts(vectors)
+    # Each component sum has at most 33 significant bits, so these additions
+    # are exact in float64. High parts remain multiples of 2**32; only the
+    # final addition rounds, including when opposing integers nearly cancel.
+    high += vector_high
+    low += vector_low
+    high += low
+    return high
+
+
+def _quiver_tips(grid, vectors):
+    """Add offsets without losing masks or exact integer cancellation."""
+    if np.ma.isMaskedArray(grid) or np.ma.isMaskedArray(vectors):
+        tips = grid + vectors
+        grid_data, vector_data = np.ma.getdata(grid), np.ma.getdata(vectors)
+        if grid_data.dtype.kind in "iu" and vector_data.dtype.kind in "iu":
+            mask = np.ma.getmaskarray(tips)
+            exact = _quiver_tips(grid_data, vector_data)
+            # column_stack drops masks later. Preserve masked addition's
+            # backing values too, so hidden shafts still end at their origin.
+            return np.ma.array(
+                np.where(mask, np.ma.getdata(tips), exact), mask=mask, copy=False
+            )
+        return tips
+
+    grid = np.asarray(grid)
+    vectors = np.asarray(vectors)
+    dtype = np.result_type(grid, vectors)
+
+    if grid.dtype.kind in "iu" and vectors.dtype.kind in "iu":
+        if dtype.kind not in "iu":
+            # Mixed signed/unsigned operands can promote to float64.
+            return _exact_64bit_sum_to_f64(grid, vectors)
+    else:
+        return grid + vectors
+
+    # Keep NumPy's vectorized path for integer-promoting combinations.
+    grid, vectors = np.broadcast_arrays(
+        np.asarray(grid, dtype=dtype),
+        np.asarray(vectors, dtype=dtype),
+    )
+
+    with np.errstate(over="ignore"):
+        tips = grid + vectors
+
+    if dtype.kind == "u":
+        wrapped = tips < grid
+    else:
+        wrapped = ((grid >= 0) & (vectors >= 0) & (tips < 0)) | (
+            (grid < 0) & (vectors < 0) & (tips >= 0)
+        )
+
+    if not np.any(wrapped):
+        return tips
+    if dtype.itemsize == 8 and np.all(wrapped):
+        return _exact_64bit_sum_to_f64(grid, vectors)
+
+    result = np.asarray(tips, dtype=np.float64)
+    if dtype.itemsize < 8:
+        # Even the sum of two uint32 values fits exactly in int64 and float64.
+        result[wrapped] = (
+            grid[wrapped].astype(np.int64) + vectors[wrapped].astype(np.int64)
+        ).astype(np.float64)
+    else:
+        result[wrapped] = _exact_64bit_sum_to_f64(grid[wrapped], vectors[wrapped])
+    return result
+
+
 def _float_image_to_uint8(img, normalize):
     """Scale and clip floating-point pixels before encoding."""
     finite_range = _finite_range(img, as_float=False)
@@ -520,22 +603,37 @@ TICK_FIELD_SUFFIXES = (
 )
 
 
+def _axis_range(axis, opts):
+    """Plotly ``range`` for ``opts``' tick limits, or None to autorange.
+
+    Plotly reads the range of a log axis as powers of ten, so the limits, which
+    are data values, are converted. A log axis has no place for a limit that is
+    not positive, so it autoranges instead.
+    """
+    limits = [opts.get(axis + "tickmin"), opts.get(axis + "tickmax")]
+    if any(limit is None for limit in limits):
+        return None
+    if opts.get(axis + "type") != "log":
+        return limits
+    exponents = log_axis_range(limits)
+    if exponents is None:
+        warnings.warn(
+            "{0}tickmin and {0}tickmax should be finite positive numbers on a "
+            "log axis, got {1!r} and {2!r}; ignoring them".format(axis, *limits),
+            UserWarning,
+        )
+        return None
+    return exponents
+
+
 def _axisformat(xy, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xy + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xy + "tickmin") is not None
-            and opts.get(xy + "tickmax") is not None
-        )
         label = opts.get(xy + "label")
         return {
             "type": opts.get(xy + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xy + "tickmin"), opts.get(xy + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": _axis_range(xy, opts),
             "tickvals": opts.get(xy + "tickvals"),
             "ticktext": opts.get(xy + "ticklabels"),
             "dtick": opts.get(xy + "tickstep"),
@@ -548,15 +646,12 @@ def _axisformat(xy, opts):
 def _axisformat3d(xyz, opts):
     fields = TICK_FIELD_SUFFIXES
     if any(opts.get(xyz + i) is not None for i in fields):
-        has_ticks = (
-            opts.get(xyz + "tickmin") is not None
-            and opts.get(xyz + "tickmax") is not None
-        )
+        tick_range = _axis_range(xyz, opts)
         # A zero step means automatic ticks to Plotly, so it gets no nticks.
         # Nor do date bounds, which Plotly takes as strings: there is no
         # dividing their span, and the step reaches Plotly as dtick anyway.
         has_step = (
-            has_ticks
+            tick_range is not None
             and bool(opts.get(xyz + "tickstep"))
             and all(
                 isinstance(opts.get(xyz + i), numbers.Real)
@@ -567,18 +662,11 @@ def _axisformat3d(xyz, opts):
         return {
             "type": opts.get(xyz + "type"),
             "title": {"text": label} if label is not None else None,
-            "range": (
-                [opts.get(xyz + "tickmin"), opts.get(xyz + "tickmax")]
-                if has_ticks
-                else None
-            ),
+            "range": tick_range,
             "tickvals": opts.get(xyz + "tickvals"),
             "ticktext": opts.get(xyz + "ticklabels"),
             "nticks": (
-                (
-                    (opts.get(xyz + "tickmax") - opts.get(xyz + "tickmin"))
-                    / opts.get(xyz + "tickstep")
-                )
+                (tick_range[1] - tick_range[0]) / opts.get(xyz + "tickstep")
                 if has_step
                 else None
             ),
@@ -586,6 +674,11 @@ def _axisformat3d(xyz, opts):
             "showticklabels": opts.get(xyz + "tick"),
             "tickfont": opts.get(xyz + "tickfont"),
         }
+
+
+def _secondary_axes(layout):
+    """Names of the extra x and y axes in ``layout``, such as ``yaxis2``."""
+    return [name for name in layout if re.fullmatch(r"[xy]axis\d+", str(name))]
 
 
 def _opts2layout(opts, is3d=False, *, partial=False):
@@ -640,11 +733,17 @@ def _opts2layout(opts, is3d=False, *, partial=False):
             layout.update(layout_opts["plotly"])
     layout = _normalize_title_strings(layout)
     if not partial:
-        return _scrub_dict(layout)
+        layout = _scrub_dict(layout)
+        if tight and not is3d:
+            for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
+                axis_options = layout.setdefault(axis, {})
+                if isinstance(axis_options, dict):
+                    axis_options.setdefault("automargin", True)
+        return layout
 
     layout = _scrub_layout_update(layout)
     if not is3d and opts.get("tight_layout") is not None:
-        for axis in ("xaxis", "yaxis"):
+        for axis in ("xaxis", "yaxis", *_secondary_axes(layout)):
             axis_options = layout.get(axis)
             if axis_options is None:
                 layout[axis] = {"automargin": bool(tight)}
@@ -6107,8 +6206,8 @@ class Visdom(object):
 
         # interleave X and Y with copies / NaNs to get lines:
         nans = np.full((X.shape[0], X.shape[1]), np.nan).flatten()
-        tipX = gridX + X
-        tipY = gridY + Y
+        tipX = _quiver_tips(gridX, X)
+        tipY = _quiver_tips(gridY, Y)
         dX = np.column_stack((gridX.flatten(), tipX.flatten(), nans))
         dY = np.column_stack((gridY.flatten(), tipY.flatten(), nans))
 
