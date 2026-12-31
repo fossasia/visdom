@@ -732,7 +732,6 @@ test.describe('Saved view when the environment changes', () => {
   }, testInfo) => {
     const isPolling = testInfo.config.metadata.transport === 'polling';
     const tab = await context.newPage();
-    let tabSid = null;
     const held = { first: null, latest: null };
     let resolveFirst;
     let resolveLatest;
@@ -744,12 +743,12 @@ test.describe('Saved view when the environment changes', () => {
     const handleServerMsg = (raw, deliverNow) => {
       try {
         const msg = JSON.parse(raw);
-        if (msg.command === 'register' && msg.data) {
-          tabSid = msg.data;
+        if (msg.command === 'layout_update') {
+          expect(msg.save_acks).toBeUndefined();
         }
         const acked =
-          msg.command === 'layout_update' && tabSid && msg.save_acks
-            ? msg.save_acks[tabSid]
+          msg.command === 'layout_update' && typeof msg.save_id === 'number'
+            ? msg.save_id
             : null;
         if (acked === 1 && !held.first) {
           held.first = raw;
@@ -841,30 +840,20 @@ test.describe('Saved view when the environment changes', () => {
       });
       await tabSavedView.selectOption('first');
       await tabSection.getByRole('button', { name: 'Delete view' }).click();
-      await tabSection.press('Escape');
+      await tab.keyboard.press('Escape');
       await latestCaptured;
 
-      // Stamp an observable marker onto the stale ack=1 echo so waiting for
-      // `#stale_marker` proves the client actually processed it.
+      // Stamp an observable marker onto the stale ack=1 echo: since save 3 is
+      // still unanswered, the client must ignore ack=1 (no stale_marker,
+      // `second` stays selected, `first` stays deleted).
       const staleMsg = JSON.parse(held.first);
       const staleData = JSON.parse(staleMsg.data);
       staleData[alpha].stale_marker = {};
       staleMsg.data = JSON.stringify(staleData);
       deliver(JSON.stringify(staleMsg));
 
-      await tab.locator(currentView).click();
-      await expect(
-        tab.locator(viewselect + "a[href='#stale_marker']")
-      ).toHaveCount(1);
-      await expect(tab.locator(viewselect + "a[href='#second']")).toHaveCount(
-        1
-      );
-      await expect(tab.locator(viewselect + "a[href='#first']")).toHaveCount(0);
-      await tab.keyboard.press('Escape');
-      await expect(tab.locator(currentView)).toHaveText('second');
-
-      // Deliver ack=3 with a second marker to prove it was processed before
-      // remote deletion runs.
+      // Deliver ack=3 with final_marker right after: proving ack=3 IS
+      // processed while stale_marker (from ignored ack=1) never appeared.
       const latestMsg = JSON.parse(held.latest);
       const latestData = JSON.parse(latestMsg.data);
       latestData[alpha].final_marker = {};
@@ -875,7 +864,15 @@ test.describe('Saved view when the environment changes', () => {
       await expect(
         tab.locator(viewselect + "a[href='#final_marker']")
       ).toHaveCount(1);
+      await expect(
+        tab.locator(viewselect + "a[href='#stale_marker']")
+      ).toHaveCount(0);
+      await expect(tab.locator(viewselect + "a[href='#second']")).toHaveCount(
+        1
+      );
+      await expect(tab.locator(viewselect + "a[href='#first']")).toHaveCount(0);
       await tab.keyboard.press('Escape');
+      await expect(tab.locator(currentView)).toHaveText('second');
 
       // Remote deletion of `second` now resets `tab` back to `current`.
       await page.locator(viewbutton).click();
@@ -931,6 +928,98 @@ test.describe('Saved view when the environment changes', () => {
       );
       await tab.keyboard.press('Escape');
     } finally {
+      await tab.close();
+    }
+  });
+
+  test('Saving in one env keeps save enabled in envs without views', async ({
+    page,
+  }) => {
+    await page.getByTitle('Next Environment').click();
+    await expect(page.getByText(`two ${beta}`, { exact: true })).toBeVisible();
+    await expect(page.locator(currentView)).toHaveText('current');
+
+    await page.locator(viewbutton).click();
+    await page.locator(viewmodal + 'input').fill('beta_view');
+    const saveBtn = page.locator(viewmodal + 'button', { hasText: 'fork' });
+    await expect(saveBtn).toBeEnabled();
+    await saveBtn.click();
+    await page.locator(viewmodal).press('Escape');
+    await expect(page.locator(currentView)).toHaveText('beta_view');
+  });
+
+  test('Refused first save on empty layouts removes optimistic view', async ({
+    context,
+  }, testInfo) => {
+    const isPolling = testInfo.config.metadata.transport === 'polling';
+    const tab = await context.newPage();
+
+    const rewriteIfSaveAck = (raw) => {
+      try {
+        const msg = JSON.parse(raw);
+        if (msg.command === 'layout_update' && msg.save_id === 1) {
+          return JSON.stringify({
+            command: 'layout_update',
+            data: '',
+            rejected_save_id: 1,
+          });
+        }
+      } catch (_err) {
+        // pass through unrelated payloads
+      }
+      return raw;
+    };
+
+    if (isPolling) {
+      await tab.route('**/socket_wrap', async (route) => {
+        const req = route.request();
+        const postData = req.method() === 'POST' ? req.postDataJSON() : null;
+        if (!postData || postData.message_type !== 'query') {
+          await route.continue();
+          return;
+        }
+        let response;
+        try {
+          response = await route.fetch();
+        } catch (_err) {
+          return;
+        }
+        const body = await response.json();
+        if (body.success && Array.isArray(body.messages)) {
+          body.messages = body.messages.map(rewriteIfSaveAck);
+        }
+        try {
+          await route.fulfill({ response, json: body });
+        } catch (_err) {
+          // tab closed during teardown
+        }
+      });
+    } else {
+      await tab.routeWebSocket('**/socket', (ws) => {
+        const wsServer = ws.connectToServer();
+        ws.onMessage((msg) => wsServer.send(msg));
+        wsServer.onMessage((msg) => ws.send(rewriteIfSaveAck(msg)));
+      });
+    }
+
+    try {
+      await tab.goto(`/env/${alpha}`);
+      await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
+
+      await tab.locator(viewbutton).click();
+      await tab.locator(viewmodal + 'input').fill('refused_view');
+      await tab.locator(viewmodal + 'button', { hasText: 'fork' }).click();
+      await tab.locator(viewmodal).press('Escape');
+
+      // Rejection with empty data must clear the optimistic view and reset.
+      await expect(tab.locator(currentView)).toHaveText('current');
+      await tab.locator(currentView).click();
+      await expect(
+        tab.locator(viewselect + "a[href='#refused_view']")
+      ).toHaveCount(0);
+      await tab.keyboard.press('Escape');
+    } finally {
+      await tab.unrouteAll({ behavior: 'ignoreErrors' });
       await tab.close();
     }
   });

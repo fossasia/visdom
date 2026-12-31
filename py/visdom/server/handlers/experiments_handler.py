@@ -19,7 +19,7 @@ snapshot of the experiments the server is holding in memory: the loop names
 those blobs rather than copying them, so handing the selection over is cheap
 however much the server holds.
 
-The window is registered like any other pane (:func:`register_window`): written
+The window is registered like any other pane (:func:`publish_window`): written
 into the env state and broadcast to connected clients, so it appears live and is
 also served on the next env load; the environment is saved as soon as the pane
 exists, so a pane survives a server crash without waiting for an explicit save.
@@ -59,7 +59,7 @@ from visdom.utils.server_utils import (
     env_is_deleting,
     extract_eid,
     hold_envs,
-    register_window,
+    publish_window,
     check_readonly_message,
     run_on_storage_executor,
     save_env_off_loop,
@@ -75,24 +75,13 @@ VALID_MODES = ("query", "env_ids", "both")
 UNKNOWN_IDS_SHOWN = 5
 
 
-def _reason(text):
-    """Return ``text`` as a reason phrase that is safe to put on the status line.
-
-    Reason phrases are latin-1 encoded by Tornado and cannot span lines, so
-    anything built from the request body — an env id, a query — is escaped to
-    ASCII and flattened onto one line first. A run named with an emoji should
-    come back as the 404 it is rather than a 500 from the error path itself.
-    """
-    return " ".join(text.split()).encode("ascii", "backslashreplace").decode("ascii")
-
-
 def _unknown_env_ids(unknown):
     """Return the 404 naming the ``env_ids`` that have no experiment."""
     named = ", ".join("'{0}'".format(env_id) for env_id in unknown[:UNKNOWN_IDS_SHOWN])
     if len(unknown) > UNKNOWN_IDS_SHOWN:
         named += " (and {0} more)".format(len(unknown) - UNKNOWN_IDS_SHOWN)
     return tornado.web.HTTPError(
-        404, reason=_reason("no experiment for env_ids: {0}".format(named))
+        404, reason="no experiment for env_ids: {0}".format(named)
     )
 
 
@@ -362,7 +351,7 @@ class ExperimentHparamsHandler(BaseHandler):
         try:
             experiments = store.search(query=spec.get("query"))
         except QueryParseError as e:
-            raise tornado.web.HTTPError(400, reason=_reason(str(e)))
+            raise tornado.web.HTTPError(400, reason=str(e))
         if wanted is not None:
             by_id = {experiment.env_id: experiment for experiment in experiments}
             unknown = [
@@ -449,7 +438,7 @@ class ExperimentHparamsHandler(BaseHandler):
             # keeps the read on the worker -- ``ensure_env_present`` rather
             # than ``ensure_env_loaded`` because an env the server has never
             # materialised is exactly that case, and priming only what
-            # ``state`` already tracks would leave ``register_window`` to file
+            # ``state`` already tracks would leave ``publish_window`` to file
             # an empty env over a file full of windows. Nothing awaits between
             # here and the snapshot the save takes, so the window saved is the
             # window registered.
@@ -477,8 +466,9 @@ class ExperimentHparamsHandler(BaseHandler):
                 }
             )
             p["hparams"] = spec
-            register_window(handler, p, eid)
+            publish_window(handler, p, eid)
             await save_env_off_loop(handler, eid)
+            handler.write_text(p["id"])
 
     @check_auth
     @check_readonly_message(READONLY_MESSAGE)
@@ -626,8 +616,9 @@ class ExperimentHparamsUpdateHandler(BaseHandler):
         p["hparams"] = spec
         # nothing awaits between registering and the snapshot the save takes,
         # so the window saved is the window registered.
-        register_window(handler, p, eid)
+        publish_window(handler, p, eid)
         await save_env_off_loop(handler, eid)
+        handler.write_text(p["id"])
 
     @check_auth
     @check_readonly_message(READONLY_MESSAGE)
@@ -640,14 +631,8 @@ class LivePaneWriter:
     """The shared server state, shaped like the handler the window helpers
     expect.
 
-    ``wrap_func`` was written to run without a live request — it takes the
-    handler and a plain args dict, and every ``post`` in the server is a decode
-    followed by a call to it. The one thing it still assumes is a response:
-    :func:`register_window` finishes by writing the window id back to the
-    client. A live rebuild has nobody to answer, so that write is dropped here
-    and everything else the rebuild touches — ``state``, ``subs``, ``storage``,
-    ``mark_dirty`` — is read off the same ``ServerState`` a real handler reaches
-    through, so a rebuild can never see staler values than a request does.
+    Live rebuilds use the same state and persistence as a request but
+    have no client waiting for the resulting window id.
     """
 
     def __init__(self, server_state):
@@ -657,7 +642,9 @@ class LivePaneWriter:
         return getattr(self._server_state, name)
 
     def write(self, chunk):
-        """Swallow the window id ``register_window`` writes to the response."""
+        """A background operation has no client waiting for a response."""
+
+    write_text = write
 
 
 def make_live_queue(server_state, delay=DEFAULT_DEBOUNCE_SECONDS):

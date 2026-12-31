@@ -83,17 +83,25 @@ def _json_safe(
     if _depth > _max_depth:
         return "<max nesting depth exceeded>"
 
-    if isinstance(value, (np.floating, np.integer, np.bool_)):
-        try:
-            return _json_safe(value.item(), _depth, _max_depth, non_finite_as_null)
-        except Exception:
-            pass  # fall through to the str() fallback below
+    value_type = type(value)
+    if value is None or value_type is bool or value_type is int or value_type is str:
+        return value
 
-    if isinstance(value, np.ndarray):
-        try:
-            return _json_safe(value.tolist(), _depth, _max_depth, non_finite_as_null)
-        except Exception:
-            pass  # fall through to the str() fallback below
+    # Only exact builtins bypass NumPy: np.float64 can also be a float.
+    if value_type is not float:
+        if isinstance(value, (np.floating, np.integer, np.bool_)):
+            try:
+                return _json_safe(value.item(), _depth, _max_depth, non_finite_as_null)
+            except Exception:
+                pass  # fall through to the str() fallback below
+
+        if isinstance(value, np.ndarray):
+            try:
+                return _json_safe(
+                    value.tolist(), _depth, _max_depth, non_finite_as_null
+                )
+            except Exception:
+                pass  # fall through to the str() fallback below
 
     if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
         if non_finite_as_null:

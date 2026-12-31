@@ -218,7 +218,7 @@ const ApiProvider = ({ children }) => {
         apiHandlers.current.onLayoutMessage({
           data: cmd.data,
           update: cmd.command === 'layout_update',
-          saveAcks: cmd.save_acks,
+          saveId: cmd.save_id,
           rejectedSaveId: cmd.rejected_save_id,
         });
         break;
