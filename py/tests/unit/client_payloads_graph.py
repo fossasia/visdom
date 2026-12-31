@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import types
 import warnings
 from unittest.mock import patch
 
@@ -796,7 +797,35 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
         ),
         (dict(X=np.array([1.0]), opts=dict(jitter=2)), "opts.jitter must be a float"),
         (
+            dict(X=np.array([1.0]), opts=dict(jitter=10**309)),
+            "opts.jitter must be a float",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(jitter=float("nan"))),
+            "opts.jitter must be a float",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(jitter=1 + 0j)),
+            "opts.jitter must be a float",
+        ),
+        (
             dict(X=np.array([1.0]), opts=dict(bandwidth=0)),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=-(10**309))),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=float("inf"))),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=float("nan"))),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=1 + 0j)),
             "opts.bandwidth must be a positive number",
         ),
     ],
@@ -804,6 +833,48 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
 def test_violin_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.violin(**kwargs)
+
+
+def test_violin_accepts_large_finite_int_bandwidth(capture_send):
+    big_bandwidth = 10**309
+    sent = capture_send(
+        lambda v: v.violin(np.array([1.0, 2.0]), opts=dict(bandwidth=big_bandwidth))
+    )
+    assert trace(sent)["bandwidth"] == big_bandwidth
+
+
+def test_violin_accepts_pytorch_tensor_and_parameter(capture_send, monkeypatch):
+    class _FakeTensor:
+        def __init__(self, array):
+            self._array = array
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._array
+
+    class _FakeParameter(_FakeTensor):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(
+            Tensor=_FakeTensor, nn=types.SimpleNamespace(Parameter=_FakeParameter)
+        ),
+    )
+
+    tensor_data = _FakeTensor(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    sent_tensor = capture_send(lambda v: v.violin(tensor_data))
+    assert [t["y"] for t in sent_tensor["payload"]["data"]] == [[1.0, 3.0], [2.0, 4.0]]
+
+    param_data = _FakeParameter(np.array([5.0, 6.0, 7.0]))
+    sent_param = capture_send(lambda v: v.violin(X=param_data))
+    assert trace(sent_param)["y"] == [5.0, 6.0, 7.0]
 
 
 # --------------------------------------------------- parallel_coordinates ----
