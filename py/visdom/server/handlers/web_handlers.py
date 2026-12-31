@@ -66,6 +66,15 @@ from visdom.utils.server_utils import (
     load_env,
     broadcast,
     is_legend,
+    label_trace_name,
+    labelled_update,
+    later_labels,
+    legend_names,
+    marker_palette_ok,
+    pair_by_label,
+    palette_places,
+    pane_labels,
+    trace_labels_ok,
     update_window,
     scene_update_is_noop,
     hash_password_off_loop,
@@ -96,6 +105,26 @@ from visdom.experiments import (
 logger = logging.getLogger(__name__)
 
 
+def check_trace_labels(args):
+    """Refuse ``trace_labels`` that don't give one label per data entry."""
+    if "trace_labels" in args and not trace_labels_ok(
+        args["trace_labels"], args.get("data")
+    ):
+        raise tornado.web.HTTPError(
+            400,
+            reason="trace_labels must hold one distinct label number or string "
+            "per data entry",
+        )
+    if "marker_palette" in args and not marker_palette_ok(
+        args["marker_palette"], args.get("data")
+    ):
+        raise tornado.web.HTTPError(
+            400,
+            reason="marker_palette must hold a list of colors, sizes or both, "
+            "and skip distinct entries of data",
+        )
+
+
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
 class PostHandler(BaseHandler):
@@ -114,6 +143,7 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
+        check_trace_labels(req)
         eid = extract_eid(req)
         await ensure_env_loaded(self, eid)
 
@@ -323,6 +353,106 @@ class UpdateHandler(BaseHandler):
         return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
+    def trace_pairs(p, args, idxs, new_data):
+        """``(index, entry, label, name)`` for each trace ``update`` touches.
+
+        A labelled update (``labelled_update``) sends each entry to the trace
+        of its label (``pair_by_label``), with index None for a new trace,
+        named ``name``. An entry with no points is left out, so it can't take
+        a trace from a later entry of the same label. Anything else pairs the
+        entries with ``idxs`` in order, label and name None.
+        """
+        labels = labelled_update(p, args)
+        if labels is None:
+            return [(i, entry, None, None) for i, entry in zip(idxs, new_data)]
+        legend = (args.get("opts") or {}).get("legend")
+        sent_legend = is_legend(legend)
+        if not sent_legend:
+            legend = p.get("legend")
+        kept = [
+            i
+            for i, entry in enumerate(new_data)
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("x"), list)
+                and all(_is_missing_value(v) for v in entry["x"])
+            )
+        ]
+        all_labels = args["trace_labels"]
+        styles = {i: {} for i in kept}
+        palette = args.get("marker_palette")
+        if marker_palette_ok(palette, new_data):
+            skip = set(palette.get("skip", []))
+            for prop, values in palette.items():
+                if prop == "skip":
+                    continue
+                places = palette_places(p, all_labels, kept, len(values))
+                for i, at in zip(kept, places):
+                    if i not in skip:
+                        styles[i][prop] = None if at is None else values[at]
+        entries = [(new_data[i], all_labels[i], styles[i]) for i in kept]
+        sent_labels = [label for _, label, _ in entries]
+        placed = legend_names(p, sent_labels, legend)
+        new_names = [
+            label_trace_name(label, entry, legend_name, sent_legend)
+            for (entry, label, _), legend_name in zip(entries, placed)
+        ]
+        idxs = pair_by_label(
+            labels,
+            sent_labels,
+            [d.get("name") for d in p["content"]["data"]],
+            new_names,
+        )
+        pdata = p["content"]["data"]
+        return [
+            (
+                i,
+                UpdateHandler.styled(entry, style, None if i is None else pdata[i]),
+                label,
+                name,
+            )
+            for i, (entry, label, style), name in zip(idxs, entries, new_names)
+        ]
+
+    @staticmethod
+    def styled(entry, style, trace=None):
+        """``entry`` with each marker property of ``style`` on all its points.
+
+        A property the palette has no entry for (None) keeps the look of
+        ``trace``, the one the points join, rather than another label's.
+        """
+        marker = entry.get("marker") if isinstance(entry, dict) else None
+        if not style or not isinstance(marker, dict):
+            return entry
+        marker = dict(marker)
+        points = UpdateHandler.point_count(entry)
+        for prop, value in style.items():
+            look = [value] * points
+            if value is None and trace is not None:
+                look = UpdateHandler.point_prop(trace, "marker", prop)
+                if isinstance(look, list):
+                    look = look[-1:] * points
+            elif value is None:
+                # What scatter draws by default.
+                look = [10] * points if prop == "size" else None
+            if look is None:
+                marker.pop(prop, None)
+            else:
+                marker[prop] = look
+        return dict(entry, marker=marker)
+
+    @staticmethod
+    def add_trace(p, trace, label=None):
+        """Add ``trace`` to the pane, keeping ``trace_labels`` in step.
+
+        The labels are replaced rather than extended: ``update_packet`` diffs
+        the pane against a shallow copy, which shares the old list.
+        """
+        p["content"]["data"].append(trace)
+        if isinstance(p.get("trace_labels"), list):
+            p["trace_labels"] = p["trace_labels"] + [label]
+
+    @staticmethod
     def window_args_are_noops(p, args):
         """Whether ``update_window`` would leave the pane exactly as it is.
 
@@ -391,6 +521,12 @@ class UpdateHandler(BaseHandler):
             return all(
                 d.get("name") == legend[0] for d in pdata if d.get("name") == name
             )
+        labels = pane_labels(p)
+        if labels is not None:
+            return all(
+                new_name is None or new_name == d.get("name")
+                for new_name, d in zip(legend_names(p, labels, legend), pdata)
+            )
         return all(
             d.get("name") == legend[i] for i, d in enumerate(pdata) if i < len(legend)
         )
@@ -432,15 +568,21 @@ class UpdateHandler(BaseHandler):
             # Nothing matched, so ``update`` injects a new trace rather than
             # appending to an existing one.
             return False
-        # ``update`` walks ``zip(idxs, new_data)``, so only these traces are
-        # actually touched.
-        for i, new_trace in zip(idxs, new_data):
+        # Only the traces ``update`` pairs the entries with are touched. An
+        # entry that becomes a new trace has no index patch, so it takes the
+        # general path.
+        labels = pane_labels(p)
+        pairs = UpdateHandler.trace_pairs(p, args, idxs, new_data)
+        for i, new_trace, label, _ in pairs:
+            if i is None or (label is not None and labels[i] is None):
+                # A new trace, or one that takes a label: more than points.
+                return False
             target = pdata[i]
             if not isinstance(target, dict) or not isinstance(new_trace, dict):
                 return False
             if target.get("type") not in UpdateHandler.APPENDABLE_TRACE_TYPES:
                 return False
-            if not UpdateHandler.marker_is_appendable(target, new_trace):
+            if not UpdateHandler.marker_is_appendable(target, new_trace, label):
                 return False
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
@@ -465,7 +607,7 @@ class UpdateHandler(BaseHandler):
         return True
 
     @staticmethod
-    def marker_is_appendable(target, new_trace):
+    def marker_is_appendable(target, new_trace, label=None):
         """Whether appending ``new_trace``'s marker only extends what is there.
 
         ``update`` creates ``target["marker"]`` and the property list inside it
@@ -478,6 +620,9 @@ class UpdateHandler(BaseHandler):
         So an append that has to create one takes the general path, exactly as
         the first append after a plot is created does. The one after it, with
         the container now in place, is a plain extend and takes the fast path.
+
+        A labelled append first brings a list that is out of step with the
+        points back in line, which takes the general path too.
         """
         if "marker" not in new_trace:
             return True
@@ -488,6 +633,10 @@ class UpdateHandler(BaseHandler):
         return all(
             isinstance(target_marker.get(prop), list)
             and isinstance(new_marker[prop], list)
+            and (
+                label is None
+                or len(target_marker[prop]) == UpdateHandler.point_count(target)
+            )
             for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
             if prop in new_marker
         )
@@ -770,6 +919,11 @@ class UpdateHandler(BaseHandler):
         if delete:
             idxs_set = set(idxs)
             p["content"]["data"] = [e for i, e in enumerate(pdata) if i not in idxs_set]
+            labels = p.get("trace_labels")
+            if isinstance(labels, list) and len(labels) == len(pdata):
+                p["trace_labels"] = [
+                    label for i, label in enumerate(labels) if i not in idxs_set
+                ]
             return p
 
         # add new heatmap data if plot has been deleted previously
@@ -779,7 +933,7 @@ class UpdateHandler(BaseHandler):
                 trace = dict(with_default_colorscale(trace))
                 if name is not None:
                     trace["name"] = name
-                pdata.append(trace)
+                UpdateHandler.add_trace(p, trace)
             return p
 
         # update heatmap
@@ -873,18 +1027,38 @@ class UpdateHandler(BaseHandler):
         # every key of the clone, which raised IndexError once a plot had all of
         # its traces deleted. The clone was dead work anyway, so build the trace
         # from the update alone.
-        if len(idxs) == 0:
+        # A labelled update to a pane with no traces left adds a trace for each
+        # of its labels below instead.
+        if len(idxs) == 0 and labelled_update(p, args) is None:
             trace = dict(new_data[0])
             trace["name"] = name
-            pdata.append(trace)
+            UpdateHandler.add_trace(p, trace)
             return p
 
         # Update traces. An unnamed update may carry fewer entries than the plot
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
-        for idx, new_trace in zip(idxs, new_data):
+        pairs = UpdateHandler.trace_pairs(p, args, idxs, new_data)
+        if record_ops is None:
+            # A pure append has no new labels.
+            sent = [label for _, _, label, _ in pairs if label is not None]
+            later = later_labels(p, sent)
+            if later:
+                p["later_labels"] = later
+        for idx, new_trace, label, new_name in pairs:
             if all(_is_missing_value(i) for i in new_trace["x"]):
                 continue
+            if idx is None:
+                trace = dict(new_trace)
+                if label is not None:
+                    trace["name"] = new_name
+                UpdateHandler.add_trace(p, trace, label)
+                continue
+            if label is not None and p["trace_labels"][idx] is None:
+                # A trace added by name, with this label's name, takes it.
+                labels = list(p["trace_labels"])
+                labels[idx] = label
+                p["trace_labels"] = labels
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )
@@ -895,6 +1069,7 @@ class UpdateHandler(BaseHandler):
                     line = pdata[idx]["line"] = {}
                 line.update(line_style)
             previous_points = len(pdata[idx]["x"]) if append else 0
+            plotted = UpdateHandler.point_count(pdata[idx])
             # handle data for plotting
             axes = ["x", "y"]
             if pdata[idx]["type"] == "scatter3d":
@@ -970,6 +1145,17 @@ class UpdateHandler(BaseHandler):
                     pdata_marker[marker_prop] = new_marker
                     continue
                 series = pdata_marker[marker_prop]
+                if label is not None:
+                    # Keep one color per point, whatever came before.
+                    if not isinstance(new_marker, list):
+                        if new_marker == series:
+                            continue
+                        added = UpdateHandler.point_count(new_trace)
+                        new_marker = [new_marker] * added
+                    if not isinstance(series, list):
+                        series = pdata_marker[marker_prop] = [series] * plotted
+                    del series[plotted:]
+                    series += [None] * (plotted - len(series))
                 if record_ops is not None:
                     path = "/content/data/%d/marker/%s" % (idx, marker_prop)
                     for at, value in enumerate(new_marker, len(series)):
@@ -1064,6 +1250,7 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
+        check_trace_labels(args)
         eid = extract_eid(args)
 
         if eid not in handler.state:

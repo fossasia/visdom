@@ -790,6 +790,30 @@ def _normalize_labels(Y, max_label=None):
     return Y_normalized, label_values, K
 
 
+def _label_key(value):
+    """The label a scatter trace of label value ``value`` is matched by."""
+    value = value.item() if isinstance(value, np.generic) else value
+    # ``np.longdouble.item()`` can stay a NumPy scalar.
+    if isinstance(value, (float, np.floating)):
+        as_float = float(value)
+        # 1.0 is the same class as label number 1, which a batch without 0 sends.
+        if math.isfinite(as_float) and value == np.floor(value):
+            return str(int(value))
+        if value != as_float and isinstance(value, np.floating):
+            # Can print like the float next to it, so it needs a key of its own.
+            return "%sL" % value
+        value = as_float
+    return str(value)
+
+
+def _marker_colors(mc):
+    """The CSS color of each row of a checked ``opts.markercolor``."""
+    mc = np.uint8(mc)
+    if mc.ndim == 1:
+        return ["rgba(0, 0, 255, %s)" % alpha for alpha in (mc / 255.0).tolist()]
+    return ["#%02x%02x%02x" % (r[0], r[1], r[2]) for r in mc.tolist()]
+
+
 def _markerColorCheck(mc, X, Y, L):
     assert isndarray(mc), "mc should be a numpy ndarray"
     if mc.ndim == 1:
@@ -817,12 +841,7 @@ def _markerColorCheck(mc, X, Y, L):
     assert (mc <= 255).all(), "marker colors have to be <= 255"
     assert (mc == np.floor(mc)).all(), "marker colors are assumed to be ints"
 
-    mc = np.uint8(mc)
-
-    if mc.ndim == 1:
-        markercolor = ["rgba(0, 0, 255, %s)" % alpha for alpha in (mc / 255.0).tolist()]
-    else:
-        markercolor = ["#%02x%02x%02x" % (r[0], r[1], r[2]) for r in mc.tolist()]
+    markercolor = _marker_colors(mc)
 
     labels = Y.tolist()
     if mc.shape[0] != X.shape[0]:
@@ -4672,6 +4691,24 @@ class Visdom(object):
         like 'replace' on the trace in `name`, adding it if it is missing.
         Any other value raises ValueError.
 
+        Appended points given labels join the trace of their own label, and a
+        label the plot doesn't have yet gets a new trace. A legend names
+        label `k` by `opts.legend[k-1]`, or by `opts.legend[k]` in a plot first
+        drawn with labels 0, 1, 2..., whether or not it's passed again. Other
+        labels are named in the order of the call that drew the plot, and a
+        new one the legend can't place, such as a string, by its value.
+        Points without labels, or appended to a plot made without them, are
+        added to its traces in order.
+
+        Colors and sizes given per label follow the same order, so passing the
+        plot's `opts.markercolor` again gives each label its own color. New
+        labels it can't place, such as strings, take the entries after those
+        of the call that drew the plot. An array with one entry per label
+        sent, but fewer than the plot was drawn with, is read in the order of
+        the batch, and one with an entry per appended point is always read per
+        point. Labels past its end keep their look, and a marker given in
+        `traceopts` is kept.
+
         The following `opts` are supported:
 
         - `opts.markersymbol`     : marker symbol (`string`; default = `'dot'`)
@@ -4754,6 +4791,8 @@ class Visdom(object):
         assert X.shape[1] == 2 or X.shape[1] == 3, "X should have 2 or 3 cols"
         assert X.shape[0] > 0, "X should have at least one point"
 
+        # Points given labels, and no name, are matched to traces by label.
+        labelled = Y is not None and name is None
         if Y is not None:
             Y = np.ravel(Y)
             assert X.shape[0] == Y.shape[0], "sizes of X and Y should match"
@@ -4788,13 +4827,23 @@ class Visdom(object):
         opts["markersize"] = opts.get("markersize", 10)
         opts["markerborderwidth"] = opts.get("markerborderwidth", 0.5)
 
+        # Colors and sizes given per class. The server picks each class's own,
+        # as a batch may not hold every class of the plot.
+        palette = {}
         if opts.get("markercolor") is not None:
-            opts["markercolor"] = _markerColorCheck(opts["markercolor"], X, Y, K)
+            colors = opts["markercolor"]
+            opts["markercolor"] = _markerColorCheck(colors, X, Y, K)
+            if len(colors) != X.shape[0]:
+                palette["color"] = _marker_colors(colors)
 
         if opts.get("markersize") is not None and isinstance(
             opts["markersize"], (list, tuple, np.ndarray)
         ):
-            opts["markersize"] = _markerSizeCheck(opts["markersize"], X, Y)
+            sizes = opts["markersize"]
+            opts["markersize"] = _markerSizeCheck(sizes, X, Y)
+            if len(sizes) != X.shape[0]:
+                sizes = np.asarray(sizes, dtype=float).tolist()
+                palette["size"] = [s if math.isfinite(s) else None for s in sizes]
 
         if opts.get("linecolor") is not None:
             opts["linecolor"] = _lineColorCheck(opts["linecolor"], K)
@@ -4830,6 +4879,8 @@ class Visdom(object):
             opts.pop("legend", None)
 
         data = []
+        trace_labels = []
+        own_marker = []  # indexes of the traces with a marker from ``traceopts``
         trace_opts = opts.get("traceopts", {"plotly": {}})["plotly"]
         dash = opts.get("dash")
         mc = opts.get("markercolor")
@@ -4919,8 +4970,13 @@ class Visdom(object):
                     # the trace cost one call per plotted point to rewrite
                     # nothing.
                     _data.update(_normalize_title_strings(trace_opts[trace_name]))
+                    if "marker" in trace_opts[trace_name]:
+                        own_marker.append(len(data))
 
                 data.append(_scrub_dict(_data))
+                trace_labels.append(
+                    int(k) if label_values is None else _label_key(label_values[k - 1])
+                )
 
         if opts:
             for marker_prop in ["markercolor"]:
@@ -4975,10 +5031,16 @@ class Visdom(object):
             "layout": _opts2layout(opts, is3d) if update is None else {},
             "opts": sent_opts,
         }
+        if labelled:
+            data_to_send["trace_labels"] = trace_labels
         endpoint = "events"
         if update:
             data_to_send["name"] = name
             data_to_send["append"] = update == "append"
+            if labelled and palette and len(own_marker) < len(data):
+                if own_marker:
+                    palette["skip"] = own_marker
+                data_to_send["marker_palette"] = palette
             if explicit_opts:
                 # The trace also carries defaults, which must not restyle a plot.
                 data_to_send["explicit_opts"] = explicit_opts
