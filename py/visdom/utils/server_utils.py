@@ -1060,12 +1060,23 @@ def _scene_of(content):
     return None
 
 
-def _generated_opts(opts, name):
-    """``opts``, or nothing if ``layoutopts`` replaced the layout's ``name``."""
+def _generated_opts(opts, *path):
+    """``opts``, or nothing if ``layoutopts`` decides the range of an axis.
+
+    ``path`` leads to the axis in the layout. The client merges raw settings into
+    the axis, so tick limits still count unless a raw ``range`` or ``type``
+    replaces them, or the raw axis is empty and clears them.
+    """
     opts = opts or {}
     layoutopts = opts.get("layoutopts")
-    plotly = layoutopts.get("plotly") if isinstance(layoutopts, dict) else None
-    return {} if isinstance(plotly, dict) and name in plotly else opts
+    raw = layoutopts.get("plotly") if isinstance(layoutopts, dict) else None
+    for name in path:
+        if not isinstance(raw, dict) or name not in raw:
+            return opts
+        raw = raw[name]
+    if not raw or not isinstance(raw, dict) or "range" in raw or "type" in raw:
+        return {}
+    return opts
 
 
 def _convert_range(old_type, merged, val):
@@ -1078,6 +1089,9 @@ def _convert_range(old_type, merged, val):
         return
     limits = merged.pop("range", None)
     merged.pop("nticks", None)
+    if "dtick" not in val:
+        # The old step was in the units of the old type.
+        merged.pop("dtick", None)
     if not isinstance(limits, (list, tuple)) or len(limits) != 2:
         return
     converted = None
@@ -1129,7 +1143,7 @@ def _merged_scene_entry(current, key, val, opts):
         if "dtick" in val and "nticks" not in val:
             merged.pop("nticks", None)
         _convert_range(old.get("type"), merged, val)
-        _fit_log_limits(key, merged, val, _generated_opts(opts, "scene"))
+        _fit_log_limits(key, merged, val, _generated_opts(opts, "scene", key))
         return merged
     return val
 
@@ -1200,9 +1214,9 @@ def _axis_types(layout, name):
 
 def _fit_merged_axes(layout, name, val, args, old_types):
     """Fit the axes an options-only update has just merged into ``layout``."""
-    opts = _generated_opts(args.get("opts"), name)
+    path = ()
     if name == "scene":
-        layout, updates = layout.get("scene") or {}, val
+        path, layout, updates = ("scene",), layout.get("scene") or {}, val
     else:
         updates = {name: val}
     for axis, update in updates.items():
@@ -1215,6 +1229,7 @@ def _fit_merged_axes(layout, name, val, args, old_types):
             continue
         _convert_range(old_types.get(axis), merged, update)
         if axis in _SCENE_AXES:
+            opts = _generated_opts(args.get("opts"), *path, axis)
             # update_window_opts drops None, so a null here was NaN or Inf.
             _fit_log_limits(axis, merged, update, opts, null_is_rejected=True)
 

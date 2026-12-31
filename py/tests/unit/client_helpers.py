@@ -579,6 +579,7 @@ def test_opts2layout_lets_layoutopts_win_over_the_same_option():
 
 TICKS = {"xtickvals": [1, 2], "xticklabels": ["a", "b"]}
 BOUNDS = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 2}
+DATES = {"xtickmin": "2026-01-01", "xtickmax": "2026-02-01"}
 
 
 @pytest.mark.parametrize("is3d", [False, True])
@@ -592,6 +593,7 @@ BOUNDS = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 2}
         (BOUNDS, {"nticks": 3}, {"range": [0, 10], "nticks": 3}),
         # Labels belong to the tick positions they were given with.
         (TICKS, {"tickvals": [5]}, {"tickvals": [5]}),
+        (TICKS, {"tickvals": (1, 2)}, None),
         (
             {"xticklabels": ["a"]},
             {"tickvals": [5]},
@@ -599,9 +601,22 @@ BOUNDS = {"xtickmin": 0, "xtickmax": 10, "xtickstep": 2}
         ),
         # A log axis reads its range and step as powers of ten.
         (BOUNDS, {"type": "log"}, {"type": "log"}),
-        ({**BOUNDS, "xtype": "log"}, {"type": "linear"}, {"type": "linear"}),
+        (
+            {**BOUNDS, "xtickmin": 1, "xtype": "log"},
+            {"type": "linear"},
+            {"type": "linear"},
+        ),
         ({**TICKS, "xtype": "log"}, {"type": "log"}, None),
         ({"xtickmin": 0, "xtickmax": 9}, {"type": "linear"}, None),
+        # A category axis reads them as positions, a date axis as milliseconds.
+        (BOUNDS, {"type": "category"}, {"type": "category"}),
+        (BOUNDS, {"type": "date"}, {"type": "date"}),
+        ({**BOUNDS, "xtype": "linear"}, {"type": "date"}, {"type": "date"}),
+        ({**BOUNDS, "xtype": "category"}, {"type": "linear"}, {"type": "linear"}),
+        ({**BOUNDS, "xtype": "category"}, {"type": "category"}, None),
+        # Dates given as text fit a date axis, and only that.
+        (DATES, {"type": "date"}, None),
+        (DATES, {"type": "category"}, {"type": "category"}),
         # Raw fields given together are all kept.
         (BOUNDS, {"type": "log", "range": [0, 2]}, {"type": "log", "range": [0, 2]}),
     ],
