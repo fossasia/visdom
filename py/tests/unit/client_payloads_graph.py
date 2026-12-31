@@ -983,6 +983,59 @@ def test_parallel_coordinates_keeps_input_order_for_ties_at_the_cutoff(capture_s
     assert trace(sent)["dimensions"][0]["values"] == [1.0, 3.0]
 
 
+def test_parallel_coordinates_preserves_masked_dimensions(capture_send):
+    X = np.ma.array(
+        [[1, 10], [999, 20], [3, 30]],
+        mask=[[False, False], [True, False], [False, False]],
+    )
+    sent = capture_send(lambda v: v.parallel_coordinates(X))
+    first, second = trace(sent)["dimensions"]
+    np.testing.assert_equal(first["values"], [1.0, np.nan, 3.0])
+    assert first["range"] == pytest.approx([0.9, 3.1])
+    assert second["values"] == [10.0, 20.0, 30.0]
+
+
+def test_parallel_coordinates_skips_masked_dimension_text(capture_send):
+    X = np.ma.array(
+        [["1", "10"], ["missing", "20"], ["3", "30"]],
+        mask=[[False, False], [True, False], [False, False]],
+    )
+    original = X.copy()
+    sent = capture_send(lambda v: v.parallel_coordinates(X))
+    first, second = trace(sent)["dimensions"]
+    np.testing.assert_equal(first["values"], [1.0, np.nan, 3.0])
+    assert first["range"] == pytest.approx([0.9, 3.1])
+    assert second["values"] == [10.0, 20.0, 30.0]
+    np.testing.assert_array_equal(X.data, original.data)
+    np.testing.assert_array_equal(X.mask, original.mask)
+
+
+def test_parallel_coordinates_all_masked_dimension_uses_fallback_range(capture_send):
+    X = np.ma.array([[999, 10], [999, 20]], mask=[[True, False], [True, False]])
+    sent = capture_send(lambda v: v.parallel_coordinates(X))
+    first, second = trace(sent)["dimensions"]
+    np.testing.assert_equal(first["values"], [np.nan, np.nan])
+    assert first["range"] == [0.0, 1.0]
+    assert second["values"] == [10.0, 20.0]
+
+
+def test_parallel_coordinates_masked_dimensions_keep_score_alignment(capture_send):
+    X = np.ma.array(
+        [[1, 10], [999, 20], [3, 30]],
+        mask=[[False, False], [True, False], [False, False]],
+    )
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X, Y=np.array([0.1, 0.9, 0.8]), opts=dict(max_experiments=2)
+        )
+    )
+    first, second = trace(sent)["dimensions"]
+    np.testing.assert_equal(first["values"], [np.nan, 3.0])
+    assert first["range"] == [2.5, 3.5]
+    assert second["values"] == [20.0, 30.0]
+    assert trace(sent)["line"]["color"] == [0.9, 0.8]
+
+
 def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
     """Missing (NaN) scores must not displace measured runs when capping."""
     sent = capture_send(

@@ -6945,7 +6945,8 @@ class Visdom(object):
         This function draws a parallel coordinates plot for comparing multiple
         experiments across different parameters. Each row in the `NxM` matrix
         `X` represents one experiment and each column represents a dimension
-        (e.g., a hyperparameter or metric).
+        (e.g., a hyperparameter or metric). Masked entries in NumPy arrays
+        are treated as NaN and excluded from automatic dimension ranges.
 
         An optional `N`-length vector or scalar (for `N=1`) `Y` supplies
         per-experiment color values (e.g., accuracy or loss) so that the lines
@@ -6972,6 +6973,12 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
+        if np.ma.is_masked(X):
+            # Hidden placeholders may not be convertible to float.
+            values = np.full(X.shape, np.nan)
+            valid = ~np.ma.getmaskarray(X)
+            values[valid] = np.asarray(X)[valid]
+            X = values
         X = np.asarray(X, dtype=float)
         assert X.ndim == 2, "X must be a 2D matrix (N experiments x M dimensions)"
         N, M = X.shape
