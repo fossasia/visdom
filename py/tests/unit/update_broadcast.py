@@ -1184,13 +1184,21 @@ def test_appended_error_values_match_stored_points_and_patch(
             expected = previous[error_key][prop] + new_trace[error_key][prop]
             assert actual[error_key][prop] == (expected[-limit:] if limit else expected)
             assert len(actual[error_key][prop]) == len(actual["x"])
-            if not general_path:
+            path = f"/content/data/0/{error_key}/{prop}"
+            if not general_path and limit and len(batch) > limit:
+                assert {
+                    "op": "replace",
+                    "path": path,
+                    "value": expected[-limit:],
+                } in ops
+                assert not any(op["path"].startswith(path + "/") for op in ops)
+            elif not general_path:
                 for index, value in enumerate(
                     new_trace[error_key][prop], len(previous[error_key][prop])
                 ):
                     assert {
                         "op": "add",
-                        "path": f"/content/data/0/{error_key}/{prop}/{index}",
+                        "path": f"{path}/{index}",
                         "value": value,
                     } in ops
         assert actual[error_key]["color"] == "red"
@@ -1382,6 +1390,46 @@ def test_oversized_rolling_batch_then_empty_batch():
         assert pane["content"]["data"][0]["x"] == [4, 5]
         assert jsonpatch.apply_patch(before, ops) == pane
         assert bool(ops) == bool(batch)
+
+
+@pytest.mark.parametrize("batch_size", [2, 10000])
+def test_bulk_rolling_append_only_replaces_trimmed_arrays(batch_size):
+    class CountedBatch(list):
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            return super().__iter__()
+
+    pane = plot_pane(traces=2, n_points=2, marker=True)
+    pane["max_points"] = 2
+    first = pane["content"]["data"][0]
+    first["text"] = ["old", "old"]
+    first["marker"]["size"] = [1, 2]
+    before = copy.deepcopy(pane)
+    args = trace_append_args(n_points=batch_size, marker=True)
+    batch = args["data"][0]
+    batch["y"] = CountedBatch(batch["y"])
+    batch["text"] = ["new"] * batch_size
+    batch["marker"]["size"] = [4] * batch_size
+    args["data"].extend(trace_append_args(marker=True)["data"])
+
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+
+    # Extending the live array can read the batch once. Building all its
+    # add operations and then discarding them would take another pass.
+    assert batch["y"].passes <= 1
+    # The large batch replaces entire arrays. A small append to another
+    # trace in the same update must still add its point before trimming.
+    bulk = [op for op in ops if op["path"].startswith("/content/data/0/")]
+    assert len(bulk) == 5
+    assert all(op["op"] == "replace" for op in bulk)
+    assert first["x"] == batch["x"][-2:]
+    assert first["text"] == ["new", "new"]
+    assert first["marker"]["size"] == [4, 4]
+    assert {"op": "add", "path": "/content/data/1/x/2", "value": 100.0} in ops
+    assert pane["version"] == before["version"] + 1
+    assert jsonpatch.apply_patch(before, ops) == pane
 
 
 @pytest.mark.parametrize("axis", ["x", "y"])

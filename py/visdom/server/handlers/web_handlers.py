@@ -259,7 +259,7 @@ class UpdateHandler(BaseHandler):
         )
 
     @staticmethod
-    def update_point_props(trace, idx, new_trace, args, record_ops=None):
+    def update_point_props(trace, idx, new_trace, args, record_appends=None):
         """Carry labels and sizes over, called before the coordinates change."""
         append = args.get("append")
         mode = UpdateHandler.updated_mode(trace, new_trace, args)
@@ -303,15 +303,12 @@ class UpdateHandler(BaseHandler):
             # A plot saved before labels were carried over can be out of step.
             del current[plotted:]
             current += [default] * (plotted - len(current))
-            if record_ops is not None:
+            if record_appends is not None:
                 path = "/content/data/%d/%s" % (
                     idx,
                     prop if parent is None else parent + "/" + prop,
                 )
-                for at, value in enumerate(values, plotted):
-                    record_ops.append(
-                        {"op": "add", "path": "%s/%d" % (path, at), "value": value}
-                    )
+                record_appends.append((path, plotted, values))
             current += values
 
     @staticmethod
@@ -531,7 +528,7 @@ class UpdateHandler(BaseHandler):
         # already plotted. Everything else keeps the general path below.
         check_max_points(args.get("opts") or {})
         if UpdateHandler.appendable(p, args):
-            ops = []
+            appends = []
             p = UpdateHandler.update(
                 p,
                 args,
@@ -539,8 +536,21 @@ class UpdateHandler(BaseHandler):
                 max_old_content,
                 max_image_history,
                 max_plot_history,
-                record_ops=ops,
+                record_appends=appends,
             )
+            # Trimming a large batch can replace an entire array. In that
+            # case no earlier adds to that array survive, so don't build a
+            # JSON Patch operation for each discarded sample.
+            trims = []
+            trim_plot_points(p, trims)
+            replaced = {op["path"] for op in trims if op["op"] == "replace"}
+            ops = [
+                {"op": "add", "path": f"{path}/{at}", "value": value}
+                for path, start, values in appends
+                if path not in replaced
+                for at, value in enumerate(values, start)
+            ]
+            ops.extend(trims)
             # An append whose axis lists are empty, or hold nothing but missing
             # values, appends no points: ``update`` skips the trace and records
             # no op. Nothing about the pane changed, so there is no revision to
@@ -550,7 +560,6 @@ class UpdateHandler(BaseHandler):
             # path below says nothing at all for an update it applied nothing
             # of; this one has to agree, or ``vis.line(X=[], Y=[],
             # update="append")`` in a loop repaints on every empty batch.
-            trim_plot_points(p, ops)
             if not ops:
                 return p, []
             # ``update_window`` does not advance the version; ``update_packet``
@@ -675,13 +684,12 @@ class UpdateHandler(BaseHandler):
         max_image_history,
         max_plot_history,
         *,
-        record_ops=None,
+        record_appends=None,
     ):
         """Apply ``args`` to pane ``p`` in place.
 
-        ``record_ops``, when given a list, collects the JSON Patch operations
-        describing an append as it is performed -- see ``appendable``, which is
-        what decides whether the caller may ask for them.
+        For a pure append, ``record_appends`` collects (array path, first
+        index, values) so ``update_packet`` can build the patch after trimming.
         """
         if not args.get("data") and not args.get("delete") and args.get("name") is None:
             # opts/layout-only update (e.g. update_window_opts): works for
@@ -893,7 +901,7 @@ class UpdateHandler(BaseHandler):
             ):
                 continue
             UpdateHandler.update_point_props(
-                pdata[idx], idx, new_trace, args, record_ops
+                pdata[idx], idx, new_trace, args, record_appends
             )
             line_style = UpdateHandler.changed_line_style(pdata[idx], new_trace)
             if line_style:
@@ -911,16 +919,9 @@ class UpdateHandler(BaseHandler):
                     pdata[idx][axis] = new_trace[axis]
                     continue
                 series = pdata[idx][axis]
-                if record_ops is not None:
+                if record_appends is not None:
                     path = "/content/data/%d/%s" % (idx, axis)
-                    for at, value in enumerate(new_trace[axis], len(series)):
-                        record_ops.append(
-                            {
-                                "op": "add",
-                                "path": "%s/%d" % (path, at),
-                                "value": value,
-                            }
-                        )
+                    record_appends.append((path, len(series), new_trace[axis]))
                 # ``series = series + new_trace[axis]`` reallocated the whole
                 # series and copied every existing point on every append, an
                 # O(n^2) of its own on top of the diff #1805 measured. ``+=``
@@ -953,12 +954,9 @@ class UpdateHandler(BaseHandler):
                         additions = [None] * max(
                             0, previous_points - len(series)
                         ) + values[: len(new_trace["x"])]
-                        if record_ops is not None:
+                        if record_appends is not None:
                             path = f"/content/data/{idx}/{key}/{prop}"
-                            record_ops.extend(
-                                {"op": "add", "path": f"{path}/{at}", "value": value}
-                                for at, value in enumerate(additions, len(series))
-                            )
+                            record_appends.append((path, len(series), additions))
                         series.extend(additions)
 
             # handle marker properties
@@ -977,16 +975,9 @@ class UpdateHandler(BaseHandler):
                     pdata_marker[marker_prop] = new_marker
                     continue
                 series = pdata_marker[marker_prop]
-                if record_ops is not None:
+                if record_appends is not None:
                     path = "/content/data/%d/marker/%s" % (idx, marker_prop)
-                    for at, value in enumerate(new_marker, len(series)):
-                        record_ops.append(
-                            {
-                                "op": "add",
-                                "path": "%s/%d" % (path, at),
-                                "value": value,
-                            }
-                        )
+                    record_appends.append((path, len(series), new_marker))
                 series += new_marker
 
         return p

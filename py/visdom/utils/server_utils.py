@@ -1049,7 +1049,9 @@ def trim_plot_points(pane, ops=None):
             count = min(expired, len(values))
             del values[:count]
             if ops is not None and count:
-                if count > len(values):
+                # A batch that fills a whole window can replace the array
+                # directly, even when exactly as many points leave as remain.
+                if count > len(values) or count == limit:
                     ops.append({"op": "replace", "path": path, "value": values[:]})
                 else:
                     ops.extend(
