@@ -10,6 +10,7 @@
 const { spawnSync } = require('child_process');
 const { test, expect } = require('@playwright/test');
 const {
+  delaySaves,
   getPythonExecutable,
   runDemo,
   waitForPlotRender,
@@ -545,25 +546,7 @@ test('shapes drawn in quick succession are saved in order', async ({
   await request.post('/events', {
     data: { eid, win, opts: {}, layout: {}, data },
   });
-  // Hold up the first two saves on their way to the server.
-  const delays = [1000, 1500];
-  const holdSave = async (message) => {
-    if (!String(message).includes('update_plot_layout')) return;
-    await new Promise((resolve) => setTimeout(resolve, delays.shift() ?? 0));
-  };
-  await page.route('**/socket_wrap', async (route) => {
-    await holdSave(route.request().postData());
-    await route.continue();
-  });
-  await page.routeWebSocket('**/socket', (socket) => {
-    const server = socket.connectToServer();
-    let last = Promise.resolve();
-    socket.onMessage((message) => {
-      last = last
-        .then(() => holdSave(message))
-        .then(() => server.send(message));
-    });
-  });
+  await delaySaves(page, [1000, 1500]);
   await page.goto('/env/' + eid);
   const graph = page.locator(plotSelector);
   await waitForPlotRender(page);
@@ -585,6 +568,43 @@ test('shapes drawn in quick succession are saved in order', async ({
   await page.waitForTimeout(700);
   expect(await saved()).toBe(3);
   expect(await shown()).toBe(3);
+});
+
+test('an unanswered edit stays on its own history frame', async ({
+  page,
+  request,
+}) => {
+  const eid = 'draw-history-' + Date.now();
+  const win = 'loss';
+  const content = {
+    data: [{ type: 'scatter', x: [0, 1, 2], y: [0, 1, 2] }],
+    layout: { shapes: [] },
+  };
+  const data = [{ type: 'plot_history', content }];
+  await request.post('/events', { data: { eid, win, opts: {}, data } });
+  await request.post('/update', { data: { eid, win, opts: {}, data } });
+  await delaySaves(page, [1000, 1000]);
+  await page.goto('/env/' + eid);
+  const graph = page.locator(plotSelector);
+  await waitForPlotRender(page);
+  const slider = page.locator('.widget input[type="range"]');
+  await slider.fill('0');
+  const shown = () => graph.evaluate((el) => el.layout.shapes?.length);
+  const line = { type: 'line', x0: 0, x1: 1, y0: 1, y1: 1 };
+  for (const shapes of [[], [line]]) {
+    await graph.evaluate((el, s) => Plotly.relayout(el, { shapes: s }), shapes);
+  }
+  await expect.poll(shown).toBe(1);
+
+  await slider.fill('1');
+  await expect.poll(shown).toBe(0);
+  await page.waitForTimeout(2500);
+  expect(await shown()).toBe(0);
+  const pane = await request.post('/win_data', { data: { eid, win } });
+  const frames = (await pane.json()).content;
+  expect(frames.map(({ layout }) => layout.shapes.length)).toEqual([1, 0]);
+  await slider.fill('0');
+  await expect.poll(shown).toBe(1);
 });
 
 test('a live rolling trace keeps its newest samples', async ({

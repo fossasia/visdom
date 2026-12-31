@@ -246,7 +246,7 @@ var PlotPane = (props) => {
   const userCameras = useRef({});
   const userDragmode = useRef(undefined);
   const unansweredSaves = useRef([]);
-  const receivedLayout = useRef(null);
+  const seenLayouts = useRef(new WeakSet());
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -270,14 +270,24 @@ var PlotPane = (props) => {
     }
   }, [selected]);
 
+  const frame = isHistory ? actualSelected : undefined;
+
+  // Save an edit, and remember it until the server answers.
+  const saveLayout = (patch) => {
+    const saved = {};
+    for (const key in patch) saved[key] = JSON.stringify(patch[key]);
+    unansweredSaves.current.push({ frame, patch: saved });
+    sendPlotLayoutUpdate(props.envID, props.id, patch, frame);
+  };
+
   const annotations = useAnnotations({
     plotlyRef,
     trackOperation,
     content,
     envID: props.envID,
     paneID: props.id,
-    frame: isHistory ? actualSelected : undefined,
-    sendPlotLayoutUpdate,
+    frame,
+    saveLayout,
     readonly: !!sessionInfo?.readonly,
   });
 
@@ -439,19 +449,22 @@ var PlotPane = (props) => {
     // The server answers every save with the layout it stored. Put back the
     // edits made since the save that is answered here.
     const layout = content?.layout;
-    if (layout && layout !== receivedLayout.current) {
-      receivedLayout.current = layout;
-      const saves = unansweredSaves.current;
-      const answered = saves.findLastIndex((save) =>
-        Object.entries(save).every(
+    if (layout && !seenLayouts.current.has(layout)) {
+      seenLayouts.current.add(layout);
+      const isOfFrame = (save) => save.frame === frame;
+      const saves = unansweredSaves.current.filter(isOfFrame);
+      const answered = saves.findLastIndex(({ patch }) =>
+        Object.entries(patch).every(
           ([key, value]) => JSON.stringify(layout[key]) === value
         )
       );
-      unansweredSaves.current =
-        answered === -1 ? [] : saves.slice(answered + 1);
-      for (const save of unansweredSaves.current) {
-        for (const key in save) layout[key] = JSON.parse(save[key]);
+      const newer = answered === -1 ? [] : saves.slice(answered + 1);
+      for (const { patch } of newer) {
+        for (const key in patch) layout[key] = JSON.parse(patch[key]);
       }
+      unansweredSaves.current = unansweredSaves.current
+        .filter((save) => !isOfFrame(save))
+        .concat(newer);
     }
 
     if (previousContent && content) {
@@ -552,15 +565,7 @@ var PlotPane = (props) => {
         }
       }
 
-      const save = {};
-      for (const key in patch) save[key] = JSON.stringify(patch[key]);
-      unansweredSaves.current.push(save);
-      sendPlotLayoutUpdate(
-        props.envID,
-        props.id,
-        patch,
-        isHistory ? actualSelected : undefined
-      );
+      saveLayout(patch);
     };
 
     plotElement.on('plotly_relayout', handleRelayout);

@@ -8,6 +8,7 @@
  */
 
 const { test, expect } = require('@playwright/test');
+const { delaySaves } = require('../support/helpers');
 
 const plotSelector = '.layout .window .plotly-graph-div';
 
@@ -109,6 +110,24 @@ test('a note on log axes points at the clicked point', async ({
   await page.reload();
   await expect(graph.locator('.annotation-text')).toHaveText('done');
   await expectNoteOnPoint(graph, 0, 0, 2);
+});
+
+test('a note stays when the answer to an older save arrives', async ({
+  page,
+  request,
+}) => {
+  await delaySaves(page, [4000, 2000]);
+  const data = [trace({ x: [1, 2, 3], y: [1, 2, 3] })];
+  const graph = await openPlot(page, request, data, {});
+  const shown = () =>
+    graph.evaluate((el) => el.layout.annotations?.map(({ text }) => text));
+  await addNote(page, graph, 0, 0, 'first');
+  await addNote(page, graph, 0, 2, 'second');
+  // the first save is answered in between
+  for (let i = 0; i < 14; i++) {
+    expect(await shown()).toEqual(['first', 'second']);
+    await page.waitForTimeout(500);
+  }
 });
 
 test('notes far apart on a log axis do not stack', async ({
