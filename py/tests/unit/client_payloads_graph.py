@@ -213,6 +213,145 @@ def test_sankey_sends_links_as_parallel_index_arrays(capture_send):
     assert trace(sent)["link"] == {"source": [0, 1], "target": [1, 2], "value": [1, 2]}
 
 
+@pytest.mark.parametrize("masked_field", ["source", "target", "value"])
+def test_sankey_excludes_a_link_when_any_input_field_is_masked(
+    capture_send, masked_field
+):
+    inputs = {
+        "source": np.array([0, -99]),
+        "target": np.array([1, -98]),
+        "value": np.array([1.0, -999.0]),
+    }
+    inputs[masked_field] = np.ma.array(inputs[masked_field], mask=[False, True])
+    original_data = {
+        name: np.ma.getdata(values).copy() for name, values in inputs.items()
+    }
+    original_masks = {
+        name: np.ma.getmaskarray(values).copy() for name, values in inputs.items()
+    }
+
+    sent = capture_send(lambda v: v.sankey(**inputs))
+
+    assert trace(sent)["link"] == {"source": [0], "target": [1], "value": [1.0]}
+    for name, values in inputs.items():
+        np.testing.assert_array_equal(np.ma.getdata(values), original_data[name])
+        np.testing.assert_array_equal(np.ma.getmaskarray(values), original_masks[name])
+
+
+def test_sankey_combines_masks_and_preserves_valid_link_order(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array(
+                [2, 90, 92, 93, 3], mask=[False, True, False, False, False]
+            ),
+            target=np.ma.array(
+                [3, 91, 93, 94, 4], mask=[False, False, True, False, False]
+            ),
+            value=np.ma.array(
+                [2.5, 900.0, 901.0, 902.0, 4.5],
+                mask=[False, False, False, True, False],
+            ),
+        )
+    )
+
+    assert trace(sent)["link"] == {
+        "source": [2, 3],
+        "target": [3, 4],
+        "value": [2.5, 4.5],
+    }
+
+
+def test_sankey_all_masked_links_produce_empty_arrays(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, True]),
+            target=np.ma.array([1, 2], mask=[True, True]),
+            value=np.ma.array([1.0, 2.0], mask=[True, True]),
+        )
+    )
+
+    assert trace(sent)["link"] == {"source": [], "target": [], "value": []}
+
+
+def test_sankey_filters_per_link_colors_with_masked_links(capture_send):
+    linkcolor = ["red", "blue"]
+    opts = {"linkcolor": linkcolor}
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, False]),
+            target=[1, 2],
+            value=[1.0, 2.0],
+            opts=opts,
+        )
+    )
+
+    assert trace(sent)["link"] == {
+        "source": [1],
+        "target": [2],
+        "value": [2.0],
+        "color": ["blue"],
+    }
+    assert opts["linkcolor"] is linkcolor
+    assert linkcolor == ["red", "blue"]
+
+
+def test_sankey_preserves_scalar_link_color_when_masking_links(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, False]),
+            target=[1, 2],
+            value=[1.0, 2.0],
+            opts={"linkcolor": "blue"},
+        )
+    )
+
+    assert trace(sent)["link"]["color"] == "blue"
+
+
+@pytest.mark.parametrize("linkcolor", [np.array(["red", "blue"]), ("red", "blue")])
+def test_sankey_filters_array_and_tuple_link_colors_with_masked_links(
+    capture_send, linkcolor
+):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, False]),
+            target=[1, 2],
+            value=[1.0, 2.0],
+            opts={"linkcolor": linkcolor},
+        )
+    )
+
+    assert trace(sent)["link"]["color"] == ["blue"]
+
+
+def test_sankey_all_masked_non_numeric_inputs_produce_empty_links(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array(["hidden-source"], mask=[True]),
+            target=np.ma.array(["hidden-target"], mask=[True]),
+            value=np.ma.array(["hidden-value"], mask=[True]),
+            opts={"linkcolor": ["red"]},
+        )
+    )
+
+    assert trace(sent)["link"] == {
+        "source": [],
+        "target": [],
+        "value": [],
+        "color": [],
+    }
+
+
+def test_sankey_validates_options_when_all_links_are_masked(offline_client):
+    with pytest.raises(AssertionError, match="opts.pad must be a non-negative number"):
+        offline_client.sankey(
+            source=np.ma.array(["hidden"], mask=[True]),
+            target=np.ma.array(["hidden"], mask=[True]),
+            value=np.ma.array(["hidden"], mask=[True]),
+            opts={"pad": -1},
+        )
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
 def test_sankey_rejects_infinite_link_value(offline_client, dtype):
     values = np.array([1, np.inf], dtype=dtype)

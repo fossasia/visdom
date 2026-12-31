@@ -8,6 +8,7 @@
 import datetime
 import warnings
 
+from visdom.tracking.graphs import _send_accepted
 from visdom.utils.shared_utils import get_rand_id
 
 try:
@@ -162,6 +163,12 @@ class VisdomKerasLogger(Callback):
                 )
                 self._params = None
 
+    def _line(self, **kwargs):
+        """Return the window id, or None if the server did not take the plot."""
+        self.viz._last_response_status = None
+        win = self.viz.line(**kwargs)
+        return win if _send_accepted(self.viz, win) else None
+
     def on_epoch_end(self, epoch, logs=None):
         if not logs:
             return
@@ -194,7 +201,7 @@ class VisdomKerasLogger(Callback):
                 if win_name not in self._wins:
                     # No window, so nothing of an earlier run to clean up.
                     self._pending_removals.discard(pending)
-                    win = self.viz.line(
+                    win = self._line(
                         X=[epoch],
                         Y=[value],
                         env=self.env,
@@ -212,7 +219,7 @@ class VisdomKerasLogger(Callback):
                     # New run reusing an old window, or a val_ trace
                     # appearing on a window its train_ counterpart just
                     # created this epoch — seed the trace, don't append.
-                    reply = self.viz.line(
+                    reply = self._line(
                         X=[epoch],
                         Y=[value],
                         win=self._wins[win_name],
@@ -223,7 +230,7 @@ class VisdomKerasLogger(Callback):
                     if reply:
                         self._pending_removals.discard(pending)
                 else:
-                    self.viz.line(
+                    self._line(
                         X=[epoch],
                         Y=[value],
                         win=self._wins[win_name],
@@ -278,7 +285,7 @@ class VisdomKerasLogger(Callback):
         self._pending_removals.add(pending)
         win = self._wins.get(win_name)
         if win:
-            reply = self.viz.line(
+            reply = self._line(
                 X=None,
                 Y=None,
                 win=win,
@@ -294,7 +301,7 @@ class VisdomKerasLogger(Callback):
 
     def _plot_step(self, win_name, value, replace):
         if win_name not in self._step_wins:
-            win = self.viz.line(
+            win = self._line(
                 X=[self._step],
                 Y=[value],
                 env=self.env,
@@ -307,7 +314,7 @@ class VisdomKerasLogger(Callback):
             if win:
                 self._step_wins[win_name] = win
         elif replace:
-            self.viz.line(
+            self._line(
                 X=[self._step],
                 Y=[value],
                 win=self._step_wins[win_name],
@@ -315,7 +322,7 @@ class VisdomKerasLogger(Callback):
                 update="replace",
             )
         else:
-            self.viz.line(
+            self._line(
                 X=[self._step],
                 Y=[value],
                 win=self._step_wins[win_name],

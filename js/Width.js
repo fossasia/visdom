@@ -20,63 +20,73 @@
 
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
+const INITIAL_WIDTH = 1280;
+const INITIAL_COLS = 100;
+const RESIZE_DEBOUNCE_MS = 200;
+
 var Width = (ComposedComponent) => (props) => {
   const { onWidthChange } = props;
 
-  // state varibles
-  // --------------
-  const [width, setWidth] = useState(1280);
-  const [cols, setCols] = useState(100);
-  const [timerActive, setTimerActive] = useState(false);
+  // state variables
+  // ---------------
+  const [size, setSize] = useState({
+    width: INITIAL_WIDTH,
+    cols: INITIAL_COLS,
+  });
   const containerRef = useRef();
+  const resizeTimerRef = useRef(null);
 
   // private events
   // --------------
 
-  // when resizing, set timer to trigger onWindowResizeStop
-  // (retriggers setTimer setup)
-  const onWindowResize = () => {
-    setTimerActive(false);
-    setTimerActive(true);
-  };
-
   // when resizing finished, save dimensions & trigger onWidthChange
   const onWindowResizeStop = () => {
-    // reenable timer activation
-    setTimerActive(false);
+    resizeTimerRef.current = null;
 
-    // get new dimensions
+    // get new dimensions; ignore zero-width measurements (e.g. hidden tab or
+    // collapsed container) so cols cannot become 0 and later divide into NaN
     const node = containerRef.current;
-    if (node) {
-      setCols((node.offsetWidth / width) * cols);
-      setWidth(node.offsetWidth);
+    if (!node || node.offsetWidth <= 0) {
+      return;
     }
+    const nextWidth = node.offsetWidth;
+    setSize((prev) => {
+      if (prev.width === nextWidth && prev.cols > 0) {
+        return prev;
+      }
+      const nextCols =
+        prev.width > 0 && prev.cols > 0
+          ? (nextWidth / prev.width) * prev.cols
+          : (nextWidth / INITIAL_WIDTH) * INITIAL_COLS;
+      return { width: nextWidth, cols: nextCols };
+    });
+  };
+
+  // when resizing, debounce the call to onWindowResizeStop
+  const onWindowResize = () => {
+    if (resizeTimerRef.current !== null) {
+      clearTimeout(resizeTimerRef.current);
+    }
+    resizeTimerRef.current = setTimeout(onWindowResizeStop, RESIZE_DEBOUNCE_MS);
   };
 
   // effects
   // -------
 
-  // when setting timerActive activates timer
-  // note: this activates actual timer after rendering to ensure only one
-  //       timer is running at a time
+  // actual onWidthChange occurs only when the state variables change
   useEffect(() => {
-    if (!timerActive) return;
-    let resizeTimer = setTimeout(onWindowResizeStop, 200);
-    return function cleanup() {
-      clearTimeout(resizeTimer);
-    };
-  }, [timerActive]);
-
-  // actual onWidthChange occurs only, when the state variables changed
-  useEffect(() => {
-    onWidthChange(width, cols);
-  }, [width]);
+    onWidthChange(size.width, size.cols);
+  }, [size.width, size.cols]);
 
   // ensure that resizing callbacks are only called when mounted
   useEffect(() => {
     window.addEventListener('resize', onWindowResize);
     return function cleanup() {
       window.removeEventListener('resize', onWindowResize);
+      if (resizeTimerRef.current !== null) {
+        clearTimeout(resizeTimerRef.current);
+        resizeTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -111,7 +121,7 @@ var Width = (ComposedComponent) => (props) => {
   } = props;
 
   const gridConfig = {
-    cols: cols,
+    cols: size.cols,
     rowHeight: rowHeight !== undefined ? rowHeight : 150,
     margin: margin !== undefined ? margin : [10, 10],
     containerPadding: containerPadding !== undefined ? containerPadding : null,
@@ -136,7 +146,7 @@ var Width = (ComposedComponent) => (props) => {
     <div ref={containerRef} style={{ width: '100%' }}>
       <ComposedComponent
         {...restProps}
-        width={width}
+        width={size.width}
         gridConfig={gridConfig}
         dragConfig={dragConfig}
         resizeConfig={resizeConfig}
