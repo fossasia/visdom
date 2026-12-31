@@ -41,6 +41,7 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     escape_eid,
     hold_envs,
+    metadata_write_lock,
     push_deleted_off_loop,
     pop_deleted_off_loop,
     broadcast_undo_state,
@@ -302,15 +303,17 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # it was cloned from. The source is read off the loop first:
                 # copying a cold env carries its source's id rather than its
                 # data, and the retarget below would then reach for the file
-                # from here, on the loop.
-                source = await ensure_env_loaded(self, prev_eid)
-                if source is None:
-                    # the env being saved under a new id was deleted while it
-                    # was being read; there is nothing left to copy.
-                    return
-                self.state[msg["eid"]] = retarget_experiment(
-                    snapshot_env(source), msg["eid"]
-                )
+                # from here, on the loop. It waits for a pending metadata save,
+                # so a change that is rolled back is not cloned.
+                async with metadata_write_lock(self, prev_eid):
+                    source = await ensure_env_loaded(self, prev_eid)
+                    if source is None:
+                        # the env being saved under a new id was deleted while
+                        # it was being read; there is nothing left to copy.
+                        return
+                    self.state[msg["eid"]] = retarget_experiment(
+                        snapshot_env(source), msg["eid"]
+                    )
                 self.state[msg["eid"]]["reload"] = msg["data"]
                 self.eid = msg["eid"]
                 await save_env_off_loop(self, self.eid)
