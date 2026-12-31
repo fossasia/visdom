@@ -335,9 +335,17 @@ class Scene extends React.Component {
   }
 
   componentDidUpdate(prevProps) {
+    const selected = this.props.content.selected;
+    const hovered = this.state.hovered;
+    const matchesHovered =
+      !selected ||
+      selected.entityId == null ||
+      !hovered ||
+      selected.entityId === hovered.name;
     if (
-      this.props.content.selected !== prevProps.content.selected &&
-      this.state.detailsLoading !== false
+      selected !== prevProps.content.selected &&
+      this.state.detailsLoading !== false &&
+      matchesHovered
     ) {
       this.setState({ detailsLoading: false });
     }
@@ -852,6 +860,7 @@ class Scene extends React.Component {
               padding: 5,
               width: 150,
               color: 'white',
+              pointerEvents: 'none',
             }}
           >
             <strong>{this.state.hovered.name}</strong>
@@ -860,7 +869,15 @@ class Scene extends React.Component {
             <br />
             {this.props.content.selected && (
               <div
-                style={{ opacity: this.state.detailsLoading ? 0.2 : 1 }}
+                style={{
+                  opacity:
+                    this.state.detailsLoading ||
+                    (this.props.content.selected.entityId != null &&
+                      this.props.content.selected.entityId !==
+                        this.state.hovered.name)
+                      ? 0.2
+                      : 1,
+                }}
                 dangerouslySetInnerHTML={{
                   __html: this.props.content.selected.html,
                 }}

@@ -42,6 +42,7 @@
   "overrides": {
     "tinypool": "2.1.2",
     "websocket-driver": "0.8.3",
-    "parse5": "8.1.1"
+    "parse5": "8.1.1",
+    "serialize-javascript": "7.1.7"
   }
 }

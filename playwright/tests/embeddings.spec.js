@@ -415,6 +415,33 @@ test('embedding pane updates hover preview, loading opacity, tooltip visibility,
     await expect.poll(() => selectedEvents.length).toBe(2);
     expect(selectedEvents[1].entityId).toBe('Entity 1');
 
+    // A late reply for Entity 0 must stay dimmed at 0.2 under Entity 1.
+    const late0 = await request.post('/update', {
+      data: {
+        win: 'embedding-preview',
+        eid: env,
+        data: {
+          update_type: 'EntitySelected',
+          selected: {
+            html: '<span id="preview-0-late">Late Zero</span>',
+            entityId: 'Entity 0',
+          },
+        },
+      },
+    });
+    expect(late0.ok()).toBe(true);
+    await expect(page.locator('#preview-0-late')).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const el = document.querySelector('#preview-0-late');
+          return el && el.parentElement
+            ? getComputedStyle(el.parentElement).opacity
+            : null;
+        })
+      )
+      .toBe('0.2');
+
     const upd1 = await request.post('/update', {
       data: {
         win: 'embedding-preview',
@@ -482,6 +509,282 @@ test('embedding pane updates hover preview, loading opacity, tooltip visibility,
     await expect(canvas).toHaveCount(1);
     await page.mouse.move(pt0[0], pt0[1]);
     await expect(page.getByText('Replaced 0', { exact: true })).toBeVisible();
+  } finally {
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('tooltip does not cancel hover on a top-right corner point', async ({
+  page,
+  request,
+}) => {
+  await page.route('**/circle-sprite.png', (route) =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+        'base64'
+      ),
+    })
+  );
+
+  const selectedEvents = [];
+  const recordEvent = (payload) => {
+    const data = payload && payload.data;
+    if (data && data.event_type === 'EntitySelected') {
+      selectedEvents.push(data);
+    }
+  };
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (frame) => {
+      try {
+        recordEvent(JSON.parse(frame.payload));
+      } catch (_err) {
+        // ignore non-JSON frames
+      }
+    });
+  });
+  page.on('request', (req) => {
+    if (req.method() !== 'POST' || !req.url().includes('/socket_wrap')) {
+      return;
+    }
+    try {
+      const body = JSON.parse(req.postData() || '{}');
+      if (body.message_type === 'send' && body.message) {
+        const msg =
+          typeof body.message === 'string'
+            ? JSON.parse(body.message)
+            : body.message;
+        recordEvent(msg);
+      }
+    } catch (_err) {
+      // ignore non-JSON polling bodies
+    }
+  });
+
+  const env = `embedding-corner-${Date.now()}`;
+  const posted = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'corner-win',
+      opts: { title: 'Corner hover' },
+      data: [
+        {
+          type: 'embeddings',
+          content: {
+            data: [
+              {
+                position: [0, 0],
+                group: 0,
+                name: 'Seed',
+                label: 0,
+                idx: 0,
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  expect(posted.ok()).toBe(true);
+
+  try {
+    await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
+    const canvas = page.locator('.content canvas');
+    await expect(canvas).toBeVisible();
+    await page.getByText('Corner hover', { exact: true }).click();
+
+    const box = await canvas.boundingBox();
+    const scale = box.height / (2 * Math.tan((20 * Math.PI) / 180) * 7000);
+    // Place the point 50px from the right edge and 25px from the top edge
+    // so it sits directly underneath the 150px-wide top-right tooltip box.
+    const localX = box.width - 50;
+    const localY = 25;
+    const worldX = (localX - box.width / 2) / (scale * 2000);
+    const worldY = (box.height / 2 - localY) / (scale * 2000);
+
+    const prevCanvas = await canvas.elementHandle();
+    const placed = await request.post('/events', {
+      data: {
+        eid: env,
+        win: 'corner-win',
+        opts: { title: 'Corner hover' },
+        data: [
+          {
+            type: 'embeddings',
+            content: {
+              data: [
+                {
+                  position: [worldX, worldY],
+                  group: 0,
+                  name: 'Corner 0',
+                  label: 0,
+                  idx: 0,
+                },
+                {
+                  position: [-0.5, -0.5],
+                  group: 1,
+                  name: 'Other 1',
+                  label: 1,
+                  idx: 1,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    expect(placed.ok()).toBe(true);
+    await expect
+      .poll(() => prevCanvas.evaluate((el) => el.isConnected))
+      .toBe(false);
+    await prevCanvas.dispose();
+
+    const updatedBox = await canvas.boundingBox();
+    await page.mouse.move(updatedBox.x + localX, updatedBox.y + localY);
+    await expect(page.getByText('Corner 0', { exact: true })).toBeVisible();
+    // Tooltip mounting under the pointer must not cancel EntitySelected.
+    await expect.poll(() => selectedEvents.length).toBe(1);
+    expect(selectedEvents[0].entityId).toBe('Corner 0');
+
+    const upd = await request.post('/update', {
+      data: {
+        win: 'corner-win',
+        eid: env,
+        data: {
+          update_type: 'EntitySelected',
+          selected: {
+            html: '<span id="corner-preview">Corner Preview</span>',
+            entityId: 'Corner 0',
+          },
+        },
+      },
+    });
+    expect(upd.ok()).toBe(true);
+    await expect(page.locator('#corner-preview')).toBeVisible();
+  } finally {
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('nested same-count window_update rebuilds embeddings scene', async ({
+  page,
+  request,
+}, testInfo) => {
+  await page.route('**/circle-sprite.png', (route) =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+        'base64'
+      ),
+    })
+  );
+
+  const isPolling = testInfo.project.metadata.transport === 'polling';
+  let activeWs = null;
+  const queuedMessages = [];
+  if (isPolling) {
+    await page.route('**/socket_wrap', async (route) => {
+      const req = route.request();
+      let body = {};
+      try {
+        body = JSON.parse(req.postData() || '{}');
+      } catch (_err) {
+        body = {};
+      }
+      if (body.message_type === 'query' && queuedMessages.length > 0) {
+        const response = await route.fetch();
+        const json = await response.json();
+        json.messages = [
+          ...(json.messages || []),
+          ...queuedMessages.splice(0),
+        ];
+        await route.fulfill({ response, json });
+        return;
+      }
+      await route.continue();
+    });
+  } else {
+    await page.routeWebSocket(/\/socket$/, (ws) => {
+      const server = ws.connectToServer();
+      activeWs = ws;
+      ws.onMessage((msg) => server.send(msg));
+      server.onMessage((msg) => ws.send(msg));
+    });
+  }
+
+  const env = `embedding-nested-${Date.now()}`;
+  const posted = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'nested-win',
+      opts: { title: 'Nested update' },
+      data: [
+        {
+          type: 'embeddings',
+          content: {
+            data: [-0.5, 0.5].map((x, idx) => ({
+              position: [x, 0],
+              group: idx,
+              name: `Entity ${idx}`,
+              label: idx,
+              idx,
+            })),
+          },
+        },
+      ],
+    },
+  });
+  expect(posted.ok()).toBe(true);
+
+  try {
+    await page.goto(`/env/${env}`, { waitUntil: 'domcontentloaded' });
+    const canvas = page.locator('.content canvas');
+    await expect(canvas).toBeVisible();
+    await page.getByText('Nested update', { exact: true }).click();
+
+    const box = await canvas.boundingBox();
+    const scale = box.height / (2 * Math.tan((20 * Math.PI) / 180) * 7000);
+    const oldPt0 = [
+      box.x + box.width / 2 - 1000 * scale,
+      box.y + box.height / 2,
+    ];
+    const center = [box.x + box.width / 2, box.y + box.height / 2];
+
+    await page.mouse.move(oldPt0[0], oldPt0[1]);
+    await expect(page.getByText('Entity 0', { exact: true })).toBeVisible();
+
+    const prevCanvas = await canvas.elementHandle();
+    const patchMsg = JSON.stringify({
+      command: 'window_update',
+      win: 'nested-win',
+      eid: env,
+      version: 2,
+      content: [
+        { op: 'replace', path: '/content/data/0/position/0', value: 0 },
+        { op: 'replace', path: '/content/data/0/name', value: 'Nested 0' },
+        { op: 'replace', path: '/contentID', value: 'nested-cid-2' },
+        { op: 'replace', path: '/version', value: 2 },
+      ],
+    });
+    if (isPolling) {
+      queuedMessages.push(patchMsg);
+    } else {
+      await expect.poll(() => activeWs).not.toBeNull();
+      activeWs.send(patchMsg);
+    }
+
+    await expect
+      .poll(() => prevCanvas.evaluate((el) => el.isConnected))
+      .toBe(false);
+    await prevCanvas.dispose();
+
+    // Old coordinate no longer contains Entity 0; center now shows Nested 0.
+    await page.mouse.move(oldPt0[0], oldPt0[1]);
+    await expect(page.getByText('Entity 0', { exact: true })).toBeHidden();
+    await page.mouse.move(center[0], center[1]);
+    await expect(page.getByText('Nested 0', { exact: true })).toBeVisible();
   } finally {
     await request.post('/delete_env', { data: { eid: env } });
   }
