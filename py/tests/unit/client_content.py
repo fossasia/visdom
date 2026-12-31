@@ -1185,6 +1185,39 @@ def test_tight_layout_keeps_explicit_plotly_axis_settings(capture_send, override
     assert sent["payload"]["layout"]["yaxis"] == {"automargin": False}
 
 
+def test_update_window_opts_accepts_none_opts(capture_send):
+    sent = capture_send(lambda v: v.update_window_opts("w1", None))
+    assert sent["endpoint"] == "update"
+    assert sent["payload"]["opts"] == {}
+    assert sent["payload"]["layout"] == {}
+
+
+def test_update_window_opts_casts_numeric_title_to_string(capture_send, caplog):
+    caller_opts = {"title": 42}
+    with caplog.at_level("WARNING"):
+        sent = capture_send(lambda v: v.update_window_opts("w1", caller_opts))
+    assert caller_opts == {"title": 42}
+    assert sent["payload"]["opts"]["title"] == "42"
+    assert sent["payload"]["layout"]["title"] == {"text": "42"}
+    assert "Numerical title 42" in caplog.text
+
+
+@requires_assertions
+@pytest.mark.parametrize(
+    "opts, message",
+    [
+        ({"title": ["bad"]}, "title should be a string"),
+        ({"title": True}, "title should be a string"),
+        ({"opacity": 2}, "opacity should be a number between 0 and 1"),
+        ({"colormap": 123}, "colormap should be string"),
+        ("not-a-dict", "opts should be a dict"),
+    ],
+)
+def test_update_window_opts_rejects_invalid_opts(offline_client, opts, message):
+    with pytest.raises(AssertionError, match=message):
+        offline_client.update_window_opts("w1", opts)
+
+
 # ------------------------------------------------------------ embeddings ----
 
 FEATURES = np.array([[0.0, 1.0], [1.0, 0.0], [0.5, 0.5]])

@@ -78,6 +78,9 @@ const isComparePage = () => {
   return compare !== -1 && (env === -1 || compare < env);
 };
 
+const paneTitle = (pane) =>
+  pane && pane.title != null ? String(pane.title) : '';
+
 var use_envs = null;
 if (ACTIVE_ENV !== '') {
   if (isComparePage()) {
@@ -862,8 +865,8 @@ const App = () => {
       // Sort out things that were filtered away
       sorted = sorted.sort(function (a, b) {
         let diff =
-          (newPanes[a.i].title.match(filter) != null) -
-          (newPanes[b.i].title.match(filter) != null);
+          (paneTitle(newPanes[a.i]).match(filter) != null) -
+          (paneTitle(newPanes[b.i]).match(filter) != null);
         if (diff != 0) {
           return -diff;
         } else if (layoutID !== DEFAULT_LAYOUT) {
@@ -1097,7 +1100,7 @@ const App = () => {
           throw new Error('unrecognized pane type: ' + pane);
         }
         let panelayout = layoutById.get(id);
-        let isVisible = pane.title.match(filter);
+        let isVisible = paneTitle(pane).match(filter);
 
         var _height = Math.round(h2p(panelayout.h));
         var _width = Math.round(w2p(panelayout.w));

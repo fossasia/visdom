@@ -4505,7 +4505,13 @@ class Visdom(object):
         that layout object. Upgrade the Python client and server together to obtain
         this behavior; older peers may retain the previous layout resets.
         """
-        opts = {key: value for key, value in opts.items() if value is not None}
+        if opts is None:
+            opts = {}
+        else:
+            assert isinstance(opts, Mapping), "opts should be a dict"
+            opts = {key: value for key, value in opts.items() if value is not None}
+        _title2str(opts)
+        _assert_opts(opts)
         layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
         # axes the opts name are sent; the server merges them into a 3D
