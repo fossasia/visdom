@@ -432,7 +432,9 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await expect(selectionButton).toBeVisible();
 
     // Tab and Shift+Tab move focus away from both buttons while keeping the pane focused.
-    const title = pane.getByText('Embedding keyboard controls', { exact: true });
+    const title = pane.getByText('Embedding keyboard controls', {
+      exact: true,
+    });
     await title.click();
     await expect(page.locator('.window.focus')).toHaveCount(1);
     await page.evaluate(
@@ -470,7 +472,11 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
         return event.defaultPrevented;
       }, init);
 
-    for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+    for (const mod of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+    ]) {
       expect(await dispatchKey(selectionButton, { key: ' ', ...mod })).toBe(
         false
       );
@@ -522,6 +528,118 @@ test('embedding back and selection mode buttons do not trap keyboard focus', asy
     await page.keyboard.press('Space');
     await expect.poll(() => popCount).toBe(2);
     await expect(backButton).toBeHidden();
+  } finally {
+    if (envCreated) {
+      await request.post('/delete_env', { data: { eid: env } });
+    }
+  }
+});
+
+test('moving focus with Tab to another pane transfers focused state and keyboard events', async ({
+  page,
+  request,
+}) => {
+  const env = `embeddings-tab-transfer-${Date.now()}`;
+  const keyTargets = [];
+  let envCreated = false;
+
+  const recordOutgoing = (raw) => {
+    try {
+      const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      const inner =
+        msg && msg.message_type === 'send' && typeof msg.message === 'string'
+          ? JSON.parse(msg.message)
+          : msg;
+      if (
+        inner &&
+        inner.cmd === 'forward_to_vis' &&
+        inner.data &&
+        (inner.data.event_type === 'KeyPress' ||
+          inner.data.event_type === 'KeyDown') &&
+        inner.data.key === 'k'
+      ) {
+        keyTargets.push(inner.data.target);
+      }
+    } catch (_err) {
+      // ignore unrelated frames
+    }
+  };
+
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (frame) => recordOutgoing(frame.payload));
+  });
+  page.on('request', (req) => {
+    if (req.url().includes('/socket_wrap') && req.method() === 'POST') {
+      const data = req.postData();
+      if (data) recordOutgoing(data);
+    }
+  });
+
+  const makeEmbeddingPayload = (win, title) => ({
+    eid: env,
+    win,
+    opts: { title },
+    data: [
+      {
+        type: 'embeddings',
+        content: {
+          data: [
+            {
+              position: [0, 0],
+              group: 0,
+              name: 'Entity 0',
+              label: 0,
+              idx: 0,
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  try {
+    const firstRes = await request.post('/events', {
+      data: makeEmbeddingPayload('embedding-first', 'First Pane'),
+    });
+    envCreated = firstRes.ok();
+    expect(firstRes.ok()).toBe(true);
+
+    const secondRes = await request.post('/events', {
+      data: makeEmbeddingPayload('embedding-second', 'Second Pane'),
+    });
+    expect(secondRes.ok()).toBe(true);
+
+    await page.goto(`/env/${env}`, { waitUntil: 'networkidle' });
+    const firstPane = page.locator('.window', { hasText: 'First Pane' });
+    const secondPane = page.locator('.window', { hasText: 'Second Pane' });
+    await expect(firstPane).toBeVisible();
+    await expect(secondPane).toBeVisible();
+
+    await page.getByText('First Pane', { exact: true }).click();
+    await expect(firstPane).toHaveClass(/\bfocus\b/);
+    await expect(secondPane).not.toHaveClass(/\bfocus\b/);
+
+    // Press Tab until focus enters a control inside the second pane.
+    let reachedSecondPane = false;
+    for (let i = 0; i < 15; i += 1) {
+      await page.keyboard.press('Tab');
+      const insideSecond = await secondPane.evaluate((el) =>
+        el.contains(document.activeElement)
+      );
+      if (insideSecond) {
+        reachedSecondPane = true;
+        break;
+      }
+    }
+    expect(reachedSecondPane).toBe(true);
+
+    await expect(firstPane).not.toHaveClass(/\bfocus\b/);
+    await expect(secondPane).toHaveClass(/\bfocus\b/);
+    await expect(page.locator('.window.focus')).toHaveCount(1);
+
+    await page.keyboard.press('k');
+    await expect.poll(() => keyTargets.length).toBeGreaterThan(0);
+    expect(keyTargets.every((t) => t === 'embedding-second')).toBe(true);
   } finally {
     if (envCreated) {
       await request.post('/delete_env', { data: { eid: env } });

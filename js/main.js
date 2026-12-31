@@ -715,7 +715,9 @@ const App = () => {
   };
 
   const blurPane = (e) => {
-    if (e && e.currentTarget.contains(e.relatedTarget)) {
+    const relatedTarget = e && e.relatedTarget;
+    const focusedPane = e && e.currentTarget.querySelector('.window.focus');
+    if (focusedPane && focusedPane.contains(relatedTarget)) {
       return;
     }
     if (latestRef.current.focusedPaneID != null) setFocusedPaneID(null);
