@@ -890,7 +890,11 @@ def _assert_opts(opts):
 
     if opts.get("fps"):
         assert isnum(opts.get("fps")), "fps should be a number"
-        assert opts.get("fps") > 0, "fps must be greater than 0"
+        # A valid explicit duration overrides fps (see gif()), so only
+        # validate fps when it is the effective frame timing.
+        if opts.get("duration") is None:
+            assert math.isfinite(float(opts.get("fps"))), "fps should be finite"
+            assert opts.get("fps") > 0, "fps must be greater than 0"
 
     if "title" in opts and opts.get("title") is not None:
         assert isstr(opts.get("title")), "title should be a string"

@@ -1990,10 +1990,9 @@ def test_gif_rejects_non_finite_timing(offline_client, opts, message):
 
 def test_gif_valid_duration_overrides_non_finite_fps(capture_send):
     frames = np.zeros((2, 2, 2, 1), dtype=np.uint8)
+    frames[1] = 255  # distinct frames, or PIL merges them and doubles duration
     sent = capture_send(
-        lambda v: v.gif(
-            tensor=frames, opts={"fps": float("inf"), "duration": 100}
-        )
+        lambda v: v.gif(tensor=frames, opts={"fps": float("inf"), "duration": 100})
     )
     with _decode_gif_payload(sent) as im:
         assert im.info["duration"] == 100
