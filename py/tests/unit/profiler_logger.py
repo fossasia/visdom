@@ -1,4 +1,11 @@
-﻿"""Unit tests for VisdomProfilerLogger."""
+﻿#!/usr/bin/env python3
+# Copyright 2017-present, The Visdom Authors
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Unit tests for VisdomProfilerLogger."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -112,7 +119,11 @@ class TestEventExtraction:
         result = VisdomProfilerLogger._extract_events(
             profiler(slow_cpu, fast, slow_device)
         )
-        assert [item["name"] for item in result] == ["slow_device", "slow_cpu", "fast"]
+        assert [item["name"] for item in result] == [
+            "slow_device",
+            "slow_cpu",
+            "fast",
+        ]
 
     def test_rejects_invalid_profiler(self):
         with pytest.raises(TypeError, match="key_averages"):
@@ -195,31 +206,31 @@ class TestLog:
         assert result[0]["name"] == "aten::relu"
         assert result[0]["count"] == 3
 
-        def test_cpu_and_device_charts_are_ranked_independently(self):
-            viz = mock_viz()
-            logger = VisdomProfilerLogger(viz, top_k=1)
+    def test_cpu_and_device_charts_are_ranked_independently(self):
+        viz = mock_viz()
+        logger = VisdomProfilerLogger(viz, top_k=1)
 
-            cpu_heavy = event(
-                key="cpu_heavy",
-                cpu_time_total=9000,
-                device_time_total=10,
-            )
-            device_heavy = event(
-                key="device_heavy",
-                cpu_time_total=100,
-                device_time_total=8000,
-            )
+        cpu_heavy = event(
+            key="cpu_heavy",
+            cpu_time_total=9000,
+            device_time_total=10,
+        )
+        device_heavy = event(
+            key="device_heavy",
+            cpu_time_total=100,
+            device_time_total=8000,
+        )
 
-            result = logger.log(profiler(cpu_heavy, device_heavy))
+        result = logger.log(profiler(cpu_heavy, device_heavy))
 
-            # The summary uses combined CPU/device execution-time ranking.
-            assert result[0]["name"] == "cpu_heavy"
+        # The summary uses combined CPU/device execution-time ranking.
+        assert result[0]["name"] == "cpu_heavy"
 
-            # Each chart independently selects its top operator.
-            assert viz.bar.call_count == 2
+        # Each chart independently selects its top operator.
+        assert viz.bar.call_count == 2
 
-            cpu_chart = viz.bar.call_args_list[0]
-            device_chart = viz.bar.call_args_list[1]
+        cpu_chart = viz.bar.call_args_list[0]
+        device_chart = viz.bar.call_args_list[1]
 
-            assert cpu_chart.kwargs["opts"]["rownames"] == ["cpu_heavy"]
-            assert device_chart.kwargs["opts"]["rownames"] == ["device_heavy"]
+        assert cpu_chart.kwargs["opts"]["rownames"] == ["cpu_heavy"]
+        assert device_chart.kwargs["opts"]["rownames"] == ["device_heavy"]
