@@ -416,21 +416,19 @@ def lookup_field(record: dict, key: str, default: Any = None) -> Any:
 
     A name in the record can have dots itself, as ``param.optimizer`` does, so
     if walking ``key`` part by part finds nothing, the names it starts with are
-    tried, longest first. A namespaced key such as ``param.optimizer.lr`` tries
-    the namespaced names first, so a param that is itself called ``param``
-    cannot answer for it.
+    tried, longest first. A namespaced key such as ``param.optimizer.lr`` is
+    only read from the namespaced names, so a param that is itself called
+    ``param`` cannot answer for it.
     """
     if not isinstance(record, dict):
         return default
     if key in record:
         return record[key]
     names = [n for n in record if isinstance(n, str) and key.startswith(n + ".")]
-    value = _MISSING
     if key.startswith(_NAMESPACES):
-        value = _walk_prefixed(
-            record, key, [n for n in names if n.startswith(_NAMESPACES)]
-        )
-    if value is _MISSING:
+        names = [n for n in names if n.startswith(_NAMESPACES)]
+        value = _MISSING
+    else:
         value = _walk(record, key)
     if value is _MISSING:
         value = _walk_prefixed(record, key, names)

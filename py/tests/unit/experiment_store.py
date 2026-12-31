@@ -1100,12 +1100,17 @@ def test_a_dict_param_with_a_dotted_name_is_reached_namespaced(experiments):
 
 def test_a_param_named_param_does_not_answer_for_the_namespace(experiments):
     """``param.optimizer.lr`` reads the ``optimizer`` param, not ``param``'s."""
-    for env_id, lr, decoy in (("run_a", 0.01, 0.9), ("run_b", 0.5, 0.1)):
+    runs = (("run_a", {"lr": 0.01}, 0.9), ("run_b", {"lr": 0.5}, 0.1))
+    runs += (("run_c", "off", 0.9),)
+    for env_id, optimizer, decoy in runs:
         experiments.log_experiment(
             env_id,
-            params={"optimizer": {"lr": lr}, "param": {"optimizer": {"lr": decoy}}},
+            params={"optimizer": optimizer, "param": {"optimizer": {"lr": decoy}}},
         )
     field = "param.optimizer.lr"
     assert [exp.env_id for exp in experiments.search(field + " > 0.2")] == ["run_b"]
+    assert experiments.search(field + " = 0.9") == []
     found = experiments.search(sort_by=field, descending=True)
-    assert [exp.env_id for exp in found] == ["run_b", "run_a"]
+    assert [exp.env_id for exp in found] == ["run_b", "run_a", "run_c"]
+    found = experiments.search("param.param.optimizer.lr > 0.5")
+    assert sorted(exp.env_id for exp in found) == ["run_a", "run_c"]
