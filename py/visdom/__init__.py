@@ -6567,9 +6567,11 @@ class Visdom(object):
             if opts.get(key) is not None:
                 opts[key] = _json_strings(opts[key])
 
-        source = np.asarray(source)
-        target = np.asarray(target)
-        value = np.array(value, copy=True)
+        # Keep masks until all three inputs can be filtered together. A link
+        # is valid only when its source, target, and weight are all unmasked.
+        source = np.ma.asarray(source)
+        target = np.ma.asarray(target)
+        value = np.ma.asarray(value).copy()
         for name, arr in (("source", source), ("target", target), ("value", value)):
             assert arr.ndim <= 1, "sankey {} must be 1-D, got shape {}".format(
                 name, arr.shape
@@ -6580,6 +6582,16 @@ class Visdom(object):
         assert (
             len(source) == len(target) == len(value)
         ), "source, target and value must have the same length"
+
+        valid = ~(
+            np.ma.getmaskarray(source)
+            | np.ma.getmaskarray(target)
+            | np.ma.getmaskarray(value)
+        )
+        source = np.asarray(source)[valid]
+        target = np.asarray(target)[valid]
+        value = np.asarray(value)[valid]
+
         assert (source >= 0).all(), "sankey source indices must be non-negative"
         assert (target >= 0).all(), "sankey target indices must be non-negative"
         assert (
