@@ -965,6 +965,70 @@ class TestAsyncVisdomErrors(tornado.testing.AsyncTestCase):
             assert await client.text("hi", win="w") == '{"detail": "read-only key"}'
 
     @gen_test
+    async def test_a_refusal_is_delivered_once_and_other_errors_raise(self):
+        """To the client's own handler or a custom callback, never to both."""
+        for custom in (False, True):
+            transport = self._answering_transport()
+            delivered = []
+            if custom:
+                transport.on_refusal = lambda code, body: delivered.append(code)
+            client, _ = await make_client(transport, raise_exceptions=True)
+            delivered.clear()
+            with patch("visdom.logger.warning") as warn:
+                for status in REFUSED_STATUSES:
+                    transport.answer = (status, b"refused")
+                    assert await client.text("hi", win="w") == "refused"
+                    assert client.client._last_post_status == status
+                transport.answer = (409, b"<html>")
+                with pytest.raises(ServerError):
+                    await client.text("hi", win="w")
+            assert delivered == ([*REFUSED_STATUSES, 409] if custom else [])
+            assert warn.call_count == (0 if custom else len(REFUSED_STATUSES))
+
+    @gen_test
+    async def test_a_raised_status_is_recorded_for_the_calling_thread(self):
+        transport = self._answering_transport()
+        client, _ = await make_client(transport, raise_exceptions=True)
+        transport.answer = (409, b"<html>")
+        seen = []
+
+        def log(viz):
+            with pytest.raises(ServerError):
+                viz.text("hi", win="w")
+            seen.append((viz._last_response_status, viz._last_post_status))
+
+        await self.io_loop.run_in_executor(None, log, client.client)
+        assert seen == [(409, 409)]
+
+    @gen_test
+    async def test_clients_sharing_a_transport_keep_their_own_setting(self):
+        """The other client posts while this one still awaits its answer."""
+        transport = self._answering_transport()
+        raising, _ = await make_client(transport, raise_exceptions=True)
+        quiet, _ = await make_client(transport, raise_exceptions=False)
+        transport.answer = (409, b"<html>")
+        both, answer = asyncio.Event(), transport._fetch
+        waiting = []
+
+        async def _fetch(request):
+            waiting.append(request)
+            if len(waiting) == 2:
+                both.set()
+            await both.wait()
+            return await answer(request)
+
+        transport._fetch = _fetch
+        for first, second in ((raising, quiet), (quiet, raising)):
+            waiting.clear()
+            both.clear()
+            calls = {first: asyncio.ensure_future(first.text("hi", win="w"))}
+            await wait_until(lambda: waiting, "the first request never started")
+            calls[second] = asyncio.ensure_future(second.text("hi", win="w"))
+            assert await calls[quiet] == "<html>"
+            with pytest.raises(ServerError):
+                await calls[raising]
+
+    @gen_test
     async def test_check_connection_is_false_rather_than_raising(self):
         transport = self._answering_transport()
         client, _ = await make_client(
