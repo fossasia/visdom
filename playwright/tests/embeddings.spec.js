@@ -615,7 +615,13 @@ test('moving focus with Tab to another pane transfers focused state and keyboard
     await expect(firstPane).toBeVisible();
     await expect(secondPane).toBeVisible();
 
-    await page.getByText('First Pane', { exact: true }).click();
+    const firstControl = firstPane.locator('button').first();
+    await firstControl.focus();
+    await expect
+      .poll(() =>
+        firstPane.evaluate((el) => el.contains(document.activeElement))
+      )
+      .toBe(true);
     await expect(firstPane).toHaveClass(/\bfocus\b/);
     await expect(secondPane).not.toHaveClass(/\bfocus\b/);
 
