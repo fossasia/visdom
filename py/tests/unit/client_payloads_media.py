@@ -549,6 +549,13 @@ def test_images_refuses_a_bad_padding(offline_client, padding):
         offline_client.images(np.zeros((3, 3, 4, 4)), padding=padding)
 
 
+@pytest.mark.parametrize("shape", [(4, 4), (3, 4, 4)], ids=repr)
+@pytest.mark.parametrize("padding", [-1, None, True], ids=repr)
+def test_images_refuses_a_bad_padding_for_single_image(offline_client, shape, padding):
+    with pytest.raises(ValueError, match="padding should be a non-negative integer"):
+        offline_client.images(np.zeros(shape), padding=padding)
+
+
 @pytest.mark.parametrize(
     "padding",
     [

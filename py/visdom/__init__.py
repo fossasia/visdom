@@ -4066,6 +4066,18 @@ class Visdom(object):
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
         """
 
+        # Any non-negative integer index value, such as np.array(2) or torch.tensor(2).
+        try:
+            pad = (
+                -1 if isinstance(padding, (bool, np.bool_)) else operator.index(padding)
+            )
+        except TypeError:
+            pad = -1
+        if pad < 0:
+            raise ValueError(
+                "padding should be a non-negative integer, got {!r}".format(padding)
+            )
+
         # If list of images, convert to a 4D tensor
         if isinstance(tensor, list):
             tensor = np.stack(tensor, 0)
@@ -4108,17 +4120,6 @@ class Visdom(object):
             rows = 0
         if rows < 1:
             raise ValueError("nrow should be a positive integer, got {!r}".format(nrow))
-        # Any non-negative integer index value, such as np.array(2) or torch.tensor(2).
-        try:
-            pad = (
-                -1 if isinstance(padding, (bool, np.bool_)) else operator.index(padding)
-            )
-        except TypeError:
-            pad = -1
-        if pad < 0:
-            raise ValueError(
-                "padding should be a non-negative integer, got {!r}".format(padding)
-            )
         xmaps = min(rows, nmaps)
         ymaps = int(math.ceil(float(nmaps) / xmaps))
         height = int(tensor.shape[2] + 2 * pad)
