@@ -6441,6 +6441,10 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         ispoly = Y is not None
+        if is3d and not ispoly:
+            # Plotly cannot triangulate a 3D mesh whose x or y is null, so
+            # drop those points; a masked z stays null and leaves a hole.
+            X = X[~np.ma.getmaskarray(X)[:, :2].any(axis=1)]
         if ispoly:
             Y = _plain_array(Y)
             assert not np.ma.is_masked(Y), "Y must not contain masked vertex indices"
