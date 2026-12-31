@@ -180,6 +180,23 @@ class TestScalarHistory(VisdomHTTPTestCase):
         # Existing clients can still request the current archive by window.
         assert [p["x"] for p in self.page()["points"]] == [8]
 
+    def test_page_detects_a_closed_or_no_longer_archived_window(self):
+        for action in ("close", "replace"):
+            with self.subTest(action=action):
+                self.archive(plot_data())
+                history = {"history_id": self.get_win_data("loss")["history_id"]}
+                if action == "close":
+                    assert self.close_window("loss").code == 200
+                else:
+                    assert self.create_window([plot_data()], win="loss") == "loss"
+
+                request = {"eid": "main", "win": "loss", "history": history}
+                with patch.object(scalar_history, "_read") as read:
+                    assert self.post_json("/win_data", request).code == 409
+                    request["history"] = {}
+                    assert self.post_json("/win_data", request).code == 400
+                    read.assert_not_called()
+
     def test_page_rejects_replot_but_allows_append_during_read(self):
         self.archive(plot_data())
         submit = scalar_history.run_on_storage_executor

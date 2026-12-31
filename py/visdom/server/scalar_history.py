@@ -280,18 +280,16 @@ async def read_page(handler, eid, win, options):
     ):
         raise HTTPError(400, reason="invalid history page")
     pane = _pane(handler, eid, win)
-    if (
-        not pane
-        or pane.get("archive_history") is not True
-        or not pane.get("history_id")
-        or not handler.env_path
-    ):
+    history_id = (
+        pane.get("history_id") if pane and pane.get("archive_history") is True else None
+    )
+    # A stale viewer can outlive the window or its archive.
+    if options.get("history_id", history_id) != history_id:
+        raise HTTPError(409, reason="window archive has changed")
+    if not history_id or not handler.env_path:
         raise HTTPError(400, reason="window does not have an archive")
     # Live appends replace the pane but keep its archive. A replot can
     # retire the file while a storage read is in flight.
-    history_id = pane["history_id"]
-    if options.get("history_id", history_id) != history_id:
-        raise HTTPError(409, reason="window archive has changed")
     step = 0
     points = None
     # Keep the identity check in memory while a cold scan yields to other work.
