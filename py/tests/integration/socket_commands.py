@@ -481,6 +481,59 @@ def test_save_layouts_without_data_is_a_noop(env):
     assert env.layouts == before
 
 
+def test_save_layouts_with_op_and_save_id_acks_and_merges(env):
+    tab_a = open_sub(env)
+    tab_b = open_sub(env)
+
+    send(
+        tab_a,
+        cmd="save_layouts",
+        save_id=1,
+        op={"env": "main", "name": "view_a", "layout": {"w1": [0, 10, 10]}},
+    )
+    send(
+        tab_b,
+        cmd="save_layouts",
+        save_id=1,
+        op={"env": "main", "name": "view_b", "layout": {"w2": [1, 10, 10]}},
+    )
+
+    msg = last(tab_a, "layout_update")
+    data = json.loads(msg["data"])
+    assert data["main"]["view_a"] == {"w1": [0, 10, 10]}
+    assert data["main"]["view_b"] == {"w2": [1, 10, 10]}
+    assert msg["save_acks"][tab_a.sid] == 1
+    assert msg["save_acks"][tab_b.sid] == 1
+
+    # Deleting one view preserves the sibling view added by the other tab.
+    send(
+        tab_a,
+        cmd="save_layouts",
+        save_id=2,
+        op={"env": "main", "name": "view_a", "delete": True},
+    )
+    msg_after_del = last(tab_a, "layout_update")
+    data_after_del = json.loads(msg_after_del["data"])
+    assert "view_a" not in data_after_del["main"]
+    assert data_after_del["main"]["view_b"] == {"w2": [1, 10, 10]}
+    assert msg_after_del["save_acks"][tab_a.sid] == 2
+
+
+def test_save_layouts_invalid_op_returns_rejected_save_id(env):
+    sub = open_sub(env)
+
+    send(
+        sub,
+        cmd="save_layouts",
+        save_id=7,
+        op={"env": "main", "name": "current", "delete": True},
+    )
+
+    msg = last(sub, "layout_update")
+    assert msg["rejected_save_id"] == 7
+    assert sub.sid not in msg.get("save_acks", {})
+
+
 # -- layout_item_update ------------------------------------------------------
 
 

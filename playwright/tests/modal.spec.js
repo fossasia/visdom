@@ -726,38 +726,44 @@ test.describe('Saved view when the environment changes', () => {
     await expectRepackKeepsPanes(page, alpha);
   });
 
-  test('Rapid consecutive saves keep selection when first response arrives', async ({
+  test('Rapid saves/deletes stay consistent on stale acked echoes', async ({
     page,
     context,
   }, testInfo) => {
     const isPolling = testInfo.config.metadata.transport === 'polling';
     const tab = await context.newPage();
-    const held = { first: null, second: null };
+    let tabSid = null;
+    const held = { first: null, latest: null };
     let resolveFirst;
-    let resolveSecond;
+    let resolveLatest;
     const firstCaptured = new Promise((r) => (resolveFirst = r));
-    const secondCaptured = new Promise((r) => (resolveSecond = r));
+    const latestCaptured = new Promise((r) => (resolveLatest = r));
     let wsClient = null;
     const pollQueue = [];
 
     const handleServerMsg = (raw, deliverNow) => {
       try {
         const msg = JSON.parse(raw);
-        const envLayouts =
-          msg.command === 'layout_update' &&
-          msg.data &&
-          JSON.parse(msg.data)[alpha];
-        if (envLayouts) {
-          if (envLayouts.first && !envLayouts.second && !held.first) {
-            held.first = raw;
-            resolveFirst();
-            return false;
-          }
-          if (envLayouts.first && envLayouts.second && !held.second) {
-            held.second = raw;
-            resolveSecond();
-            return false;
-          }
+        if (msg.command === 'register' && msg.data) {
+          tabSid = msg.data;
+        }
+        const acked =
+          msg.command === 'layout_update' && tabSid && msg.save_acks
+            ? msg.save_acks[tabSid]
+            : null;
+        if (acked === 1 && !held.first) {
+          held.first = raw;
+          resolveFirst();
+          return false;
+        }
+        if (acked === 3 && !held.latest) {
+          held.latest = raw;
+          resolveLatest();
+          return false;
+        }
+        // Hold intermediate ack (save 2) so stale ack 1 is processed first.
+        if (acked === 2) {
+          return false;
         }
       } catch (_err) {
         // pass through unrelated or malformed payloads
@@ -781,19 +787,16 @@ test.describe('Saved view when the environment changes', () => {
           return;
         }
         const body = await response.json();
-        let delivered = [];
         if (body.success && Array.isArray(body.messages)) {
-          delivered = pollQueue.splice(0);
+          const delivered = pollQueue.splice(0);
           body.messages = body.messages
             .filter((raw) => handleServerMsg(raw))
-            .concat(delivered.map((entry) => entry.raw));
+            .concat(delivered);
         }
         try {
           await route.fulfill({ response, json: body });
         } catch (_err) {
           // tab closed during teardown
-        } finally {
-          delivered.forEach((entry) => entry.resolve());
         }
       });
     } else {
@@ -807,23 +810,13 @@ test.describe('Saved view when the environment changes', () => {
       });
     }
 
-    const flushUI = () =>
-      tab.evaluate(
-        () =>
-          new Promise((r) =>
-            requestAnimationFrame(() => requestAnimationFrame(r))
-          )
-      );
-
-    const deliver = (raw) =>
-      new Promise((resolve) => {
-        if (isPolling) {
-          pollQueue.push({ raw, resolve });
-        } else {
-          wsClient.send(raw);
-          resolve();
-        }
-      });
+    const deliver = (raw) => {
+      if (isPolling) {
+        pollQueue.push(raw);
+      } else {
+        wsClient.send(raw);
+      }
+    };
 
     const saveView = async (name) => {
       await tab.locator(viewbutton).click();
@@ -837,26 +830,54 @@ test.describe('Saved view when the environment changes', () => {
       await tab.goto(`/env/${alpha}`);
       await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
 
+      // Op 1: save `first`; Op 2: save `second`; Op 3: delete `first`
       await saveView('first');
       await firstCaptured;
       await saveView('second');
-      await secondCaptured;
+      await tab.locator(viewbutton).click();
+      const tabSection = tab.locator(viewmodal);
+      const tabSavedView = tabSection.getByRole('combobox', {
+        name: 'Saved view',
+      });
+      await tabSavedView.selectOption('first');
+      await tabSection.getByRole('button', { name: 'Delete view' }).click();
+      await tabSection.press('Escape');
+      await latestCaptured;
 
-      // Deliver stale first-only broadcast and wait until processed: `second`
-      // must remain selected and in the view dropdown.
-      await deliver(held.first);
-      await flushUI();
-      await expect(tab.locator(currentView)).toHaveText('second');
+      // Stamp an observable marker onto the stale ack=1 echo so waiting for
+      // `#stale_marker` proves the client actually processed it.
+      const staleMsg = JSON.parse(held.first);
+      const staleData = JSON.parse(staleMsg.data);
+      staleData[alpha].stale_marker = {};
+      staleMsg.data = JSON.stringify(staleData);
+      deliver(JSON.stringify(staleMsg));
+
       await tab.locator(currentView).click();
+      await expect(
+        tab.locator(viewselect + "a[href='#stale_marker']")
+      ).toHaveCount(1);
       await expect(tab.locator(viewselect + "a[href='#second']")).toHaveCount(
         1
       );
+      await expect(tab.locator(viewselect + "a[href='#first']")).toHaveCount(0);
+      await tab.keyboard.press('Escape');
+      await expect(tab.locator(currentView)).toHaveText('second');
+
+      // Deliver ack=3 with a second marker to prove it was processed before
+      // remote deletion runs.
+      const latestMsg = JSON.parse(held.latest);
+      const latestData = JSON.parse(latestMsg.data);
+      latestData[alpha].final_marker = {};
+      latestMsg.data = JSON.stringify(latestData);
+      deliver(JSON.stringify(latestMsg));
+
+      await tab.locator(currentView).click();
+      await expect(
+        tab.locator(viewselect + "a[href='#final_marker']")
+      ).toHaveCount(1);
       await tab.keyboard.press('Escape');
 
-      // Deliver `second` echo and wait until processed so pending state clears
-      // before the remote deletion arrives.
-      await deliver(held.second);
-      await flushUI();
+      // Remote deletion of `second` now resets `tab` back to `current`.
       await page.locator(viewbutton).click();
       const section = page.locator(viewmodal);
       const savedView = section.getByRole('combobox', { name: 'Saved view' });
@@ -874,133 +895,42 @@ test.describe('Saved view when the environment changes', () => {
     }
   });
 
-  test('Recovers and applies withheld layout update if save echo never arrives', async ({
+  test('Concurrent saves from two tabs both persist without overwriting', async ({
     page,
     context,
-  }, testInfo) => {
-    const isPolling = testInfo.config.metadata.transport === 'polling';
+  }) => {
     const tab = await context.newPage();
-    let resolveDropped;
-    const lostEchoDropped = new Promise((r) => (resolveDropped = r));
-
-    const dropEcho = (raw, deliverNow) => {
-      try {
-        const msg = JSON.parse(raw);
-        const envLayouts =
-          msg.command === 'layout_update' &&
-          msg.data &&
-          JSON.parse(msg.data)[alpha];
-        if (envLayouts && envLayouts.lost_view) {
-          resolveDropped();
-          return false;
-        }
-      } catch (_err) {
-        // pass through unrelated payloads
-      }
-      if (deliverNow) deliverNow(raw);
-      return true;
-    };
-
-    if (isPolling) {
-      await tab.route('**/socket_wrap', async (route) => {
-        const req = route.request();
-        const postData = req.method() === 'POST' ? req.postDataJSON() : null;
-        if (!postData || postData.message_type !== 'query') {
-          await route.continue();
-          return;
-        }
-        let response;
-        try {
-          response = await route.fetch();
-        } catch (_err) {
-          return;
-        }
-        const body = await response.json();
-        if (body.success && Array.isArray(body.messages)) {
-          body.messages = body.messages.filter((raw) => dropEcho(raw));
-        }
-        try {
-          await route.fulfill({ response, json: body });
-        } catch (_err) {
-          // tab closed during teardown
-        }
-      });
-    } else {
-      await tab.routeWebSocket('**/socket', (ws) => {
-        const wsServer = ws.connectToServer();
-        ws.onMessage((msg) => wsServer.send(msg));
-        wsServer.onMessage((msg) => dropEcho(msg, (out) => ws.send(out)));
-      });
-    }
-
-    const saveServerLayouts = (payload) =>
-      page.evaluate(
-        (data) =>
-          new Promise((resolve, reject) => {
-            const ws = new WebSocket(`ws://${window.location.host}/socket`);
-            let sent = false;
-            ws.onopen = () => {
-              sent = true;
-              ws.send(JSON.stringify({ cmd: 'save_layouts', data }));
-            };
-            ws.onmessage = (ev) => {
-              if (!sent) return;
-              const msg = JSON.parse(ev.data);
-              if (msg.command === 'layout_update' && msg.data === data) {
-                ws.close();
-                resolve();
-              }
-            };
-            ws.onerror = reject;
-          }),
-        payload
-      );
-
-    let originalRaw = null;
     try {
       await tab.goto(`/env/${alpha}`);
       await expect(tab.locator('.layout .react-grid-item')).toHaveCount(2);
 
-      // Save a view whose echo is dropped (simulating refusal or overwrite).
-      await tab.locator(viewbutton).click();
-      await tab.locator(viewmodal + 'input').fill('lost_view');
-      await tab.locator(viewmodal + 'button', { hasText: 'fork' }).click();
-      await tab.locator(viewmodal).press('Escape');
-      await expect(tab.locator(currentView)).toHaveText('lost_view');
-      await lostEchoDropped;
+      // Save different views from both tabs simultaneously.
+      const saveIn = async (target, name) => {
+        await target.locator(viewbutton).click();
+        await target.locator(viewmodal + 'input').fill(name);
+        await target.locator(viewmodal + 'button', { hasText: 'fork' }).click();
+        await target.locator(viewmodal).press('Escape');
+      };
+      await Promise.all([saveIn(page, 'view_a'), saveIn(tab, 'view_b')]);
 
-      // Another tab saves a snapshot without `lost_view`.
-      originalRaw = await page.evaluate(
-        () =>
-          new Promise((resolve, reject) => {
-            const ws = new WebSocket(`ws://${window.location.host}/socket`);
-            ws.onmessage = (ev) => {
-              const msg = JSON.parse(ev.data);
-              if (msg.command === 'layout_update') {
-                ws.close();
-                resolve(msg.data || '{}');
-              }
-            };
-            ws.onerror = reject;
-          })
+      await page.locator(currentView).click();
+      await expect(page.locator(viewselect + "a[href='#view_a']")).toHaveCount(
+        1
       );
-      const updated = JSON.parse(originalRaw);
-      delete updated[alpha].lost_view;
-      updated[alpha].recovered_view = {};
-      await saveServerLayouts(JSON.stringify(updated));
+      await expect(page.locator(viewselect + "a[href='#view_b']")).toHaveCount(
+        1
+      );
+      await page.keyboard.press('Escape');
 
-      // Once the pending-save timeout expires, `tab` must reconcile the
-      // withheld snapshot instead of staying stuck on `lost_view`.
       await tab.locator(currentView).click();
-      await expect(
-        tab.locator(viewselect + "a[href='#recovered_view']")
-      ).toHaveCount(1, { timeout: 10000 });
+      await expect(tab.locator(viewselect + "a[href='#view_a']")).toHaveCount(
+        1
+      );
+      await expect(tab.locator(viewselect + "a[href='#view_b']")).toHaveCount(
+        1
+      );
       await tab.keyboard.press('Escape');
     } finally {
-      if (originalRaw) {
-        await saveServerLayouts(originalRaw);
-      }
-      await tab.unrouteAll({ behavior: 'ignoreErrors' });
       await tab.close();
     }
   });
