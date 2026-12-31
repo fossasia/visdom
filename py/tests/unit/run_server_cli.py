@@ -481,6 +481,10 @@ def test_assets_are_filed_by_extension(offline_downloads, tmp_path):
     assert (static / "js" / "plotly-plotly.min.js").exists()
     assert (static / "js" / "sjcl.js").exists()
     assert (static / "js" / "layout-bin-packer.js.map").exists()
+    assert (static / "js" / "layout_bin_packer.js").exists()
+    assert (static / "js" / "d3.v3.min.js").exists()
+    assert (static / "js" / "d3-selection-multi.v1.js").exists()
+    assert (static / "js" / "saveSvgAsPng.js").exists()
     assert (static / "css" / "react-resizable-styles.css").exists()
     assert (static / "css" / "react-grid-layout-styles.css").exists()
     assert (static / "fonts").is_dir()
@@ -558,3 +562,27 @@ def test_the_static_tree_is_created_when_it_is_missing(offline_downloads, tmp_pa
     _run_download(offline_downloads, target)
     for sub in ("js", "css", "fonts"):
         assert os.path.isdir(target / "static" / sub)
+
+
+def test_idle_eviction_is_off_unless_given(started):
+    assert started()["env_idle_seconds"] == 0
+
+
+def test_idle_eviction_period_is_forwarded(started):
+    assert started("-env_idle_seconds", "600")["env_idle_seconds"] == 600
+
+
+@pytest.mark.parametrize("value", ["-1", "5"])
+def test_a_negative_or_too_short_idle_period_stops_the_command(started, value):
+    with pytest.raises(SystemExit) as excinfo:
+        started("-env_idle_seconds", value)
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("option", ["max_poll_queue_bytes", "max_poll_queue_messages"])
+def test_poll_queue_limits_are_opt_in(started, option):
+    assert started()[option] == 0
+    assert started("-" + option, "4096")[option] == 4096
+    with pytest.raises(SystemExit) as excinfo:
+        started("-" + option, "-1")
+    assert excinfo.value.code == 2

@@ -1,5 +1,5 @@
 import $ from 'jquery';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { showToast } from '../toasts/toastEvents';
 import ApiContext from './ApiContext';
@@ -17,6 +17,7 @@ const ApiProvider = ({ children }) => {
   const _socket = useRef(null);
   const apiHandlers = useRef(null);
   const _connectTimer = useRef(null);
+  const pendingTagSync = useRef(null);
 
   // ---------------- //
   // helper functions //
@@ -64,7 +65,7 @@ const ApiProvider = ({ children }) => {
   // ------------------- //
 
   // Send a low-level message to the server
-  const sendSocketMessage = (data) => {
+  const sendSocketMessage = useCallback((data) => {
     const socket = _socket.current;
     if (
       !socket ||
@@ -96,7 +97,7 @@ const ApiProvider = ({ children }) => {
       console.error('[Visdom API] Failed to send message:', e, data);
       return false;
     }
-  };
+  }, []);
 
   // Establish a connection to the server
   const connect = () => {
@@ -121,7 +122,9 @@ const ApiProvider = ({ children }) => {
       }
       clearConnectTimer();
       _socket.current = null;
-      // Update the indicator first so a failing handler can't leave it stale
+      pendingTagSync.current = null;
+      // Update the indicator first so a failing handler can't leave it stall 
+
       setConnected(false);
       try {
         apiHandlers.current?.onDisconnect(_socket);
@@ -132,7 +135,7 @@ const ApiProvider = ({ children }) => {
     };
 
     // eslint-disable-next-line no-undef
-    if (USE_POLLING) {
+    if (USE_POLLING){
       let pollerInstance;
       try {
         pollerInstance = new Poller(
@@ -152,9 +155,16 @@ const ApiProvider = ({ children }) => {
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl =
-      protocol + '://' + window.location.host + correctPathname() + 'socket';
+    var url = window.location;
+    var ws_protocol = null;
+    if (url.protocol == 'https:') {
+      ws_protocol = 'wss';
+    } else {
+      ws_protocol = 'ws';
+    }
+
+    const wsUrl = ws_protocol + '://' + url.host + correctPathname() + 'socket';
+
 
     let socket;
     try {
@@ -196,6 +206,7 @@ const ApiProvider = ({ children }) => {
   // Close the server connection and reset the _socket ref
   const disconnect = () => {
     clearConnectTimer(); // also runs on unmount, even with no socket
+    pendingTagSync.current = null;
     const socketToClose = _socket.current;
     if (!socketToClose) {
       return;
@@ -205,6 +216,8 @@ const ApiProvider = ({ children }) => {
     setConnected(false);
   };
 
+   
+
   // -------------------//
   // API receive events //
   // -------------------//
@@ -212,7 +225,13 @@ const ApiProvider = ({ children }) => {
   // Process messages received from the server by
   // implicitly defining event handlers for
   // different types of server-commands
-  const syncTags = () => {
+  const syncTags = (envList = []) => {
+    const sync = {
+      updates: new Map(),
+      envs: new Set(envList),
+      removed: new Set(),
+    };
+    pendingTagSync.current = sync;
     $.ajax({
       url: correctPathname() + 'experiments/tags',
       method: 'GET',
@@ -220,10 +239,27 @@ const ApiProvider = ({ children }) => {
       global: false,
     })
       .done((tags) => {
-        apiHandlers.current.onTagsSync(tags);
+        if (pendingTagSync.current !== sync) {
+          return;
+        }
+        const snapshot = { ...tags };
+        // A recreated ID must not inherit tags from its deleted incarnation.
+        sync.removed.forEach((eid) => delete snapshot[eid]);
+        apiHandlers.current.onTagsSync(snapshot);
+        // Replay complete per-environment updates, including empty-map deletes.
+        sync.updates.forEach((update) =>
+          apiHandlers.current.onTagsUpdate(update)
+        );
       })
       .fail(() => {
-        showToast('Unable to load environment tags.', 'error');
+        if (pendingTagSync.current === sync) {
+          showToast('Unable to load environment tags.', 'error');
+        }
+      })
+      .always(() => {
+        if (pendingTagSync.current === sync) {
+          pendingTagSync.current = null;
+        }
       });
   };
 
@@ -239,7 +275,7 @@ const ApiProvider = ({ children }) => {
         if (cmd.envList) {
           apiHandlers.current.onEnvUpdate(cmd.envList);
         }
-        syncTags();
+        syncTags(cmd.envList);
         break;
       case 'pane':
       case 'window':
@@ -262,12 +298,29 @@ const ApiProvider = ({ children }) => {
           update: cmd.command === 'layout_update',
         });
         break;
-      case 'env_update':
+      case 'env_update': {
+        const sync = pendingTagSync.current;
+        if (sync) {
+          const envs = new Set(cmd.data);
+          sync.envs.forEach((eid) => {
+            if (!envs.has(eid)) {
+              sync.removed.add(eid);
+              sync.updates.delete(eid);
+            }
+          });
+          sync.envs = envs;
+        }
         apiHandlers.current.onEnvUpdate(cmd.data);
         break;
-      case 'tags_update':
+      }
+      case 'tags_update': {
+        const { eid, tags } = cmd.data;
+        if (pendingTagSync.current && eid && tags && typeof tags === 'object') {
+          pendingTagSync.current.updates.set(eid, cmd.data);
+        }
         apiHandlers.current.onTagsUpdate(cmd.data);
         break;
+      }
       case 'undo_state':
         apiHandlers.current.onUndoState(cmd);
         break;
@@ -283,8 +336,13 @@ const ApiProvider = ({ children }) => {
     }
   };
 
-  // we need to update the socket-callback so that we have an up-to date state
-  if (_socket.current) _socket.current.onmessage = handleMessage;
+  // Refresh the callback's state without dropping its connection ownership.
+  const currentTransport = _socket.current;
+  if (currentTransport) {
+    currentTransport.onmessage = (event) => {
+      if (_socket.current === currentTransport) handleMessage(event);
+    };
+  }
 
   // --------------- //
   // API send events //
@@ -333,20 +391,23 @@ const ApiProvider = ({ children }) => {
   };
 
   // Send message to server backend for a specific pane and environment.
-  const sendPaneMessage = (data, targetPaneID, targetEnvID) => {
-    if (targetPaneID === null || sessionInfo.readonly) {
-      return;
-    }
-    let finalData = {
-      target: targetPaneID,
-      eid: targetEnvID,
-    };
-    $.extend(finalData, data);
-    sendSocketMessage({
-      cmd: 'forward_to_vis',
-      data: finalData,
-    });
-  };
+  const sendPaneMessage = useCallback(
+    (data, targetPaneID, targetEnvID) => {
+      if (targetPaneID === null || sessionInfo.readonly) {
+        return;
+      }
+      let finalData = {
+        target: targetPaneID,
+        eid: targetEnvID,
+      };
+      $.extend(finalData, data);
+      sendSocketMessage({
+        cmd: 'forward_to_vis',
+        data: finalData,
+      });
+    },
+    [sessionInfo.readonly, sendSocketMessage]
+  );
 
   // Send request to revert to the previous set of embeddings in the given pane
   const sendEmbeddingPop = (data, targetPaneID, targetEnvID) => {

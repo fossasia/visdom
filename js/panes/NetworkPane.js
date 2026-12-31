@@ -10,7 +10,7 @@
 // ignoring errors due to statically loaded d3 and saveSvgAsPng
 /* eslint-disable no-undef */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 
 import { showToast } from '../toasts/toastEvents';
 import Pane from './Pane';
@@ -35,6 +35,12 @@ var NetworkPane = function (props) {
   const timeoutRef = useRef(null);
   const forceRef = useRef(null);
   const [downloadError, setDownloadError] = useState(null);
+
+  // SVG references such as url(#id) are looked up in the whole page, so ids
+  // shared between panes would point into another graph.
+  const paneId = useId();
+  const arrowheadId = `${paneId}-arrowhead`;
+  const edgepathId = (i) => `${paneId}-edgepath${i}`;
 
   // private events
   // --------------
@@ -238,7 +244,7 @@ var NetworkPane = function (props) {
         .append('defs')
         .append('marker')
         .attrs({
-          id: 'arrowhead',
+          id: arrowheadId,
           viewBox: '-0 -5 10 10',
           refX: 13,
           refY: 0,
@@ -253,15 +259,45 @@ var NetworkPane = function (props) {
         .style('stroke', 'none');
     }
 
+    const nodeIndex = (node) => (typeof node === 'object' ? node.index : node);
+    const edgeKey = (source, target) =>
+      `${nodeIndex(source)}:${nodeIndex(target)}`;
+    const edgeKeys = new Set(
+      graph.edges.map((d) => edgeKey(d.source, d.target))
+    );
+    const reciprocalLinks = new Set(
+      graph.edges.filter(
+        (d) =>
+          directed &&
+          d.source !== d.target &&
+          edgeKeys.has(edgeKey(d.target, d.source))
+      )
+    );
+    const linkPath = (d) => {
+      const { source, target } = d;
+      if (reciprocalLinks.has(d)) {
+        const dx = target.x - source.x;
+        const dy = target.y - source.y;
+        const length = Math.hypot(dx, dy) || 1;
+        const cx = (source.x + target.x) / 2 - (dy / length) * 30;
+        const cy = (source.y + target.y) / 2 + (dx / length) * 30;
+        return (
+          `M ${source.x} ${source.y} Q ${cx} ${cy} ` + `${target.x} ${target.y}`
+        );
+      }
+      return `M ${source.x} ${source.y} L ${target.x} ${target.y}`;
+    };
+
     force.nodes(graph.nodes).links(graph.edges).start();
 
     var link = svg
       .selectAll('.link')
       .data(graph.edges)
       .enter()
-      .append('line')
+      .append('path')
+      .attr('fill', 'none')
       .attr('class', 'link')
-      .attr('marker-end', 'url(#arrowhead)');
+      .attr('marker-end', directed ? `url(#${arrowheadId})` : null);
 
     link.append('title').text(function (d) {
       return d.type;
@@ -277,7 +313,7 @@ var NetworkPane = function (props) {
         'fill-opacity': 0,
         'stroke-opacity': 0,
         id: function (d, i) {
-          return 'edgepath' + i;
+          return edgepathId(i);
         },
       })
       .style('pointer-events', 'none');
@@ -290,16 +326,13 @@ var NetworkPane = function (props) {
       .style('pointer-events', 'none')
       .attrs({
         class: 'edgelabel',
-        id: function (d, i) {
-          return 'edgelabel' + i;
-        },
         'font-size': 10,
         fill: '#aaa',
       });
     if (showEdgeLabels) {
       edgelabels
         .append('textPath')
-        .attr('xlink:href', (d, i) => '#edgepath' + i)
+        .attr('xlink:href', (d, i) => `#${edgepathId(i)}`)
         .style('text-anchor', 'middle')
         .style('pointer-events', 'none')
         .attr('startOffset', '50%')
@@ -330,36 +363,13 @@ var NetworkPane = function (props) {
     }
 
     force.on('tick', function () {
-      link
-        .attr('x1', function (d) {
-          return d.source.x;
-        })
-        .attr('y1', function (d) {
-          return d.source.y;
-        })
-        .attr('x2', function (d) {
-          return d.target.x;
-        })
-        .attr('y2', function (d) {
-          return d.target.y;
-        });
+      link.attr('d', linkPath);
 
       node.attr('transform', function (d) {
         return 'translate(' + d.x + ',' + d.y + ')';
       });
 
-      edgepaths.attr('d', function (d) {
-        return (
-          'M ' +
-          d.source.x +
-          ' ' +
-          d.source.y +
-          ' L ' +
-          d.target.x +
-          ' ' +
-          d.target.y
-        );
-      });
+      edgepaths.attr('d', linkPath);
 
       edgelabels.attr('transform', function (d) {
         if (d.target.x < d.source.x) {

@@ -33,7 +33,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 from visdom.data_model.json_store import HASHED_ENV_RE, JSONStore
 from visdom.server.server_state import ServerState
-from visdom.utils.server_utils import LazyEnvData
+from visdom.utils.server_utils import (
+    AccessTrackingDict,
+    LazyEnvData,
+    env_is_valid,
+    escape_eid,
+)
 from visdom.utils.shared_utils import ensure_dir_exists
 
 # How long a disk scan is reused before the directories are walked again.
@@ -56,6 +61,9 @@ _INHERITED_SETTINGS = (
     "max_plot_history",
     "save_interval",
     "save_threshold",
+    "env_idle_seconds",
+    "max_poll_queue_bytes",
+    "max_poll_queue_messages",
 )
 
 
@@ -64,21 +72,21 @@ def build_state(storage, eager=False, ensure_main=True):
     Application.load_state but reusable for any workspace's storage."""
     state = {}
     if storage is None:
-        return {"main": {"jsons": {}, "reload": {}}} if ensure_main else {}
+        return AccessTrackingDict(
+            {"main": {"jsons": {}, "reload": {}}} if ensure_main else {}
+        )
     for eid in storage.list_envs():
-        if eager:
-            env_data = storage.load_env(eid)
-            if not isinstance(env_data, dict):
-                env_data = {}
+        env_data = storage.load_env(eid) if eager else None
+        if env_is_valid(env_data):
             state[eid] = dict(env_data)
-            state[eid].setdefault("jsons", {})
-            state[eid].setdefault("reload", {})
         else:
+            # A malformed env stays lazy, so it is reported rather than
+            # served empty and written over.
             state[eid] = LazyEnvData(storage, eid)
     if ensure_main and "main" not in state:
         state["main"] = {"jsons": {}, "reload": {}}
         storage.save_env("main", state["main"])
-    return state
+    return AccessTrackingDict(state)
 
 
 class WorkspaceState(ServerState):
@@ -394,7 +402,8 @@ class WorkspaceEnvManager:
             if stat.st_mtime >= cutoff:
                 continue
             eid = _stored_eid(entry)
-            if eid is not None and eid not in keep:
+            # Deleting an unescaped id would remove the escaped id's file.
+            if eid is not None and eid not in keep and eid == escape_eid(eid):
                 expired.append(
                     {"eid": eid, "bytes": stat.st_size, "last_written": stat.st_mtime}
                 )

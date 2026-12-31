@@ -13,7 +13,7 @@ jobs:
     - name: "Checkout Repository"
       uses: actions/checkout@v7.0.1
     - name: "Install Node"
-      uses: actions/setup-node@v7.1.0
+      uses: actions/setup-node@v7.2.0
       with:
           node-version: '24'
     - name: "Install Dependencies"
@@ -26,13 +26,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: psf/black@26.10.0
+      # Use a supported project Python version for the formatter.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: psf/black@26.12.0
         with:
           src: "./py"
-          version: 23.1.0
+          version: 25.11.0
       - name: Check for Linting Errors
         if: failure()
-        run: echo "::warning title='Python Linter Check failed'::Please run \"pip install black; black py\" before committing code changes to python files."
+        run: echo "::warning title='Python Linter Check failed'::Please run \"pip install black==25.11.0; black py\" with Python 3.12 or 3.13 before committing code changes to python files."
 
   install-and-build:
     name: "Install and Build"
@@ -145,8 +149,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+      - name: Install Playwright Chromium and Firefox
+        run: npx playwright install --with-deps chromium firefox
 
       - name: Run Playwright tests
         run: npm test
@@ -167,8 +171,8 @@ jobs:
         uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/prepare
 
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+      - name: Install Playwright Chromium and Firefox
+        run: npx playwright install --with-deps chromium firefox
 
       - name: Run Playwright tests with polling
         run: npm run test:polling

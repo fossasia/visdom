@@ -1,7 +1,9 @@
-pytest>=9.1.1
+pytest>=9.2.0
 pytest-cov
+pytest-split
 matplotlib
-numpy
+plotly>=7.3.0
+numpy<2.6  # TensorFlow 2.22 fails to import with NumPy 2.6
 av
 tensorflow
 scikit-learn

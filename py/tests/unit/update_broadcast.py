@@ -23,9 +23,11 @@ do not belong in CI.
 
 import copy
 import json
+import types
 
 import jsonpatch
 import pytest
+from tornado.web import HTTPError
 
 from visdom.server.handlers import web_handlers
 from visdom.server.handlers.web_handlers import UpdateHandler
@@ -612,7 +614,9 @@ def test_a_replacing_update_copies_the_pane_as_json(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("a JSON pane must not need copy.deepcopy")
 
-    monkeypatch.setattr(shared_utils.copy, "deepcopy", forbidden)
+    guarded_copy = types.SimpleNamespace(copy=copy.copy, deepcopy=forbidden)
+    monkeypatch.setattr(shared_utils, "copy", guarded_copy)
+    monkeypatch.setattr(web_handlers, "copy", guarded_copy, raising=False)
     pane = plot_pane(n_points=5)
     args = trace_append_args(n_points=3)
     args["append"] = False
@@ -628,6 +632,14 @@ def test_named_append_patches_only_the_trace_it_names():
 
     paths = [op["path"] for op in ops if op["op"] == "add"]
     assert all(path.startswith("/content/data/1/") for path in paths), paths
+
+
+def test_a_name_matches_only_the_traces_carrying_it():
+    """A trace stored without a ``name`` (plotlyplot, heatmap) never matches one."""
+    pdata = [{"type": "scatter", "name": "a"}, {"type": "scatter"}]
+
+    assert UpdateHandler.resolve_trace_idxs(pdata, "a") == [0]
+    assert UpdateHandler.resolve_trace_idxs(pdata, "missing") == []
 
 
 def test_append_with_fewer_entries_than_traces_patches_the_ones_it_reaches():
@@ -944,6 +956,43 @@ def test_an_empty_append_leaves_the_pane_exactly_as_it_was(x, y):
     assert updated == before
 
 
+@pytest.mark.parametrize(
+    "axis_update,expected_axis",
+    [
+        ({"title": {"text": "epoch"}}, {"range": [0, 5], "title": {"text": "epoch"}}),
+        ({}, {}),
+        ({"title": {}}, {"range": [0, 5], "title": {}}),
+        (
+            {"title": {"font": {"size": None}}},
+            {"range": [0, 5], "title": {"text": "step"}},
+        ),
+        (
+            {"title": {"text": None, "font": {}}},
+            {"range": [0, 5], "title": {"text": "step", "font": {}}},
+        ),
+    ],
+)
+def test_options_only_layout_patch_preserves_unmentioned_fields(
+    axis_update, expected_axis
+):
+    pane = plot_pane()
+    pane["content"]["layout"].update(
+        showlegend=True,
+        xaxis={"range": [0, 5], "title": {"text": "step"}},
+        margin={"l": 5, "r": 10, "t": 15, "b": 20},
+    )
+    before = copy.deepcopy(pane)
+    updated, ops = UpdateHandler.update_packet(
+        pane, {"layout": {"xaxis": axis_update}}, *CAPS
+    )
+    assert jsonpatch.apply_patch(before, ops) == updated
+    assert updated["content"]["layout"]["xaxis"] == expected_axis
+    assert updated["content"]["layout"]["showlegend"] is True
+    assert (
+        updated["content"]["layout"]["margin"] == before["content"]["layout"]["margin"]
+    )
+
+
 def test_the_empty_append_fast_path_agrees_with_the_diffed_path(monkeypatch):
     """Both paths say nothing, which is the whole claim the fast path makes.
 
@@ -1012,3 +1061,666 @@ def test_a_non_empty_append_in_the_same_loop_still_broadcasts():
     assert sub.commands() == ["window_update", "window_update"]
     assert pane["version"] == version + 2
     assert pane["content"]["data"][0]["x"][-2:] == [1.0, 3.0]
+
+
+def test_rolling_points_survive_creation_and_incremental_updates():
+    trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    assert pane["content"]["data"][0]["x"] == [1, 2]
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(pane, append_args(x=3, y=3), 500, 50, 4, 4)
+    assert pane["content"]["data"][0]["x"] == [2, 3]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+ERROR_BAR_TRACES = [
+    ("scatter", "x"),
+    ("scatter", "y"),
+    ("scattergl", "x"),
+    ("scattergl", "y"),
+    ("scatter3d", "x"),
+    ("scatter3d", "y"),
+    ("scatter3d", "z"),
+]
+
+
+def _trace_with_error_bars(trace_type, axis):
+    trace = plot_data(trace_type=trace_type, x=[0, 1, 2, 3], y=[10, 20, 30, 40])
+    if trace_type == "scatter3d":
+        trace["z"] = [100, 200, 300, 400]
+    trace["error_" + axis] = {
+        "type": "data",
+        "symmetric": False,
+        "array": [1, 2, 8, 12],
+        "arrayminus": [0.5, 1, 4, 6],
+        "visible": True,
+        "color": "red",
+        "thickness": 2,
+    }
+    return trace
+
+
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+@pytest.mark.parametrize("lower_limit", [False, True])
+def test_rolling_error_bars_stay_aligned_on_creation_and_limit_changes(
+    trace_type, axis, lower_limit
+):
+    trace = _trace_with_error_bars(trace_type, axis)
+    expected_errors = dict(trace["error_" + axis], array=[8, 12], arrayminus=[4, 6])
+    pane = window(
+        window_args(data=[trace], opts={"max_points": None if lower_limit else 2})
+    )
+    if lower_limit:
+        before = copy.deepcopy(pane)
+        pane, ops = UpdateHandler.update_packet(
+            pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+        )
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [2, 3]
+    assert actual["y"] == [30, 40]
+    if trace_type == "scatter3d":
+        assert actual["z"] == [300, 400]
+    assert actual["error_" + axis] == expected_errors
+
+
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+def test_rolling_append_patch_expires_errors_with_their_points(trace_type, axis):
+    pane = window(
+        window_args(
+            data=[_trace_with_error_bars(trace_type, axis)], opts={"max_points": 2}
+        )
+    )
+    for point, expected_upper, expected_lower in [(4, [12], [6]), (5, [], [])]:
+        before = copy.deepcopy(pane)
+        new_trace = plot_data(trace_type=trace_type, x=[point], y=[point * 10])
+        if trace_type == "scatter3d":
+            new_trace["z"] = [point * 100]
+        args = dict(append_args(), data=[new_trace])
+        pane, ops = UpdateHandler.update_packet(pane, args, 500, 50, 4, 4)
+        actual = pane["content"]["data"][0]
+        assert actual["x"] == [point - 1, point]
+        assert actual["error_" + axis]["array"] == expected_upper
+        assert actual["error_" + axis]["arrayminus"] == expected_lower
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+@pytest.mark.parametrize("general_path", [False, True])
+@pytest.mark.parametrize("limit", [None, 2])
+def test_appended_error_values_match_stored_points_and_patch(
+    trace_type, axis, general_path, limit
+):
+    error_key = "error_" + axis
+    pane = window(
+        window_args(
+            data=[_trace_with_error_bars(trace_type, axis)], opts={"max_points": limit}
+        )
+    )
+    for batch in ([4], [5, 6, 7]):
+        before = copy.deepcopy(pane)
+        previous = before["content"]["data"][0]
+        new_trace = plot_data(
+            trace_type=trace_type, x=batch[:], y=[p * 10 for p in batch]
+        )
+        if trace_type == "scatter3d":
+            new_trace["z"] = [p * 100 for p in batch]
+        new_trace[error_key] = {
+            "array": [p * 2 + 1 for p in batch],
+            "arrayminus": [p / 2 for p in batch],
+        }
+        args = dict(append_args(), data=[new_trace])
+        if general_path:
+            args["opts"] = {"title": "batch %d" % batch[0]}
+        assert UpdateHandler.appendable(pane, args) is (not general_path)
+
+        pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+        actual = pane["content"]["data"][0]
+        for coordinate in ("x", "y", "z") if trace_type == "scatter3d" else ("x", "y"):
+            expected = previous[coordinate] + new_trace[coordinate]
+            assert actual[coordinate] == (expected[-limit:] if limit else expected)
+        for prop in ("array", "arrayminus"):
+            expected = previous[error_key][prop] + new_trace[error_key][prop]
+            assert actual[error_key][prop] == (expected[-limit:] if limit else expected)
+            assert len(actual[error_key][prop]) == len(actual["x"])
+            if not general_path:
+                for index, value in enumerate(
+                    new_trace[error_key][prop], len(previous[error_key][prop])
+                ):
+                    assert {
+                        "op": "add",
+                        "path": f"/content/data/0/{error_key}/{prop}/{index}",
+                        "value": value,
+                    } in ops
+        assert actual[error_key]["color"] == "red"
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("axis", ["x", "y", "z"])
+@pytest.mark.parametrize("missing", ["container", "array", "arrayminus"])
+def test_new_error_arrays_align_with_existing_points_and_patch(axis, missing):
+    error_key = "error_" + axis
+    trace = _trace_with_error_bars("scatter3d", axis)
+    if missing == "container":
+        del trace[error_key]
+    else:
+        del trace[error_key][missing]
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    before = copy.deepcopy(pane)
+    new_trace = plot_data(trace_type="scatter3d", x=[4], y=[50])
+    new_trace.update(
+        z=[500], **{error_key: {"type": "data", "array": [20], "arrayminus": [10]}}
+    )
+    args = dict(append_args(), data=[new_trace])
+
+    assert UpdateHandler.appendable(pane, args) is False
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [3, 4]
+    assert actual[error_key]["array"] == [
+        None if missing in ("container", "array") else 12,
+        20,
+    ]
+    assert actual[error_key]["arrayminus"] == [
+        None if missing in ("container", "arrayminus") else 6,
+        10,
+    ]
+    assert actual[error_key]["type"] == "data"
+    assert jsonpatch.apply_patch(before, ops) == pane
+    assert UpdateHandler.appendable(pane, args) is True
+
+
+@pytest.mark.parametrize(("trace_type", "axis"), ERROR_BAR_TRACES)
+@pytest.mark.parametrize("prop", ["array", "arrayminus"])
+@pytest.mark.parametrize("general_path", [False, True])
+@pytest.mark.parametrize("limit", [None, 2])
+def test_excess_incoming_errors_do_not_shift_later_appends(
+    trace_type, axis, prop, general_path, limit
+):
+    error_key = "error_" + axis
+    trace = plot_data(trace_type=trace_type, x=[0], y=[0])
+    if trace_type == "scatter3d":
+        trace["z"] = [0]
+    trace[error_key] = {"type": "data", "symmetric": False, prop: [10]}
+    pane = window(window_args(data=[trace], opts={"max_points": limit}))
+    for batch, values, expected in (
+        ([1], [20, 30], [10, 20]),
+        ([2, 3], [40, 50, 60], [10, 20, 40, 50]),
+        ([4], [70], [10, 20, 40, 50, 70]),
+    ):
+        before = copy.deepcopy(pane)
+        incoming = plot_data(trace_type=trace_type, x=batch[:], y=batch[:])
+        if trace_type == "scatter3d":
+            incoming["z"] = batch[:]
+        incoming[error_key] = {prop: values[:]}
+        args = dict(append_args(), data=[incoming])
+        if general_path:
+            args["opts"] = {"title": "batch %d" % batch[0]}
+        assert UpdateHandler.appendable(pane, args) is (not general_path)
+
+        pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+
+        actual = pane["content"]["data"][0]
+        points = list(range(batch[-1] + 1))
+        assert actual["x"] == (points[-limit:] if limit else points)
+        assert actual[error_key][prop] == (expected[-limit:] if limit else expected)
+        assert incoming[error_key][prop] == values
+        assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("prop", ["array", "arrayminus"])
+def test_appended_error_after_a_gap_keeps_its_point_index(prop):
+    trace = plot_data(x=[1, 2], y=[10, 20])
+    trace["error_y"] = {"type": "data", prop: [1]}
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    before = copy.deepcopy(pane)
+    new_trace = plot_data(x=[3], y=[30])
+    new_trace["error_y"] = {prop: [8]}
+    pane, ops = UpdateHandler.update_packet(
+        pane, dict(append_args(), data=[new_trace]), *CAPS
+    )
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [2, 3]
+    assert actual["error_y"] == {"type": "data", prop: [None, 8]}
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("general_path", [False, True])
+def test_error_bar_append_broadcast_patch_matches_stored_trace(general_path):
+    handler = FakeHandler()
+    subscriber = handler.add_sub()
+    pane = make_pane(handler, 300)
+    pane["max_points"] = 300
+    trace = pane["content"]["data"][0]
+    trace["error_y"] = {
+        "type": "data",
+        "array": list(range(300)),
+        "arrayminus": list(range(300)),
+    }
+    before = copy.deepcopy(pane)
+    args = append_args(x=300, y=500)
+    args["data"][0]["error_y"] = {"array": [8], "arrayminus": [4]}
+    if general_path:
+        args["opts"] = {"title": "updated title"}
+
+    UpdateHandler.wrap_func(handler, args)
+
+    actual = handler.state["main"]["jsons"]["win_0"]
+    assert actual["content"]["data"][0]["x"] == before["content"]["data"][0]["x"][
+        1:
+    ] + [300]
+    assert trace["error_y"]["array"] == list(range(1, 300)) + [8]
+    assert trace["error_y"]["arrayminus"] == list(range(1, 300)) + [4]
+    message = subscriber.last("window_update")
+    assert jsonpatch.apply_patch(before, message["content"]) == actual
+
+
+@pytest.mark.parametrize("limit", [None, 4, 5])
+def test_error_bars_are_unchanged_without_expired_points(limit):
+    trace = _trace_with_error_bars("scatter", "y")
+    before = copy.deepcopy(trace)
+    pane = window(window_args(data=[trace], opts={"max_points": limit}))
+    assert pane["content"]["data"][0] == before
+
+
+@pytest.mark.parametrize("error_type", ["constant", "percent", "sqrt"])
+def test_rolling_points_preserve_scalar_error_settings(error_type):
+    trace = plot_data(x=[0, 1, 2], y=[10, 20, 30])
+    errors = {"type": error_type, "value": 5, "valueminus": 2, "symmetric": False}
+    trace["error_y"] = copy.deepcopy(errors)
+    pane = window(window_args(data=[trace], opts={"max_points": 1}))
+    actual = pane["content"]["data"][0]
+    assert actual["x"] == [2]
+    assert actual["y"] == [30]
+    assert actual["error_y"] == errors
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5, "3"])
+def test_invalid_rolling_limit_rejected_before_mutation(limit):
+    opts = {"max_points": limit}
+    pane = window(window_args())
+    before = copy.deepcopy(pane)
+    with pytest.raises(HTTPError) as creation:
+        window(window_args(opts=opts))
+    with pytest.raises(HTTPError) as update:
+        UpdateHandler.update_packet(pane, {"opts": opts}, 500, 50, 4, 4)
+    assert creation.value.status_code == update.value.status_code == 400
+    assert pane == before
+
+
+def test_lowering_limit_trims_each_scatter_trace_and_point_attributes():
+    large = dict(type="scatter3d", marker={"size": [1, 2, 3], "color": ["a", "b", "c"]})
+    for axis in ("x", "y", "z", "text"):
+        large[axis] = [1, 2, 3]
+    small = dict(type="scattergl", x=[9], y=[8])
+    other = dict(type="bar", x=[1, 2], y=[0, 1])
+    pane = window(window_args(data=[large, small, other], opts={"max_points": None}))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 1}}, 500, 50, 4, 4
+    )
+    assert jsonpatch.apply_patch(before, ops) == pane
+    assert all(large[key] == [3] for key in ("x", "y", "z", "text"))
+    assert large["marker"] == {"size": [3], "color": ["c"]}
+    assert pane["content"]["data"][1:] == before["content"]["data"][1:]
+
+
+def test_rolling_limit_leaves_a_2d_mesh_whole():
+    mesh = dict(plot_data(x=[0, 1, None], y=[0, 1, None]), meta="mesh")
+    pane = window(window_args(data=[mesh], opts={"max_points": 1}))
+    assert pane["content"]["data"][0]["x"] == [0, 1, None]
+    assert pane["content"]["data"][0]["y"] == [0, 1, None]
+
+
+def test_oversized_rolling_batch_then_empty_batch():
+    pane = window(window_args(data=[plot_data(x=[0], y=[0])], opts={"max_points": 2}))
+    for batch in ([1, 2, 3, 4, 5], []):
+        before = copy.deepcopy(pane)
+        args = dict(append_args(), data=[dict(type="scatter", x=batch[:], y=batch[:])])
+        pane, ops = UpdateHandler.update_packet(pane, args, 500, 50, 4, 4)
+        assert pane["content"]["data"][0]["x"] == [4, 5]
+        assert jsonpatch.apply_patch(before, ops) == pane
+        assert bool(ops) == bool(batch)
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+@pytest.mark.parametrize("labels", [["a", "b", "c"], "shared"])
+def test_rolling_implicit_axis_keeps_coordinates_and_hover_labels(axis, labels):
+    values = "y" if axis == "x" else "x"
+    trace = {
+        "type": "scatter",
+        values: [1, 2, 3],
+        axis + "0": 10,
+        "d" + axis: 2,
+        "hovertext": copy.copy(labels),
+    }
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace[values] == [2, 3]
+    assert trace[axis + "0"] == 12
+    assert trace["hovertext"] == (["b", "c"] if isinstance(labels, list) else "shared")
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_keeps_plotted_pairs_and_customdata():
+    trace = plot_data(x=[0, 1, 2, 3], y=[10, 11, 12])
+    trace["customdata"] = ["a", "b", "c"]
+    pane = window(window_args(data=[trace], opts={"max_points": 2}))
+    assert (trace["x"], trace["y"], trace["customdata"]) == (
+        [1, 2],
+        [11, 12],
+        ["b", "c"],
+    )
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane,
+        dict(append_args(), data=[dict(type="scatter", x=[3, 4], y=[13])]),
+        500,
+        50,
+        4,
+        4,
+    )
+    assert (trace["x"], trace["y"], trace["customdata"]) == ([2, 3], [12, 13], ["c"])
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_implicit_zero_step_uses_plotly_unit_step():
+    trace = dict(type="scatter", y=[1, 2, 3], x0=10, dx=0)
+    window(window_args(data=[trace], opts={"max_points": 2}))
+    assert trace == dict(type="scatter", y=[2, 3], x0=11, dx=0)
+
+
+def test_rolling_limit_trims_multicategory_samples_within_rows():
+    trace = plot_data(
+        x=[["A", "A", "B", "B"], ["a", "b", "c", "d"]], y=[10, 11, 12, 13]
+    )
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["x"] == [["B", "B"], ["c", "d"]]
+    assert trace["y"] == [12, 13]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_trims_every_per_point_attribute():
+    trace = plot_data(x=[0, 1, 2], y=[0, 1, 2])
+    trace.update(
+        textposition=["top center", "bottom center", "middle right"],
+        hovertemplate=["h0", "h1", "h2"],
+        textfont={"size": [8, 9, 10], "family": "serif"},
+        marker={
+            "symbol": ["circle", "square", "x"],
+            "opacity": 0.5,
+            "line": {"width": [1, 2, 3]},
+        },
+    )
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["textposition"] == ["bottom center", "middle right"]
+    assert trace["hovertemplate"] == ["h1", "h2"]
+    assert trace["textfont"] == {"size": [9, 10], "family": "serif"}
+    assert trace["marker"] == {
+        "symbol": ["square", "x"],
+        "opacity": 0.5,
+        "line": {"width": [2, 3]},
+    }
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_rolling_limit_rebases_selected_point_indices():
+    trace = plot_data(x=[0, 1, 2, 3], y=[0, 1, 2, 3])
+    trace["selectedpoints"] = [0, 1, 3]
+    pane = window(window_args(data=[trace]))
+    before = copy.deepcopy(pane)
+    pane, ops = UpdateHandler.update_packet(
+        pane, {"opts": {"max_points": 2}}, 500, 50, 4, 4
+    )
+    assert trace["x"] == [2, 3]
+    assert trace["selectedpoints"] == [1]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def labelled_pane(text=None, size=None, n_points=2):
+    """A scatter pane with the given labels and marker sizes."""
+    pane = plot_pane(n_points=n_points)
+    trace = pane["content"]["data"][0]
+    if text is not None:
+        trace["text"] = text
+    if size is not None:
+        trace["marker"] = {"size": size}
+    return pane
+
+
+def labelled_args(text=None, size=None, **extra):
+    """An update of two points with the given labels and marker sizes."""
+    args = trace_append_args(n_points=2, **extra)
+    if text is not None:
+        args["data"][0]["text"] = text
+    if size is not None:
+        args["data"][0]["marker"] = {"size": size}
+    return args
+
+
+@pytest.mark.parametrize(
+    "old, new, expected, fast",
+    [
+        (["a", "b"], ["c", "d"], ["a", "b", "c", "d"], True),
+        (["a", "b"], "c", ["a", "b", "c", "c"], True),
+        (["a", "b"], None, ["a", "b", "", ""], True),
+        (["a", "b"], ["c"], ["a", "b", "c", ""], True),
+        ("a", "c", "a", True),
+        (None, ["c", "d"], ["", "", "c", "d"], False),
+        ("a", ["c", "d"], ["a", "a", "c", "d"], False),
+        (["a"], ["c", "d"], ["a", "", "c", "d"], False),
+        (["a", "b", "extra"], ["c", "d"], ["a", "b", "c", "d"], False),
+    ],
+)
+def test_append_keeps_text_labels_in_step_with_points(old, new, expected, fast):
+    pane, args = labelled_pane(text=old), labelled_args(text=new)
+    assert UpdateHandler.appendable(pane, args) is fast
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["text"] == expected
+
+
+@pytest.mark.parametrize(
+    "old, new, expected, fast",
+    [
+        ([5, 10], [20, 30], [5, 10, 20, 30], True),
+        ([5, 10], 20, [5, 10, 20, 20], True),
+        ([5, 10], None, [5, 10, 6, 6], True),
+        ([5, 10], [20], [5, 10, 20, 6], True),
+        (10, 20, 10, True),
+        (10, [20, 30], [10, 10, 20, 30], False),
+        (None, [20, 30], [6, 6, 20, 30], False),
+    ],
+)
+def test_append_keeps_marker_sizes_in_step_with_points(old, new, expected, fast):
+    pane, args = labelled_pane(size=old), labelled_args(size=new)
+    assert UpdateHandler.appendable(pane, args) is fast
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["size"] == expected
+
+
+def test_labels_realign_after_an_append_without_any():
+    pane = labelled_pane(text=["a", "b"])
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(), *CAPS)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(text=["e", "f"]), *CAPS)
+    assert pane["content"]["data"][0]["text"] == ["a", "b", "", "", "e", "f"]
+
+
+def test_replace_swaps_labels_and_sizes():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    args = labelled_args(text=["c", "d"], size=[20, 30], append=False)
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["c", "d"]
+    assert trace["marker"]["size"] == [20, 30]
+
+
+def test_replace_pads_short_labels_and_sizes():
+    pane = labelled_pane()
+    args = labelled_args(text=["c"], size=[20], append=False)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["c", ""]
+    assert trace["marker"]["size"] == [20, 6]
+
+
+def test_replace_of_the_same_points_keeps_labels_and_sizes_not_resent():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    args = labelled_args(size=10, append=False)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["a", "b"]
+    assert trace["marker"]["size"] == [5, 10]
+
+
+@pytest.mark.parametrize("size, marker", [(10, {"size": 10}), (None, {})])
+def test_replace_with_another_point_count_drops_old_labels_and_sizes(size, marker):
+    pane = labelled_pane(text=["a", "b", "c"], size=[5, 10, 15], n_points=3)
+    before = copy.deepcopy(pane)
+    args = labelled_args(size=size, append=False)
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert "text" not in trace
+    assert trace["marker"] == marker
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+def test_replace_counts_multicategory_points_within_a_row():
+    pane = labelled_pane(text=["a", "b"])
+    args = labelled_args(text=["c", "d", "e"], append=False)
+    args["data"][0].update(x=[["A", "A", "B"], ["p", "q", "r"]], y=[1, 2, 3])
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["text"] == ["c", "d", "e"]
+
+
+@pytest.mark.parametrize(
+    "append, bad",
+    [
+        (True, "missing-y"),
+        (True, "null-y"),
+        (True, "null-color"),
+        (False, "missing-y"),
+    ],
+)
+def test_a_failed_update_leaves_the_pane_untouched(append, bad):
+    pane = plot_pane(traces=2, marker=True, n_points=2)
+    for trace in pane["content"]["data"]:
+        trace["text"] = ["a", "b"]
+    args = trace_append_args(traces=2, marker=True, n_points=2, append=append)
+    for trace in args["data"]:
+        trace["text"] = ["c", "d"]
+    last = args["data"][1]
+    if bad == "missing-y":
+        del last["y"]
+    elif bad == "null-y":
+        last["y"] = None
+    else:
+        last["marker"] = {"color": None}
+    before = copy.deepcopy(pane)
+    with pytest.raises((KeyError, TypeError)):
+        UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane == before
+
+
+def test_rolling_limit_keeps_appended_labels_and_sizes_aligned():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    pane["max_points"] = 3
+    before = copy.deepcopy(pane)
+    args = labelled_args(text=["c", "d"], size=[20, 30])
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["b", "c", "d"]
+    assert trace["marker"]["size"] == [10, 20, 30]
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
+@pytest.mark.parametrize("append", [True, False])
+@pytest.mark.parametrize(
+    "current, sent, explicit, expected",
+    [
+        ("markers", "markers+text", [], "markers+text"),
+        ("lines", "markers+text", [], "lines+text"),
+        (None, "markers+text", [], "markers+text"),
+        ("markers", "text", ["mode"], "text"),
+        ("markers+text", "markers", [], "markers+text"),
+        ("markers", "lines", [], "markers"),
+    ],
+)
+def test_first_labels_update_the_display_mode(
+    append, current, sent, explicit, expected
+):
+    pane = plot_pane(n_points=2)
+    pane["content"]["data"][0]["mode"] = current
+    args = labelled_args(text=["c", "d"], append=append, explicit_opts=explicit)
+    args["data"][0]["mode"] = sent
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == expected
+
+
+def test_labels_hidden_by_the_mode_stay_hidden_on_a_later_append():
+    pane = labelled_pane(text=["a", "b"])
+    pane["content"]["data"][0]["mode"] = "markers"
+    args = labelled_args(text=["c", "d"])
+    args["data"][0]["mode"] = "markers+text"
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["mode"] == "markers"
+
+
+@pytest.mark.parametrize(
+    "append, old, new, expected",
+    [
+        (False, [5, 10], 30, 30),
+        (False, [5, 10], 10, 10),
+        (False, 10, 30, 30),
+        (True, [5, 10], 30, [5, 10, 30, 30]),
+        (True, 10, 30, [10, 10, 30, 30]),
+        (True, 10, 10, 10),
+    ],
+)
+def test_an_explicit_marker_size_is_applied(append, old, new, expected):
+    pane = labelled_pane(size=old)
+    args = labelled_args(size=new, append=append, explicit_opts=["markersize"])
+    assert_patches_agree(pane, args)
+    pane, _ = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert pane["content"]["data"][0]["marker"]["size"] == expected
+
+
+def test_replace_counts_points_on_an_implicit_x_axis():
+    pane = labelled_pane(text=["a", "b"], size=[5, 10])
+    trace = pane["content"]["data"][0]
+    del trace["x"]
+    trace.update(x0=10, dx=2)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(append=False), *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == ["a", "b"]
+    assert trace["marker"]["size"] == [5, 10]
+
+
+@pytest.mark.parametrize(
+    "text, size, kept_text, kept_size",
+    [
+        (["a"], [5], ["a", ""], [5, 6]),
+        (["a", "b", "extra"], [5, 10, 15], ["a", "b"], [5, 10]),
+    ],
+)
+def test_replace_realigns_kept_labels_and_sizes(text, size, kept_text, kept_size):
+    pane = labelled_pane(text=text, size=size)
+    pane, _ = UpdateHandler.update_packet(pane, labelled_args(append=False), *CAPS)
+    trace = pane["content"]["data"][0]
+    assert trace["text"] == kept_text
+    assert trace["marker"]["size"] == kept_size

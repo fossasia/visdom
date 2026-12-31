@@ -32,6 +32,7 @@ import builtins
 import sys
 import tracemalloc
 import types
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -154,6 +155,40 @@ def test_scrub_dict_visits_each_value_once():
     assert len(seen) == 4
 
 
+def _layout_helper_calls(capture_send, depth):
+    """Calls into the two layout helpers for one line() with nested layoutopts."""
+    nested = {"leaf": 1}
+    for _ in range(depth):
+        nested = {"k": nested}
+    opts = {"layoutopts": {"plotly": {"nested": nested}}}
+    with mock.patch.object(
+        visdom, "_scrub_dict", wraps=visdom._scrub_dict
+    ) as scrub, mock.patch.object(
+        visdom, "_normalize_title_strings", wraps=visdom._normalize_title_strings
+    ) as normalize:
+        sent = capture_send(
+            lambda v: v.line(X=np.array([1, 2]), Y=np.array([1.0, 2.0]), opts=opts)
+        )
+    shown = sent["payload"]["layout"]["nested"]
+    for _ in range(depth):
+        shown = shown["k"]
+    assert shown == {"leaf": 1}
+    return scrub.call_count, normalize.call_count
+
+
+def test_nested_layoutopts_cost_grows_linearly_with_depth(capture_send):
+    """#1908: one line() call walked 2**depth nodes of a nested layoutopts.
+
+    Both helpers on that path are counted, and each level of nesting has to
+    add the same number of calls.
+    """
+    calls = {depth: _layout_helper_calls(capture_send, depth) for depth in (3, 6, 12)}
+    for helper in range(2):
+        first = calls[6][helper] - calls[3][helper]
+        second = calls[12][helper] - calls[6][helper]
+        assert second == 2 * first
+
+
 def test_normalize_title_strings_wraps_a_bare_string():
     """plotly.js v3 rejects a bare string, so it becomes {'text': ...}."""
     assert _normalize_title_strings({"title": "Loss"}) == {"title": {"text": "Loss"}}
@@ -271,6 +306,32 @@ def test_axisformat_sets_a_range_only_when_both_bounds_are_given():
     assert _axisformat("x", {"xtickmax": 10})["range"] is None
 
 
+@pytest.mark.parametrize("axisformat", [_axisformat, _axisformat3d])
+def test_tick_limits_on_a_log_axis_become_exponents(axisformat):
+    """Plotly reads a log axis range as powers of ten, not as data values."""
+    opts = {"xtype": "log", "xtickmin": 0.01, "xtickmax": np.int64(1000)}
+    assert axisformat("x", opts)["range"] == pytest.approx([-2, 3])
+    assert opts == {"xtype": "log", "xtickmin": 0.01, "xtickmax": 1000}
+
+
+def test_tick_limits_are_converted_only_on_the_log_axis():
+    opts = {"xtickmin": 1, "xtickmax": 10, "ytype": "log"}
+    opts.update(ytickmin=1, ytickmax=10)
+    assert _axisformat("x", opts)["range"] == [1, 10]
+    assert _axisformat("y", opts)["range"] == [0, 1]
+
+
+@pytest.mark.parametrize("axisformat", [_axisformat, _axisformat3d])
+@pytest.mark.parametrize("low", [0, -1, float("nan"), "a", True, np.True_])
+def test_a_tick_limit_a_log_axis_cannot_show_is_ignored(axisformat, low):
+    """It warns and leaves the axis to autorange."""
+    opts = {"xtype": "log", "xtickmin": low, "xtickmax": 10}
+    with pytest.warns(UserWarning, match="xtickmin and xtickmax"):
+        axis = axisformat("x", opts)
+    assert axis["range"] is None
+    assert axis["type"] == "log"
+
+
 def test_axisformat_keeps_the_axes_independent():
     """The xy prefix means a y option never leaks onto the x axis."""
     opts = {"xlabel": "epoch", "ylabel": "loss"}
@@ -296,6 +357,35 @@ def test_axisformat3d_computes_nticks_from_the_step():
     assert isinstance(axis["nticks"], float)
 
 
+def test_axisformat3d_computes_log_nticks_from_the_exponents():
+    """On a log axis the span and the step are both in powers of ten."""
+    opts = {"ztype": "log", "ztickmin": 1, "ztickmax": 1000, "ztickstep": 1}
+    assert _axisformat3d("z", opts)["nticks"] == pytest.approx(3)
+
+
+@pytest.mark.parametrize("low", [0, "a"])
+def test_axisformat3d_drops_nticks_with_a_rejected_log_range(low):
+    opts = {"ztype": "log", "ztickmin": low, "ztickmax": 10, "ztickstep": 1}
+    with pytest.warns(UserWarning, match="ztickmin and ztickmax"):
+        axis = _axisformat3d("z", opts)
+    assert axis["range"] is None
+    assert axis["nticks"] is None
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"ztickmin": 0, "ztickmax": 10, "ztickstep": 0},
+        {"ztickmin": "2024-01-01", "ztickmax": "2024-02-01", "ztickstep": "D1"},
+        {"ztype": "log", "ztickmin": 1, "ztickmax": 1000, "ztickstep": 0},
+    ],
+)
+def test_axisformat3d_drops_nticks_for_a_zero_step_or_date_bounds(opts):
+    axis = _axisformat3d("z", opts)
+    assert axis["nticks"] is None
+    assert axis["dtick"] == opts["ztickstep"]
+
+
 def test_axisformat3d_needs_bounds_before_it_uses_a_step():
     """Without a range there is nothing to divide, so nticks stays None."""
     assert _axisformat3d("z", {"zlabel": "d", "ztickstep": 2})["nticks"] is None
@@ -311,6 +401,35 @@ def test_axisformat3d_applies_a_lone_tick_step():
     axis = _axisformat3d("z", {"ztickstep": 2})
     assert axis["dtick"] == 2
     assert axis["nticks"] is None
+
+
+@pytest.mark.parametrize("show", [True, False])
+def test_axisformat3d_carries_tick_visibility(show):
+    """``opts.xtick`` reaches a 3d axis as ``showticklabels``, as in 2d.
+
+    The option was part of the gate, so it built an axis, but the axis it
+    built had no field for it and the ticks stayed visible either way.
+    """
+    for xyz in "xyz":
+        axis = _axisformat3d(xyz, {xyz + "tick": show})
+        assert axis["showticklabels"] is show
+
+
+@pytest.mark.parametrize(
+    "plot",
+    [
+        lambda v, opts: v.scatter(np.random.rand(4, 3), opts=opts),
+        lambda v, opts: v.surf(np.random.rand(3, 3), opts=opts),
+        lambda v, opts: v.mesh(np.random.rand(4, 3), opts=opts),
+    ],
+    ids=["scatter3d", "surf", "mesh3d"],
+)
+def test_3d_plots_hide_tick_labels_on_request(capture_send, plot):
+    opts = {"xtick": False, "ytick": False, "ztick": False}
+    sent = capture_send(lambda v: plot(v, opts))
+    scene = sent["payload"]["layout"]["scene"]
+    for axis in ("xaxis", "yaxis", "zaxis"):
+        assert scene[axis]["showticklabels"] is False
 
 
 def test_opts2layout_builds_flat_axes_in_2d():
@@ -340,6 +459,57 @@ def test_opts2layout_nests_three_axes_in_a_scene_in_3d():
 def test_opts2layout_margin_defaults(opts, is3d, expected):
     """The margins differ on both is3d and tight_layout; top differs on both."""
     assert _opts2layout(opts, is3d=is3d)["margin"] == expected
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {},
+        {"xlabel": "epoch"},
+        {"layoutopts": {"plotly": {"xaxis": {"type": "log"}}}},
+    ],
+    ids=["no-axis-opts", "one-label", "plotly-axis"],
+)
+def test_opts2layout_tight_layout_sizes_both_axes(opts):
+    """Zero margins would cut off the tick labels without automargin."""
+    layout = _opts2layout({"tight_layout": True, **opts})
+    assert layout["xaxis"]["automargin"] is True
+    assert layout["yaxis"]["automargin"] is True
+
+
+def test_opts2layout_tight_layout_keeps_an_explicit_automargin():
+    """A Plotly setting from the caller wins, and their dict is not changed."""
+    xaxis = {"automargin": False}
+    yaxis = {"type": "log"}
+    opts = {
+        "tight_layout": True,
+        "layoutopts": {"plotly": {"xaxis": xaxis, "yaxis": yaxis}},
+    }
+    layout = _opts2layout(opts)
+    assert layout["xaxis"] == {"automargin": False}
+    assert layout["yaxis"] == {"type": "log", "automargin": True}
+    assert xaxis == {"automargin": False}
+    assert yaxis == {"type": "log"}
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_opts2layout_tight_layout_sizes_secondary_axes(partial):
+    plotly = {
+        "xaxis2": {"overlaying": "x", "automargin": False},
+        "yaxis2": {"overlaying": "y"},
+    }
+    opts = {"tight_layout": True, "layoutopts": {"plotly": plotly}}
+    layout = _opts2layout(opts, partial=partial)
+    assert layout["xaxis2"]["automargin"] is False
+    assert layout["yaxis2"] == {"overlaying": "y", "automargin": True}
+    assert plotly["yaxis2"] == {"overlaying": "y"}
+
+
+def test_opts2layout_tight_layout_adds_no_flat_axes_in_3d():
+    """A 3d plot has no cartesian axes to size."""
+    layout = _opts2layout({"tight_layout": True}, is3d=True)
+    assert "xaxis" not in layout
+    assert "yaxis" not in layout
 
 
 def test_opts2layout_margins_can_be_overridden_individually():
@@ -609,6 +779,15 @@ def test_line_color_check_returns_hex_strings():
     ]
 
 
+def test_line_color_check_accepts_integer_valued_floats():
+    """Integer-valued floats are converted with np.uint8, like the marker colours."""
+    assert _lineColorCheck(np.array([[255.0, 0.0, 0.0]]), 1) == ["#ff0000"]
+    assert _lineColorCheck(np.array([[0.0, 128.0, 255.0], [1.0, 2.0, 3.0]]), 2) == [
+        "#0080ff",
+        "#010203",
+    ]
+
+
 @requires_assertions
 @pytest.mark.parametrize(
     "lc, K, message",
@@ -618,6 +797,10 @@ def test_line_color_check_returns_hex_strings():
         (np.array([[-1, 0, 0]]), 1, "line colors have to be >= 0"),
         (np.array([[256, 0, 0]]), 1, "line colors have to be <= 255"),
         (np.array([[0.5, 0.0, 0.0]]), 1, "line colors are assumed to be ints"),
+        (np.array([255, 0, 0]), 3, "lc should be a 2-D Kx3 ndarray"),
+        (np.array([[255, 0]]), 1, "lc should be a 2-D Kx3 ndarray"),
+        (np.array([[255, 0, 0, 0]]), 1, "lc should be a 2-D Kx3 ndarray"),
+        (np.zeros((1, 3, 1)), 1, "lc should be a 2-D Kx3 ndarray"),
     ],
 )
 def test_line_color_check_rejects_bad_input(lc, K, message):

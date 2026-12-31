@@ -38,7 +38,17 @@ Note that the variables `$ANACONDA_FOLDER`, `$PYTHON_VERSION`, and
 if you are installing from source or using another method of installing
 dependencies, the folder to use may be different.
 
-* View the `download.sh` script and either execute it to automatically download the resources or manually download all the files that it requests.
+* Static assets are downloaded automatically when starting the server via the
+  CLI (`visdom` or `python -m visdom.server`) through
+  `visdom/server/build.py` (`py/visdom/server/build.py` in a source checkout).
+  You can trigger the download directly with:
+  ```bash
+  python -c "from visdom.server.build import download_scripts; download_scripts()"
+  ```
+  or inspect `visdom/server/build.py` to download the files manually into
+  `static/js/` and `static/css/` under the installed `visdom` directory, using
+  the filenames specified in `ext_files` (and MathJax under
+  `static/js/mathjax/<version>/es5/`).
 
 * Restart the visdom server, try again, and check the JavaScript Console to
 confirm all dependencies are found.
@@ -128,11 +138,33 @@ We welcome the use of AI tools to assist in writing, debugging, or understanding
 
 Blindly copy-pasting AI-generated code that you cannot explain or debug is not permitted. As the contributor, you are responsible for the correctness and maintenance of the code you submit.
 
+Mark whether you used AI in the [PR template](PULL_REQUEST_TEMPLATE.md).
+If you did, end your part of the description, above any automated summaries,
+with `Created with <Model> in <Harness/IDE>, run from <Environment>.`
+
+If AI helped with a review, end the review summary, change request or
+inline comment with `Reviewed with <Model> in <Harness/IDE>, run from <Environment>.`
+Name only tools you used. Include the model version when known and omit unknown
+details. See the [attribution rules](AGENTS.md#ai-attribution-rules).
+
 
 ## Pull Requests
 We actively welcome your pull requests.
 
-1. Fork the repo and create your branch from `dev`.
+Keep at most **three open pull requests** in this repository at a time. Open
+each PR ready for review. Keep work in progress on your fork instead of opening
+a draft. Once you have three open PRs, wait for review and address the feedback.
+Open another when a reviewed PR merges or closes and a slot is available.
+
+Follow the [self-review workflow](.github/skills/pr-self-review/SKILL.md).
+Review the final diff yourself and run the relevant checks. If you used a coding
+agent, have it review the final diff too. After opening the PR, post one short
+TL;DR comment with the reviewed commit, fixes, test results and remaining questions.
+If AI helped with the review, name the tools you used in the final
+[review attribution line](#ai-usage-guidelines).
+After each push, review the new diff and update the same comment.
+
+1. Fork the repo, create your branch from `dev`, and target `dev` when opening your pull request.
 2. If you've added code that should be tested, add tests. For Python, see [Python Tests](#python-tests) below.
 3. If you've changed APIs, update the documentation.
 4. Ensure the Lua and Python interfaces to Visdom are in sync.
@@ -140,9 +172,29 @@ We actively welcome your pull requests.
 6. Add demos for new features. Ensure the demos work.
 7. Make sure your code lints.
     - For JavaScript-Files, use `npm lint`
-    - For Python-Files, use `black py` (`pip install black==23.1`)
-    - To do that automatically before each `git commit`, enable pre-commit hooks: `pre-commit install`.
+    - For Python-Files, use `black py` (`pip install black==25.11.0`)
+    - [Set up pre-commit hooks](#pre-commit-hooks) to check staged files before each commit.
 8. If you haven't already, complete the Contributor License Agreement ("CLA").
+
+
+## Pre-commit hooks
+
+The pinned Black 25.11.0 hook supports Python 3.14, which removed
+`ast.Str` used by Black 23.1.0. Use Python 3.12 or 3.13 for the project
+environment. From the repository root, start with a fresh `.venv`.
+For Python 3.13, use `python3.13` or `py -3.13`.
+
+In Windows Command Prompt, replace the first line below with
+`py -3.12 -m venv .venv && .venv\Scripts\activate.bat`, then run the second line.
+
+```sh
+python3.12 -m venv .venv && . .venv/bin/activate &&
+python -m pip install pre-commit && pre-commit install
+```
+
+Clearing the shared cache makes other repositories download and rebuild
+their hooks on the next run. If pre-commit cached the old Black hook under Python 3.14,
+run `pre-commit clean` once with the new environment active.
 
 
 ## Python Tests
@@ -237,14 +289,14 @@ If you add or change functions, feel free to adjust the tests or add new ones if
 To run the predefined tests
 
 **using the Playwright UI**:
-1. Run `npx playwright install chromium` on first setup.
+1. Run `npx playwright install chromium firefox` on first setup.
 2. Run `npm run build` *or* `npm run dev` to compile the frontend code.
 3. Make sure port `8098` is available; Playwright starts an isolated Visdom
    server automatically.
 4. Run `npm run test:gui` and select the specs to inspect.
 
 **as CLI tests**:
-1. Run `npx playwright install chromium` on first setup.
+1. Run `npx playwright install chromium firefox` on first setup.
 2. Run `npm run build` *or* `npm run dev` to compile the frontend code.
 3. Run the WebSocket suite with `npm test`.
 4. Run the same functional tests with frontend polling using

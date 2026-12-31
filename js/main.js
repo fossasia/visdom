@@ -34,7 +34,6 @@ import ApiContext from './api/ApiContext';
 import ApiProvider from './api/ApiProvider';
 import EventSystem from './EventSystem';
 import EnvModal from './modals/EnvModal';
-import ViewModal from './modals/ViewModal';
 import TextPane from './panes/TextPane';
 import {
   DEFAULT_LAYOUT,
@@ -49,7 +48,7 @@ import ToastContainer from './toasts/ToastContainer';
 import { showToast } from './toasts/toastEvents';
 import ConnectionIndicator from './topbar/ConnectionIndicator';
 import EnvControls from './topbar/EnvControls';
-import FilterControls from './topbar/FilterControls';
+import FilterControls, { parseFilterRegex } from './topbar/FilterControls';
 import ViewControls from './topbar/ViewControls';
 import WorkspaceBadge from './topbar/WorkspaceBadge';
 import WidthProvider from './Width';
@@ -70,9 +69,18 @@ const safeJsonParse = (raw, fallback, onError) => {
   }
 };
 
+// Only a /compare/ page joins several envs with '+'; an env name may contain
+// it too. The route is whichever of /env/ and /compare/ comes first.
+const isComparePage = () => {
+  const path = window.location.pathname || '';
+  const env = path.indexOf('/env/');
+  const compare = path.indexOf('/compare/');
+  return compare !== -1 && (env === -1 || compare < env);
+};
+
 var use_envs = null;
 if (ACTIVE_ENV !== '') {
-  if (ACTIVE_ENV.indexOf('+') > -1) {
+  if (isComparePage()) {
     // Compare case
     use_envs = ACTIVE_ENV.split('+');
   } else {
@@ -184,8 +192,7 @@ const App = () => {
   const [undoCounts, setUndoCounts] = useState({});
 
   // user-changeable
-  const [showEnvModal, setShowEnvModal] = useState(false);
-  const [showViewModal, setShowViewModal] = useState(false);
+  const [envTask, setEnvTask] = useState(null);
   const [focusedPaneID, setFocusedPaneID] = useState(null);
   const [selection, setSelection] = useState({
     envIDs: use_envs,
@@ -209,7 +216,13 @@ const App = () => {
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
   const latestRef = useRef({});
-  latestRef.current = { selection, sessionInfo, filterString, focusedPaneID };
+  latestRef.current = {
+    selection,
+    sessionInfo,
+    filterString,
+    focusedPaneID,
+    storeData,
+  };
 
   // --------------------- //
   // grid helper functions //
@@ -238,13 +251,12 @@ const App = () => {
   const keyLS = (key) => selection.envIDs[0] + '_' + key;
 
   // Ensure the regex filter is valid
-  const getValidFilter = (filter) => {
-    try {
-      return new RegExp(filter, 'i');
-    } catch (e) {
-      return new RegExp('', 'i');
-    }
-  };
+  const getValidFilter = (filter) => parseFilterRegex(filter).regex;
+
+  const filterValidation = useMemo(
+    () => parseFilterRegex(filterString),
+    [filterString]
+  );
 
   const showSavedStateRecoveryToast = () => {
     if (savedStateRecoveryToastShown.current) return;
@@ -290,22 +302,27 @@ const App = () => {
       _timeoutID.current = setTimeout(processBatchedPanes, 100);
       return;
     }
-    let newPanes = Object.assign({}, storeData.panes);
-    let newLayout = storeData.layout.slice();
+    let base = latestRef.current.storeData;
+    let newPanes = Object.assign({}, base.panes);
+    let newLayout = base.layout.slice();
 
     let pendingPanes = _pendingPanes.current;
     _pendingPanesVersions.current = {};
     _pendingPanes.current = [];
-    pendingPanes.forEach((pane) => {
-      processPane(pane, newPanes, newLayout);
-    });
     _timeoutID.current = null;
 
-    setStoreData((prev) => ({
-      ...prev,
+    let layoutChanged = false;
+    pendingPanes.forEach((pane) => {
+      if (processPane(pane, newPanes, newLayout)) layoutChanged = true;
+    });
+
+    let nextStoreData = {
+      ...base,
       panes: newPanes,
-      layout: newLayout,
-    }));
+      layout: layoutChanged ? newLayout : base.layout,
+    };
+    latestRef.current.storeData = nextStoreData;
+    setStoreData(nextStoreData);
   };
 
   // process single pane
@@ -328,6 +345,7 @@ const App = () => {
     }
 
     let exists = newPane.id in newPanes;
+    let prevPane = exists ? newPanes[newPane.id] : null;
     newPanes[newPane.id] = newPane;
 
     if (!exists) {
@@ -375,21 +393,41 @@ const App = () => {
       }
 
       newLayout.push(paneLayout);
-    } else {
-      let currLayout = getLayoutItem(newLayout, newPane.id);
-      if (newPane.width) currLayout.w = p2w(newPane.width);
-      if (newPane.height)
-        currLayout.h = Math.ceil(p2h(newPane.height + PANE_TITLE_BAR_HEIGHT));
-      if (newPane.content && newPane.content.caption) currLayout.h += 1;
+      return true;
     }
+
+    let currLayout = getLayoutItem(newLayout, newPane.id);
+    if (!currLayout) return false;
+
+    let prev = prevPane || {};
+    let hadCaption = Boolean(prev.content && prev.content.caption);
+    let hasCaption = Boolean(newPane.content && newPane.content.caption);
+
+    let w =
+      newPane.width && newPane.width !== prev.width
+        ? p2w(newPane.width)
+        : currLayout.w;
+    let h = currLayout.h;
+    if (
+      newPane.height &&
+      (newPane.height !== prev.height || hasCaption !== hadCaption)
+    ) {
+      h = Math.ceil(p2h(newPane.height + PANE_TITLE_BAR_HEIGHT));
+      if (hasCaption) h += 1;
+    }
+    if (w === currLayout.w && h === currLayout.h) return false;
+
+    newLayout[newLayout.indexOf(currLayout)] = { ...currLayout, w: w, h: h };
+    return true;
   };
 
   // Apply patch or queries window depending on if we know of the window
   // to be processed soon and matching the expected version.
   const updateWindow = (cmd) => {
+    let knownPanes = latestRef.current.storeData.panes;
     if (
-      (cmd.win in storeData.panes &&
-        cmd.version == storeData.panes[cmd.win].version + 1) ||
+      (cmd.win in knownPanes &&
+        cmd.version == knownPanes[cmd.win].version + 1) ||
       (cmd.win in _pendingPanesVersions.current &&
         cmd.version == _pendingPanesVersions.current[cmd.win] + 1)
     ) {
@@ -481,14 +519,21 @@ const App = () => {
   };
 
   // remove paneID from pane list
-  // (also tell server)
-  const closePane = (paneID, keepPosition = false, setState = true) => {
+  // (also tell server, unless it is the one that closed the pane)
+  const closePane = (
+    paneID,
+    keepPosition = false,
+    setState = true,
+    tellServer = true
+  ) => {
     if (latestRef.current.sessionInfo.readonly) {
       return;
     }
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
-      sendPaneClose(paneID, latestRef.current.selection.envIDs[0]);
+      if (tellServer) {
+        sendPaneClose(paneID, latestRef.current.selection.envIDs[0]);
+      }
     }
 
     if (setState) {
@@ -535,6 +580,8 @@ const App = () => {
     setSelection((prev) => ({
       ...prev,
       envIDs: selectedNodes,
+      layoutID:
+        selectedNodes[0] !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
     setStoreData((prev) => ({
       ...prev,
@@ -655,6 +702,7 @@ const App = () => {
     setSelection((prev) => ({
       ...prev,
       envIDs: [env],
+      layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
   };
 
@@ -763,7 +811,6 @@ const App = () => {
     setStoreData((prev) => {
       let layoutMap = envLayoutList.get(layoutID);
       let sorted = sortLayout(prev.layout);
-      let old_sorted = sorted.slice();
       let newPanes = Object.assign({}, prev.panes);
 
       // Sort out things that were filtered away
@@ -782,7 +829,7 @@ const App = () => {
             return diff;
           }
         }
-        return old_sorted.indexOf(a) - old_sorted.indexOf(b); // stable sort
+        return 0; // Stable sort preserves the existing order for ties.
       });
 
       // The bin packer indexes its dimensions by pane order, so initialize it
@@ -858,7 +905,7 @@ const App = () => {
     }
     let layoutLists = new Map();
     for (let envName of Object.keys(layoutsObj)) {
-      let layoutList = new Map();
+      let layoutList = new Map([[DEFAULT_LAYOUT, new Map()]]);
       for (let layoutName of Object.keys(layoutsObj[envName])) {
         let layoutMap = new Map();
         for (let contentID of Object.keys(layoutsObj[envName][layoutName])) {
@@ -868,7 +915,7 @@ const App = () => {
       }
       layoutLists.set(envName, layoutList);
     }
-    let currList = getCurrLayoutList();
+    let currList = layoutLists.get(selection.envIDs[0]) || new Map();
     let layoutID = selection.layoutID;
     if (!currList.has(selection.layoutID)) {
       // If the current view was deleted by someone else (eek)
@@ -910,20 +957,17 @@ const App = () => {
     }));
   };
 
-  const onLayoutDelete = (layoutName) => {
-    // Deletes the selected view, pushes to server
-    let layoutLists = storeMeta.layoutLists;
-    let layoutKeys = Array.from(layoutLists.get(selection.envIDs[0]).keys());
-    layoutLists.get(selection.envIDs[0]).delete(layoutName);
+  const onLayoutDelete = (name) => {
+    const layoutLists = new Map(storeMeta.layoutLists);
+    const env = selection.envIDs[0];
+    const views = new Map(layoutLists.get(env));
+    if (name === DEFAULT_LAYOUT || !views.delete(name)) return;
+    layoutLists.set(env, views);
     sendLayoutsSave(layoutLists);
-    setStoreMeta((prev) => ({
-      ...prev,
-      layoutLists: layoutLists,
-    }));
-    setSelection((prev) => ({
-      ...prev,
-      layoutID: layoutKeys[0] == layoutName ? layoutKeys[1] : layoutKeys[0],
-    }));
+    setStoreMeta((prev) => ({ ...prev, layoutLists }));
+    if (!views.has(selection.layoutID)) {
+      setSelection((prev) => ({ ...prev, layoutID: DEFAULT_LAYOUT }));
+    }
   };
 
   // -------
@@ -996,7 +1040,7 @@ const App = () => {
       if (item !== undefined) layoutById.set(item.i, item);
     }
 
-    let filter = getValidFilter(filterString);
+    let filter = filterValidation.regex;
 
     return Object.keys(storeData.panes).map((id) => {
       let pane = storeData.panes[id];
@@ -1056,7 +1100,7 @@ const App = () => {
   }, [
     storeData.panes,
     storeData.layout,
-    filterString,
+    filterValidation,
     focusedPaneID,
     selection.envIDs,
   ]);
@@ -1127,28 +1171,23 @@ const App = () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  let modals = [
+  const envModal = (
     <EnvModal
-      key="EnvModal"
       activeEnv={selection.envIDs[0]}
       envList={storeMeta.envList}
       onEnvDelete={onEnvDelete}
       onEnvSave={onEnvSave}
       onTagsSave={onTagsSave}
       tags={storeMeta.tagsByEnv}
-      onModalClose={() => setShowEnvModal(false)}
-      show={showEnvModal}
-    />,
-    <ViewModal
-      key="ViewModal"
+      task={envTask}
+      onTaskChange={setEnvTask}
+      onModalClose={() => setEnvTask(null)}
       activeLayout={selection.layoutID}
       layoutList={getCurrLayoutList()}
-      onModalClose={() => setShowViewModal(false)}
-      onLayoutDelete={onLayoutDelete.bind(this)}
-      onLayoutSave={onLayoutSave.bind(this)}
-      show={showViewModal}
-    />,
-  ];
+      onLayoutDelete={onLayoutDelete}
+      onLayoutSave={onLayoutSave}
+    />
+  );
 
   let envControls = (
     <EnvControls
@@ -1160,7 +1199,7 @@ const App = () => {
         wordBreak: 'break-all',
       }}
       onEnvClear={closeAllPanes}
-      onEnvManageButton={() => setShowEnvModal(!showEnvModal)}
+      onEnvManageButton={() => setEnvTask('General')}
       onEnvSelect={onEnvSelect}
       showAllEnvWindows={showAllEnvWindows}
       onToggleShowAll={() => {
@@ -1183,7 +1222,7 @@ const App = () => {
         relayout();
       }}
       onViewChange={updateToLayout}
-      onViewManageButton={() => setShowViewModal(!showViewModal)}
+      onViewManageButton={() => setEnvTask('Views')}
       canUndo={
         selection.envIDs.length === 1 &&
         (undoCounts[selection.envIDs[0]] || 0) > 0
@@ -1196,6 +1235,7 @@ const App = () => {
   let filterControl = (
     <FilterControls
       filter={filterString}
+      error={filterValidation.error}
       onFilterChange={(ev) => {
         let nextFilterString = ev.target.value;
         setFilterString(nextFilterString);
@@ -1209,16 +1249,9 @@ const App = () => {
   );
   let connectionIndicator = <ConnectionIndicator onClick={toggleOnlineState} />;
 
-  const onDisconnect = (_socket) => {
-    // check if is mounted. error can appear on unmounted component
-    if (mounted.current) {
-      callbacks.current.push(() => {
-        _socket.current = null;
-      });
-    }
-  };
-
-  const onCloseMessage = closePane;
+  // Sending the close back would delete a pane that a script has already
+  // created again under the same id.
+  const onCloseMessage = (paneID) => closePane(paneID, false, true, false);
   apiHandlers.current = {
     onWindowMessage,
     onLayoutMessage,
@@ -1228,13 +1261,12 @@ const App = () => {
     onTagsSync,
     onCloseMessage,
     onUndoState,
-    onDisconnect,
   };
 
   return (
     <div>
       <ToastContainer />
-      {modals}
+      {envModal}
       <div className="navbar-form navbar-default">
         <span className="navbar-brand visdom-title">visdom</span>
         <span className="topbar-divider" />
