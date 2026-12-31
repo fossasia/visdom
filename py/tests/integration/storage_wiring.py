@@ -183,10 +183,10 @@ MALFORMED_FILES = pytest.mark.parametrize(
     [
         '{"jsons": [], "reload": {}}',
         '{"jsons": {"w1": "not a pane"}, "reload": {}}',
-        "{",
     ],
-    ids=["jsons_is_a_list", "a_pane_is_a_string", "unparseable"],
+    ids=["jsons_is_a_list", "a_pane_is_a_string"],
 )
+# A file that does not parse is set aside instead: see corrupt_env_files.py.
 
 
 @MALFORMED_FILES
