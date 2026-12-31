@@ -4108,12 +4108,23 @@ class Visdom(object):
             rows = 0
         if rows < 1:
             raise ValueError("nrow should be a positive integer, got {!r}".format(nrow))
+        # Any non-negative integer index value, such as np.array(2) or torch.tensor(2).
+        try:
+            pad = (
+                -1 if isinstance(padding, (bool, np.bool_)) else operator.index(padding)
+            )
+        except TypeError:
+            pad = -1
+        if pad < 0:
+            raise ValueError(
+                "padding should be a non-negative integer, got {!r}".format(padding)
+            )
         xmaps = min(rows, nmaps)
         ymaps = int(math.ceil(float(nmaps) / xmaps))
-        height = int(tensor.shape[2] + 2 * padding)
-        width = int(tensor.shape[3] + 2 * padding)
+        height = int(tensor.shape[2] + 2 * pad)
+        width = int(tensor.shape[3] + 2 * pad)
 
-        offset = padding
+        offset = pad
         normalize = opts is not None and opts.get("normalize", False)
         if tensor.dtype != np.uint8 or normalize:
             tensor = _float_image_to_uint8(tensor.astype(np.float64), normalize)

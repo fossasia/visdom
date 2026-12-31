@@ -525,6 +525,64 @@ def test_images_takes_a_torch_nrow(offline_client, capture_send):
             offline_client.images(np.zeros((3, 3, 4, 4)), nrow=nrow)
 
 
+@pytest.mark.parametrize(
+    "padding",
+    [
+        -1,
+        1.0,
+        1.5,
+        float("inf"),
+        True,
+        False,
+        None,
+        "2",
+        np.bool_(True),
+        np.array(True),
+        np.array(-1),
+        np.array(2.0),
+        np.array([2]),
+    ],
+    ids=repr,
+)
+def test_images_refuses_a_bad_padding(offline_client, padding):
+    with pytest.raises(ValueError, match="padding should be a non-negative integer"):
+        offline_client.images(np.zeros((3, 3, 4, 4)), padding=padding)
+
+
+@pytest.mark.parametrize(
+    "padding",
+    [
+        0,
+        np.int64(2),
+        np.int8(2),
+        np.uint8(2),
+        np.array(2),
+        np.array(2, dtype=np.int8),
+        np.array(2, dtype=np.uint8),
+    ],
+    ids=repr,
+)
+def test_images_takes_an_integer_index_padding(capture_send, padding):
+    batch = np.zeros((2, 3, 4, 4), dtype=np.uint8)
+    expected = decode(capture_send(lambda v: v.images(batch, padding=int(padding))))[1]
+    actual = decode(capture_send(lambda v: v.images(batch, padding=padding)))[1]
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_images_takes_a_torch_padding(offline_client, capture_send):
+    torch = pytest.importorskip("torch")
+    batch = np.zeros((2, 3, 4, 4), dtype=np.uint8)
+    expected = decode(capture_send(lambda v: v.images(batch, padding=2)))[1]
+    for padding in (torch.tensor(2), torch.tensor(2, dtype=torch.int8)):
+        actual = decode(capture_send(lambda v: v.images(batch, padding=padding)))[1]
+        np.testing.assert_array_equal(actual, expected)
+    for padding in (torch.tensor(True), torch.tensor(2.0), torch.tensor(-1)):
+        with pytest.raises(
+            ValueError, match="padding should be a non-negative integer"
+        ):
+            offline_client.images(batch, padding=padding)
+
+
 # ---------------------------------------------------------------- images ----
 
 
