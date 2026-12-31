@@ -150,7 +150,7 @@ def restrict_to_owner(path):
     except FileNotFoundError:
         pass
     except OSError as e:
-        logging.warning("Other users may be able to read %s: %s", path, e)
+        logging.warning("Other users may be able to read a private file: %s", e)
 
 
 def set_cookie(value=None):
