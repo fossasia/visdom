@@ -27,18 +27,10 @@ class TestReadTools(VisdomHTTPTestCase):
             store.log_experiment(name, params={"name": name})
             for step, value in enumerate(values, 1):
                 store.log_metric(name, "loss", value, step)
+        trace = {"type": "scatter", "name": "curve", "x": [1], "y": [3]}
+        plot = {"type": "plot", "content": {"data": [trace]}}
         self._app.state["plot-only"] = {
-            "jsons": {
-                "chart": {"type": "text"},
-                19: {
-                    "type": "plot",
-                    "content": {
-                        "data": [
-                            {"type": "scatter", "name": "curve", "x": [1], "y": [3]}
-                        ]
-                    },
-                },
-            },
+            "jsons": {"chart": {"type": "text"}, 19: plot},
             "reload": {},
         }
         self.io_loop.run_sync(self.exercise, timeout=30)
@@ -91,41 +83,33 @@ class TestReadTools(VisdomHTTPTestCase):
                 )
                 return result.structuredContent
 
-            assert (await call("search_runs", sort_by="metric.loss", descending=False))[
-                "runs"
-            ][0]["env_id"] == "base"
-            assert (await call("get_run", env_id="base"))["params"] == {"name": "base"}
-            assert (
-                len(
-                    (await call("get_metric_history", env_id="tuned", metric="loss"))[
-                        "points"
-                    ]
-                )
-                == 2
+            search = await call("search_runs", sort_by="metric.loss", descending=False)
+            assert search["runs"][0]["env_id"] == "base"
+            run = await call("get_run", env_id="base")
+            assert run["params"] == {"name": "base"}
+            history = await call("get_metric_history", env_id="tuned", metric="loss")
+            assert len(history["points"]) == 2
+            comparison = await call(
+                "compare_runs",
+                env_ids=["base", "tuned"],
+                metric="loss",
+                statistic="min",
+                order="ascending",
             )
-            assert (
-                await call(
-                    "compare_runs",
-                    env_ids=["base", "tuned"],
-                    metric="loss",
-                    statistic="min",
-                    order="ascending",
-                )
-            )["ranking"][0]["env_id"] == "tuned"
+            assert comparison["ranking"][0]["env_id"] == "tuned"
             assert "plot-only" in (await call("list_environments"))["environments"]
             windows = (await call("inspect_environment", **metadata))["windows"]
             assert [w["win"] for w in windows] == ["19", "chart"]
-            assert (
-                await call(
-                    "inspect_environment",
-                    env_id="plot-only",
-                    window_id=windows[0]["win"],
-                    trace_index=0,
-                    limit=500,
-                )
-            )["points"] == [{"x": 1, "y": 3}]
+            page = await call(
+                "inspect_environment",
+                **metadata,
+                window_id=windows[0]["win"],
+                trace_index=0,
+                limit=500,
+            )
+            assert page["points"] == [{"x": 1, "y": 3}]
             single = await call("compare_runs", env_ids=["base"])
-            assert single["run"] == await call("get_run", env_id="base")
+            assert single["run"] == run
             for ids in ([], [str(i) for i in range(11)]):
                 assert (
                     await client.call_tool("compare_runs", {"env_ids": ids})

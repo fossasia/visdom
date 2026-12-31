@@ -19,6 +19,10 @@ from visdom.server.handlers import compact_reads
 pytestmark = pytest.mark.integration
 
 
+def plot(*traces, **metadata):
+    return {"type": "plot", "content": {"data": list(traces)}, **metadata}
+
+
 class TestStandaloneRead(auth.LoginTestCase):
     def test_read_endpoints_require_login(self):
         for path in (
@@ -58,9 +62,9 @@ class TestReadBodies(VisdomHTTPTestCase):
 
 class TestWindowIds(VisdomHTTPTestCase):
     def add_plot(self, win):
-        plot = {"id": win, "type": "plot", "content": {"data": [{"x": [0], "y": [7]}]}}
+        pane = plot({"x": [0], "y": [7]}, id=win)
         response = self.post_json(
-            "/win_data", {"eid": "main", "win": win, "data": json.dumps(plot)}
+            "/win_data", {"eid": "main", "win": win, "data": json.dumps(pane)}
         )
         assert response.code == 200, response.body
 
@@ -118,6 +122,11 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         assert response.code == status, response.body
         return json.loads(response.body) if status == 200 else None
 
+    def inspect(self, eid="charts", status=200, **args):
+        return self.read(
+            "/env_state", dict(view="summary", eid=eid, **args), status=status
+        )
+
     def test_cold_read_is_detached_and_loaded_read_refreshes_slug(self):
         manager = self._app.workspace_env_manager
         bound = []
@@ -171,116 +180,62 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
             for name in ("base", "other"):
                 store.log_experiment(name, params={"workspace_value": value})
                 store.log_metric(name, "loss", value, step=3)
-            storage.save_env(
-                "plot",
-                {
-                    "jsons": {
-                        "w": {
-                            "type": "plot",
-                            "title": "L",
-                            "content": {
-                                "data": [{"name": "loss", "x": [3], "y": [value]}]
-                            },
-                        }
-                    },
-                    "reload": {},
-                },
-            )
+            pane = plot({"name": "loss", "x": [3], "y": [value]}, title="L")
+            storage.save_env("plot", {"jsons": {"w": pane}, "reload": {}})
         for key, slug, value in (("key-v", "alpha", 1), ("key-b", "beta", 100)):
 
             def fetch(path, **args):
                 return self.read(path, dict(view="summary", **args), key, slug)
 
-            assert (
-                fetch("/experiments/search", sort_by="metric.loss")["runs"][0][
-                    "sort_value"
-                ]
-                == value
-            )
-            assert (
-                fetch("/experiments/history", eid="base", metric="loss")["points"][0][
-                    "value"
-                ]
-                == value
-            )
-            assert (
-                fetch("/experiments/compare", env_ids=["base", "other"])["metrics"][
-                    "shared"
-                ]["loss"]
-                == value
-            )
-            assert fetch("/env_state", eid="plot", win="w", trace_index=0)[
-                "points"
-            ] == [{"x": 3, "y": value}]
-            assert not (
-                Path(self.env_path)
-                / "workspaces"
-                / ("ws-a" if slug == "alpha" else "ws-b")
-                / "main.json"
-            ).exists()
+            search = fetch("/experiments/search", sort_by="metric.loss")
+            history = fetch("/experiments/history", eid="base", metric="loss")
+            compare = fetch("/experiments/compare", env_ids=["base", "other"])
+            points = fetch("/env_state", eid="plot", win="w", trace_index=0)
+            assert search["runs"][0]["sort_value"] == value
+            assert history["points"][0]["value"] == value
+            assert compare["metrics"]["shared"]["loss"] == value
+            assert points["points"] == [{"x": 3, "y": value}]
+            wid = "ws-a" if slug == "alpha" else "ws-b"
+            assert not (Path(self.env_path) / "workspaces" / wid / "main.json").exists()
         self.read("/experiments/search", {"view": "summary"}, "key-v", "beta", 403)
 
-    def test_live_plot_paging_and_legacy_replies(self):
+    def test_live_plot_paging(self):
         space = self._app.workspace_env_manager.space("ws-a")
         space.state["charts"] = {
             "jsons": {
                 "image": {"type": "image", "content": "data:image/png;base64,AAAA"},
-                "line": {
-                    "type": "plot",
-                    "title": "Loss",
-                    "content": {
-                        "data": [
-                            {"name": "duplicate", "x": [10, 20], "y": [1, 2]},
-                            {"name": "duplicate", "y": [3, 4]},
-                        ]
-                    },
-                },
+                "line": plot(
+                    {"name": "duplicate", "x": [10, 20], "y": [1, 2]},
+                    {"name": "duplicate", "y": [3, 4]},
+                    title="Loss",
+                ),
             },
             "reload": {},
         }
+        assert [w["win"] for w in self.inspect()["windows"]] == ["image", "line"]
+        assert self.inspect(win="image")["traces"] == []
+        assert self.inspect(win="line")["traces"][1]["index"] == 1
+        page = self.inspect(win="line", trace_index=1, limit=1, offset=1)
+        assert page["points"] == [{"x": None, "y": 4}]
+        self.inspect(win="absent", status=404)
+        self.inspect(win="line", trace_index=-1, status=400)
 
-        def inspect(**args):
-            return self.read("/env_state", dict(eid="charts", view="summary", **args))
-
-        assert [w["win"] for w in inspect()["windows"]] == ["image", "line"]
-        assert inspect(win="image")["traces"] == []
-        assert inspect(win="line")["traces"][1]["index"] == 1
-        assert inspect(win="line", trace_index=1, limit=1, offset=1)["points"] == [
-            {"x": None, "y": 4}
-        ]
-        self.read(
-            "/env_state",
-            {"view": "summary", "eid": "charts", "win": "absent"},
-            status=404,
-        )
-        self.read(
-            "/env_state",
-            {"view": "summary", "eid": "charts", "win": "line", "trace_index": -1},
-            status=400,
-        )
+    def test_legacy_replies_include_metrics(self):
         self.read(
             "/experiments/log",
             {"eid": "base", "action": "metrics", "metrics": {"loss": 4}},
             key="key-a",
         )
-        assert (
-            len(self.read("/experiments/search", {})["experiments"][0]["metrics"]) == 1
-        )
-        assert (
-            len(
-                self.read("/experiments/compare", {"env_ids": ["base"]})["experiments"][
-                    0
-                ]["metrics"]
-            )
-            == 1
-        )
+        for path, body in (("search", {}), ("compare", {"env_ids": ["base"]})):
+            reply = self.read("/experiments/" + path, body)
+            assert len(reply["experiments"][0]["metrics"]) == 1
 
     def test_reads_an_evicted_plot_without_rewriting_the_file(self):
         from visdom.utils.server_utils import LazyEnvData
 
         space = self._app.workspace_env_manager.space("ws-a")
         env = {
-            "jsons": {"line": {"type": "plot", "content": {"data": [{"y": [4, 2]}]}}},
+            "jsons": {"line": plot({"y": [4, 2]})},
             "reload": {},
         }
         space.storage.save_env("saved", env)
@@ -290,10 +245,7 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         lazy.unload()
         file = Path(space.storage.env_path) / "saved.json"
         modified = file.stat().st_mtime_ns
-        points = self.read(
-            "/env_state",
-            {"view": "summary", "eid": "saved", "win": "line", "trace_index": 0},
-        )
+        points = self.inspect("saved", win="line", trace_index=0)
         assert [p["y"] for p in points["points"]] == [4, 2]
         assert lazy.is_loaded
         assert file.stat().st_mtime_ns == modified
@@ -304,31 +256,18 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
             "jsons": {
                 "empty": {"type": "plot", "content": None},
                 "legacy": "unstructured pane",
-                "mixed": {
-                    "type": "plot",
-                    "content": {
-                        "data": [None, {"name": "line", "x": {"legacy": 0}, "y": [3]}]
-                    },
-                },
+                "mixed": plot(None, {"name": "line", "x": {"legacy": 0}, "y": [3]}),
             },
             "reload": {},
         }
-
-        def inspect(win, **args):
-            return self.read(
-                "/env_state", {"view": "summary", "eid": "charts", "win": win, **args}
-            )
-
-        assert inspect("empty")["traces"] == []
-        legacy = inspect("legacy")
+        assert self.inspect(win="empty")["traces"] == []
+        legacy = self.inspect(win="legacy")
         assert legacy["type"] is None and legacy["traces"] == []
-        assert [trace["index"] for trace in inspect("mixed")["traces"]] == [0, 1]
-        assert inspect("mixed", trace_index=1)["points"] == [{"x": None, "y": 3}]
-        self.read(
-            "/env_state",
-            {"view": "summary", "eid": "charts", "win": "mixed", "trace_index": 0},
-            status=400,
-        )
+        traces = self.inspect(win="mixed")["traces"]
+        assert [trace["index"] for trace in traces] == [0, 1]
+        page = self.inspect(win="mixed", trace_index=1)
+        assert page["points"] == [{"x": None, "y": 3}]
+        self.inspect(win="mixed", trace_index=0, status=400)
 
     def test_inspects_a_legacy_pane_without_opening_its_workspace(self):
         manager = self._app.workspace_env_manager
@@ -336,11 +275,10 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
             "charts",
             {"jsons": {"legacy": {"content": "unstructured pane"}}, "reload": {}},
         )
-        request = {"view": "summary", "eid": "charts", "win": "legacy"}
-        result = self.read("/env_state", request)
+        result = self.inspect(win="legacy")
         assert result["win"] == "legacy" and result["type"] is None
         assert result["traces"] == []
-        self.read("/env_state", {**request, "trace_index": 0}, status=404)
+        self.inspect(win="legacy", trace_index=0, status=404)
         assert manager.loaded_space("ws-a") is None
 
     def test_limits_and_errors_on_the_wire(self):
@@ -348,25 +286,13 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         store = ExperimentStore(storage)
         store.log_experiment("large", params={"large": "Ω" * 66000})
         store.log_metric("large", "loss", 1.0, step=1)
-        self.read(
-            "/experiments/compare",
-            {"view": "summary", "env_ids": ["large", "absent"]},
-            status=404,
-        )
-        self.read(
-            "/experiments/compare",
-            {"view": "summary", "env_ids": ["large"]},
-            status=422,
-        )
+        for ids, status in [(["large", "absent"], 404), (["large"], 422)]:
+            body = {"view": "summary", "env_ids": ids}
+            self.read("/experiments/compare", body, status=status)
         self.read("/experiments/search", {"view": "summary", "limit": 51}, status=400)
-        self.read(
-            "/experiments/history",
-            {"eid": "large", "metric": "loss", "limit": 501},
-            status=400,
-        )
-        self.read(
-            "/experiments/history", {"eid": "large", "metric": "missing"}, status=404
-        )
+        history = "/experiments/history"
+        self.read(history, dict(eid="large", metric="loss", limit=501), status=400)
+        self.read(history, dict(eid="large", metric="missing"), status=404)
 
     def test_counts_samples_for_3d_scatter_and_histograms(self):
         space = self._app.workspace_env_manager.space("ws-a")
@@ -375,13 +301,8 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
             {"type": "histogram", "x": [1, 2, 3]},
             {"type": "surface", "z": [[1, 2]]},
         ]
-        space.state["panes"] = {
-            "jsons": {"w": {"type": "plot", "content": {"data": traces}}},
-            "reload": {},
-        }
-        response = self.read(
-            "/env_state", {"view": "summary", "eid": "panes", "win": "w"}
-        )
+        space.state["panes"] = {"jsons": {"w": plot(*traces)}, "reload": {}}
+        response = self.inspect("panes", win="w")
         assert [r["point_count"] for r in response["traces"]] == [2, 3, None]
 
     def test_unreadable_saved_plot_is_distinct_from_an_empty_plot(self):
@@ -399,12 +320,9 @@ class TestWorkspaceReads(VisdomHTTPTestCase):
         for loaded in (False, True):
             if loaded:
                 manager.space("ws-a")
-            assert (
-                self.read("/env_state", {"view": "summary", "eid": "empty"})["windows"]
-                == []
-            )
+            assert self.inspect("empty")["windows"] == []
             for eid, body in invalid.items():
-                self.read("/env_state", {"view": "summary", "eid": eid}, status=400)
+                self.inspect(eid, status=400)
                 assert (directory / f"{eid}.json").read_text() == body
         assert not list(directory.glob("*.corrupt-*"))
         assert not storage.readonly
