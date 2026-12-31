@@ -116,7 +116,121 @@ test('retries a failed page and dismisses history with Escape', async ({
   await expect(dialog).toHaveCount(0);
 });
 
-test('replacing the run discards an in-flight history request', async ({
+for (const recovery of ['retry', 'live update', 'append on a later page']) {
+  test(`redraws a failed history chart on ${recovery}`, async ({
+    page,
+    request,
+  }) => {
+    const eid = 'history-redraw-' + Date.now();
+    const earlierPage = recovery === 'append on a later page';
+    const x = earlierPage
+      ? Array.from({ length: 1001 }, (_, i) => i)
+      : [1, 2, 3];
+    await createPlot(request, eid, x);
+    await page.goto('/env/' + eid);
+    await livePlot(page).waitFor();
+    const reads = [];
+    page.on('request', (req) => {
+      if (req.url().endsWith('/win_data')) reads.push(req);
+    });
+    await page.evaluate(() => {
+      const draw = window.Plotly.newPlot;
+      window.Plotly.newPlot = function (node, ...args) {
+        if (node.closest('.scalar-history-chart')) {
+          window.Plotly.newPlot = draw;
+          return Promise.reject(new Error('First history draw failed'));
+        }
+        return draw.call(this, node, ...args);
+      };
+    });
+    await openButton(page).click();
+    const dialog = historyDialog(page);
+    await expect(dialog.getByRole('alert')).toContainText('Could not draw');
+    if (recovery === 'retry') {
+      await dialog.getByRole('button', { name: 'Retry' }).click();
+    } else {
+      await dialog.getByRole('button', { name: 'Retry' }).focus();
+      const response = await request.post('/update', {
+        data: { eid, win: 'loss', append: true, data: [trace([x.at(-1) + 1])] },
+      });
+      expect(response.ok()).toBeTruthy();
+      if (!earlierPage) await expect(dialog).toContainText('Points 1–4');
+    }
+    await expect(dialog.getByRole('alert')).toHaveCount(0);
+    const chart = dialog.locator('.js-plotly-plot');
+    await expect(chart).toBeVisible();
+    const expected = recovery === 'live update' ? [...x, 4] : x.slice(0, 1000);
+    await expect.poll(() => xs(chart)).toEqual(expected);
+    if (earlierPage) expect(reads).toHaveLength(1);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+  });
+}
+
+test('cannot mistake a legacy response for the requested archive', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-legacy-' + Date.now();
+  await createPlot(request, eid, [1, 2, 3]);
+  await page.goto('/env/' + eid);
+  await page.route('**/win_data', (route) =>
+    route.fulfill({
+      json: { offset: 0, points: [{ x: 7, y: 2 }], has_more: false },
+    })
+  );
+  await openButton(page).click();
+  await expect(historyDialog(page).getByRole('alert')).toContainText('reload');
+  await expect(historyDialog(page).getByRole('img')).toHaveCount(0);
+});
+
+test('a disconnected viewer cannot read a replacement archive under the old plot', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-disconnect-' + Date.now();
+  await createPlot(request, eid, [1, 2, 3]);
+  await page.goto('/env/' + eid);
+  await openButton(page).waitFor();
+  await page.getByRole('button', { name: 'online', exact: true }).click();
+  await expect(
+    page.getByRole('button', { name: 'offline', exact: true })
+  ).toBeVisible();
+  await createPlot(request, eid, [4, 5, 6]);
+  const response = page.waitForResponse('**/win_data');
+  await openButton(page).click();
+  expect((await response).status()).toBe(409);
+  await expect(historyDialog(page).getByRole('alert')).toContainText('changed');
+  await expect(historyDialog(page).getByRole('img')).toHaveCount(0);
+});
+
+test('a fork retains the live plot without the source archive button', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-fork-' + Date.now();
+  const fork = eid + '-copy';
+  await createPlot(request, eid, [1, 2, 3]);
+  await page.goto('/env/' + eid);
+  await openButton(page).waitFor();
+  for (const [target, action] of [
+    [fork, 'Fork'],
+    [eid, 'Save'],
+  ]) {
+    await page.getByTitle('Manage Environments', { exact: true }).click();
+    await page.getByLabel('Environment name').fill(target);
+    const dialog = page.locator('[aria-labelledby="env-manager-title"]');
+    await dialog.getByRole('button', { name: action, exact: true }).click();
+    await dialog.press('Escape');
+    await expect(
+      page.locator(`.rc-tree-select [title="${target}"]`)
+    ).toBeVisible();
+    await expect.poll(() => xs(livePlot(page))).toEqual([2, 3]);
+    await expect(openButton(page)).toHaveCount(0);
+  }
+});
+
+test('replacing the run cancels an in-flight history request', async ({
   page,
   request,
 }) => {
@@ -131,13 +245,10 @@ test('replacing the run discards an in-flight history request', async ({
   await expect(historyDialog(page)).toContainText('Loading history');
   await createPlot(request, eid, [4, 5, 6]);
   await expect(historyDialog(page)).toHaveCount(0);
+  await expect.poll(() => stale.request().failure()).not.toBeNull();
   await openButton(page).click();
   const graph = historyDialog(page).locator('.js-plotly-plot');
   await expect.poll(() => xs(graph)).toEqual([4, 5, 6]);
-  await stale.fulfill({
-    json: { offset: 0, points: [{ x: 1, y: 2 }], has_more: false },
-  });
-  expect(await xs(graph)).toEqual([4, 5, 6]);
 });
 
 test('text-only traces have visible and labelled archived coordinates', async ({
@@ -216,6 +327,44 @@ test('keeps axis semantics and shows a sample between gaps', async ({
   ).toEqual(['date', 'log', true]);
   await expect(archive.locator('.xtitle')).toHaveText('Day');
   await expect(archive.locator('.ytitle')).toHaveText('Loss');
+});
+
+test('reads the axes selected by the archived trace', async ({
+  page,
+  request,
+}) => {
+  const eid = 'history-secondary-' + Date.now();
+  const response = await request.post('/events', {
+    data: {
+      eid,
+      win: 'loss',
+      opts: { archive_history: true, max_points: 2 },
+      data: [{ ...trace([1, 2, 3]), xaxis: 'x2', yaxis: 'y3' }],
+      layout: {
+        xaxis: { type: 'linear', title: { text: 'Other x' } },
+        yaxis: { type: 'linear', title: { text: 'Other y' } },
+        xaxis2: { type: 'date', title: { text: 'Time' } },
+        yaxis3: {
+          type: 'log',
+          title: { text: 'Training loss' },
+          range: [0, 1],
+        },
+      },
+    },
+  });
+  expect(await response.text()).toBe('loss');
+  await page.goto('/env/' + eid);
+  await openButton(page).click();
+  const chart = historyDialog(page).locator('.js-plotly-plot');
+  await expect(chart.locator('.xtitle')).toHaveText('Time');
+  await expect(chart.locator('.ytitle')).toHaveText('Training loss');
+  expect(
+    await chart.evaluate(({ _fullLayout: { xaxis, yaxis } }) => [
+      xaxis.type,
+      yaxis.type,
+      yaxis.autorange,
+    ])
+  ).toEqual(['date', 'log', true]);
 });
 
 test('refreshes a partial last page when appends cross the page boundary', async ({

@@ -709,6 +709,25 @@ const App = () => {
 
     sendEnvSave(env, selection.envIDs[0], payload);
 
+    if (env !== selection.envIDs[0]) {
+      // A fork copies only live points. Match the server even if the user
+      // saves the copy back under the original name before reloading.
+      const detachArchive = (pane) => {
+        if (!pane.history_id) return pane;
+        const copy = { ...pane };
+        delete copy.history_id;
+        delete copy.archive_history;
+        return copy;
+      };
+      _pendingPanes.current = _pendingPanes.current.map(detachArchive);
+      setStoreData((prev) => {
+        const panes = { ...prev.panes };
+        for (const id of Object.keys(panes))
+          panes[id] = detachArchive(panes[id]);
+        return { ...prev, panes };
+      });
+    }
+
     let newEnvList = storeMeta.envList;
     if (newEnvList.indexOf(env) === -1) {
       newEnvList.push(env);

@@ -783,14 +783,15 @@ var PlotPane = (props) => {
         smooth_widget_button,
         props.archive_history === true &&
           props.history_id &&
+          props.eid === props.envID &&
           !props.has_compare && (
             <ScalarHistory
               key={JSON.stringify([props.envID, props.id, props.history_id])}
               eid={props.envID}
               win={props.id}
+              historyID={props.history_id}
               title={props.title}
-              mode={content.data?.[0]?.mode}
-              layout={content.layout}
+              content={content}
               contentID={contentID}
             />
           ),

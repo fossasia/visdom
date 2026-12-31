@@ -26,6 +26,10 @@
   height: min(48vh, 420px);
 }
 
+.scalar-history-chart > * {
+  grid-area: 1 / 1;
+}
+
 .scalar-history-row button:focus-visible,
 .scalar-history-chart button:focus-visible {
   box-shadow:

@@ -1769,6 +1769,12 @@ Forks, uploads and `set_window_data` copy only the live points.
 The `store_history` slider for whole frames cannot be combined with this
 option.
 
+When paging directly through `/win_data`, you can include the window's
+`history_id` in the `history` object alongside `offset` and `limit`. The
+server echoes the ID in the page, or returns HTTP 409 if the archive has
+changed. Omitting the ID keeps the original response format and reads the
+current archive.
+
 ```python
 import json
 import numpy as np

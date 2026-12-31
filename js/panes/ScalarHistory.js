@@ -17,18 +17,28 @@ const isCoordinate = (value) => value === null || Number.isFinite(value);
 const describePoint = ({ x, y }) =>
   x === null || y === null ? 'gap' : `(${x}, ${y})`;
 
-async function readPage(eid, win, offset, signal) {
+class ArchiveChanged extends Error {}
+
+async function readPage(eid, win, historyID, offset, signal) {
   const response = await fetch(serverPath() + 'win_data', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ eid, win, history: { offset, limit: PAGE_SIZE } }),
+    body: JSON.stringify({
+      eid,
+      win,
+      history: { history_id: historyID, offset, limit: PAGE_SIZE },
+    }),
     signal,
   });
+  if (response.status === 409) throw new ArchiveChanged();
   if (!response.ok) throw new Error('History unavailable');
   const page = await response.json();
+  // Older servers ignore history_id. Don't display a page whose source
+  // cannot be verified against the live pane.
+  if (page?.history_id !== historyID) throw new ArchiveChanged();
   if (
-    page?.offset !== offset ||
+    page.offset !== offset ||
     typeof page.has_more !== 'boolean' ||
     !Array.isArray(page.points) ||
     page.points.length > PAGE_SIZE ||
@@ -41,16 +51,34 @@ async function readPage(eid, win, offset, signal) {
 
 // Keep Plotly's mutable data and layout separate from the live pane. Only the
 // coordinates are archived, so live marker arrays and edits do not apply here.
-function HistoryPlot({ points, mode, layout }) {
+function HistoryPlot({ points, content, contentID, dialog, onRetry }) {
   // Ranges and tick arrays belong to the live suffix, not the archived page.
-  const xType = layout?.xaxis?.type;
-  const yType = layout?.yaxis?.type;
-  const xTitle = layout?.xaxis?.title?.text ?? layout?.xaxis?.title;
-  const yTitle = layout?.yaxis?.title?.text ?? layout?.yaxis?.title;
+  const source = content.data?.[0];
+  const mode = source?.mode;
+  const axis = (name) => {
+    // Plotly refers to layout.yaxis2 as "y2" on the trace.
+    const id = source?.[name];
+    const suffix = typeof id === 'string' ? id.slice(1) : '';
+    return content.layout?.[name + suffix];
+  };
+  const x = axis('xaxis');
+  const y = axis('yaxis');
+  const xType = x?.type;
+  const yType = y?.type;
+  const xTitle = x?.title?.text ?? x?.title;
+  const yTitle = y?.title?.text ?? y?.title;
   const graph = useRef(null);
+  const retry = useRef(null);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const first = points[0];
   const last = points[points.length - 1];
+
+  // Earlier pages don't grow. Retry a failed draw from the cached points on
+  // the next live update without redrawing healthy charts for every sample.
+  useEffect(() => {
+    if (failed) setAttempt((n) => n + 1);
+  }, [contentID]);
 
   useEffect(() => {
     const node = graph.current;
@@ -71,53 +99,94 @@ function HistoryPlot({ points, mode, layout }) {
       x: points.map((p) => p.x),
       y: points.map((p) => p.y),
     };
-    Plotly.newPlot(
-      node,
-      [trace],
-      {
-        margin: { t: 15, r: 25, b: 45, l: 60 },
-        xaxis: { type: xType, title: { text: xTitle }, automargin: true },
-        yaxis: { type: yType, title: { text: yTitle }, automargin: true },
-      },
-      { displayModeBar: false, responsive: true }
-    ).catch(() => setFailed(true));
-    return () => Plotly.purge(node);
-  }, [points, mode, xType, xTitle, yType, yTitle]);
-
-  return failed ? (
-    <p role="alert">Could not draw this page.</p>
-  ) : (
-    <div
-      ref={graph}
-      role="img"
-      aria-label={
-        points.length === 1
-          ? `Archived point ${describePoint(first)}`
-          : `Archived plot of ${points.length} points ` +
-            `from ${describePoint(first)} to ${describePoint(last)}`
+    let active = true;
+    async function draw() {
+      try {
+        await Plotly.newPlot(
+          node,
+          [trace],
+          {
+            margin: { t: 15, r: 25, b: 45, l: 60 },
+            xaxis: { type: xType, title: { text: xTitle }, automargin: true },
+            yaxis: { type: yType, title: { text: yTitle }, automargin: true },
+          },
+          { displayModeBar: false, responsive: true }
+        );
+        if (!active) return;
+        // A live update can remove the focused Retry button. Keep Escape
+        // and Tab working without stealing focus from other controls.
+        if (retry.current === document.activeElement) dialog.current.focus();
+        setFailed(false);
+      } catch {
+        if (active) setFailed(true);
       }
-      style={{ height: '100%', width: '100%' }}
-    />
+    }
+    draw();
+    return () => {
+      active = false;
+      Plotly.purge(node);
+    };
+  }, [points, mode, xType, xTitle, yType, yTitle, attempt, dialog]);
+
+  // Keep a measurable target for the next draw, even after a failed one.
+  return (
+    <>
+      <div
+        ref={graph}
+        role="img"
+        aria-label={
+          points.length === 1
+            ? `Archived point ${describePoint(first)}`
+            : `Archived plot of ${points.length} points ` +
+              `from ${describePoint(first)} to ${describePoint(last)}`
+        }
+        style={{
+          height: '100%',
+          width: '100%',
+          visibility: failed ? 'hidden' : undefined,
+        }}
+      />
+      {failed && (
+        <div role="alert">
+          Could not draw this page.{' '}
+          <button
+            ref={retry}
+            className="btn btn-default btn-sm"
+            onClick={onRetry}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+    </>
   );
 }
 
-function HistoryDialog({ eid, win, title, mode, layout, contentID, onClose }) {
+function HistoryDialog({
+  eid,
+  win,
+  historyID,
+  title,
+  content,
+  contentID,
+  onClose,
+}) {
   const dialog = useRef(null);
   const [request, setRequest] = useState({ offset: 0 });
   const [page, setPage] = useState(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState(null);
   const { offset } = request;
 
   useEffect(() => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30000);
     let active = true;
-    readPage(eid, win, offset, controller.signal)
+    readPage(eid, win, historyID, offset, controller.signal)
       .then((result) => {
         if (active) setPage({ ...result, contentID });
       })
-      .catch(() => {
-        if (active) setFailed(true);
+      .catch((error) => {
+        if (active) setFailed(error);
       })
       .finally(() => clearTimeout(timeout));
     return () => {
@@ -125,7 +194,7 @@ function HistoryDialog({ eid, win, title, mode, layout, contentID, onClose }) {
       clearTimeout(timeout);
       controller.abort();
     };
-  }, [eid, win, request]);
+  }, [eid, win, historyID, request]);
 
   // Only the last page can grow. Coalesce live updates without restarting
   // the timer on every sample or cancelling a slow read mid-flight.
@@ -140,7 +209,7 @@ function HistoryDialog({ eid, win, title, mode, layout, contentID, onClose }) {
     // The clicked control disappears or becomes disabled while loading.
     // Keep focus in the dialog so Escape and Tab continue to work.
     dialog.current.focus();
-    setFailed(false);
+    setFailed(null);
     setPage(null);
     setRequest({ offset });
   };
@@ -170,7 +239,12 @@ function HistoryDialog({ eid, win, title, mode, layout, contentID, onClose }) {
         </button>
       </div>
       <div className="scalar-history-chart">
-        {failed ? (
+        {failed instanceof ArchiveChanged ? (
+          <div role="alert">
+            The archive changed or could not be verified. Reconnect or reload
+            the page before reopening history.
+          </div>
+        ) : failed ? (
           <div role="alert">
             Could not load the archived points.{' '}
             <button
@@ -182,7 +256,13 @@ function HistoryDialog({ eid, win, title, mode, layout, contentID, onClose }) {
           </div>
         ) : page ? (
           count ? (
-            <HistoryPlot points={page.points} mode={mode} layout={layout} />
+            <HistoryPlot
+              points={page.points}
+              dialog={dialog}
+              content={content}
+              contentID={page.has_more ? contentID : undefined}
+              onRetry={() => load(offset)}
+            />
           ) : (
             <p role="status">No archived points on this page.</p>
           )
@@ -193,7 +273,11 @@ function HistoryDialog({ eid, win, title, mode, layout, contentID, onClose }) {
       <div className="scalar-history-row">
         <button
           className="btn btn-default btn-sm"
-          disabled={offset === 0 || (!page && !failed)}
+          disabled={
+            offset === 0 ||
+            failed instanceof ArchiveChanged ||
+            (!page && !failed)
+          }
           onClick={() => load(offset - PAGE_SIZE)}
         >
           Previous
