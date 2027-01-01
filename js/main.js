@@ -707,7 +707,9 @@ const App = () => {
         storedLayout || getLayoutItem(storeData.layout, paneID) || null;
     });
 
-    sendEnvSave(env, selection.envIDs[0], payload);
+    if (!sendEnvSave(env, selection.envIDs[0], payload)) {
+      return;
+    }
 
     let newEnvList = storeMeta.envList;
     if (newEnvList.indexOf(env) === -1) {
@@ -734,6 +736,15 @@ const App = () => {
       layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
     localStorage.setItem('envIDs', JSON.stringify([env]));
+    const pathname = window.location.pathname || '';
+    const envPathIdx = pathname.indexOf('/env/');
+    if (!isComparePage() && envPathIdx !== -1 && window.history?.replaceState) {
+      window.history.replaceState(
+        null,
+        '',
+        pathname.slice(0, envPathIdx) + '/env/' + encodeURIComponent(env)
+      );
+    }
   };
 
   const focusPane = (paneID, callback) => {
