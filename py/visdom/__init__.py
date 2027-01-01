@@ -1124,6 +1124,16 @@ def _stackable_dates(*columns):
     return [None if text is None else _booleans_to_numbers(text) for text in texts]
 
 
+def _plain_number(value, what):
+    """Like ``_plain_scalar``, but raise unless the result is a number or None."""
+    value = _plain_scalar(value, what)
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, (int, float))
+    ):
+        raise TypeError("{} must be a number, got {!r}".format(what, value))
+    return value
+
+
 def _plain_scalar(value, what):
     """Turn a one-element tensor or numpy value into a plain Python number.
 
@@ -2770,10 +2780,12 @@ class Visdom(object):
         """
         if not isinstance(metrics, dict) or not metrics:
             raise TypeError("metrics must be a non-empty dict of {name: value}")
+        if any(not isinstance(k, str) or not k.strip() for k in metrics):
+            raise ValueError("metric names must be non-blank strings")
         metrics = {
-            k: _plain_scalar(v, "metric {!r}".format(k)) for k, v in metrics.items()
+            k: _plain_number(v, "metric {!r}".format(k)) for k, v in metrics.items()
         }
-        step = _plain_scalar(step, "step")
+        step = _plain_number(step, "step")
         return self._experiment_send(
             {"action": "metrics", "metrics": metrics, "step": step}, env
         )

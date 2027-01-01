@@ -1746,12 +1746,28 @@ def test_finish_experiment_defaults_to_finished(offline_client):
         lambda v: v.experiment(tags=[1, 2, 3]),
         lambda v: v.log_metrics({}),
         lambda v: v.log_metrics("acc"),
+        lambda v: v.log_metrics({"acc": "abc"}),
+        lambda v: v.log_metrics({"acc": True}),
+        lambda v: v.log_metrics({"acc": 1}, step="abc"),
     ],
-    ids=["params", "tags", "empty_metrics", "metrics_not_dict"],
+    ids=[
+        "params",
+        "tags",
+        "empty_metrics",
+        "metrics_not_dict",
+        "string_value",
+        "bool_value",
+        "string_step",
+    ],
 )
 def test_experiment_methods_reject_malformed_input(offline_client, call):
     with pytest.raises(TypeError):
         call(offline_client)
+
+
+def test_log_metrics_rejects_blank_metric_names(offline_client):
+    with pytest.raises(ValueError):
+        offline_client.log_metrics({" ": 1})
 
 
 def test_log_metrics_accepts_torch_tensors(offline_client):

@@ -2374,6 +2374,26 @@ class ExperimentLogHandler(BaseHandler):
         return value
 
     @staticmethod
+    def _is_number(value):
+        """Whether ``value`` is a real number; ``bool`` is not one here."""
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    @staticmethod
+    def _validate_metrics(metrics, step):
+        """Reject blank metric names and values or steps that are not numbers."""
+        for key, value in metrics.items():
+            if not key.strip():
+                raise tornado.web.HTTPError(
+                    400, reason="metric names must not be blank"
+                )
+            if value is not None and not ExperimentLogHandler._is_number(value):
+                raise tornado.web.HTTPError(
+                    400, reason="metric {0!r} must be a number".format(key)
+                )
+        if step is not None and not ExperimentLogHandler._is_number(step):
+            raise tornado.web.HTTPError(400, reason="'step' must be a number")
+
+    @staticmethod
     async def wrap_func(handler, args):
         action = args.get("action", "log")
         if action not in ExperimentLogHandler.VALID_ACTIONS:
@@ -2396,9 +2416,16 @@ class ExperimentLogHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="'metrics' must be a non-empty object"
                 )
+            ExperimentLogHandler._validate_metrics(metrics, args.get("step"))
         elif action == "log":
             params = ExperimentLogHandler._require_mapping(args, "params")
             tags = ExperimentLogHandler._require_mapping(args, "tags")
+            for field in ("name", "description"):
+                value = args.get(field)
+                if value is not None and not isinstance(value, str):
+                    raise tornado.web.HTTPError(
+                        400, reason="'{0}' must be a string".format(field)
+                    )
 
         try:
             if action == "log":

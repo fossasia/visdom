@@ -379,6 +379,28 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         )
         self.assertEqual(resp.code, 400)
 
+    def test_invalid_metric_or_metadata_is_400(self):
+        for body in (
+            {"action": "metrics", "metrics": {"acc": "abc"}},
+            {"action": "metrics", "metrics": {"acc": [1, 2]}},
+            {"action": "metrics", "metrics": {"acc": True}},
+            {"action": "metrics", "metrics": {" ": 1}},
+            {"action": "metrics", "metrics": {"acc": 1}, "step": "abc"},
+            {"name": 123},
+            {"description": ["x"]},
+        ):
+            with self.subTest(body=body):
+                resp = self.post_json("/experiments/log", dict(body, eid="main"))
+                self.assertEqual(resp.code, 400)
+                self.assertIsNone(self.read_experiment("main"))
+
+    def test_fractional_step_and_missing_value_are_accepted(self):
+        resp = self.post_json(
+            "/experiments/log",
+            {"eid": "main", "action": "metrics", "metrics": {"acc": None}, "step": 0.5},
+        )
+        self.assertEqual(resp.code, 200)
+
     def test_non_mapping_params_is_400(self):
         resp = self.post_json("/experiments/log", {"eid": "main", "params": [1, 2, 3]})
         self.assertEqual(resp.code, 400)
