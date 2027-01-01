@@ -970,7 +970,7 @@ def _assert_opts(opts):
             0 <= opts.get("opacity") <= 1
         ), "opacity should be a number between 0 and 1"
 
-    if opts.get("fps"):
+    if opts.get("fps") is not None:
         assert isnum(opts.get("fps")), "fps should be a number"
         assert opts.get("fps") > 0, "fps must be greater than 0"
 
