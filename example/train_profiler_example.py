@@ -23,7 +23,7 @@ def main():
         torch.nn.Linear(64, 10),
     )
     inputs = torch.randn(32, 128)
-    viz = visdom.Visdom(env="pytorch-profiler")
+    viz = visdom.Visdom(env="pytorch-profiler", raise_exceptions=True)
 
     with profile(activities=[ProfilerActivity.CPU]) as prof:
         for _ in range(10):
