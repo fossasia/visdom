@@ -4453,6 +4453,11 @@ class Visdom(object):
                 assert math.isfinite(fps), "fps should be finite"
                 assert fps > 0, "fps should be positive"
                 duration_ms = 1000.0 / fps
+            # A tiny positive fps can overflow to an infinite delay or exceed
+            # the GIF encoder's 16-bit centisecond delay limit (655350 ms),
+            # so validate the computed delay before rounding/encoding.
+            assert math.isfinite(duration_ms), "duration should be finite"
+            assert duration_ms <= 655350, "duration should not exceed 655350 ms"
             duration = max(20, int(round(duration_ms / 10.0)) * 10)
 
             loop_opt = opts.get("loop", 0)
