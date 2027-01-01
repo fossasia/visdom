@@ -310,6 +310,10 @@ If you have cloned this repository, you can run our demo showcase.
 python example/demo.py
 ```
 
+The showcase skips network graphs and tensor audio when their extras are missing.
+The MNIST embeddings demo skips if neither openTSNE nor bhtsne is installed.
+Run `python -m pip install "visdom[full]"` to enable all three.
+
 The same showcase for the asyncio client — concurrent plots, a single-request append loop and a coroutine event handler — is in [`example/async_demo.py`](example/async_demo.py); see [Async usage](#async-usage-python-only).
 ```bash
 python example/async_demo.py

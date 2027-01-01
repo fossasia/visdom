@@ -10,8 +10,16 @@ import visdom
 import numpy as np
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
+from importlib.util import find_spec
 from io import BytesIO
 import sys
+
+if find_spec("openTSNE") is None and not (
+    find_spec("visdom.extra_deps.bhtsne")
+    and find_spec("visdom.extra_deps.bhtsne.bhtsne")
+):
+    print('Skipped MNIST embeddings demo. To enable it, install "visdom[embeddings]".')
+    sys.exit()
 
 try:
     features = np.loadtxt("example/data/mnist2500_X.txt")

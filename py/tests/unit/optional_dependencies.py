@@ -5,6 +5,8 @@
 
 import io
 import os
+from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
@@ -16,6 +18,7 @@ import pytest
 import visdom
 
 pytestmark = pytest.mark.unit
+EXAMPLES = Path(__file__).resolve().parents[3] / "example"
 
 
 @pytest.fixture
@@ -156,3 +159,29 @@ def test_declining_embeddings_leaves_no_loading_window(
     answer.assert_called_once()
     run.assert_not_called()
     send.assert_not_called()
+
+
+def test_demo_skips_missing_plot_extras(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(EXAMPLES))
+    from components.misc import misc_audio_basic
+    from components.plot_special import plot_special_graph
+
+    monkeypatch.setitem(sys.modules, "networkx", None)
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    viz = Mock()
+    plot_special_graph(viz, "demo", [])
+    misc_audio_basic(viz, "demo", [])
+    viz.graph.assert_not_called()
+    viz.audio.assert_not_called()
+    output = capsys.readouterr().out
+    assert "visdom[graph]" in output and "visdom[audio]" in output
+
+
+def test_mnist_demo_skips_before_loading_data_without_a_backend(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "openTSNE", None)
+    monkeypatch.setitem(sys.modules, "visdom.extra_deps.bhtsne", None)
+    monkeypatch.setattr(np, "loadtxt", Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(EXAMPLES / "mnist-embeddings.py"))
+    assert exit_info.value.code in (None, 0)
+    assert "visdom[embeddings]" in capsys.readouterr().out
