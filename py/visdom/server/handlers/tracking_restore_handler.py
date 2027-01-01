@@ -27,7 +27,6 @@ from visdom.tracking.restore import (
     SUPPORTED_REPLAY_ENDPOINTS,
     RunRestoreError,
     _iter_calls_from_event,
-    _replay_one,
     default_target_eid,
     iter_run_events,
     load_run_file,
@@ -120,11 +119,20 @@ async def _replay_calls_paced(calls, send, delay=None, *, check_target):
     last_index = len(calls) - 1
     for index, call in enumerate(calls):
         check_target()
-        error = _replay_one(call, send)
-        if error is None:
-            replayed += 1
+        # Calls are validated up front. Await each dispatch so the next append
+        # sees the pane published by the preceding archive write.
+        msg, endpoint = call["msg"], call["endpoint"]
+        try:
+            await send(msg, endpoint)
+        except _RunTargetChangedError:
+            raise
+        except Exception as exc:
+            errors.append(
+                f"{endpoint} (win={msg['win']!r}) failed: {type(exc).__name__}: {exc}"
+            )
         else:
-            errors.append(error)
+            replayed += 1
+        check_target()
         if delay and index < last_index:
             await asyncio.sleep(delay)
     return {
@@ -416,13 +424,11 @@ class RestoreRunHandler(BaseHandler):
                             "target environment was replaced during replay"
                         )
 
-                def dispatch(msg, endpoint):
+                async def dispatch(msg, endpoint):
                     nonlocal target, panes
                     try:
-                        return self._dispatch_call(capture, msg, endpoint, eid)
+                        return await self._dispatch_call(capture, msg, endpoint, eid)
                     finally:
-                        # A replay can create its own target synchronously.
-                        # Only that dispatch may establish a previously absent target.
                         if target is None:
                             target = self.state.get(eid)
                             if target is not None:
@@ -460,20 +466,14 @@ class RestoreRunHandler(BaseHandler):
         )
         self.write_json(summary)
 
-    def _dispatch_call(self, capture, msg, endpoint, eid):
+    async def _dispatch_call(self, capture, msg, endpoint, eid):
         """Dispatch one captured call through the normal server handlers."""
-        capture.reset()
-        msg = dict(msg)
-        msg["eid"] = eid
-        if endpoint == "events":
-            p = window(msg)
-            register_window(capture, p, eid)
-        elif endpoint == "update":
-            from visdom.server.handlers.web_handlers import UpdateHandler
+        from visdom.server.handlers.web_handlers import PostHandler, UpdateHandler
 
-            UpdateHandler.wrap_func(capture, msg)
-        else:
-            raise RuntimeError("cannot replay a recorded {0!r} call".format(endpoint))
+        capture.reset()
+        msg = dict(msg, eid=eid)
+        dispatcher = {"events": PostHandler, "update": UpdateHandler}[endpoint]
+        await dispatcher.dispatch(capture, msg, eid)
 
         expected_win = msg.get("win")
         response = capture.written[-1] if capture.written else None

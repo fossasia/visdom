@@ -78,7 +78,7 @@ from visdom.utils.server_utils import (
     trim_plot_points,
     with_default_colorscale,
 )
-from visdom.server import internal, metrics
+from visdom.server import internal, metrics, scalar_history
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -117,8 +117,12 @@ class PostHandler(BaseHandler):
         eid = extract_eid(req)
         await ensure_env_loaded(self, eid)
 
-        p = window(req)
-        register_window(self, p, eid)
+        await self.dispatch(self, req, eid)
+
+    @staticmethod
+    async def dispatch(handler, args, eid):
+        if not await scalar_history.write_if_archived(handler, args, eid):
+            register_window(handler, window(args), eid)
 
 
 class ExistsHandler(BaseHandler):
@@ -138,6 +142,17 @@ class ExistsHandler(BaseHandler):
         self.wrap_func(self, args)
 
 
+def _heatmap_labels_overlap(existing, incoming):
+    """Check batch labels in linear time, retaining legacy unhashable labels."""
+    if len(incoming) > 1:
+        try:
+            # Index only the new batch, not the growing stored axis.
+            return not set(incoming).isdisjoint(existing)
+        except TypeError:
+            pass
+    return any(label in existing for label in incoming)
+
+
 class UpdateHandler(BaseHandler):
     #: Trace types whose append is a plain push onto the end of each axis.
     #: ``heatmap`` is not one of them: its own branch rewrites ``z`` and the
@@ -151,6 +166,10 @@ class UpdateHandler(BaseHandler):
 
     #: Per-point properties as (parent key, property, value Plotly defaults to).
     POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
+
+    #: Line properties an update can restyle. The client leaves them out unless
+    #: the caller chose them, so a missing one never resets an existing trace.
+    LINE_STYLE_PROPS = ("color", "dash")
 
     @staticmethod
     def point_prop(trace, parent, prop):
@@ -194,6 +213,20 @@ class UpdateHandler(BaseHandler):
             if "text" not in current.split("+"):
                 return current + "+text"
         return current
+
+    @staticmethod
+    def changed_line_style(trace, new_trace):
+        """The line color and dash of ``new_trace`` that differ from ``trace``."""
+        new, current = new_trace.get("line"), trace.get("line")
+        if not isinstance(new, dict):
+            return {}
+        if not isinstance(current, dict):
+            current = {}
+        return {
+            prop: new[prop]
+            for prop in UpdateHandler.LINE_STYLE_PROPS
+            if isinstance(new.get(prop), str) and new[prop] != current.get(prop)
+        }
 
     @staticmethod
     def point_props_are_appendable(target, new_trace, args):
@@ -416,6 +449,9 @@ class UpdateHandler(BaseHandler):
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
             if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
+                return False
+            if UpdateHandler.changed_line_style(target, new_trace):
+                # A restyle is a change of its own, so let the diff describe it.
                 return False
             for key in ("error_x", "error_y", "error_z"):
                 incoming = new_trace.get(key)
@@ -780,9 +816,7 @@ class UpdateHandler(BaseHandler):
                 updateNames = False
                 if plot[checkdir] is not None and new_data[checkdir] is not None:
                     updateNames = True
-                    if plot[checkdir] is not None and any(
-                        label in plot[checkdir] for label in new_data[checkdir]
-                    ):
+                    if _heatmap_labels_overlap(plot[checkdir], new_data[checkdir]):
                         logging.error(
                             "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
                         )
@@ -853,11 +887,20 @@ class UpdateHandler(BaseHandler):
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
         for idx, new_trace in zip(idxs, new_data):
-            if all(_is_missing_value(i) for i in new_trace["x"]):
+            # Archived gaps occupy a position in both the file and the live tail.
+            if not p.get("archive_history") and all(
+                _is_missing_value(i) for i in new_trace["x"]
+            ):
                 continue
             UpdateHandler.update_point_props(
                 pdata[idx], idx, new_trace, args, record_ops
             )
+            line_style = UpdateHandler.changed_line_style(pdata[idx], new_trace)
+            if line_style:
+                line = pdata[idx].get("line")
+                if not isinstance(line, dict):
+                    line = pdata[idx]["line"] = {}
+                line.update(line_style)
             previous_points = len(pdata[idx]["x"]) if append else 0
             # handle data for plotting
             axes = ["x", "y"]
@@ -1015,7 +1058,17 @@ class UpdateHandler(BaseHandler):
         return total
 
     @staticmethod
-    def wrap_func(handler, args):
+    def existing_window_args(args):
+        create_only = args.get("opts_create")
+        if create_only and isinstance(args.get("opts"), dict):
+            # Defaults for creating the window; it exists, so they must not
+            # rename it. A client also sends them in opts for older servers.
+            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
+            args = dict(args, opts=opts)
+        return args
+
+    @staticmethod
+    def validate_request(args):
         if "win" not in args:
             raise tornado.web.HTTPError(400, reason="missing required field: win")
         if "data" not in args and args.get("append"):
@@ -1028,6 +1081,10 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
+
+    @staticmethod
+    def wrap_func(handler, args):
+        UpdateHandler.validate_request(args)
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -1045,12 +1102,7 @@ class UpdateHandler(BaseHandler):
             return
 
         p = handler.state[eid]["jsons"][args["win"]]
-        create_only = args.get("opts_create")
-        if create_only and isinstance(args.get("opts"), dict):
-            # Defaults for creating the window; it exists, so they must not
-            # rename it. A client also sends them in opts for older servers.
-            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
-            args = dict(args, opts=opts)
+        args = UpdateHandler.existing_window_args(args)
         data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
@@ -1125,6 +1177,10 @@ class UpdateHandler(BaseHandler):
                 handler.write(str(exc))
                 return
             raise
+        UpdateHandler.publish_update(handler, args, eid, p, diff_packet)
+
+    @staticmethod
+    def publish_update(handler, args, eid, p, diff_packet):
         # An empty patch means ``update_packet`` refused the update and left the
         # pane on the version the browser already holds. A ``window_update``
         # repeating that version fails the frontend's "exactly one ahead" check
@@ -1158,8 +1214,16 @@ class UpdateHandler(BaseHandler):
         args = tornado.escape.json_decode(
             tornado.escape.to_basestring(self.request.body)
         )
-        await ensure_env_loaded(self, extract_eid(args))
-        self.wrap_func(self, args)
+        eid = extract_eid(args)
+        await ensure_env_loaded(self, eid)
+        await self.dispatch(self, args, eid)
+
+    @staticmethod
+    async def dispatch(handler, args, eid):
+        if not await scalar_history.write_if_archived(
+            handler, args, eid, update_handler=UpdateHandler
+        ):
+            UpdateHandler.wrap_func(handler, args)
 
 
 class CloseHandler(BaseHandler):
@@ -1187,12 +1251,11 @@ class CloseHandler(BaseHandler):
         meantime. Announcing its close would take that new pane off every
         client while the server still holds it.
         """
-        eid = extract_eid(args)
+        eid = _validated_eid(args)
         win = _validated_win(args, required=False)
-        if eid not in handler.state:
+        env = await scalar_history.settled_env(handler, eid, win)
+        if env is None:
             return
-
-        env = handler.state[eid]
         keys = list(env["jsons"].keys()) if win is None else [win]
         closed = []
         for key in keys:
@@ -1280,7 +1343,6 @@ class CloseHandler(BaseHandler):
         args = _decode_json_body(
             self.request.body, blank_body_reason="request body must be valid JSON"
         )
-        await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
 
@@ -1376,13 +1438,15 @@ class ForkEnvHandler(BaseHandler):
         # Wait for a pending metadata save, so a change that is rolled back
         # is not copied into the fork.
         async with metadata_write_lock(handler, prev_eid):
-            source = await ensure_env_loaded(handler, prev_eid)
+            source = await scalar_history.settled_env(handler, prev_eid)
             if source is None:
                 # the source was deleted while it was being read
                 raise tornado.web.HTTPError(
                     400, reason="env to be forked doesn't exist"
                 )
             forked_env = retarget_experiment(snapshot_env(source), eid)
+            if prev_eid != eid:
+                scalar_history.detach(forked_env["jsons"])
         # Read only tags, and capture them before another write can replace
         # the live metadata while the fork's own snapshot is being saved.
         metadata = forked_env.get("experiment")
@@ -1435,6 +1499,10 @@ class EnvHandler(BaseHandler):
         # Check both fields before acting on either: a sid loads an environment
         # and an eid creates one, so a bad eid must not slip in after a good sid.
         sid = msg_args.get("sid")
+        if msg_args.keys() == {"sid"} and sid is None:
+            # The dashboard can ask for its environment before its socket has
+            # registered. It asks again once it has a sid, so do nothing here.
+            return
         if "sid" in msg_args and not isinstance(sid, str):
             raise tornado.web.HTTPError(400, reason="sid must be a string")
         if "eid" in msg_args:
@@ -1664,6 +1732,7 @@ class DataHandler(BaseHandler):
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
 
+            scalar_history.detach(data if win is None else {win: data})
             if win is None:
                 handler.state[eid]["jsons"] = data
             else:
@@ -1699,7 +1768,15 @@ class DataHandler(BaseHandler):
     @check_auth
     async def post(self):
         args = _decode_json_body(self.request.body)
-        await ensure_env_loaded(self, _validated_eid(args))
+        eid = _validated_eid(args)
+        await ensure_env_loaded(self, eid)
+        if "history" in args:
+            if "data" in args:
+                raise tornado.web.HTTPError(400, reason="history is read-only")
+            await scalar_history.read_page(
+                self, eid, _validated_win(args, True), args["history"]
+            )
+            return
         self.wrap_func(self, args)
 
 
@@ -1892,6 +1969,7 @@ class UploadEnvHandler(BaseHandler):
             if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
+        scalar_history.detach(data["jsons"])
         self.state[new_eid] = {"jsons": data["jsons"], "reload": data["reload"]}
 
         await save_env_off_loop(self, new_eid)

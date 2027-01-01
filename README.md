@@ -431,6 +431,7 @@ vis._send({'data': [trace], 'layout': layout, 'win': 'mywin'})
 - [`vis.win_exists`](#viswin_exists) : check if a window already exists by id
 - [`vis.get_env_list`](#visget_env_list) : get a list of all of the environments on your server
 - [`vis.get_window_data`](#visget_window_data): get current data for a window
+- [`vis.get_window_history`](#visget_window_history) reads archived scalar points in pages
 - [`vis.set_tags`](#visset_tags): replace or append environment tags
 - [`vis.get_tags`](#visget_tags): read environment tags
 - [`vis.save_plotly_figure`](#visplotlyplot): save a Plotly figure to an image file from code (no browser click)
@@ -680,6 +681,39 @@ Fits inside a search or cross-validation share one window, where the latest fit 
 
 **Note:** one logger is active at a time. Calling `autolog()` again for a different env moves logging there and warns; the previous env keeps the windows it already has. Import `cross_validate` after `autolog()` — importing it first binds the original function, and every fold then opens its own window instead of sharing one per metric.
 
+### Hugging Face Transformers
+
+**Requirements:** `pip install visdom torch transformers accelerate`
+
+`visdom.loggers.VisdomCallback` implements the `transformers` `TrainerCallback` protocol, so it works with `Trainer` and with trainers built on it, such as TRL's:
+
+```python
+import visdom
+from transformers import Trainer
+from visdom.loggers import VisdomCallback
+
+viz = visdom.Visdom()
+callback = VisdomCallback(viz, env="finetune")
+
+trainer = Trainer(model=model, args=args, train_dataset=train_ds,
+                  eval_dataset=eval_ds, callbacks=[callback])
+trainer.train()
+```
+
+By default the callback plots numeric metrics against the global step and saves the environment when training ends. The `loss`, `eval_loss` and `test_loss` metrics share one window with separate traces. The same rule applies to other metrics with `eval_` or `test_` prefixes. Use `logging_steps` and `eval_strategy` in `TrainingArguments` to control how often the Trainer logs.
+
+To enable [experiment tracking](#vissearch_experiments), pass `params={}` or add your own fields with `params={"dataset": "imdb"}`. This records the training arguments, scalar fields of `model.config` and metrics, including the final summary that is omitted from plots. **Check for secrets before opting in.** Transformers masks values for argument names ending in `_token`, but a custom `api_key`, a password in a checkpoint URL or secrets in the model config or `params` can be stored in plain text.
+
+If omitted, `viz` defaults to a new `visdom.Visdom()` client. The first run uses `env`, then falls back to the client's non-`main` environment or a timestamp with a random suffix. Each later tracked `train()` on the same callback gets a fresh environment, including each hyperparameter search trial. An explicit name becomes the prefix for later runs. Use `callback.env` to find the current one.
+
+Use a new environment for each tracked run. Online, the callback checks for saved experiments and for environments already on the server. Even an apparently empty environment can hold an experiment in memory. If the name is taken or either check fails, the callback warns and continues plotting without recording or finishing an experiment. Pass a new name to `VisdomCallback` because `Visdom(env=...)` creates its environment when it connects. Give concurrent jobs distinct names. The check does not reserve them.
+
+Offline clients skip both checks without warning. The standard `log_to_filename` log contains plot events only. If you capture and replay experiment requests, choose an environment with no experiment on the replay server for each run, even when replaying runs one after another.
+
+Only the main process logs. Each request runs synchronously on the training thread. Visdom failures produce warnings. Finishing an experiment and saving the environment are best-effort. If training raises or the finish request fails, the experiment can stay `running`. Evaluations after training update only the plots.
+
+See `example/train_transformers_example.py` for a full working example.
+
 ### TensorFlow / Keras
 
 **Requirements:** `pip install visdom tensorflow` (or `pip install visdom keras`)
@@ -921,7 +955,7 @@ img = img.permute(2, 0, 1)     # PyTorch
 
 The following `opts` are supported:
 
-- `jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
+- `jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the image is encoded as PNG.
 - `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `caption`: Caption for the image
 - `store_history`: Keep all images stored to the same window and attach a slider to the bottom that will let you select the image to view. You must always provide this opt when sending new images to an image with history.
@@ -963,7 +997,7 @@ The following `opts` are supported:
 - `alpha`: blend strength (`float` in `[0, 1]`; default = `0.5`). Higher values make the heatmap more visible.
 - `colormap`: matplotlib colormap name (`string`; default = `'jet'`). Falls back to a blue-red gradient if matplotlib is not installed.
 - `caption`: caption for the image pane
-- `jpgquality`: JPG quality (`number` 0-100). If set, the result is encoded as JPEG. Otherwise PNG.
+- `jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the result is encoded as PNG.
 - `compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `normalize`: normalize the image to `[0, 1]` before blending (`boolean`; default = `False`)
 
@@ -977,8 +1011,8 @@ This function draws a list of `images`. It takes an input `B x C x H x W` tensor
 The following arguments and `opts` are supported:
 
 - `nrow`: Number of images in a row
-- `padding`: Padding around the image, equal padding around all 4 sides
-- `opts.jpgquality`: JPG quality (`number` 0-100). If defined image will be saved as JPG to reduce file size. If not defined image will be saved as PNG.
+- `padding`: Padding around each image in the grid, equal on all 4 sides (non-negative integer index, default = `2`; invalid values raise `ValueError`, including for single images)
+- `opts.jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the image is encoded as PNG.
 - `opts.compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `opts.caption`: Caption for the image
 
@@ -1245,6 +1279,7 @@ The following `opts` are supported:
 - `opts.layoutopts`       : dict of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.traceopts`        : dict mapping trace names or indices to dicts of additional options that the graph backend accepts. For example `traceopts = {'plotly': {'myTrace': {'mode': 'markers'}}}`.
 - `opts.max_points`       : keep the newest N samples per trace (positive integer, default unlimited). Set it when creating a rolling plot, then append normally. Discarded samples are also removed from saved environments.
+- `opts.archive_history` saves every point of a single 2D trace on disk when used with `opts.max_points`. See [reading archived points](#visget_window_history).
 - `opts.webgl`            : use WebGL for plotting (`boolean`; default = `false`). It is faster if a plot contains too many points. Use sparingly as browsers won't allow more than a couple of WebGL contexts on a single page.
 
 `opts.markercolor` is a Tensor with Integer values. The tensor can be of size `N` or `N x 3` or `K` or `K x 3`.
@@ -1295,6 +1330,7 @@ The following `opts` are supported:
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 - `opts.traceopts`   : `dict` mapping trace names or indices to `dict`s of additional options that plot.ly accepts for a trace.
 - `opts.max_points`       : keep the newest N samples per trace (positive integer, default unlimited). Set it when creating a rolling plot, then append normally. Discarded samples are also removed from saved environments.
+- `opts.archive_history` saves every point of a single 2D trace on disk when used with `opts.max_points`. See [reading archived points](#visget_window_history).
 - `opts.webgl`       : use WebGL for plotting (`boolean`; default = `false`). It is faster if a plot contains too many points. Use sparingly as browsers won't allow more than a couple of WebGL contexts on a single page.
 
 #### vis.roc_curve
@@ -1447,6 +1483,14 @@ are either stacked or grouped (depending on how `opts.stacked` is
 set). In addition to `X`, an (optional) `N` tensor `Y` can be specified
 that contains the corresponding x-axis values.
 
+Datetime positions are serialized as ISO strings and bytes positions as decoded
+text. Fixed-length NumPy and Python durations are normalized to floating-point
+seconds, including fractional and negative values, with normal float precision.
+Generic unitless NumPy durations retain native integer counts; no seconds unit is
+assumed. Calendar-dependent month/year durations require explicit conversion to
+fixed-length units (or `opts.rownames`). Temporal NaT values and masked entries
+become JSON null. Explicit `opts.rownames` take precedence over `Y` positions.
+
 The following plot-specific `opts` are currently supported:
 
 - `opts.rownames`: `list` or `ndarray` containing x-axis labels
@@ -1493,7 +1537,9 @@ The following plot-specific `opts` are currently supported:
 This function draws violin plots of the specified data. It takes as input an
 `N` or an `NxM` tensor `X` that specifies the `N` data values of which to
 construct the `M` violin plots.
-Masked entries in a NumPy masked array are excluded from each violin's samples.
+PyTorch `Tensor` and `nn.Parameter` inputs are accepted (detached and moved to
+CPU automatically), and masked entries in a NumPy masked array are excluded
+from each violin's samples.
 
 The following plot-specific `opts` are currently supported:
 
@@ -1501,9 +1547,9 @@ The following plot-specific `opts` are currently supported:
 - `opts.showbox`: overlay a mini box plot inside the violin (`bool`; default = `True`)
 - `opts.showmeanline`: overlay the mean line (`bool`; default = `True`)
 - `opts.points`: which raw points to show alongside the violin, one of `'all'`, `'outliers'`, `'suspectedoutliers'`, or `False` (default = `False`)
-- `opts.jitter`: amount of jitter applied to displayed points (`float` in `[0, 1]`; default = `0.3`)
+- `opts.jitter`: amount of jitter applied to displayed points (finite number in `[0, 1]`; default = `0.3`)
 - `opts.orientation`: `'v'` for vertical or `'h'` for horizontal violins (default = `'v'`)
-- `opts.bandwidth`: bandwidth of the kernel density estimate (`None` lets Plotly choose automatically)
+- `opts.bandwidth`: bandwidth of the kernel density estimate (positive finite number, or `None` to let Plotly choose automatically)
 - `opts.side`: which side of the centre line to draw, one of `'both'`, `'positive'`, or `'negative'` (default = `'both'`)
 
 #### vis.pie
@@ -1600,6 +1646,7 @@ This function will create a line plot using plotly with different Y-Axis.
 `Y2` = A numpy array of the same count as `X`.
 
 Masked values in `Y1` or `Y2` appear as gaps in their own trace.
+A masked value in `X` leaves a gap in both.
 
 The following `opts` are supported:
 
@@ -1629,7 +1676,7 @@ This is the image of the output:
 This function draws a graph, in which the nodes and edges are taken from a 2-D matrix of size [,2] where each row contains a source and destination node value. The numeric value used to define nodes should be strictly between (0 to n-1), where n is the number of nodes.
 
 There are two optional arguments :
-- `edgeLabels` : list of custom edge labels. If not provided each edge gets a label, "source-destination", eg "1-2", size should be equal to size of input "edges". Optional.
+- `edgeLabels` : list of custom edge labels. If not provided, each edge gets a label, "source-destination", e.g. "1-2". The size can be equal to either the number of input edges or the number of unique links. When duplicate edges are collapsed, the first occurrence's label is used. Labels are accessed using `edgeLabels[i]`; dictionaries must use integer keys matching these positions, while pandas Series use integer index labels. Optional.
 - `nodeLabels` : list of custom node labels. If not provided each node gets a label same as the numeric value defined in the "edges". size should be equal to number of nodes present. Optional.
 
 The following opts are supported:
@@ -1730,6 +1777,52 @@ This function returns the window data for the given window. Returns data for all
 Arguments:
 - `env`: Environment to search for the window in.
 - `win`: Window to return data for. Set to `None` to retrieve all the windows in an environment.
+
+#### vis.get_window_history
+
+For long runs, set `archive_history=True` and a positive `max_points` when
+creating a line or scatter plot. The live plot and saved window retain the
+latest `max_points` samples. The server keeps all initial and appended
+coordinates in a separate file on disk, so disk usage grows with the run.
+
+Use one 2D trace with numeric coordinates. Missing values, NaN and infinities
+appear as gaps. Each gap keeps its position in the live plot and the archive,
+where the missing coordinate is JSON `null`. Restoring a recorded run rebuilds
+the archive in the target environment. Workspace usage includes archive files.
+
+Append to the same trace without changing its name. Replotting an archived
+window saves the replacement before removing the previous archive. Closing a
+pane preserves its archive for undo. Deleting an environment removes its archives.
+Forks, uploads and `set_window_data` copy only the live points.
+The `store_history` slider for whole frames cannot be combined with this
+option.
+
+```python
+import json
+import numpy as np
+
+win = vis.line(
+    X=np.array([0, 1, 2]),
+    Y=np.array([0.9, 0.8, 0.7]),
+    opts={"max_points": 2, "archive_history": True},
+)
+vis.line(X=np.array([3]), Y=np.array([0.6]), win=win, update="append")
+
+offset = 0
+while True:
+    page = json.loads(vis.get_window_history(win, offset=offset, limit=2))
+    for point in page["points"]:
+        print(point["trace"], point["x"], point["y"])
+    if not page["has_more"]:
+        break
+    offset += len(page["points"])
+```
+
+`get_window_history(win, env=None, *, offset=0, limit=1000)` returns raw JSON
+in arrival order. The offset counts points from zero and the page limit must
+be between 1 and 10,000. The environment defaults to the client's current
+environment. Offline clients return `None`. With `AsyncVisdom`, await the
+same call.
 
 #### vis.set_tags
 

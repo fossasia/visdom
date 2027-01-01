@@ -541,6 +541,29 @@ def test_opts2layout_omits_barmode_when_not_stacked(stacked):
     assert "barmode" not in _opts2layout({"stacked": stacked})
 
 
+def test_opts2layout_partial_sets_group_barmode_when_unstacking():
+    """Partial updates (update_window_opts) must emit 'group' to undo 'stack'."""
+    assert _opts2layout({"stacked": False}, partial=True)["barmode"] == "group"
+    assert _opts2layout({"stacked": True}, partial=True)["barmode"] == "stack"
+    assert "barmode" not in _opts2layout({}, partial=True)
+
+
+def test_update_window_opts_unstacking_sends_group_barmode():
+    """update_window_opts(win, {'stacked': False}) sends barmode='group'."""
+    import visdom as visdom_mod
+
+    sent = []
+    client = visdom_mod.Visdom.__new__(visdom_mod.Visdom)
+    client._send = lambda data, endpoint="events": sent.append((endpoint, data))
+    client.update_window_opts("b1", {"stacked": False})
+
+    assert len(sent) == 1
+    endpoint, payload = sent[0]
+    assert endpoint == "update"
+    assert payload["win"] == "b1"
+    assert payload["layout"]["barmode"] == "group"
+
+
 def test_opts2layout_merges_plotly_layoutopts():
     """layoutopts['plotly'] is the escape hatch for raw Plotly settings.
 
@@ -889,8 +912,9 @@ def test_assert_opts_accepts_scalar_and_sequence_marker_sizes(markersize):
         ({"markerborderwidth": "x"}, "marker border width should be a nonnegative"),
         ({"columnnames": "abc"}, "columnnames should be a list"),
         ({"rownames": "abc"}, "rownames should be a list"),
-        ({"jpgquality": "high"}, "JPG quality should be a number"),
-        ({"jpgquality": 101}, "JPG quality should be number between 0 and 100"),
+        ({"jpgquality": "high"}, "JPG quality must be an integer between 0 and 100"),
+        ({"jpgquality": -1}, "JPG quality must be an integer between 0 and 100"),
+        ({"jpgquality": 101}, "JPG quality must be an integer between 0 and 100"),
         ({"compresslevel": 6.5}, "PNG compress level should be an integer"),
         ({"compresslevel": "fast"}, "PNG compress level should be an integer"),
         ({"compresslevel": True}, "PNG compress level should be an integer"),
@@ -929,8 +953,8 @@ def test_assert_opts_rejects_bad_input(opts, message):
 def test_assert_opts_accepts_the_boundaries(opts):
     """The inclusive ends of each range are valid.
 
-    ``opacity=0`` and ``jpgquality=0`` reach no assertion at all, since the
-    guards are ``if opts.get(...)`` and zero is falsy. ``compresslevel`` is
+    ``opacity=0`` reaches no assertion at all, since its guard tests truthiness
+    and zero is falsy. ``compresslevel`` is
     guarded on ``is not None`` instead, precisely because 0 is a level there
     rather than an unset value, so its boundary really is validated.
     """

@@ -30,6 +30,7 @@ from visdom.server.handlers.base_handlers import (
     _decode_json_body,
 )
 from visdom.server.workspace_manager import WorkspaceAuthError
+from visdom.server import scalar_history
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
     check_auth,
@@ -211,7 +212,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # sources always saw pane_data: None -- and when the raw id was
                 # not itself a key in state, the lookup returned None and the
                 # close was never announced at all.
-                env = await ensure_env_loaded(self, eid)
+                env = await scalar_history.settled_env(self, eid, msg["data"])
                 if env is None:
                     return
                 with hold_envs(self, [eid]):
@@ -306,18 +307,15 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # from here, on the loop. It waits for a pending metadata save,
                 # so a change that is rolled back is not cloned.
                 async with metadata_write_lock(self, prev_eid):
-                    source = await ensure_env_loaded(self, prev_eid)
+                    source = await scalar_history.settled_env(self, prev_eid)
                     if source is None:
                         # the env being saved under a new id was deleted while
                         # it was being read; there is nothing left to copy.
                         return
-                    if msg["eid"] != prev_eid:
-                        self.state[msg["eid"]] = retarget_experiment(
-                            snapshot_env(source), msg["eid"]
-                        )
-                    else:
-                        # Keep same-environment metadata and layout updates in place.
-                        retarget_experiment(source, msg["eid"])
+                    if prev_eid != msg["eid"]:
+                        source = snapshot_env(source)
+                        scalar_history.detach(source["jsons"])
+                    self.state[msg["eid"]] = retarget_experiment(source, msg["eid"])
                 self.state[msg["eid"]]["reload"] = msg["data"]
                 self.eid = msg["eid"]
                 await save_env_off_loop(self, self.eid)
@@ -426,7 +424,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            environment = await ensure_env_loaded(self, eid)
+            environment = await scalar_history.settled_env(self, eid, win)
             if environment is None:
                 return
             env = environment["jsons"]
@@ -511,7 +509,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            environment = await ensure_env_loaded(self, eid)
+            environment = await scalar_history.settled_env(self, eid, win)
             if environment is None:
                 return
             env = environment["jsons"]
