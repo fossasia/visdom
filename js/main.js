@@ -48,7 +48,7 @@ import ToastContainer from './toasts/ToastContainer';
 import { showToast } from './toasts/toastEvents';
 import ConnectionIndicator from './topbar/ConnectionIndicator';
 import EnvControls from './topbar/EnvControls';
-import FilterControls from './topbar/FilterControls';
+import FilterControls, { parseFilterRegex } from './topbar/FilterControls';
 import ViewControls from './topbar/ViewControls';
 import WorkspaceBadge from './topbar/WorkspaceBadge';
 import WidthProvider from './Width';
@@ -212,6 +212,7 @@ const App = () => {
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
+  const tagsSaveVersionRef = useRef({});
   const localStorageTimer = useRef(null);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
@@ -251,13 +252,12 @@ const App = () => {
   const keyLS = (key) => selection.envIDs[0] + '_' + key;
 
   // Ensure the regex filter is valid
-  const getValidFilter = (filter) => {
-    try {
-      return new RegExp(filter, 'i');
-    } catch (e) {
-      return new RegExp('', 'i');
-    }
-  };
+  const getValidFilter = (filter) => parseFilterRegex(filter).regex;
+
+  const filterValidation = useMemo(
+    () => parseFilterRegex(filterString),
+    [filterString]
+  );
 
   const showSavedStateRecoveryToast = () => {
     if (savedStateRecoveryToastShown.current) return;
@@ -296,6 +296,20 @@ const App = () => {
     ] = pane.version;
   };
 
+  // Forget what is queued for a pane, or for all of them. A queued patch has
+  // nothing to apply to once its pane is gone, and would fail the whole batch.
+  const dropPendingPanes = (paneID = null) => {
+    if (paneID === null) {
+      _pendingPanes.current = [];
+      _pendingPanesVersions.current = {};
+      return;
+    }
+    _pendingPanes.current = _pendingPanes.current.filter(
+      (pane) => (pane.win ?? pane.id) !== paneID
+    );
+    delete _pendingPanesVersions.current[paneID];
+  };
+
   // run processing on queue
   const processBatchedPanes = () => {
     // wait until app is mounted
@@ -329,6 +343,8 @@ const App = () => {
   // process single pane
   const processPane = (newPane, newPanes, newLayout) => {
     if (newPane.command == 'window_update') {
+      // the pane was closed after this patch was queued
+      if (!(newPane.win in newPanes)) return false;
       let mutated = jsonpatch.applyPatch(
         newPanes[newPane.win],
         newPane.content,
@@ -530,6 +546,7 @@ const App = () => {
     if (latestRef.current.sessionInfo.readonly) {
       return;
     }
+    dropPendingPanes(paneID);
     if (!keepPosition) {
       localStorage.removeItem(keyLS(paneID));
       if (tellServer) {
@@ -557,7 +574,12 @@ const App = () => {
     if (sessionInfo.readonly) {
       return;
     }
-    Object.keys(storeData.panes).map((paneID) => {
+    // include new panes that are queued but not shown yet
+    const paneIDs = new Set([
+      ...Object.keys(storeData.panes),
+      ...Object.keys(_pendingPanesVersions.current),
+    ]);
+    paneIDs.forEach((paneID) => {
       closePane(paneID, false, false);
     });
     setStoreData((prev) => ({
@@ -578,6 +600,7 @@ const App = () => {
         }
       }
     }
+    if (!isSameEnv) dropPendingPanes();
     setSelection((prev) => ({
       ...prev,
       envIDs: selectedNodes,
@@ -611,6 +634,7 @@ const App = () => {
     const selectionChanged = remainingEnvIDs.length !== selection.envIDs.length;
 
     if (selectionChanged) {
+      dropPendingPanes();
       setSelection((prev) => ({
         ...prev,
         envIDs: nextEnvIDs,
@@ -652,8 +676,12 @@ const App = () => {
   };
 
   const onTagsSave = (env, tags) => {
+    const version = (tagsSaveVersionRef.current[env] || 0) + 1;
+    tagsSaveVersionRef.current[env] = version;
     return sendTagsUpdate(env, tags).done((savedTags) => {
-      onTagsUpdate({ eid: env, tags: savedTags });
+      if (tagsSaveVersionRef.current[env] === version) {
+        onTagsUpdate({ eid: env, tags: savedTags });
+      }
     });
   };
 
@@ -738,19 +766,36 @@ const App = () => {
       let pane = storeData.panes[panelayout.i];
 
       // resets to default layout (same as during pane creation)
-      panelayout.w = pane.width ? p2w(pane.width) : PANE_SIZE[pane.type][0];
-      panelayout.h = pane.height
+      const defaultW = pane.width ? p2w(pane.width) : PANE_SIZE[pane.type][0];
+      let defaultH = pane.height
         ? Math.ceil(p2h(pane.height + PANE_TITLE_BAR_HEIGHT))
         : PANE_SIZE[pane.type][1];
-      if (pane.content && pane.content.caption) panelayout.h += 1;
+      if (pane.content && pane.content.caption) defaultH += 1;
+
+      const currentStoreData = latestRef.current.storeData;
+      let updatedItem;
+      const updatedLayout = currentStoreData.layout.map((item) => {
+        if (item.i === panelayout.i) {
+          updatedItem = { ...item, w: defaultW, h: defaultH };
+          return updatedItem;
+        }
+        return item;
+      });
+      if (!updatedItem) {
+        return;
+      }
+      latestRef.current.storeData = {
+        ...currentStoreData,
+        layout: updatedLayout,
+      };
 
       setSelection((prev) => ({
         ...prev,
         layoutID: DEFAULT_LAYOUT,
       }));
       focusPane(panelayout.i);
-      updateLayout(storeData.layout);
-      sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], panelayout);
+      updateLayout(updatedLayout);
+      sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], updatedItem);
     }
   };
 
@@ -1041,7 +1086,7 @@ const App = () => {
       if (item !== undefined) layoutById.set(item.i, item);
     }
 
-    let filter = getValidFilter(filterString);
+    let filter = filterValidation.regex;
 
     return Object.keys(storeData.panes).map((id) => {
       let pane = storeData.panes[id];
@@ -1101,7 +1146,7 @@ const App = () => {
   }, [
     storeData.panes,
     storeData.layout,
-    filterString,
+    filterValidation,
     focusedPaneID,
     selection.envIDs,
   ]);
@@ -1208,6 +1253,7 @@ const App = () => {
         setShowAllEnvWindows(newVal);
         localStorage.setItem('showAllEnvWindows', newVal.toString());
         if (selection.envIDs.length > 1) {
+          dropPendingPanes();
           setStoreData((prev) => ({ ...prev, panes: {}, layout: [] }));
           sendEnvQuery(selection.envIDs, newVal);
         }
@@ -1236,6 +1282,7 @@ const App = () => {
   let filterControl = (
     <FilterControls
       filter={filterString}
+      error={filterValidation.error}
       onFilterChange={(ev) => {
         let nextFilterString = ev.target.value;
         setFilterString(nextFilterString);

@@ -243,8 +243,10 @@ var PlotPane = (props) => {
     isHistory ? selected || 0 : 0
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
-  const layoutUpdateTimeout = useRef(null);
   const userCameras = useRef({});
+  const userDragmode = useRef(undefined);
+  const unansweredSaves = useRef([]);
+  const seenLayouts = useRef(new WeakSet());
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -268,14 +270,26 @@ var PlotPane = (props) => {
     }
   }, [selected]);
 
+  const frame = isHistory ? actualSelected : undefined;
+
+  // Save an edit, and remember it until the server answers, together with the
+  // unanswered edits before it.
+  const saveLayout = (patch) => {
+    const saves = unansweredSaves.current;
+    const edited = { ...saves.findLast((s) => s.frame === frame)?.edited };
+    for (const key in patch) edited[key] = JSON.stringify(patch[key]);
+    saves.push({ frame, edited });
+    sendPlotLayoutUpdate(props.envID, props.id, patch, frame);
+  };
+
   const annotations = useAnnotations({
     plotlyRef,
     trackOperation,
     content,
     envID: props.envID,
     paneID: props.id,
-    frame: isHistory ? actualSelected : undefined,
-    sendPlotLayoutUpdate,
+    frame,
+    saveLayout,
     readonly: !!sessionInfo?.readonly,
   });
 
@@ -434,6 +448,26 @@ var PlotPane = (props) => {
     };
   }, []);
   useEffect(() => {
+    // The server answers every save with the layout it stored. Put back the
+    // edits made since the save that is answered here.
+    const layout = content?.layout;
+    if (layout && !seenLayouts.current.has(layout)) {
+      seenLayouts.current.add(layout);
+      const isOfFrame = (save) => save.frame === frame;
+      const saves = unansweredSaves.current.filter(isOfFrame);
+      const answered = saves.findLastIndex(({ edited }) =>
+        Object.entries(edited).every(
+          ([key, value]) => JSON.stringify(layout[key]) === value
+        )
+      );
+      const newer = answered === -1 ? [] : saves.slice(answered + 1);
+      const edited = newer.at(-1)?.edited;
+      for (const key in edited) layout[key] = JSON.parse(edited[key]);
+      unansweredSaves.current = unansweredSaves.current
+        .filter((save) => !isOfFrame(save))
+        .concat(newer);
+    }
+
     if (previousContent && content) {
       // Retain trace visibility between old and new plots
       let trace_visibility_by_name = {};
@@ -468,6 +502,10 @@ var PlotPane = (props) => {
           nextLayout[axis] = merged;
         }
       }
+      // Keep the tool picked in the modebar, or drawing ends with every redraw
+      if (nextLayout.dragmode === undefined && userDragmode.current) {
+        nextLayout.dragmode = userDragmode.current;
+      }
       // an append reuses the layout, with the camera Plotly wrote to it
       keepCameras(
         fullLayout,
@@ -495,6 +533,9 @@ var PlotPane = (props) => {
     if (!plotElement) return;
 
     const handleRelayout = (eventdata) => {
+      if (eventdata && 'dragmode' in eventdata) {
+        userDragmode.current = eventdata.dragmode;
+      }
       for (const key of Object.keys(plotElement.layout).filter(isScene)) {
         userCameras.current[key] = JSON.stringify(
           plotElement.layout[key].camera
@@ -507,38 +548,30 @@ var PlotPane = (props) => {
       const dragged = draggedIndexes(eventdata);
       if (!touchedShapes && !dragged.length) return;
 
-      clearTimeout(layoutUpdateTimeout.current);
-      layoutUpdateTimeout.current = setTimeout(() => {
-        const shapes = plotElement.layout?.shapes || [];
-        const patch = { shapes };
+      // Save right away, new data or another plot can take its place any time.
+      const shapes = plotElement.layout?.shapes || [];
+      const patch = { shapes };
 
-        if (dragged.length) {
-          patch.annotations = pinDragged(
-            plotElement.layout?.annotations,
-            dragged
-          );
-        }
-
-        if (content && content.layout) {
-          content.layout.shapes = shapes;
-          if (patch.annotations) {
-            content.layout.annotations = patch.annotations;
-          }
-        }
-
-        sendPlotLayoutUpdate(
-          props.envID,
-          props.id,
-          patch,
-          isHistory ? actualSelected : undefined
+      if (dragged.length) {
+        patch.annotations = pinDragged(
+          plotElement.layout?.annotations,
+          dragged
         );
-      }, 300);
+      }
+
+      if (content && content.layout) {
+        content.layout.shapes = shapes;
+        if (patch.annotations) {
+          content.layout.annotations = patch.annotations;
+        }
+      }
+
+      saveLayout(patch);
     };
 
     plotElement.on('plotly_relayout', handleRelayout);
     return () => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
-      clearTimeout(layoutUpdateTimeout.current);
     };
   }, [props.envID, props.id, actualSelected, content]);
 

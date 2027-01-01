@@ -153,6 +153,16 @@ class TestEventsMalformedBody(VisdomHTTPTestCase):
         self.assertIn("valid JSON", resp.reason)
         self.assertEqual(self._app.state["main"]["jsons"], {})
 
+    def test_embeddings_with_non_object_content_is_a_bad_request(self):
+        resp = self.post_json(
+            "/events",
+            {"eid": "emb_bad_content", "data": [{"type": "embeddings", "content": []}]},
+        )
+
+        self.assertEqual(resp.code, 400)
+        self.assertIn("content", resp.reason)
+        self.assertNotIn("emb_bad_content", self._app.state)
+
 
 class TestUpdateMalformedBody(VisdomHTTPTestCase):
     def test_invalid_json_is_a_bad_request(self):
