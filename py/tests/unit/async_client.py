@@ -434,6 +434,37 @@ class TestAsyncVisdomConstruction(tornado.testing.AsyncTestCase):
         )
 
     @gen_test
+    async def test_cancelled_autostart_stops_server_after_default_executor_shutdown(
+        self,
+    ):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        resume = threading.Event()
+
+        def hold(*args):
+            loop.call_soon_threadsafe(started.set)
+            resume.wait(5)
+
+        with patch("visdom._local_server.ensure_running") as start, patch(
+            "visdom._local_server.show_dashboard", hold
+        ):
+            server = start.return_value
+            start.return_value = (8097, server)
+            task = asyncio.create_task(
+                AsyncVisdom.create(transport=RecordingTransport(), autostart=True)
+            )
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await loop.shutdown_default_executor()
+            resume.set()
+            await wait_until(
+                lambda: server.stop.called, "server still running", timeout=2
+            )
+            server.stop.assert_called_once_with()
+
+    @gen_test
     async def test_a_construction_cancelled_before_its_worker_starts_is_released(self):
         """The other branch: the cancel beats the worker to the build.
 
@@ -933,6 +964,17 @@ class TestAsyncVisdomLifecycle(tornado.testing.AsyncTestCase):
         client, transport = await make_client()
         await client.shutdown()
         assert transport.closed is True
+
+    @gen_test
+    async def test_server_still_stops_if_transport_cleanup_fails(self):
+        client, transport = await make_client()
+        await asyncio.get_running_loop().shutdown_default_executor()
+        with patch.object(client.client, "_local_server") as server, patch.object(
+            transport, "close", side_effect=RuntimeError("failed close")
+        ):
+            with pytest.raises(RuntimeError, match="failed close"):
+                await client.stop_server()
+            server.stop.assert_called_once_with()
 
     @gen_test
     async def test_shutdown_is_idempotent(self):

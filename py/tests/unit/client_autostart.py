@@ -46,6 +46,28 @@ def test_failed_client_setup_stops_its_child(monkeypatch):
     server.stop.assert_called_once()
 
 
+def test_decoder_recursion_limit_treats_port_as_occupied(monkeypatch):
+    monkeypatch.setattr(_local_server, "_get", lambda *a: b"[]")
+    monkeypatch.setattr(_local_server.json, "loads", Mock(side_effect=RecursionError))
+    assert not _local_server._is_visdom(8097, "")
+
+
+def test_base_url_directories_stay_distinct_on_case_insensitive_disks():
+    lower = _local_server._directory(8097, "/lab")
+    upper = _local_server._directory(8097, "/Lab")
+    assert lower.name.casefold() != upper.name.casefold()
+
+
+def test_waiter_rechecks_requested_port_when_lock_becomes_free(monkeypatch, tmp_path):
+    monkeypatch.setattr(_local_server, "_directory", lambda *a: tmp_path)
+    monkeypatch.setattr(_local_server, "_try_lock", Mock(side_effect=[False, True]))
+    monkeypatch.setattr(_local_server, "_is_visdom", Mock(side_effect=[False, True]))
+    launch = Mock(side_effect=AssertionError("duplicate launch"))
+    monkeypatch.setattr(_local_server, "_launch", launch)
+    assert _local_server.ensure_running(8097, "") == (8097, None)
+    launch.assert_not_called()
+
+
 def test_startup_timeout_reaps_the_child(monkeypatch, tmp_path):
     process = Mock()
     process.poll.return_value = None

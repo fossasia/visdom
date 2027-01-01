@@ -26,7 +26,7 @@ pytestmark = pytest.mark.integration
 def port(tmp_path, monkeypatch):
     # Skip only the CLI's external asset download, inside the child.
     (tmp_path / "sitecustomize.py").write_text(
-        "import visdom.server.build as build\nbuild.download_scripts = lambda: None\n"
+        "import visdom.server.build as build\nbuild.download_scripts = lambda **kw: None\n"
     )
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -69,6 +69,27 @@ def test_reuse_and_graceful_stop_persist_the_plot(port, monkeypatch, capsys):
         assert restarted.win_exists("sample")
     finally:
         restarted.stop_server()
+
+
+def test_failed_reuse_releases_client_and_keeps_server(port, monkeypatch):
+    owner = Visdom(autostart=True, port=port, use_incoming_socket=False)
+    client = Visdom.__new__(Visdom)
+    try:
+        monkeypatch.setattr(
+            _local_server, "show_dashboard", Mock(side_effect=BrokenPipeError)
+        )
+        with pytest.raises(BrokenPipeError):
+            client.__init__(autostart=True, port=port)
+        assert not client.use_socket
+        assert client._session is None
+        for name in ("session_reaper_thread", "socket_thread"):
+            thread = getattr(client, name, None)
+            if thread is not None:
+                thread.join(timeout=2)
+                assert not thread.is_alive()
+        assert owner.check_connection()
+    finally:
+        owner.stop_server()
 
 
 @pytest.mark.parametrize(
@@ -138,6 +159,39 @@ def test_streaming_response_cannot_hold_the_startup_probe_open(port):
         assert not _local_server._is_visdom(port, "", start + 0.25)
         assert time.monotonic() - start < 1
         thread.join()
+
+
+def test_shutdown_saves_plot_accepted_before_environment_load(port, tmp_path):
+    # Signal shutdown from inside the child while the plot handler yields.
+    with (tmp_path / "sitecustomize.py").open("a") as init:
+        init.write(
+            """
+import asyncio
+from visdom.server import run_server
+from visdom.server.handlers import web_handlers
+stops = []
+run_server._install_stop_handlers = stops.append
+load = web_handlers.ensure_env_loaded
+async def stop_during_load(handler, eid):
+    if isinstance(handler, web_handlers.PostHandler):
+        stops[0].set()
+        await asyncio.sleep(0)
+    return await load(handler, eid)
+web_handlers.ensure_env_loaded = stop_during_load
+"""
+        )
+    options = dict(port=port, autostart=True, use_incoming_socket=False)
+    owner = Visdom(**options)
+    try:
+        assert owner.text("last plot", win="last")
+        assert owner._local_server.process.wait(timeout=5) == 0
+    finally:
+        owner.stop_server()
+    restarted = Visdom(**options)
+    try:
+        assert restarted.win_exists("last")
+    finally:
+        restarted.stop_server()
 
 
 def test_end_of_launchers_pipe_keeps_the_dashboard_running(port):

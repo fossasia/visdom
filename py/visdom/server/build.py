@@ -15,10 +15,11 @@ from urllib.error import HTTPError, URLError
 from visdom.utils.shared_utils import get_visdom_path
 
 
-def download_scripts(proxies=None, install_dir=None):
+def download_scripts(proxies=None, install_dir=None, *, strict=False):
     """
     Function to download all of the javascript, css, and font dependencies,
-    and put them in the correct locations to run the server
+    and put them in the correct locations to run the server.
+    With strict=True, a missing runtime asset must prevent startup.
     """
     print("Checking for scripts.")
 
@@ -105,10 +106,10 @@ def download_scripts(proxies=None, install_dir=None):
                 data = opener.open(req).read()
                 with open(filename, "wb") as fwrite:
                     fwrite.write(data)
-            except HTTPError as exc:
-                logging.error("Error {} while downloading {}".format(exc.code, key))
-            except URLError as exc:
-                logging.error("Error {} while downloading {}".format(exc.reason, key))
+            except (HTTPError, URLError) as exc:
+                logging.error("Error %s while downloading %s", exc, key)
+                if strict and not val.endswith(".map"):
+                    raise
 
     # Download MathJax Js Files
     import requests
@@ -128,6 +129,8 @@ def download_scripts(proxies=None, install_dir=None):
             os.makedirs(extracted_directory)
         if not os.path.exists(os.path.join(extracted_directory, filename)):
             js_file = requests.get(cdnjs_url + path)
+            if strict:
+                js_file.raise_for_status()
             with open(os.path.join(extracted_directory, filename), "wb+") as file:
                 file.write(js_file.content)
 

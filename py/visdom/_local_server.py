@@ -5,6 +5,7 @@
 
 import asyncio
 import errno
+from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 import json
 import os
@@ -14,7 +15,6 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import quote
 import webbrowser
 
 _HOST = "127.0.0.1"
@@ -24,7 +24,9 @@ _BUSY = 75
 
 def _directory(port, base_url):
     # Keep the store stable even if Tornado picks a different port next time.
-    return Path.home() / ".visdom" / "autostart" / f"{port}{quote(base_url, safe='')}"
+    # Preserve case even on case-insensitive filesystems and bound path length.
+    suffix = "-" + sha256(base_url.encode("utf-8")).hexdigest() if base_url else ""
+    return Path.home() / ".visdom" / "autostart" / f"{port}{suffix}"
 
 
 def _get(port, path, deadline):
@@ -66,7 +68,7 @@ def _is_visdom(port, base_url, deadline=float("inf")):
         if json.loads(health) != {"status": "ok"}:
             return False
         page = _get(port, base_url + "/", deadline).lower()
-    except (OSError, HTTPException, ValueError):
+    except (OSError, HTTPException, ValueError, RecursionError):
         return False
     if b"<title>visdom login</title>" in page:
         raise ConnectionError(
@@ -99,6 +101,7 @@ def _launch(port, base_url, directory):
     with (directory / "server.log").open("ab") as log:
         return subprocess.Popen(
             [sys.executable, "-m", "visdom._local_server", str(port), base_url],
+            shell=False,
             cwd=Path(__file__).resolve().parents[1],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
@@ -160,16 +163,29 @@ def ensure_running(port, base_url):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     ready = directory / "port"
     process = None
+    waited = False
     try:
-        with (directory / "lock").open("a+b") as lock:
-            launch = _try_lock(lock)
-            if launch:
-                ready.unlink(missing_ok=True)
-        if launch:
-            process = _launch(port, base_url, directory)
-        while time.monotonic() < deadline:
+        while True:
+            if process is None:
+                # The competing starter may have exited before publishing a port.
+                with (directory / "lock").open("a+b") as lock:
+                    launch = _try_lock(lock)
+                    if launch:
+                        ready.unlink(missing_ok=True)
+                if launch:
+                    if waited and _is_visdom(port, base_url, deadline):
+                        return port, None
+                    process = _launch(port, base_url, directory)
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for Visdom. See {directory / 'server.log'}"
+                )
             if process is not None:
                 status = process.poll()
+                if status == 0 and _is_visdom(port, base_url, deadline):
+                    # A manual dashboard won the preferred port during startup.
+                    process.stdin.close()
+                    return port, None
                 if status == _BUSY:
                     process.stdin.close()
                     process = None
@@ -188,10 +204,8 @@ def ensure_running(port, base_url):
                     actual, base_url, deadline
                 ):
                     return actual, _OwnedServer(process, directory) if process else None
+            waited = True
             time.sleep(0.05)
-        raise TimeoutError(
-            f"Timed out waiting for Visdom. See {directory / 'server.log'}"
-        )
     except BaseException:
         if process is not None:
             _terminate(process)
@@ -224,6 +238,11 @@ def _serve(port, base_url):
         # Windows too. EOF means the launching script has exited, so keep serving.
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
+        # Choose before publishing the fallback. Another client may attach
+        # as soon as the port file appears, so never retire it after that.
+        if actual != port and _is_visdom(port, base_url):
+            task.cancel()
+            return
 
         def watch():
             if os.read(0, 1) == b"s":
@@ -235,7 +254,7 @@ def _serve(port, base_url):
     with (directory / "lock").open("a+b") as lock:
         if not _try_lock(lock):
             sys.exit(_BUSY)
-        download_scripts()
+        download_scripts(strict=True)
         try:
             start_server(
                 port=port,
@@ -243,6 +262,7 @@ def _serve(port, base_url):
                 bind_local=True,
                 env_path=str(directory),
                 print_func=listening,
+                drain_posts=True,
             )
         finally:
             ready.unlink(missing_ok=True)

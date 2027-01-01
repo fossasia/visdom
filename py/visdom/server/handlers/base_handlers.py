@@ -10,6 +10,7 @@
 Contain the basic web request handlers that all other handlers derive from
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -398,6 +399,13 @@ class BaseHandler(
             self.set_status(403)
             self.finish({"error": "Cross-site requests are not allowed."})
             return
+        if self.request.method == "POST" and "pending_posts" in self.settings:
+            pending = self.settings["pending_posts"]
+            if pending is None:  # A keep-alive connection during shutdown.
+                raise tornado.web.HTTPError(503)
+            task = asyncio.current_task()
+            pending.add(task)
+            task.add_done_callback(pending.discard)
         try:
             resolved = await self.resolve_workspace_off_loop()
         except WorkspaceAuthError as exc:

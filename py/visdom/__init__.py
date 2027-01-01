@@ -2114,19 +2114,22 @@ class Visdom(object):
             self.server_base_name = "127.0.0.1"
             self.server = "http://" + self.server_base_name
             try:
-                self._connect(env, use_incoming_socket, use_polling)
-                _local_server.show_dashboard(
-                    self._dashboard_url(), open_browser, self._local_server
-                )
+                self._connect(env, use_incoming_socket, use_polling, open_browser)
             except BaseException:
-                self.stop_server()
+                if self._local_server is None:
+                    self.use_socket = False
+                    self._stop_session_reaper()
+                else:
+                    self.stop_server()
                 raise
         else:
             self._connect(env, use_incoming_socket, use_polling)
 
-    def _connect(self, env, use_incoming_socket, use_polling):
+    def _connect(self, env, use_incoming_socket, use_polling, open_browser=False):
         # Setup for online interactions
         if self._local_client:
+            from visdom import _local_server
+
             # Bound the opening POST without limiting later uploads.
             self.post_timeout = (2, 5)
             try:
@@ -2137,6 +2140,11 @@ class Visdom(object):
                 raise ConnectionError(
                     f"Could not register the environment on {self.server}:{self.port}."
                 )
+            # A closed stdout can raise before the caller receives the client.
+            # Announce it before starting any long-lived background threads.
+            _local_server.show_dashboard(
+                self._dashboard_url(), open_browser, self._local_server
+            )
         else:
             reached = self._register_env(env)
         if not reached:

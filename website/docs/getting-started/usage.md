@@ -33,14 +33,18 @@ keeps its own storage settings.
 
 To stop the dashboard from the script that started it, call
 `vis.stop_server()` (or `await vis.stop_server()` with `AsyncVisdom`).
-It leaves a reused server running. If the script has exited, use the server
+Finish outstanding plot calls from other clients first. A reused server and
+its client stay connected. Use `await vis.shutdown()` to disconnect an async
+client without stopping the server. If the script has exited, use the server
 PID printed at startup to identify it in your system's process manager.
 `vis.close()` closes plot windows.
 
 Autostart applies to direct HTTP connections to `localhost` or `127.0.0.1`.
 It leaves offline logging, remote servers, HTTPS, explicit proxies and
-authenticated clients unchanged. On shared machines, start a server manually
-with `-bind_local` and `-enable_login`.
+authenticated clients unchanged. Only use autostart on a trusted machine.
+The local health and dashboard checks cannot verify the identity of a process
+on that port. On shared machines, start a server manually with `-bind_local`
+and `-enable_login`.
 
 ### Start from the terminal
 

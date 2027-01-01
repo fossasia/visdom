@@ -97,6 +97,7 @@ def start_server(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
+    drain_posts=False,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
@@ -125,6 +126,7 @@ def start_server(
             max_poll_queue_messages=max_poll_queue_messages,
             internal_port=internal_port,
             internal_ssl_ctx=internal_ssl_ctx,
+            drain_posts=drain_posts,
         )
     )
 
@@ -225,6 +227,7 @@ async def _serve(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
+    drain_posts=False,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 
@@ -248,6 +251,8 @@ async def _serve(
         max_poll_queue_bytes=max_poll_queue_bytes,
         max_poll_queue_messages=max_poll_queue_messages,
     )
+    if drain_posts:
+        app.settings["pending_posts"] = set()
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
 
@@ -315,6 +320,13 @@ async def _serve(
         server.stop()
         if internal_server is not None:
             internal_server.stop()
+        if drain_posts:
+            # A handler loading an environment can still be between accepting
+            # a plot and adding it to the state that shutdown_storage saves.
+            pending = app.settings["pending_posts"]
+            app.settings["pending_posts"] = None
+            if pending:
+                await asyncio.wait(pending)
         app.drain_sockets()
         # Through the state that owns them: rebinding ``app.subs`` left both
         # the live sockets and the dictionaries the handlers share untouched.
