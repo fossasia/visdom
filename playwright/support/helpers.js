@@ -228,6 +228,26 @@ async function screenshotContent(page, screenshotPath) {
   await content.screenshot({ path: screenshotPath });
 }
 
+// Hold up the layout saves of a page on their way to the server, each by the
+// next delay. Call it before the page is opened.
+async function delaySaves(page, delays) {
+  const hold = async (message) => {
+    if (!String(message).includes('update_plot_layout')) return;
+    await new Promise((resolve) => setTimeout(resolve, delays.shift() ?? 0));
+  };
+  await page.route('**/socket_wrap', async (route) => {
+    await hold(route.request().postData());
+    await route.continue();
+  });
+  await page.routeWebSocket('**/socket', (socket) => {
+    const server = socket.connectToServer();
+    let last = Promise.resolve();
+    socket.onMessage((message) => {
+      last = last.then(() => hold(message)).then(() => server.send(message));
+    });
+  });
+}
+
 module.exports = {
   getPythonExecutable,
   runDemo,
@@ -238,4 +258,5 @@ module.exports = {
   waitForPlotRender,
   waitForMathJax,
   screenshotContent,
+  delaySaves,
 };

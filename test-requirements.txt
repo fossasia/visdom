@@ -2,8 +2,8 @@ pytest>=9.2.0
 pytest-cov
 pytest-split
 matplotlib
-plotly>=7.2.0
-numpy
+plotly>=7.3.0
+numpy<2.6  # TensorFlow 2.22 fails to import with NumPy 2.6
 av
 tensorflow
 scikit-learn
@@ -11,5 +11,7 @@ xgboost
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 lightning
+transformers
+accelerate
 beautifulsoup4
 lxml

@@ -52,6 +52,7 @@ GRAPH_METHODS = frozenset(
 NON_GRAPH_METHODS = frozenset(
     {
         "audio",
+        "gif",
         "html_table",
         "image",
         "image_heatmap",
@@ -73,6 +74,7 @@ NON_GRAPH_METHODS = frozenset(
         "get_env_list",
         "get_env_state",
         "get_window_data",
+        "get_window_history",
         "register_event_handler",
         "replay_log",
         "restore_run",
@@ -113,6 +115,21 @@ def _hook_lock_for(vis) -> threading.Lock:
         return lock
 
 
+def _send_accepted(vis: Any, result: Any) -> bool:
+    """Whether the server took the plot call that returned ``result``.
+
+    A dropped connection returns ``False`` or ``None`` when the client was
+    built with ``raise_exceptions=False``, and a refused write still returns
+    the server's error body as a string, so the request's HTTP status is what
+    tells a refusal apart from a window id. Callers reset
+    ``vis._last_response_status`` before the call.
+    """
+    if result is None or result is False:
+        return False
+    status = getattr(vis, "_last_response_status", None)
+    return not (isinstance(status, int) and status >= 400)
+
+
 def _resolve_win(result: Any, kwargs: dict) -> Any:
     """Best-effort figure out which window a call actually touched.
 
@@ -124,10 +141,9 @@ def _resolve_win(result: Any, kwargs: dict) -> Any:
     whatever the caller passed in.
 
     Falls back to an explicit ``win=`` keyword argument if the return value
-    isn't a usable string (e.g. a connection error returned ``False``/
-    ``None`` instead of raising, when the client was built with
-    ``raise_exceptions=False``). Returns ``None`` if neither is available,
-    which tells the caller to skip logging rather than record a guess.
+    isn't a usable string. Returns ``None`` if neither is available, which
+    tells the caller to skip logging rather than record a guess. A failed
+    send never gets here: ``_send_accepted`` turns it away first.
 
     Does not attempt to recover a positional ``win`` argument -- if a
     caller passes it positionally *and* the call didn't return a usable
@@ -215,9 +231,17 @@ class TrackedVisdom:
                 if record_data:
                     object.__setattr__(self, "_captured_calls", [])
                     prev_hook = self._vis._on_send
-                    self._vis._on_send = self._capture_send
+                    owner = threading.current_thread()
+
+                    def capture(msg, endpoint):
+                        # Untracked plots on the same client bypass the hook lock.
+                        if threading.current_thread() is owner:
+                            self._capture_send(msg, endpoint)
+
+                    self._vis._on_send = capture
                 try:
                     try:
+                        self._vis._last_response_status = None
                         result = bound_method(*args, **kwargs)
                     except Exception as e:
                         self._log_best_effort(
@@ -231,7 +255,11 @@ class TrackedVisdom:
                     if record_data:
                         self._vis._on_send = prev_hook
 
-                win = _resolve_win(result, kwargs)
+                win = (
+                    _resolve_win(result, kwargs)
+                    if _send_accepted(self._vis, result)
+                    else None
+                )
                 if win is not None:
                     self._log_best_effort(
                         "plot_update",
