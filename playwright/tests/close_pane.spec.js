@@ -148,7 +148,9 @@ test.describe('Deleting an env made with Save As', () => {
     run(src, `viz.delete_env('${src}'); viz.delete_env('${dst}')`);
   });
 
-  async function openAndSaveAs(page) {
+  // `typed` is the name entered in the dialog; `dst` is the normalized
+  // environment ID used by the server.
+  async function openAndSaveAs(page, typed = dst) {
     const panes = page.locator('.layout .window');
     await page.goto(`/env/${src}`);
     await expect(panes).toHaveCount(1);
@@ -165,14 +167,17 @@ test.describe('Deleting an env made with Save As', () => {
     const dialog = page.locator(
       '[role="dialog"][aria-labelledby="env-manager-title"]'
     );
-    await dialog.locator('input[type="text"]').fill(dst);
+    await dialog.locator('input[type="text"]').fill(typed);
     await page.locator('button', { hasText: 'fork' }).click();
     await dialog.press('Escape');
     await expect(
       page.locator('.navbar-form .rc-tree-select-selection-item')
     ).toContainText(dst);
+    // Query through src: a client made for dst would create it on connecting.
     await expect
-      .poll(() => run(dst, 'print(sys.argv[1] in viz.get_env_list())'))
+      .poll(() =>
+        run(src, `print(${JSON.stringify(dst)} in viz.get_env_list())`)
+      )
       .toBe('True');
     return panes;
   }
@@ -189,6 +194,25 @@ test.describe('Deleting an env made with Save As', () => {
 
   test('clears it when a script deletes it', async ({ page }) => {
     const panes = await openAndSaveAs(page);
+    await expectDeletionClears(page, panes);
+  });
+
+  test('clears it when saved under a name the server rewrites', async ({
+    page,
+  }) => {
+    // the server files 'x/b' as 'x_b'
+    const typed = `${dst}/b`;
+    dst = `${dst}_b`;
+    const panes = await openAndSaveAs(page, typed);
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).not.toContainText(typed);
+    const listed = JSON.parse(
+      run(src, 'print(json.dumps(viz.get_env_list()))')
+    );
+    expect(listed).toContain(dst);
+    expect(listed).not.toContain(typed);
+
     await expectDeletionClears(page, panes);
   });
 
@@ -279,7 +303,7 @@ test.describe('Deleting an env made with Save As', () => {
           json.messages = (json.messages || []).flatMap(deliver);
           await route.fulfill({ response, json });
         });
-        queries = turn.catch(() => {});
+        queries = turn.catch(() => { });
         await turn;
       });
     } else {
