@@ -1784,49 +1784,27 @@ def _embed_size(value):
                 value
             )
         )
-    if not isinstance(value, (numbers.Real, Decimal)):
-        if isinstance(value, numbers.Number):
-            raise ValueError(
-                "iframe dimensions must be a real number or a CSS length, got {0!r}".format(
-                    value
-                )
-            )
+    if not isinstance(value, numbers.Number):
         text = str(value).strip()
         if not text or ";" in text:
             raise ValueError(
                 "iframe dimensions must be a CSS length, got {0!r}".format(value)
             )
         return text
-    if isinstance(value, numbers.Integral):
-        if value <= 0:
-            raise ValueError(
-                "iframe dimensions must be positive, got {0!r}".format(value)
-            )
-        return "{0}px".format(int(value))
-    if isinstance(value, Decimal):
-        if not value.is_finite():
-            raise ValueError(
-                "iframe dimensions must be finite, got {0!r}".format(value)
-            )
-        if value <= 0:
-            raise ValueError(
-                "iframe dimensions must be positive, got {0!r}".format(value)
-            )
-        return "{0}px".format(value)
     try:
-        numeric = float(value)
-    except OverflowError:
-        raise ValueError(
-            "iframe dimensions must be finite, got {0!r}".format(value)
-        ) from None
-    if not math.isfinite(numeric):
+        finite = math.isfinite(value)
+    except (TypeError, OverflowError):
+        finite = False
+    if not finite:
         # nan and inf are Numbers that survive the comparison below -- nan
         # fails every comparison, inf passes -- and would format into a
         # 'nanpx' / 'infpx' length the browser drops on the floor.
         raise ValueError("iframe dimensions must be finite, got {0!r}".format(value))
-    if numeric <= 0:
+    if value <= 0:
         raise ValueError("iframe dimensions must be positive, got {0!r}".format(value))
-    return "{0}px".format(numeric)
+    if isinstance(value, numbers.Integral):
+        return "{0}px".format(int(value))
+    return "{0}px".format(value)
 
 
 class _NotebookEmbed:
