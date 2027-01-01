@@ -139,6 +139,63 @@ class TestOptunaEnvironmentIds(unittest.TestCase):
         )
 
 
+class TestOptunaTrialUrl(unittest.TestCase):
+    def test_trial_url_strips_userinfo_from_server(self):
+        trial = make_trial(number=0)
+        study = make_study([trial])
+        cases = (
+            (
+                "https://user:secret@visdom.example.com",
+                443,
+                "/",
+                "https://visdom.example.com:443/env/demo_study_trial_000000",
+            ),
+            (
+                "http://alice@localhost",
+                8097,
+                "/visdom",
+                "http://localhost:8097/visdom/env/demo_study_trial_000000",
+            ),
+            (
+                "https://user:secret@[::1]",
+                8097,
+                "/",
+                "https://[::1]:8097/env/demo_study_trial_000000",
+            ),
+            (
+                "http://localhost",
+                8097,
+                "/",
+                "http://localhost:8097/env/demo_study_trial_000000",
+            ),
+        )
+        for server, port, base_url, expected in cases:
+            with self.subTest(server=server, base_url=base_url):
+                viz = SimpleNamespace(server=server, port=port, base_url=base_url)
+                callback = OptunaCallback(viz, dashboard_env="demo_study")
+                self.assertEqual(callback._trial_url(trial, study), expected)
+
+    def test_summary_html_omits_server_userinfo(self):
+        trial = make_trial(number=0)
+        study = make_study([trial])
+        study.best_trial = trial
+        viz = SimpleNamespace(
+            server="https://user:secret@visdom.example.com",
+            port=443,
+            base_url="/",
+        )
+        callback = OptunaCallback(viz, dashboard_env="demo_study")
+
+        summary = callback._summary_html(study)
+
+        self.assertNotIn("user:secret", summary)
+        self.assertNotIn("secret", summary)
+        self.assertIn(
+            'href="https://visdom.example.com:443/env/demo_study_trial_000000"',
+            summary,
+        )
+
+
 class TestOptunaDashboardErrorHandling(unittest.TestCase):
     def test_figure_generation_failure_uses_dashboard_error_policy(self):
         trial = make_trial()
