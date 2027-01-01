@@ -3,7 +3,7 @@ pytest-cov
 pytest-split
 matplotlib
 plotly>=7.3.0
-numpy<2.6  # TensorFlow 2.22 fails to import with NumPy 2.6
+numpy<2.7  # TensorFlow 2.22 fails to import with NumPy 2.6
 av
 tensorflow
 scikit-learn
