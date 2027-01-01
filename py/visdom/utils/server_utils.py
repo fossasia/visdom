@@ -24,7 +24,6 @@ import json
 import logging
 import os
 import errno
-import threading
 import secrets
 import time
 import weakref
@@ -217,6 +216,9 @@ def hash_password_off_loop(password, salt):
     return tornado.ioloop.IOLoop.current().run_in_executor(
         None, hash_password, password, salt
     )
+
+
+# ------- Login throttling ---------- #
 
 
 MAX_TRACKED_ADDRESSES = 1024
@@ -1725,9 +1727,9 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                     # Every base trace was validated above, so the rename
                     # cannot stop half way and leave the pane part renamed.
                     for dataIdx, data in enumerate(destWidJson["content"]["data"]):
-                        destWidJson["content"]["data"][dataIdx]["name"] = (
-                            "{}_{}".format(eidNums[eid], data["name"])
-                        )
+                        destWidJson["content"]["data"][dataIdx][
+                            "name"
+                        ] = "{}_{}".format(eidNums[eid], data["name"])
                 else:
                     # has_compare will be set to True only if the window title is
                     # shared by at least 2 envs.

@@ -1866,7 +1866,6 @@ class IndexHandler(BaseHandler):
 
         if username_ok and password_ok:
             self.login_throttle.record_success(client)
-            self.set_secure_cookie("user_password", username + password)
             # Secure only over https; a direct TLS connection ignores the header.
             scheme = self.request.protocol
             if scheme != "https":
