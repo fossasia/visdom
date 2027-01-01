@@ -24,10 +24,14 @@ Everything here runs through ``capture_send`` against an ``offline_client``
 client: no server, no I/O.
 """
 
+from fractions import Fraction
 import json
 import os
+import re
 import subprocess
 import sys
+import types
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -209,11 +213,167 @@ def test_sankey_sends_links_as_parallel_index_arrays(capture_send):
     assert trace(sent)["link"] == {"source": [0, 1], "target": [1, 2], "value": [1, 2]}
 
 
+@pytest.mark.parametrize("masked_field", ["source", "target", "value"])
+def test_sankey_excludes_a_link_when_any_input_field_is_masked(
+    capture_send, masked_field
+):
+    inputs = {
+        "source": np.array([0, -99]),
+        "target": np.array([1, -98]),
+        "value": np.array([1.0, -999.0]),
+    }
+    inputs[masked_field] = np.ma.array(inputs[masked_field], mask=[False, True])
+    original_data = {
+        name: np.ma.getdata(values).copy() for name, values in inputs.items()
+    }
+    original_masks = {
+        name: np.ma.getmaskarray(values).copy() for name, values in inputs.items()
+    }
+
+    sent = capture_send(lambda v: v.sankey(**inputs))
+
+    assert trace(sent)["link"] == {"source": [0], "target": [1], "value": [1.0]}
+    for name, values in inputs.items():
+        np.testing.assert_array_equal(np.ma.getdata(values), original_data[name])
+        np.testing.assert_array_equal(np.ma.getmaskarray(values), original_masks[name])
+
+
+def test_sankey_combines_masks_and_preserves_valid_link_order(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array(
+                [2, 90, 92, 93, 3], mask=[False, True, False, False, False]
+            ),
+            target=np.ma.array(
+                [3, 91, 93, 94, 4], mask=[False, False, True, False, False]
+            ),
+            value=np.ma.array(
+                [2.5, 900.0, 901.0, 902.0, 4.5],
+                mask=[False, False, False, True, False],
+            ),
+        )
+    )
+
+    assert trace(sent)["link"] == {
+        "source": [2, 3],
+        "target": [3, 4],
+        "value": [2.5, 4.5],
+    }
+
+
+def test_sankey_all_masked_links_produce_empty_arrays(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, True]),
+            target=np.ma.array([1, 2], mask=[True, True]),
+            value=np.ma.array([1.0, 2.0], mask=[True, True]),
+        )
+    )
+
+    assert trace(sent)["link"] == {"source": [], "target": [], "value": []}
+
+
+def test_sankey_filters_per_link_colors_with_masked_links(capture_send):
+    linkcolor = ["red", "blue"]
+    opts = {"linkcolor": linkcolor}
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, False]),
+            target=[1, 2],
+            value=[1.0, 2.0],
+            opts=opts,
+        )
+    )
+
+    assert trace(sent)["link"] == {
+        "source": [1],
+        "target": [2],
+        "value": [2.0],
+        "color": ["blue"],
+    }
+    assert opts["linkcolor"] is linkcolor
+    assert linkcolor == ["red", "blue"]
+
+
+def test_sankey_preserves_scalar_link_color_when_masking_links(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, False]),
+            target=[1, 2],
+            value=[1.0, 2.0],
+            opts={"linkcolor": "blue"},
+        )
+    )
+
+    assert trace(sent)["link"]["color"] == "blue"
+
+
+@pytest.mark.parametrize("linkcolor", [np.array(["red", "blue"]), ("red", "blue")])
+def test_sankey_filters_array_and_tuple_link_colors_with_masked_links(
+    capture_send, linkcolor
+):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array([0, 1], mask=[True, False]),
+            target=[1, 2],
+            value=[1.0, 2.0],
+            opts={"linkcolor": linkcolor},
+        )
+    )
+
+    assert trace(sent)["link"]["color"] == ["blue"]
+
+
+def test_sankey_all_masked_non_numeric_inputs_produce_empty_links(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=np.ma.array(["hidden-source"], mask=[True]),
+            target=np.ma.array(["hidden-target"], mask=[True]),
+            value=np.ma.array(["hidden-value"], mask=[True]),
+            opts={"linkcolor": ["red"]},
+        )
+    )
+
+    assert trace(sent)["link"] == {
+        "source": [],
+        "target": [],
+        "value": [],
+        "color": [],
+    }
+
+
+def test_sankey_validates_options_when_all_links_are_masked(offline_client):
+    with pytest.raises(AssertionError, match="opts.pad must be a non-negative number"):
+        offline_client.sankey(
+            source=np.ma.array(["hidden"], mask=[True]),
+            target=np.ma.array(["hidden"], mask=[True]),
+            value=np.ma.array(["hidden"], mask=[True]),
+            opts={"pad": -1},
+        )
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, object])
 def test_sankey_rejects_infinite_link_value(offline_client, dtype):
     values = np.array([1, np.inf], dtype=dtype)
     with pytest.raises(AssertionError, match="link values must be finite"):
         offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
+
+
+@pytest.mark.parametrize("dtype", [np.complex128, object])
+def test_sankey_rejects_complex_link_values(offline_client, dtype):
+    values = np.array([1, np.complex128(2 + 3j)], dtype=dtype)
+
+    with pytest.raises(AssertionError, match="sankey link values must be real numbers"):
+        offline_client.sankey(source=[0, 1], target=[1, 2], value=values)
+
+
+def test_sankey_accepts_empty_complex_weight_array(capture_send):
+    sent = capture_send(
+        lambda v: v.sankey(
+            source=[], target=[], value=np.array([], dtype=np.complex128)
+        )
+    )
+    assert trace(sent)["link"]["value"] == []
 
 
 def test_sankey_sends_validated_weight_snapshot(capture_send):
@@ -398,7 +558,65 @@ def test_sankey_skips_the_label_check_with_no_links(capture_send):
             "opts.pad must be a non-negative number",
         ),
         (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=float("inf"))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=float("nan"))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=True)),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=1 + 2j)),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(pad=-(10**400))),
+            "opts.pad must be a non-negative number",
+        ),
+        (
+            dict(
+                source=[0],
+                target=[1],
+                value=[1],
+                opts=dict(pad=-Fraction(10**400, 3)),
+            ),
+            "opts.pad must be a non-negative number",
+        ),
+        (
             dict(source=[0], target=[1], value=[1], opts=dict(thickness=0)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=float("inf"))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=float("nan"))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=True)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=1 + 2j)),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(source=[0], target=[1], value=[1], opts=dict(thickness=-(10**400))),
+            "opts.thickness must be a positive number",
+        ),
+        (
+            dict(
+                source=[0],
+                target=[1],
+                value=[1],
+                opts=dict(thickness=-Fraction(10**400, 3)),
+            ),
             "opts.thickness must be a positive number",
         ),
         (
@@ -408,8 +626,58 @@ def test_sankey_skips_the_label_check_with_no_links(capture_send):
     ],
 )
 def test_sankey_rejects_malformed_input(offline_client, kwargs, message):
-    with pytest.raises(AssertionError, match=message):
+    with pytest.raises(AssertionError, match=re.escape(message)):
         offline_client.sankey(**kwargs)
+
+
+def test_sankey_accepts_large_finite_pad_and_thickness(capture_send):
+    from visdom.utils.shared_utils import NanSafeEncoder
+
+    big_int = 10**400
+    sent_int = capture_send(
+        lambda v: v.sankey(
+            source=[0], target=[1], value=[1], opts=dict(pad=big_int, thickness=big_int)
+        )
+    )
+    assert trace(sent_int)["node"]["pad"] == big_int
+    assert trace(sent_int)["node"]["thickness"] == big_int
+    payload = json.loads(json.dumps(sent_int["payload"], cls=NanSafeEncoder))
+    assert payload["data"][0]["node"]["pad"] == big_int
+    assert payload["data"][0]["node"]["thickness"] == big_int
+
+
+def test_sankey_rejects_invalid_pad_and_thickness_with_optimize():
+    code = (
+        "import visdom\n"
+        "v = object.__new__(visdom.Visdom)\n"
+        "v._send = lambda msg: msg\n"
+        "for bad in (float('inf'), float('nan'), True, 1+2j, -(10**400)):\n"
+        "    for key, expected in (\n"
+        "        ('pad', 'opts.pad must be a non-negative number'),\n"
+        "        ('thickness', 'opts.thickness must be a positive number'),\n"
+        "    ):\n"
+        "        try:\n"
+        "            v.sankey(source=[0], target=[1], value=[1], opts={key: bad})\n"
+        "        except AssertionError as exc:\n"
+        "            if str(exc) != expected:\n"
+        "                raise SystemExit(f'wrong msg for {key}={bad!r}: {exc!r}')\n"
+        "        else:\n"
+        "            raise SystemExit(f'did not reject {key}={bad!r}')\n"
+    )
+    env = dict(os.environ)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(visdom.__file__)))
+    env["PYTHONPATH"] = os.pathsep.join(
+        [package_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 # ----------------------------------------------------------------- graph ----
@@ -668,7 +936,35 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
         ),
         (dict(X=np.array([1.0]), opts=dict(jitter=2)), "opts.jitter must be a float"),
         (
+            dict(X=np.array([1.0]), opts=dict(jitter=10**309)),
+            "opts.jitter must be a float",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(jitter=float("nan"))),
+            "opts.jitter must be a float",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(jitter=1 + 0j)),
+            "opts.jitter must be a float",
+        ),
+        (
             dict(X=np.array([1.0]), opts=dict(bandwidth=0)),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=-(10**309))),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=float("inf"))),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=float("nan"))),
+            "opts.bandwidth must be a positive number",
+        ),
+        (
+            dict(X=np.array([1.0]), opts=dict(bandwidth=1 + 0j)),
             "opts.bandwidth must be a positive number",
         ),
     ],
@@ -676,6 +972,48 @@ def test_violin_omits_jitter_when_it_is_none(capture_send):
 def test_violin_rejects_malformed_input(offline_client, kwargs, message):
     with pytest.raises(AssertionError, match=message):
         offline_client.violin(**kwargs)
+
+
+def test_violin_accepts_large_finite_int_bandwidth(capture_send):
+    big_bandwidth = 10**309
+    sent = capture_send(
+        lambda v: v.violin(np.array([1.0, 2.0]), opts=dict(bandwidth=big_bandwidth))
+    )
+    assert trace(sent)["bandwidth"] == big_bandwidth
+
+
+def test_violin_accepts_pytorch_tensor_and_parameter(capture_send, monkeypatch):
+    class _FakeTensor:
+        def __init__(self, array):
+            self._array = array
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._array
+
+    class _FakeParameter(_FakeTensor):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(
+            Tensor=_FakeTensor, nn=types.SimpleNamespace(Parameter=_FakeParameter)
+        ),
+    )
+
+    tensor_data = _FakeTensor(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    sent_tensor = capture_send(lambda v: v.violin(tensor_data))
+    assert [t["y"] for t in sent_tensor["payload"]["data"]] == [[1.0, 3.0], [2.0, 4.0]]
+
+    param_data = _FakeParameter(np.array([5.0, 6.0, 7.0]))
+    sent_param = capture_send(lambda v: v.violin(X=param_data))
+    assert trace(sent_param)["y"] == [5.0, 6.0, 7.0]
 
 
 # --------------------------------------------------- parallel_coordinates ----
@@ -705,6 +1043,73 @@ def test_parallel_coordinates_gives_a_constant_column_a_fixed_range(capture_send
         lambda v: v.parallel_coordinates(X=np.array([[1.0, 1.0], [1.0, 2.0]]))
     )
     assert trace(sent)["dimensions"][0]["range"] == [0.5, 1.5]
+
+
+def test_parallel_coordinates_uses_fallback_range_and_omits_color_bounds_when_all_non_finite(
+    capture_send,
+):
+    """All-NaN or all-Inf columns fall back to [0.0, 1.0] without warnings; Y omits cmin/cmax."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sent = capture_send(
+            lambda v: v.parallel_coordinates(
+                X=np.array([[np.nan, np.inf, 1.0], [np.nan, -np.inf, 3.0]]),
+                Y=np.array([np.nan, np.nan]),
+            )
+        )
+    assert not caught
+    dims = trace(sent)["dimensions"]
+    assert dims[0]["range"] == [0.0, 1.0]
+    assert dims[1]["range"] == [0.0, 1.0]
+    assert dims[2]["range"] == [0.9, 3.1]
+    line = trace(sent)["line"]
+    assert "cmin" not in line
+    assert "cmax" not in line
+
+
+def test_parallel_coordinates_uses_finite_bounds_when_mixed_with_infinities(
+    capture_send,
+):
+    """Infinite entries must not blow out axis ranges or colorscale bounds."""
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[0.0, 1.0], [10.0, np.inf], [-np.inf, np.nan]]),
+            Y=np.array([0.2, np.inf, 0.8]),
+        )
+    )
+    dims = trace(sent)["dimensions"]
+    assert dims[0]["range"] == [-0.5, 10.5]
+    assert dims[1]["range"] == [0.5, 1.5]
+    line = trace(sent)["line"]
+    assert line["cmin"] == 0.2
+    assert line["cmax"] == 0.8
+
+
+def test_parallel_coordinates_clamps_range_padding_on_extreme_floats(capture_send):
+    """Padding extreme finite float64 bounds must not overflow the range to Inf."""
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(X=np.array([[-1e308, 1.0], [1e308, 2.0]]))
+    )
+    assert trace(sent)["dimensions"][0]["range"] == [-1e308, 1e308]
+
+
+def test_parallel_coordinates_skips_range_scan_when_explicit_range_given(capture_send):
+    """Explicit opts.ranges on a column skips _finite_range and avoids All-NaN warnings."""
+    with (
+        warnings.catch_warnings(record=True) as caught,
+        patch("visdom._finite_range", wraps=visdom._finite_range) as finite_range,
+    ):
+        warnings.simplefilter("always")
+        sent = capture_send(
+            lambda v: v.parallel_coordinates(
+                X=np.array([[np.nan, 1.0], [np.nan, 2.0]]),
+                opts=dict(ranges={0: [0.0, 1.0]}),
+            )
+        )
+    assert not caught
+    assert finite_range.call_count == 1
+    assert np.array_equal(finite_range.call_args.args[0], np.array([1.0, 2.0]))
+    assert trace(sent)["dimensions"][0]["range"] == [0.0, 1.0]
 
 
 def test_parallel_coordinates_colors_the_lines_by_y(capture_send):
@@ -777,6 +1182,17 @@ def test_parallel_coordinates_keeps_the_top_experiments_by_y(capture_send):
     assert trace(sent)["line"]["color"] == [0.9, 0.5]
 
 
+def test_parallel_coordinates_keeps_input_order_for_ties_at_the_cutoff(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+            Y=np.array([0.5, 0.5, 0.5]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [1.0, 3.0]
+
+
 def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
     """Missing (NaN) scores must not displace measured runs when capping."""
     sent = capture_send(
@@ -788,6 +1204,59 @@ def test_parallel_coordinates_ranks_known_scores_ahead_of_nan(capture_send):
     )
     assert trace(sent)["dimensions"][0]["values"] == [3.0, 5.0]
     assert trace(sent)["line"]["color"] == [0.9, 0.8]
+
+
+def test_parallel_coordinates_ranks_known_scores_ahead_of_masked(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array([0.82, 999, 0.91], mask=[False, True, False]),
+            opts=dict(max_experiments=1),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0]
+    assert trace(sent)["line"]["color"] == [0.91]
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize("as_matrix", [False, True])
+def test_parallel_coordinates_skips_masked_text_before_conversion(
+    capture_send, as_matrix
+):
+    scores = np.array(["8", "missing", "10"])
+    if as_matrix:
+        scores = np.matrix(scores)
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array(scores, mask=[False, True, False]),
+            opts=dict(max_experiments=2),
+        )
+    )
+    assert trace(sent)["dimensions"][0]["values"] == [3.0, 1.0]
+    assert trace(sent)["line"]["color"] == [10.0, 8.0]
+
+
+def test_parallel_coordinates_excludes_masked_integer_scores_from_colors(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20], [3, 30]]),
+            Y=np.ma.array([8, 999, 9], mask=[False, True, False]),
+        )
+    )
+    line = trace(sent)["line"]
+    np.testing.assert_equal(line["color"], [8.0, np.nan, 9.0])
+    assert (line["cmin"], line["cmax"]) == (8.0, 9.0)
+
+
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+def test_parallel_coordinates_accepts_row_matrix_scores(capture_send):
+    sent = capture_send(
+        lambda v: v.parallel_coordinates(
+            X=np.array([[1, 10], [2, 20]]), Y=np.matrix([[8, 9]])
+        )
+    )
+    assert trace(sent)["line"]["color"] == [8.0, 9.0]
 
 
 def test_parallel_coordinates_leaves_a_short_matrix_alone(capture_send):
