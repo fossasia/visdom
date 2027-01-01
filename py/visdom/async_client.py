@@ -1163,6 +1163,10 @@ class AsyncVisdom(object):
             ``RECONNECT_DELAY`` forever. Nothing else can ever stop it: the
             caller has no wrapper to :meth:`shutdown`.
             """
+            if getattr(inner, "_local_server", None) is not None:
+                _run_cleanup(
+                    asyncio.to_thread(inner.stop_server), "Stopping unused server"
+                )
             backchannel = None if inner is None else inner.close_backchannel()
             if backchannel is None:
                 close(inner)
@@ -1186,6 +1190,8 @@ class AsyncVisdom(object):
                         loop.call_soon_threadsafe(release, inner)
                     except RuntimeError:
                         # The loop is closed, and its HTTP client with it.
+                        if getattr(inner, "_local_server", None) is not None:
+                            inner.stop_server()
                         executor.shutdown(wait=False)
             return inner
 
@@ -1338,6 +1344,12 @@ class AsyncVisdom(object):
         return run
 
     # -- Lifecycle ------------------------------------------------------------
+
+    async def stop_server(self):
+        """Release this client and stop its own autostarted server, if any."""
+        if self._inner._local_server is not None:
+            await self.shutdown()
+            await asyncio.to_thread(self._inner.stop_server)
 
     async def shutdown(self):
         """Release the HTTP client and the worker pool.

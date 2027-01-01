@@ -8,7 +8,43 @@ description: How to start and use the Visdom server
 
 ## Starting the Server
 
-Start the server (probably in a `screen` or `tmux`) from the command line:
+### Start from Python
+
+```python
+from visdom import Visdom
+
+vis = Visdom(autostart=True, open_browser=True)
+vis.line(Y=[1, 2, 3])
+```
+
+Visdom reuses a local dashboard on port 8097 or starts one on the loopback
+interface. If another application uses that port, Visdom selects a free port
+and prints the actual URL. Omit `open_browser=True` to print the URL without
+launching a browser. Both options default to `False`.
+
+The first launch may download browser assets. Startup waits up to 60 seconds.
+If it fails, check the server log named in the error.
+
+A new dashboard keeps running after the script exits. It uses the usual
+autosave and `vis.save([vis.env])` behavior. Its files live under
+`~/.visdom/autostart/`, grouped by the requested port and base URL. Use the
+same settings on your next run to reopen your plots. An existing server
+keeps its own storage settings.
+
+To stop the dashboard from the script that started it, call
+`vis.stop_server()` (or `await vis.stop_server()` with `AsyncVisdom`).
+It leaves a reused server running. If the script has exited, use the server
+PID printed at startup to identify it in your system's process manager.
+`vis.close()` closes plot windows.
+
+Autostart applies to direct HTTP connections to `localhost` or `127.0.0.1`.
+It leaves offline logging, remote servers, HTTPS, explicit proxies and
+authenticated clients unchanged. On shared machines, start a server manually
+with `-bind_local` and `-enable_login`.
+
+### Start from the terminal
+
+You can also start the server from the command line:
 
 ```bash
 visdom

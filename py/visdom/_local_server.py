@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+"""Opt-in, persistent local dashboards for Python clients."""
+
+import asyncio
+import errno
+from http.client import HTTPConnection, HTTPException
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import quote
+import webbrowser
+
+_HOST = "127.0.0.1"
+_STARTUP_TIMEOUT = 60
+_BUSY = 75
+
+
+def _directory(port, base_url):
+    # Keep the store stable even if Tornado picks a different port next time.
+    return Path.home() / ".visdom" / "autostart" / f"{port}{quote(base_url, safe='')}"
+
+
+def _is_visdom(port, base_url):
+    # A generic /health response isn't enough. Never POST client data to an
+    # unknown listener, forward credentials, follow redirects or use a proxy.
+    conn = HTTPConnection(_HOST, port, timeout=1)
+    try:
+        conn.request("GET", base_url + "/")
+        response = conn.getresponse()
+        if response.status != 200:
+            return False
+        page = response.read(8192).lower()
+    except (OSError, HTTPException):
+        return False
+    finally:
+        conn.close()
+    if b"<title>visdom login</title>" in page:
+        raise ConnectionError(
+            "Visdom requires login. Connect with username and password."
+        )
+    return b"<title>visdom</title>" in page and b"js/main.js" in page
+
+
+def _try_lock(file):
+    """One writer per store, even if two scripts start at the same time."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        return False
+    return True
+
+
+def _launch(port, base_url, directory):
+    # No inherited terminal or output pipes: a short script can exit while
+    # its dashboard stays up. Only its own client can write to the stop pipe.
+    with (directory / "server.log").open("ab") as log:
+        return subprocess.Popen(
+            [sys.executable, "-m", "visdom._local_server", str(port), base_url],
+            cwd=Path(__file__).resolve().parents[1],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+            start_new_session=os.name != "nt",
+            creationflags=subprocess.DETACHED_PROCESS if os.name == "nt" else 0,
+        )
+
+
+def _terminate(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    process.stdin.close()
+
+
+class _OwnedServer:
+    def __init__(self, process):
+        self.process = process
+        self.owner = os.getpid()
+
+    def stop(self):
+        # A forked training worker inherits the pipe, not ownership.
+        if self.owner != os.getpid():
+            return
+        if self.process.poll() is not None:
+            self.process.stdin.close()
+            return
+        try:
+            self.process.stdin.write(b"s")
+            self.process.stdin.close()
+            self.process.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            _terminate(self.process)
+
+
+def ensure_running(port, base_url):
+    """Return the actual port and a stop handle only for a new server."""
+    from visdom.server.run_server import valid_port
+
+    port = valid_port(port)
+    if _is_visdom(port, base_url):
+        return port, None
+
+    directory = _directory(port, base_url)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ready = directory / "port"
+    deadline = time.monotonic() + _STARTUP_TIMEOUT
+    process = None
+    try:
+        with (directory / "lock").open("a+b") as lock:
+            launch = _try_lock(lock)
+            if launch:
+                ready.unlink(missing_ok=True)
+        if launch:
+            process = _launch(port, base_url, directory)
+        while time.monotonic() < deadline:
+            if process is not None:
+                status = process.poll()
+                if status == _BUSY:
+                    process.stdin.close()
+                    process = None
+                elif status is not None:
+                    raise RuntimeError(
+                        f"Visdom failed to start. See {directory / 'server.log'}"
+                    )
+            try:
+                pid, actual = map(int, ready.read_text().split())
+            except (FileNotFoundError, ValueError):
+                pass
+            else:
+                # A competing child can publish its port before ours exits.
+                # The file is for discovery only, never for signalling a PID.
+                if (process is None or process.pid == pid) and _is_visdom(
+                    actual, base_url
+                ):
+                    return actual, _OwnedServer(process) if process else None
+            time.sleep(0.05)
+        raise TimeoutError(
+            f"Timed out waiting for Visdom. See {directory / 'server.log'}"
+        )
+    except BaseException:
+        if process is not None:
+            _terminate(process)
+        raise
+
+
+def show_dashboard(url, open_browser, server):
+    detail = f" (server PID {server.process.pid})" if server else ""
+    print(f"Visdom dashboard: {url}{detail}", flush=True)
+    if open_browser:
+        if sys.platform.startswith("linux") and not (
+            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        ):
+            return  # A text browser would take over the training terminal.
+        try:
+            webbrowser.open(url)
+        except (webbrowser.Error, OSError):
+            # A browser is optional on headless machines. The URL still works.
+            pass
+
+
+def _serve(port, base_url):
+    from visdom.server.run_server import download_scripts, start_server
+
+    directory = _directory(port, base_url)
+    ready = directory / "port"
+
+    def listening(actual):
+        # Cancelling _serve on its own loop runs the normal storage drain on
+        # Windows too. EOF means the launching script has exited, so keep serving.
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+
+        def watch():
+            if os.read(0, 1) == b"s":
+                loop.call_soon_threadsafe(task.cancel)
+
+        threading.Thread(target=watch, daemon=True).start()
+        ready.write_text(f"{os.getpid()} {actual}")
+
+    with (directory / "lock").open("a+b") as lock:
+        if not _try_lock(lock):
+            sys.exit(_BUSY)
+        download_scripts()
+        try:
+            start_server(
+                port=port,
+                base_url=base_url,
+                bind_local=True,
+                env_path=str(directory),
+                print_func=listening,
+            )
+        finally:
+            ready.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    _serve(int(sys.argv[1]), sys.argv[2])

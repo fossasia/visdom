@@ -195,7 +195,26 @@ Install from source
 
 ## Usage
 
-Start the server (probably in a  `screen` or `tmux`) from the command line:
+For a local dashboard, start Visdom directly from Python:
+
+```python
+from visdom import Visdom
+
+vis = Visdom(autostart=True, open_browser=True)
+vis.line(Y=[1, 2, 3])
+```
+
+Visdom prints the dashboard URL and reuses an existing local server when it
+can. If another app uses the port, Visdom picks a free one. The first start
+may need internet access to download browser assets.
+
+A new server listens on `127.0.0.1` and stays up after the script exits.
+It saves environments under `~/.visdom/autostart/`, separately from manually
+started servers. Call `vis.stop_server()` before exiting to stop a server this
+client started. It leaves reused servers alone. On shared machines, run a
+server with login enabled instead.
+
+To manage the server separately, start it from the command line:
 
 ```bash
 > visdom
@@ -316,6 +335,8 @@ The python visdom client takes a few options:
 - `workspace`: workspace sent as the `X-Visdom-Workspace` header alongside `api_key`, required when `api_key` is given (default: `None`)
 - `proxies`: Dictionary mapping protocol to the URL of the proxy (e.g. {`http`: `foo.bar:3128`}) to be used on each Request. (default: `None`)
 - `offline`: Flag to run visdom in offline mode, where all requests are logged to file rather than to the server. Requires `log_to_filename` is set. In offline mode, all visdom commands that don't create or update plots will simply return `True`. (default: `False`)
+- `autostart`: Start or reuse a local HTTP dashboard on `localhost` or `127.0.0.1`. Offline, remote, authenticated and explicitly proxied clients keep their usual behavior. (default: `False`)
+- `open_browser`: Open the dashboard in the default browser when using `autostart=True`. The URL is also printed for headless sessions. (default: `False`)
 - `use_preflight_checks`: Ask the server whether a window exists before an `update='append'` or a `store_history=True` frame, which costs a second round trip per call. Set it to `False` to send one request and let the server create the window if it isn't there -- roughly halving the requests of an append loop. Requires a server new enough to lay out a window it creates from an append; against an older one such a window comes out unstyled. (default: `True`)
 
 Other options are either currently unused (endpoint, ipv6) or used for internal functionality.

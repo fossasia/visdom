@@ -311,6 +311,7 @@ def test_allowlist_covers_every_public_visdom_method_but_the_socket_ones():
         "setup_socket",
         "setup_polling",
         "show",
+        "stop_server",  # AsyncVisdom drains its own transport before stopping.
     }
 
 

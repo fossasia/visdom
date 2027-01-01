@@ -84,6 +84,7 @@ NON_GRAPH_METHODS = frozenset(
         "setup_polling",
         "setup_socket",
         "show",
+        "stop_server",
         "update_window_opts",
         "win_exists",
         "compare_experiments",

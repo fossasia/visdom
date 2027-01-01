@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+"""Real loopback listeners with disposable stores and no CDN downloads."""
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+from pathlib import Path
+import socket
+import subprocess
+import threading
+from unittest.mock import Mock
+
+import pytest
+
+from visdom import Visdom, _local_server
+from visdom.async_client import AsyncVisdom
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def port(tmp_path, monkeypatch):
+    # Skip only the CLI's external asset download, inside the child.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import visdom.server.build as build\nbuild.download_scripts = lambda: None\n"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([str(tmp_path), str(Path(_local_server.__file__).parents[1])]),
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_reuse_and_graceful_stop_persist_the_plot(port, monkeypatch, capsys):
+    monkeypatch.setenv("DISPLAY", ":0")
+    opened = Mock(side_effect=OSError("no desktop"))
+    monkeypatch.setattr(_local_server.webbrowser, "open", opened)
+    options = dict(autostart=True, port=port, base_url="/lab", env="trial 1")
+    owner = Visdom(**options, open_browser=True)
+    try:
+        url = f"http://127.0.0.1:{port}/lab/env/trial%201"
+        assert url in capsys.readouterr().out
+        opened.assert_called_once_with(url)
+        assert owner.socket_alive
+        owner.text("saved", win="sample")
+        other = Visdom(**options, use_incoming_socket=False, use_polling=True)
+        try:
+            assert other.socket_alive
+            other.stop_server()
+            assert other.win_exists("sample")
+            opened.assert_called_once()
+        finally:
+            other.use_socket = False
+            other._stop_session_reaper()
+    finally:
+        owner.stop_server()
+        owner.stop_server()
+    assert not _local_server._is_visdom(port, "/lab")
+    restarted = Visdom(**options, use_incoming_socket=False)
+    try:
+        assert restarted.win_exists("sample")
+    finally:
+        restarted.stop_server()
+
+
+def test_occupied_port_is_left_alone_and_fallback_is_reused(port):
+    calls = []
+
+    class OtherApp(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append(self.command)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+        def do_POST(self):
+            calls.append(self.command)
+            self.send_error(405)
+
+    with HTTPServer(("127.0.0.1", port), OtherApp) as app:
+        thread = threading.Thread(target=app.serve_forever, daemon=True)
+        thread.start()
+        clients = []
+        try:
+
+            def connect(_):
+                client = Visdom(port=port, autostart=True, use_incoming_socket=False)
+                clients.append(client)
+
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(connect, range(2)))
+            actual = clients[0].port
+            assert actual != port
+            assert clients[1].port == actual
+            assert sum(c._local_server is not None for c in clients) == 1
+            assert calls and set(calls) == {"GET"}
+        finally:
+            for client in clients:
+                client.stop_server()
+                client._stop_session_reaper()
+            app.shutdown()
+            thread.join()
+        assert not _local_server._is_visdom(actual, "")
+
+
+def test_end_of_launchers_pipe_keeps_the_dashboard_running(port):
+    actual, owner = _local_server.ensure_running(port, "")
+    try:
+        owner.process.stdin.close()  # A short script exits without stop_server().
+        with pytest.raises(subprocess.TimeoutExpired):
+            owner.process.wait(timeout=0.3)
+        assert _local_server.ensure_running(port, "") == (actual, None)
+    finally:
+        _local_server._terminate(owner.process)
+
+
+def test_async_shutdown_keeps_server_until_explicit_stop(port):
+    async def exercise():
+        client = await AsyncVisdom.create(port=port, autostart=True)
+        try:
+            assert await client.text("async")
+            await client.shutdown()
+            assert _local_server._is_visdom(port, "")
+        finally:
+            await client.stop_server()
+        assert not _local_server._is_visdom(port, "")
+
+    asyncio.run(exercise())
