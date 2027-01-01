@@ -197,8 +197,11 @@ test.describe('Test Export Env as HTML', () => {
     );
 
     const checkExport = async (html, expectHtmlStyle) => {
-      const start = Date.now();
       const exportPage = await context.newPage();
+      await exportPage.route('https://cdn.plot.ly/**', (route) =>
+        route.abort()
+      );
+      const start = Date.now();
       await exportPage.setContent(html, { waitUntil: 'domcontentloaded' });
       await exportPage.waitForTimeout(300);
       const elapsedMs = Date.now() - start;

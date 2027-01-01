@@ -132,53 +132,113 @@ function decodeCssEscapes(input) {
   );
 }
 
+function asciiLowerChar(ch) {
+  const code = ch.charCodeAt(0);
+  return code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : ch;
+}
+
+function toAsciiLower(str) {
+  // Preserves exact code-unit length/offsets (unlike String.toLowerCase).
+  return String(str).replace(/[A-Z]/g, asciiLowerChar);
+}
+
+function readCssIdent(css, start) {
+  let i = start;
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === '\\\\' && i + 1 < css.length) {
+      i += 2;
+      if (/[0-9a-fA-F]/.test(css[i - 1])) {
+        let count = 1;
+        while (count < 6 && i < css.length && /[0-9a-fA-F]/.test(css[i])) {
+          i += 1;
+          count += 1;
+        }
+        if (i < css.length && /\\s/.test(css[i])) {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (/[a-zA-Z0-9_-]/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
 function neutralizeCssUrls(css) {
   let out = '';
   let i = 0;
-  const lower = css.toLowerCase();
   while (i < css.length) {
-    const idx = lower.indexOf('url(', i);
-    if (idx === -1) {
-      out += css.slice(i);
-      break;
-    }
-    const prev = idx > 0 ? lower[idx - 1] : '';
-    if (/[a-z0-9_-]/.test(prev)) {
-      out += css.slice(i, idx + 4);
-      i = idx + 4;
+    const ch = css[i];
+    if (ch === '@') {
+      const nameEnd = readCssIdent(css, i + 1);
+      const name = toAsciiLower(decodeCssEscapes(css.slice(i + 1, nameEnd)));
+      if (name === 'import' || name === 'charset') {
+        const semi = css.indexOf(';', nameEnd);
+        i = semi === -1 ? css.length : semi + 1;
+        continue;
+      }
+      out += css.slice(i, nameEnd);
+      i = nameEnd;
       continue;
     }
-    const end = css.indexOf(')', idx + 4);
-    if (end === -1) {
-      // Unterminated url( — drop the remainder in O(n) time.
-      out += css.slice(i, idx) + 'none';
-      break;
+    if (/[a-zA-Z_-]/.test(ch) || ch === '\\\\') {
+      const prev = i > 0 ? css[i - 1] : '';
+      const endIdent = readCssIdent(css, i);
+      const rawIdent = css.slice(i, endIdent);
+      const isIdentStart = !/[a-zA-Z0-9_.-]/.test(prev);
+      if (isIdentStart && rawIdent) {
+        const decoded = toAsciiLower(decodeCssEscapes(rawIdent));
+        let j = endIdent;
+        while (j < css.length && /\\s/.test(css[j])) j += 1;
+        const nextCh = j < css.length ? css[j] : '';
+        if (decoded === 'url' && nextCh === '(') {
+          const close = css.indexOf(')', j + 1);
+          if (close === -1) {
+            out += 'none';
+            break;
+          }
+          let inner = css.slice(j + 1, close).trim();
+          if (
+            (inner.startsWith('"') && inner.endsWith('"')) ||
+            (inner.startsWith("'") && inner.endsWith("'"))
+          ) {
+            inner = inner.slice(1, -1);
+          }
+          const normalized = normalizeUrl(inner);
+          out += normalized.startsWith('#')
+            ? 'url(' + normalized + ')'
+            : 'none';
+          i = close + 1;
+          continue;
+        }
+        if (
+          (decoded === 'expression' && nextCh === '(') ||
+          ((decoded === 'behavior' || decoded === '-moz-binding') &&
+            nextCh === ':')
+        ) {
+          out += ' ';
+          i = j + 1;
+          continue;
+        }
+      }
+      out += rawIdent;
+      i = endIdent;
+      continue;
     }
-    let inner = css.slice(idx + 4, end).trim();
-    if (
-      (inner.startsWith('"') && inner.endsWith('"')) ||
-      (inner.startsWith("'") && inner.endsWith("'"))
-    ) {
-      inner = inner.slice(1, -1);
-    }
-    const normalized = normalizeUrl(inner);
-    out += css.slice(i, idx);
-    out += normalized.startsWith('#') ? 'url(' + normalized + ')' : 'none';
-    i = end + 1;
+    out += ch;
+    i += 1;
   }
   return out;
 }
 
 function sanitizeStyleText(cssText) {
-  // Strip comments and decode CSS escapes before classifying rules/URLs.
-  let css = String(cssText).replace(/\\/\\*[\\s\\S]*?\\*\\//g, '');
-  if (css.indexOf('\\\\') !== -1) {
-    css = decodeCssEscapes(css);
-  }
-  css = css
-    .replace(/@import[^;]*;?/gi, '')
-    .replace(/@charset[^;]*;?/gi, '')
-    .replace(/expression\\s*\\(|behavior\\s*:|-moz-binding\\s*:/gi, ' ');
+  // Strip comments and inspect decoded tokens without altering safe escapes.
+  const css = String(cssText).replace(/\\/\\*[\\s\\S]*?\\*\\//g, '');
   return neutralizeCssUrls(css);
 }
 
