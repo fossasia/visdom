@@ -195,13 +195,19 @@ class _AsyncTransport(object):
             in ("cookie", "authorization", "proxy-authorization", "x-api-key")
             for name in request_headers
         )
+        parsed_url = urlparse(url)
+        has_url_userinfo = (
+            parsed_url.username is not None or parsed_url.password is not None
+        )
         kwargs = {
             "method": "POST",
             "body": body,
             "headers": request_headers,
             "connect_timeout": CONNECT_TIMEOUT,
             "request_timeout": REQUEST_TIMEOUT,
-            "follow_redirects": not (self.api_key or self.username or has_auth_header),
+            "follow_redirects": not (
+                self.api_key or self.username or has_auth_header or has_url_userinfo
+            ),
         }
         if isinstance(self.ssl_verify, str):
             kwargs["ca_certs"] = self.ssl_verify
@@ -380,7 +386,7 @@ def _cookie_is_expired(attributes):
     present and valid (optional ``-`` plus ASCII digits). Invalid ``Max-Age``
     or ``Expires`` values are ignored rather than treated as expired.
     """
-    max_age = None
+    max_age_expired = None
     expires_at = None
     for part in attributes.split(";"):
         if "=" not in part:
@@ -390,7 +396,9 @@ def _cookie_is_expired(attributes):
         attr_value = attr_value.strip()
         if attr_name == "max-age":
             if _MAX_AGE_RE.fullmatch(attr_value):
-                max_age = int(attr_value)
+                # Avoid int() so >4300-digit Max-Age values cannot raise
+                # ValueError under Python's int_max_str_digits limit.
+                max_age_expired = attr_value[0] == "-" or not attr_value.strip("0")
         elif attr_name == "expires":
             try:
                 parsed = parsedate_to_datetime(attr_value)
@@ -399,8 +407,8 @@ def _cookie_is_expired(attributes):
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             expires_at = parsed
-    if max_age is not None:
-        return max_age <= 0
+    if max_age_expired is not None:
+        return max_age_expired
     if expires_at is not None:
         return expires_at <= datetime.now(timezone.utc)
     return False

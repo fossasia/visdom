@@ -278,6 +278,41 @@ def test_extract_cookie_honors_max_age_and_expires():
         )
         == "user_password=GOOD"
     )
+    # Oversized (>4300-digit) Max-Age values must not raise ValueError.
+    assert (
+        _extract_cookie(
+            _FakeResponse(
+                set_cookie=[
+                    "user_password=GOOD; Max-Age="
+                    + "9" * 4301
+                    + "; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                ]
+            ),
+            "user_password",
+        )
+        == "user_password=GOOD"
+    )
+    assert (
+        _extract_cookie(
+            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=-" + "9" * 4301]),
+            "user_password",
+        )
+        is None
+    )
+    assert (
+        _extract_cookie(
+            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=" + "0" * 4301]),
+            "user_password",
+        )
+        is None
+    )
+    assert (
+        _extract_cookie(
+            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=-0"]),
+            "user_password",
+        )
+        is None
+    )
     # Invalid Max-Age is ignored per RFC 6265 §5.2.2.
     assert (
         _extract_cookie(
@@ -303,6 +338,13 @@ def test_extract_cookie_honors_max_age_and_expires():
             _FakeResponse(
                 set_cookie=["user_password=GOOD; Expires=Wed, 21 Oct 2099 07:28:00 GMT"]
             ),
+            "user_password",
+        )
+        == "user_password=GOOD"
+    )
+    assert (
+        _extract_cookie(
+            _FakeResponse(set_cookie=["user_password=GOOD; Expires=not-a-date"]),
             "user_password",
         )
         == "user_password=GOOD"
@@ -398,6 +440,23 @@ def test_request_disables_redirects_for_credentialed_requests():
             "http://x", "", headers={"x-api-key": "visdom_live_abc"}
         ).follow_redirects
         is False
+    )
+
+    for url in (
+        "http://alice:secret@x/events",
+        "http://alice@x/events",
+        "http://:secret@x/events",
+        "http://@x/events",
+    ):
+        assert (
+            _AsyncTransport("http://localhost", 8097)._request(url, "").follow_redirects
+            is False
+        )
+    assert (
+        _AsyncTransport("http://localhost", 8097)
+        ._request("http://x/events?u=a:b@c", "")
+        .follow_redirects
+        is True
     )
 
 

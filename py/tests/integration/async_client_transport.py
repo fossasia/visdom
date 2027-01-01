@@ -306,10 +306,16 @@ class TestAsyncTransportRedirects(VisdomHTTPTestCase):
                         "Location",
                         "http://127.0.0.1:{}/steal".format(target_port),
                     )
+                elif self.request.path == "/events307":
+                    self.set_status(307)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/steal".format(target_port),
+                    )
 
         app.wildcard_router.rules[0:0] = [
             tornado.routing.Rule(tornado.routing.PathMatches(path), Origin)
-            for path in (r"/events", r"/login302", r"/login307")
+            for path in (r"/events", r"/events307", r"/login302", r"/login307")
         ]
         return app
 
@@ -386,6 +392,22 @@ class TestAsyncTransportRedirects(VisdomHTTPTestCase):
             transport.close()
 
         assert status == 302
+        assert self.seen == []
+
+    @gen_test
+    async def test_userinfo_post_does_not_follow_302_or_307_redirects(self):
+        port = self.get_http_port()
+        for path, expected_status in (("/events", 302), ("/events307", 307)):
+            transport = _AsyncTransport("http://alice:secret@127.0.0.1", port)
+            try:
+                status, _ = await transport._post_response(
+                    "http://alice:secret@127.0.0.1:{}{}".format(port, path),
+                    "SENSITIVE_BODY",
+                )
+            finally:
+                transport.close()
+            assert status == expected_status
+
         assert self.seen == []
 
     @gen_test
