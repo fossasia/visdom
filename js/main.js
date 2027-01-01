@@ -434,8 +434,14 @@ const App = () => {
     ) {
       addPaneBatched(cmd);
     } else if (!_envReloadInFlight.current) {
-      _envReloadInFlight.current = true;
-      sendEnvQuery(selection.envIDs);
+      const query = sendEnvQuery(selection.envIDs);
+      if (query) {
+        _envReloadInFlight.current = true;
+        // Let the next update try again if this reload fails.
+        query.fail(() => {
+          _envReloadInFlight.current = false;
+        });
+      }
     }
   };
 

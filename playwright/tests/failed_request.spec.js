@@ -32,7 +32,7 @@ for (const { name, fail, message } of failures) {
     );
 
     await page.goto('/');
-    await expect(page.locator('.visdom-toast').first()).toContainText(message);
+    await expect(page.locator('.visdom-toast')).toContainText(message);
     await expect(page.getByText('online')).toBeVisible();
     await expect(page).not.toHaveURL(/error\/500/);
 
@@ -46,3 +46,90 @@ for (const { name, fail, message } of failures) {
     expect((await loaded).status()).toBe(200);
   });
 }
+
+test('a pane recovers after a failed reload', async ({
+  page,
+  request,
+}, testInfo) => {
+  test.skip(
+    testInfo.config.metadata.transport === 'polling',
+    'The lost update is simulated on the WebSocket.'
+  );
+
+  const eid = `failed-reload-${Date.now()}`;
+  const win = 'recovering_pane';
+  const setTitle = async (title) => {
+    const response = await request.post('/update', {
+      data: { eid, win, opts: { title } },
+    });
+    expect(response.ok()).toBeTruthy();
+  };
+
+  // Lose one update on its way to the browser to leave a version gap.
+  let dropUpdate = false;
+  await page.routeWebSocket(/\/socket$/, (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((message) => {
+      if (dropUpdate && JSON.parse(message).command === 'window_update') {
+        dropUpdate = false;
+        return;
+      }
+      ws.send(message);
+    });
+  });
+
+  let failing = false;
+  await page.route(`**/env/${eid}`, (route) =>
+    failing && route.request().method() === 'POST'
+      ? route.abort('connectionrefused')
+      : route.continue()
+  );
+
+  try {
+    // Enough points that the server sends a patch and not the whole pane.
+    const points = Array.from({ length: 500 }, (_, i) => i);
+    const created = await request.post('/events', {
+      data: {
+        eid,
+        win,
+        data: [{ type: 'scatter', mode: 'lines', x: points, y: points }],
+        layout: {},
+        opts: { title: 'first' },
+      },
+    });
+    expect(created.ok()).toBeTruthy();
+    await page.goto(`/env/${eid}`);
+    const bar = page.locator('.window .bar');
+    await expect(bar).toContainText('first');
+
+    dropUpdate = true;
+    await setTitle('second');
+    await expect.poll(() => dropUpdate).toBe(false);
+
+    failing = true;
+    await setTitle('third');
+    await expect(page.locator('.visdom-toast')).toContainText(
+      'Unable to reach the server.'
+    );
+    await expect(bar).toContainText('first');
+
+    failing = false;
+    await setTitle('fourth');
+    await expect(bar).toContainText('fourth');
+  } finally {
+    await request.post('/delete_env', { data: { eid } });
+  }
+});
+
+test('repeated failures show a single toast', async ({ page }) => {
+  let failures = 0;
+  await page.route('**/env/main', (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    failures += 1;
+    return route.abort('connectionrefused');
+  });
+
+  await page.goto('/');
+  await expect.poll(() => failures).toBeGreaterThan(1);
+  await expect(page.locator('.visdom-toast')).toHaveCount(1);
+});

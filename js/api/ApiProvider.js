@@ -1,7 +1,7 @@
 import $ from 'jquery';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
-import { showToast } from '../toasts/toastEvents';
+import { dismissToast, showToast } from '../toasts/toastEvents';
 import ApiContext from './ApiContext';
 import Poller from './Legacy';
 import serverPath from './serverPath';
@@ -270,6 +270,8 @@ const ApiProvider = ({ children }) => {
   // API send events //
   // ----------------//
 
+  const envQueryErrorToast = useRef(null);
+
   // A failed query must not take the user away from the open dashboard.
   const onEnvQueryError = (xhr) => {
     // jQuery reports status 0 when no response arrived at all.
@@ -277,7 +279,9 @@ const ApiProvider = ({ children }) => {
       xhr.status === 0
         ? 'Unable to reach the server.'
         : 'Unable to load the environment.';
-    showToast(message, 'error');
+    // Keep one toast on screen when several queries fail in a row.
+    dismissToast(envQueryErrorToast.current);
+    envQueryErrorToast.current = showToast(message, 'error');
   };
 
   // Request environment data from the server
@@ -288,14 +292,14 @@ const ApiProvider = ({ children }) => {
       return;
     }
     if (envIDs.length == 1) {
-      $.post(
+      return $.post(
         correctPathname() + 'env/' + envIDs[0],
         JSON.stringify({
           sid: sessionInfo.id,
         })
       ).fail(onEnvQueryError);
     } else if (envIDs.length > 1) {
-      $.post(
+      return $.post(
         correctPathname() + 'compare/' + envIDs.join('+'),
         JSON.stringify({
           sid: sessionInfo.id,
