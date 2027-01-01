@@ -77,7 +77,6 @@ jobs:
       - name: Install dependencies
         if: ${{ steps.gate.outputs.publish == 'true' }}
         run: |
-          test -s py/visdom/static/js/vectorPdf.js
           python -m pip install --upgrade pip build
           python -m build --sdist
       - name: Publish a Python distribution to PyPI

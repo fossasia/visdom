@@ -164,6 +164,19 @@ for (const [name, alpha, vector] of [
   });
 }
 
+test('falls back to an image for a plot with an SVG picture', async ({
+  page,
+}) => {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>';
+  const source = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  await openPlot(page, [LINE], {
+    images: [{ source, x: 0, y: 1, sizex: 1, sizey: 1 }],
+  });
+
+  expect((await exportPdf(page)).includes('/DCTDecode')).toBe(true);
+});
+
 test('keeps the size of a LaTeX title', async ({ page }) => {
   await openPlot(page, [LINE], { title: { text: '$\\alpha + \\beta$' } });
   const math = page.locator('.g-gtitle g[class$="-math-group"] svg').first();

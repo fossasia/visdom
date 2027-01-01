@@ -129,6 +129,14 @@ function rejectFadingGradients(root) {
     });
 }
 
+// svg2pdf draws an SVG picture at its own size, not at the size the plot gives
+// it. The caller falls back to an image.
+function rejectSvgPictures(root) {
+  if (root.querySelector('image[*|href^="data:image/svg"]')) {
+    throw new Error('SVG pictures need an image export');
+  }
+}
+
 function isHidden(text) {
   return (
     text.getClientRects().length === 0 ||
@@ -345,6 +353,7 @@ export async function plotToPdfBlob(plot) {
   document.body.appendChild(host);
   try {
     rejectFadingGradients(svg);
+    rejectSvgPictures(svg);
     fixMathLabels(svg);
     separateClipPaths(svg);
     await prepareText(svg, glyphs);
