@@ -45,11 +45,9 @@ from visdom.utils.server_utils import (
     ensure_env_loaded,
     escape_eid,
     hold_envs,
-    register_window,
     run_on_storage_executor,
     save_env_off_loop,
     watch_env_deletes,
-    window,
 )
 
 #: Root directory for run files. Override with ``VISDOM_TRACKING_DIR``.
@@ -427,12 +425,26 @@ class RestoreRunHandler(BaseHandler):
                 async def dispatch(msg, endpoint):
                     nonlocal target, panes
                     try:
-                        return await self._dispatch_call(capture, msg, endpoint, eid)
-                    finally:
-                        if target is None:
+                        response = await self._dispatch_call(
+                            capture, msg, endpoint, eid, check_target
+                        )
+                    except _RunTargetChangedError:
+                        raise
+                    except Exception:
+                        # A synchronous rejection can still create an empty env.
+                        # An async failure with no response cannot claim one.
+                        if target is None and capture.written:
                             target = self.state.get(eid)
                             if target is not None:
                                 panes = target["jsons"]
+                        else:
+                            check_target()
+                        raise
+                    if target is None:
+                        target = self.state.get(eid)
+                        if target is not None:
+                            panes = target["jsons"]
+                    return response
 
                 await ensure_env_loaded(self, eid)
                 check_target()
@@ -466,14 +478,14 @@ class RestoreRunHandler(BaseHandler):
         )
         self.write_json(summary)
 
-    async def _dispatch_call(self, capture, msg, endpoint, eid):
+    async def _dispatch_call(self, capture, msg, endpoint, eid, check_target):
         """Dispatch one captured call through the normal server handlers."""
         from visdom.server.handlers.web_handlers import PostHandler, UpdateHandler
 
         capture.reset()
         msg = dict(msg, eid=eid)
         dispatcher = {"events": PostHandler, "update": UpdateHandler}[endpoint]
-        await dispatcher.dispatch(capture, msg, eid)
+        await dispatcher.dispatch(capture, msg, eid, check_target=check_target)
 
         expected_win = msg.get("win")
         response = capture.written[-1] if capture.written else None
