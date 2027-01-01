@@ -67,8 +67,11 @@ const BLOCKED_TAGS = new Set([
   'base',
   'link',
   'meta',
+  'template',
   'foreignobject',
   'animate',
+  'animatemotion',
+  'animatetransform',
   'set',
   'handler',
 ]);
@@ -80,11 +83,17 @@ const URL_ATTRS = new Set([
   'formaction',
   'data',
   'poster',
+  'background',
 ]);
-const RESOURCE_URL_ATTRS = new Set(['src', 'poster', 'data']);
+const SRCSET_ATTRS = new Set(['srcset', 'imagesrcset']);
+const HTTP_MEDIA_TAGS = new Set(['img', 'audio', 'video', 'source']);
+const RESOURCE_URL_ATTRS = new Set(['src', 'poster', 'data', 'background']);
 const SAFE_DATA_RASTER_RE = /^data:image\\/(png|jpe?g|gif|webp|bmp);/i;
 const SAFE_DATA_SVG_RE = /^data:image\\/svg\\+xml;/i;
+const SAFE_DATA_AUDIO_RE = /^data:audio\\/(mpeg|mp3|wav|ogg|webm|mp4|aac);/i;
+const SAFE_DATA_VIDEO_RE = /^data:video\\/(mp4|webm|ogg);/i;
 const SAFE_LINK_SCHEME_RE = /^(https?:|mailto:|tel:)/i;
+const SAFE_HTTP_RE = /^https?:/i;
 
 function normalizeUrl(value) {
   return String(value).replace(/[\\u0000-\\u0020\\u007f]+/g, '');
@@ -100,22 +109,64 @@ function isUnsafeUrl(tag, attrName, value) {
     return true;
   }
   const isSvgDataAllowed =
-    (attrName === 'src' && tag === 'img') ||
+    ((attrName === 'src' || attrName === 'srcset' ||
+      attrName === 'imagesrcset') &&
+      (tag === 'img' || tag === 'source')) ||
     ((attrName === 'href' || attrName === 'xlink:href') && tag === 'image');
+  const isMediaSrc =
+    attrName === 'src' &&
+    (tag === 'audio' || tag === 'video' || tag === 'source');
   const isResourceAttr =
     RESOURCE_URL_ATTRS.has(attrName) ||
+    SRCSET_ATTRS.has(attrName) ||
     (tag !== 'a' && (attrName === 'href' || attrName === 'xlink:href'));
 
   if (lower.startsWith('data:')) {
     if (SAFE_DATA_RASTER_RE.test(normalized)) return false;
     if (isSvgDataAllowed && SAFE_DATA_SVG_RE.test(normalized)) return false;
+    if (isMediaSrc && SAFE_DATA_AUDIO_RE.test(normalized)) return false;
+    if (isMediaSrc && SAFE_DATA_VIDEO_RE.test(normalized)) return false;
     return true;
   }
   if (isResourceAttr) {
-    // Prevent automatic external resource loads (tracking/exfiltration).
+    if (
+      HTTP_MEDIA_TAGS.has(tag) &&
+      (attrName === 'src' ||
+        attrName === 'poster' ||
+        SRCSET_ATTRS.has(attrName)) &&
+      SAFE_HTTP_RE.test(normalized)
+    ) {
+      return false;
+    }
     return true;
   }
   return !SAFE_LINK_SCHEME_RE.test(normalized);
+}
+
+function sanitizeSrcset(tag, attrName, rawValue) {
+  const str = String(rawValue);
+  const kept = [];
+  let i = 0;
+  while (i < str.length) {
+    while (i < str.length && /[\\s,]/.test(str[i])) i += 1;
+    if (i >= str.length) break;
+    const urlStart = i;
+    while (i < str.length && !/\\s/.test(str[i])) {
+      if (str[i] === ',' && !/^data:/i.test(str.slice(urlStart, i))) {
+        break;
+      }
+      i += 1;
+    }
+    const url = str.slice(urlStart, i);
+    const descStart = i;
+    while (i < str.length && str[i] !== ',') i += 1;
+    const desc = str.slice(descStart, i).trim();
+    if (i < str.length && str[i] === ',') i += 1;
+    if (!isUnsafeUrl(tag, attrName, url)) {
+      kept.push(desc ? url + ' ' + desc : url);
+    }
+  }
+  return kept.join(', ');
 }
 
 function decodeCssEscapes(input) {
@@ -227,8 +278,15 @@ function neutralizeCssUrls(css) {
       const nameEnd = readCssIdent(css, i + 1);
       const name = toAsciiLower(decodeCssEscapes(css.slice(i + 1, nameEnd)));
       if (name === 'import' || name === 'charset') {
-        const semi = css.indexOf(';', nameEnd);
-        i = semi === -1 ? css.length : semi + 1;
+        let k = nameEnd;
+        while (k < css.length && css[k] !== ';') {
+          if (css[k] === '"' || css[k] === "'") {
+            k = readCssString(css, k);
+            continue;
+          }
+          k += 1;
+        }
+        i = k >= css.length ? css.length : k + 1;
         continue;
       }
       out += css.slice(i, nameEnd);
@@ -246,8 +304,15 @@ function neutralizeCssUrls(css) {
         while (j < css.length && /\\s/.test(css[j])) j += 1;
         const nextCh = j < css.length ? css[j] : '';
         if (decoded === 'url' && nextCh === '(') {
-          const close = css.indexOf(')', j + 1);
-          if (close === -1) {
+          let close = j + 1;
+          while (close < css.length && css[close] !== ')') {
+            if (css[close] === '"' || css[close] === "'") {
+              close = readCssString(css, close);
+              continue;
+            }
+            close += 1;
+          }
+          if (close >= css.length) {
             out += 'none';
             break;
           }
@@ -307,6 +372,7 @@ function sanitizeHtmlFragment(raw) {
     'attributes'
   ).get;
   const removeAttr = Element.prototype.removeAttribute;
+  const setAttr = Element.prototype.setAttribute;
   const removeNode = Element.prototype.remove;
 
   const frag = document.createDocumentFragment();
@@ -333,9 +399,28 @@ function sanitizeHtmlFragment(raw) {
     }
     Array.from(getAttributes.call(el)).forEach((attr) => {
       const name = attr.name.toLowerCase();
+      if (name === 'style') {
+        const cleaned = sanitizeStyleText(attr.value);
+        if (cleaned.trim()) {
+          setAttr.call(el, attr.name, cleaned);
+        } else {
+          removeAttr.call(el, attr.name);
+        }
+        return;
+      }
+      if (SRCSET_ATTRS.has(name)) {
+        const cleaned = sanitizeSrcset(tag, name, attr.value);
+        if (cleaned) {
+          setAttr.call(el, attr.name, cleaned);
+        } else {
+          removeAttr.call(el, attr.name);
+        }
+        return;
+      }
       if (
         name.startsWith('on') ||
         name === 'srcdoc' ||
+        name === 'ping' ||
         (URL_ATTRS.has(name) && isUnsafeUrl(tag, name, attr.value))
       ) {
         removeAttr.call(el, attr.name);

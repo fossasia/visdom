@@ -131,6 +131,8 @@ test.describe('Test Export Env as HTML', () => {
     const leadingStyle =
       '<style>.html-lbl{color:rgb(255, 0, 0)}' +
       '.grad{fill:url(\\23 gradient)}' +
+      '.qurl{background:url("http://evil.invalid/a)b.png")}' +
+      '@import "http://evil.invalid/a;b.css";' +
       '@\\69mport "https://example.invalid/esc.css";' +
       '.esc{background:u\\72l(https://example.invalid/esc.png)}\\</style>';
     const svgPayload = [
@@ -149,11 +151,22 @@ test.describe('Test Export Env as HTML', () => {
       leadingStyle,
       svgPayload,
       '<script>window.__xss=true;</script>',
+      '<template><img src="x" onerror="window.__xss=true"></template>',
       '<form onmouseover="window.__xss=true">',
       '<input name="attributes"><input name="tagName"></form>',
-      '<a href="data:image/svg+xml,<svg onload=window.__xss=true></svg>">',
-      'bad</a>',
-      '<img src="https://example.invalid/tracker.png">',
+      '<a id="bad-a" ' +
+        'href="data:image/svg+xml,<svg onload=window.__xss=true></svg>">' +
+        'bad</a>',
+      '<a id="ping-a" href="https://example.com" ' +
+        'ping="http://evil.invalid/ping">ok</a>',
+      '<img id="ok-img" src="https://example.invalid/photo.png" ' +
+        'srcset="https://example.invalid/a.png 1x, javascript:alert(1) 2x">',
+      '<audio id="ok-aud" src="data:audio/wav;base64,AAAA"></audio>',
+      '<video id="ok-vid" src="https://example.invalid/v.mp4"></video>',
+      '<div id="inl" style="background-image:' +
+        'url(http://evil.invalid/s.png);color:red">hi</div>',
+      '<table id="bg-tbl" background="http://evil.invalid/t.png">' +
+        '<tr><td>x</td></tr></table>',
       '<p class="html-lbl">Safe text</p>',
     ].join('');
 
@@ -202,6 +215,12 @@ test.describe('Test Export Env as HTML', () => {
       await exportPage.route('https://cdn.plot.ly/**', (route) =>
         route.abort()
       );
+      await exportPage.route('https://example.invalid/**', (route) =>
+        route.abort()
+      );
+      await exportPage.route('http://evil.invalid/**', (route) =>
+        route.abort()
+      );
       const start = Date.now();
       await exportPage.setContent(html, { waitUntil: 'domcontentloaded' });
       await exportPage.waitForTimeout(300);
@@ -224,6 +243,7 @@ test.describe('Test Export Env as HTML', () => {
         return {
           xss: Boolean(window.__xss),
           scriptCount: pc?.querySelectorAll('script').length || 0,
+          templateCount: pc?.querySelectorAll('template').length || 0,
           foreignObjCount: pc?.querySelectorAll('foreignObject').length || 0,
           onAttrs: Array.from(pc?.querySelectorAll('*') || []).reduce(
             (count, el) =>
@@ -235,8 +255,17 @@ test.describe('Test Export Env as HTML', () => {
           ),
           svgText: svgTextEl?.textContent || '',
           safeText: safePEl?.textContent || '',
-          badLinkHref: pc?.querySelector('a')?.getAttribute('href') ?? null,
-          trackerSrc: pc?.querySelector('img')?.getAttribute('src') ?? null,
+          badLinkHref:
+            pc?.querySelector('#bad-a')?.getAttribute('href') ?? null,
+          pingAttr: pc?.querySelector('#ping-a')?.getAttribute('ping') ?? null,
+          okImgSrc: pc?.querySelector('#ok-img')?.getAttribute('src') ?? null,
+          okSrcset:
+            pc?.querySelector('#ok-img')?.getAttribute('srcset') ?? null,
+          okAudSrc: pc?.querySelector('#ok-aud')?.getAttribute('src') ?? null,
+          okVidSrc: pc?.querySelector('#ok-vid')?.getAttribute('src') ?? null,
+          inlineStyle: pc?.querySelector('#inl')?.getAttribute('style') ?? '',
+          tblBg:
+            pc?.querySelector('#bg-tbl')?.getAttribute('background') ?? null,
           svgStyle: pc?.querySelector('svg style')?.textContent || '',
           allStyles,
           htmlStyleColor,
@@ -248,18 +277,30 @@ test.describe('Test Export Env as HTML', () => {
       expect(elapsedMs).toBeLessThan(5000);
       expect(result.xss).toBe(false);
       expect(result.scriptCount).toBe(0);
+      expect(result.templateCount).toBe(0);
       expect(result.foreignObjCount).toBe(0);
       expect(result.onAttrs).toBe(0);
       expect(result.svgText).toBe('Safe SVG');
       expect(result.badLinkHref).toBeNull();
-      expect(result.trackerSrc).toBeNull();
       expect(result.svgStyle).toContain('.svg-lbl');
       expect(result.allStyles.toLowerCase()).not.toContain('@import');
       expect(result.allStyles).not.toContain('example.invalid');
+      expect(result.allStyles).not.toContain('evil.invalid');
       if (expectHtmlStyle) {
         expect(result.safeText).toBe('Safe text');
         expect(result.htmlStyleColor).toBe('rgb(255, 0, 0)');
         expect(result.allStyles).toContain('.html-lbl');
+        expect(result.allStyles).not.toContain('b.png');
+        expect(result.allStyles).not.toContain('b.css');
+        expect(result.pingAttr).toBeNull();
+        expect(result.okImgSrc).toBe('https://example.invalid/photo.png');
+        expect(result.okSrcset).toContain('https://example.invalid/a.png 1x');
+        expect(result.okSrcset).not.toContain('javascript:');
+        expect(result.okAudSrc).toBe('data:audio/wav;base64,AAAA');
+        expect(result.okVidSrc).toBe('https://example.invalid/v.mp4');
+        expect(result.inlineStyle).not.toContain('evil.invalid');
+        expect(result.inlineStyle).toContain('color:red');
+        expect(result.tblBg).toBeNull();
       }
     };
 
