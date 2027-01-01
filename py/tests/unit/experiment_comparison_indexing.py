@@ -71,13 +71,21 @@ def test_sparse_scalar_section_avoids_cross_product_and_group_scans(monkeypatch)
             probes += 1
             return super().__contains__(field)
 
-    def same_value(left, right):
-        nonlocal comparisons
-        comparisons += 1
-        return left == right
+    class Scalar(int):
+        def __eq__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
 
-    monkeypatch.setattr(compare, "_same_value", same_value)
-    runs = {f"run-{i}": Fields({"distinct": i, f"optional-{i}": i}) for i in range(128)}
+        __hash__ = int.__hash__
+
+    # Admit an instrumented scalar only in this test. Its distinct hashes
+    # let the lookup group these values without a pairwise equality scan.
+    monkeypatch.setattr(compare, "_SCALAR_TYPES", (*compare._SCALAR_TYPES, Scalar))
+    runs = {
+        f"run-{i}": Fields({"distinct": Scalar(i), f"optional-{i}": i})
+        for i in range(128)
+    }
     result = compare._compare_section(runs)
     assert not result["shared"]
     assert sum(map(len, result["values"].values())) == 256
