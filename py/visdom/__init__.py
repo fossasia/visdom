@@ -7285,7 +7285,9 @@ class Visdom(object):
         This function draws a parallel coordinates plot for comparing multiple
         experiments across different parameters. Each row in the `NxM` matrix
         `X` represents one experiment and each column represents a dimension
-        (e.g., a hyperparameter or metric).
+        (e.g., a hyperparameter or metric). Experiments with any masked
+        dimension in a NumPy masked array are excluded from the plot and
+        automatic dimension ranges.
 
         An optional `N`-length vector or scalar (for `N=1`) `Y` supplies
         per-experiment color values (e.g., accuracy or loss) so that the lines
@@ -7312,7 +7314,9 @@ class Visdom(object):
         _title2str(opts)
         _assert_opts(opts)
 
-        X = np.asarray(X, dtype=float)
+        mask = np.ma.getmaskarray(X) if np.ma.is_masked(X) else None
+        # Defer conversion for masked input: discarded rows can contain text.
+        X = np.asarray(X) if mask is not None else np.asarray(X, dtype=float)
         assert X.ndim == 2, "X must be a 2D matrix (N experiments x M dimensions)"
         N, M = X.shape
         assert N >= 1, "X must have at least 1 experiment (row)"
@@ -7331,6 +7335,14 @@ class Visdom(object):
                 len(Y) == N
             ), "Length of Y (%d) must match number of rows in X (%d)" % (len(Y), N)
 
+        rows = None
+        if mask is not None:
+            # Plotly can draw null coordinates as zero. Omit incomplete runs.
+            rows = np.flatnonzero(~mask.any(axis=1))
+            if Y is not None:
+                Y = Y[rows]
+            N = len(rows)
+
         max_exp = opts.get("max_experiments")
         if max_exp is not None:
             assert Y is not None, "opts.max_experiments requires Y to be provided"
@@ -7342,9 +7354,16 @@ class Visdom(object):
             if N > max_exp:
                 # Negate Y so argsort places NaN scores last instead of first.
                 top_idx = np.argsort(-Y, kind="stable")[:max_exp]
-                X = X[top_idx]
+                if rows is None:
+                    X = X[top_idx]
+                else:
+                    rows = rows[top_idx]
                 Y = Y[top_idx]
                 N = len(Y)
+
+        if rows is not None:
+            # Materialize only the selected complete rows, after the cap.
+            X = np.asarray(X[rows], dtype=float)
 
         dim_labels = opts.get("dimensions")
         if dim_labels is None:
