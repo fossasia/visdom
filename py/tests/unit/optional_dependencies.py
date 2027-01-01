@@ -4,6 +4,7 @@
 """Optional features must never start pip without an explicit terminal response."""
 
 import io
+import os
 import subprocess
 import sys
 from unittest.mock import Mock
@@ -21,6 +22,9 @@ def terminal(monkeypatch):
     monkeypatch.delenv("CI", raising=False)
     for stream in (sys.stdin, sys.stdout):
         monkeypatch.setattr(stream, "isatty", lambda: True)
+    if hasattr(os, "tcgetpgrp"):
+        monkeypatch.setattr(sys.stdin, "fileno", lambda: 0)
+        monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
     answer = Mock(return_value="no")
     run = Mock()
     monkeypatch.setattr("builtins.input", answer)
@@ -62,13 +66,19 @@ def test_only_an_explicit_yes_installs(terminal, monkeypatch, offline_client, re
     run.assert_not_called()
 
 
-@pytest.mark.parametrize("noninteractive", ["CI", "stdin", "stdout", "closed"])
+@pytest.mark.parametrize(
+    "noninteractive", ["CI", "stdin", "stdout", "closed", "background"]
+)
 def test_unattended_audio_never_prompts(
     terminal, monkeypatch, offline_client, noninteractive
 ):
     answer, run = terminal
     if noninteractive == "CI":
         monkeypatch.setenv("CI", "true")
+    elif noninteractive == "background":
+        if not hasattr(os, "tcgetpgrp"):
+            pytest.skip("requires terminal job control")
+        monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp() + 1)
     elif noninteractive == "closed":
         stream = io.StringIO()
         stream.close()

@@ -28,6 +28,12 @@ def _confirm_install(feature, package):
     try:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             return False
+        # Reading from a background shell job can suspend it with SIGTTIN.
+        if (
+            hasattr(os, "tcgetpgrp")
+            and os.tcgetpgrp(sys.stdin.fileno()) != os.getpgrp()
+        ):
+            return False
         answer = input(
             f"vis.{feature}() needs {package}. "
             f"Install it and its dependencies with pip using {sys.executable}? [y/N] "
