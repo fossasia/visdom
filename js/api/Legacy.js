@@ -127,13 +127,25 @@ class Poller {
       return;
     }
     this.querying = true;
-    postData(
-      this.target,
-      { message_type: 'query', sid: this.sid },
+    let signal;
+    let timer = null;
+    if (
+      typeof AbortSignal !== 'undefined' &&
       typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(QUERY_TIMEOUT)
-        : undefined
-    )
+    ) {
+      signal = AbortSignal.timeout(QUERY_TIMEOUT);
+    } else {
+      // Without AbortSignal.timeout, a timer gives up on the query and closes.
+      // The next query still waits for this one to settle.
+      const controller =
+        typeof AbortController === 'function' ? new AbortController() : null;
+      signal = controller ? controller.signal : undefined;
+      timer = window.setTimeout(() => {
+        if (controller) controller.abort();
+        if (!this.closed) this.close();
+      }, QUERY_TIMEOUT);
+    }
+    postData(this.target, { message_type: 'query', sid: this.sid }, signal)
       .then((res) => res.json())
       .then(
         (result) => {
@@ -149,6 +161,7 @@ class Poller {
         }
       )
       .finally(() => {
+        window.clearTimeout(timer);
         this.querying = false;
         if (this.queryAgain) {
           this.queryAgain = false;

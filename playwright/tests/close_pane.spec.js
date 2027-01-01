@@ -467,3 +467,127 @@ test.describe('Deleting an env made with Save As', () => {
     await expectDeletionClears(page, panes);
   });
 });
+
+test.describe('A poll query that is never answered', () => {
+  let env = null;
+  // lets the held query's route handler finish, even after a failed assertion
+  let releaseHeld = null;
+
+  test.afterEach(async ({ page }) => {
+    releaseHeld?.();
+    releaseHeld = null;
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    if (env !== null) {
+      run(env, 'viz.delete_env(sys.argv[1])');
+      env = null;
+    }
+  });
+
+  test('is given up on after the timeout without AbortSignal.timeout', async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      !testInfo.project.name.includes('polling'),
+      'only the polling transport sends queries'
+    );
+    env = `pollquery_${Math.floor(Math.random() * 1e6)}`;
+    run(env, "viz.text('kept', win='kept_win', opts={'title': 'KEPT'})");
+    // QUERY_TIMEOUT and POLLING_INTERVAL in js/api/Legacy.js, js/settings.js
+    const queryTimeout = 60 * 1000;
+    const pollInterval = 500;
+    // The page's timers run on this clock, so the timeout can be reached. It
+    // brings its own AbortSignal.timeout, so it goes in before that is removed.
+    await page.clock.install();
+    await page.addInitScript(() => {
+      // a browser without AbortSignal.timeout
+      AbortSignal.timeout = undefined;
+      // counts the queries the page sends, as it sends them
+      window.queriesSent = 0;
+      const fetch = window.fetch;
+      window.fetch = function (url, init) {
+        const body = init && init.body;
+        if (
+          typeof body === 'string' &&
+          body.includes('"message_type":"query"')
+        ) {
+          window.queriesSent += 1;
+        }
+        return fetch.apply(this, arguments);
+      };
+    });
+
+    let armed = false;
+    let heldQuery = null;
+    let lateAnswerTried = false;
+    const release = new Promise((resolve) => (releaseHeld = resolve));
+    await page.route('**/socket_wrap', async (route) => {
+      const req = route.request();
+      const body = req.method() === 'POST' ? req.postDataJSON() : null;
+      if (!armed || !body || body.message_type !== 'query') {
+        return route.fallback();
+      }
+      // the first query once armed gets no answer until the page gave up
+      armed = false;
+      heldQuery = req;
+      await release;
+      await route
+        .fulfill({
+          json: {
+            success: true,
+            messages: [
+              JSON.stringify({
+                command: 'notification',
+                data: { message: 'late answer delivered', type: 'info' },
+              }),
+            ],
+          },
+        })
+        .catch(() => {});
+      lateAnswerTried = true;
+    });
+
+    const panes = page.locator('.layout .window');
+    const indicator = page.locator('button.topbar-conn');
+    await page.goto(`/env/${env}`);
+    expect(await page.evaluate(() => typeof AbortSignal.timeout)).toBe(
+      'undefined'
+    );
+    await expect(panes).toHaveCount(1);
+    await expect(indicator).toHaveAttribute('title', 'Connected');
+
+    armed = true;
+    await expect
+      .poll(() => heldQuery !== null, { message: 'a query was held' })
+      .toBe(true);
+    const sentWhileHeld = await page.evaluate(() => window.queriesSent);
+
+    // Timer ticks while the query is pending send nothing more.
+    await page.clock.runFor(5 * pollInterval);
+    expect(await page.evaluate(() => window.queriesSent)).toBe(sentWhileHeld);
+    await expect(indicator).toHaveAttribute('title', 'Connected');
+
+    // Past the timeout the page aborts the query and closes the connection.
+    const aborted = page.waitForEvent('requestfailed', {
+      predicate: (req) => req === heldQuery,
+      timeout: 5000,
+    });
+    await page.clock.runFor(queryTimeout);
+    await aborted;
+    await expect(indicator).toHaveAttribute(
+      'title',
+      'Disconnected -- click to reconnect'
+    );
+
+    // Closed, it polls no more.
+    await page.clock.runFor(5 * pollInterval);
+    expect(await page.evaluate(() => window.queriesSent)).toBe(sentWhileHeld);
+
+    // An answer that comes after it gave up is not acted on.
+    releaseHeld();
+    await expect
+      .poll(() => lateAnswerTried, { message: 'the late answer was sent' })
+      .toBe(true);
+    await expect(page.getByText('late answer delivered')).toHaveCount(0);
+    await expect(panes).toHaveCount(1);
+  });
+});
