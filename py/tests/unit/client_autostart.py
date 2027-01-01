@@ -68,6 +68,25 @@ def test_waiter_rechecks_requested_port_when_lock_becomes_free(monkeypatch, tmp_
     launch.assert_not_called()
 
 
+def test_startup_with_a_redirector_reports_the_server_pid(monkeypatch, tmp_path):
+    # Windows venv launchers start the interpreter in a separate process.
+    process = Mock(pid=123)
+    process.poll.side_effect = [None, 1]
+    monkeypatch.setattr(_local_server, "_directory", lambda *a: tmp_path)
+    monkeypatch.setattr(_local_server, "_is_visdom", Mock(side_effect=[False, True]))
+
+    def redirect(command, **options):
+        launch_id = options["env"]["_VISDOM_LAUNCH_ID"]
+        (tmp_path / "port").write_text(f"456 8097 {launch_id}")
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", redirect)
+    port, owner = _local_server.ensure_running(8097, "")
+    assert port == 8097
+    assert owner.process is process
+    assert owner.pid == 456
+
+
 def test_startup_timeout_reaps_the_child(monkeypatch, tmp_path):
     process = Mock()
     process.poll.return_value = None
@@ -97,7 +116,7 @@ def test_slow_final_save_can_be_awaited_again_and_failure_is_reported(tmp_path):
     process.stdin.closed = True
     process.wait.side_effect = [subprocess.TimeoutExpired("visdom", 30), 1]
     client = Visdom(offline=True, log_to_filename=os.devnull)
-    client._local_server = _local_server._OwnedServer(process, tmp_path)
+    client._local_server = _local_server._OwnedServer(process, tmp_path, pid=123)
     with pytest.raises(TimeoutError, match="still shutting down"):
         client.stop_server()
     with pytest.raises(RuntimeError, match="server.log"):

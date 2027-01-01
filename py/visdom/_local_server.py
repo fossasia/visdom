@@ -10,6 +10,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import sys
@@ -136,19 +137,20 @@ def _try_lock(file, *, shared=False):
     return True
 
 
-def _launch(port, base_url, directory):
+def _launch(port, base_url, directory, launch_id):
     # No inherited terminal or output pipes: a short script can exit while
     # its dashboard stays up. Only its own client can write to the stop pipe.
     with (directory / "server.log").open("ab") as log:
         return subprocess.Popen(
             [sys.executable, "-m", "visdom._local_server", str(port), base_url],
             shell=False,
+            env={**os.environ, "_VISDOM_LAUNCH_ID": launch_id},
             cwd=Path(__file__).resolve().parents[1],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=log,
             start_new_session=os.name != "nt",
-            creationflags=subprocess.DETACHED_PROCESS if os.name == "nt" else 0,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
 
 
@@ -164,8 +166,9 @@ def _terminate(process):
 
 
 class _OwnedServer:
-    def __init__(self, process, directory):
+    def __init__(self, process, directory, pid):
         self.process = process
+        self.pid = pid
         self.log = directory / "server.log"
         self.owner = os.getpid()
 
@@ -216,7 +219,10 @@ def ensure_running(port, base_url):
                 if launch:
                     if waited and _is_visdom(port, base_url, deadline):
                         return port, None
-                    process = _launch(port, base_url, directory)
+                    # A virtual environment may launch a separate interpreter.
+                    # Its PID can differ from the process we wait on.
+                    launch_id = secrets.token_hex(16)
+                    process = _launch(port, base_url, directory, launch_id)
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"Timed out waiting for Visdom. See {directory / 'server.log'}"
@@ -235,16 +241,19 @@ def ensure_running(port, base_url):
                         f"Visdom failed to start. See {directory / 'server.log'}"
                     )
             try:
-                pid, actual = map(int, ready.read_text().split())
+                pid, actual, started = ready.read_text().split()
+                pid, actual = int(pid), int(actual)
             except (FileNotFoundError, ValueError):
                 pass
             else:
                 # A competing child can publish its port before ours exits.
                 # The file is for discovery only, never for signalling a PID.
-                if (process is None or process.pid == pid) and _is_visdom(
+                if (process is None or launch_id == started) and _is_visdom(
                     actual, base_url, deadline
                 ):
-                    return actual, _OwnedServer(process, directory) if process else None
+                    if process is None:
+                        return actual, None
+                    return actual, _OwnedServer(process, directory, pid)
             waited = True
             time.sleep(0.05)
     except BaseException:
@@ -254,7 +263,7 @@ def ensure_running(port, base_url):
 
 
 def show_dashboard(url, open_browser, server):
-    detail = f" (server PID {server.process.pid})" if server else ""
+    detail = f" (server PID {server.pid})" if server else ""
     print(f"Visdom dashboard: {url}{detail}", flush=True)
     if open_browser:
         if sys.platform.startswith("linux") and not (
@@ -271,6 +280,7 @@ def show_dashboard(url, open_browser, server):
 def _serve(port, base_url):
     from visdom.server.run_server import download_scripts, start_server
 
+    launch_id = os.environ.pop("_VISDOM_LAUNCH_ID")
     directory = _directory(port, base_url)
     ready = directory / "port"
 
@@ -290,7 +300,7 @@ def _serve(port, base_url):
                 loop.call_soon_threadsafe(task.cancel)
 
         threading.Thread(target=watch, daemon=True).start()
-        ready.write_text(f"{os.getpid()} {actual}")
+        ready.write_text(f"{os.getpid()} {actual} {launch_id}")
 
     with (directory / "lock").open("a+b") as lock:
         if not _try_lock(lock):
