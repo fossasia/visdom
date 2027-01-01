@@ -170,17 +170,19 @@ function sanitizeSrcset(tag, attrName, rawValue) {
 }
 
 function decodeCssEscapes(input) {
-  return String(input).replace(
-    /\\\\([0-9a-fA-F]{1,6})\\s?|\\\\(.)/g,
-    (_, hex, ch) => {
-      if (hex) {
-        const code = parseInt(hex, 16);
-        if (code === 0 || code > 0x10ffff) return '\\uFFFD';
-        return String.fromCodePoint(code);
+  return String(input)
+    .replace(/\\r\\n|[\\r\\f]/g, '\\n')
+    .replace(
+      /\\\\([0-9a-fA-F]{1,6})[ \\t\\n]?|\\\\(.)/g,
+      (_, hex, ch) => {
+        if (hex) {
+          const code = parseInt(hex, 16);
+          if (code === 0 || code > 0x10ffff) return '\\uFFFD';
+          return String.fromCodePoint(code);
+        }
+        return ch;
       }
-      return ch;
-    }
-  );
+    );
 }
 
 function asciiLowerChar(ch) {
@@ -205,7 +207,7 @@ function readCssIdent(css, start) {
           i += 1;
           count += 1;
         }
-        if (i < css.length && /\\s/.test(css[i])) {
+        if (i < css.length && /[ \\t\\n]/.test(css[i])) {
           i += 1;
         }
       }
@@ -331,6 +333,26 @@ function neutralizeCssUrls(css) {
           continue;
         }
         if (
+          (decoded === 'image-set' || decoded === '-webkit-image-set') &&
+          nextCh === '('
+        ) {
+          let depth = 1;
+          let close = j + 1;
+          while (close < css.length && depth > 0) {
+            const c2 = css[close];
+            if (c2 === '"' || c2 === "'") {
+              close = readCssString(css, close);
+              continue;
+            }
+            if (c2 === '(') depth += 1;
+            else if (c2 === ')') depth -= 1;
+            close += 1;
+          }
+          out += 'none';
+          i = close;
+          continue;
+        }
+        if (
           (decoded === 'expression' && nextCh === '(') ||
           ((decoded === 'behavior' || decoded === '-moz-binding') &&
             nextCh === ':')
@@ -355,9 +377,25 @@ function neutralizeCssUrls(css) {
   return out;
 }
 
+const CSS_VALUE_ATTRS = new Set([
+  'style',
+  'filter',
+  'cursor',
+  'fill',
+  'stroke',
+  'mask',
+  'clip-path',
+  'marker',
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+  'color-profile',
+]);
+
 function sanitizeStyleText(cssText) {
-  // Strip comments and inspect decoded tokens without altering safe escapes.
-  return neutralizeCssUrls(stripCssComments(cssText));
+  // Normalize CRLF/CR/FF per CSS Syntax before comment & token scanning.
+  const norm = String(cssText).replace(/\\r\\n|[\\r\\f]/g, '\\n');
+  return neutralizeCssUrls(stripCssComments(norm));
 }
 
 function sanitizeHtmlFragment(raw) {
@@ -399,7 +437,7 @@ function sanitizeHtmlFragment(raw) {
     }
     Array.from(getAttributes.call(el)).forEach((attr) => {
       const name = attr.name.toLowerCase();
-      if (name === 'style') {
+      if (CSS_VALUE_ATTRS.has(name)) {
         const cleaned = sanitizeStyleText(attr.value);
         if (cleaned.trim()) {
           setAttr.call(el, attr.name, cleaned);
