@@ -74,6 +74,13 @@ class TestLoginSessions(VisdomHTTPTestCase):
             "/env_state", method="POST", body="{}", headers={"Cookie": cookie}
         )
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX file modes")
+    def test_startup_makes_an_old_cookie_secret_private(self):
+        path = os.path.join(self.env_path, "COOKIE_SECRET")
+        os.chmod(path, 0o644)
+        self.restart_with(OLD_LOGIN)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def test_cookie_carries_no_password_hash(self):
         cookie = self.login(OLD_LOGIN)
         signed = cookie.split("=", 1)[1].strip('"')

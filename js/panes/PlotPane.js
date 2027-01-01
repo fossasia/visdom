@@ -243,8 +243,10 @@ var PlotPane = (props) => {
     isHistory ? selected || 0 : 0
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
-  const layoutUpdateTimeout = useRef(null);
   const userCameras = useRef({});
+  const userDragmode = useRef(undefined);
+  const unansweredSaves = useRef([]);
+  const seenLayouts = useRef(new WeakSet());
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -268,14 +270,26 @@ var PlotPane = (props) => {
     }
   }, [selected]);
 
+  const frame = isHistory ? actualSelected : undefined;
+
+  // Save an edit, and remember it until the server answers, together with the
+  // unanswered edits before it.
+  const saveLayout = (patch) => {
+    const saves = unansweredSaves.current;
+    const edited = { ...saves.findLast((s) => s.frame === frame)?.edited };
+    for (const key in patch) edited[key] = JSON.stringify(patch[key]);
+    saves.push({ frame, edited });
+    sendPlotLayoutUpdate(props.envID, props.id, patch, frame);
+  };
+
   const annotations = useAnnotations({
     plotlyRef,
     trackOperation,
     content,
     envID: props.envID,
     paneID: props.id,
-    frame: isHistory ? actualSelected : undefined,
-    sendPlotLayoutUpdate,
+    frame,
+    saveLayout,
     readonly: !!sessionInfo?.readonly,
   });
 
@@ -434,6 +448,36 @@ var PlotPane = (props) => {
     };
   }, []);
   useEffect(() => {
+    if (!props._plotResetKey) return;
+    unansweredSaves.current = [];
+  }, [props._plotResetKey]);
+
+  useEffect(() => {
+    // The server answers every save with the layout it stored. Drop answered
+    // edits and keep newer unanswered ones only in unansweredSaves so
+    // content.layout remains the server truth for storage-refusal rollback.
+    const layout = content?.layout;
+    if (content && layout === undefined) {
+      if (content !== previousContent) {
+        unansweredSaves.current = unansweredSaves.current.filter(
+          (save) => save.frame !== frame
+        );
+      }
+    } else if (layout && !seenLayouts.current.has(layout)) {
+      seenLayouts.current.add(layout);
+      const isOfFrame = (save) => save.frame === frame;
+      const saves = unansweredSaves.current.filter(isOfFrame);
+      const answered = saves.findLastIndex(({ edited }) =>
+        Object.entries(edited).every(
+          ([key, value]) => JSON.stringify(layout[key]) === value
+        )
+      );
+      const newer = answered === -1 ? [] : saves.slice(answered + 1);
+      unansweredSaves.current = unansweredSaves.current
+        .filter((save) => !isOfFrame(save))
+        .concat(newer);
+    }
+
     if (previousContent && content) {
       // Retain trace visibility between old and new plots
       let trace_visibility_by_name = {};
@@ -449,7 +493,11 @@ var PlotPane = (props) => {
 
       // Copy user modified zooms only when the axis type has not changed
       const prevLayout = previousContent.layout || {};
-      const nextLayout = content.layout || (content.layout = {});
+      if (!content.layout) {
+        content.layout = {};
+        seenLayouts.current.add(content.layout);
+      }
+      const nextLayout = content.layout;
       const fullLayout = plotlyRef.current?._fullLayout;
       const extraAxes = (content.data || [])
         .flatMap((trace) => [trace?.xaxis, trace?.yaxis])
@@ -467,6 +515,10 @@ var PlotPane = (props) => {
         if (merged !== nextLayout[axis]) {
           nextLayout[axis] = merged;
         }
+      }
+      // Keep the tool picked in the modebar, or drawing ends with every redraw
+      if (nextLayout.dragmode === undefined && userDragmode.current) {
+        nextLayout.dragmode = userDragmode.current;
       }
       // an append reuses the layout, with the camera Plotly wrote to it
       keepCameras(
@@ -492,16 +544,13 @@ var PlotPane = (props) => {
   ]);
 
   useEffect(() => {
-    if (!props._plotResetKey) return;
-    clearTimeout(layoutUpdateTimeout.current);
-    layoutUpdateTimeout.current = null;
-  }, [props._plotResetKey]);
-
-  useEffect(() => {
     const plotElement = plotlyRef.current;
     if (!plotElement) return;
 
     const handleRelayout = (eventdata) => {
+      if (eventdata && 'dragmode' in eventdata) {
+        userDragmode.current = eventdata.dragmode;
+      }
       for (const key of Object.keys(plotElement.layout).filter(isScene)) {
         userCameras.current[key] = JSON.stringify(
           plotElement.layout[key].camera
@@ -514,31 +563,23 @@ var PlotPane = (props) => {
       const dragged = draggedIndexes(eventdata);
       if (!touchedShapes && !dragged.length) return;
 
-      clearTimeout(layoutUpdateTimeout.current);
-      layoutUpdateTimeout.current = setTimeout(() => {
-        const shapes = plotElement.layout?.shapes || [];
-        const patch = { shapes };
+      // Save right away, new data or another plot can take its place any time.
+      const shapes = plotElement.layout?.shapes || [];
+      const patch = { shapes };
 
-        if (dragged.length) {
-          patch.annotations = pinDragged(
-            plotElement.layout?.annotations,
-            dragged
-          );
-        }
-
-        sendPlotLayoutUpdate(
-          props.envID,
-          props.id,
-          patch,
-          isHistory ? actualSelected : undefined
+      if (dragged.length) {
+        patch.annotations = pinDragged(
+          plotElement.layout?.annotations,
+          dragged
         );
-      }, 300);
+      }
+
+      saveLayout(patch);
     };
 
     plotElement.on('plotly_relayout', handleRelayout);
     return () => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
-      clearTimeout(layoutUpdateTimeout.current);
     };
   }, [props.envID, props.id, actualSelected, content]);
 
@@ -621,7 +662,11 @@ var PlotPane = (props) => {
       });
 
     // required for Plotly.react to register the update
-    const layout = content.layout || (content.layout = {});
+    if (!content.layout) {
+      content.layout = {};
+      seenLayouts.current.add(content.layout);
+    }
+    const layout = content.layout;
     content.layout.datarevision =
       props.version + '_' + actualSelected + '_' + (props._plotResetKey || 0);
 
@@ -664,12 +709,23 @@ var PlotPane = (props) => {
       layout.xaxis = layout.xaxis || {};
       layout.yaxis = layout.yaxis || {};
     }
+    const pendingEdited = unansweredSaves.current.findLast(
+      (s) => s.frame === frame
+    )?.edited;
     const layoutForPlotly = {
       ...layout,
-      shapes: layout.shapes ? layout.shapes.map((s) => ({ ...s })) : undefined,
-      annotations: layout.annotations
-        ? layout.annotations.map((a) => ({ ...a }))
-        : undefined,
+      shapes:
+        pendingEdited?.shapes !== undefined
+          ? JSON.parse(pendingEdited.shapes)
+          : layout.shapes
+            ? layout.shapes.map((s) => ({ ...s }))
+            : undefined,
+      annotations:
+        pendingEdited?.annotations !== undefined
+          ? JSON.parse(pendingEdited.annotations)
+          : layout.annotations
+            ? layout.annotations.map((a) => ({ ...a }))
+            : undefined,
     };
 
     // draw / redraw plot with layout-options
