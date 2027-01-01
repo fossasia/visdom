@@ -118,6 +118,9 @@ Callbacks are called on property value update:
 vis.audio(tensor=None, audiofile=None, win=None, env=None, opts=None)
 ```
 
+Audio files work with the default install. For tensors, run
+`python -m pip install "visdom[audio]"` to install SciPy for WAV encoding.
+
 This function plays audio. It takes as input the filename or `pathlib.Path` of the audio file (`audiofile` accepts string or `os.PathLike`) or an `N` tensor containing the waveform (use an `Nx2` matrix for stereo audio). The `(channels, N)` layout that torchaudio and librosa return (`1xN` or `2xN`) is accepted too.
 
 ```python
@@ -138,7 +141,7 @@ vis.audio(waveform, opts=dict(sample_frequency=44100))
 | `opts.sample_frequency` | `44100` | Sample frequency of a `tensor` (`integer` > 0; a whole-number float such as `16e3` is accepted). An `audiofile` plays at its own rate, so the value is passed through unchecked. |
 
 :::note
-Visdom uses scipy to convert tensor inputs to wave files. Some versions of Chrome are known not to play these wave files (Firefox and Safari work fine).
+Some versions of Chrome are known not to play these WAV files (Firefox and Safari work fine).
 :::
 
 ## vis.video
@@ -240,7 +243,9 @@ viz.save_plotly_figure(fig, "my_plot.png")
 vis.embeddings(features, labels, data_getter=None, data_type=None, win=None, env=None, opts=None)
 ```
 
-This function visualizes a collection of features using the [Barnes-Hut t-SNE algorithm](https://github.com/lvdmaaten/bhtsne).
+This function visualizes features using t-SNE dimensionality reduction. Run
+`python -m pip install "visdom[embeddings]"` to install [openTSNE](https://github.com/pavlin-policar/openTSNE).
+If openTSNE is unavailable, Visdom checks for [bhtsne](https://github.com/lvdmaaten/bhtsne) before offering to install openTSNE.
 
 **Arguments:**
 

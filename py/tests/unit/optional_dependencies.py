@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+"""Optional features must never start pip without an explicit terminal response."""
+
+import io
+import subprocess
+import sys
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+import visdom
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    monkeypatch.delenv("CI", raising=False)
+    for stream in (sys.stdin, sys.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+    answer = Mock(return_value="no")
+    run = Mock()
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(subprocess, "run", run)
+    return answer, run
+
+
+def test_yes_installs_in_current_interpreter_and_continues(
+    terminal, monkeypatch, capture_send
+):
+    import networkx
+
+    answer, run = terminal
+    monkeypatch.setitem(sys.modules, "networkx", None)
+    answer.return_value = " YES "
+    run.side_effect = lambda *a, **kw: monkeypatch.setitem(
+        sys.modules, "networkx", networkx
+    )
+    for _ in range(2):
+        sent = capture_send(lambda v: v.graph([(0, 1)]))
+        assert sent["payload"]["data"][0]["type"] == "network"
+    answer.assert_called_once()
+    assert "networkx" in answer.call_args.args[0]
+    run.assert_called_once()
+    command = run.call_args.args[0]
+    assert command[0] == sys.executable
+    assert command[-5:] == ["-m", "pip", "install", "--no-input", "networkx"]
+    assert run.call_args.kwargs["check"]
+
+
+@pytest.mark.parametrize("reply", ["", "n", "no", "maybe", EOFError()])
+def test_only_an_explicit_yes_installs(terminal, monkeypatch, offline_client, reply):
+    answer, run = terminal
+    answer.side_effect = [reply]
+    monkeypatch.setitem(sys.modules, "networkx", None)
+    with pytest.raises(RuntimeError, match=r"visdom\[graph\]"):
+        offline_client.graph([(0, 1)])
+    answer.assert_called_once()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("noninteractive", ["CI", "stdin", "stdout", "closed"])
+def test_unattended_audio_never_prompts(
+    terminal, monkeypatch, offline_client, noninteractive
+):
+    answer, run = terminal
+    if noninteractive == "CI":
+        monkeypatch.setenv("CI", "true")
+    elif noninteractive == "closed":
+        stream = io.StringIO()
+        stream.close()
+        monkeypatch.setattr(sys, "stdin", stream)
+    else:
+        monkeypatch.setattr(getattr(sys, noninteractive), "isatty", lambda: False)
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    with pytest.raises(RuntimeError, match=r"scipy.*visdom\[audio\]"):
+        offline_client.audio(tensor=np.zeros(5))
+    answer.assert_not_called()
+    run.assert_not_called()
+
+
+def test_broken_dependency_does_not_trigger_install(
+    terminal, monkeypatch, offline_client
+):
+    answer, run = terminal
+    broken = ModuleNotFoundError("missing dependency", name="other")
+    monkeypatch.setattr(
+        "visdom._optional.importlib.import_module", Mock(side_effect=broken)
+    )
+    with pytest.raises(ModuleNotFoundError) as error:
+        offline_client.graph([(0, 1)])
+    assert error.value is broken
+    answer.assert_not_called()
+    run.assert_not_called()
+
+
+def test_failed_install_shows_recovery_command(terminal, monkeypatch, offline_client):
+    answer, run = terminal
+    answer.return_value = "y"
+    run.side_effect = subprocess.CalledProcessError(1, ["pip"])
+    monkeypatch.setitem(sys.modules, "networkx", None)
+    with pytest.raises(RuntimeError, match=r"pip install .*visdom\[graph\]") as error:
+        offline_client.graph([(0, 1)])
+    assert error.value.__cause__ is run.side_effect
+    run.assert_called_once()
+
+
+def test_declining_embeddings_leaves_no_loading_window(
+    terminal, monkeypatch, offline_client
+):
+    answer, run = terminal
+    monkeypatch.setattr(visdom, "_tsne_backend", None)
+    monkeypatch.setitem(sys.modules, "openTSNE", None)
+    monkeypatch.setitem(sys.modules, "visdom.extra_deps.bhtsne.bhtsne", None)
+    send = Mock()
+    monkeypatch.setattr(offline_client, "_send", send)
+    with pytest.raises(RuntimeError, match=r"visdom\[embeddings\]"):
+        offline_client.embeddings(np.zeros((3, 2)), [1, 2, 3])
+    answer.assert_called_once()
+    run.assert_not_called()
+    send.assert_not_called()

@@ -751,8 +751,11 @@ def test_graph_requires_nodes_numbered_from_zero(offline_client):
         offline_client.graph(edges=[(1, 2)])
 
 
-def test_graph_reports_a_missing_networkx_as_a_runtime_error(offline_client):
+def test_graph_reports_a_missing_networkx_as_a_runtime_error(
+    offline_client, monkeypatch
+):
     """The import is deferred, so the failure has to be translated by hand."""
+    monkeypatch.setenv("CI", "true")
     with patch.dict(sys.modules, {"networkx": None}):
         with pytest.raises(RuntimeError, match="networkx must be installed"):
             offline_client.graph(edges=[(0, 1)])

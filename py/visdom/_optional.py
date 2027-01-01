@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+"""Load optional plotting dependencies on demand."""
+
+import importlib
+import os
+import subprocess
+import sys
+import threading
+
+
+_PACKAGES = {
+    "audio": "scipy",
+    "graph": "networkx",
+    "embeddings": "openTSNE",
+}
+
+
+def _confirm_install(feature, package):
+    # Worker threads (including AsyncVisdom) must never read the caller's input.
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or os.environ.get("CI")
+        or not sys.executable
+    ):
+        return False
+    try:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            return False
+        answer = input(
+            f"vis.{feature}() needs {package}. "
+            f"Install it and its dependencies with pip using {sys.executable}? [y/N] "
+        )
+    except (AttributeError, EOFError, OSError, ValueError):
+        # A closed stream or an output wrapper may not support isatty().
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def require(feature):
+    """Import the feature's module, offering one installation on a terminal."""
+    package = _PACKAGES[feature]
+    try:
+        return importlib.import_module(package)
+    except ModuleNotFoundError as exc:
+        # A broken installation or a missing transitive dependency needs repair.
+        if exc.name != package:
+            raise
+
+    command = f'python -m pip install "visdom[{feature}]"'
+    if not _confirm_install(feature, package):
+        alternative = " (or use bhtsne)" if feature == "embeddings" else ""
+        raise RuntimeError(
+            f"{package} must be installed for {feature}{alternative}. Run {command}"
+        )
+
+    try:
+        subprocess.run(
+            [sys.executable, "-P", "-m", "pip", "install", "--no-input", package],
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Could not install {package}. Run {command}") from exc
+
+    importlib.invalidate_caches()
+    try:
+        return importlib.import_module(package)
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Cannot import {package} after installation. Restart Python or run {command}"
+        ) from exc

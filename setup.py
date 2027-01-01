@@ -40,16 +40,18 @@ readme = open("README.md", "rt", encoding="utf8").read()
 
 requirements = [
     "numpy>=1.8",
-    "scipy",
     "requests",
     "tornado",
     "jsonpatch",
     "websocket-client",
-    "networkx",
-    "openTSNE",
 ]
 pillow_req = "pillow-simd" if get_dist("pillow-simd") is not None else "pillow"
 requirements.append(pillow_req)
+plot_extras = {
+    "audio": ["scipy"],
+    "embeddings": ["openTSNE"],
+    "graph": ["networkx"],
+}
 
 setup(
     # Metadata
@@ -81,7 +83,11 @@ setup(
     # Nothing in visdom imports IPython: the %visdom magic is registered
     # against the shell IPython hands it. This extra is for installing a
     # notebook alongside visdom in one command.
-    extras_require={"notebook": ["ipython"]},
+    extras_require={
+        **plot_extras,
+        "full": [dep for deps in plot_extras.values() for dep in deps],
+        "notebook": ["ipython"],
+    },
     entry_points={
         "console_scripts": ["visdom=visdom.server.run_server:download_scripts_and_run"]
     },

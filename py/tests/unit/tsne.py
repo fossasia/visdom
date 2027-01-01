@@ -8,8 +8,8 @@
 
 """Unit tests for the t-SNE helpers and backend selection.
 
-``do_tsne`` picks its backend on first call -- openTSNE, then the bundled
-bhtsne, then an error naming both -- and keeps the choice in
+``do_tsne`` looks for openTSNE and then bhtsne before offering installation.
+It keeps a working backend in
 ``visdom._tsne_backend``. Importing visdom must not run that search, because
 openTSNE drags scikit-learn and SciPy in behind it; the guard for that is
 ``test_importing_visdom_does_not_pull_in_a_backend``, which has to measure a
@@ -201,8 +201,9 @@ def test_falls_back_to_bhtsne(reloaded_visdom):
     assert result[2] == pytest.approx((1.0, 1.0))
 
 
-def test_error_names_both_backends(reloaded_visdom):
+def test_error_names_both_backends(reloaded_visdom, monkeypatch):
     """With neither backend importable, the error points at both of them."""
+    monkeypatch.setenv("CI", "true")
     module = reloaded_visdom(
         {
             "openTSNE": None,
@@ -239,8 +240,9 @@ def test_the_backend_is_resolved_once(reloaded_visdom):
     assert module._tsne_backend is chosen
 
 
-def test_a_missing_backend_is_remembered_as_the_error(reloaded_visdom):
-    """The negative result is cached too, so it stays one lookup."""
+def test_a_later_install_can_be_used_without_restarting(reloaded_visdom, monkeypatch):
+    """A missing backend should not mask a later successful installation."""
+    monkeypatch.setenv("CI", "true")
     module = reloaded_visdom(
         {
             "openTSNE": None,
@@ -250,10 +252,11 @@ def test_a_missing_backend_is_remembered_as_the_error(reloaded_visdom):
         }
     )
 
-    for _ in range(2):
-        with pytest.raises(Exception, match="openTSNE"):
-            module.do_tsne(np.random.rand(10, 5))
-    assert module._tsne_backend is not None
+    X = np.random.rand(10, 5)
+    with pytest.raises(RuntimeError, match="openTSNE"):
+        module.do_tsne(X)
+    sys.modules["openTSNE"] = _fake_opentsne(SQUARE)
+    assert module.do_tsne(X)[0] == pytest.approx((-1.0, -1.0))
 
 
 def test_importing_visdom_does_not_pull_in_a_backend():

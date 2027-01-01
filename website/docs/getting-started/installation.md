@@ -10,15 +10,19 @@ Python and web clients come bundled with the Python server.
 
 ## Requirements
 
-- **Python** 3.6 or later
+- **Python** 3.12 or later
 - **pip** (comes with Python)
 - A modern web browser (Chrome, Firefox, Safari, Edge)
 
 ## Install from pip
 
 ```bash
-pip install visdom
+python -m pip install visdom
 ```
+
+The default install supports common plots, images, audio files and offline logging.
+For additional features, install [optional dependencies](#optional-dependencies)
+in the environment that runs your Python client.
 
 ## Install from source
 
@@ -47,6 +51,26 @@ pip install visdom
 ```
 
 ## Optional Dependencies
+
+| Feature | Install command |
+| --- | --- |
+| Audio from tensors with SciPy | `python -m pip install "visdom[audio]"` |
+| Network graphs with NetworkX | `python -m pip install "visdom[graph]"` |
+| Embeddings with openTSNE | `python -m pip install "visdom[embeddings]"` |
+| All three plotting extras | `python -m pip install "visdom[full]"` |
+| IPython for notebooks | `python -m pip install "visdom[notebook]"` |
+
+When a plotting dependency is missing in an interactive terminal, Visdom asks
+whether to install it. Enter `y` or `yes` to run pip in the current Python
+environment and continue the call. Pressing Enter or giving any other answer
+cancels the install and raises an error with the install command.
+
+In CI, worker threads and noninteractive sessions, Visdom gives the same error
+without prompting. Install the extras you need before starting an unattended run.
+
+**Upgrading?** Run `python -m pip install --upgrade "visdom[full]"` to keep
+the previous default dependencies. Use `visdom[full]` in requirements files
+to include them in fresh environments. The `notebook` extra remains separate.
 
 To save Plotly figures to image files from code (e.g. PNG/SVG) without using the browser download button, install `plotly` and `kaleido`:
 

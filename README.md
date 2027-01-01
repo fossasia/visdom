@@ -179,16 +179,36 @@ Using the view dropdown it is possible to select previously saved views, restori
 
 
 ## Setup
-Python and web clients come bundled with the python server.
+The default install includes the Python client, server and web dashboard.
+It supports common plots, images, audio files and offline logging.
 
 Install from pip
 ```bash
-> pip install visdom
+python -m pip install visdom
 ```
+
+Install extras in the environment that runs your Python client.
+
+| Feature | Install command |
+| --- | --- |
+| [Audio from tensors](#visaudio) with SciPy | `python -m pip install "visdom[audio]"` |
+| [Network graphs](#visgraph) with NetworkX | `python -m pip install "visdom[graph]"` |
+| [Embeddings](#visembeddings) with openTSNE | `python -m pip install "visdom[embeddings]"` |
+| All three plotting extras | `python -m pip install "visdom[full]"` |
+
+In an interactive terminal, Visdom asks before installing a missing plotting
+dependency. Enter `y` or `yes` to run pip in the current Python environment
+and continue the call. Pressing Enter or giving any other answer cancels the install.
+If you decline, or if the call runs in CI, a worker thread or a noninteractive
+session, Visdom raises an error with the install command.
+
+**Upgrading?** Run `python -m pip install --upgrade "visdom[full]"` to keep
+the previous default dependencies. Use `visdom[full]` in requirements files
+to include them in fresh environments. The `notebook` extra remains separate.
 
 Install from source
 ```bash
-> pip install git+https://github.com/fossasia/visdom
+python -m pip install git+https://github.com/fossasia/visdom
 ```
 
 **Optional:** To save Plotly figures to image files from code (e.g. PNG/SVG) without using the browser download button, install `plotly` and `kaleido`: `pip install plotly kaleido`. See [vis.plotlyplot](#visplotlyplot) and [vis.save_plotly_figure](#visplotlyplot).
@@ -1135,8 +1155,9 @@ The following `opts` are supported:
 
 - `opts.sample_frequency`: sample frequency of a `tensor` (`integer` > 0, a whole-number float such as `16e3` is accepted; default = 44100). An `audiofile` plays at its own rate, so the value is passed through unchecked.
 
-Known issue: Visdom uses scipy to convert tensor inputs to wave files. Some
-versions of Chrome are known not to play these wave files (Firefox and Safari work fine).
+Audio files work with the default install. For tensors, run
+`python -m pip install "visdom[audio]"` to install SciPy for WAV encoding. Some
+versions of Chrome are known not to play these WAV files (Firefox and Safari work fine).
 
 #### vis.video
 This function plays a video. It takes as input the filename or `pathlib.Path` of the video
@@ -1202,7 +1223,9 @@ viz.save_plotly_figure(fig, "my_plot.png")
 
 #### vis.embeddings
 
-This function visualizes a collection of features using t-SNE dimensionality reduction (powered by [openTSNE](https://github.com/pavlin-policar/openTSNE) or [bhtsne](https://github.com/lvdmaaten/bhtsne) as a fallback). `openTSNE` is installed automatically as a dependency of visdom, so this feature works out of the box.
+This function visualizes features using t-SNE dimensionality reduction. Run
+`python -m pip install "visdom[embeddings]"` to install [openTSNE](https://github.com/pavlin-policar/openTSNE).
+If openTSNE is unavailable, Visdom checks for [bhtsne](https://github.com/lvdmaaten/bhtsne) before offering to install openTSNE.
 
 The function accepts the following arguments:
 - `features`: a list of tensors
@@ -1673,6 +1696,8 @@ This is the image of the output:
 
 #### vis.graph
 
+Run `python -m pip install "visdom[graph]"` to install NetworkX.
+
 This function draws a graph, in which the nodes and edges are taken from a 2-D matrix of size [,2] where each row contains a source and destination node value. The numeric value used to define nodes should be strictly between (0 to n-1), where n is the number of nodes.
 
 There are two optional arguments :
@@ -1967,7 +1992,7 @@ reaper threads and forgets the clients.
 
 IPython is not a visdom dependency: the magic is registered against the shell
 IPython hands `%load_ext`, and nothing in `visdom` imports IPython. For
-convenience `pip install visdom[notebook]` installs it alongside visdom.
+convenience `python -m pip install "visdom[notebook]"` installs it alongside visdom.
 
 ### Experiments
 
