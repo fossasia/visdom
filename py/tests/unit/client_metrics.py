@@ -255,6 +255,42 @@ def test_binary_clf_curve_omits_masked_entries():
     np.testing.assert_array_equal(recall, [0.0, 1.0, 1.0])
 
 
+@pytest.mark.parametrize(
+    "y_score",
+    [
+        (0.1, 0.9, 0.8, 0.3),
+        np.array([0.1, 0.9, 0.8, 0.3], dtype=object),
+        [Decimal("0.1"), Decimal("0.9"), Decimal("0.8"), Decimal("0.3")],
+        np.ma.masked_array(
+            [0.1, 0.9, 0.8, 0.3, "n/a"], mask=[0, 0, 0, 0, 1], dtype=object
+        ),
+    ],
+    ids=["tuple", "object-array", "decimals", "masked-object-array"],
+)
+@pytest.mark.parametrize("curve", ["roc_curve", "pr_curve"])
+def test_curves_accept_scores_held_as_objects(capture_send, curve, y_score):
+    y_true = [0, 1, 1, 0, 1][: len(y_score)]
+    sent = capture_send(lambda v: getattr(v, curve)(y_true, y_score))
+    expected = capture_send(
+        lambda v: getattr(v, curve)([0, 1, 1, 0], [0.1, 0.9, 0.8, 0.3])
+    )
+    assert sent["payload"]["data"] == expected["payload"]["data"]
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), float("inf")])
+def test_binary_clf_curve_rejects_missing_object_scores(missing):
+    y_score = np.array([0.1, missing], dtype=object)
+    with pytest.raises(ValueError, match="y_score should only contain finite values"):
+        _binary_clf_curve(np.array([0, 1]), y_score)
+
+
+@pytest.mark.parametrize("value", [0.9 + 1j, np.complex128(0.9 + 1j)])
+def test_binary_clf_curve_rejects_complex_object_scores(value):
+    y_score = np.array([0.1, value], dtype=object)
+    with pytest.raises(ValueError, match="y_score should only contain real values"):
+        _binary_clf_curve(np.array([0, 1]), y_score)
+
+
 def test_binary_clf_curve_rejects_all_masked_inputs():
     """When every sample is masked, the curve raises the empty-input ValueError."""
     y_true = np.ma.masked_array([0, 1], mask=[True, True])
