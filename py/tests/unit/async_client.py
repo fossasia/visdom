@@ -218,6 +218,97 @@ def test_extract_cookie_ignores_attributes_after_semicolon():
     assert _extract_cookie(response, "user_password") is None
 
 
+def test_extract_cookie_uses_last_matching_header():
+    cleared_then_set = _FakeResponse(
+        set_cookie=[
+            "user_password=; Max-Age=0",
+            "user_password=GOOD; Path=/",
+        ]
+    )
+    assert _extract_cookie(cleared_then_set, "user_password") == "user_password=GOOD"
+
+    set_then_cleared = _FakeResponse(
+        set_cookie=[
+            "user_password=GOOD; Path=/",
+            "user_password=; Max-Age=0",
+        ]
+    )
+    assert _extract_cookie(set_then_cleared, "user_password") is None
+
+    set_then_expired_placeholder = _FakeResponse(
+        set_cookie=[
+            "user_password=GOOD; Path=/",
+            "user_password=deleted; Max-Age=0",
+        ]
+    )
+    assert _extract_cookie(set_then_expired_placeholder, "user_password") is None
+
+
+def test_extract_cookie_honors_max_age_and_expires():
+    # Max-Age <= 0 expires even with a future Expires attribute.
+    assert (
+        _extract_cookie(
+            _FakeResponse(
+                set_cookie=[
+                    "user_password=deleted; Max-Age=0; "
+                    "Expires=Wed, 21 Oct 2099 07:28:00 GMT"
+                ]
+            ),
+            "user_password",
+        )
+        is None
+    )
+    assert (
+        _extract_cookie(
+            _FakeResponse(set_cookie=["user_password=deleted; max-age=-5"]),
+            "user_password",
+        )
+        is None
+    )
+    # Positive Max-Age overrides a past Expires attribute.
+    assert (
+        _extract_cookie(
+            _FakeResponse(
+                set_cookie=[
+                    "user_password=GOOD; Max-Age=60; "
+                    "Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                ]
+            ),
+            "user_password",
+        )
+        == "user_password=GOOD"
+    )
+    # Invalid Max-Age is ignored per RFC 6265 §5.2.2.
+    assert (
+        _extract_cookie(
+            _FakeResponse(set_cookie=["user_password=GOOD; Max-Age=abc"]),
+            "user_password",
+        )
+        == "user_password=GOOD"
+    )
+    # Past Expires rejects; future or unparseable Expires keeps the cookie.
+    assert (
+        _extract_cookie(
+            _FakeResponse(
+                set_cookie=[
+                    "user_password=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                ]
+            ),
+            "user_password",
+        )
+        is None
+    )
+    assert (
+        _extract_cookie(
+            _FakeResponse(
+                set_cookie=["user_password=GOOD; Expires=Wed, 21 Oct 2099 07:28:00 GMT"]
+            ),
+            "user_password",
+        )
+        == "user_password=GOOD"
+    )
+
+
 def test_ssl_failures_translate_to_the_requests_ssl_error():
     """``_send`` matches on ``requests.exceptions.SSLError`` to print the
     mkcert hint, so a tornado TLS failure has to arrive as that type."""
@@ -739,7 +830,22 @@ class TestTransportLogin(tornado.testing.AsyncTestCase):
             _FakeResponse(code=200),
             _FakeResponse(code=200, set_cookie=["other=1; user_password=evil; Path=/"]),
             _FakeResponse(code=200, set_cookie=["user_password=; Max-Age=0"]),
+            _FakeResponse(code=200, set_cookie=["user_password=deleted; Max-Age=0"]),
+            _FakeResponse(
+                code=200,
+                set_cookie=[
+                    "user_password=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                ],
+            ),
+            _FakeResponse(
+                code=200,
+                set_cookie=[
+                    "user_password=GOOD; Path=/",
+                    "user_password=; Max-Age=0",
+                ],
+            ),
             _FakeResponse(code=200, set_cookie=['user_password=""; Path=/']),
+            _FakeResponse(code=200, set_cookie=['user_password="   "; Path=/']),
         )
         for response in cases:
             transport = _AsyncTransport(
@@ -753,6 +859,25 @@ class TestTransportLogin(tornado.testing.AsyncTestCase):
             with pytest.raises(RuntimeError, match="Authentication failed"):
                 await transport._ensure_login()
             assert transport.cookie is None
+
+    @gen_test
+    async def test_login_accepts_last_valid_cookie_after_clearing_header(self):
+        transport = _AsyncTransport(
+            "http://localhost", 8097, username="u", password="p"
+        )
+
+        async def _fetch(request):
+            return _FakeResponse(
+                code=200,
+                set_cookie=[
+                    "user_password=; Max-Age=0",
+                    "user_password=GOOD; Path=/",
+                ],
+            )
+
+        transport._fetch = _fetch
+        await transport._ensure_login()
+        assert transport.cookie == "user_password=GOOD"
 
     @staticmethod
     def _logging_in(server):
