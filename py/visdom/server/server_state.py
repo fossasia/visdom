@@ -19,6 +19,7 @@ TODOs, and a natural future home for the data_model classes.
 import logging
 import threading
 import time
+from weakref import WeakValueDictionary
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -28,6 +29,7 @@ from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
 from visdom.utils.server_utils import (
     LazyEnvData,
+    rewind_provisional,
     run_on_storage_executor,
     snapshot_env,
 )
@@ -130,6 +132,14 @@ class StateAccessorsMixin:
     def env_delete_watches(self):
         return self.server_state.env_delete_watches
 
+    @property
+    def provisional_metadata(self):
+        return self.server_state.provisional_metadata
+
+    @property
+    def history_locks(self):
+        return self.server_state.history_locks
+
     def mark_dirty(self, eid):
         """Mark an environment for persistence through the shared state."""
         return self.server_state.mark_dirty(eid)
@@ -227,6 +237,10 @@ class ServerState:
         # these are told as the delete starts and keep saying so until their
         # holder is done.
         self.env_delete_watches = {}
+        # Pending metadata writes by env id, each with the rewind that other
+        # saves of that env apply to their copies.
+        self.provisional_metadata = {}
+        self.history_locks = WeakValueDictionary()
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
         # A single worker keeps the writes serialized, so two saves of the same
@@ -323,6 +337,7 @@ class ServerState:
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
+            rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             pending[eid] = marked
             snapshots[eid] = snapshot
 

@@ -30,6 +30,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     env_is_valid,
     purge_env,
+    restrict_to_owner,
     session_token,
 )
 from visdom.data_model.json_store import JSONStore
@@ -56,6 +57,7 @@ from visdom.server.handlers.experiments_handler import (
 from visdom.server.handlers.tracking_restore_handler import RestoreRunHandler
 from visdom.server.handlers.web_handlers import (
     ActivityHandler,
+    AlertsHandler,
     EvictHandler,
     CloseHandler,
     CompareHandler,
@@ -195,7 +197,7 @@ class Application(tornado.web.Application):
         self.max_plot_history = DEFAULT_MAX_PLOT_HISTORY
         self.max_text_lines = DEFAULT_MAX_TEXT_LINES
         self.env_path = env_path
-        self.storage = JSONStore(env_path)
+        self.storage = JSONStore(env_path, readonly=readonly)
         self.workspace_manager = (
             WorkspaceManager() if os.environ.get("VISDOM_GATEWAY_URL") else None
         )
@@ -224,7 +226,9 @@ class Application(tornado.web.Application):
 
         if user_credential:
             self.login_enabled = True
-            with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "r") as fn:
+            cookie_path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+            restrict_to_owner(cookie_path)
+            with open(cookie_path, "r") as fn:
                 settings["cookie_secret"] = fn.read()
             self.session_token = session_token(
                 settings["cookie_secret"], user_credential
@@ -328,6 +332,7 @@ class Application(tornado.web.Application):
                 server_state_args,
             ),
             (r"%s/tags" % experiments_url, TagsHandler, server_state_args),
+            (r"%s/alerts" % experiments_url, AlertsHandler, server_state_args),
             (
                 r"%s/user/(.*)" % self.base_url,
                 UserSettingsHandler,

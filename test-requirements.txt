@@ -11,5 +11,7 @@ xgboost
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 lightning
+transformers
+accelerate
 beautifulsoup4
 lxml
