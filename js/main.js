@@ -733,6 +733,7 @@ const App = () => {
       envIDs: [env],
       layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
+    localStorage.setItem('envIDs', JSON.stringify([env]));
   };
 
   const focusPane = (paneID, callback) => {

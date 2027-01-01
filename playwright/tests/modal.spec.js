@@ -724,5 +724,12 @@ test.describe('Saved view when the environment changes', () => {
     ).toHaveCount(0);
     await expect(page.locator(currentView)).toHaveText('current');
     await expectRepackKeepsPanes(page, alpha);
+    await page.reload();
+    await expect(
+      page.locator(`.rc-tree-select [title="${forked}"]`)
+    ).toBeVisible();
+    await expect(
+      page.locator(`.rc-tree-select [title="${alpha}"]`)
+    ).toHaveCount(0);
   });
 });
