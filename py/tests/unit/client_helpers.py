@@ -931,6 +931,8 @@ def test_assert_opts_accepts_scalar_and_sequence_marker_sizes(markersize):
         ({"fps": ""}, "fps should be a number"),
         ({"fps": []}, "fps should be a number"),
         ({"fps": False}, "fps should be a number"),
+        ({"fps": 0j}, "fps should be a number"),
+        ({"fps": 1 + 2j}, "fps should be a number"),
         ({"fps": 0}, "fps must be greater than 0"),
         ({"fps": 0.0}, "fps must be greater than 0"),
         ({"fps": -1}, "fps must be greater than 0"),
