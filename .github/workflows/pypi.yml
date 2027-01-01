@@ -1,14 +1,6 @@
-name: Python distributions
+name: Deploy to PyPI
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/pypi.yml'
-      - 'py/visdom/**'
-      - 'setup.py'
-      - 'pyproject.toml'
-      - 'MANIFEST.in'
-      - 'README.md'
   push:
     branches:
       - main
@@ -26,113 +18,102 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build and test Python distributions
+  prepare:
+    if: >-
+      github.repository == 'fossasia/visdom' &&
+      (github.event_name == 'push' || github.event_name == 'release' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'))
     runs-on: ubuntu-latest
     outputs:
-      publish: ${{ steps.gate.outputs.publish }}
       tag: ${{ steps.gate.outputs.tag }}
+      commit: ${{ steps.gate.outputs.commit }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.sha }}
-      - name: Check release tag
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check release workflows and tag
         id: gate
-        if: github.event_name != 'pull_request' && github.repository == 'fossasia/visdom'
         env:
           SELECTED_TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
-          git fetch --tags origin refs/heads/dev
-          # Manual releases run the workflow from dev against a selected tag.
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]] &&
-             ! git diff --quiet FETCH_HEAD HEAD -- .github/workflows/pypi.yml; then
-            echo "The release workflow must match the one merged into dev." >&2
-            exit 1
+          git fetch --depth=1 --tags origin refs/heads/dev
+          git diff --exit-code FETCH_HEAD HEAD -- .github/workflows/{pypi,python-distributions}.yml
+
+          commit=$GITHUB_SHA
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            commit=$(git rev-parse --verify "refs/tags/$SELECTED_TAG^{commit}")
           fi
-          tag="v$(cat py/visdom/VERSION)"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            if git show-ref --verify --quiet "refs/tags/$tag"; then
+          tag="v$(git show "$commit:py/visdom/VERSION")"
+          git check-ref-format "refs/tags/$tag"
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            test "$SELECTED_TAG" = "$tag"
+            test "$(git rev-parse --verify "refs/tags/$tag^{commit}")" = "$commit"
+          elif git show-ref --verify --quiet "refs/tags/$tag"; then
+            # Only retry a release created for this exact commit.
+            tagged_commit=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+            if [[ "$GITHUB_RUN_ATTEMPT" == 1 || "$tagged_commit" != "$commit" ]]; then
               echo "$tag already exists. Skipping publication."
               exit 0
             fi
-          elif [[ "$SELECTED_TAG" != "$tag" ]] || ! git show-ref --verify --quiet "refs/tags/$tag"; then
-            echo "Expected an existing tag matching $tag, got $SELECTED_TAG" >&2
-            exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "publish=true" >> "$GITHUB_OUTPUT"
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - name: Build source distribution and wheel
-        run: |
-          python -m pip install --upgrade pip build
-          # The default build creates the wheel from the newly built source archive.
-          python -m build
-      - name: Test the installed wheel outside the checkout
-        run: |
-          version=$(cat py/visdom/VERSION)
-          test -s "dist/visdom-$version.tar.gz"
-          dist="$PWD/dist"
-          cd "$(mktemp -d "$RUNNER_TEMP/visdom.XXXXXXXX")"
-          python -m venv venv
-          source venv/bin/activate
-          python -m pip download --no-index --find-links "$dist" --no-deps --only-binary=visdom "visdom==$version"
-          python -m pip install ./visdom-*.whl
-          python -m pip check
-          test -x venv/bin/visdom
-          python -I - "$version" <<'PY'
-          import sys
-          from importlib.metadata import distribution
-          from pathlib import Path
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
-          import visdom
-
-          package = distribution("visdom")
-          assert package.version == visdom.__version__ == sys.argv[1]
-          # Running the command itself downloads third-party assets before parsing --help.
-          cli = package.entry_points.select(group="console_scripts", name="visdom")
-          assert callable(cli["visdom"].load())
-          for asset in ("index.html", "js/main.js", "css/style.css"):
-              path = Path(visdom.__file__).parent / "static" / asset
-              assert path.stat().st_size > 0, path
-          PY
-      - name: Save tested distributions
-        if: steps.gate.outputs.publish == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: distributions
-          path: dist/
-          if-no-files-found: error
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.commit != ''
+    uses: ./.github/workflows/python-distributions.yml
+    with:
+      commit: ${{ needs.prepare.outputs.commit }}
 
   deploy:
     name: Deploy to PyPI
-    needs: build
-    if: >-
-      github.repository == 'fossasia/visdom' &&
-      needs.build.outputs.publish == 'true' &&
-      (github.event_name == 'release' || github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'))
+    needs: [prepare, build]
+    if: needs.build.outputs.artifact-id != ''
     runs-on: ubuntu-latest
+    # Restrict this environment to release refs and store pypi_password here.
+    environment: pypi
+    concurrency: pypi-${{ needs.prepare.outputs.tag }}
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/workflows
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: distributions
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: dist/
-      - name: Create Release
+      - name: Recheck dev and the release tag after the build
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          git fetch --depth=1 --tags origin refs/heads/dev
+          git diff --exit-code FETCH_HEAD HEAD -- .github/workflows/{pypi,python-distributions}.yml
+          if [[ "$GITHUB_EVENT_NAME" != push ]] || git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" = "$COMMIT"
+          fi
+      - name: Create release with the tested distributions
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v3
         with:
-          target_commitish: ${{ github.sha }}
-          tag_name: ${{ needs.build.outputs.tag }}
-          name: "Visdom ${{ needs.build.outputs.tag }}"
+          target_commitish: ${{ needs.prepare.outputs.commit }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "Visdom ${{ needs.prepare.outputs.tag }}"
           generate_release_notes: true
+          files: |
+            dist/visdom-*.tar.gz
+            dist/visdom-*.whl
+          fail_on_unmatched_files: true
+          overwrite_files: false
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           user: __token__
           password: ${{ secrets.pypi_password }}
+          # A failed upload may have already published one of the two files.
+          skip-existing: ${{ github.run_attempt > 1 }}

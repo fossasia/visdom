@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+# https://www.apache.org/licenses/LICENSE-2.0
+
+name: Python distributions
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/python-distributions.yml'
+      - '.github/workflows/pypi.yml'
+      - 'py/visdom/**'
+      - 'setup.py'
+      - 'pyproject.toml'
+      - 'MANIFEST.in'
+      - 'README.md'
+  workflow_call:
+    inputs:
+      commit:
+        description: Commit verified by the release workflow
+        required: true
+        type: string
+    outputs:
+      artifact-id:
+        value: ${{ jobs.build.outputs.artifact-id }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test Python distributions
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Build source distribution and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          # The default build creates the wheel from the newly built source archive.
+          python -m build
+      - name: Test the installed wheel outside the checkout
+        run: |
+          version=$(cat py/visdom/VERSION)
+          test -s "dist/visdom-$version.tar.gz"
+          dist="$PWD/dist"
+          cd "$(mktemp -d "$RUNNER_TEMP/visdom.XXXXXXXX")"
+          python -m venv venv
+          source venv/bin/activate
+          python -m pip download --no-index --find-links "$dist" --no-deps --only-binary=visdom "visdom==$version"
+          python -m pip install ./visdom-*.whl
+          python -m pip check
+          test -x venv/bin/visdom
+          python -I - "$version" <<'PY'
+          import sys
+          from importlib.metadata import distribution
+          from pathlib import Path
+
+          import visdom
+
+          package = distribution("visdom")
+          assert package.version == visdom.__version__ == sys.argv[1]
+          # Running the command itself downloads third-party assets before parsing --help.
+          (cli,) = package.entry_points.select(group="console_scripts", name="visdom")
+          assert callable(cli.load())
+          for asset in ("index.html", "js/main.js", "css/style.css"):
+              path = Path(visdom.__file__).parent / "static" / asset
+              assert path.stat().st_size > 0, path
+          PY
+      - name: Save tested distributions
+        if: github.event_name != 'pull_request' && inputs.commit != ''
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: distributions-${{ github.run_attempt }}
+          path: |
+            dist/visdom-*.tar.gz
+            dist/visdom-*.whl
+          if-no-files-found: error
