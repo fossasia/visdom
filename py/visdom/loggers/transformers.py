@@ -209,7 +209,7 @@ class VisdomCallback(TrainerCallback):
                 continue
             try:
                 metrics[key] = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RuntimeError):
                 continue
         if not metrics:
             return

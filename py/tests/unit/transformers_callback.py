@@ -247,6 +247,37 @@ def test_eval_metric_shares_the_train_window(args):
     assert appended.kwargs["update"] == "append"
 
 
+@pytest.mark.parametrize("value", [torch.tensor([0.5, 0.4]), torch.tensor([])])
+def test_non_scalar_tensor_metric_is_skipped(args, value):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"loss": value})
+
+    viz.line.assert_not_called()
+
+
+def test_single_element_tensor_metric_is_plotted(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"loss": torch.tensor([0.5])})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
+def test_non_scalar_tensor_does_not_skip_valid_metric(args):
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"vector": torch.tensor([0.5, 0.4]), "loss": 0.5})
+
+    viz.line.assert_called_once()
+    assert viz.line.call_args.kwargs["opts"]["title"] == "loss"
+    assert viz.line.call_args.kwargs["Y"] == [0.5]
+
+
 def test_end_of_training_summary_is_recorded_but_not_plotted(args):
     viz = _mock_viz()
     callback = VisdomCallback(viz, env="run", params={})
