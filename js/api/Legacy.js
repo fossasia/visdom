@@ -33,6 +33,8 @@ function dispatchMessages(messages, handler) {
 
 // Give up on a command without an answer, as the next ones wait for it.
 const SEND_TIMEOUT = 60 * 1000;
+// The same for a query: the server answers one at once, and the next waits.
+const QUERY_TIMEOUT = SEND_TIMEOUT;
 
 function postData(url = ``, data = {}, signal = undefined) {
   return fetch(url, {
@@ -58,6 +60,8 @@ class Poller {
   constructor(correctPathname, _handleMessage, onConnect, onDisconnect) {
     this.closed = false;
     this.lastSend = Promise.resolve();
+    this.querying = false;
+    this.queryAgain = false;
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
     var url = window.location;
@@ -112,11 +116,28 @@ class Poller {
   };
 
   poll = () => {
-    // Post message to query possible socket messages
-    postData(this.target, { message_type: 'query', sid: this.sid })
+    // Post message to query possible socket messages, one query at a time:
+    // each takes every message queued so far, so a later query answered first
+    // would hand the page newer messages ahead of older ones.
+    if (this.closed) return;
+    if (this.querying) {
+      // Asked again meanwhile, by the timer or after a send: query once more
+      // when this one is answered, for what was queued after it was taken.
+      this.queryAgain = true;
+      return;
+    }
+    this.querying = true;
+    postData(
+      this.target,
+      { message_type: 'query', sid: this.sid },
+      typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(QUERY_TIMEOUT)
+        : undefined
+    )
       .then((res) => res.json())
       .then(
         (result) => {
+          if (this.closed) return;
           if (!result.success) {
             this.close();
           } else {
@@ -124,9 +145,16 @@ class Poller {
           }
         },
         () => {
-          this.close();
+          if (!this.closed) this.close();
         }
-      );
+      )
+      .finally(() => {
+        this.querying = false;
+        if (this.queryAgain) {
+          this.queryAgain = false;
+          this.poll();
+        }
+      });
   };
 }
 

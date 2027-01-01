@@ -336,4 +336,134 @@ test.describe('Deleting an env made with Save As', () => {
 
     await expectDeletionClears(page, panes);
   });
+
+  test('polls one query at a time, so an older list cannot clear it', async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      !testInfo.project.name.includes('polling'),
+      'only the polling transport sends queries'
+    );
+    // POLLING_INTERVAL in js/settings.js
+    const pollInterval = 500;
+    // the list the server has before the save, so it omits the fork
+    const staleList = JSON.parse(
+      run(src, 'print(json.dumps(viz.get_env_list()))')
+    );
+    expect(staleList).not.toContain(dst);
+
+    const signal = () => {
+      let resolve;
+      const promise = new Promise((r) => (resolve = r));
+      return { promise, resolve };
+    };
+    const held = signal();
+    const release = signal();
+    const extraQuery = signal();
+    const saveAnswered = signal();
+    let confirmed = false;
+    let armed = false;
+    let holding = false;
+    let released = false;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const listsFork = (message) => {
+      try {
+        const msg = JSON.parse(message);
+        return msg.command === 'env_update' && msg.data.includes(dst);
+      } catch (e) {
+        return false;
+      }
+    };
+
+    // Queries go through side by side, as the page sends them. The first one
+    // after the save is sent is answered with what the server had queued
+    // before the save, plus the older list, and then held, so any query the
+    // page sends meanwhile would be answered first.
+    await page.route('**/socket_wrap', async (route) => {
+      const req = route.request();
+      const body = req.method() === 'POST' ? req.postDataJSON() : null;
+      if (body && body.message_type === 'send') {
+        let cmd;
+        try {
+          cmd = JSON.parse(body.message).cmd;
+        } catch (e) {
+          cmd = null;
+        }
+        if (cmd !== 'save') {
+          return route.fallback();
+        }
+        armed = true;
+        await held.promise;
+        const response = await route.fetch();
+        await route.fulfill({ response });
+        saveAnswered.resolve();
+        return;
+      }
+      if (!body || body.message_type !== 'query') {
+        return route.fallback();
+      }
+      const hold = armed && !holding;
+      holding = holding || hold;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (!hold && holding && !released) {
+        extraQuery.resolve();
+      }
+      const response = await route.fetch();
+      const json = await response.json();
+      json.messages = json.messages || [];
+      if (hold) {
+        json.messages.push(
+          JSON.stringify({ command: 'env_update', data: staleList }),
+          JSON.stringify({
+            command: 'notification',
+            data: { message: 'held batch delivered', type: 'info' },
+          })
+        );
+        held.resolve();
+        await release.promise;
+      } else if (released && json.messages.some(listsFork)) {
+        confirmed = true;
+      }
+      // counted out before the page sees the answer and can send another
+      inFlight -= 1;
+      await route.fulfill({ response, json });
+    });
+
+    const panes = await openAndSaveAs(page);
+    await panes.first().click();
+    const focused = page.locator('.layout .window.focus');
+    await expect(focused).toHaveCount(1);
+
+    // The page polls again once the save is answered, and on its timer. A
+    // query it sends is seen at once; one it holds back cannot be seen at all,
+    // so give the timer three ticks, a bounded wait, to send one.
+    await saveAnswered.promise;
+    await Promise.race([
+      extraQuery.promise,
+      page.waitForTimeout(3 * pollInterval),
+    ]);
+    expect(maxInFlight).toBe(1);
+
+    released = true;
+    release.resolve();
+    await expect(page.getByText('held batch delivered')).toBeVisible();
+    // the poll held back meanwhile goes out and brings the save's own list
+    await expect
+      .poll(() => confirmed, {
+        message: 'the poll held back meanwhile was sent after the release',
+      })
+      .toBe(true);
+    expect(maxInFlight).toBe(1);
+
+    await expect(
+      page.locator('.navbar-form .rc-tree-select-selection-item')
+    ).toContainText(dst);
+    await expect(panes).toHaveCount(1);
+    await expect(focused).toHaveCount(1);
+    expect(await page.evaluate(() => window.fewestPanes)).toBe(1);
+
+    await expectDeletionClears(page, panes);
+  });
 });
