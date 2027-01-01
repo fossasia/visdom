@@ -56,6 +56,73 @@ function mkEl(tag, cls) {
   return e;
 }
 
+const BLOCKED_TAGS = new Set([
+  'script',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'base',
+  'link',
+  'meta',
+  'style',
+  'foreignobject',
+  'animate',
+  'set',
+  'handler',
+]);
+const URL_ATTRS = new Set([
+  'href',
+  'xlink:href',
+  'src',
+  'action',
+  'formaction',
+  'data',
+  'poster',
+]);
+const SAFE_DATA_IMAGE_RE = /^data:image\\/(png|jpe?g|gif|webp|bmp|svg\\+xml);/i;
+
+function isUnsafeUrl(value) {
+  const normalized = String(value).replace(/[\\u0000-\\u0020\\u007f]+/g, '');
+  const lower = normalized.toLowerCase();
+  if (lower.startsWith('javascript:') || lower.startsWith('vbscript:')) {
+    return true;
+  }
+  if (lower.startsWith('data:') && !SAFE_DATA_IMAGE_RE.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeHtmlFragment(raw) {
+  const doc = new DOMParser().parseFromString(String(raw), 'text/html');
+  const elements = Array.from(doc.body.querySelectorAll('*'));
+  elements.forEach((el) => {
+    const tag = el.tagName.toLowerCase();
+    if (BLOCKED_TAGS.has(tag)) {
+      el.remove();
+      return;
+    }
+    Array.from(el.attributes).forEach((attr) => {
+      const name = attr.name.toLowerCase();
+      if (
+        name.startsWith('on') ||
+        name === 'srcdoc' ||
+        (URL_ATTRS.has(name) && isUnsafeUrl(attr.value))
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    });
+  });
+  const frag = document.createDocumentFragment();
+  while (doc.body.firstChild) {
+    frag.appendChild(document.adoptNode(doc.body.firstChild));
+  }
+  return frag;
+}
+
 function renderContent(id, pane, pc) {
   const c = pane.content;
   const t = pane.type;
@@ -125,7 +192,7 @@ function renderContent(id, pane, pc) {
   if (t === 'text') {
     const d = mkEl('div', 'pad');
     d.style.fontSize = '13px';
-    d.innerHTML = c ? String(c) : '';
+    d.appendChild(sanitizeHtmlFragment(c ? String(c) : ''));
     pc.appendChild(d);
     return;
   }
@@ -135,9 +202,10 @@ function renderContent(id, pane, pc) {
     const raw = c ? (c.content || (typeof c === 'string' ? c : '')) : '';
     const d = mkEl('div', 'pad');
     d.style.textAlign = 'center';
-    d.innerHTML = raw;
-    const s = d.querySelector('svg');
+    const frag = sanitizeHtmlFragment(raw);
+    const s = frag.querySelector('svg');
     if (s) { s.style.maxWidth = '100%'; s.style.height = 'auto'; }
+    d.appendChild(frag);
     pc.appendChild(d);
     return;
   }
