@@ -472,6 +472,7 @@ def test_fork_env_after_failed_socket_save_announces_environment(env):
     handler.env_path = env.env_path
     handler.server_state = env.server_state
     handler.subs = env.subs
+    handler.held_envs = None
     asyncio.run(ForkEnvHandler.wrap_func(handler, {"prev_eid": "expt", "eid": "copy"}))
 
     assert env.storage.env_exists("copy")
@@ -742,6 +743,65 @@ def test_save_layouts_without_data_is_a_noop(env):
     send(sub, cmd="save_layouts")
 
     assert env.layouts == before
+
+
+@pytest.mark.parametrize("bad_data", [None, {}, [], 123, True])
+def test_save_layouts_drops_non_string_data(env, bad_data):
+    """Non-string payloads must not poison in-memory layouts or raise."""
+    sub = open_sub(env)
+    sub.messages.clear()
+    env.layouts = '[["keep me", {}]]'
+    env.storage.save_layouts(env.layouts)
+
+    send(sub, cmd="save_layouts", data=bad_data)
+
+    assert env.layouts == '[["keep me", {}]]'
+    assert env.storage.load_layouts() == '[["keep me", {}]]'
+    assert "layout_update" not in commands(sub)
+    note = last(sub, "notification")["data"]
+    assert note["type"] == "error"
+    assert "string" in note["message"]
+
+
+def test_save_layouts_leaves_memory_unchanged_on_storage_failure(env):
+    """A failed disk write notifies the sender and leaves memory unchanged."""
+    sub = open_sub(env)
+    sub.messages.clear()
+    env.layouts = '[["before", {}]]'
+
+    with mock.patch.object(
+        env.storage, "save_layouts", side_effect=OSError("disk full")
+    ):
+        send(sub, cmd="save_layouts", data='[["after", {}]]')
+
+    assert env.layouts == '[["before", {}]]'
+    assert "layout_update" not in commands(sub)
+    note = last(sub, "notification")["data"]
+    assert note["type"] == "error"
+    assert "could not be saved" in note["message"]
+
+
+def test_save_layouts_failure_keeps_newer_write(env):
+    """A failing save notifies the sender without clobbering a newer write."""
+    first_sub = open_sub(env)
+    second_sub = open_sub(env)
+    first_sub.messages.clear()
+    second_sub.messages.clear()
+    env.layouts = '[["initial", {}]]'
+
+    def fake_save_layouts(layouts):
+        if layouts == '[["older", {}]]':
+            env.layouts = '[["newer", {}]]'
+            raise OSError("disk full")
+
+    with mock.patch.object(env.storage, "save_layouts", side_effect=fake_save_layouts):
+        send(first_sub, cmd="save_layouts", data='[["older", {}]]')
+
+    assert env.layouts == '[["newer", {}]]'
+    assert "layout_update" not in commands(second_sub)
+    note = last(first_sub, "notification")["data"]
+    assert note["type"] == "error"
+    assert "could not be saved" in note["message"]
 
 
 # -- layout_item_update ------------------------------------------------------
