@@ -88,18 +88,63 @@ function sanitizeHtml(html) {
     img: true, image: true, audio: true, video: true, source: true,
     track: true
   };
+  // A browser ignores leading control and space characters in a URL before
+  // it reads the scheme, and that covers DEL and the Unicode spaces as well
+  // as the ASCII ones, so all of them are dropped here.
+  const isBlank = function (code) {
+    return (
+      code <= 0x20 ||
+      (code >= 0x7f && code <= 0xa0) ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200b) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0x202f ||
+      code === 0x205f ||
+      code === 0x3000 ||
+      code === 0xfeff
+    );
+  };
+  // A data: URL is kept only on the tag that shows it and only for the media
+  // type that tag expects, so a data:text/html payload never survives.
+  const dataTypes = {
+    img: ['image/'],
+    image: ['image/'],
+    audio: ['audio/'],
+    video: ['video/', 'image/'],
+    source: ['audio/', 'video/', 'image/'],
+    track: ['text/vtt']
+  };
+  // An SVG document is not an image here: it is markup that can carry script,
+  // so it is refused even on an img or an SVG image element.
+  const refusedMime = { 'image/svg+xml': true };
+  const safeData = function (url, tag) {
+    const types = dataTypes[tag];
+    if (!types) return false;
+    const head = url.slice(5);
+    const comma = head.indexOf(',');
+    const mime = (comma === -1 ? head : head.slice(0, comma))
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (refusedMime[mime]) return false;
+    return types.some(function (type) {
+      return mime.indexOf(type) === 0;
+    });
+  };
   const safeUrl = function (value, tag) {
     const raw = String(value);
     let url = '';
     for (let i = 0; i < raw.length; i++) {
-      if (raw.charCodeAt(i) > 32) url += raw.charAt(i);
+      const code = raw.charCodeAt(i);
+      if (!isBlank(code)) url += raw.charAt(i);
     }
     const scheme = url.match(/^([a-z][a-z0-9+.-]*):/i);
     if (!scheme) return true;
     const name = scheme[1].toLowerCase();
     if (name === 'http' || name === 'https' || name === 'mailto') return true;
     if (name === 'blob' && mediaTags[tag]) return true;
-    return name === 'data' && mediaTags[tag] === true;
+    return name === 'data' && safeData(url, tag);
   };
   // CSS escapes hide the words checked below: `@\69 mport` is `@import` to
   // the browser. Decode them first, then test the decoded text.
@@ -173,8 +218,12 @@ function sanitizeHtml(html) {
       Array.prototype.slice.call(child.attributes).forEach(function (attr) {
         const name = attr.name.toLowerCase();
         const value = attr.value;
+        // poster fetches a URL as well, so it takes the same check.
         const urlAttr =
-          name === 'href' || name === 'src' || name === 'xlink:href';
+          name === 'href' ||
+          name === 'src' ||
+          name === 'xlink:href' ||
+          name === 'poster';
         if (
           !allowedAttrs[name] &&
           name.indexOf('aria-') !== 0

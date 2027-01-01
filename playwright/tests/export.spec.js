@@ -285,6 +285,60 @@ test.describe('Test Export Env as HTML', () => {
       expect(result.mode).toBe('multiply');
     });
 
+  test('exported page drops a javascript poster and non-media data URLs',
+    async ({ page, context }) => {
+      const { html, exported } = await openExport(page, context, 'text_basic');
+      const payload =
+        '<video controls poster="javascript:alert(1)"></video>' +
+        '<video controls poster="data:image/png;base64,iVBORw0KGgo="></video>' +
+        '<a href="&#127;javascript:alert(1)">del</a>' +
+        '<a href="&#160;javascript:alert(1)">nbsp</a>' +
+        '<img src="data:text/html,<' +
+        'script>alert(1)<' +
+        '/script>">' +
+        '<svg viewBox="0 0 10 10" height="40" width="40">' +
+        '<image width="4" height="4"' +
+        ' href="data:image/svg+xml,<svg onload=alert(1)/>"></image></svg>' +
+        '<img alt="inline" src="data:image/png;base64,iVBORw0KGgo=">';
+
+      await exported.setContent(withPaneContent(html, payload), {
+        waitUntil: 'domcontentloaded',
+      });
+      await exported.waitForSelector('.pc');
+
+      const result = await exported.evaluate(() => {
+        const pane = document.querySelector('.pc');
+        const videos = Array.from(pane.querySelectorAll('video'));
+        const image = pane.querySelector('svg image');
+        return {
+          jsPoster: videos[0] && videos[0].getAttribute('poster'),
+          dataPoster: videos[1] && videos[1].getAttribute('poster'),
+          hrefs: Array.from(pane.querySelectorAll('a')).map((a) =>
+            a.getAttribute('href')
+          ),
+          imgSrcs: Array.from(pane.querySelectorAll('img')).map((img) =>
+            img.getAttribute('src')
+          ),
+          imageHref: image && image.getAttribute('href'),
+          pwned: window.__pwned === 1,
+        };
+      });
+
+      // A poster is fetched like a src, so it takes the same scheme check.
+      expect(result.jsPoster).toBeNull();
+      expect(result.dataPoster).toBe('data:image/png;base64,iVBORw0KGgo=');
+      // DEL and the non-breaking space are ignored by a browser before the
+      // scheme is read, so they cannot smuggle javascript: through.
+      expect(result.hrefs).toEqual([null, null]);
+      // A data: URL is kept only for the media type the tag shows.
+      expect(result.imgSrcs).toEqual([
+        null,
+        'data:image/png;base64,iVBORw0KGgo=',
+      ]);
+      expect(result.imageHref).toBeNull();
+      expect(result.pwned).toBe(false);
+    });
+
   test('shows toast notification when all panes are closed before export', async ({
     page,
   }) => {
