@@ -46,7 +46,6 @@ from visdom import (
     Tensor,
     Visdom,
     _AlertQueryReply,
-    _AlertReply,
     _EnvIds,
     _Event,
     _EventHandler,
@@ -297,11 +296,12 @@ class AsyncVisdom:
         action: Text = ...,
         message: _OptStr = ...,
         env: _OptStr = ...,
-    ) -> _AlertReply: ...
+        url: _OptStr = ...,
+    ) -> _AlertQueryReply: ...
     async def list_alerts(self, env: _OptStr = ...) -> _AlertQueryReply: ...
     async def clear_alert(
         self, metric: Text, condition: _OptStr = ..., env: _OptStr = ...
-    ) -> _AlertReply: ...
+    ) -> _AlertQueryReply: ...
     async def search_experiments(
         self,
         query: _OptStr = ...,

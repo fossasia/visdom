@@ -250,10 +250,18 @@ def test_start_env_eviction_only_runs_when_enabled(env_path):
 
 
 def test_env_idle_seconds_cannot_shift_existing_positional_arguments():
-    for func in (run_server.start_server, run_server._serve):
-        params = inspect.signature(func).parameters.values()
-        positional = [p.name for p in params if p.kind == p.POSITIONAL_OR_KEYWORD]
+    # The webhook options came after it, as keyword-only, so a caller that
+    # passes env_idle_seconds positionally still binds it where it always did.
+    for func in (run_server.start_server, run_server._serve, Application):
+        parameters = inspect.signature(func).parameters
+        positional = [
+            name
+            for name, p in parameters.items()
+            if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        ]
         assert positional[-1] == "env_idle_seconds"
+        for name in ("allow_webhooks", "webhook_hosts", "allow_local_webhooks"):
+            assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 class _Handler:

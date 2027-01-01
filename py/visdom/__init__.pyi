@@ -54,9 +54,9 @@ _TagMap = Mapping[Text, Text]
 # rather than with an experiment.
 _AlertList = List[Mapping[Text, Any]]
 
-# The rule list, a bool (offline or a swallowed connection failure), or the
-# server's error mapping.
-_AlertReply = Union[_AlertList, _ExperimentReply, bool]
+# The rule list, a bool (offline or a swallowed connection failure), the
+# server's error mapping, or the raw text of a reply that is not JSON.
+_AlertReply = Union[_AlertList, _ExperimentReply, bool, Text]
 
 # The reply of the experiment endpoints that only answer questions. An offline
 # client has no server to ask, so those hand back None rather than a reply.
@@ -209,11 +209,12 @@ class Visdom:
         action: Text = ...,
         message: _OptStr = ...,
         env: _OptStr = ...,
-    ) -> _AlertReply: ...
+        url: _OptStr = ...,
+    ) -> _AlertQueryReply: ...
     def list_alerts(self, env: _OptStr = ...) -> _AlertQueryReply: ...
     def clear_alert(
         self, metric: Text, condition: _OptStr = ..., env: _OptStr = ...
-    ) -> _AlertReply: ...
+    ) -> _AlertQueryReply: ...
     def search_experiments(
         self,
         query: _OptStr = ...,

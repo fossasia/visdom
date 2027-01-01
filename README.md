@@ -227,6 +227,9 @@ Requires `-enable_login`.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
 13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
 14. `-use_frontend_client_polling` : Have the browser use HTTP polling instead of WebSockets.
+15. `-allow_webhooks` : Let metric alert rules post to a webhook when they fire. Off by default, so an upgrade adds no outbound traffic until an operator asks for it; the hosts that may be reached still have to be named with `-webhook_hosts`.
+16. `-webhook_hosts` : Comma-separated hosts an alert webhook may be posted to, for example `hooks.slack.com,.example.com`. An entry with a leading dot matches that domain and its subdomains. Empty (the default) refuses every target, so this is required alongside `-allow_webhooks`.
+17. `-allow_local_webhooks` : Allow webhook targets that are loopback, link-local or private addresses. Refused by default. The refusal applies to literal addresses and `localhost` names only: a hostname in `-webhook_hosts` is posted to wherever it resolves, so name only hosts you trust there. It does not skip `-webhook_hosts`.
 
 Frontend polling reads one message batch at a time to preserve update order.
 While a batch is pending, a heartbeat every 5 seconds keeps the session alive
@@ -2124,6 +2127,7 @@ This function watches one of an env's metrics and has the server notify you when
 vis.set_alert("val_loss", "> 2.0", for_steps=3)
 vis.set_alert("accuracy", "stalled", patience=10, goal="max")
 vis.set_alert("loss", "nan", message="the loss diverged")
+vis.set_alert("loss", "nan", action="webhook", url="https://hooks.slack.com/services/...")
 ```
 
 Arguments:
@@ -2136,11 +2140,12 @@ Arguments:
 - `for_steps`: How many consecutive observations of `metric` the condition has to hold for before the rule fires. Defaults to `1`. A rule fires on the observation that completes its streak and not again until the streak breaks, so a metric that sits over its threshold for an hour is one notification rather than one per observation.
 - `patience`: Observations without an improvement before `stalled` fires. Defaults to `10`, and applies to that condition alone.
 - `goal`: Which direction counts as an improvement for `stalled`, `"min"` (the default, for a loss) or `"max"` (for an accuracy). Applies to that condition alone.
-- `action`: How the firing is delivered. `"toast"` — a notification in every browser watching that environment — is the only one so far.
-- `message`: Replaces the generated text with one of your own.
+- `action`: How the firing is delivered. `"toast"` (the default) is a notification in every browser watching that environment. `"webhook"` POSTs the firing as JSON to `url` instead, which is the one that reaches you when no browser is open.
+- `url`: Where a `"webhook"` rule posts to, `http` or `https`. Required by that action and refused by `"toast"`, which posts nowhere. The server makes the request, so where it may post is the operator's decision, not the rule author's: a webhook rule is refused with `403` unless the server was started with `-allow_webhooks` and the url's host is named in `-webhook_hosts`. Loopback, link-local and private addresses written as literal addresses or `localhost` are refused on top of that unless it was also started with `-allow_local_webhooks`; a hostname is not resolved for this check. A `hooks.slack.com` url is posted `{"text": message}` and a Discord webhook url `{"content": message}`, which is what those services display; any other receiver gets the generic JSON payload with the env, metric, condition, threshold, value, step and message.
+- `message`: Replaces the generated text with one of your own, in the toast and in the webhook body alike.
 - `env`: Environment whose metrics to watch. Defaults to the client's env.
 
-Setting the same metric and condition again replaces that rule and resets its streak; a metric may carry several rules of different conditions at once. An environment is limited to 20 rules. Returns the environment's complete rule list.
+Setting the same metric and condition again replaces that rule and resets its streak; a metric may carry several rules of different conditions at once. An environment is limited to 20 rules. Returns the environment's complete rule list. A webhook `url` comes back as its scheme and host followed by `/***`: the path of a Slack or Discord URL is the secret that posts to the channel, so a read never returns it.
 
 Rules live on the experiment record, so they are persisted, forked and restored with the environment, and a restarted server picks up a streak where it left off. A finished experiment refuses a new rule — it will record no further observations, so the rule could never fire.
 
@@ -2154,6 +2159,7 @@ Arguments:
 Each rule is a dict with:
 - `metric`, `condition`, `threshold`: What the rule watches. `condition` is the bare operator and `threshold` its number, or `None` for `"nan"` and `"stalled"`.
 - `for_steps`, `patience`, `goal`, `action`, `message`: As given to `vis.set_alert`.
+- `url`: The webhook's scheme and host, with `/***` for the rest of the URL, or `""` for a toast. Setting the rule again on the same env with the `/***` form keeps the full URL; any other `url` replaces it.
 - `created_at`: Unix time the rule was set.
 - `streak`, `fire_count`, `last_fired_at`, `last_fired_step`: Matching observations in a row so far, and how often and when it fired.
 - `best`, `since_best`: For `"stalled"`, the best value seen and the observations since.
@@ -2162,7 +2168,7 @@ So a rule can be read, changed and set again:
 
 ```python
 for rule in vis.list_alerts():
-    kept = {name: rule[name] for name in ("patience", "goal", "action", "message")}
+    kept = {name: rule[name] for name in ("patience", "goal", "action", "message", "url")}
     vis.set_alert(
         rule["metric"], rule["condition"], rule["threshold"], for_steps=5, **kept
     )
@@ -2170,7 +2176,7 @@ for rule in vis.list_alerts():
 
 #### vis.clear_alert
 
-This function stops watching a metric and returns the remaining rules. Every rule on `metric` is dropped unless `condition` names one of them, written either as it was set (`"> 2.0"`) or as the bare condition (`">"`). Clearing a rule that was never set is not an error, and is allowed on a finished run.
+This function stops watching a metric and returns the remaining rules. Every rule on `metric` is dropped unless `condition` names one of them, written either as it was set (`"> 2.0"`) or as the bare condition (`">"`). Clearing a rule that was never set is not an error, and is allowed on a finished run. An environment with no experiment at all is different: there is nothing to clear rules from, so the server answers `404` and the call returns its `{"success": false, "error": ...}` body.
 
 Arguments:
 - `metric`: The watched metric to stop watching.

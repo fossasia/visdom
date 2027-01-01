@@ -831,7 +831,9 @@ paths:
         how many times it has fired, and the step it last fired at. Rules are
         stored inside the existing `Experiment` metadata; no separate rule
         index or persistence format is maintained. An environment without
-        rules returns an empty list.
+        rules returns an empty list. A webhook `url` is returned as its
+        scheme and host followed by `/***`, because the path of a Slack or
+        Discord URL is the secret that posts to the channel.
       parameters:
         - in: query
           name: eid
@@ -862,9 +864,10 @@ paths:
         `metric`, or only the one whose `condition` is named.
 
         A rule is evaluated where the metrics it watches arrive, in
-        `POST /experiments/log` with `action: metrics`, and a rule that fires
-        broadcasts a `notification` command to the WebSocket and polling
-        clients watching that environment. Defining a rule on an experiment
+        `POST /experiments/log` with `action: metrics`. A `toast` rule that
+        fires broadcasts a `notification` command to the WebSocket and polling
+        clients watching that environment; a `webhook` rule POSTs to its url
+        instead. Defining a rule on an experiment
         that has finished is refused with 409: it would never record another
         observation for the rule to judge. Clearing one is allowed.
       requestBody:
@@ -977,16 +980,46 @@ paths:
                         any other condition.
                     action:
                       type: string
-                      enum: [toast]
+                      enum: [toast, webhook]
                       default: toast
                       description: >
                         How a firing is delivered. `toast` notifies every
-                        browser watching the environment.
+                        browser watching the environment. `webhook` POSTs the
+                        firing as JSON to `url` instead, and is refused with
+                        403 unless the server allows it.
+                    url:
+                      type: [string, "null"]
+                      maxLength: 2000
+                      description: >
+                        Where a `webhook` rule posts to, `http` or `https`.
+                        Required by that action and refused on `toast`, which
+                        posts nowhere. A url carrying credentials
+                        (`https://host@elsewhere/`) is refused. The server is
+                        what makes the request, so where it may post is the
+                        operator's decision: the rule is refused with 403
+                        unless the server was started with `-allow_webhooks`
+                        and this host is named in `-webhook_hosts`, and
+                        loopback, link-local, private and shared addresses
+                        are refused on top of that without
+                        `-allow_local_webhooks`.
                     message:
                       type: [string, "null"]
                       maxLength: 200
                       description: >
                         Replaces the generated notification text.
+              allOf:
+                - if:
+                    properties:
+                      action: {const: set}
+                    required: [action]
+                  then:
+                    required: [alert]
+                - if:
+                    properties:
+                      action: {const: clear}
+                    required: [action]
+                  then:
+                    required: [metric]
       responses:
         "200":
           description: The environment's alert rules after the change.
@@ -1004,7 +1037,12 @@ paths:
         "401":
           description: Authentication required but not provided.
         "403":
-          description: Alert writes are disabled in readonly mode.
+          description: >
+            Alert writes are disabled in readonly mode, or the rule is a
+            webhook this server may not post: webhooks disabled, the host not
+            named in the allowlist, or an address off the internet without the
+            local opt-in. The body names the flag that would change the
+            answer.
         "404":
           description: Clearing a rule on an environment with no experiment.
         "409":
@@ -1744,7 +1782,10 @@ components:
               key:
                 type: string
               value:
-                type: number
+                type: [number, "null"]
+                description: >-
+                  `null` for an observation that was not a finite number, such
+                  as a NaN or an infinity, as the JSON encoding writes it.
               step:
                 type: [integer, "null"]
               timestamp:
@@ -1776,7 +1817,10 @@ components:
 
         One of these objects can be sent straight back as the `alert` of a
         `set` request. The fold state and `created_at` are ignored there:
-        re-stating a rule starts it over.
+        re-stating a rule starts it over. A `webhook` rule comes back
+        with the rest of its `url` after the host shown as `/***`; sent back to
+        the environment it was read from, that keeps the full url the server
+        has. Any other `url` replaces it.
 
         An integer `threshold` keeps every digit it was set with, which can be
         more than a JSON decoder that reads every number as a double can hold:
@@ -1817,8 +1861,13 @@ components:
           description: Which direction improves; `stalled` only.
         action:
           type: string
-          enum: [toast]
+          enum: [toast, webhook]
           description: How a firing is delivered.
+        url:
+          type: string
+          description: >-
+            Where a `webhook` rule posts to, shown in every response as its
+            scheme and host, with `/***` for the rest. Empty for a `toast` rule, which posts nowhere.
         message:
           type: string
           description: The caller's own notification text, or empty.

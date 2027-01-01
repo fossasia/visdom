@@ -29,6 +29,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 
 import tornado.escape
+from tornado.ioloop import IOLoop
 import tornado.web
 from visdom.utils.shared_utils import (
     copy_json_data,
@@ -79,6 +80,7 @@ from visdom.utils.server_utils import (
     with_default_colorscale,
 )
 from visdom.server import internal, metrics, scalar_history
+from visdom.server.webhooks import post_alert
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -2496,7 +2498,7 @@ class ExperimentLogHandler(BaseHandler):
 
         ExperimentLogHandler._dispatch_alerts(handler, eid, fired)
 
-        handler.write_json(experiment.to_dict())
+        handler.write_json(experiment.to_dict(public=True))
 
     @staticmethod
     def _dispatch_alerts(handler, eid, fired):
@@ -2507,17 +2509,23 @@ class ExperimentLogHandler(BaseHandler):
         request that is refused after a rule matched sends nothing, and the
         rule's streak goes unwritten with the rest of the refused record.
 
-        ``notify`` already reaches both WebSocket and polling clients, and
-        scoping the broadcast to ``eid`` means the people watching this run
-        hear about it rather than everyone with a browser open. A socket that
-        has gone away between the append and here must not take the request
-        down with it -- the observation is already recorded, and the caller
-        asked for a metric to be logged, not for an audience.
+        A toast rule goes out through ``notify``, which reaches both WebSocket
+        and polling clients, scoped to ``eid`` so the people watching this run
+        hear about it rather than everyone with a browser open. A webhook rule
+        is a different delivery: it is posted to its url, after the policy is
+        asked again whether that url may be posted to, since the rule may have
+        been stored under flags this server no longer runs with. Neither path
+        may fail the request -- the observation is already recorded, and the
+        caller asked for a metric to be logged, not for an audience.
         """
+        policy = handler.webhook_policy
         for event in fired:
             message = alert_rules.describe(event, env_id=eid)
             try:
-                notify(handler, message, type="warning", eid=eid)
+                if event.alert.action == alert_rules.ACTION_WEBHOOK:
+                    ExperimentLogHandler._post_webhook(policy, eid, event, message)
+                else:
+                    notify(handler, message, type="warning", eid=eid)
             except Exception:
                 logger.warning(
                     "could not deliver the alert %r for env %r",
@@ -2525,6 +2533,27 @@ class ExperimentLogHandler(BaseHandler):
                     eid,
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _post_webhook(policy, eid, event, message):
+        """Post one fired webhook rule to its url, if the policy still allows it."""
+        url = event.alert.url
+        refusal = policy.refusal(url)
+        if refusal is not None:
+            logger.warning(
+                "not posting the alert %r for env %r: %s", message, eid, refusal
+            )
+            return
+        payload = {
+            "env": eid,
+            "metric": event.alert.key,
+            "condition": event.alert.condition,
+            "threshold": event.alert.threshold,
+            "value": event.value,
+            "step": event.step,
+            "message": message,
+        }
+        IOLoop.current().spawn_callback(post_alert, url, payload)
 
     @check_auth
     @check_readonly_message(
@@ -2683,7 +2712,7 @@ class ExperimentSearchHandler(BaseHandler):
 
         handler.write_json(
             {
-                "experiments": [e.to_dict() for e in page],
+                "experiments": [e.to_dict(public=True) for e in page],
                 "total": total,
                 "limit": limit,
                 "offset": offset,
@@ -2987,6 +3016,13 @@ class AlertsHandler(BaseHandler):
 
     A rule is evaluated where the metrics it watches arrive, in
     :class:`ExperimentLogHandler`; nothing here fires one.
+
+    A rule whose ``action`` is ``"webhook"`` is refused with 403 unless the
+    server was started with the flags that allow one and with its host named
+    among them. That is checked here, at set time, rather than where the
+    request would be made: a rule this server will not post is a rule that
+    would sit on the record looking armed and deliver nothing, and the person
+    who set it is here now with a response to read.
     """
 
     VALID_ACTIONS = ("get", "set", "clear")
@@ -3037,7 +3073,7 @@ class AlertsHandler(BaseHandler):
 
     @staticmethod
     def _as_list(alerts):
-        return [alert.to_dict() for alert in alerts]
+        return [alert.to_public_dict() for alert in alerts]
 
     @staticmethod
     def _refuse(handler, status, error):
@@ -3084,11 +3120,47 @@ class AlertsHandler(BaseHandler):
                     goal=spec.get("goal"),
                     action=spec.get("action"),
                     message=spec.get("message"),
+                    url=spec.get("url"),
                 ),
                 None,
             )
         except (TypeError, ValueError) as error:
             return None, str(error)
+
+    @staticmethod
+    def _keep_full_url(stored, alert):
+        """``alert`` with a url hidden by a read put back to the stored one.
+
+        Any other url is a new target and is left as it was sent.
+        """
+        if not alert_rules.is_hidden_url(alert.url):
+            return alert
+        for rule in stored:
+            if (
+                rule.rule_id == alert.rule_id
+                and alert_rules.public_url(rule.url) == alert.url
+            ):
+                alert.url = rule.url
+                return alert
+        raise ValueError(
+            "{0!r} hides the webhook's full url and no stored rule matches it; "
+            "send the full url".format(alert.url)
+        )
+
+    @staticmethod
+    def _webhook_refusal(handler, alert):
+        """Why this server will not take this rule, or ``None`` when it will.
+
+        Only a webhook rule has anywhere to be refused from -- a toast is
+        delivered over a socket the browser already opened, which is why it
+        needs no flag and no allowlist. The policy is asked again where the
+        request is actually made, because a rule outlives the flags it was set
+        under: it is on the experiment record, and the record is reloaded and
+        forked long after this process is gone.
+        """
+        if alert.action != alert_rules.ACTION_WEBHOOK:
+            return None
+        return handler.webhook_policy.refusal(alert.url)
 
     @staticmethod
     def _target(args):
@@ -3149,8 +3221,15 @@ class AlertsHandler(BaseHandler):
                 AlertsHandler._refuse(handler, 400, error)
                 return
 
+            refusal = AlertsHandler._webhook_refusal(handler, alert)
+            if refusal is not None:
+                AlertsHandler._refuse(handler, 403, refusal)
+                return
+
             def mutate(store):
-                return store.set_alert(eid, alert)
+                return store.set_alert(
+                    eid, AlertsHandler._keep_full_url(store.get_alerts(eid), alert)
+                )
 
         else:
             target, error = AlertsHandler._target(args)
