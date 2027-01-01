@@ -306,6 +306,32 @@ def test_axisformat_sets_a_range_only_when_both_bounds_are_given():
     assert _axisformat("x", {"xtickmax": 10})["range"] is None
 
 
+@pytest.mark.parametrize("axisformat", [_axisformat, _axisformat3d])
+def test_tick_limits_on_a_log_axis_become_exponents(axisformat):
+    """Plotly reads a log axis range as powers of ten, not as data values."""
+    opts = {"xtype": "log", "xtickmin": 0.01, "xtickmax": np.int64(1000)}
+    assert axisformat("x", opts)["range"] == pytest.approx([-2, 3])
+    assert opts == {"xtype": "log", "xtickmin": 0.01, "xtickmax": 1000}
+
+
+def test_tick_limits_are_converted_only_on_the_log_axis():
+    opts = {"xtickmin": 1, "xtickmax": 10, "ytype": "log"}
+    opts.update(ytickmin=1, ytickmax=10)
+    assert _axisformat("x", opts)["range"] == [1, 10]
+    assert _axisformat("y", opts)["range"] == [0, 1]
+
+
+@pytest.mark.parametrize("axisformat", [_axisformat, _axisformat3d])
+@pytest.mark.parametrize("low", [0, -1, float("nan"), "a", True, np.True_])
+def test_a_tick_limit_a_log_axis_cannot_show_is_ignored(axisformat, low):
+    """It warns and leaves the axis to autorange."""
+    opts = {"xtype": "log", "xtickmin": low, "xtickmax": 10}
+    with pytest.warns(UserWarning, match="xtickmin and xtickmax"):
+        axis = axisformat("x", opts)
+    assert axis["range"] is None
+    assert axis["type"] == "log"
+
+
 def test_axisformat_keeps_the_axes_independent():
     """The xy prefix means a y option never leaks onto the x axis."""
     opts = {"xlabel": "epoch", "ylabel": "loss"}
@@ -329,6 +355,35 @@ def test_axisformat3d_computes_nticks_from_the_step():
     axis = _axisformat3d("z", {"ztickmin": 0, "ztickmax": 10, "ztickstep": 2})
     assert axis["nticks"] == 5.0
     assert isinstance(axis["nticks"], float)
+
+
+def test_axisformat3d_computes_log_nticks_from_the_exponents():
+    """On a log axis the span and the step are both in powers of ten."""
+    opts = {"ztype": "log", "ztickmin": 1, "ztickmax": 1000, "ztickstep": 1}
+    assert _axisformat3d("z", opts)["nticks"] == pytest.approx(3)
+
+
+@pytest.mark.parametrize("low", [0, "a"])
+def test_axisformat3d_drops_nticks_with_a_rejected_log_range(low):
+    opts = {"ztype": "log", "ztickmin": low, "ztickmax": 10, "ztickstep": 1}
+    with pytest.warns(UserWarning, match="ztickmin and ztickmax"):
+        axis = _axisformat3d("z", opts)
+    assert axis["range"] is None
+    assert axis["nticks"] is None
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"ztickmin": 0, "ztickmax": 10, "ztickstep": 0},
+        {"ztickmin": "2024-01-01", "ztickmax": "2024-02-01", "ztickstep": "D1"},
+        {"ztype": "log", "ztickmin": 1, "ztickmax": 1000, "ztickstep": 0},
+    ],
+)
+def test_axisformat3d_drops_nticks_for_a_zero_step_or_date_bounds(opts):
+    axis = _axisformat3d("z", opts)
+    assert axis["nticks"] is None
+    assert axis["dtick"] == opts["ztickstep"]
 
 
 def test_axisformat3d_needs_bounds_before_it_uses_a_step():
@@ -406,6 +461,57 @@ def test_opts2layout_margin_defaults(opts, is3d, expected):
     assert _opts2layout(opts, is3d=is3d)["margin"] == expected
 
 
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {},
+        {"xlabel": "epoch"},
+        {"layoutopts": {"plotly": {"xaxis": {"type": "log"}}}},
+    ],
+    ids=["no-axis-opts", "one-label", "plotly-axis"],
+)
+def test_opts2layout_tight_layout_sizes_both_axes(opts):
+    """Zero margins would cut off the tick labels without automargin."""
+    layout = _opts2layout({"tight_layout": True, **opts})
+    assert layout["xaxis"]["automargin"] is True
+    assert layout["yaxis"]["automargin"] is True
+
+
+def test_opts2layout_tight_layout_keeps_an_explicit_automargin():
+    """A Plotly setting from the caller wins, and their dict is not changed."""
+    xaxis = {"automargin": False}
+    yaxis = {"type": "log"}
+    opts = {
+        "tight_layout": True,
+        "layoutopts": {"plotly": {"xaxis": xaxis, "yaxis": yaxis}},
+    }
+    layout = _opts2layout(opts)
+    assert layout["xaxis"] == {"automargin": False}
+    assert layout["yaxis"] == {"type": "log", "automargin": True}
+    assert xaxis == {"automargin": False}
+    assert yaxis == {"type": "log"}
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_opts2layout_tight_layout_sizes_secondary_axes(partial):
+    plotly = {
+        "xaxis2": {"overlaying": "x", "automargin": False},
+        "yaxis2": {"overlaying": "y"},
+    }
+    opts = {"tight_layout": True, "layoutopts": {"plotly": plotly}}
+    layout = _opts2layout(opts, partial=partial)
+    assert layout["xaxis2"]["automargin"] is False
+    assert layout["yaxis2"] == {"overlaying": "y", "automargin": True}
+    assert plotly["yaxis2"] == {"overlaying": "y"}
+
+
+def test_opts2layout_tight_layout_adds_no_flat_axes_in_3d():
+    """A 3d plot has no cartesian axes to size."""
+    layout = _opts2layout({"tight_layout": True}, is3d=True)
+    assert "xaxis" not in layout
+    assert "yaxis" not in layout
+
+
 def test_opts2layout_margins_can_be_overridden_individually():
     """An explicit margin wins over the default for that side only."""
     margin = _opts2layout({"marginleft": 5, "margintop": 7})["margin"]
@@ -433,6 +539,29 @@ def test_opts2layout_omits_barmode_when_not_stacked(stacked):
     Plotly on its own default, which is already ``group``.
     """
     assert "barmode" not in _opts2layout({"stacked": stacked})
+
+
+def test_opts2layout_partial_sets_group_barmode_when_unstacking():
+    """Partial updates (update_window_opts) must emit 'group' to undo 'stack'."""
+    assert _opts2layout({"stacked": False}, partial=True)["barmode"] == "group"
+    assert _opts2layout({"stacked": True}, partial=True)["barmode"] == "stack"
+    assert "barmode" not in _opts2layout({}, partial=True)
+
+
+def test_update_window_opts_unstacking_sends_group_barmode():
+    """update_window_opts(win, {'stacked': False}) sends barmode='group'."""
+    import visdom as visdom_mod
+
+    sent = []
+    client = visdom_mod.Visdom.__new__(visdom_mod.Visdom)
+    client._send = lambda data, endpoint="events": sent.append((endpoint, data))
+    client.update_window_opts("b1", {"stacked": False})
+
+    assert len(sent) == 1
+    endpoint, payload = sent[0]
+    assert endpoint == "update"
+    assert payload["win"] == "b1"
+    assert payload["layout"]["barmode"] == "group"
 
 
 def test_opts2layout_merges_plotly_layoutopts():
@@ -783,8 +912,9 @@ def test_assert_opts_accepts_scalar_and_sequence_marker_sizes(markersize):
         ({"markerborderwidth": "x"}, "marker border width should be a nonnegative"),
         ({"columnnames": "abc"}, "columnnames should be a list"),
         ({"rownames": "abc"}, "rownames should be a list"),
-        ({"jpgquality": "high"}, "JPG quality should be a number"),
-        ({"jpgquality": 101}, "JPG quality should be number between 0 and 100"),
+        ({"jpgquality": "high"}, "JPG quality must be an integer between 0 and 100"),
+        ({"jpgquality": -1}, "JPG quality must be an integer between 0 and 100"),
+        ({"jpgquality": 101}, "JPG quality must be an integer between 0 and 100"),
         ({"compresslevel": 6.5}, "PNG compress level should be an integer"),
         ({"compresslevel": "fast"}, "PNG compress level should be an integer"),
         ({"compresslevel": True}, "PNG compress level should be an integer"),
@@ -823,8 +953,8 @@ def test_assert_opts_rejects_bad_input(opts, message):
 def test_assert_opts_accepts_the_boundaries(opts):
     """The inclusive ends of each range are valid.
 
-    ``opacity=0`` and ``jpgquality=0`` reach no assertion at all, since the
-    guards are ``if opts.get(...)`` and zero is falsy. ``compresslevel`` is
+    ``opacity=0`` reaches no assertion at all, since its guard tests truthiness
+    and zero is falsy. ``compresslevel`` is
     guarded on ``is not None`` instead, precisely because 0 is a level there
     rather than an unset value, so its boundary really is validated.
     """

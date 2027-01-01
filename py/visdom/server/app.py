@@ -30,6 +30,7 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     env_is_valid,
     purge_env,
+    restrict_to_owner,
     session_token,
 )
 from visdom.data_model.json_store import JSONStore
@@ -56,6 +57,7 @@ from visdom.server.handlers.experiments_handler import (
 from visdom.server.handlers.tracking_restore_handler import RestoreRunHandler
 from visdom.server.handlers.web_handlers import (
     ActivityHandler,
+    AlertsHandler,
     EvictHandler,
     CloseHandler,
     CompareHandler,
@@ -79,6 +81,7 @@ from visdom.server.handlers.web_handlers import (
     SaveHandler,
     TagsHandler,
     UpdateHandler,
+    DownloadEnvHandler,
     UploadEnvHandler,
     UserSettingsHandler,
 )
@@ -109,7 +112,6 @@ tornado_settings = {
     "debug": "/dbg/" in __file__,
     "static_path": get_visdom_path("static"),
     "template_path": get_visdom_path("static"),
-    "compiled_template_cache": False,
 }
 
 
@@ -185,6 +187,9 @@ class Application(tornado.web.Application):
         save_interval=DEFAULT_SAVE_INTERVAL,
         save_threshold=DEFAULT_SAVE_THRESHOLD,
         env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+        *,
+        max_poll_queue_bytes=0,
+        max_poll_queue_messages=0,
     ):
         self.eager_data_loading = eager_data_loading
         self.max_image_history = DEFAULT_MAX_IMAGE_HISTORY
@@ -192,7 +197,7 @@ class Application(tornado.web.Application):
         self.max_plot_history = DEFAULT_MAX_PLOT_HISTORY
         self.max_text_lines = DEFAULT_MAX_TEXT_LINES
         self.env_path = env_path
-        self.storage = JSONStore(env_path)
+        self.storage = JSONStore(env_path, readonly=readonly)
         self.workspace_manager = (
             WorkspaceManager() if os.environ.get("VISDOM_GATEWAY_URL") else None
         )
@@ -202,7 +207,7 @@ class Application(tornado.web.Application):
         self.subs = {}
         self.sources = {}
         self.port = port
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.readonly = readonly
         # Copy, so the caller's dict is left alone.
         if user_credential:
@@ -221,7 +226,9 @@ class Application(tornado.web.Application):
 
         if user_credential:
             self.login_enabled = True
-            with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "r") as fn:
+            cookie_path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+            restrict_to_owner(cookie_path)
+            with open(cookie_path, "r") as fn:
                 settings["cookie_secret"] = fn.read()
             self.session_token = session_token(
                 settings["cookie_secret"], user_credential
@@ -249,6 +256,8 @@ class Application(tornado.web.Application):
             save_interval=save_interval,
             save_threshold=save_threshold,
             env_idle_seconds=env_idle_seconds,
+            max_poll_queue_bytes=max_poll_queue_bytes,
+            max_poll_queue_messages=max_poll_queue_messages,
         )
         self.server_state.live_updates = make_live_queue(self.server_state)
 
@@ -288,6 +297,7 @@ class Application(tornado.web.Application):
             (r"%s/compare/(.*)" % self.base_url, CompareHandler, server_state_args),
             (r"%s/save" % self.base_url, SaveHandler, server_state_args),
             (r"%s/upload_env" % self.base_url, UploadEnvHandler, server_state_args),
+            (r"%s/download_env" % self.base_url, DownloadEnvHandler, server_state_args),
             (r"%s/error/(.*)" % self.base_url, ErrorHandler, server_state_args),
             (r"%s/win_exists" % self.base_url, ExistsHandler, server_state_args),
             (r"%s/win_data" % self.base_url, DataHandler, server_state_args),
@@ -322,6 +332,7 @@ class Application(tornado.web.Application):
                 server_state_args,
             ),
             (r"%s/tags" % experiments_url, TagsHandler, server_state_args),
+            (r"%s/alerts" % experiments_url, AlertsHandler, server_state_args),
             (
                 r"%s/user/(.*)" % self.base_url,
                 UserSettingsHandler,

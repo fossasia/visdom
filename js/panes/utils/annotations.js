@@ -319,7 +319,7 @@ const useAnnotations = ({
   envID,
   paneID,
   frame,
-  sendPlotLayoutUpdate,
+  saveLayout,
   readonly,
 }) => {
   const [active, setActive] = useState(false);
@@ -359,7 +359,7 @@ const useAnnotations = ({
       content.layout.annotations = positioned;
     }
 
-    sendPlotLayoutUpdate(envID, paneID, { annotations: positioned }, frame);
+    saveLayout({ annotations: positioned });
   };
 
   const addAnnotation = () => {

@@ -32,6 +32,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import types
 from unittest.mock import patch
@@ -175,11 +176,46 @@ def test_image_normalize_of_a_flat_image_is_black(capture_send):
     assert set(np.unique(pixels)) == {0}
 
 
-def test_image_encodes_as_jpeg_when_a_quality_is_given(capture_send):
-    sent = capture_send(
-        lambda v: v.image(np.zeros((3, 4, 4), dtype=np.uint8), opts=dict(jpgquality=80))
-    )
+@pytest.mark.parametrize("quality", [0, 80.0, np.int64(80), 100])
+def test_image_encodes_as_jpeg_when_a_quality_is_given(capture_send, quality):
+    with patch.object(
+        Image.Image, "save", autospec=True, side_effect=Image.Image.save
+    ) as save:
+        sent = capture_send(
+            lambda v: v.image(
+                np.zeros((3, 4, 4), dtype=np.uint8), opts=dict(jpgquality=quality)
+            )
+        )
     assert decode(sent)[0] == "data:image/jpeg;base64"
+    encoded_quality = save.call_args.kwargs["quality"]
+    assert type(encoded_quality) is int
+    assert encoded_quality == quality
+
+
+@pytest.mark.parametrize("quality", [-1, 80.5, 101])
+def test_image_rejects_invalid_jpeg_quality(offline_client, quality):
+    with pytest.raises(AssertionError, match="JPG quality must be an integer"):
+        offline_client.image(
+            np.zeros((2, 2), dtype=np.uint8), opts={"jpgquality": quality}
+        )
+
+
+def test_image_rejects_fractional_jpeg_quality_under_optimize():
+    script = """
+import os
+import numpy as np
+from visdom import Visdom
+client = Visdom(offline=True, log_to_filename=os.devnull)
+client._send = lambda *args, **kwargs: None
+try:
+    client.image(np.zeros((2, 2), dtype=np.uint8), opts={"jpgquality": 80.5})
+except AssertionError as exc:
+    if "JPG quality must be an integer" not in str(exc):
+        raise
+else:
+    raise SystemExit("fractional JPEG quality was accepted")
+"""
+    subprocess.run([sys.executable, "-O", "-c", script], check=True)
 
 
 def test_image_keeps_rgba_as_png_despite_a_jpeg_quality(capture_send):
@@ -523,6 +559,71 @@ def test_images_takes_a_torch_nrow(offline_client, capture_send):
     for nrow in (torch.tensor(True), torch.tensor(2.0), torch.tensor(0)):
         with pytest.raises(ValueError, match="nrow should be a positive integer"):
             offline_client.images(np.zeros((3, 3, 4, 4)), nrow=nrow)
+
+
+@pytest.mark.parametrize(
+    "padding",
+    [
+        -1,
+        1.0,
+        1.5,
+        float("inf"),
+        True,
+        False,
+        None,
+        "2",
+        np.bool_(True),
+        np.array(True),
+        np.array(-1),
+        np.array(2.0),
+        np.array([2]),
+    ],
+    ids=repr,
+)
+def test_images_refuses_a_bad_padding(offline_client, padding):
+    with pytest.raises(ValueError, match="padding should be a non-negative integer"):
+        offline_client.images(np.zeros((3, 3, 4, 4)), padding=padding)
+
+
+@pytest.mark.parametrize("shape", [(4, 4), (3, 4, 4)], ids=repr)
+@pytest.mark.parametrize("padding", [-1, None, True], ids=repr)
+def test_images_refuses_a_bad_padding_for_single_image(offline_client, shape, padding):
+    with pytest.raises(ValueError, match="padding should be a non-negative integer"):
+        offline_client.images(np.zeros(shape), padding=padding)
+
+
+@pytest.mark.parametrize(
+    "padding",
+    [
+        0,
+        np.int64(2),
+        np.int8(2),
+        np.uint8(2),
+        np.array(2),
+        np.array(2, dtype=np.int8),
+        np.array(2, dtype=np.uint8),
+    ],
+    ids=repr,
+)
+def test_images_takes_an_integer_index_padding(capture_send, padding):
+    batch = np.zeros((2, 3, 4, 4), dtype=np.uint8)
+    expected = decode(capture_send(lambda v: v.images(batch, padding=int(padding))))[1]
+    actual = decode(capture_send(lambda v: v.images(batch, padding=padding)))[1]
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_images_takes_a_torch_padding(offline_client, capture_send):
+    torch = pytest.importorskip("torch")
+    batch = np.zeros((2, 3, 4, 4), dtype=np.uint8)
+    expected = decode(capture_send(lambda v: v.images(batch, padding=2)))[1]
+    for padding in (torch.tensor(2), torch.tensor(2, dtype=torch.int8)):
+        actual = decode(capture_send(lambda v: v.images(batch, padding=padding)))[1]
+        np.testing.assert_array_equal(actual, expected)
+    for padding in (torch.tensor(True), torch.tensor(2.0), torch.tensor(-1)):
+        with pytest.raises(
+            ValueError, match="padding should be a non-negative integer"
+        ):
+            offline_client.images(batch, padding=padding)
 
 
 # ---------------------------------------------------------------- images ----
@@ -929,13 +1030,22 @@ def test_image_heatmap_replaces_non_finite_heatmap_values(capture_send):
     assert pixels[0, 1].tolist() == pixels[1, 1].tolist()
 
 
-def test_image_heatmap_encodes_as_jpeg_when_a_quality_is_given(capture_send):
-    sent = capture_send(
-        lambda v: v.image_heatmap(
-            np.zeros((4, 4), dtype=np.uint8), np.ones((4, 4)), opts=dict(jpgquality=80)
+@pytest.mark.parametrize("quality", [0, 80.0, np.int64(80)])
+def test_image_heatmap_encodes_as_jpeg_when_a_quality_is_given(capture_send, quality):
+    with patch.object(
+        Image.Image, "save", autospec=True, side_effect=Image.Image.save
+    ) as save:
+        sent = capture_send(
+            lambda v: v.image_heatmap(
+                np.zeros((4, 4), dtype=np.uint8),
+                np.ones((4, 4)),
+                opts=dict(jpgquality=quality),
+            )
         )
-    )
     assert decode(sent)[0] == "data:image/jpeg;base64"
+    encoded_quality = save.call_args.kwargs["quality"]
+    assert type(encoded_quality) is int
+    assert encoded_quality == quality
 
 
 def test_image_heatmap_carries_the_caption(capture_send):
@@ -1107,6 +1217,13 @@ def test_audio_all_minimum_int16_stays_negative(capture_send):
     sent = capture_send(lambda v: v.audio(tensor=samples))
     decoded = _wav(sent)
     assert np.all(decoded == -32767)
+
+
+def test_audio_float16_peak_keeps_its_sign(capture_send):
+    """float16 rounds 32767 up to 32768, which wrapped to -32768 in int16."""
+    samples = np.array([0.5, 1.0, -1.0, 0.25], dtype=np.float16)
+    sent = capture_send(lambda v: v.audio(tensor=samples))
+    np.testing.assert_array_equal(_wav(sent), [16383, 32767, -32767, 8191])
 
 
 def test_audio_keeps_extended_precision_floats(capture_send):
@@ -1597,7 +1714,10 @@ def test_svg_reads_an_inkscape_style_file(capture_send, tmp_path):
         '<svg\n   width="2"\n   xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg>'
     )
     path = tmp_path / "drawing.svg"
-    path.write_text('<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup)
+    path.write_text(
+        '<?xml version="1.0"?>\n<!-- Created with Inkscape -->\n' + markup,
+        newline="\n",
+    )
     sent = capture_send(lambda v: v.svg(svgfile=str(path)))
     assert content(sent) == markup
 
@@ -1632,7 +1752,9 @@ def test_svg_reads_pathlike_and_bytes_paths(capture_send, tmp_path, wrap):
     assert content(sent) == "<svg width='2'><rect/></svg>"
 
 
-@pytest.mark.parametrize("text", ["line one\nline two", "研究 café", r"literal \n path"])
+@pytest.mark.parametrize(
+    "text", ["line one\nline two", "研究 café", r"literal \n path"]
+)
 def test_svg_file_preserves_text(capture_send, tmp_path, text):
     """File input must produce the same SVG text as the string API."""
     markup = "<svg width='2'>\n<text>{}</text>\n</svg>".format(text)

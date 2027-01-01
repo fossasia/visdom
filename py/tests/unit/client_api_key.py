@@ -12,9 +12,11 @@ import logging
 import socket
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
+import websocket
 
 from visdom import Visdom
 from visdom.async_client import _AsyncTransport
@@ -293,3 +295,68 @@ def test_a_socket_with_a_key_waits_before_it_reconnects(monkeypatch):
 
     assert len(attempts) == 2
     assert waits == [3, 3]
+
+
+@pytest.mark.parametrize("end", ["", websocket.WebSocketConnectionClosedException()])
+def test_keyed_socket_receives_after_idle_timeout_and_closes(monkeypatch, end):
+    client = _socket_client(1)
+    ws = Mock()
+    ws.getstatus.return_value = 101
+    ws.recv.side_effect = [websocket.WebSocketTimeoutException(), "hello", end]
+    connect = Mock(return_value=ws)
+    monkeypatch.setattr(websocket, "create_connection", connect)
+    on_message, on_error, on_close = Mock(), Mock(), Mock()
+
+    client._run_keyed_websocket(
+        "ws://localhost", {}, {}, on_message, on_error, on_close
+    )
+
+    connect.assert_called_once_with(
+        "ws://localhost", header={}, redirect_limit=0, timeout=20
+    )
+    ws.settimeout.assert_called_once_with(1)
+    on_message.assert_called_once_with(ws, "hello")
+    on_error.assert_not_called()
+    ws.close.assert_called_once_with()
+    on_close.assert_called_once_with(ws)
+
+
+def test_keyed_socket_reports_read_errors_and_closes(monkeypatch):
+    client = _socket_client(1)
+    ws = Mock()
+    ws.getstatus.return_value = 101
+    error = OSError("read failed")
+    ws.recv.side_effect = error
+    monkeypatch.setattr(websocket, "create_connection", Mock(return_value=ws))
+    on_error, on_close = Mock(), Mock()
+
+    client._run_keyed_websocket("ws://localhost", {}, {}, Mock(), on_error, on_close)
+
+    on_error.assert_called_once_with(ws, error)
+    ws.close.assert_called_once_with()
+    on_close.assert_called_once_with(ws)
+
+
+def test_keyed_socket_connection_timeout_reports_error_and_closes(monkeypatch):
+    client = _socket_client(1)
+    error = websocket.WebSocketTimeoutException("handshake timed out")
+    connect = Mock(side_effect=error)
+    ws = Mock()
+    monkeypatch.setattr("visdom.websocket.create_connection", connect)
+    monkeypatch.setattr("visdom.websocket.WebSocket", Mock(return_value=ws))
+    on_message, on_error, on_close = Mock(), Mock(), Mock()
+
+    client._run_keyed_websocket(
+        "ws://visdom.example/vis_socket",
+        {},
+        {},
+        on_message,
+        on_error,
+        on_close,
+    )
+
+    assert connect.call_args.kwargs["timeout"] == 20
+    on_message.assert_not_called()
+    on_error.assert_called_once_with(ws, error)
+    ws.close.assert_called_once_with()
+    on_close.assert_called_once_with(ws)

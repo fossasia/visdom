@@ -180,6 +180,17 @@ class TestTheInternalPort(InternalPortCase):
         self.assertEqual(resp.code, 400)
         self.assertIn("error", json.loads(resp.body))
 
+    def test_retiring_rejects_oversized_older_than_days(self):
+        resp = self.signed_post(
+            "/_retire",
+            {"workspace_id": "ws-a", "older_than_days": 10**400},
+            "admin-key",
+        )
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(
+            json.loads(resp.body), {"error": "older_than_days must be a number"}
+        )
+
     def test_retiring_refuses_a_bad_request(self):
         for body in [
             {"older_than_days": 7},
@@ -206,6 +217,24 @@ class TestTheInternalPort(InternalPortCase):
         self.assertFalse(
             os.path.exists(os.path.join(self.env_path, "workspaces", workspace_id))
         )
+
+    def test_dropping_rejects_non_string_workspace_id(self):
+        for bad_id in (123, 10**31, ["ws"], True, False, {"id": "ws"}):
+            with self.subTest(workspace_id=bad_id):
+                resp = self.signed_post("/_drop", {"workspace_id": bad_id}, "admin-key")
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body), {"error": "workspace_id must be a string"}
+                )
+
+        for missing in ({}, {"workspace_id": None}):
+            with self.subTest(missing=missing):
+                resp = self.signed_post("/_drop", missing, "admin-key")
+                self.assertEqual(resp.code, 400)
+                self.assertEqual(
+                    json.loads(resp.body),
+                    {"error": "workspace_id is not a workspace id"},
+                )
 
     def test_dropping_refuses_an_id_that_is_not_a_workspace(self):
         self.assertEqual(

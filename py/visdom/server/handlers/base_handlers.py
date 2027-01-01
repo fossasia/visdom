@@ -12,6 +12,7 @@ Contain the basic web request handlers that all other handlers derive from
 
 import json
 import logging
+import re
 import traceback
 import http.client
 import time
@@ -36,6 +37,8 @@ WRITE_ENDPOINTS = {
     "fork_env",
     "upload_env",
     "restore_run",
+    # Viewers read alert rules over GET, which this does not block.
+    "alerts",
 }
 
 FILL_ENDPOINTS = (WRITE_ENDPOINTS - {"close", "delete_env"}) | {"log", "hparams"}
@@ -272,6 +275,23 @@ class BaseWebSocketHandler(
         return await super().get(*args, **kwargs)
 
 
+def _reason_phrase(text):
+    """Return ``text`` as a reason phrase that is safe on the status line.
+
+    A reason can name what the client sent: an env id, a window, a query.
+    Depending on its version, Tornado sends other characters than ASCII as
+    UTF-8 or replaces the whole phrase with "Unknown". So whitespace with a line
+    break or a tab in it becomes one space, and anything else outside printable
+    ASCII is escaped.
+    """
+    text = re.sub(
+        r"\s+", lambda run: " " if re.search(r"[\t\n\v\f\r]", run[0]) else run[0], text
+    )
+    return re.sub(
+        r"[^ -~]", lambda c: c[0].encode("unicode_escape").decode("ascii"), text
+    )
+
+
 class BaseHandler(
     WorkspaceScopedMixin, StateAccessorsMixin, tornado.web.RequestHandler
 ):
@@ -293,6 +313,12 @@ class BaseHandler(
         such handlers simply never touch the state accessors.
         """
         self.server_state = server_state
+
+    def set_status(self, status_code, reason=None):
+        """Set the status, with a reason that is safe on the status line."""
+        if reason is not None:
+            reason = _reason_phrase(reason)
+        super().set_status(status_code, reason)
 
     def write_json(self, payload):
         """Answer with ``payload`` as a JSON body, typed and inert.
@@ -389,7 +415,7 @@ class BaseHandler(
             self.finish({"error": "Your role is read-only in this workspace."})
             return
         refusal = self.workspace_manager.storage_refusal(workspace_id)
-        if refusal and self._writes(FILL_ENDPOINTS):
+        if refusal and self._writes(FILL_ENDPOINTS) and self.body_fills():
             self.set_status(402)
             self.finish({"error": refusal})
             return
@@ -402,7 +428,38 @@ class BaseHandler(
             self.request.method == "POST"
             and not self.path_args
             and endpoint in endpoints
+            and self.body_writes()
         )
+
+    def body_fills(self):
+        """Whether this write can add data, for a handler whose path cannot say.
+
+        A write that only removes is what lets a full workspace be cleaned up,
+        which is why ``close`` and ``delete_env`` are left out of
+        :data:`FILL_ENDPOINTS`. An endpoint that carries the operation in its
+        body overrides this to exempt its removals the same way. Like
+        :meth:`body_writes`, it decides on the request body alone, must not
+        raise, and answers yes for a body it cannot read.
+        """
+        return True
+
+    def body_writes(self):
+        """Whether this POST's body asks for a change, for a handler whose path cannot say.
+
+        Every other endpoint in :data:`WRITE_ENDPOINTS` is a write by virtue of
+        being posted to at all, so the default answer is yes and the question
+        never comes up. An endpoint that carries the operation in its body --
+        ``/experiments/alerts`` reads with ``action: get`` and writes with the
+        other two -- would otherwise have its reads refused for a viewer and for
+        a workspace that is out of storage, which is the same read that answers
+        from GET on the same handler.
+
+        A handler overriding this answers for the body it is about to be given,
+        before it has been given it, so it must decide on the request body alone
+        and must not raise: a body it cannot read is not a read it can vouch
+        for, and the safe answer there is the default one.
+        """
+        return True
 
     def get_current_user(self):
         """
@@ -449,30 +506,38 @@ class BaseHandler(
             )
 
 
+# JSON permits only space, tab, line feed, and carriage return (RFC 8259).
+# ``str.strip()`` also drops a non-breaking space and other Unicode spaces,
+# which would turn a body of those into ``{}`` and let a write proceed.
+_JSON_WHITESPACE = " \t\r\n"
+
+
 def _decode_json_body(body, blank_body_reason=None, *, label="request body"):
     """Return a request body decoded into a dict of arguments.
 
     Shared by handlers whose bodies are JSON objects, so an empty body is read
     as an empty object and each handler decides on its own whether the arguments
-    it needs are missing. Anything else that is not a JSON object is the caller's
-    error: without this check, malformed JSON or a bare list would surface as an
-    unhandled exception and a 500 rather than a 400 naming what was wrong with
-    the request.
+    it needs are missing. Only JSON whitespace is trimmed, so a non-breaking
+    space or any other Unicode space stays in the text and is rejected.
+    Anything else that is not a JSON object is the caller's error: without
+    this check, malformed JSON, a bare list, or nesting past the decoder's
+    recursion limit would surface as an unhandled exception and a 500 rather
+    than a 400 naming what was wrong with the request.
 
     ``blank_body_reason`` names the reason a blank body -- empty, or nothing
-    but whitespace once decoded, which is wider than what byte-wise whitespace
-    covers -- is refused instead of read as an empty object. Routes such as
-    ``/close`` and ``/socket_wrap`` pass it so an empty body is not accepted.
-    Refusing the body here, where it is decoded, is what keeps what the guard
-    refuses from ever differing from what the decoder would read.
+    but JSON whitespace once decoded -- is refused instead of read as an empty
+    object. Routes such as ``/close`` and ``/socket_wrap`` pass it so an empty
+    body is not accepted. Refusing the body here, where it is decoded, is what
+    keeps what the guard refuses from ever differing from what the decoder
+    would read.
     """
     if body is None:
         if blank_body_reason is not None:
             raise tornado.web.HTTPError(400, reason=blank_body_reason)
         return {}
     try:
-        text = tornado.escape.to_basestring(body)
-        if not text.strip():
+        text = tornado.escape.to_basestring(body).strip(_JSON_WHITESPACE)
+        if not text:
             if blank_body_reason is not None:
                 raise tornado.web.HTTPError(400, reason=blank_body_reason)
             return {}

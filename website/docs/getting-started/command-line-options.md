@@ -24,6 +24,24 @@ The following options can be provided to the server:
 | `-save_threshold` | Save an environment early once it has taken this many updates (default = 50), so a busy one is not left unsaved for a whole interval. Set to 0 to disable |
 | `-use_forwarded_client_ip` | Flag to trust the client address a reverse proxy forwards (`X-Forwarded-For` / `X-Real-IP`), so per-client limits such as the login lockout count each visitor separately instead of pooling everyone behind the proxy. Only enable it when the server is reachable solely through a proxy that overwrites those headers, since a client that could set them itself would otherwise send a new address on every attempt and never be counted |
 | `-env_idle_seconds` | Drop a saved environment from memory once nothing has touched it for this many seconds; it is read back from disk on next use (default = 0, keep every loaded environment in memory; otherwise at least 10) |
+| `-max_poll_queue_bytes` | Maximum queued payload bytes per HTTP polling session (default 0, unlimited) |
+| `-max_poll_queue_messages` | Maximum queued messages per HTTP polling session (default 0, unlimited) |
+
+## Polling queues
+
+For example, `visdom -max_poll_queue_bytes 16777216 -max_poll_queue_messages 1000`
+allows each polling viewer or Python source up to 16 MiB of encoded message
+payloads and 1,000 messages between polls. The byte count excludes Python object
+overhead and the HTTP response envelope. Each successful poll drains the queue.
+
+If the next message would exceed either limit, the server clears the queue and
+closes that session. A poll on the old session reports `closed`. A viewer can
+reconnect and reload the latest environment. Unread source events cannot be
+replayed. Other sessions and WebSockets are unaffected.
+
+The initial handshake and environment load also count. A single oversized pane
+can close a fresh session. Set limits high enough for a complete dashboard load
+and normal traffic between polls, or leave either limit at zero to disable it.
 
 ## Saving
 

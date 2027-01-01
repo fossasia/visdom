@@ -32,6 +32,7 @@ from typing import (
     Mapping,
     Optional,
     Set,
+    SupportsIndex,
     Text,
     Tuple,
     Type,
@@ -316,6 +317,9 @@ class AsyncVisdom:
     async def get_window_data(
         self, win: _OptStr = ..., env: _OptStr = ...
     ) -> _SendReturn: ...
+    async def get_window_history(
+        self, win: Text, env: _OptStr = ..., *, offset: int = ..., limit: int = ...
+    ) -> Optional[_SendReturn]: ...
     async def set_window_data(
         self, data: Any, win: _OptStr = ..., env: _OptStr = ...
     ) -> _SendReturn: ...
@@ -377,13 +381,13 @@ class AsyncVisdom:
         opts: _OptOps = ...,
     ) -> _SendReturn: ...
     async def update_image_slider(
-        self, win: Text, index: Union[int, float], env: _OptStr = ...
+        self, win: Text, index: Union[int, float, Tensor], env: _OptStr = ...
     ) -> _SendReturn: ...
     async def images(
         self,
         tensor: Tensor,
         nrow: int = ...,
-        padding: int = ...,
+        padding: SupportsIndex = ...,
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
