@@ -81,3 +81,67 @@ def test_index_is_local_and_cleared_on_shutdown(app, tmp_path):
     finally:
         other.server_state.close_connections()
         other.server_state.shutdown_storage()
+
+
+def test_direct_registration_replacement_and_removal(app):
+    from testutils.fakes import FakeSocket
+
+    viewer = open_sub(app)
+    first = FakeSocket(eid="first")
+    second = FakeSocket(eid="second")
+    app.subs.update({"direct": first})
+    broadcast(viewer, "first", "first")
+    app.subs["direct"] = second
+    broadcast(viewer, "stale", "first")
+    broadcast(viewer, "second", "second")
+    assert app.subs.pop("direct") is second
+    broadcast(viewer, "removed", "second")
+    assert list(first.messages) == ["first"]
+    assert list(second.messages) == ["second"]
+
+
+@pytest.mark.parametrize("selection", [["first"], {"first": True}, {"first"}])
+def test_selection_mutation_requires_assignment(app, selection):
+    viewer = open_sub(app)
+    viewer.eid = selection
+
+    def add(container, eid):
+        if isinstance(container, list):
+            container.append(eid)
+        elif isinstance(container, dict):
+            container[eid] = True
+        else:
+            container.add(eid)
+
+    add(selection, "caller")
+    copy = viewer.eid
+    add(copy, "getter")
+
+    viewer.messages.clear()
+    for eid in ["first", "caller", "getter"]:
+        broadcast(viewer, eid, eid)
+    assert viewer.eid != selection
+    assert viewer.eid != copy
+    assert list(viewer.messages) == ["first"]
+    viewer.eid = copy
+    broadcast(viewer, "getter", "getter")
+    assert list(viewer.messages) == ["first", "getter"]
+
+
+def test_live_hparams_writer_uses_index(app):
+    from visdom.server.handlers.experiments_handler import LivePaneWriter
+    from visdom.utils.server_utils import publish_window
+
+    viewer = open_sub(app)
+    unrelated = open_sub(app)
+    unrelated.eid = "elsewhere"
+    unrelated.messages.clear()
+    viewer.messages.clear()
+
+    writer = LivePaneWriter(app.server_state)
+    with patch.object(SocketWrapper, "eid", new_callable=PropertyMock) as selection:
+        selection.return_value = "main"
+        publish_window(writer, {"id": "hparams", "type": "hparams"}, "main")
+        assert selection.call_count == 0
+    assert len(viewer.messages) == 1
+    assert not unrelated.messages

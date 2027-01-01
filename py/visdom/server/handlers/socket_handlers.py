@@ -970,11 +970,16 @@ class SocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
 
     @property
     def eid(self):
-        return self._eid
+        selection = self._eid
+        return (
+            selection.copy() if isinstance(selection, (list, dict, set)) else selection
+        )
 
     @eid.setter
     def eid(self, selection):
-        self.server_state.update_subscriber_selection(self, self._eid, selection)
+        if isinstance(selection, (list, dict, set)):
+            selection = selection.copy()
+        self.server_state.update_subscriber_selection(self, selection)
         self._eid = selection
 
     def on_close(self):

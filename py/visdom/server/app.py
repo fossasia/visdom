@@ -259,6 +259,7 @@ class Application(tornado.web.Application):
             max_poll_queue_bytes=max_poll_queue_bytes,
             max_poll_queue_messages=max_poll_queue_messages,
         )
+        self.subs = self.server_state.subs
         self.server_state.live_updates = make_live_queue(self.server_state)
 
         self.workspace_env_manager = WorkspaceEnvManager(
