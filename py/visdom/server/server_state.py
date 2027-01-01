@@ -87,6 +87,10 @@ class StateAccessorsMixin:
         return self.server_state.webhook_policy
 
     @property
+    def pending_webhooks(self):
+        return self.server_state.pending_webhooks
+
+    @property
     def wrap_socket(self):
         return self.server_state.wrap_socket
 
@@ -180,6 +184,7 @@ class ServerState:
         max_poll_queue_bytes=0,
         max_poll_queue_messages=0,
         webhook_policy=None,
+        pending_webhooks=None,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
@@ -206,6 +211,9 @@ class ServerState:
         self.webhook_policy = (
             WebhookPolicy() if webhook_policy is None else webhook_policy
         )
+        # Webhook deliveries in flight, held so they are not garbage-collected.
+        # Workspaces share their server's set, so one drain covers them all.
+        self.pending_webhooks = set() if pending_webhooks is None else pending_webhooks
         if env_idle_seconds < 0 or 0 < env_idle_seconds < MIN_ENV_IDLE_SECONDS:
             raise ValueError(
                 "env_idle_seconds must be 0 (off) or at least %d seconds"

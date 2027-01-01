@@ -16,10 +16,10 @@ path, so a failed delivery must log the receiver without it.
 import asyncio
 import json
 import logging
-from unittest import mock
+from types import SimpleNamespace
 
 import pytest
-from tornado.httpclient import HTTPClientError
+from tornado.httpclient import HTTPClientError, HTTPRequest
 
 from visdom.server import webhooks
 from visdom.server.webhooks import post_alert, redact_url, webhook_body
@@ -48,15 +48,15 @@ class FakeClient:
         self.requests = []
         self.error = error
 
-    async def fetch(self, request):
-        self.requests.append(request)
+    async def fetch(self, url, raise_error=True, **kwargs):
+        self.requests.append(HTTPRequest(url, **kwargs))
         if self.error is not None:
             raise self.error
+        return SimpleNamespace(code=200)
 
 
 def deliver(url, client):
-    with mock.patch.object(webhooks, "AsyncHTTPClient", lambda: client):
-        asyncio.run(post_alert(url, PAYLOAD))
+    asyncio.run(post_alert(url, PAYLOAD, client=client))
 
 
 class TestBody:

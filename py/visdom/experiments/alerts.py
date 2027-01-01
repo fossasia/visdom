@@ -735,6 +735,10 @@ class AlertEvent:
     later observation -- in the batch this event came out of, even -- can
     improve it, leaving the notification quoting a best that was never the
     one the rule stalled against.
+
+    ``fire_count`` and ``fired_at`` are read off the rule for the same reason:
+    the webhook body reports the firing this event is, and the rule may have
+    fired again by the time that body is built.
     """
 
     alert: Alert
@@ -742,6 +746,8 @@ class AlertEvent:
     step: Optional[int] = None
     best: Optional[float] = None
     since_best: Optional[int] = None
+    fire_count: Optional[int] = None
+    fired_at: Optional[float] = None
 
     def __post_init__(self):
         # The rule goes on folding after it fires, so the event keeps its own
@@ -752,6 +758,10 @@ class AlertEvent:
             object.__setattr__(self, "best", self.alert.best)
         if self.since_best is None:
             object.__setattr__(self, "since_best", self.alert.since_best)
+        if self.fire_count is None:
+            object.__setattr__(self, "fire_count", self.alert.fire_count)
+        if self.fired_at is None:
+            object.__setattr__(self, "fired_at", self.alert.last_fired_at)
 
 
 def _read_condition(condition: Any, threshold: Any) -> tuple:
@@ -854,10 +864,14 @@ def observe(alert: Alert, value: Any, step: Optional[int] = None) -> bool:
     holding -- a run that is already over its threshold is the one that
     starts logging nulls -- and resetting on it would re-arm the rule and
     spend a second notification on the same run. A value of the wrong kind
-    still breaks the streak: that is a metric logged as something other than
-    a number, not arithmetic that went wrong.
+    still breaks the streak for a threshold rule: that is a metric logged as
+    something other than a number, not arithmetic that went wrong. It does not
+    break a stall, since a value that is not a number is not an improvement.
     """
     if alert.condition != CONDITION_NAN and _is_diverged(value):
+        return False
+
+    if alert.condition == CONDITION_STALLED and _as_number(value) is None:
         return False
 
     if _matches(alert, value):
@@ -978,8 +992,9 @@ def describe(event: AlertEvent, env_id: Optional[str] = None) -> str:
         # "has not improved" says nothing about where the metric now sits.
         now = "" if event.value is None else " is {0} and".format(_written(event.value))
         best = "" if event.best is None else " (best {0})".format(_written(event.best))
-        return "{0}{1}{2} has not improved in {3} observations{4}{5}".format(
-            where, alert.key, now, event.since_best, best, at
+        unit = "observation" if event.since_best == 1 else "observations"
+        return "{0}{1}{2} has not improved in {3} {4}{5}{6}".format(
+            where, alert.key, now, event.since_best, unit, best, at
         )
 
     held = (

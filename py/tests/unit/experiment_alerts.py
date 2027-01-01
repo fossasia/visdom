@@ -451,6 +451,10 @@ class TestAlertValidation:
         with pytest.raises(ValueError):
             Alert.from_dict({"metric": "loss", "condition": "nan", "best": "low"})
 
+    def test_a_blank_metric_name_is_still_refused(self):
+        with pytest.raises(ValueError):
+            Alert(key="   ", condition="nan")
+
 
 class TestWebhookRules:
     """The url half of a rule: required by one action and refused by the other.
@@ -704,6 +708,12 @@ class TestStalledCondition:
         assert feed(alert, [9007199254740993, 9007199254740992]) == []
         assert alert.best == 9007199254740992
 
+    def test_a_non_numeric_observation_does_not_re_arm_the_stall_watch(self):
+        # The string must not reset the streak, or the stall fires twice.
+        alert = build_alert("loss", "stalled", patience=2)
+        assert feed(alert, [1.0, 1.5, 1.5, "n/a", 1.5]) == [2]
+        assert alert.fire_count == 1
+
 
 class TestDebounce:
     def test_the_condition_has_to_hold_for_the_whole_streak(self):
@@ -833,8 +843,7 @@ class TestDescribe:
         evaluate(Record(rule), [("loss", 0.5)], step=1)
         fired = evaluate(Record(rule), [("loss", 0.75)], step=2)
         assert describe(fired[0]) == (
-            "loss is 0.75 and has not improved in 1 observations "
-            "(best 0.5) at step 2"
+            "loss is 0.75 and has not improved in 1 observation " "(best 0.5) at step 2"
         )
 
     def test_a_stall_message_names_the_best_at_the_time_it_fired(self):
@@ -845,7 +854,7 @@ class TestDescribe:
         evaluate(experiment, [("acc", 0.90)], step=1)
         fired = evaluate(experiment, [("acc", 0.80), ("acc", 0.95)], step=2)
         assert describe(fired[0], env_id="run-7") == (
-            "run-7: acc is 0.8 and has not improved in 1 observations "
+            "run-7: acc is 0.8 and has not improved in 1 observation "
             "(best 0.9) at step 2"
         )
 
@@ -937,8 +946,16 @@ class TestDescribe:
         alert = build_alert("count", "stalled", patience=1, goal=GOAL_MAX)
         feed(alert, [9007199254740993])
         assert describe(AlertEvent(alert, 9007199254740992, 2, since_best=1)) == (
-            "count is 9007199254740992 and has not improved in 1 observations "
+            "count is 9007199254740992 and has not improved in 1 observation "
             "(best 9007199254740993) at step 2"
+        )
+
+    def test_a_stall_message_pluralises_only_above_one(self):
+        two = build_alert("acc", "stalled", patience=2)
+        feed(two, [0.5, 0.5, 0.5])
+        assert describe(AlertEvent(two, 0.5, 9), env_id="run-7") == (
+            "run-7: acc is 0.5 and has not improved in 2 observations "
+            "(best 0.5) at step 9"
         )
 
 
@@ -1512,3 +1529,101 @@ class TestPublicWebhookUrl:
         assert comparison["experiments"][0]["alerts"][0]["url"] == (
             "https://h.example.com/***"
         )
+
+
+class TestExactObservations:
+    def test_an_integer_observation_keeps_its_precision_against_a_float_threshold(self):
+        # float(9007199254740993) rounds to the threshold, and this rule would
+        # never fire. The integer is compared as it was logged.
+        experiment = Record(build_alert("loss", "> 9007199254740992"))
+        fired = evaluate(experiment, [("loss", 9007199254740993)])
+        assert len(fired) == 1
+
+    @pytest.mark.parametrize("reloaded", [False, True], ids=["built", "reloaded"])
+    @pytest.mark.parametrize(
+        "value, fires",
+        [
+            (9007199254740992, False),
+            (9007199254740993, True),
+            (9007199254740994, False),
+        ],
+    )
+    def test_an_integer_equality_rule_fires_on_the_exact_value_only(
+        self, value, fires, reloaded
+    ):
+        alert = build_alert("count", "== 9007199254740993")
+        if reloaded:
+            alert = Alert.from_dict(json.loads(json.dumps(alert.to_dict())))
+        fired = evaluate(Record(alert), [("count", value)])
+        assert bool(fired) is fires
+
+    @pytest.mark.parametrize("operand", ["1" + "0" * 400, "0" * 5000 + "1"])
+    def test_an_integer_too_long_to_compare_is_refused(self, operand):
+        with pytest.raises(ValueError):
+            parse_condition("== " + operand)
+
+    def test_an_integer_at_the_threshold_does_not_fire_a_greater_than_rule(self):
+        experiment = Record(build_alert("loss", "> 9007199254740992"))
+        assert evaluate(experiment, [("loss", 9007199254740992)]) == []
+
+    def test_a_message_writes_a_value_in_full_where_twelve_digits_would_hide_it(self):
+        alert = build_alert("loss", "> 1")
+        assert describe(AlertEvent(alert, 1.0000000000000002)) == (
+            "loss is 1.0000000000000002, > 1"
+        )
+
+
+class TestFiringSnapshot:
+    def test_an_event_keeps_the_firing_it_was_made_for(self):
+        # The first event must still report its own firing.
+        experiment = Record(build_alert("loss", "> 2.0"))
+        first = evaluate(experiment, [("loss", 2.5)])
+        fired_at_first = experiment.alerts[0].last_fired_at
+
+        evaluate(experiment, [("loss", 1.0), ("loss", 2.5)])
+
+        assert first[0].fire_count == 1
+        assert first[0].fired_at == fired_at_first
+        assert experiment.alerts[0].fire_count == 2
+
+
+class TestFoldOnEveryLoggingPath:
+    def test_a_rule_folds_when_the_caller_collects_no_events(self):
+        # log_metric passes no list. The streak and the fire count are part of
+        # the record, so they advance whether or not anyone collects the event.
+        env = {"jsons": {}, "reload": {}}
+        store, _ = live_store(env)
+        store.set_alert("run-7", build_alert("loss", "nan"))
+
+        store.log_metric("run-7", "loss", None)
+
+        assert store.get_alerts("run-7")[0].fire_count == 1
+
+
+class TestFailedWriteDoesNotSpendAFiring:
+    def test_a_retry_after_a_failed_write_fires_again(self):
+        env = {"jsons": {}, "reload": {}}
+        saves = []
+
+        def persist(eid, env_data):
+            saves.append(eid)
+            if len(saves) == 2:
+                raise OSError("disk full")
+
+        store = ExperimentStore(
+            ExplodingStore(),
+            env_provider=lambda _eid: env,
+            persist=persist,
+        )
+        store.set_alert("run-7", build_alert("loss", "> 2.0"))
+
+        failed = []
+        with pytest.raises(OSError):
+            store.log_metrics("run-7", {"loss": 2.5}, fired=failed)
+        assert failed == []
+        assert store.get_alerts("run-7")[0].fire_count == 0
+
+        retried = []
+        store.log_metrics("run-7", {"loss": 2.5}, fired=retried)
+        assert len(retried) == 1
+        assert store.get_alerts("run-7")[0].fire_count == 1

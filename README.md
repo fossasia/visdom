@@ -228,8 +228,8 @@ Requires `-enable_login`.
 13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
 14. `-use_frontend_client_polling` : Have the browser use HTTP polling instead of WebSockets.
 15. `-allow_webhooks` : Let metric alert rules post to a webhook when they fire. Off by default, so an upgrade adds no outbound traffic until an operator asks for it; the hosts that may be reached still have to be named with `-webhook_hosts`.
-16. `-webhook_hosts` : Comma-separated hosts an alert webhook may be posted to, for example `hooks.slack.com,.example.com`. An entry with a leading dot matches that domain and its subdomains. Empty (the default) refuses every target, so this is required alongside `-allow_webhooks`.
-17. `-allow_local_webhooks` : Allow webhook targets that are loopback, link-local or private addresses. Refused by default. The refusal applies to literal addresses and `localhost` names only: a hostname in `-webhook_hosts` is posted to wherever it resolves, so name only hosts you trust there. It does not skip `-webhook_hosts`.
+16. `-webhook_hosts` : Comma-separated hosts an alert webhook may be posted to, for example `hooks.slack.com,.example.com`. An entry with a leading dot matches that domain and its subdomains. Empty (the default) refuses every target, so this is required alongside `-allow_webhooks`. A `hooks.slack.com` or Discord webhook is sent the message in the field that service reads (`text` or `content`); any other host gets the generic JSON body.
+17. `-allow_local_webhooks` : Allow webhook targets that are loopback, link-local or private addresses. Refused by default. The check is made on the addresses a host resolves to at the moment the request connects, so a hostname that resolves to a loopback, link-local (including the cloud metadata address `169.254.169.254`) or private address is refused as well, not only the literal address. It does not skip `-webhook_hosts`.
 
 Frontend polling reads one message batch at a time to preserve update order.
 While a batch is pending, a heartbeat every 5 seconds keeps the session alive
@@ -311,6 +311,11 @@ python example/demo.py
 The same showcase for the asyncio client — concurrent plots, a single-request append loop and a coroutine event handler — is in [`example/async_demo.py`](example/async_demo.py); see [Async usage](#async-usage-python-only).
 ```bash
 python example/async_demo.py
+```
+
+Metric alerts have their own demo — a threshold with a debounce in front of it, a metric that diverges, one that stops improving, and the same rule delivered to a webhook — in [`example/alerts_example.py`](example/alerts_example.py); see [`vis.set_alert`](#visset_alert).
+```bash
+python example/alerts_example.py
 ```
 
 
@@ -2141,13 +2146,31 @@ Arguments:
 - `patience`: Observations without an improvement before `stalled` fires. Defaults to `10`, and applies to that condition alone.
 - `goal`: Which direction counts as an improvement for `stalled`, `"min"` (the default, for a loss) or `"max"` (for an accuracy). Applies to that condition alone.
 - `action`: How the firing is delivered. `"toast"` (the default) is a notification in every browser watching that environment. `"webhook"` POSTs the firing as JSON to `url` instead, which is the one that reaches you when no browser is open.
-- `url`: Where a `"webhook"` rule posts to, `http` or `https`. Required by that action and refused by `"toast"`, which posts nowhere. The server makes the request, so where it may post is the operator's decision, not the rule author's: a webhook rule is refused with `403` unless the server was started with `-allow_webhooks` and the url's host is named in `-webhook_hosts`. Loopback, link-local and private addresses written as literal addresses or `localhost` are refused on top of that unless it was also started with `-allow_local_webhooks`; a hostname is not resolved for this check. A `hooks.slack.com` url is posted `{"text": message}` and a Discord webhook url `{"content": message}`, which is what those services display; any other receiver gets the generic JSON payload with the env, metric, condition, threshold, value, step and message.
+- `url`: Where a `"webhook"` rule posts to, `http` or `https`. Required by that action and refused by `"toast"`, which posts nowhere. The server makes the request, so where it may post is the operator's decision, not the rule author's: a webhook rule is refused with `403` unless the server was started with `-allow_webhooks` and the url's host is named in `-webhook_hosts`. Loopback, link-local and private addresses are refused on top of that unless it was also started with `-allow_local_webhooks`, whether written in the url or reached by resolving its hostname. A `hooks.slack.com` url is posted `{"text": message}` and a Discord webhook url `{"content": message}`, which is what those services display; any other receiver gets the generic JSON payload with the env, metric, condition, threshold, value, step and message.
 - `message`: Replaces the generated text with one of your own, in the toast and in the webhook body alike.
 - `env`: Environment whose metrics to watch. Defaults to the client's env.
 
 Setting the same metric and condition again replaces that rule and resets its streak; a metric may carry several rules of different conditions at once. An environment is limited to 20 rules. Returns the environment's complete rule list. A webhook `url` comes back as its scheme and host followed by `/***`: the path of a Slack or Discord URL is the secret that posts to the channel, so a read never returns it.
 
-Rules live on the experiment record, so they are persisted, forked and restored with the environment, and a restarted server picks up a streak where it left off. A finished experiment refuses a new rule — it will record no further observations, so the rule could never fire.
+Rules live on the experiment record, so they are persisted and forked with the environment, and a restarted server picks up a streak where it left off. Uploading an environment JSON file restores the windows and layout only; the rules on its experiment record are not carried over by that upload. A finished experiment refuses a new rule — it will record no further observations, so the rule could never fire.
+
+A `"webhook"` rule POSTs one JSON body per firing:
+
+```json
+{
+  "env": "run-7",
+  "metric": "val_loss",
+  "condition": ">",
+  "threshold": 2.0,
+  "value": 2.5,
+  "step": 4,
+  "message": "run-7: val_loss is 2.5, > 2.0 at step 4",
+  "fire_count": 1,
+  "fired_at": 1700000000.0
+}
+```
+
+`message` is the same sentence the toast would have shown, since a chat endpoint renders a body it does not understand as nothing at all; the rest is the firing taken apart, so a receiver that is a program does not have to parse the sentence back. Nothing from the rule reaches the request except its url: the method, headers and body are the server's, redirects are not followed, and the request is given a short timeout. Nobody waits for the answer — an endpoint that is down or slow leaves `log_metrics` answering normally with the observation recorded, and the failure in the server log.
 
 #### vis.list_alerts
 

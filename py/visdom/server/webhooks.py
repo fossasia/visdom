@@ -6,7 +6,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Whether the server may post a webhook, and where.
+"""Whether the server may post a webhook, where, and the posting itself.
 
 A rule's url is shape-checked where the rule is built
 (:func:`visdom.experiments.alerts.parse_webhook_url`). What is decided here is
@@ -24,12 +24,15 @@ unreadable, and it does: it reloads, and it is refused when it tries to go
 out.
 """
 
+import asyncio
 import ipaddress
 import json
 import logging
+import socket
 from urllib.parse import urlsplit
 
-from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
+from tornado.httpclient import AsyncHTTPClient, HTTPClientError
+from tornado.netutil import Resolver
 
 from visdom.utils.shared_utils import NanSafeEncoder
 
@@ -38,9 +41,16 @@ logger = logging.getLogger(__name__)
 # Hostnames that name this machine without being an address.
 LOCAL_NAMES = ("localhost", "localhost.localdomain", "ip6-localhost")
 
-# Seconds a webhook post may take before it is given up on. A rule fires on
-# the loop's clock, so a slow receiver must not hold anything open for it.
-WEBHOOK_TIMEOUT = 10.0
+# A webhook is a courtesy to a third party rather than part of the observation
+# the caller asked to have recorded, so it is kept on a short leash.
+CONNECT_TIMEOUT = 2
+REQUEST_TIMEOUT = 5
+
+# How long a shutdown waits for deliveries already in flight.
+SHUTDOWN_DRAIN = 2
+
+# The most deliveries that may be in flight at once.
+MAX_PENDING = 100
 
 
 def redact_url(url):
@@ -117,35 +127,6 @@ def _failure_reason(error):
     return type(error).__name__
 
 
-async def post_alert(url, payload):
-    """POST ``payload`` to ``url`` as JSON; a failure is logged, never raised.
-
-    The caller has already committed the observation that fired the rule, so
-    a receiver that is down or refuses the post cannot fail the request that
-    logged it. Redirects are not followed: a redirect would send the payload
-    to a destination the policy never looked at.
-
-    The log line names the receiver by scheme and host only, and the failure
-    by its status or type: the rest of the url is the webhook's secret.
-    """
-    request = HTTPRequest(
-        url,
-        method="POST",
-        body=json.dumps(webhook_body(url, payload), cls=NanSafeEncoder),
-        headers={"Content-Type": "application/json"},
-        request_timeout=WEBHOOK_TIMEOUT,
-        follow_redirects=False,
-    )
-    try:
-        await AsyncHTTPClient().fetch(request)
-    except Exception as error:
-        logger.warning(
-            "could not deliver the webhook alert to %s: %s",
-            redact_url(url),
-            _failure_reason(error),
-        )
-
-
 def _is_local_address(host):
     """Whether ``host`` is a literal address that never leaves the network.
 
@@ -161,12 +142,10 @@ def _is_local_address(host):
     IPv4 address written as IPv6 (``::ffff:127.0.0.1``) is judged as the
     IPv4 address it carries.
 
-    A *name* that resolves to one of these is not caught here, because the
-    resolution would be a blocking call on the event loop and the answer can
-    change between the check and the request anyway. So a name on the
-    allowlist is posted to wherever it resolves, private or not, and
-    ``-allow_local_webhooks`` does not change that: the allowlist is what
-    actually bounds where this server posts, and this is the floor under it.
+    A *name* is not judged here: it is judged where it resolves, by
+    :class:`_CheckedResolver`, which applies this same test to the addresses
+    the connection would use. The allowlist is what actually bounds where this
+    server posts; this is the floor under it.
     """
     try:
         address = ipaddress.ip_address(host)
@@ -220,9 +199,7 @@ class WebhookPolicy:
       private targets are refused unless the operator opts in. Opting in does
       not skip the allowlist; it only stops the address range itself being the
       refusal, which is what lets an operator point a rule at a relay running
-      beside the server. Only literal addresses and ``localhost`` names are
-      judged this way: an allowlisted hostname is not resolved, so it is
-      posted to wherever it points (see :func:`_is_local_address`).
+      beside the server.
 
     An entry matches a host exactly, case-insensitively. An entry written with
     a leading dot (``.example.com``) matches that domain and its subdomains,
@@ -289,3 +266,193 @@ class WebhookPolicy:
                 "-webhook_hosts".format(host)
             )
         return None
+
+
+def payload(event, env_id, message):
+    """The JSON body one firing is posted as.
+
+    ``message`` is the sentence the toast would have carried, since a chat
+    endpoint renders a body it does not understand as nothing at all; the rest
+    is the firing taken apart for a receiver that is a program. The firing
+    count and time are the event's own, not the rule's: the rule may have fired
+    again while this body was waiting to be sent.
+    """
+    alert = event.alert
+    return {
+        "env": env_id,
+        "metric": alert.key,
+        "condition": alert.condition,
+        "threshold": alert.threshold,
+        "value": event.value,
+        "step": event.step,
+        "message": message,
+        "fire_count": event.fire_count,
+        "fired_at": event.fired_at,
+    }
+
+
+class DestinationRefused(Exception):
+    """A name that resolved to an address this server does not post to."""
+
+
+class _CheckedResolver(Resolver):
+    """Resolves a webhook host, refusing the answers that are not allowed.
+
+    The check sits where the connection is made, not beside the hostname
+    check. The addresses this returns are the only ones the client connects
+    to, so a name that resolves to an internal address is refused here
+    whatever the name looks like, and a later answer cannot be swapped in
+    between the check and the connection. Literal addresses go through the
+    same resolution, so they are covered too.
+    """
+
+    def initialize(self, allow_local=False):
+        self.allow_local = allow_local
+        self._inner = Resolver()
+
+    async def resolve(self, host, port, family=socket.AF_UNSPEC):
+        answers = await self._inner.resolve(host, port, family)
+        if not self.allow_local:
+            for _family, sockaddr in answers:
+                if _is_local_address(sockaddr[0]):
+                    raise DestinationRefused(
+                        "resolved to an address that is not on the network"
+                    )
+        return answers
+
+
+def _new_client(allow_local):
+    """A client whose connections are checked as the policy says."""
+    return AsyncHTTPClient(
+        force_instance=True, resolver=_CheckedResolver(allow_local=allow_local)
+    )
+
+
+def _unreachable(error):
+    """Why a request got no answer, as a sentence that names no url.
+
+    The exception's own text is left out: a client's message can carry the url
+    it was given, and for a chat endpoint that url is the secret.
+    """
+    if isinstance(error, DestinationRefused):
+        return "was refused: {0}".format(error)
+    if error is None:
+        return "could not be reached"
+    return "could not be reached ({0})".format(_failure_reason(error))
+
+
+async def post(url, body, client=None, allow_local=False):
+    """POST one webhook. Answers with what went wrong, never by raising.
+
+    Nothing from the rule reaches the request except its url: the method, the
+    headers and the body are the server's own, redirects are not followed so an
+    allowlisted host cannot bounce the request elsewhere, and the timeouts are
+    short because nobody is waiting on the answer. ``allow_local`` is the
+    policy's answer, and it decides which resolved addresses the connection may
+    use when this function makes its own client.
+
+    The reason it returns names no part of the url and no raw exception text,
+    since either can carry the secret a chat endpoint keeps in its path.
+    """
+    owned = client is None
+    if owned:
+        client = _new_client(allow_local)
+    try:
+        response = await client.fetch(
+            url,
+            method="POST",
+            body=json.dumps(webhook_body(url, body), cls=NanSafeEncoder),
+            headers={"Content-Type": "application/json"},
+            follow_redirects=False,
+            connect_timeout=CONNECT_TIMEOUT,
+            request_timeout=REQUEST_TIMEOUT,
+            raise_error=False,
+        )
+    except Exception as error:
+        # ``raise_error=False`` covers a refused connection, not a url the
+        # client cannot start on at all, nor a destination the resolver refused.
+        return _unreachable(error)
+    finally:
+        if owned:
+            client.close()
+
+    code = getattr(response, "code", None)
+    if code == 599:
+        # Tornado's code for a request that got no answer at all.
+        return _unreachable(getattr(response, "error", None))
+    if 200 <= code < 300:
+        return None
+    if 300 <= code < 400:
+        return "answered {0} with a redirect, which is not followed".format(code)
+    return "answered {0}".format(code)
+
+
+async def post_alert(url, body, client=None, allow_local=False):
+    """One delivery attempt, with its failure ending in the log."""
+    refusal = await post(url, body, client=client, allow_local=allow_local)
+    if refusal is not None:
+        logger.warning("the alert webhook to %s %s", redact_url(url), refusal)
+
+
+def dispatch(policy, event, env_id, message, pending, client=None):
+    """Send one fired rule to its webhook, without waiting for the answer.
+
+    The observation is recorded either way, so an endpoint that is down is no
+    reason to fail the training loop that logged a number: the task is started,
+    registered in ``pending`` so nothing garbage-collects it mid-flight, and
+    its failure ends in a log line. The policy is asked again here, and not
+    only at set time, because a rule outlives the flags it was set under.
+    """
+    refusal = policy.refusal(event.alert.url)
+    if refusal is not None:
+        logger.warning(
+            "not posting the alert for %r in %r: %s",
+            event.alert.key,
+            env_id,
+            refusal,
+        )
+        return None
+
+    if len(pending) >= MAX_PENDING:
+        logger.warning(
+            "skipping the alert webhook for %r in %r: %d already in flight",
+            event.alert.key,
+            env_id,
+            len(pending),
+        )
+        return None
+
+    body = payload(event, env_id, message)
+    try:
+        task = asyncio.ensure_future(
+            post_alert(
+                event.alert.url,
+                body,
+                client=client,
+                allow_local=policy.allow_local,
+            )
+        )
+    except RuntimeError:
+        # No running loop to attach to, and still not a reason to fail the
+        # thing that fired.
+        logger.warning(
+            "could not schedule the alert webhook for %r in %r", event.alert.key, env_id
+        )
+        return None
+    pending.add(task)
+    task.add_done_callback(pending.discard)
+    return task
+
+
+async def drain(pending, timeout=None):
+    """Wait for the deliveries already in flight.
+
+    For the two callers that have to: a test asserting on what arrived, and a
+    shutdown that would rather let a POST finish than kill it in flight.
+    """
+    while awaiting := list(pending):
+        if timeout is None:
+            await asyncio.gather(*awaiting, return_exceptions=True)
+        else:
+            await asyncio.wait(awaiting, timeout=timeout)
+            return

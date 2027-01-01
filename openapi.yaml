@@ -867,7 +867,14 @@ paths:
         `POST /experiments/log` with `action: metrics`. A `toast` rule that
         fires broadcasts a `notification` command to the WebSocket and polling
         clients watching that environment; a `webhook` rule POSTs to its url
-        instead. Defining a rule on an experiment
+        instead, one JSON body per firing, carrying `env`, `metric`,
+        `condition`, `threshold`, `value`, `step`, `message`, `fire_count` and
+        `fired_at`. `message` is the same sentence the toast would have
+        carried. The request is the server's own — a fixed method, no
+        caller-chosen headers, redirects not followed, a short timeout — and
+        nothing waits for the answer: a webhook endpoint that is down or slow
+        leaves this call answering 200 with the observation recorded, and the
+        failure in the server log. Defining a rule on an experiment
         that has finished is refused with 409: it would never record another
         observation for the rule to judge. Clearing one is allowed.
       requestBody:
@@ -876,6 +883,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               properties:
                 action:
                   type: string
@@ -900,6 +908,7 @@ paths:
                   description: >
                     Required for `action: set`.
                   required: [metric, condition]
+                  additionalProperties: false
                   properties:
                     metric:
                       type: string
@@ -1007,6 +1016,20 @@ paths:
                       maxLength: 200
                       description: >
                         Replaces the generated notification text.
+                    created_at:
+                      description: Accepted from a rule read back, and ignored.
+                    streak:
+                      description: Accepted from a rule read back, and ignored.
+                    fire_count:
+                      description: Accepted from a rule read back, and ignored.
+                    last_fired_at:
+                      description: Accepted from a rule read back, and ignored.
+                    last_fired_step:
+                      description: Accepted from a rule read back, and ignored.
+                    best:
+                      description: Accepted from a rule read back, and ignored.
+                    since_best:
+                      description: Accepted from a rule read back, and ignored.
               allOf:
                 - if:
                     properties:
@@ -1031,8 +1054,9 @@ paths:
                   $ref: "#/components/schemas/AlertRule"
         "400":
           description: >
-            Unknown action, a missing or malformed `alert` object, an
-            unparseable condition, or a knob that does not apply to the
+            Unknown action, a field the request or its `alert` object does not
+            define (the body names it), a missing or malformed `alert` object,
+            an unparseable condition, or a knob that does not apply to the
             condition given.
         "401":
           description: Authentication required but not provided.

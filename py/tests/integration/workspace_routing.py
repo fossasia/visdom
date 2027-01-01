@@ -325,11 +325,14 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
             "/experiments/alerts",
             {"action": "clear", "eid": "main", "metric": "loss"},
         )
+        left = self.post_as("key-a", "/experiments/alerts", {"eid": "main"})
 
         self.assertEqual(read.code, 200)
         self.assertEqual([rule["metric"] for rule in json.loads(read.body)], [key])
         self.assertEqual(cleared.code, 200)
         self.assertEqual(json.loads(cleared.body), [])
+        self.assertEqual(left.code, 200)
+        self.assertEqual(json.loads(left.body), [])
 
     def test_a_viewer_cannot_clear_an_alert_rule(self):
         self.seed_alert_rule()

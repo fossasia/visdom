@@ -30,6 +30,7 @@ import requests
 
 import visdom
 from visdom.data_model import JSONStore
+from visdom.server import webhooks
 from visdom.server.handlers import socket_handlers, web_handlers
 from visdom.experiments import ExperimentStore
 from visdom.experiments.store import METADATA_KEY
@@ -310,11 +311,52 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual(response.code, 409)
         self.assertFalse(json.loads(response.body)["success"])
 
+    def test_an_environment_that_is_not_named_by_a_string_is_400(self):
+        for action in ("get", "set", "clear"):
+            for eid in (12, ["main"], {"eid": "main"}, True):
+                with self.subTest(action=action, eid=eid):
+                    response = self.post_json(
+                        "/experiments/alerts", {"action": action, "eid": eid}
+                    )
+
+                    self.assertEqual(response.code, 400)
+                    self.assertIn("eid", json.loads(response.body)["error"])
+
+    def test_a_null_environment_is_main(self):
+        self.set_alert(metric="loss", condition="> 2.0")
+
+        response = self.post_json("/experiments/alerts", {"action": "get", "eid": None})
+
+        self.assertEqual(response.code, 200)
+        self.assertEqual([r["metric"] for r in json.loads(response.body)], ["loss"])
+
     def test_a_clear_without_a_metric_is_400(self):
         response = self.post_json(
             "/experiments/alerts", {"action": "clear", "eid": "main"}
         )
         self.assertEqual(response.code, 400)
+
+    def test_an_unknown_key_in_the_alert_is_400_and_named(self):
+        response = self.set_alert(for_step=3)
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("for_step", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_an_unknown_key_in_the_request_is_400_and_named(self):
+        response = self.post_json(
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 2.0"},
+                "bogus": 1,
+            },
+        )
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("bogus", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
 
     def test_an_unknown_action_is_400(self):
         response = self.post_json("/experiments/alerts", {"action": "fire"})
@@ -427,12 +469,9 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
         self.set_alert(action="webhook", url="https://hooks.example.com:8443/old")
         response = self.set_alert(action="webhook", url=url)
         self.assertEqual(response.code, 200, response.body)
-        with mock.patch.object(
-            web_handlers, "post_alert", new_callable=mock.AsyncMock
-        ) as post:
+        with mock.patch.object(web_handlers.webhooks, "dispatch") as dispatch:
             self.log_metric(2.5)
-            self.io_loop.run_sync(lambda: asyncio.sleep(0.05))
-        return [call.args[0] for call in post.call_args_list]
+        return [call.args[1].alert.url for call in dispatch.call_args_list]
 
     def test_a_bare_host_replaces_the_stored_url(self):
         bare = "https://hooks.example.com"
@@ -475,11 +514,11 @@ class TestWebhookRulesWithTheFlags(AlertsTestCase):
     def test_a_webhook_rule_is_posted_and_never_toasted(self):
         posted = []
 
-        async def post_alert(url, payload):
+        async def post_alert(url, payload, **_kwargs):
             posted.append((url, payload))
 
         sub = self.subscribe()
-        with mock.patch.object(web_handlers, "post_alert", post_alert):
+        with mock.patch.object(webhooks, "post_alert", post_alert):
             self.set_alert(action="webhook", url="https://hooks.example.com/t")
             self.log_metric(2.5, step=1)
             # the post is spawned on the loop, so let it run before looking
@@ -734,7 +773,7 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertEqual(
             self.notifications(sub),
             [
-                "main: loss is 0.75 and has not improved in 1 observations "
+                "main: loss is 0.75 and has not improved in 1 observation "
                 "(best 0.5) at step 2"
             ],
         )

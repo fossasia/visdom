@@ -79,8 +79,7 @@ from visdom.utils.server_utils import (
     trim_plot_points,
     with_default_colorscale,
 )
-from visdom.server import internal, metrics, scalar_history
-from visdom.server.webhooks import post_alert
+from visdom.server import internal, metrics, scalar_history, webhooks
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -2518,12 +2517,17 @@ class ExperimentLogHandler(BaseHandler):
         may fail the request -- the observation is already recorded, and the
         caller asked for a metric to be logged, not for an audience.
         """
-        policy = handler.webhook_policy
         for event in fired:
             message = alert_rules.describe(event, env_id=eid)
             try:
                 if event.alert.action == alert_rules.ACTION_WEBHOOK:
-                    ExperimentLogHandler._post_webhook(policy, eid, event, message)
+                    webhooks.dispatch(
+                        handler.webhook_policy,
+                        event,
+                        eid,
+                        message,
+                        handler.pending_webhooks,
+                    )
                 else:
                     notify(handler, message, type="warning", eid=eid)
             except Exception:
@@ -2533,27 +2537,6 @@ class ExperimentLogHandler(BaseHandler):
                     eid,
                     exc_info=True,
                 )
-
-    @staticmethod
-    def _post_webhook(policy, eid, event, message):
-        """Post one fired webhook rule to its url, if the policy still allows it."""
-        url = event.alert.url
-        refusal = policy.refusal(url)
-        if refusal is not None:
-            logger.warning(
-                "not posting the alert %r for env %r: %s", message, eid, refusal
-            )
-            return
-        payload = {
-            "env": eid,
-            "metric": event.alert.key,
-            "condition": event.alert.condition,
-            "threshold": event.alert.threshold,
-            "value": event.value,
-            "step": event.step,
-            "message": message,
-        }
-        IOLoop.current().spawn_callback(post_alert, url, payload)
 
     @check_auth
     @check_readonly_message(
@@ -3027,6 +3010,30 @@ class AlertsHandler(BaseHandler):
 
     VALID_ACTIONS = ("get", "set", "clear")
 
+    # Any other key is refused, so a misspelt ``for_steps`` is not ignored.
+    REQUEST_KEYS = {
+        "get": frozenset({"action", "eid"}),
+        "set": frozenset({"action", "eid", "alert"}),
+        "clear": frozenset({"action", "eid", "metric", "condition"}),
+    }
+    # A rule sent back as it was read also carries its creation time and fold
+    # state, which are allowed and ignored.
+    ALERT_KEYS = frozenset(
+        {
+            "metric",
+            "condition",
+            "threshold",
+            "for_steps",
+            "patience",
+            "goal",
+            "action",
+            "message",
+            "url",
+            "created_at",
+            *alert_rules.STATE_FIELDS,
+        }
+    )
+
     # The actions that only read. Named apart from ``VALID_ACTIONS`` because
     # ``prepare`` has to tell a read from a write before the handler runs.
     READ_ACTIONS = ("get",)
@@ -3076,6 +3083,14 @@ class AlertsHandler(BaseHandler):
         return [alert.to_public_dict() for alert in alerts]
 
     @staticmethod
+    def _unknown_key(allowed, mapping):
+        """The first key in ``mapping`` that is not in ``allowed``, or ``None``."""
+        for key in mapping:
+            if key not in allowed:
+                return key
+        return None
+
+    @staticmethod
     def _refuse(handler, status, error):
         """Answer ``status`` with the explanation in the body, not the reason.
 
@@ -3109,6 +3124,9 @@ class AlertsHandler(BaseHandler):
         spec = args.get("alert")
         if not isinstance(spec, Mapping):
             return None, "'alert' must be an object describing the rule"
+        unknown = AlertsHandler._unknown_key(AlertsHandler.ALERT_KEYS, spec)
+        if unknown is not None:
+            return None, "unknown field {0!r} in 'alert'".format(unknown)
         try:
             return (
                 alert_rules.build_alert(
@@ -3194,6 +3212,13 @@ class AlertsHandler(BaseHandler):
         action = args.get("action", "get")
         if action not in AlertsHandler.VALID_ACTIONS:
             AlertsHandler._refuse(handler, 400, "unknown action {0!r}".format(action))
+            return
+
+        unknown = AlertsHandler._unknown_key(AlertsHandler.REQUEST_KEYS[action], args)
+        if unknown is not None:
+            AlertsHandler._refuse(
+                handler, 400, "unknown field {0!r} in the request".format(unknown)
+            )
             return
 
         # ``extract_eid`` would raise on a non-string and answer 500.
