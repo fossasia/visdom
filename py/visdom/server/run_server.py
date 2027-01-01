@@ -97,7 +97,7 @@ def start_server(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
-    drain_posts=False,
+    _autostart=False,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
@@ -126,7 +126,7 @@ def start_server(
             max_poll_queue_messages=max_poll_queue_messages,
             internal_port=internal_port,
             internal_ssl_ctx=internal_ssl_ctx,
-            drain_posts=drain_posts,
+            _autostart=_autostart,
         )
     )
 
@@ -227,7 +227,7 @@ async def _serve(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
-    drain_posts=False,
+    _autostart=False,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 
@@ -251,7 +251,7 @@ async def _serve(
         max_poll_queue_bytes=max_poll_queue_bytes,
         max_poll_queue_messages=max_poll_queue_messages,
     )
-    if drain_posts:
+    if _autostart:
         app.settings["pending_posts"] = set()
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
@@ -260,12 +260,31 @@ async def _serve(
         app, max_buffer_size=1024**3, ssl_options=ssl_ctx
     )
 
+    def bind_sockets(number):
+        if not _autostart:
+            return tornado.netutil.bind_sockets(
+                number, address=bind_addr, family=family
+            )
+
+        # Tornado sets SO_REUSEADDR. On macOS and BSD that can redirect
+        # loopback traffic away from a listener bound to all interfaces.
+        # Keep the socket we bind so another app cannot race a port probe.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setblocking(False)
+            listener.bind(("127.0.0.1", number))
+            listener.listen()
+            return [listener]
+        except BaseException:
+            listener.close()
+            raise
+
     try:
-        sockets = tornado.netutil.bind_sockets(port, address=bind_addr, family=family)
+        sockets = bind_sockets(port)
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             logging.warning(f"Port {port} is already in use, assigning a free port")
-            sockets = tornado.netutil.bind_sockets(0, address=bind_addr, family=family)
+            sockets = bind_sockets(0)
         else:
             logging.error(f"Failed to bind to port {port}: {e}")
             raise
@@ -319,7 +338,7 @@ async def _serve(
                 marker = _register_listener(port)
             except (OSError, RuntimeError):
                 # A manually started server can still run with a read-only home.
-                if drain_posts:
+                if _autostart:
                     raise
                 logging.warning("Local dashboard discovery unavailable", exc_info=True)
 
@@ -339,7 +358,7 @@ async def _serve(
         server.stop()
         if internal_server is not None:
             internal_server.stop()
-        if drain_posts:
+        if _autostart:
             # A handler loading an environment can still be between accepting
             # a plot and adding it to the state that shutdown_storage saves.
             pending = app.settings["pending_posts"]

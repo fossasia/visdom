@@ -93,9 +93,15 @@ def test_failed_reuse_releases_client_and_keeps_server(port, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "body", [b'{"status":"ok"}', b"<title>visdom</title>js/main.js", None]
+    "host, body",
+    [
+        ("127.0.0.1", b'{"status":"ok"}'),
+        ("127.0.0.1", b"<title>visdom</title>js/main.js"),
+        ("127.0.0.1", None),
+        ("0.0.0.0", None),
+    ],
 )
-def test_occupied_port_is_left_alone_and_fallback_is_reused(port, body):
+def test_occupied_port_is_left_alone_and_fallback_is_reused(port, host, body):
     calls = []
 
     class OtherApp(BaseHTTPRequestHandler):
@@ -119,7 +125,7 @@ def test_occupied_port_is_left_alone_and_fallback_is_reused(port, body):
         # A previous dashboard left an unlocked registration on this port.
         _local_server._register_listener(port).close()
 
-    with HTTPServer(("127.0.0.1", port), OtherApp) as app:
+    with HTTPServer((host, port), OtherApp) as app:
         thread = threading.Thread(target=app.serve_forever, daemon=True)
         thread.start()
         clients = []

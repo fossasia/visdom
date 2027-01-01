@@ -318,7 +318,7 @@ def _serve(port, base_url):
                 bind_local=True,
                 env_path=str(directory),
                 print_func=listening,
-                drain_posts=True,
+                _autostart=True,
             )
         finally:
             ready.unlink(missing_ok=True)
