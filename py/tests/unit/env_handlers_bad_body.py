@@ -42,7 +42,7 @@ def _make_handler(body, *, handler_cls):
         b"[]",
         b"null",
         b'"hello"',
-        b"[" * 1200 + b"]" * 1200,
+        b"[" * 100_000 + b"]" * 100_000,
     ],
 )
 def test_bad_json_body_raises_400(handler_cls, body):
