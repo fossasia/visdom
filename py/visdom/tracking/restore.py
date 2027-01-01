@@ -143,7 +143,10 @@ SUPPORTED_REPLAY_ENDPOINTS = frozenset({"events", "update"})
 
 
 def validate_calls_for_replay(calls: Iterable[dict]) -> None:
-    """Reject calls that target an unsupported endpoint."""
+    """Reject unsupported endpoints and window collisions before replay."""
+    from visdom.utils.server_utils import extract_eid
+
+    source_by_window = {}
     for index, call in enumerate(calls):
         endpoint = call.get("endpoint")
         if endpoint not in SUPPORTED_REPLAY_ENDPOINTS:
@@ -152,6 +155,25 @@ def validate_calls_for_replay(calls: Iterable[dict]) -> None:
                 "{2} calls can be replayed".format(
                     index, endpoint, sorted(SUPPORTED_REPLAY_ENDPOINTS)
                 )
+            )
+
+        # Retargeting drops the source env from each (env, win) pair.
+        # Compare the same normalized IDs the live server uses.
+        msg = call.get("msg")
+        if not isinstance(msg, dict) or msg.get("win") is None:
+            continue
+        win = str(msg["win"])
+        if msg.get("eid") is not None and not isinstance(msg["eid"], str):
+            raise RunRestoreError(
+                f"recorded call {index} has an invalid environment id"
+            )
+        source = extract_eid(msg)
+        previous = source_by_window.setdefault(win, source)
+        if previous != source:
+            raise RunRestoreError(
+                f"cannot restore window {win!r} from both {previous!r} and "
+                f"{source!r} into one environment. Use distinct window IDs "
+                "when recording across environments."
             )
 
 
