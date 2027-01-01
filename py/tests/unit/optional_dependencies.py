@@ -109,9 +109,15 @@ def test_broken_dependency_does_not_trigger_install(
     run.assert_not_called()
 
 
-def test_failed_install_shows_recovery_command(terminal, monkeypatch, offline_client):
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_failed_install_shows_recovery_command(
+    terminal, monkeypatch, offline_client, platform
+):
     answer, run = terminal
-    executable = "/my env/bin/python"
+    executable = (
+        r"C:\My&Env\O'Brien\python.exe" if platform == "win32" else "/my env/bin/python"
+    )
+    monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(sys, "executable", executable)
     answer.return_value = "y"
     run.side_effect = subprocess.CalledProcessError(1, ["pip"])
@@ -120,8 +126,11 @@ def test_failed_install_shows_recovery_command(terminal, monkeypatch, offline_cl
         offline_client.graph([(0, 1)])
     assert error.value.__cause__ is run.side_effect
     command = str(error.value).split("Run ", 1)[1]
-    if os.name == "nt":
-        assert command.startswith(f'"{executable}" -m pip install ')
+    if platform == "win32":
+        assert command == (
+            "in PowerShell\n"
+            r"& 'C:\My&Env\O''Brien\python.exe' -m pip install 'visdom[graph]'"
+        )
     else:
         assert shlex.split(command) == [
             executable,

@@ -45,6 +45,16 @@ def _confirm_install(feature, package):
     return answer.strip().lower() in {"y", "yes"}
 
 
+def _install_command(feature):
+    """Format a copyable recovery command for the current interpreter."""
+    executable = sys.executable or "python"
+    extra = f"visdom[{feature}]"
+    if sys.platform == "win32":
+        executable = executable.replace("'", "''")
+        return f"in PowerShell\n& '{executable}' -m pip install '{extra}'"
+    return shlex.join([executable, "-m", "pip", "install", extra])
+
+
 def require(feature):
     """Import the feature's module, offering one installation on a terminal."""
     package = _PACKAGES[feature]
@@ -55,8 +65,7 @@ def require(feature):
         if exc.name != package:
             raise
 
-    args = [sys.executable or "python", "-m", "pip", "install", f"visdom[{feature}]"]
-    command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+    command = _install_command(feature)
     if not _confirm_install(feature, package):
         alternative = " (or use bhtsne)" if feature == "embeddings" else ""
         raise RuntimeError(
