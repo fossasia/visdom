@@ -82,17 +82,20 @@ const paneTitle = (pane) => {
   if (!pane || pane.title == null) {
     return '';
   }
-  if (typeof pane.title === 'string') {
-    return pane.title;
+  const raw =
+    typeof pane.title === 'object' && pane.title.text != null
+      ? pane.title.text
+      : pane.title;
+  if (typeof raw === 'string') {
+    return raw;
+  }
+  if (typeof raw === 'object') {
+    return '';
   }
   try {
-    return String(pane.title);
+    return String(raw);
   } catch {
-    try {
-      return JSON.stringify(pane.title) || '';
-    } catch {
-      return '';
-    }
+    return '';
   }
 };
 

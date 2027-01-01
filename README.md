@@ -1220,9 +1220,9 @@ From the UI you can also draw a lasso around a subset of features. This will rer
 Updates the supplied options of an existing window without replacing its plot data.
 Passing `opts=None`, omitting options, or setting individual options to `None` leaves
 existing settings unchanged. Client-side validation applies the same option checks as
-plot creation (while allowing partial `aspectratio` updates such as `{"aspectratio":
-{"x": 2}}`), and numeric `title` values are coerced to strings. For example, changing
-only a title preserves the legend, axis ranges and custom margins:
+plot creation (while allowing partial `aspectratio` dicts with at least one positive
+axis, omitting `None` axes), and numeric `title` values are coerced to strings. For
+example, changing only a title preserves the legend, axis ranges and custom margins:
 
 ```python
 vis.update_window_opts("loss", {"title": "Loss: epoch 5"})

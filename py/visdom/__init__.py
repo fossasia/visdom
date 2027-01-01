@@ -914,17 +914,20 @@ def _assert_opts(opts, *, partial=False):
     if opts.get("aspectratio") is not None:
         ar = opts.get("aspectratio")
         assert isinstance(ar, dict), "aspectratio should be a dict"
+        invalid = set(ar) - {"x", "y", "z"}
+        assert not invalid, "aspectratio keys should be in 'x', 'y' and 'z'"
         if partial:
-            invalid = set(ar) - {"x", "y", "z"}
-            assert not invalid, "aspectratio keys should be in 'x', 'y' and 'z'"
-            keys = [k for k in ar if ar[k] is not None]
+            cleaned = {k: v for k, v in ar.items() if v is not None}
+            assert cleaned, "aspectratio needs at least one of 'x', 'y', 'z'"
+            opts["aspectratio"] = cleaned
+            keys = cleaned
         else:
             assert all(
                 k in ar for k in ("x", "y", "z")
             ), "aspectratio should be a dict with 'x', 'y' and 'z' keys"
             keys = ("x", "y", "z")
         assert all(
-            isnum(ar[k]) and math.isfinite(ar[k]) and ar[k] > 0 for k in keys
+            _is_finite_real(ar[k]) and ar[k] > 0 for k in keys
         ), "aspectratio values should be finite positive numbers"
 
     if opts.get("markersymbol"):
