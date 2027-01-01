@@ -1255,7 +1255,7 @@ This function draws a 2D or 3D scatter plot. It takes as input an `Nx2` or
 `Nx3` tensor `X` that specifies the locations of the `N` points in the
 scatter plot. An optional `N` tensor `Y` containing discrete labels that
 range between `1` and `K` can be specified as well -- the labels will be
-reflected in the colors of the markers.
+reflected in the colors of the markers. Dates in `X` are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use `'append'` to append data, `'replace'` to use new data, or `'remove'` to remove the trace specified by `name`.
 Using `update='append'` will create a plot if it doesn't exist and append to the existing plot otherwise.
@@ -1309,6 +1309,7 @@ to plot. It also takes an optional `X` tensor that specifies the
 corresponding x-axis values; `X` can be an `N` tensor (in which case all
 lines will share the same x-axis values) or have the same size as `Y`.
 An `N x 1` column vector is accepted wherever an `N` tensor is, for `X`, `Y` and `Z`.
+Dates (`datetime64`, `datetime` or `date` values) are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use 'append' to append data, 'replace' to use new data, or 'remove' to remove the trace specified by `name`. If updating a single trace, use `name` to specify the name of the trace to be updated. Update data that is all NaN is ignored (can be used for masking update).
 
@@ -1425,7 +1426,7 @@ This function draws a stem plot. It takes as input an `N` or `NxM` tensor
 `X` that specifies the values of the `N` points in the `M` time series.
 An optional `N` or `NxM` tensor `Y` containing timestamps can be specified
 as well; if `Y` is an `N` tensor then all `M` time series are assumed to
-have the same timestamps.
+have the same timestamps. Timestamps can be numbers or dates, and times with a time zone are shown in UTC.
 
 The following `opts` are supported:
 
