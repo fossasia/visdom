@@ -6,8 +6,10 @@
 import asyncio
 import errno
 from http.client import HTTPConnection, HTTPException
+import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -25,20 +27,47 @@ def _directory(port, base_url):
     return Path.home() / ".visdom" / "autostart" / f"{port}{quote(base_url, safe='')}"
 
 
-def _is_visdom(port, base_url):
-    # A generic /health response isn't enough. Never POST client data to an
-    # unknown listener, forward credentials, follow redirects or use a proxy.
-    conn = HTTPConnection(_HOST, port, timeout=1)
+def _get(port, path, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    conn = HTTPConnection(_HOST, port, timeout=remaining)
     try:
-        conn.request("GET", base_url + "/")
-        response = conn.getresponse()
-        if response.status != 200:
-            return False
-        page = response.read(8192).lower()
-    except (OSError, HTTPException):
-        return False
+        conn.connect()
+        sock = conn.sock
+
+        # Socket timeouts limit the gap between reads. A streaming listener
+        # could otherwise hold the probe open indefinitely by trickling bytes.
+        def expire():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(deadline - time.monotonic(), expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            conn.request("GET", path)
+            with conn.getresponse() as response:
+                return response.read(8192) if response.status == 200 else b""
+        finally:
+            timer.cancel()
     finally:
         conn.close()
+
+
+def _is_visdom(port, base_url, deadline=float("inf")):
+    # Require the API and the dashboard before sending client data. These
+    # direct loopback probes never follow redirects or send credentials.
+    deadline = min(deadline, time.monotonic() + 1)
+    try:
+        health = _get(port, base_url + "/health", deadline)
+        if json.loads(health) != {"status": "ok"}:
+            return False
+        page = _get(port, base_url + "/", deadline).lower()
+    except (OSError, HTTPException, ValueError):
+        return False
     if b"<title>visdom login</title>" in page:
         raise ConnectionError(
             "Visdom requires login. Connect with username and password."
@@ -91,23 +120,31 @@ def _terminate(process):
 
 
 class _OwnedServer:
-    def __init__(self, process):
+    def __init__(self, process, directory):
         self.process = process
+        self.log = directory / "server.log"
         self.owner = os.getpid()
 
     def stop(self):
         # A forked training worker inherits the pipe, not ownership.
         if self.owner != os.getpid():
             return
-        if self.process.poll() is not None:
-            self.process.stdin.close()
-            return
+        pipe = self.process.stdin
+        if not pipe.closed:
+            try:
+                with pipe:
+                    pipe.write(b"s")
+            except BrokenPipeError:
+                pass
         try:
-            self.process.stdin.write(b"s")
-            self.process.stdin.close()
-            self.process.wait(timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
-            _terminate(self.process)
+            status = self.process.wait(timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            # Never kill a live server in the middle of its final save.
+            raise TimeoutError(
+                f"Visdom is still shutting down. Retry stop_server() or check {self.log}"
+            ) from exc
+        if status:
+            raise RuntimeError(f"Visdom exited with status {status}. See {self.log}")
 
 
 def ensure_running(port, base_url):
@@ -115,13 +152,13 @@ def ensure_running(port, base_url):
     from visdom.server.run_server import valid_port
 
     port = valid_port(port)
-    if _is_visdom(port, base_url):
+    deadline = time.monotonic() + _STARTUP_TIMEOUT
+    if _is_visdom(port, base_url, deadline):
         return port, None
 
     directory = _directory(port, base_url)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     ready = directory / "port"
-    deadline = time.monotonic() + _STARTUP_TIMEOUT
     process = None
     try:
         with (directory / "lock").open("a+b") as lock:
@@ -148,9 +185,9 @@ def ensure_running(port, base_url):
                 # A competing child can publish its port before ours exits.
                 # The file is for discovery only, never for signalling a PID.
                 if (process is None or process.pid == pid) and _is_visdom(
-                    actual, base_url
+                    actual, base_url, deadline
                 ):
-                    return actual, _OwnedServer(process) if process else None
+                    return actual, _OwnedServer(process, directory) if process else None
             time.sleep(0.05)
         raise TimeoutError(
             f"Timed out waiting for Visdom. See {directory / 'server.log'}"

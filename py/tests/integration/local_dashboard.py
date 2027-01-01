@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import subprocess
 import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -70,7 +71,10 @@ def test_reuse_and_graceful_stop_persist_the_plot(port, monkeypatch, capsys):
         restarted.stop_server()
 
 
-def test_occupied_port_is_left_alone_and_fallback_is_reused(port):
+@pytest.mark.parametrize(
+    "body", [b'{"status":"ok"}', b"<title>visdom</title>js/main.js"]
+)
+def test_occupied_port_is_left_alone_and_fallback_is_reused(port, body):
     calls = []
 
     class OtherApp(BaseHTTPRequestHandler):
@@ -78,7 +82,7 @@ def test_occupied_port_is_left_alone_and_fallback_is_reused(port):
             calls.append(self.command)
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
+            self.wfile.write(body)
 
         def do_POST(self):
             calls.append(self.command)
@@ -108,6 +112,32 @@ def test_occupied_port_is_left_alone_and_fallback_is_reused(port):
             app.shutdown()
             thread.join()
         assert not _local_server._is_visdom(actual, "")
+
+
+def test_streaming_response_cannot_hold_the_startup_probe_open(port):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
+        listener.settimeout(2)
+
+        def trickle():
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+                for _ in range(30):
+                    try:
+                        conn.sendall(b"x")
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+
+        thread = threading.Thread(target=trickle, daemon=True)
+        thread.start()
+        start = time.monotonic()
+        assert not _local_server._is_visdom(port, "", start + 0.25)
+        assert time.monotonic() - start < 1
+        thread.join()
 
 
 def test_end_of_launchers_pipe_keeps_the_dashboard_running(port):

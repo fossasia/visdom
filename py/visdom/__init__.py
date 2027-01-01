@@ -2126,11 +2126,19 @@ class Visdom(object):
 
     def _connect(self, env, use_incoming_socket, use_polling):
         # Setup for online interactions
-        reached = self._register_env(env)
-        if self._local_client and not self._env_registered:
-            raise ConnectionError(
-                f"Could not register the environment on {self.server}:{self.port}."
-            )
+        if self._local_client:
+            # Bound the opening POST without limiting later uploads.
+            self.post_timeout = (2, 5)
+            try:
+                reached = self._register_env(env)
+            finally:
+                del self.post_timeout
+            if not self._env_registered:
+                raise ConnectionError(
+                    f"Could not register the environment on {self.server}:{self.port}."
+                )
+        else:
+            reached = self._register_env(env)
         if not reached:
             # Without the userinfo: a notebook saves this message into the
             # .ipynb, which is no place for a password typed into server=.
@@ -2173,10 +2181,12 @@ class Visdom(object):
         server = self._local_server
         if server is None:
             return
-        self._local_server = None
         self.use_socket = False
-        server.stop()
-        self._stop_session_reaper()
+        try:
+            server.stop()
+        finally:
+            self._stop_session_reaper()
+        self._local_server = None
 
     @property
     def session(self):

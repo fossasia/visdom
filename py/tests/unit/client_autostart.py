@@ -4,6 +4,7 @@
 """Local server management is strictly opt-in."""
 
 import os
+import subprocess
 from unittest.mock import Mock
 
 import pytest
@@ -67,3 +68,17 @@ def test_early_exit_shows_the_server_log(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="server.log"):
         _local_server.ensure_running(8097, "")
     process.terminate.assert_not_called()
+
+
+def test_slow_final_save_can_be_awaited_again_and_failure_is_reported(tmp_path):
+    process = Mock()
+    process.stdin.closed = True
+    process.wait.side_effect = [subprocess.TimeoutExpired("visdom", 30), 1]
+    client = Visdom(offline=True, log_to_filename=os.devnull)
+    client._local_server = _local_server._OwnedServer(process, tmp_path)
+    with pytest.raises(TimeoutError, match="still shutting down"):
+        client.stop_server()
+    with pytest.raises(RuntimeError, match="server.log"):
+        client.stop_server()
+    process.terminate.assert_not_called()
+    process.kill.assert_not_called()
