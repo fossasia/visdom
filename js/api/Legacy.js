@@ -69,6 +69,7 @@ class Poller {
     this.queryAgain = false;
     this.heartbeatsPending = 0;
     this.closed = false;
+    this.lastSend = Promise.resolve();
     this.requests = new Map();
     var url = window.location;
     this.target =
@@ -158,9 +159,11 @@ class Poller {
 
   send = (msg) => {
     if (this.closed) return;
-    // A timed-out command may already have run on the server. Never replay it.
-    this.request('send', SEND_TIMEOUT, msg).then(
-      (result) => {
+    // Wait for the previous command's acknowledgment before sending the next.
+    this.lastSend = this.lastSend.then(async () => {
+      if (this.closed) return;
+      try {
+        const result = await this.request('send', SEND_TIMEOUT, msg);
         if (this.closed) return;
         if (!result.success) {
           this.close();
@@ -168,11 +171,11 @@ class Poller {
           // Query once the current batch has been dispatched.
           this.poll(true);
         }
-      },
-      () => {
+      } catch {
+        // A timed-out command may already have run. Never replay it.
         this.close();
       }
-    );
+    });
   };
 
   poll = (followUp = false) => {

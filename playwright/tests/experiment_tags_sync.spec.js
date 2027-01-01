@@ -387,3 +387,662 @@ for (const scenario of scenarios) {
     }
   });
 }
+
+test('stale EnvModal tag save does not overwrite status for another environment', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const envA = `tagmodal-a-${stamp}`;
+  const envB = `tagmodal-b-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  for (const eid of [envA, envB]) {
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'w',
+        opts: { title: eid },
+        data: [{ type: 'text', content: eid }],
+      },
+    });
+    expect(res.ok()).toBe(true);
+  }
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${envA}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Close and reopen the modal, then switch to envB and add unsaved edits before envA's save completes.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByLabel('Tag environment').selectOption(envB);
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('draft_key');
+    await page.getByLabel('Tag value 1').fill('draft_val');
+
+    const saveResponse = page.waitForResponse(
+      (res) =>
+        res.url().includes('/experiments/tags') &&
+        (res.request().method() === 'POST' || res.request().method() === 'PUT')
+    );
+    releaseSave();
+    await (await saveResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    await expect(page.locator('.env-tag-actions button')).toHaveText(
+      'Update Tags'
+    );
+    // Unsaved edits for envB must be preserved when envA's delayed save resolves.
+    await expect(page.getByLabel('Tag name 1')).toHaveValue('draft_key');
+    await expect(page.getByLabel('Tag value 1')).toHaveValue('draft_val');
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: envA } });
+    await request.post('/delete_env', { data: { eid: envB } });
+  }
+});
+
+test('deleting tagEnv invalidates pending tag save status for fallback env', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const activeEnv = `tagdel-active-${stamp}`;
+  const targetEnv = `tagdel-target-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  for (const eid of [activeEnv, targetEnv]) {
+    const res = await request.post('/events', {
+      data: {
+        eid,
+        win: 'w',
+        opts: { title: eid },
+        data: [{ type: 'text', content: eid }],
+      },
+    });
+    expect(res.ok()).toBe(true);
+  }
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${activeEnv}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByLabel('Tag environment').selectOption(targetEnv);
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Delete targetEnv while its tag save is still pending.
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('checkbox', { name: targetEnv }).check();
+    await page.getByRole('button', { name: 'Delete Selected' }).click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await expect(page.getByLabel('Tag environment')).toHaveValue(activeEnv);
+
+    const saveResponse = page.waitForResponse(
+      (res) =>
+        res.url().includes('/experiments/tags') &&
+        (res.request().method() === 'POST' || res.request().method() === 'PUT')
+    );
+    releaseSave();
+    await (await saveResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    await expect(page.locator('.env-tag-actions button')).toHaveText(
+      'Update Tags'
+    );
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: activeEnv } });
+    await request.post('/delete_env', { data: { eid: targetEnv } });
+  }
+});
+
+test('older tag save response does not overwrite newer cached tags', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagorder-${stamp}`;
+  let saveCount = 0;
+  let releaseFirstSave;
+  const heldFirstSave = new Promise((resolve) => {
+    releaseFirstSave = resolve;
+  });
+  let markFirstStarted;
+  const firstStarted = new Promise((resolve) => {
+    markFirstStarted = resolve;
+  });
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        saveCount += 1;
+        if (saveCount === 1) {
+          markFirstStarted();
+          await heldFirstSave;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ version: 'old' }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ version: 'new' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('version');
+    await page.getByLabel('Tag value 1').fill('old');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await firstStarted;
+
+    // Close and reopen to start a second save for the same environment.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('version');
+    await page.getByLabel('Tag value 1').fill('new');
+    const secondResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') &&
+        (r.request().method() === 'POST' || r.request().method() === 'PUT')
+    );
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await (await secondResponse).finished();
+    await expect(page.locator('.env-tag-actions button')).toHaveText('Saved!');
+
+    // Now let the first (older) response finish.
+    const firstResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') &&
+        (r.request().method() === 'POST' || r.request().method() === 'PUT')
+    );
+    releaseFirstSave();
+    await (await firstResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    // The cached tags must still reflect the newer save.
+    await expect(page.getByLabel('Tag value 1')).toHaveValue('new');
+  } finally {
+    releaseFirstSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('delayed earlier save does not overwrite newer unsaved draft for the same env', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagdraft-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ lr: '0.01' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Close and reopen for the same env, then edit a new unsaved draft.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.05');
+
+    // Let the earlier save complete and update cached tags for the same env.
+    const saveResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') &&
+        (r.request().method() === 'POST' || r.request().method() === 'PUT')
+    );
+    releaseSave();
+    await (await saveResponse).finished();
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    // The newer unsaved draft must remain intact.
+    await expect(page.getByLabel('Tag name 1')).toHaveValue('lr');
+    await expect(page.getByLabel('Tag value 1')).toHaveValue('0.05');
+    await expect(page.locator('.env-tag-actions button')).toHaveText(
+      'Update Tags'
+    );
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('failed tag save after closing modal shows an error toast', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagfail-${stamp}`;
+  let releaseSave;
+  const heldSave = new Promise((resolve) => {
+    releaseSave = resolve;
+  });
+  let markSaveStarted;
+  const saveStarted = new Promise((resolve) => {
+    markSaveStarted = resolve;
+  });
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (
+        route.request().method() === 'POST' ||
+        route.request().method() === 'PUT'
+      ) {
+        markSaveStarted();
+        await heldSave;
+        await route.fulfill({
+          status: 500,
+          statusText: 'Server Error',
+          contentType: 'text/plain',
+          body: 'Server Error',
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await saveStarted;
+
+    // Close the modal before the save fails.
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    releaseSave();
+
+    await expect(
+      page.getByText(`Unable to update tags for "${env}"`)
+    ).toBeVisible();
+  } finally {
+    releaseSave();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('saving dirty draft preserves tags added externally while editing', async ({
+  page,
+  request,
+}) => {
+  const stamp = Date.now();
+  const env = `tagmerge-${stamp}`;
+  let savedPayload = null;
+
+  const res = await request.post('/events', {
+    data: {
+      eid: env,
+      win: 'w',
+      opts: { title: env },
+      data: [{ type: 'text', content: env }],
+    },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    let markExternalReceived;
+    const externalUpdateReceived = new Promise((resolve) => {
+      markExternalReceived = resolve;
+    });
+    const matchesExternalUpdate = (text) =>
+      typeof text === 'string' &&
+      text.includes(env) &&
+      text.includes('owner') &&
+      text.includes('alice');
+
+    const handleWebSocket = (ws) => {
+      ws.on('framereceived', (frame) => {
+        if (matchesExternalUpdate(String(frame.payload))) {
+          markExternalReceived();
+        }
+      });
+    };
+    const handleResponse = async (response) => {
+      if (
+        response.url().includes('/socket_wrap') &&
+        response.request().method() === 'POST'
+      ) {
+        const text = await response.text().catch(() => '');
+        if (matchesExternalUpdate(text)) {
+          markExternalReceived();
+        }
+      }
+    };
+    page.on('websocket', handleWebSocket);
+    page.on('response', handleResponse);
+
+    await page.route('**/experiments/tags', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body && body.eid === env && body.action === 'set') {
+          savedPayload = body.tags;
+        }
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 1').fill('lr');
+    await page.getByLabel('Tag value 1').fill('0.01');
+
+    // Another user adds a tag while this draft is dirty.
+    const externalUpdate = await request.post('/experiments/tags', {
+      data: {
+        action: 'set',
+        eid: env,
+        tags: { owner: 'alice' },
+        append: true,
+      },
+    });
+    expect(externalUpdate.ok()).toBe(true);
+    // Wait until the live tag update arrives (WebSocket or polling) and React flushes it.
+    await externalUpdateReceived;
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    // Save the draft and verify both the external tag and the user's draft are kept.
+    const saveResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') && r.request().method() === 'POST'
+    );
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await (await saveResponse).finished();
+
+    expect(savedPayload).toEqual({ owner: 'alice', lr: '0.01' });
+  } finally {
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('removing a tag named constructor excludes it from saved tags', async ({
+  page,
+  request,
+}) => {
+  const env = `tagproto-${Date.now()}`;
+  let savedPayload = null;
+
+  const res = await request.post('/experiments/log', {
+    data: { eid: env, tags: { constructor: 'keep-no-more' } },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    await page.route('**/experiments/tags', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        if (body && body.eid === env && body.action === 'set') {
+          savedPayload = body.tags;
+        }
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await expect(page.getByLabel('Tag name 1')).toHaveValue('constructor');
+    await page.getByRole('button', { name: 'Remove tag 1' }).click();
+
+    const saveResponse = page.waitForResponse(
+      (r) =>
+        r.url().includes('/experiments/tags') && r.request().method() === 'POST'
+    );
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await (await saveResponse).finished();
+
+    expect(savedPayload).toEqual({});
+  } finally {
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});
+
+test('shows a limit error when merging concurrent tags exceeds MAX_TAGS_PER_ENV', async ({
+  page,
+  request,
+}) => {
+  const env = `taglimit-${Date.now()}`;
+  const initialTags = {};
+  for (let i = 1; i <= 19; i += 1) {
+    initialTags[`k${i}`] = `v${i}`;
+  }
+  let postCount = 0;
+
+  const res = await request.post('/experiments/log', {
+    data: { eid: env, tags: initialTags },
+  });
+  expect(res.ok()).toBe(true);
+
+  try {
+    let markExternalReceived;
+    const externalUpdateReceived = new Promise((resolve) => {
+      markExternalReceived = resolve;
+    });
+    const matchesExternalUpdate = (text) =>
+      typeof text === 'string' && text.includes(env) && text.includes('remote');
+
+    page.on('websocket', (ws) => {
+      ws.on('framereceived', (frame) => {
+        if (matchesExternalUpdate(String(frame.payload))) {
+          markExternalReceived();
+        }
+      });
+    });
+    page.on('response', async (response) => {
+      if (
+        response.url().includes('/socket_wrap') &&
+        response.request().method() === 'POST'
+      ) {
+        const text = await response.text().catch(() => '');
+        if (matchesExternalUpdate(text)) {
+          markExternalReceived();
+        }
+      }
+    });
+
+    await page.route('**/experiments/tags', async (route) => {
+      if (route.request().method() === 'POST') {
+        postCount += 1;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`/env/${env}`);
+    await page.locator('button[title="Manage Environments"]').click();
+    await page.getByRole('button', { name: 'Tags' }).click();
+    await expect(page.getByText('(19/20)')).toBeVisible();
+    await page.getByRole('button', { name: 'Add Tag' }).click();
+    await page.getByLabel('Tag name 20').fill('local');
+    await page.getByLabel('Tag value 20').fill('1');
+
+    // Another user adds a 20th tag concurrently; merging would produce 21 tags.
+    const externalUpdate = await request.post('/experiments/tags', {
+      data: {
+        action: 'set',
+        eid: env,
+        tags: { remote: '1' },
+        append: true,
+      },
+    });
+    expect(externalUpdate.ok()).toBe(true);
+    await externalUpdateReceived;
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))
+        )
+    );
+
+    await page.getByRole('button', { name: 'Update Tags' }).click();
+    await expect(
+      page.getByText(
+        'Saving with concurrent tag updates would result in 21 tags (maximum is 20).'
+      )
+    ).toBeVisible();
+    expect(postCount).toBe(0);
+    await expect(page.getByLabel('Tag name 20')).toHaveValue('local');
+  } finally {
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/delete_env', { data: { eid: env } });
+  }
+});

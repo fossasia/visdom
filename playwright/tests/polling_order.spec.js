@@ -144,6 +144,7 @@ for (const stage of ['headers', 'body']) {
       window.ignoreAbort = true;
       window.stallSend = stage;
       window.poller.send('delete command');
+      window.poller.send('queued command');
     }, stage);
     await page.clock.runFor(60000);
     expect(await page.evaluate(() => window.sends[0].signal.aborted)).toBe(
