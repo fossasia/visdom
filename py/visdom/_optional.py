@@ -5,6 +5,7 @@
 
 import importlib
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -54,7 +55,8 @@ def require(feature):
         if exc.name != package:
             raise
 
-    command = f'python -m pip install "visdom[{feature}]"'
+    args = [sys.executable or "python", "-m", "pip", "install", f"visdom[{feature}]"]
+    command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
     if not _confirm_install(feature, package):
         alternative = " (or use bhtsne)" if feature == "embeddings" else ""
         raise RuntimeError(
@@ -62,9 +64,12 @@ def require(feature):
         )
 
     try:
+        # Only the current interpreter and a package from _PACKAGES reach pip.
+        # The prompt response never becomes part of the command.
         subprocess.run(
             [sys.executable, "-P", "-m", "pip", "install", "--no-input", package],
             check=True,
+            shell=False,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.CalledProcessError) as exc:

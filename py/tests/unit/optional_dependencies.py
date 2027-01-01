@@ -5,6 +5,7 @@
 
 import io
 import os
+import shlex
 import subprocess
 import sys
 from unittest.mock import Mock
@@ -48,11 +49,12 @@ def test_yes_installs_in_current_interpreter_and_continues(
         assert sent["payload"]["data"][0]["type"] == "network"
     answer.assert_called_once()
     assert "networkx" in answer.call_args.args[0]
-    run.assert_called_once()
-    command = run.call_args.args[0]
-    assert command[0] == sys.executable
-    assert command[-5:] == ["-m", "pip", "install", "--no-input", "networkx"]
-    assert run.call_args.kwargs["check"]
+    run.assert_called_once_with(
+        [sys.executable, "-P", "-m", "pip", "install", "--no-input", "networkx"],
+        check=True,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+    )
 
 
 @pytest.mark.parametrize("reply", ["", "n", "no", "maybe", EOFError()])
@@ -109,12 +111,25 @@ def test_broken_dependency_does_not_trigger_install(
 
 def test_failed_install_shows_recovery_command(terminal, monkeypatch, offline_client):
     answer, run = terminal
+    executable = "/my env/bin/python"
+    monkeypatch.setattr(sys, "executable", executable)
     answer.return_value = "y"
     run.side_effect = subprocess.CalledProcessError(1, ["pip"])
     monkeypatch.setitem(sys.modules, "networkx", None)
     with pytest.raises(RuntimeError, match=r"pip install .*visdom\[graph\]") as error:
         offline_client.graph([(0, 1)])
     assert error.value.__cause__ is run.side_effect
+    command = str(error.value).split("Run ", 1)[1]
+    if os.name == "nt":
+        assert command.startswith(f'"{executable}" -m pip install ')
+    else:
+        assert shlex.split(command) == [
+            executable,
+            "-m",
+            "pip",
+            "install",
+            "visdom[graph]",
+        ]
     run.assert_called_once()
 
 
