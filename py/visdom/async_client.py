@@ -1060,6 +1060,7 @@ class AsyncVisdom(object):
         # Held on the instance so that a caller who cancels its ``shutdown``
         # does not take the cleanup down with it.
         self._finalizer = None
+        self._server_stop = None
         # Coroutine handlers currently parked on this loop, held by the thread
         # that bridged them. Shutdown cancels any that outlast the drain --
         # that thread cannot be interrupted, and what it waits on is about to
@@ -1353,9 +1354,15 @@ class AsyncVisdom(object):
     # -- Lifecycle ------------------------------------------------------------
 
     async def stop_server(self):
-        """Stop an owned server. For a reused server, use shutdown() to disconnect."""
+        """Disconnect an autostart client and stop only a server it started."""
         if self._inner._local_server is None:
+            if self._inner._local_client:
+                await self.shutdown()
             return
+
+        # A handler joining an existing stop must not wait for its own drain.
+        if _HANDLER_CLIENT.get() is self:
+            self._handler_shutdown.set()
 
         async def drain_and_stop():
             try:
@@ -1365,7 +1372,10 @@ class AsyncVisdom(object):
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     await asyncio.wrap_future(worker.submit(self._inner.stop_server))
 
-        await asyncio.shield(_run_cleanup(drain_and_stop(), "Stopping local server"))
+        # Share one pipe write and wait. A timeout keeps the handle for a retry.
+        if self._server_stop is None or self._server_stop.done():
+            self._server_stop = _run_cleanup(drain_and_stop(), "Stopping local server")
+        await asyncio.shield(self._server_stop)
 
     async def shutdown(self):
         """Release the HTTP client and the worker pool.

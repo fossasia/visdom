@@ -62,8 +62,7 @@ def download_scripts(proxies=None, install_dir=None, *, strict=False):
         "%s/static/fonts" % install_dir,
     ]
     for directory in dir_list:
-        if not os.path.exists(directory):
-            os.makedirs(directory)
+        os.makedirs(directory, exist_ok=True)
 
     # set up proxy handler:
     handler = (
@@ -125,8 +124,7 @@ def download_scripts(proxies=None, install_dir=None, *, strict=False):
     for path in mathjax_path:
         filename = path.split("/")[-1].split("?")[0]
         extracted_directory = os.path.join(mathjax_dir_path, *path.split("/")[:-1])
-        if not os.path.exists(extracted_directory):
-            os.makedirs(extracted_directory)
+        os.makedirs(extracted_directory, exist_ok=True)
         if not os.path.exists(os.path.join(extracted_directory, filename)):
             js_file = requests.get(cdnjs_url + path)
             if strict:

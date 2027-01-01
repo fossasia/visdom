@@ -306,17 +306,36 @@ async def _serve(
 
     scheme = "https" if ssl_ctx else "http"
 
-    if print_func is None:
-        print("You can navigate to %s://%s:%s%s" % (scheme, hostname, port, base_url))
-    else:
-        print_func(port)
-
+    marker = None
     try:
+        if (
+            not ssl_ctx
+            and not user_credential
+            and any(sock.family == socket.AF_INET for sock in sockets)
+        ):
+            from visdom._local_server import _register_listener
+
+            try:
+                marker = _register_listener(port)
+            except (OSError, RuntimeError):
+                # A manually started server can still run with a read-only home.
+                if drain_posts:
+                    raise
+                logging.warning("Local dashboard discovery unavailable", exc_info=True)
+
+        if print_func is None:
+            print(
+                "You can navigate to %s://%s:%s%s" % (scheme, hostname, port, base_url)
+            )
+        else:
+            print_func(port)
         await stop.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         logging.info("Shutting down")
+        if marker is not None:
+            marker.close()
         server.stop()
         if internal_server is not None:
             internal_server.stop()

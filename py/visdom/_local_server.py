@@ -60,8 +60,8 @@ def _get(port, path, deadline):
 
 
 def _is_visdom(port, base_url, deadline=float("inf")):
-    # Require the API and the dashboard before sending client data. These
-    # direct loopback probes never follow redirects or send credentials.
+    # Public markers check compatibility only. Require a live local
+    # registration as well before reusing any listener.
     deadline = min(deadline, time.monotonic() + 1)
     try:
         health = _get(port, base_url + "/health", deadline)
@@ -74,11 +74,51 @@ def _is_visdom(port, base_url, deadline=float("inf")):
         raise ConnectionError(
             "Visdom requires login. Connect with username and password."
         )
-    return b"<title>visdom</title>" in page and b"js/main.js" in page
+    if b"<title>visdom</title>" not in page or b"js/main.js" not in page:
+        return False
+    try:
+        with _listener_path(port).open("rb") as marker:
+            # Multiple probes must never lock one another out on a stale file.
+            # Windows byte locks deny reads, even its read locks are exclusive.
+            if os.name == "nt":
+                try:
+                    marker.read(1)
+                except PermissionError:
+                    return True
+                return False
+            return not _try_lock(marker, shared=True)
+    except (OSError, RuntimeError):
+        return False
 
 
-def _try_lock(file):
-    """One writer per store, even if two scripts start at the same time."""
+def _listener_path(port):
+    directory = Path.home() / ".visdom" / "autostart" / "listeners"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        info = directory.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError(f"Visdom needs a private directory: {directory}")
+    return directory / str(port)
+
+
+def _register_listener(port):
+    """Hold the user's per-port marker only while the HTTP server is bound."""
+    marker = _listener_path(port).open("a+b")
+    try:
+        if os.name == "nt":
+            if not marker.tell():
+                marker.write(b"\0")
+            marker.seek(0)
+        if not _try_lock(marker):
+            raise OSError(f"Visdom port {port} is already registered")
+        return marker
+    except BaseException:
+        marker.close()
+        raise
+
+
+def _try_lock(file, *, shared=False):
+    """Try to take a lock without blocking the startup deadline."""
     try:
         if os.name == "nt":
             import msvcrt
@@ -87,7 +127,8 @@ def _try_lock(file):
         else:
             import fcntl
 
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(file, mode | fcntl.LOCK_NB)
     except OSError as exc:
         if exc.errno not in (errno.EACCES, errno.EAGAIN):
             raise
@@ -254,7 +295,12 @@ def _serve(port, base_url):
     with (directory / "lock").open("a+b") as lock:
         if not _try_lock(lock):
             sys.exit(_BUSY)
-        download_scripts(strict=True)
+        # Separate stores still write the same browser assets. The parent
+        # bounds startup, including time spent waiting for another download.
+        with (directory.parent / "assets.lock").open("a+b") as assets:
+            while not _try_lock(assets):
+                time.sleep(0.05)
+            download_scripts(strict=True)
         try:
             start_server(
                 port=port,

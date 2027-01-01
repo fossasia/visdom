@@ -977,6 +977,20 @@ class TestAsyncVisdomLifecycle(tornado.testing.AsyncTestCase):
             server.stop.assert_called_once_with()
 
     @gen_test
+    async def test_concurrent_stops_share_one_attempt_and_allow_retry(self):
+        client, transport = await make_client()
+        with patch.object(client.client, "_local_server") as server:
+            server.stop.side_effect = [TimeoutError("still saving"), None]
+            results = await asyncio.gather(
+                client.stop_server(), client.stop_server(), return_exceptions=True
+            )
+            assert all(isinstance(error, TimeoutError) for error in results)
+            server.stop.assert_called_once_with()
+            assert transport.closed
+            await client.stop_server()
+            assert server.stop.call_count == 2
+
+    @gen_test
     async def test_shutdown_is_idempotent(self):
         client, transport = await make_client()
         await client.shutdown()

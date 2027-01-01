@@ -93,7 +93,7 @@ def test_failed_reuse_releases_client_and_keeps_server(port, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "body", [b'{"status":"ok"}', b"<title>visdom</title>js/main.js"]
+    "body", [b'{"status":"ok"}', b"<title>visdom</title>js/main.js", None]
 )
 def test_occupied_port_is_left_alone_and_fallback_is_reused(port, body):
     calls = []
@@ -103,11 +103,21 @@ def test_occupied_port_is_left_alone_and_fallback_is_reused(port, body):
             calls.append(self.command)
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(body)
+            # A listener that returns both public markers is still unrelated.
+            response = (
+                b'{"status":"ok"}'
+                if self.path == "/health"
+                else b"<title>Visdom</title>js/main.js"
+            )
+            self.wfile.write(body or response)
 
         def do_POST(self):
             calls.append(self.command)
             self.send_error(405)
+
+    if body is None:
+        # A previous dashboard left an unlocked registration on this port.
+        _local_server._register_listener(port).close()
 
     with HTTPServer(("127.0.0.1", port), OtherApp) as app:
         thread = threading.Thread(target=app.serve_forever, daemon=True)
@@ -210,6 +220,14 @@ def test_async_shutdown_keeps_server_until_explicit_stop(port):
         client = await AsyncVisdom.create(port=port, autostart=True)
         try:
             assert await client.text("async")
+            other = await AsyncVisdom.create(port=port, autostart=True)
+            try:
+                await other.stop_server()
+                with pytest.raises(RuntimeError):
+                    await other.text("closed")
+                assert await client.text("owner still connected")
+            finally:
+                await other.shutdown()
             await client.shutdown()
             assert _local_server._is_visdom(port, "")
         finally:

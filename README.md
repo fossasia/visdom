@@ -204,9 +204,11 @@ vis = Visdom(autostart=True, open_browser=True)
 vis.line(Y=[1, 2, 3])
 ```
 
-Visdom prints the dashboard URL and reuses an existing local server when it
-can. If another app uses the port, Visdom picks a free one. The first start
-may need internet access to download browser assets.
+Visdom prints the dashboard URL. It reuses a local server only if the server
+has a live registration under your account and passes the dashboard checks.
+If another app or an unregistered server uses the port, Visdom picks a free
+one. To connect to an older server directly, use `Visdom(port=8097)` with
+its port. The first start may need internet access to download browser assets.
 
 A new server listens on `127.0.0.1` and stays up after the script exits.
 It saves environments under `~/.visdom/autostart/`, separately from manually
