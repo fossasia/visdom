@@ -111,3 +111,24 @@ def test_counts_survive_long_enough_to_be_useful():
     assert throttle.refused_for("1.2.3.4", now=159.0) is None
     throttle.record_failure("1.2.3.4", now=159.0)
     assert throttle.refused_for("1.2.3.4", now=159.0) == 60.0
+
+
+def test_a_count_does_not_carry_across_the_wait_it_belonged_to():
+    """Ten failures, one a day, never lock the address out.
+
+    A count older than the wait belongs to a window that has passed; the
+    failure that arrives after it starts a fresh count. Before this, the
+    tally never expired and a guess a day locked the door on the tenth
+    day for a full minute.
+    """
+    throttle = LoginThrottle(max_failures=3, lockout_seconds=60.0)
+    # Three failures, each days after the one before it.
+    for day in range(3):
+        throttle.record_failure("1.2.3.4", now=100_000.0 * day)
+    assert throttle.refused_for("1.2.3.4", now=100_000.0 * 2) is None
+    # The same failures close together are the pattern the limit exists
+    # for, and they still refuse.
+    throttle.record_success("1.2.3.4")
+    for when in (200_000.0, 200_001.0, 200_002.0):
+        throttle.record_failure("1.2.3.4", now=when)
+    assert throttle.refused_for("1.2.3.4", now=200_002.0) == 60.0

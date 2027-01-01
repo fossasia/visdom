@@ -284,7 +284,12 @@ class LoginThrottle:
             now = self.clock()
         if self.refused_for(address, now) is not None:
             return
-        count = self._failures.get(address, (0, now))[0] + 1
+        previous = self._failures.get(address)
+        if previous is not None and now - previous[1] >= self.lockout_seconds:
+            # A count this old belongs to a window long past; ten failures
+            # spread over ten days are ten separate mistakes, not a pattern.
+            previous = None
+        count = (previous[0] if previous is not None else 0) + 1
         if count >= self.max_failures:
             self._locked_until[address] = now + self.lockout_seconds
             self._failures.pop(address, None)
@@ -347,6 +352,9 @@ class LoginThrottle:
             self._locked_until = dict(
                 sorted(self._locked_until.items(), key=lambda item: item[1])[overflow:]
             )
+
+
+# ------- File management helpers ----- #
 
 
 class AccessTrackingDict(dict):
