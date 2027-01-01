@@ -720,6 +720,22 @@ See `example/train_transformers_example.py` for a full working example.
 
 `visdom.loggers.VisdomKerasLogger` implements Keras's `Callback` protocol, plotting train/val metrics to Visdom after every epoch.
 
+To inspect the symbolic structure of a built Keras 3 Functional or Sequential
+model, use the optional model graph helper:
+
+```python
+from visdom.loggers.keras_graph import plot_keras_model
+
+plot_keras_model(viz, model, env="keras_run", win="model_structure")
+```
+
+Each node represents one symbolic operation call, including separate calls
+to shared layers; nested models are shown as single nodes. Subclassed models
+are not supported. This shows the Keras symbolic structure, not TensorFlow's
+low-level execution graph. See
+[`example/keras_model_graph.py`](example/keras_model_graph.py) for a runnable
+example.
+
 ```python
 from tensorflow import keras
 from tensorflow.keras import layers
