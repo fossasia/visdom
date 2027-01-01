@@ -1783,8 +1783,8 @@ def _embed_size(value):
                 value
             )
         )
-    if not isinstance(value, numbers.Real):
-        if isinstance(value, (numbers.Number, Decimal)):
+    if not isinstance(value, (numbers.Real, Decimal)):
+        if isinstance(value, numbers.Number):
             raise ValueError(
                 "iframe dimensions must be a real number or a CSS length, got {0!r}".format(
                     value
@@ -1802,6 +1802,16 @@ def _embed_size(value):
                 "iframe dimensions must be positive, got {0!r}".format(value)
             )
         return "{0}px".format(int(value))
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(
+                "iframe dimensions must be finite, got {0!r}".format(value)
+            )
+        if value <= 0:
+            raise ValueError(
+                "iframe dimensions must be positive, got {0!r}".format(value)
+            )
+        return "{0}px".format(value)
     try:
         numeric = float(value)
     except OverflowError:

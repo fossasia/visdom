@@ -123,11 +123,17 @@ class TestShow:
         with pytest.raises(ValueError, match="real number or a CSS length"):
             _client().show(height=value)
 
-    def test_a_decimal_dimension_is_refused(self):
+    def test_decimal_dimensions(self):
         from decimal import Decimal
 
-        with pytest.raises(ValueError, match="real number or a CSS length"):
-            _client().show(height=Decimal("100"))
+        assert "height:100px;" in _client().show(height=Decimal("100"))._repr_html_()
+        assert "height:12.5px;" in _client().show(height=Decimal("12.5"))._repr_html_()
+        with pytest.raises(ValueError, match="must be finite"):
+            _client().show(height=Decimal("Infinity"))
+        with pytest.raises(ValueError, match="must be finite"):
+            _client().show(height=Decimal("NaN"))
+        with pytest.raises(ValueError, match="must be positive"):
+            _client().show(height=Decimal("-5"))
 
     def test_fraction_dimensions(self):
         from fractions import Fraction
