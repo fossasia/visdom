@@ -30,6 +30,7 @@ from visdom.server.handlers.base_handlers import (
     _decode_json_body,
 )
 from visdom.server.workspace_manager import WorkspaceAuthError
+from visdom.server import scalar_history
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
     check_auth,
@@ -211,7 +212,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # sources always saw pane_data: None -- and when the raw id was
                 # not itself a key in state, the lookup returned None and the
                 # close was never announced at all.
-                env = await ensure_env_loaded(self, eid)
+                env = await scalar_history.settled_env(self, eid, msg["data"])
                 if env is None:
                     return
                 with hold_envs(self, [eid]):
@@ -306,14 +307,15 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # from here, on the loop. It waits for a pending metadata save,
                 # so a change that is rolled back is not cloned.
                 async with metadata_write_lock(self, prev_eid):
-                    source = await ensure_env_loaded(self, prev_eid)
+                    source = await scalar_history.settled_env(self, prev_eid)
                     if source is None:
                         # the env being saved under a new id was deleted while
                         # it was being read; there is nothing left to copy.
                         return
-                    self.state[msg["eid"]] = retarget_experiment(
-                        snapshot_env(source), msg["eid"]
-                    )
+                    if prev_eid != msg["eid"]:
+                        source = snapshot_env(source)
+                        scalar_history.detach(source["jsons"])
+                    self.state[msg["eid"]] = retarget_experiment(source, msg["eid"])
                 self.state[msg["eid"]]["reload"] = msg["data"]
                 self.eid = msg["eid"]
                 await save_env_off_loop(self, self.eid)
@@ -338,8 +340,31 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
         elif cmd == "save_layouts":
             if "data" in msg:
-                self.server_state.set_layouts(msg.get("data"))
-                await save_layouts_off_loop(self)
+                layouts = msg.get("data")
+                if not isinstance(layouts, str):
+                    logging.warning(
+                        f"save_layouts: expected str payload, got"
+                        f" {type(layouts).__name__!r}, dropping save"
+                    )
+                    notify(
+                        self,
+                        "Layouts were not saved: layout data must be a string.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
+                try:
+                    await save_layouts_off_loop(self, layouts)
+                except Exception as exc:
+                    logging.error(f"save_layouts: failed to save layouts: {exc}")
+                    notify(
+                        self,
+                        "Layouts could not be saved due to a storage error.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
+                self.server_state.set_layouts(layouts)
                 self.broadcast_layouts()
 
         elif cmd == "forward_to_vis":
@@ -422,7 +447,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            environment = await ensure_env_loaded(self, eid)
+            environment = await scalar_history.settled_env(self, eid, win)
             if environment is None:
                 return
             env = environment["jsons"]
@@ -507,7 +532,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            environment = await ensure_env_loaded(self, eid)
+            environment = await scalar_history.settled_env(self, eid, win)
             if environment is None:
                 return
             env = environment["jsons"]

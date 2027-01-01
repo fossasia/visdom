@@ -19,6 +19,7 @@ TODOs, and a natural future home for the data_model classes.
 import logging
 import threading
 import time
+from weakref import WeakValueDictionary
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -135,6 +136,10 @@ class StateAccessorsMixin:
     def provisional_metadata(self):
         return self.server_state.provisional_metadata
 
+    @property
+    def history_locks(self):
+        return self.server_state.history_locks
+
     def mark_dirty(self, eid):
         """Mark an environment for persistence through the shared state."""
         return self.server_state.mark_dirty(eid)
@@ -235,6 +240,7 @@ class ServerState:
         # Pending metadata writes by env id, each with the rewind that other
         # saves of that env apply to their copies.
         self.provisional_metadata = {}
+        self.history_locks = WeakValueDictionary()
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
         # A single worker keeps the writes serialized, so two saves of the same
