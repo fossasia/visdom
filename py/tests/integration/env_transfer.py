@@ -472,6 +472,25 @@ class TestWinDataTransfer(VisdomHTTPTestCase):
         self.assertEqual(self.get_win_data("w2")["id"], "w2")
         self.assertEqual(self.get_win_data("w1")["id"], "w1")
 
+    def test_a_pane_with_an_unusable_version_can_be_replaced(self):
+        for version in (None, "abc", [1], True):
+            for win in ("w1", None):
+                with self.subTest(version=version, win=win):
+                    eid = f"{type(version).__name__}-{win}"
+                    pane = {"type": "text", "content": "x", "version": version}
+                    data = pane if win else {"w1": pane}
+                    self._set(data, win=win, eid=eid)
+                    self.assertEqual(self.get_win_data("w1", eid=eid)["version"], 1)
+                    self._set(data, win=win, eid=eid)
+                    self.assertEqual(self.get_win_data("w1", eid=eid)["version"], 2)
+
+    def test_a_stored_pane_with_an_unusable_version_can_be_replaced(self):
+        """Panes saved by an older server may still have one."""
+        self.create_text_window(win="w1")
+        self._app.state["main"]["jsons"]["w1"]["version"] = None
+        self._set({"type": "text", "content": "x"}, win="w1")
+        self.assertEqual(self.get_win_data("w1")["version"], 2)
+
     def test_reading_an_unknown_pane_is_a_bad_request(self):
         resp = self.post_json("/win_data", {"eid": "main", "win": "ghost"})
         self.assertEqual(resp.code, 400)

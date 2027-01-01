@@ -1687,6 +1687,12 @@ class SaveHandler(BaseHandler):
         await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
+def _pane_version(pane):
+    """Return the version of a pane, or 1 if it has none that can be counted up."""
+    version = pane.get("version")
+    return version if type(version) is int else 1
+
+
 class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
@@ -1740,11 +1746,11 @@ class DataHandler(BaseHandler):
                 pane["id"] = key
                 if key in env["jsons"]:
                     # Pages redraw a pane they already show only if these change.
-                    pane["version"] = env["jsons"][key].get("version", 1) + 1
+                    pane["version"] = _pane_version(env["jsons"][key]) + 1
                     pane["contentID"] = get_rand_id()
                 else:
                     # The patch of a later update replaces both.
-                    pane.setdefault("version", 1)
+                    pane["version"] = _pane_version(pane)
                     pane.setdefault("contentID", get_rand_id())
             scalar_history.detach(written)
             if win is None:
