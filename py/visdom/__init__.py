@@ -4130,8 +4130,8 @@ class Visdom(object):
             index: Frame index to display (0-based). Accepts Python integers,
                 integral floats, NumPy integer scalars or single-element
                 arrays, and single-element PyTorch tensors (including
-                bfloat16, quantized, and sparse tensors). Fractional or
-                non-finite values raise an error. Clamped to the valid range
+                bfloat16, quantized, and sparse tensors). Masked, fractional,
+                or non-finite values raise an error. Clamped to the valid range
                 by the server.
             env (str, optional): Environment ID. Defaults to ``self.env``.
         """

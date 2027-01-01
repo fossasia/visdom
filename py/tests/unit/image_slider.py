@@ -105,6 +105,20 @@ def test_client_payload_rejects_numpy_array_multielement(offline_client):
         offline_client.update_image_slider("win_a", np.array([1, 2], dtype=np.int64))
 
 
+@pytest.mark.parametrize(
+    "index", [np.ma.masked, np.ma.array([7], mask=[True])], ids=["scalar", "array"]
+)
+def test_client_rejects_masked_slider_index(offline_client, index):
+    with pytest.raises(ValueError, match="image slider index must not be masked"):
+        offline_client.update_image_slider("win_a", index)
+
+
+def test_client_accepts_unmasked_slider_array(capture_send):
+    index = np.ma.array([7], mask=[False])
+    sent = capture_send(lambda v: v.update_image_slider("win_a", index))
+    assert sent["payload"]["data"][0]["selected"] == 7
+
+
 def test_client_payload_coerces_numpy_scalars(capture_send):
     sent = capture_send(lambda v: v.update_image_slider("win_a", np.int64(2)))
     assert sent["endpoint"] == "update"
