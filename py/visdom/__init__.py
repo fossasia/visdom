@@ -4137,7 +4137,11 @@ class Visdom(object):
         """
         assert win is not None, "update_image_slider requires a window id"
         if isinstance(index, list):
-            index = np.array(index)
+            element = index
+            while isinstance(element, (list, tuple)) and len(element) == 1:
+                element = element[0]
+            # Keep a masked singleton intact until the validator sees it.
+            index = element if np.ma.is_masked(element) else np.array(index)
         index = _coerce_image_slider_index(index)
         return self._send(
             {

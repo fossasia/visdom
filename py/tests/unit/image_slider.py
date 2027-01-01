@@ -106,7 +106,14 @@ def test_client_payload_rejects_numpy_array_multielement(offline_client):
 
 
 @pytest.mark.parametrize(
-    "index", [np.ma.masked, np.ma.array([7], mask=[True])], ids=["scalar", "array"]
+    "index",
+    [
+        np.ma.masked,
+        np.ma.array([7], mask=[True]),
+        [np.ma.array([7], mask=[True])],
+        [[np.ma.masked]],
+    ],
+    ids=["scalar", "array", "list", "nested-list"],
 )
 def test_client_rejects_masked_slider_index(offline_client, index):
     with pytest.raises(ValueError, match="image slider index must not be masked"):
