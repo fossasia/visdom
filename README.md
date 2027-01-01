@@ -681,6 +681,39 @@ Fits inside a search or cross-validation share one window, where the latest fit 
 
 **Note:** one logger is active at a time. Calling `autolog()` again for a different env moves logging there and warns; the previous env keeps the windows it already has. Import `cross_validate` after `autolog()` — importing it first binds the original function, and every fold then opens its own window instead of sharing one per metric.
 
+### Hugging Face Transformers
+
+**Requirements:** `pip install visdom torch transformers accelerate`
+
+`visdom.loggers.VisdomCallback` implements the `transformers` `TrainerCallback` protocol, so it works with `Trainer` and with trainers built on it, such as TRL's:
+
+```python
+import visdom
+from transformers import Trainer
+from visdom.loggers import VisdomCallback
+
+viz = visdom.Visdom()
+callback = VisdomCallback(viz, env="finetune")
+
+trainer = Trainer(model=model, args=args, train_dataset=train_ds,
+                  eval_dataset=eval_ds, callbacks=[callback])
+trainer.train()
+```
+
+By default the callback plots numeric metrics against the global step and saves the environment when training ends. The `loss`, `eval_loss` and `test_loss` metrics share one window with separate traces. The same rule applies to other metrics with `eval_` or `test_` prefixes. Use `logging_steps` and `eval_strategy` in `TrainingArguments` to control how often the Trainer logs.
+
+To enable [experiment tracking](#vissearch_experiments), pass `params={}` or add your own fields with `params={"dataset": "imdb"}`. This records the training arguments, scalar fields of `model.config` and metrics, including the final summary that is omitted from plots. **Check for secrets before opting in.** Transformers masks values for argument names ending in `_token`, but a custom `api_key`, a password in a checkpoint URL or secrets in the model config or `params` can be stored in plain text.
+
+If omitted, `viz` defaults to a new `visdom.Visdom()` client. The first run uses `env`, then falls back to the client's non-`main` environment or a timestamp with a random suffix. Each later tracked `train()` on the same callback gets a fresh environment, including each hyperparameter search trial. An explicit name becomes the prefix for later runs. Use `callback.env` to find the current one.
+
+Use a new environment for each tracked run. Online, the callback checks for saved experiments and for environments already on the server. Even an apparently empty environment can hold an experiment in memory. If the name is taken or either check fails, the callback warns and continues plotting without recording or finishing an experiment. Pass a new name to `VisdomCallback` because `Visdom(env=...)` creates its environment when it connects. Give concurrent jobs distinct names. The check does not reserve them.
+
+Offline clients skip both checks without warning. The standard `log_to_filename` log contains plot events only. If you capture and replay experiment requests, choose an environment with no experiment on the replay server for each run, even when replaying runs one after another.
+
+Only the main process logs. Each request runs synchronously on the training thread. Visdom failures produce warnings. Finishing an experiment and saving the environment are best-effort. If training raises or the finish request fails, the experiment can stay `running`. Evaluations after training update only the plots.
+
+See `example/train_transformers_example.py` for a full working example.
+
 ### TensorFlow / Keras
 
 **Requirements:** `pip install visdom tensorflow` (or `pip install visdom keras`)
@@ -978,7 +1011,7 @@ This function draws a list of `images`. It takes an input `B x C x H x W` tensor
 The following arguments and `opts` are supported:
 
 - `nrow`: Number of images in a row
-- `padding`: Padding around the image, equal padding around all 4 sides
+- `padding`: Padding around each image in the grid, equal on all 4 sides (non-negative integer index, default = `2`; invalid values raise `ValueError`, including for single images)
 - `opts.jpgquality`: JPEG quality (whole number from 0 to 100). If omitted, the image is encoded as PNG.
 - `opts.compresslevel`: PNG compression level (`integer` 0-9; default = `6`). Lower is faster and larger, `0` stores the image uncompressed. Ignored when `jpgquality` selects JPEG.
 - `opts.caption`: Caption for the image
@@ -1643,7 +1676,7 @@ This is the image of the output:
 This function draws a graph, in which the nodes and edges are taken from a 2-D matrix of size [,2] where each row contains a source and destination node value. The numeric value used to define nodes should be strictly between (0 to n-1), where n is the number of nodes.
 
 There are two optional arguments :
-- `edgeLabels` : list of custom edge labels. If not provided each edge gets a label, "source-destination", eg "1-2", size should be equal to size of input "edges". Optional.
+- `edgeLabels` : list of custom edge labels. If not provided, each edge gets a label, "source-destination", e.g. "1-2". The size can be equal to either the number of input edges or the number of unique links. When duplicate edges are collapsed, the first occurrence's label is used. Labels are accessed using `edgeLabels[i]`; dictionaries must use integer keys matching these positions, while pandas Series use integer index labels. Optional.
 - `nodeLabels` : list of custom node labels. If not provided each node gets a label same as the numeric value defined in the "edges". size should be equal to number of nodes present. Optional.
 
 The following opts are supported:
