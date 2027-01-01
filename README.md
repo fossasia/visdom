@@ -320,7 +320,7 @@ python example/demo.py
 ```
 
 The showcase skips network graphs and tensor audio when their extras are missing.
-The MNIST embeddings demo skips if neither openTSNE nor bhtsne is installed.
+The MNIST embeddings demo skips if neither openTSNE nor the [bhtsne fallback](#visembeddings) is available.
 Run `python -m pip install "visdom[full]"` to enable all three.
 
 The same showcase for the asyncio client — concurrent plots, a single-request append loop and a coroutine event handler — is in [`example/async_demo.py`](example/async_demo.py); see [Async usage](#async-usage-python-only).
@@ -1239,7 +1239,9 @@ viz.save_plotly_figure(fig, "my_plot.png")
 
 This function visualizes features using t-SNE dimensionality reduction. Run
 `python -m pip install "visdom[embeddings]"` to install [openTSNE](https://github.com/pavlin-policar/openTSNE).
-If openTSNE is unavailable, Visdom uses [bhtsne](https://github.com/lvdmaaten/bhtsne) when installed.
+If openTSNE is unavailable, Visdom looks for [bhtsne](https://github.com/lvdmaaten/bhtsne)
+at `visdom.extra_deps.bhtsne.bhtsne` (`py/visdom/extra_deps/bhtsne/bhtsne.py`
+in a source checkout). The standalone `bhtsne` package does not provide this module.
 
 The function accepts the following arguments:
 - `features`: a list of tensors

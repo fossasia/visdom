@@ -245,7 +245,9 @@ vis.embeddings(features, labels, data_getter=None, data_type=None, win=None, env
 
 This function visualizes features using t-SNE dimensionality reduction. Run
 `python -m pip install "visdom[embeddings]"` to install [openTSNE](https://github.com/pavlin-policar/openTSNE).
-If openTSNE is unavailable, Visdom uses [bhtsne](https://github.com/lvdmaaten/bhtsne) when installed.
+If openTSNE is unavailable, Visdom looks for [bhtsne](https://github.com/lvdmaaten/bhtsne)
+at `visdom.extra_deps.bhtsne.bhtsne` (`py/visdom/extra_deps/bhtsne/bhtsne.py`
+in a source checkout). The standalone `bhtsne` package does not provide this module.
 
 **Arguments:**
 
