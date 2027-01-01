@@ -260,33 +260,59 @@ def test_binary_clf_curve_omits_masked_entries():
     [
         (0.1, 0.9, 0.8, 0.3),
         np.array([0.1, 0.9, 0.8, 0.3], dtype=object),
-        [Decimal("0.1"), Decimal("0.9"), Decimal("0.8"), Decimal("0.3")],
         np.ma.masked_array(
             [0.1, 0.9, 0.8, 0.3, "n/a"], mask=[0, 0, 0, 0, 1], dtype=object
         ),
     ],
-    ids=["tuple", "object-array", "decimals", "masked-object-array"],
+    ids=["tuple", "object-array", "masked-object-array"],
 )
 @pytest.mark.parametrize("curve", ["roc_curve", "pr_curve"])
 def test_curves_accept_scores_held_as_objects(capture_send, curve, y_score):
     y_true = [0, 1, 1, 0, 1][: len(y_score)]
     sent = capture_send(lambda v: getattr(v, curve)(y_true, y_score))
     expected = capture_send(
-        lambda v: getattr(v, curve)([0, 1, 1, 0], [0.1, 0.9, 0.8, 0.3])
+        lambda v: getattr(v, curve)([0, 1, 1, 0], np.array([0.1, 0.9, 0.8, 0.3]))
     )
     assert sent["payload"]["data"] == expected["payload"]["data"]
 
 
-@pytest.mark.parametrize("missing", [None, float("nan"), float("inf")])
+@pytest.mark.parametrize("curve", ["roc_curve", "pr_curve"])
+def test_curves_keep_large_integer_scores_apart(capture_send, curve):
+    sent = capture_send(lambda v: getattr(v, curve)([0, 1], (2**53, 2**53 + 1)))
+    assert sent["payload"]["opts"]["title"].endswith("(AUC=1.0000)")
+
+
+class _UncomparableNA:
+    def __ne__(self, other):
+        return self
+
+    def __bool__(self):
+        raise TypeError("boolean value of NA is ambiguous")
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [None, float("nan"), float("inf"), _UncomparableNA()],
+    ids=["None", "nan", "inf", "pandas-like-NA"],
+)
 def test_binary_clf_curve_rejects_missing_object_scores(missing):
     y_score = np.array([0.1, missing], dtype=object)
     with pytest.raises(ValueError, match="y_score should only contain finite values"):
         _binary_clf_curve(np.array([0, 1]), y_score)
 
 
-@pytest.mark.parametrize("value", [0.9 + 1j, np.complex128(0.9 + 1j)])
-def test_binary_clf_curve_rejects_complex_object_scores(value):
-    y_score = np.array([0.1, value], dtype=object)
+@pytest.mark.parametrize(
+    "y_score",
+    [
+        np.array([0.1, 0.9 + 1j]),
+        np.array([0.1, 0.9 + 1j], dtype=object),
+        np.array([Decimal("0.1"), np.complex128(0.9 + 1j)], dtype=object),
+        np.array([Decimal("0.1"), Decimal("0.9")], dtype=object),
+        np.array([[0.1], [0.9], None], dtype=object)[:2],
+    ],
+    ids=["complex", "complex-object", "decimal-and-complex", "decimals", "lists"],
+)
+def test_binary_clf_curve_rejects_scores_that_are_not_real(y_score):
     with pytest.raises(ValueError, match="y_score should only contain real values"):
         _binary_clf_curve(np.array([0, 1]), y_score)
 

@@ -1136,9 +1136,16 @@ def _filter_binary_clf_inputs(y_true, y_score):
     if y_true_arr.shape[0] == 0:
         raise ValueError("y_true and y_score should be non-empty")
     if y_score_arr.dtype == object:
-        if np.iscomplexobj(y_score_arr.tolist()):
-            raise ValueError("y_score should only contain real values")
-        y_score_arr = y_score_arr.astype(float)
+        if any(_is_missing(score) for score in y_score_arr):
+            raise ValueError("y_score should only contain finite values")
+        # Not astype(float), which would merge large integers.
+        y_score_arr = np.array(y_score_arr.tolist())
+    if (
+        y_score_arr.dtype == object
+        or y_score_arr.ndim != 1
+        or np.iscomplexobj(y_score_arr)
+    ):
+        raise ValueError("y_score should only contain real values")
     if not np.all(np.isfinite(y_score_arr)):
         raise ValueError("y_score should only contain finite values")
 
