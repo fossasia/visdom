@@ -495,9 +495,18 @@ def _order(actual: Any, op: str, expected: Any) -> bool:
 def _contains(actual: Any, expected: Any) -> bool:
     """Membership for collections, substring match for everything else."""
     if isinstance(actual, (list, tuple, set)):
-        if expected in actual:
-            return True
-        return any(str(item) == str(expected) for item in actual)
+
+        def matches(item):
+            if (
+                isinstance(item, str)
+                and isinstance(expected, (int, float))
+                and not isinstance(expected, bool)
+            ):
+                # Keep the original exact string matching for numeric literals.
+                return item == str(expected)
+            return _equals(item, expected)
+
+        return any(matches(item) for item in actual)
     return str(expected) in str(actual)
 
 
