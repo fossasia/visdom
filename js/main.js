@@ -7,7 +7,7 @@
  *
  */
 
-/* global ACTIVE_ENV Bin */
+/* global ACTIVE_ENV Bin escapeEid */
 
 'use strict';
 
@@ -68,25 +68,6 @@ const safeJsonParse = (raw, fallback, onError) => {
     return fallback;
   }
 };
-
-// The characters Python's str.strip() removes, which String.trim() does not
-// quite match.
-const PY_SPACE =
-  '[\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029' +
-  '\\u202f\\u205f\\u3000]';
-const PY_STRIP = new RegExp(`^${PY_SPACE}+|${PY_SPACE}+$`, 'g');
-
-// The id the server files an env under: escape_eid() in
-// py/visdom/utils/server_utils.py, step for step. The server sends the new env
-// list under that id and never the name typed, so a name it rewrites must be
-// rewritten here too for the page to recognise the env it saved.
-const escapeEnvID = (eid) =>
-  eid
-    .replace(PY_STRIP, '')
-    .replace(/\//g, '_')
-    .replace(/\\/g, '_')
-    .replace(/\n/g, '-')
-    .replace(/\r/g, '-');
 
 // Only a /compare/ page joins several envs with '+'; an env name may contain
 // it too. The route is whichever of /env/ and /compare/ comes first.
@@ -738,7 +719,9 @@ const App = () => {
     if (!connected) {
       return;
     }
-    const env = escapeEnvID(typedEnv);
+    // The server files the env under escape_eid() of the typed name and lists
+    // it under that id, so select the same id; escapeEid is in index.html.
+    const env = escapeEid(typedEnv);
     if (!env) {
       return;
     }
