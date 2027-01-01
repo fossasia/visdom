@@ -13,6 +13,7 @@ const { resolve } = require('path');
 
 let buildLatexSnippet;
 let buildLatexTableSnippet;
+let copyTextToClipboard;
 
 test.beforeAll(async () => {
   // Load the dependency-free ES module from this CommonJS test suite.
@@ -25,6 +26,7 @@ test.beforeAll(async () => {
   );
   buildLatexSnippet = moduleExports.buildLatexSnippet;
   buildLatexTableSnippet = moduleExports.buildLatexTableSnippet;
+  copyTextToClipboard = moduleExports.copyTextToClipboard;
 });
 
 function expectEmptyCaptionBeforeLabel(latex, label) {
@@ -76,3 +78,52 @@ for (const style of ['ieee', 'springer', 'generic']) {
     expectEmptyCaptionBeforeLabel(latex, 'fig:sample');
   });
 }
+
+test('copyTextToClipboard removes temporary textarea when execCommand throws', async () => {
+  const originalDocument = global.document;
+  const originalWindow = global.window;
+  const originalNavigator = global.navigator;
+  const children = [];
+  const textarea = {
+    value: '',
+    style: {},
+    parentNode: null,
+    setAttribute() {},
+    focus() {},
+    select() {},
+    setSelectionRange() {},
+  };
+
+  global.window = { isSecureContext: false };
+  global.navigator = {};
+  global.document = {
+    createElement(tag) {
+      expect(tag).toBe('textarea');
+      return textarea;
+    },
+    body: {
+      appendChild(node) {
+        children.push(node);
+        node.parentNode = this;
+      },
+      removeChild(node) {
+        const index = children.indexOf(node);
+        if (index !== -1) children.splice(index, 1);
+        node.parentNode = null;
+      },
+    },
+    execCommand() {
+      throw new Error('copy blocked');
+    },
+  };
+
+  try {
+    await expect(copyTextToClipboard('sample')).rejects.toThrow('copy blocked');
+    expect(children).toHaveLength(0);
+    expect(textarea.parentNode).toBeNull();
+  } finally {
+    global.document = originalDocument;
+    global.window = originalWindow;
+    global.navigator = originalNavigator;
+  }
+});
