@@ -640,6 +640,11 @@ DATES = {"xtickmin": "2026-01-01", "xtickmax": "2026-02-01"}
         # Dates given as text fit a date axis, and only that.
         (DATES, {"type": "date"}, None),
         (DATES, {"type": "category"}, {"type": "category"}),
+        (DATES, {"type": "linear"}, {"type": "linear"}),
+        # Plotly reads other numbers given as text as numbers.
+        ({"xtickmin": "10", "xtickmax": "30"}, {"type": "linear"}, None),
+        ({"xtickmin": "10", "xtickmax": "30"}, {"type": "log"}, {"type": "log"}),
+        ({"xtickmin": "2026", "xtickmax": "2027"}, {"type": "date"}, None),
         # Raw fields given together are all kept.
         (BOUNDS, {"type": "log", "range": [0, 2]}, {"type": "log", "range": [0, 2]}),
     ],
@@ -660,6 +665,13 @@ def test_opts2layout_lets_a_raw_aspect_ratio_replace_the_aspect_mode():
     plotly = {"scene": {"aspectratio": ratio}}
     opts = {"aspectmode": "cube", "layoutopts": {"plotly": plotly}}
     assert _opts2layout(opts, is3d=True)["scene"] == {"aspectratio": ratio}
+
+
+@pytest.mark.parametrize("ratio", [{}, None])
+def test_opts2layout_keeps_the_aspect_mode_when_a_raw_ratio_is_empty(ratio):
+    plotly = {"scene": {"aspectratio": ratio}}
+    opts = {"aspectmode": "cube", "layoutopts": {"plotly": plotly}}
+    assert _opts2layout(opts, is3d=True)["scene"]["aspectmode"] == "cube"
 
 
 def test_opts2layout_does_not_merge_layoutopts_into_the_caller_opts():

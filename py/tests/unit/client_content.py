@@ -2143,6 +2143,33 @@ def test_only_an_explicit_plotly_range_or_type_is_not_fitted(
 
 
 @every_axis
+@pytest.mark.parametrize(
+    "old_type, low, raw, expected",
+    [
+        ("log", 1, {"nticks": 7}, pytest.approx([0, 3])),
+        ("log", 1, {"nticks": 7, "dtick": 1}, pytest.approx([0, 3])),
+        # A log axis cannot show 0, so only the count is left.
+        ("log", 0, {"nticks": 7}, None),
+        ("linear", 1, {"nticks": 7, "type": "log"}, pytest.approx([0, 2])),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:.*tickmin and:UserWarning")
+def test_an_explicit_plotly_tick_count_is_kept(
+    capture_send, dims, axis, old_type, low, raw, expected
+):
+    plotly = {axis + "axis": raw}
+    updated = {
+        axis + "tickmin": low,
+        axis + "tickmax": 1000,
+        "layoutopts": {"plotly": {"scene": plotly} if dims == 3 else plotly},
+    }
+    created = {**LOG_LIMITS, "type": old_type}
+    merged = updated_axis(capture_send, dims, axis, created, updated, prefix="")
+    assert merged["nticks"] == 7
+    assert merged.get("range") == expected
+
+
+@every_axis
 def test_an_update_without_limits_keeps_a_log_range(capture_send, dims, axis):
     merged = updated_axis(capture_send, dims, axis, LOG_LIMITS, {"label": "depth"})
     assert merged["range"] == [0, 2]

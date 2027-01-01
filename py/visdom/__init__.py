@@ -676,6 +676,14 @@ def _axisformat3d(xyz, opts):
         }
 
 
+def _are_numbers(values):
+    """Whether every value is a number or text that reads as one."""
+    try:
+        return all(math.isfinite(float(value)) for value in values)
+    except (TypeError, ValueError):
+        return False
+
+
 def _drop_overridden_fields(layout, extra):
     """Drop generated fields that would hide or distort a raw one in ``extra``.
 
@@ -691,14 +699,17 @@ def _drop_overridden_fields(layout, extra):
             stale += ["ticktext"]
     if "type" in extra:
         old, new = layout.get("type"), extra["type"]
-        if old is None and any(isinstance(v, str) for v in layout.get("range") or ()):
-            old = "date"
         linear = (None, "-", "linear")
+        limits = layout.get("range") or ()
+        if old is None and any(isinstance(limit, str) for limit in limits):
+            # Text is a date, unless a linear axis can read it as a number.
+            if new not in linear or not _are_numbers(limits):
+                old = "date"
         if old != new and not (old in linear and new in linear):
             # Log axes count in powers of ten, category axes in positions and
             # date axes in milliseconds, so limits and steps don't carry over.
             stale += ["range", "dtick", "nticks"]
-    if extra.get("aspectratio") is not None:
+    if extra.get("aspectratio"):
         # Plotly only uses a ratio when no other aspect mode is set.
         stale += ["aspectmode"]
     for name in stale:
