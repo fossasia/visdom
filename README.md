@@ -1990,11 +1990,11 @@ Arguments:
 This function appends one or more metric observations to an env's experiment, creating the experiment automatically if it does not exist yet.
 
 Arguments:
-- `metrics`: A non-empty dict of `{name: value}` observations.
-- `step`: Optional training step the observations were recorded at.
+- `metrics`: A non-empty dict of `{name: value}` observations. Names must not be blank, and each value must be a number or `None`.
+- `step`: Optional training step the observations were recorded at, as a number.
 - `env`: Environment whose experiment to log to. Defaults to the client's env.
 
-> **Note**: once an experiment is finished (see `finish_experiment`), further `experiment`/`log_metrics` writes are rejected so a completed run's recorded data cannot change after the fact.
+> **Note**: once an experiment is finished (see `finish_experiment`), further `experiment`/`log_metrics` writes are rejected so a completed run's recorded data cannot change after the fact. A blank metric name, or a value or `step` that is not a number, is rejected: the client raises an error and the server answers 400.
 
 #### vis.finish_experiment
 
