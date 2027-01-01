@@ -531,6 +531,59 @@ class TestRestoreRunDelay(RestoreRunCase):
     async def test_reader_priming_during_cold_load_allows_replay(self):
         await self._check_concurrent_cold_load(replace=False)
 
+    @gen_test
+    async def test_replacing_environment_during_archive_write_stops_replay(self):
+        from visdom.server import scalar_history
+
+        post = self._post_async
+        eid = "archive_target"
+        created = await post(
+            "/events", content_args("text", "existing", win="existing", eid=eid)
+        )
+        self.assertEqual(created.code, 200)
+        replacement = {
+            "other": dict(
+                self.panes(eid)["existing"], id="other", content="replacement"
+            )
+        }
+        create = window_args(
+            win="loss", opts={"max_points": 2, "archive_history": True}
+        )
+        path = self.write_run(
+            "run_archive_replace", [{"endpoint": "events", "msg": create}]
+        )
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        original = scalar_history.run_on_storage_executor
+
+        async def pause_write(handler, fn, *args):
+            result = await original(handler, fn, *args)
+            if fn is scalar_history._append:
+                paused.set()
+                await resume.wait()
+            return result
+
+        with patch.object(
+            scalar_history, "run_on_storage_executor", side_effect=pause_write
+        ):
+            replay = asyncio.ensure_future(
+                post("/restore_run", {"path": path, "eid": eid})
+            )
+            try:
+                await paused.wait()
+                response = await post(
+                    "/win_data",
+                    {"eid": eid, "win": None, "data": json.dumps(replacement)},
+                )
+                self.assertEqual(response.code, 200)
+                self.assertEqual((await post("/save", {"data": [eid]})).code, 200)
+            finally:
+                resume.set()
+                response = await replay
+        self.assertEqual(response.code, 409, response.body)
+        self.assertEqual(self.panes(eid), replacement)
+        self.assertEqual(self._app.storage.load_env(eid)["jsons"], replacement)
+
     async def _check_concurrent_cold_load(self, replace):
         post = self._post_async
         eid = "cold"
