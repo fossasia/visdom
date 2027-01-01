@@ -155,9 +155,12 @@ test('a gateway 504 drains delayed frames before opening the next snapshot', asy
   });
   await page.route(
     (url) => url.pathname === path,
-    (route) => {
+    async (route) => {
       if (route.request().method() !== 'POST') return route.continue();
-      if (++requests > 1) return route.continue();
+      if (++requests > 1) {
+        if (requests === 2) await hold;
+        return route.continue();
+      }
       delayed = route.request().postData();
       return route.fulfill({ status: 504, body: 'Gateway Timeout' });
     }
