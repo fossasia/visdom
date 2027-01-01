@@ -82,7 +82,6 @@ for (const style of ['ieee', 'springer', 'generic']) {
 test('copyTextToClipboard removes temporary textarea when execCommand throws', async () => {
   const originalDocument = global.document;
   const originalWindow = global.window;
-  const originalNavigator = global.navigator;
   const children = [];
   const textarea = {
     value: '',
@@ -95,7 +94,6 @@ test('copyTextToClipboard removes temporary textarea when execCommand throws', a
   };
 
   global.window = { isSecureContext: false };
-  global.navigator = {};
   global.document = {
     createElement(tag) {
       expect(tag).toBe('textarea');
@@ -124,6 +122,5 @@ test('copyTextToClipboard removes temporary textarea when execCommand throws', a
   } finally {
     global.document = originalDocument;
     global.window = originalWindow;
-    global.navigator = originalNavigator;
   }
 });
