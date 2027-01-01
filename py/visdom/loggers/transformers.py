@@ -209,7 +209,11 @@ class VisdomCallback(TrainerCallback):
                 continue
             try:
                 metrics[key] = float(value)
-            except (TypeError, ValueError, RuntimeError):
+            except (TypeError, ValueError):
+                continue
+            except RuntimeError as e:
+                if "elements cannot be converted" not in str(e):
+                    raise
                 continue
         if not metrics:
             return

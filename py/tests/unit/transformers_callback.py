@@ -278,6 +278,17 @@ def test_non_scalar_tensor_does_not_skip_valid_metric(args):
     assert viz.line.call_args.kwargs["Y"] == [0.5]
 
 
+def test_unrelated_float_runtime_error_propagates(args):
+    class BrokenFloat:
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    callback = VisdomCallback(_mock_viz(), env="run")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _log(callback, args, {"loss": BrokenFloat()})
+
+
 def test_end_of_training_summary_is_recorded_but_not_plotted(args):
     viz = _mock_viz()
     callback = VisdomCallback(viz, env="run", params={})
