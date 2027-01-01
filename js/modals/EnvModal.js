@@ -9,18 +9,20 @@
 
 import './EnvModal.css';
 
-import { Folder, LayoutGrid, Tags, Trash2 } from 'lucide-react';
+import { Bell, Folder, LayoutGrid, Tags, Trash2 } from 'lucide-react';
 import React, { useContext, useEffect, useRef, useState } from 'react';
 import ReactModal from 'react-modal';
 
 import ApiContext from '../api/ApiContext';
 import { showToast } from '../toasts/toastEvents';
+import AlertsSection from './AlertsSection';
 import EnvDeleteList from './EnvDeleteList';
 import ViewSection from './ViewSection';
 
 const TASKS = [
   { label: 'General', Icon: Folder },
   { label: 'Tags', Icon: Tags },
+  { label: 'Alerts', Icon: Bell },
   { label: 'Delete', Icon: Trash2 },
   { label: 'Views', Icon: LayoutGrid },
 ];
@@ -423,6 +425,13 @@ function EnvModal(props) {
             </button>
           </div>
         </section>
+        {task === 'Alerts' && (
+          <AlertsSection
+            activeEnv={activeEnv}
+            canWrite={canWrite}
+            envList={envList}
+          />
+        )}
         {task === 'Views' && (
           <ViewSection
             key={activeEnv}
