@@ -1078,6 +1078,22 @@ test.describe('the view a user picked', () => {
     await redraw(graph, send);
     await expect(header).toContainText(['linear', 'score 3']);
     expect(await shown(graph)).toEqual(only(2));
+
+    // without the picked layer, the plot starts the way the script sent it
+    traces.pop();
+    buttons.pop();
+    buttons.forEach(({ args }) => args[0].visible.pop());
+    await redraw(graph, send);
+    await expect(header).toContainText(['linear', 'score 1']);
+    expect(await shown(graph)).toEqual([true, false]);
+
+    // the same when the whole menu is gone
+    await header.nth(1).click();
+    await graph.locator('.updatemenu-dropdown-button').nth(1).click();
+    await expect.poll(() => shown(graph)).toEqual([false, true]);
+    layout.updatemenus.pop();
+    await redraw(graph, send);
+    expect(await shown(graph)).toEqual([true, false]);
   });
 
   test('stays when a line is hidden in the properties', async ({

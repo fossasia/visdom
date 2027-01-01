@@ -256,6 +256,13 @@ const sameAction = (entry, other) =>
   entry.method === other.method &&
   JSON.stringify(entry.args) === JSON.stringify(other.args);
 
+// Whether the entries of a menu show and hide traces
+const setsVisible = (menu) =>
+  menuEntries(menu).some((entry) => {
+    const change = entry?.args?.[0];
+    return change === 'visible' || change?.visible !== undefined;
+  });
+
 // Pairs the old and new menus that have the most entries in common, the script
 // may have added, removed or renamed some.
 const matchMenus = (oldMenus, newMenus) => {
@@ -558,26 +565,42 @@ var PlotPane = (props) => {
     if (previousContent && content) {
       // Copy what the user picked, unless the script has changed it since
       const picked = pickedValues.current;
+      const isPicked = (item, key) =>
+        picked.has(item) && picked.get(item) === item[key];
       const keepPicked = (oldItem, item, key, value) => {
-        if (picked.has(oldItem) && picked.get(oldItem) === oldItem[key]) {
+        if (isPicked(oldItem, key)) {
           item[key] = value;
           picked.set(item, value);
         }
       };
-      for (const [oldTrace, trace] of matchItems(
-        previousContent.data,
-        content.data,
-        ({ name }) => name
-      )) {
-        keepPicked(oldTrace, trace, 'visible', oldTrace.visible);
-      }
+      // The traces shown by an entry that is gone may be gone too, keeping the
+      // others hidden would leave the plot empty.
+      let keepVisible = true;
       for (const kind of MENU_KINDS) {
+        const oldMenus = menusOf(previousContent, kind);
+        const gone = new Set(oldMenus);
         for (const { oldMenu, menu } of matchMenus(
-          menusOf(previousContent, kind),
+          oldMenus,
           menusOf(content, kind)
         )) {
           const active = findActive(oldMenu, menu);
-          if (active !== undefined) keepPicked(oldMenu, menu, 'active', active);
+          if (active === undefined) continue;
+          gone.delete(oldMenu);
+          keepPicked(oldMenu, menu, 'active', active);
+        }
+        for (const menu of gone) {
+          if (isPicked(menu, 'active') && setsVisible(menu)) {
+            keepVisible = false;
+          }
+        }
+      }
+      if (keepVisible) {
+        for (const [oldTrace, trace] of matchItems(
+          previousContent.data,
+          content.data,
+          ({ name }) => name
+        )) {
+          keepPicked(oldTrace, trace, 'visible', oldTrace.visible);
         }
       }
 
