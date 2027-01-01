@@ -209,6 +209,7 @@ const App = () => {
   // non-triggering state variables
   const _bin = useRef(null);
   const _timeoutID = useRef(null);
+  const _pendingComparison = useRef(null);
   const _pendingPanes = useRef([]);
   const _pendingPanesVersions = useRef({});
   const _envReloadInFlight = useRef(false);
@@ -285,11 +286,15 @@ const App = () => {
   // batched processing //
   // ------------------ //
 
-  // store pane to be processed
-  const addPaneBatched = (pane) => {
+  const schedulePaneBatch = () => {
     if (!_timeoutID.current) {
       _timeoutID.current = setTimeout(processBatchedPanes, 100);
     }
+  };
+
+  // store pane to be processed
+  const addPaneBatched = (pane) => {
+    schedulePaneBatch();
     _pendingPanes.current.push(pane);
     _pendingPanesVersions.current[
       Object.prototype.hasOwnProperty.call(pane, 'win') ? pane.win : pane.id
@@ -300,6 +305,7 @@ const App = () => {
   // nothing to apply to once its pane is gone, and would fail the whole batch.
   const dropPendingPanes = (paneID = null) => {
     if (paneID === null) {
+      _pendingComparison.current = null;
       _pendingPanes.current = [];
       _pendingPanesVersions.current = {};
       return;
@@ -327,6 +333,16 @@ const App = () => {
     _timeoutID.current = null;
 
     let layoutChanged = false;
+    const comparison = _pendingComparison.current;
+    _pendingComparison.current = null;
+    if (comparison) {
+      newLayout = newLayout.filter((item) => comparison.has(item.i));
+      for (const id of Object.keys(newPanes)) {
+        if (!comparison.has(id)) delete newPanes[id];
+      }
+      layoutChanged = newLayout.length !== base.layout.length;
+      if (layoutChanged) _bin.current = null;
+    }
     pendingPanes.forEach((pane) => {
       if (processPane(pane, newPanes, newLayout)) layoutChanged = true;
     });
@@ -464,17 +480,23 @@ const App = () => {
       return;
     }
 
-    // If we're in compare mode and receive an update to an environment
-    // that is selected that isn't from the compare output, we need to
-    // reload the compare output
-    if (selection.envIDs.length > 1 && cmd.has_compare !== true) {
-      sendEnvQuery(selection.envIDs, showAllEnvWindows);
+    if (selection.envIDs.length > 1) {
+      if (cmd.eid === undefined || selection.envIDs.includes(cmd.eid)) {
+        sendEnvQuery(selection.envIDs, showAllEnvWindows, true);
+      }
     } else if (update) {
       updateWindow(cmd);
     } else {
       _envReloadInFlight.current = false;
       addPaneBatched(cmd);
     }
+  };
+
+  const onCompareSnapshot = (panes) => {
+    dropPendingPanes();
+    _pendingComparison.current = new Set(panes.map((pane) => pane.id));
+    panes.forEach(addPaneBatched);
+    schedulePaneBatch();
   };
 
   const onReloadMessage = (cmd) => {
@@ -1034,25 +1056,17 @@ const App = () => {
     pendingCallbacks.forEach((cb) => cb());
   });
 
-  // ask server for envs after registration succeeded
+  // A registered subscriber can load before the grid is measured.
+  // Pane processing already waits for the grid to mount.
   useEffect(() => {
-    sendEnvQuery(selection.envIDs, showAllEnvWindows);
-  }, [sessionInfo]);
-
-  //componentDidUpdate
-  useEffect(() => {
-    if (mounted.current) {
-      if (selection.envIDs.length > 0) {
-        sendEnvQuery(selection.envIDs, showAllEnvWindows);
-      } else {
-        setSelection((prev) => ({
-          ...prev,
-          envIDs: ['main'],
-        }));
-        sendEnvQuery(['main'], showAllEnvWindows);
-      }
+    if (!sessionInfo.id) return;
+    if (selection.envIDs.length > 0) {
+      sendEnvQuery(selection.envIDs, showAllEnvWindows);
+    } else {
+      setSelection((prev) => ({ ...prev, envIDs: ['main'] }));
+      sendEnvQuery(['main'], showAllEnvWindows);
     }
-  }, [mounted.current]);
+  }, [sessionInfo]);
 
   // define what mounted means for this app:
   // 1. WidthProvider knows the correct windowSize
@@ -1298,9 +1312,16 @@ const App = () => {
 
   // Sending the close back would delete a pane that a script has already
   // created again under the same id.
-  const onCloseMessage = (paneID) => closePane(paneID, false, true, false);
+  const onCloseMessage = (paneID) => {
+    if (selection.envIDs.length > 1) {
+      sendEnvQuery(selection.envIDs, showAllEnvWindows, true);
+    } else {
+      closePane(paneID, false, true, false);
+    }
+  };
   apiHandlers.current = {
     onWindowMessage,
+    onCompareSnapshot,
     onLayoutMessage,
     onReloadMessage,
     onEnvUpdate,
