@@ -212,7 +212,11 @@ class VisdomCallback(TrainerCallback):
             except (TypeError, ValueError):
                 continue
             except RuntimeError as e:
-                if "elements cannot be converted" not in str(e):
+                message_parts = (
+                    "only one element tensors can be converted",
+                    "elements cannot be converted",
+                )
+                if not any(part in str(e) for part in message_parts):
                     raise
                 continue
         if not metrics:

@@ -278,6 +278,26 @@ def test_non_scalar_tensor_does_not_skip_valid_metric(args):
     assert viz.line.call_args.kwargs["Y"] == [0.5]
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "only one element tensors can be converted to Python scalars",
+        "a Tensor with 0 elements cannot be converted to Scalar",
+    ],
+)
+def test_tensor_conversion_runtime_errors_are_skipped(args, message):
+    class BrokenFloat:
+        def __float__(self):
+            raise RuntimeError(message)
+
+    viz = _mock_viz()
+    callback = VisdomCallback(viz, env="run")
+
+    _log(callback, args, {"loss": BrokenFloat()})
+
+    viz.line.assert_not_called()
+
+
 def test_unrelated_float_runtime_error_propagates(args):
     class BrokenFloat:
         def __float__(self):
