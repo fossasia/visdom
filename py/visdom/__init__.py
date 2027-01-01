@@ -4544,7 +4544,9 @@ class Visdom(object):
             duration = max(20, int(round(duration_ms / 10.0)) * 10)
 
             loop_opt = opts.get("loop", 0)
-            if isinstance(loop_opt, bool):
+            if loop_opt is None:
+                loop = 0
+            elif isinstance(loop_opt, (bool, np.bool_)):
                 loop = 0 if loop_opt else None
             else:
                 loop = operator.index(loop_opt)
