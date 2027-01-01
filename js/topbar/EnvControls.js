@@ -157,7 +157,7 @@ function EnvControls(props) {
       onEnvSelect([slist[currentIdx + 1]]);
     }
   };
-  const isDisabled = !connected || readonly || !hasSingleSelectedEnv;
+  const isDisabled = !connected || !hasSingleSelectedEnv;
   const isAtStart = isDisabled || currentIdx <= 0;
   const isAtEnd = isDisabled || currentIdx >= slist.length - 1;
 

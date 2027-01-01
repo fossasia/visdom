@@ -148,3 +148,58 @@ test.describe('Test Setup', () => {
     await expect(mainTitle).not.toBeVisible();
   });
 });
+
+test.describe('Read-only server', () => {
+  const prefix = 'arrows_' + Math.floor(Math.random() * 1e6);
+  const first = prefix + '_a';
+  const second = prefix + '_b';
+
+  test.afterEach(async ({ request }) => {
+    for (const eid of [first, second]) {
+      await request.post('/delete_env', { data: { eid } });
+    }
+  });
+
+  test('environment arrows work on a read-only server', async ({
+    page,
+    request,
+  }) => {
+    for (const eid of [first, second]) {
+      const response = await request.post('/events', {
+        data: { eid, data: [{ type: 'text', content: `pane of ${eid}` }] },
+      });
+      expect(response.ok()).toBe(true);
+    }
+
+    // The test server accepts writes, so make it introduce itself as read-only.
+    // Polling sends this message inside JSON, with a backslash before the quote.
+    const asReadOnly = (message) =>
+      String(message).replace(/(readonly\\?": )false/, '$1true');
+    await page.routeWebSocket('**/socket', (socket) => {
+      const server = socket.connectToServer();
+      server.onMessage((message) => socket.send(asReadOnly(message)));
+    });
+    await page.route('**/socket_wrap', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        body: asReadOnly(await response.text()),
+      });
+    });
+    await page.goto(`/env/${first}`);
+    await expect(page.getByTitle('Read-only connection')).toBeVisible();
+    // The page knows by now, so let the polling requests through again.
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await expect(page.getByText(`pane of ${first}`)).toBeVisible();
+
+    const next = page.getByTitle('Next Environment');
+    await expect(next).toBeEnabled();
+    await next.click();
+    await expect(page.getByText(`pane of ${second}`)).toBeVisible();
+
+    const previous = page.getByTitle('Previous Environment');
+    await expect(previous).toBeEnabled();
+    await previous.click();
+    await expect(page.getByText(`pane of ${first}`)).toBeVisible();
+  });
+});
