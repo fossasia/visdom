@@ -57,6 +57,11 @@ class TestTokenizer(unittest.TestCase):
         self.assertEqual(tokenize("1e3")[0].value, 1000.0)
         self.assertIsInstance(tokenize("1e3")[0].value, float)
 
+    def test_tokens_unpack_into_kind_value_and_position(self):
+        """Callers unpack tokens, so a number must not carry extra fields."""
+        kind, value, pos = tokenize("name contains 007")[2]
+        self.assertEqual((kind, value, pos), ("NUMBER", 7, 14))
+
     def test_negative_number(self):
         toks = tokenize("acc > -0.5")
         self.assertEqual([t.kind for t in toks], ["IDENT", "OP", "NUMBER"])
@@ -157,6 +162,42 @@ class TestContains(unittest.TestCase):
 
     def test_numeric_substring(self):
         self.assertTrue(match("name contains 50", {"name": "resnet50"}))
+
+    def test_text_is_searched_for_a_number_as_it_was_typed(self):
+        """``1e-4`` looks for those characters, not for ``0.0001``."""
+        self.assertTrue(match("name contains 1e-4", {"name": "bert-lr1e-4"}))
+        self.assertFalse(match("name contains 1e-4", {"name": "bert-lr0.0001"}))
+        self.assertTrue(match("name contains 007", {"name": "run-007"}))
+        self.assertFalse(match("name contains 007", {"name": "run-1750"}))
+        self.assertTrue(match("name contains 0.10", {"name": "drop-0.10"}))
+
+    def test_text_is_searched_for_a_bool_as_it_was_typed(self):
+        self.assertTrue(match("name contains true", {"name": "true-baseline"}))
+        self.assertTrue(match("name contains False", {"name": "False-start"}))
+
+    def test_unquoted_true_still_finds_the_text_True(self):
+        self.assertTrue(match("amp contains true", {"amp": "True"}))
+        self.assertFalse(match("amp contains true", {"amp": "False"}))
+
+    def test_unquoted_false_still_finds_the_text_False(self):
+        self.assertTrue(match("amp contains false", {"amp": "False"}))
+        self.assertFalse(match("amp contains false", {"amp": "True"}))
+
+    def test_a_quoted_bool_is_searched_literally(self):
+        self.assertFalse(match('amp contains "true"', {"amp": "True"}))
+        self.assertFalse(match('amp contains "false"', {"amp": "False"}))
+
+    def test_a_comparison_built_directly_needs_no_text(self):
+        """Python refuses to print an int this long, so only ``contains`` may try."""
+        big = 10**5000
+        self.assertTrue(Comparison("x", "=", big).matches({"x": big}))
+        self.assertTrue(Comparison("name", "contains", 7).matches({"name": "run-7"}))
+
+    def test_other_values_are_still_searched_for_the_parsed_literal(self):
+        """A stored number has no spelling, so ``1e-4`` still finds ``0.0001``."""
+        self.assertTrue(match("lr contains 1e-4", {"lr": 0.0001}))
+        self.assertTrue(match("amp contains true", {"amp": True}))
+        self.assertTrue(match("sizes contains 1e1", {"sizes": [10.0, 20.0]}))
 
 
 class TestLogicAndPrecedence(unittest.TestCase):

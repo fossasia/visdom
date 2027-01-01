@@ -34,6 +34,9 @@ The grammar (lowest-to-highest precedence)::
 ``AND``/``OR``/``contains`` are case-insensitive keywords; ``true``/``false``
 (unquoted) parse as booleans. Anything else on the value side is a string —
 quote it (``"..."`` or ``'...'``) if it contains spaces or a reserved word.
+``contains`` searches text for the value as it was typed, so
+``name contains 1e-4`` looks for those characters rather than ``0.0001``. An
+unquoted ``true`` or ``false`` also finds the text ``True`` or ``False``.
 
 A field name is quoted the same way when it is not a plain identifier, so a
 metric logged as ``Train Loss`` or ``val/loss`` is reached with
@@ -241,19 +244,30 @@ class Or(Node):
 
 
 class Comparison(Node):
-    """A single ``key OP value`` leaf, evaluated against a record dict."""
+    """A single ``key OP value`` leaf, evaluated against a record dict.
 
-    def __init__(self, key: str, op: str, value: Any):
+    ``text`` is the value as the query spelled it. ``contains`` searches a
+    stored string for that, because ``value`` may have been parsed into a number
+    or bool that prints differently.
+    """
+
+    def __init__(self, key: str, op: str, value: Any, text: Optional[str] = None):
         if op not in _COMPARISON_OPS:
             raise QueryParseError("unknown operator {0!r}".format(op))
         self.key = key
         self.op = op
         self.value = value
+        self.text = text
 
     def matches(self, record: dict) -> bool:
         actual = _lookup(record, self.key)
         if actual is _MISSING:
             return False
+        if self.op == "contains" and isinstance(actual, str):
+            # str(True) is "True", so an unquoted bool also finds a stored "True".
+            if isinstance(self.value, bool) and str(self.value) in actual:
+                return True
+            return (str(self.value) if self.text is None else self.text) in actual
         return _compare(actual, self.op, self.value)
 
     def __repr__(self) -> str:
@@ -263,8 +277,9 @@ class Comparison(Node):
 class _Parser:
     """Turns a token stream into a :class:`Node` tree by recursive descent."""
 
-    def __init__(self, tokens: List[Token]):
+    def __init__(self, tokens: List[Token], source: str):
         self._tokens = tokens
+        self._source = source
         self._index = 0
         self._depth = 0
 
@@ -311,8 +326,13 @@ class _Parser:
     def _parse_comparison(self) -> Node:
         key = self._parse_field()
         op_token = self._expect("OP", what="a comparison operator")
+        token = self._peek()
         value = self._parse_value()
-        return Comparison(key, op_token.value, value)
+        text = token.value
+        if token.kind == "NUMBER":
+            # The token holds the parsed number; its spelling is in the query.
+            text = _TOKEN_RE.match(self._source, token.pos).group()
+        return Comparison(key, op_token.value, value, text)
 
     def _parse_field(self) -> str:
         """Read a field name: bare, or quoted when it is not an identifier.
@@ -387,7 +407,7 @@ def parse_query(text: str) -> Node:
     Raises :class:`QueryParseError` for an empty or malformed query, and for one
     that exceeds :data:`MAX_QUERY_LENGTH` or :data:`MAX_QUERY_DEPTH`.
     """
-    return _Parser(tokenize(text)).parse()
+    return _Parser(tokenize(text), text).parse()
 
 
 def _lookup(record: dict, key: str) -> Any:
