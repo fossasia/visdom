@@ -965,7 +965,7 @@ def _assert_opts(opts):
             0 <= opts.get("compresslevel") <= 9
         ), "PNG compress level should be an integer between 0 and 9"
 
-    if opts.get("opacity"):
+    if opts.get("opacity") is not None:
         assert isnum(opts.get("opacity")), "opacity should be a number"
         assert (
             0 <= opts.get("opacity") <= 1

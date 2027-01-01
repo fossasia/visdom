@@ -863,9 +863,9 @@ def test_assert_opts_drops_a_none_title_with_a_warning(caplog):
 
 def test_assert_opts_leaves_other_none_values_alone():
     """Only title is in the remove_nones list."""
-    opts = {"color": None, "colormap": None}
+    opts = {"color": None, "colormap": None, "opacity": None}
     _assert_opts(opts)
-    assert opts == {"color": None, "colormap": None}
+    assert opts == {"color": None, "colormap": None, "opacity": None}
 
 
 def test_assert_opts_accepts_a_fully_populated_opts():
@@ -927,6 +927,9 @@ def test_assert_opts_accepts_scalar_and_sequence_marker_sizes(markersize):
             "PNG compress level should be an integer between 0 and 9",
         ),
         ({"opacity": "half"}, "opacity should be a number"),
+        ({"opacity": False}, "opacity should be a number"),
+        ({"opacity": ""}, "opacity should be a number"),
+        ({"opacity": []}, "opacity should be a number"),
         ({"opacity": 1.5}, "opacity should be a number between 0 and 1"),
         ({"fps": "fast"}, "fps should be a number"),
         ({"fps": -1}, "fps must be greater than 0"),
@@ -951,13 +954,7 @@ def test_assert_opts_rejects_bad_input(opts, message):
     ],
 )
 def test_assert_opts_accepts_the_boundaries(opts):
-    """The inclusive ends of each range are valid.
-
-    ``opacity=0`` reaches no assertion at all, since its guard tests truthiness
-    and zero is falsy. ``compresslevel`` is
-    guarded on ``is not None`` instead, precisely because 0 is a level there
-    rather than an unset value, so its boundary really is validated.
-    """
+    """The inclusive ends of each range are valid."""
     _assert_opts(opts)
 
 
