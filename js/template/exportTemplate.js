@@ -209,9 +209,9 @@ function neutralizeCssUrls(css) {
           ) {
             inner = inner.slice(1, -1);
           }
-          const normalized = normalizeUrl(inner);
-          out += normalized.startsWith('#')
-            ? 'url(' + normalized + ')'
+          const decodedUrl = normalizeUrl(decodeCssEscapes(inner));
+          out += decodedUrl.startsWith('#')
+            ? 'url(' + inner + ')'
             : 'none';
           i = close + 1;
           continue;
@@ -225,6 +225,11 @@ function neutralizeCssUrls(css) {
           i = j + 1;
           continue;
         }
+      }
+      if (endIdent === i) {
+        out += ch;
+        i += 1;
+        continue;
       }
       out += rawIdent;
       i = endIdent;

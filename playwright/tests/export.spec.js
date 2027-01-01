@@ -130,8 +130,9 @@ test.describe('Test Export Env as HTML', () => {
     const env = `export_sanitize_${Math.floor(Math.random() * 1e6)}`;
     const leadingStyle =
       '<style>.html-lbl{color:rgb(255, 0, 0)}' +
+      '.grad{fill:url(\\23 gradient)}' +
       '@\\69mport "https://example.invalid/esc.css";' +
-      '.esc{background:u\\72l(https://example.invalid/esc.png)}</style>';
+      '.esc{background:u\\72l(https://example.invalid/esc.png)}\\</style>';
     const svgPayload = [
       '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="80">',
       '<style>.svg-lbl{fill:#0369a1}' +
