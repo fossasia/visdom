@@ -1309,7 +1309,9 @@ class DeleteEnvHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = _decode_json_body(self.request.body)
+        args = _decode_json_body(
+            self.request.body, blank_body_reason="request body must be valid JSON"
+        )
         removal = self.wrap_func(self, args)
         if removal is not None:
             await removal

@@ -66,3 +66,11 @@ def test_delete_env_null_eid_is_noop():
     result = web_handlers.DeleteEnvHandler.wrap_func(handler, {"eid": None})
     assert result is None
     assert "main" in handler.state
+
+
+@pytest.mark.parametrize("body", [None, b"", b"   \t\n"])
+def test_delete_env_blank_body_raises_400(body):
+    handler = _make_handler(body, handler_cls=web_handlers.DeleteEnvHandler)
+    with pytest.raises(tornado.web.HTTPError) as exc_info:
+        asyncio.run(handler.post())
+    assert exc_info.value.status_code == 400
