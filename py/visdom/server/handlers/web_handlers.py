@@ -954,9 +954,13 @@ class UpdateHandler(BaseHandler):
         # its traces deleted. The clone was dead work anyway, so build the trace
         # from the update alone.
         if len(idxs) == 0:
-            trace = dict(new_data[0])
-            trace["name"] = name
-            pdata.append(trace)
+            # An unnamed append after every trace was removed can carry several
+            # series, as ``line(Y=..., legend=[...])`` does. Keep each of them.
+            for trace in new_data:
+                trace = dict(trace)
+                if name is not None:
+                    trace["name"] = name
+                pdata.append(trace)
             return p
 
         # Update traces. An unnamed update may carry fewer entries than the plot

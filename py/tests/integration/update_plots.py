@@ -590,6 +590,17 @@ class TestEmptyDataUpdate(PlotUpdateTestCase):
         self.assertEqual(traces[0]["name"], "t2")
         self.assertEqual(traces[0]["x"], [7])
 
+    def test_an_emptied_plot_takes_every_appended_trace(self):
+        win = self.create_scatter()
+        self.update(win, [], name="t1", delete=True)
+        data = [
+            {"type": "scatter", "x": [1], "y": [2], "name": "train"},
+            {"type": "scatter", "x": [1], "y": [3], "name": "valid"},
+        ]
+        resp = self.update(win, data, append=True)
+        self.assertEqual(resp.code, 200, resp.body)
+        self.assertEqual(self.traces(win), data)
+
     def test_an_unnamed_delete_still_empties_the_plot(self):
         """``Visdom.heatmap(update="remove")`` names no trace.
 
