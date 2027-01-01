@@ -83,8 +83,10 @@ class AsyncClientTestCase(VisdomHTTPTestCase):
 class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
     @gen_test
     async def test_create_registers_the_env(self):
-        await self.connect(env="demo")
+        client = await self.connect(env="demo")
         assert "demo" in self._app.state
+        assert client.client._env_registered is True
+        assert client.client._last_post_status == 200
 
     @gen_test
     async def test_text_creates_a_window_on_the_server(self):
@@ -119,6 +121,19 @@ class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
     async def test_get_env_list_parses_the_json_response(self):
         client = await self.connect(env="listed")
         assert "listed" in await client.get_env_list()
+
+    @gen_test
+    async def test_get_env_state_keeps_a_window_named_error(self):
+        client = await self.connect(env="diagnostics")
+        assert await client.text("Training error", win="error") == "error"
+        state = await client.get_env_state("diagnostics")
+        assert state is not None
+        assert state["error"]["content"] == "Training error"
+
+        await client.text("Training loss", win="loss")
+        state = await client.get_env_state("diagnostics")
+        assert set(state) == {"error", "loss"}
+        assert await client.get_env_state("missing-env") is None
 
     @gen_test
     async def test_update_appends_to_an_existing_window(self):
@@ -290,4 +305,14 @@ class TestAsyncVisdomAgainstReadonlyServer(AsyncClientTestCase):
         client = await self.connect()
         result = await client.text("hello", win="w1")
         assert "read" in result.lower()
+        assert client.client._last_post_status == 403
         assert "w1" not in self._app.state.get("main", {}).get("jsons", {})
+
+    @gen_test
+    async def test_rejected_new_env_leaves_env_registered_false(self):
+        """Creating a new env against a readonly server returns 403, so
+        ``_env_registered`` must be False, matching the synchronous client."""
+        client = await self.connect(env="readonly_new")
+        assert client.client._env_registered is False
+        assert client.client._last_post_status == 403
+        assert "readonly_new" not in self._app.state

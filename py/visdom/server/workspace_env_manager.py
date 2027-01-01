@@ -30,10 +30,16 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from stat import S_ISREG
 
 from visdom.data_model.json_store import HASHED_ENV_RE, JSONStore
 from visdom.server.server_state import ServerState
-from visdom.utils.server_utils import AccessTrackingDict, LazyEnvData
+from visdom.utils.server_utils import (
+    AccessTrackingDict,
+    LazyEnvData,
+    env_is_valid,
+    escape_eid,
+)
 from visdom.utils.shared_utils import ensure_dir_exists
 
 # How long a disk scan is reused before the directories are walked again.
@@ -57,6 +63,8 @@ _INHERITED_SETTINGS = (
     "save_interval",
     "save_threshold",
     "env_idle_seconds",
+    "max_poll_queue_bytes",
+    "max_poll_queue_messages",
 )
 
 
@@ -69,14 +77,12 @@ def build_state(storage, eager=False, ensure_main=True):
             {"main": {"jsons": {}, "reload": {}}} if ensure_main else {}
         )
     for eid in storage.list_envs():
-        if eager:
-            env_data = storage.load_env(eid)
-            if not isinstance(env_data, dict):
-                env_data = {}
+        env_data = storage.load_env(eid) if eager else None
+        if env_is_valid(env_data):
             state[eid] = dict(env_data)
-            state[eid].setdefault("jsons", {})
-            state[eid].setdefault("reload", {})
         else:
+            # A malformed env stays lazy, so it is reported rather than
+            # served empty and written over.
             state[eid] = LazyEnvData(storage, eid)
     if ensure_main and "main" not in state:
         state["main"] = {"jsons": {}, "reload": {}}
@@ -294,20 +300,23 @@ class WorkspaceEnvManager:
             entries = []
 
         for entry in entries:
-            if not entry.is_dir():
+            if not entry.is_dir(follow_symlinks=False):
                 continue
             total = 0
             newest = 0.0
-            try:
-                for item in os.scandir(entry.path):
+            # Scalar archives live below history/<environment>/. Count actual
+            # files, including their last write, without following links out.
+            for directory, _, files in os.walk(entry.path):
+                for name in files:
                     try:
-                        stat = item.stat()
+                        stat = os.stat(
+                            os.path.join(directory, name), follow_symlinks=False
+                        )
                     except OSError:
                         continue
-                    total += stat.st_size
-                    newest = max(newest, stat.st_mtime)
-            except OSError:
-                continue
+                    if S_ISREG(stat.st_mode):
+                        total += stat.st_size
+                        newest = max(newest, stat.st_mtime)
             found[entry.name] = {"bytes": total, "last_active_at": newest or None}
 
         with self._disk_lock:
@@ -335,7 +344,9 @@ class WorkspaceEnvManager:
         """
         if self.base_env_path is None:
             return JSONStore(None)
-        return JSONStore(self._workspace_path(workspace_id))
+        return JSONStore(
+            self._workspace_path(workspace_id), readonly=self.default_state.readonly
+        )
 
     def workspace_directory(self, workspace_id):
         """Where one workspace's files live, or ``None`` for anything else.
@@ -397,7 +408,8 @@ class WorkspaceEnvManager:
             if stat.st_mtime >= cutoff:
                 continue
             eid = _stored_eid(entry)
-            if eid is not None and eid not in keep:
+            # Deleting an unescaped id would remove the escaped id's file.
+            if eid is not None and eid not in keep and eid == escape_eid(eid):
                 expired.append(
                     {"eid": eid, "bytes": stat.st_size, "last_written": stat.st_mtime}
                 )
@@ -431,7 +443,7 @@ class WorkspaceEnvManager:
         else:
             env_path = self._workspace_path(workspace_id)
             ensure_dir_exists(env_path)
-            storage = JSONStore(env_path)
+            storage = JSONStore(env_path, readonly=self.default_state.readonly)
 
         settings = {
             name: getattr(self.default_state, name) for name in _INHERITED_SETTINGS

@@ -19,14 +19,17 @@ TODOs, and a natural future home for the data_model classes.
 import logging
 import threading
 import time
+from weakref import WeakValueDictionary
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import tornado.ioloop
 
+from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
 from visdom.utils.server_utils import (
     LazyEnvData,
+    rewind_provisional,
     run_on_storage_executor,
     snapshot_env,
 )
@@ -129,6 +132,14 @@ class StateAccessorsMixin:
     def env_delete_watches(self):
         return self.server_state.env_delete_watches
 
+    @property
+    def provisional_metadata(self):
+        return self.server_state.provisional_metadata
+
+    @property
+    def history_locks(self):
+        return self.server_state.history_locks
+
     def mark_dirty(self, eid):
         """Mark an environment for persistence through the shared state."""
         return self.server_state.mark_dirty(eid)
@@ -161,6 +172,8 @@ class ServerState:
         save_interval,
         save_threshold,
         env_idle_seconds=0,
+        max_poll_queue_bytes=0,
+        max_poll_queue_messages=0,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
@@ -189,6 +202,11 @@ class ServerState:
                 % MIN_ENV_IDLE_SECONDS
             )
         self.env_idle_seconds = env_idle_seconds
+        for limit in (max_poll_queue_bytes, max_poll_queue_messages):
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValueError("polling queue limits must be non-negative integers")
+        self.max_poll_queue_bytes = max_poll_queue_bytes
+        self.max_poll_queue_messages = max_poll_queue_messages
 
         # Runtime values that get reassigned while the server runs. These are
         # the reason this facade exists: a value copied onto a handler would go
@@ -219,6 +237,10 @@ class ServerState:
         # these are told as the delete starts and keep saying so until their
         # holder is done.
         self.env_delete_watches = {}
+        # Pending metadata writes by env id, each with the rewind that other
+        # saves of that env apply to their copies.
+        self.provisional_metadata = {}
+        self.history_locks = WeakValueDictionary()
         self.autosave = None
         # Disk work is handed to one worker thread rather than run on the loop.
         # A single worker keeps the writes serialized, so two saves of the same
@@ -315,6 +337,7 @@ class ServerState:
             if snapshot is None:
                 del self.dirty_envs[eid]
                 continue
+            rewind_provisional(self.provisional_metadata, eid, snapshot, env)
             pending[eid] = marked
             snapshots[eid] = snapshot
 
@@ -336,6 +359,8 @@ class ServerState:
             return
         try:
             future.result()
+        except EnvSaveError as error:
+            logging.error("%s; will retry", error)
         except Exception:
             logging.exception("Automatic environment save failed; will retry")
             return
@@ -353,11 +378,14 @@ class ServerState:
 
         def settle(done):
             written = set()
-            if not done.cancelled() and done.exception() is None:
+            error = None if done.cancelled() else done.exception()
+            if not done.cancelled() and error is None:
                 result = done.result()
                 # save_env reports success for its one ID with a boolean.
                 # save_envs and save_all return the IDs actually written.
                 written = covered if result is True else set(result or ())
+            elif isinstance(error, EnvSaveError):
+                written = set(error.written)
             for eid in covered:
                 pending = self._pending_save_counts[eid]
                 count = pending.pop(token)
@@ -530,6 +558,8 @@ class ServerState:
         Draining next stops an already-queued write from landing after the
         final save and putting a stale env back on disk. The final save covers
         whatever was still marked dirty, so the marks are cleared with it.
+        When ``self.readonly`` is set, the final ``save_all`` is skipped while
+        still marking shutdown complete and clearing the dirty marks.
 
         Idempotent: the graceful shutdown calls this, and the ``atexit`` hook
         that covers a teardown which never reaches it calls it again. A second
@@ -558,7 +588,8 @@ class ServerState:
             self.stop_autosave()
             self.stop_env_eviction()
             self.storage_executor.shutdown(wait=True)
-            self.storage.save_all(self.state)
+            if not self.readonly:
+                self.storage.save_all(self.state)
             self._storage_shut_down = True
             self.dirty_envs.clear()
             self.saving_envs.clear()
