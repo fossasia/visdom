@@ -732,32 +732,41 @@ function count(text, char) {
   return text.split(char).length - 1;
 }
 
-// Leave sentence punctuation and unmatched closing parentheses outside a URL.
-function trimUrl(url) {
+// Trim unmatched ')' and, in prose, sentence punctuation off a URL.
+function trimUrl(url, keepPunctuation) {
+  const open = count(url, '(');
+  let close = count(url, ')');
   let end = url.length;
   for (;;) {
-    const head = url.slice(0, end);
-    const last = head[end - 1];
-    if ('.,;:!?'.includes(last)) end -= 1;
-    else if (last === ')' && count(head, ')') > count(head, '(')) end -= 1;
-    else return head;
+    const last = url[end - 1];
+    if (!keepPunctuation && '.,;:!?'.includes(last)) {
+      end -= 1;
+    } else if (last === ')' && close > open) {
+      end -= 1;
+      close -= 1;
+    } else {
+      return url.slice(0, end);
+    }
   }
 }
 
-// Backslash escapes would end up in the link, so a URL percent-encodes its |.
+// Backslash escapes would end up in the link, so the target percent-encodes |.
 function markdownUrl(url) {
   const href = url.replace(/\|/g, '%7C');
-  if (!/^www\./i.test(url)) return '<' + href + '>';
-  return '[' + escapeMarkdown(url) + '](<http://' + href + '>)';
+  const www = /^www\./i.test(url);
+  if (!www && href === url) return '<' + url + '>';
+  return (
+    '[' + escapeMarkdown(url) + '](<' + (www ? 'http://' : '') + href + '>)'
+  );
 }
 
 function markdownCell(value) {
   const text = formatValue(value).replace(/\r\n|\r|\n/g, ' ');
-  if (WHOLE_URL.test(text)) return markdownUrl(text);
+  const wholeUrl = WHOLE_URL.test(text);
   let out = '';
   let last = 0;
   for (const match of text.matchAll(MARKDOWN_URL)) {
-    const url = trimUrl(match[0]);
+    const url = trimUrl(match[0], wholeUrl);
     if (BARE_URL_START.test(url)) continue;
     out += escapeMarkdown(text.slice(last, match.index)) + markdownUrl(url);
     last = match.index + url.length;

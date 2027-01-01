@@ -75,7 +75,7 @@ test.describe('HParams Pane', () => {
   });
 });
 
-const LINK = 'https://example.com/model_v1?rev=main&q=ready?';
+const LINK = 'https://example.com/model_v1?tags=a|b&q=ready?';
 const NOTE_LINK = 'see (www.example.com/*v1*).';
 
 test.describe('HParams Pane export', () => {
@@ -91,6 +91,7 @@ test.describe('HParams Pane export', () => {
     };
     await post('/experiments/log', {
       eid: envs[0],
+      name: 'run_a',
       params: {
         lr: 0.001,
         note: 'a|b',
@@ -138,7 +139,16 @@ test.describe('HParams Pane export', () => {
     const rows = [
       header,
       header.map(() => '---'),
-      [envs[0], envs[0], 'running', `<${LINK}>`, '0.001', 'a\\|b', '0.9877'],
+      [
+        'run\\_a',
+        envs[0],
+        'running',
+        '[https://example.com/model\\_v1?tags=a\\|b\\&q=ready?]' +
+          '(<https://example.com/model_v1?tags=a%7Cb&q=ready?>)',
+        '0.001',
+        'a\\|b',
+        '0.9877',
+      ],
       [
         envs[1],
         envs[1],
