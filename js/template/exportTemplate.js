@@ -169,11 +169,60 @@ function readCssIdent(css, start) {
   return i;
 }
 
+function readCssString(css, start) {
+  const quote = css[start];
+  let i = start + 1;
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === '\\\\') {
+      i = Math.min(i + 2, css.length);
+      continue;
+    }
+    if (ch === quote) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return css.length;
+}
+
+function stripCssComments(cssText) {
+  const css = String(cssText);
+  let out = '';
+  let i = 0;
+  while (i < css.length) {
+    const ch = css[i];
+    if (ch === '"' || ch === "'") {
+      const end = readCssString(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      const close = css.indexOf('*/', i + 2);
+      if (close === -1) {
+        break;
+      }
+      i = close + 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 function neutralizeCssUrls(css) {
   let out = '';
   let i = 0;
   while (i < css.length) {
     const ch = css[i];
+    if (ch === '"' || ch === "'") {
+      const end = readCssString(css, i);
+      out += css.slice(i, end);
+      i = end;
+      continue;
+    }
     if (ch === '@') {
       const nameEnd = readCssIdent(css, i + 1);
       const name = toAsciiLower(decodeCssEscapes(css.slice(i + 1, nameEnd)));
@@ -243,8 +292,7 @@ function neutralizeCssUrls(css) {
 
 function sanitizeStyleText(cssText) {
   // Strip comments and inspect decoded tokens without altering safe escapes.
-  const css = String(cssText).replace(/\\/\\*[\\s\\S]*?\\*\\//g, '');
-  return neutralizeCssUrls(css);
+  return neutralizeCssUrls(stripCssComments(cssText));
 }
 
 function sanitizeHtmlFragment(raw) {
