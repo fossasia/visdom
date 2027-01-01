@@ -732,4 +732,23 @@ test.describe('Saved view when the environment changes', () => {
       page.locator(`.rc-tree-select [title="${alpha}"]`)
     ).toHaveCount(0);
   });
+
+  test('Forking env with slashes normalizes the name across reload', async ({
+    page,
+  }) => {
+    const rawFork = `${forked}_slash/name`;
+    const normalizedFork = `${forked}_slash_name`;
+    await page.locator(envbutton).click();
+    await page.getByLabel('Environment name').fill(rawFork);
+    await page.locator(envmodal + 'button', { hasText: 'fork' }).click();
+    await page.locator(envmodal).press('Escape');
+    await expect(
+      page.locator(`.rc-tree-select [title="${normalizedFork}"]`)
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.locator(`.rc-tree-select [title="${normalizedFork}"]`)
+    ).toBeVisible();
+    await expect(page.getByText(`one ${alpha}`, { exact: true })).toBeVisible();
+  });
 });

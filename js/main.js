@@ -69,6 +69,12 @@ const safeJsonParse = (raw, fallback, onError) => {
   }
 };
 
+const escapeEid = (eid) =>
+  String(eid ?? '')
+    .trim()
+    .replace(/[/\\]/g, '_')
+    .replace(/[\n\r]/g, '-');
+
 // Only a /compare/ page joins several envs with '+'; an env name may contain
 // it too. The route is whichever of /env/ and /compare/ comes first.
 const isComparePage = () => {
@@ -689,6 +695,10 @@ const App = () => {
     if (!connected) {
       return;
     }
+    const normalizedEnv = escapeEid(env);
+    if (!normalizedEnv) {
+      return;
+    }
 
     updateLayout(storeData.layout);
 
@@ -707,13 +717,13 @@ const App = () => {
         storedLayout || getLayoutItem(storeData.layout, paneID) || null;
     });
 
-    if (!sendEnvSave(env, selection.envIDs[0], payload)) {
+    if (!sendEnvSave(normalizedEnv, selection.envIDs[0], payload)) {
       return;
     }
 
     let newEnvList = storeMeta.envList;
-    if (newEnvList.indexOf(env) === -1) {
-      newEnvList.push(env);
+    if (newEnvList.indexOf(normalizedEnv) === -1) {
+      newEnvList.push(normalizedEnv);
     }
     let layoutLists = storeMeta.layoutLists;
 
@@ -732,17 +742,20 @@ const App = () => {
     }));
     setSelection((prev) => ({
       ...prev,
-      envIDs: [env],
-      layoutID: env !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
+      envIDs: [normalizedEnv],
+      layoutID:
+        normalizedEnv !== prev.envIDs[0] ? DEFAULT_LAYOUT : prev.layoutID,
     }));
-    localStorage.setItem('envIDs', JSON.stringify([env]));
+    localStorage.setItem('envIDs', JSON.stringify([normalizedEnv]));
     const pathname = window.location.pathname || '';
     const envPathIdx = pathname.indexOf('/env/');
     if (!isComparePage() && envPathIdx !== -1 && window.history?.replaceState) {
       window.history.replaceState(
         null,
         '',
-        pathname.slice(0, envPathIdx) + '/env/' + encodeURIComponent(env)
+        pathname.slice(0, envPathIdx) +
+          '/env/' +
+          encodeURIComponent(normalizedEnv)
       );
     }
   };
