@@ -1053,6 +1053,77 @@ def _plain_array(a):
     return np.asarray(a)
 
 
+def _dates_to_text(values):
+    """Return ``values`` with every date as ISO 8601 text.
+
+    Plotly reads that text as dates, while JSON has no date type and NumPy
+    can't stack dates next to numbers. A missing date (``NaT``) becomes None.
+    A time with a time zone is converted to UTC, because Plotly ignores the zone.
+    Anything else is kept, and an array without dates is returned as it is.
+    """
+    data = np.asarray(values)
+    if data.dtype.kind == "M":
+        if np.datetime_data(data.dtype)[0] == "Y":
+            # "2026" alone would be read as a number, "2026-01-01" is a date.
+            data = data.astype("datetime64[D]")
+        # A single date gives a plain string here, asarray makes it an array.
+        text = np.asarray(np.datetime_as_string(data), dtype=object)
+        text[np.isnat(data)] = None
+    elif data.dtype.kind == "O":
+        dates = [
+            (index, value)
+            for index, value in np.ndenumerate(data)
+            if isinstance(value, (np.datetime64, datetime.date))
+        ]
+        if not dates:
+            return values
+        text = data.copy()
+        for index, value in dates:
+            if isinstance(value, np.datetime64):
+                text[index] = _dates_to_text(np.array([value]))[0]
+            elif value != value:
+                # pandas' NaT is a date too, and the only one not equal to itself.
+                text[index] = None
+            else:
+                if isinstance(value, datetime.datetime) and value.utcoffset():
+                    value = value.astimezone(datetime.timezone.utc)
+                text[index] = value.isoformat()
+    else:
+        return values
+
+    if np.ma.isMaskedArray(values):
+        return np.ma.array(text, mask=np.ma.getmask(values))
+    return text
+
+
+def _booleans_to_numbers(values):
+    """Return ``values`` as an array with ``True`` and ``False`` as 1 and 0."""
+    values = _plain_array(values)
+    if values.dtype.kind == "b":
+        return values.astype(int)
+    if values.dtype.kind != "O":
+        return values
+    numbers = values.copy()
+    # Writing to a masked array would show the hidden points, its data doesn't.
+    data = np.asarray(numbers)
+    for index, value in np.ndenumerate(data):
+        if isinstance(value, (bool, np.bool_)):
+            data[index] = int(value)
+    return numbers
+
+
+def _stackable_dates(*columns):
+    """Return ``columns`` ready to be stacked, with dates as text.
+
+    Stacking a boolean array next to numbers gives 0 and 1. Next to text it
+    would not, so it is converted here. Columns can be None.
+    """
+    texts = [None if column is None else _dates_to_text(column) for column in columns]
+    if all(text is column for text, column in zip(texts, columns)):
+        return columns
+    return [None if text is None else _booleans_to_numbers(text) for text in texts]
+
+
 def _plain_scalar(value, what):
     """Turn a one-element tensor or numpy value into a plain Python number.
 
@@ -4694,7 +4765,8 @@ class Visdom(object):
         `Nx3` tensor `X` that specifies the locations of the `N` points in the
         scatter plot. An optional `N` tensor `Y` containing discrete labels that
         range between `1` and `K` can be specified as well -- the labels will be
-        reflected in the colors of the markers.
+        reflected in the colors of the markers. Dates in `X` are drawn on a date
+        axis, and times with a time zone are shown in UTC.
 
         `update` can be used to efficiently update the data of an existing plot.
         Use 'append' to append data, 'replace' to use new data, and 'remove' to
@@ -4788,11 +4860,13 @@ class Visdom(object):
                         Y.ndim == 1
                     ), "update by name should have 1-dim Y when X is 1-dim"
                     assert X.shape[0] == Y.shape[0], "X and Y should have same shape"
+                    X, Y = _stackable_dates(X, Y)
                     masked = np.ma.isMaskedArray(X) or np.ma.isMaskedArray(Y)
                     column_stack = np.ma.column_stack if masked else np.column_stack
                     X = column_stack((X, Y))
                     Y = None
 
+        (X,) = _stackable_dates(X)
         assert X.ndim == 2, "X should have two dims"
         assert X.shape[1] == 2 or X.shape[1] == 3, "X should have 2 or 3 cols"
         assert X.shape[0] > 0, "X should have at least one point"
@@ -5059,7 +5133,8 @@ class Visdom(object):
         corresponding x-axis values; `X` can be an `N` tensor (in which case all
         lines will share the same x-axis values) or have the same size as `Y`.
         An `N x 1` column vector is accepted wherever an `N` tensor is, for
-        `X`, `Y` and `Z`.
+        `X`, `Y` and `Z`. Dates (`datetime64`, `datetime` or `date` values) are
+        drawn on a date axis, and times with a time zone are shown in UTC.
 
         For 3D line plots, an optional `Z` tensor can be provided with the same
         size as `Y` (or as an `N` tensor shared across lines). When `Z` is
@@ -5126,6 +5201,8 @@ class Visdom(object):
             X = _plain_array(X)
         if Z is not None:
             Z = _plain_array(Z)
+
+        X, Y, Z = _stackable_dates(X, Y, Z)
 
         if Y.ndim == 2 and Y.shape[1] == 1:
             Y = Y.ravel()
@@ -6348,7 +6425,8 @@ class Visdom(object):
         `X` that specifies the values of the `N` points in the `M` time series.
         An optional `N` or `NxM` tensor `Y` containing timestamps can be given
         as well; if `Y` is an `N` tensor then all `M` time series are assumed to
-        have the same timestamps.
+        have the same timestamps. Timestamps can be numbers or dates,
+        and times with a time zone are shown in UTC.
 
         The following `opts` are supported:
 
@@ -6363,6 +6441,7 @@ class Visdom(object):
             X.ndim == 0 or X.ndim == 1 or X.ndim == 2
         ), "X should be one or two-dimensional"
         assert X.size > 0, "X should have at least one point"
+        assert _dates_to_text(X) is X, "X should be values, pass dates as Y"
 
         # A (1, M) row matrix (M > 1) with a single-value Y specifies one
         # timestamp across M series (#2051). Otherwise preserve legacy behavior
@@ -6381,7 +6460,7 @@ class Visdom(object):
         if Y is None:
             Y = np.arange(1, X.shape[0] + 1)[:, None]
         else:
-            Y = _plain_array(Y)
+            X, Y = _stackable_dates(X, _plain_array(Y))
             if Y.ndim > 2:
                 Y = np.squeeze(Y)
             assert (
