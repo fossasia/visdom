@@ -23,8 +23,9 @@ import time
 
 import pytest
 import tornado.httpserver
+import tornado.routing
 import tornado.web
-from tornado.testing import AsyncHTTPTestCase, bind_unused_port, gen_test
+from tornado.testing import bind_unused_port, gen_test
 
 from visdom.async_client import AsyncVisdom, _AsyncTransport
 
@@ -278,10 +279,11 @@ class TestAsyncVisdomAgainstReadonlyServer(AsyncClientTestCase):
         assert "readonly_new" not in self._app.state
 
 
-class TestAsyncTransportRedirects(AsyncHTTPTestCase):
+class TestAsyncTransportRedirects(VisdomHTTPTestCase):
     """Redirect targets must never receive session cookies or login bodies."""
 
     def get_app(self):
+        app = super().get_app()
         target_port = self.target_port
 
         class Origin(tornado.web.RequestHandler):
@@ -305,22 +307,36 @@ class TestAsyncTransportRedirects(AsyncHTTPTestCase):
                         "http://127.0.0.1:{}/steal".format(target_port),
                     )
 
-        return tornado.web.Application([(r"/.*", Origin)])
+        app.wildcard_router.rules[0:0] = [
+            tornado.routing.Rule(tornado.routing.PathMatches(path), Origin)
+            for path in (r"/events", r"/login302", r"/login307")
+        ]
+        return app
 
     def setUp(self):
         self.seen = []
-        target_sock, self.target_port = bind_unused_port()
+        self.target_server = None
+        # Bind before super().setUp() so get_app() knows target_port, but
+        # attach target_server after super().setUp() installs the test loop.
+        self.target_sock, self.target_port = bind_unused_port()
+        try:
+            super().setUp()
+        except Exception:
+            self.target_sock.close()
+            raise
         self.target_server = tornado.httpserver.HTTPServer(
             tornado.web.Application([(r"/.*", self._make_target_handler())])
         )
-        self.target_server.add_socket(target_sock)
-        super().setUp()
+        self.target_server.add_socket(self.target_sock)
 
     def tearDown(self):
         try:
-            super().tearDown()
+            if self.target_server is not None:
+                self.target_server.stop()
+            else:
+                self.target_sock.close()
         finally:
-            self.target_server.stop()
+            super().tearDown()
 
     def _make_target_handler(self):
         seen = self.seen
@@ -341,6 +357,21 @@ class TestAsyncTransportRedirects(AsyncHTTPTestCase):
                 self.write("<html>not logged in</html>")
 
         return Target
+
+    @gen_test
+    async def test_anonymous_post_still_follows_redirect_to_target(self):
+        port = self.get_http_port()
+        transport = _AsyncTransport("http://127.0.0.1", port)
+        try:
+            status, body = await transport._post_response(
+                "http://127.0.0.1:{}/events".format(port), "{}"
+            )
+        finally:
+            transport.close()
+
+        assert status == 200
+        assert "not logged in" in body
+        assert self.seen == [("GET", None, None)]
 
     @gen_test
     async def test_cookie_authenticated_post_does_not_follow_302_redirect(self):

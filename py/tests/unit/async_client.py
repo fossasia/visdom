@@ -293,6 +293,22 @@ def test_request_disables_redirects_for_credentialed_requests():
         is False
     )
 
+    by_proxy_auth_header = _AsyncTransport("http://localhost", 8097)
+    assert (
+        by_proxy_auth_header._request(
+            "http://x", "", headers={"Proxy-Authorization": "Basic dXNlcjpwYXNz"}
+        ).follow_redirects
+        is False
+    )
+
+    by_api_key_header = _AsyncTransport("http://localhost", 8097)
+    assert (
+        by_api_key_header._request(
+            "http://x", "", headers={"x-api-key": "visdom_live_abc"}
+        ).follow_redirects
+        is False
+    )
+
 
 def test_ssl_verify_string_becomes_a_ca_bundle():
     transport = _AsyncTransport("https://localhost", 8097, ssl_verify="/tmp/ca.pem")

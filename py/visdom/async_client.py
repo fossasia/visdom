@@ -188,7 +188,9 @@ class _AsyncTransport(object):
         if headers:
             request_headers.update(headers)
         has_auth_header = any(
-            name.lower() in ("cookie", "authorization") for name in request_headers
+            name.lower()
+            in ("cookie", "authorization", "proxy-authorization", "x-api-key")
+            for name in request_headers
         )
         kwargs = {
             "method": "POST",
