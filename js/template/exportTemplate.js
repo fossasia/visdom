@@ -66,8 +66,15 @@ function sanitizeHtml(html) {
     'markerunits', 'orient', 'refx', 'refy',
     // Filters.
     'filter', 'filterunits', 'primitiveunits', 'in', 'in2', 'result',
-    'stddeviation',
-    'flood-color', 'flood-opacity', 'lighting-color'
+    'stddeviation', 'flood-color', 'flood-opacity', 'lighting-color',
+    'mode', 'operator', 'values', 'k1', 'k2', 'k3', 'k4', 'tablevalues',
+    'slope', 'intercept', 'amplitude', 'exponent', 'radius',
+    'basefrequency', 'numoctaves', 'seed', 'stitchtiles',
+    'xchannelselector', 'ychannelselector', 'order', 'kernelmatrix',
+    'divisor', 'bias', 'targetx', 'targety', 'edgemode', 'preservealpha',
+    'surfacescale', 'diffuseconstant', 'specularconstant',
+    'specularexponent', 'limitingconeangle', 'pointsatx', 'pointsaty',
+    'pointsatz', 'z', 'scale', 'azimuth', 'elevation'
   ];
   const allowedTags = {};
   tags.forEach(function (tag) { allowedTags[tag] = true; });
@@ -113,8 +120,9 @@ function sanitizeHtml(html) {
     const css = decodeCss(String(value));
     if (/@import/i.test(css) || /expression\s*\(/i.test(css)) return false;
     if (/behavior\s*:|-moz-binding/i.test(css)) return false;
+    if (/image-set\s*\(/i.test(css)) return false;
     const urls = css.match(/url\s*\(\s*['"]?[^'")]*/gi) || [];
-    const inline = /url\s*\(\s*['"]?(data:|#)/i;
+    const inline = /^url\s*\(\s*['"]?(data:|#)/i;
     return urls.every(function (entry) {
       return inline.test(entry);
     });
@@ -174,10 +182,13 @@ function sanitizeHtml(html) {
           child.removeAttribute(attr.name);
           return;
         }
+        // Presentation attributes such as fill, filter or cursor take a
+        // url() too, so anything that names one gets the CSS check.
+        const cssValue = name === 'style' || /url\s*\(/i.test(value);
         if (
           name.indexOf('on') === 0 ||
           (urlAttr && !safeUrl(value, tag)) ||
-          (name === 'style' && !safeCss(value))
+          (cssValue && !safeCss(value))
         ) {
           child.removeAttribute(attr.name);
         }

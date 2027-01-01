@@ -236,6 +236,51 @@ test.describe('Test Export Env as HTML', () => {
       expect(result.html).not.toContain('evil.example');
     });
 
+  test('exported page drops remote CSS in SVG attributes and keeps filters',
+    async ({ page, context }) => {
+      const { html, exported } = await openExport(page, context, 'image_svg');
+      const payload =
+        '<svg viewBox="0 0 10 10" height="40" width="40">' +
+        '<rect width="4" height="4"' +
+        ' filter="url(https://evil.example/f.svg#f)"></rect>' +
+        '<rect width="4" height="4" filter="url(#local)"></rect>' +
+        '<rect width="4" height="4"' +
+        ' cursor="url(https://evil.example/c.cur), auto"></rect>' +
+        '<defs><filter id="local">' +
+        '<feColorMatrix type="saturate" values="0"></feColorMatrix>' +
+        '<feBlend mode="multiply" in="a" in2="b"></feBlend>' +
+        '</filter></defs></svg>' +
+        '<style>.sneaky{background-image:url("https://evil.example/url(#")}' +
+        '</style>' +
+        '<style>.sneaky-set{background-image:' +
+        'image-set("https://evil.example/i.png" 1x)}</style>';
+
+      await exported.setContent(withPaneContent(html, payload), {
+        waitUntil: 'domcontentloaded',
+      });
+      await exported.waitForSelector('.pc');
+
+      const result = await exported.evaluate(() => {
+        const pane = document.querySelector('.pc');
+        const local = pane.querySelector('svg rect[filter="url(#local)"]');
+        const matrix = pane.querySelector('feColorMatrix');
+        const blend = pane.querySelector('feBlend');
+        return {
+          localFilter: local && local.getAttribute('filter'),
+          values: matrix && matrix.getAttribute('values'),
+          mode: blend && blend.getAttribute('mode'),
+          html: pane.innerHTML,
+        };
+      });
+
+      // A local reference stays, a remote one is gone, and image-set too.
+      expect(result.localFilter).toBe('url(#local)');
+      expect(result.html).not.toContain('evil.example');
+      // The filter settings the exporter used to keep are still there.
+      expect(result.values).toBe('0');
+      expect(result.mode).toBe('multiply');
+    });
+
   test('shows toast notification when all panes are closed before export', async ({
     page,
   }) => {
