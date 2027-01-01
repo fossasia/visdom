@@ -192,6 +192,56 @@ test('a gateway 504 drains delayed frames before opening the next snapshot', asy
   }
 });
 
+test('selecting another environment recovers when a 504 has no snapshot', async ({
+  page,
+  request,
+}) => {
+  const { first, second, path, plot, write, latest } = await comparison({
+    page,
+    request,
+  });
+  let failedBody;
+  const healthySids = [];
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      failedBody = route.request().postData();
+      return route.fulfill({ status: 504, body: 'Gateway Timeout' });
+    }
+  );
+  await page.route(
+    (url) => url.pathname === '/env/' + first,
+    (route) => {
+      if (route.request().method() === 'POST') {
+        healthySids.push(JSON.parse(route.request().postData()).sid);
+      }
+      return route.continue();
+    }
+  );
+
+  await write(first, 3);
+  await expect(
+    page.getByText('Could not load the selected environments.')
+  ).toBeVisible();
+  await page
+    .locator('.rc-tree-select-selection-item')
+    .filter({ hasText: second })
+    .locator('.rc-tree-select-selection-item-remove')
+    .click({ force: true });
+
+  await expect.poll(() => healthySids.length).toBe(1);
+  expect(healthySids[0]).not.toBe(JSON.parse(failedBody).sid);
+  await expect.poll(latest).toBe(3);
+
+  // An upstream response for the abandoned SID cannot affect the new view.
+  const stale = await request.post(path, { data: failedBody });
+  expect(stale.ok()).toBeTruthy();
+  await write(first, 4);
+  await expect.poll(latest).toBe(4);
+  await expect(plot).toHaveCount(1);
+});
+
 test('a handled malformed comparison releases a healthy selection', () => {
   const EnvRequests = require('../../js/api/EnvRequests').default;
   const error =

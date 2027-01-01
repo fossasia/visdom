@@ -108,7 +108,9 @@ const ApiProvider = ({ children }) => {
     const socket = new WebSocket(wsUrl);
     transport = socket;
 
-    socket.onmessage = handleMessage;
+    socket.onmessage = (event) => {
+      if (_socket.current === socket) handleMessage(event);
+    };
     socket.onopen = _onConnect;
     socket.onerror = (event) => {
       // Log error but don't call _onDisconnect here (let onclose handle it)
@@ -300,6 +302,11 @@ const ApiProvider = ({ children }) => {
       {
         key,
         compare,
+        selectionKey: JSON.stringify(envIDs),
+        reconnect: () => {
+          disconnect();
+          connect();
+        },
         send: (settle) => {
           $.ajax({
             url: correctPathname() + route,

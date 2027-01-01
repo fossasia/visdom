@@ -38,7 +38,21 @@ export default class EnvRequests {
   schedule() {
     clearTimeout(this.timer);
     this.timer = null;
-    if (this.active || !this.pending) return;
+    if (!this.pending) return;
+    if (this.active) {
+      const { target, live } = this.pending;
+      if (
+        this.active.failed &&
+        !this.active.layout &&
+        !live &&
+        target.selectionKey !== this.active.target.selectionKey
+      ) {
+        // An explicit navigation can reload on registration with a new SID.
+        // The old SID may still receive a snapshot, so it must stay isolated.
+        target.reconnect();
+      }
+      return;
+    }
     const delay = this.pending.live
       ? this.lastStart + REFRESH_INTERVAL - Date.now()
       : 0;
@@ -70,6 +84,7 @@ export default class EnvRequests {
         active.http = true;
         if (!ok) active.failed = true;
         if (active.layout) this.finish();
+        else if (active.failed) this.schedule();
       }
       return lost || current;
     });
