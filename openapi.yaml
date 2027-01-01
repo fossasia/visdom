@@ -1475,6 +1475,11 @@ paths:
         credentials. The password is SHA-256 hashed on the server side
         (the client should also pre-hash once before sending). On success,
         sets a secure cookie (`user_password`). On failure, returns 400.
+        Failures are counted per client: after ten rejected attempts the
+        client is locked out for one fixed sixty-second wait, and further
+        attempts -- correct credentials or not -- answer 429 until it
+        has passed. A successful login clears the count; correct logins
+        are never counted, so concurrent clients all get in.
       security: []
       requestBody:
         required: true
@@ -1505,6 +1510,18 @@ paths:
               description: Secure session cookie.
         "400":
           description: Invalid credentials.
+        "429":
+          description: >
+            Too many failed attempts: the client is locked out for one
+            fixed sixty-second wait. Further attempts are refused,
+            without the credentials being checked, until it has passed.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: >
+                The fixed wait, in seconds, before another attempt is
+                accepted.
 
   /socket:
     get:
