@@ -22,9 +22,11 @@ import logging
 import time
 
 import pytest
-from tornado.testing import gen_test
+import tornado.httpserver
+import tornado.web
+from tornado.testing import AsyncHTTPTestCase, bind_unused_port, gen_test
 
-from visdom.async_client import AsyncVisdom
+from visdom.async_client import AsyncVisdom, _AsyncTransport
 
 from testutils.http import VisdomHTTPTestCase
 
@@ -274,3 +276,103 @@ class TestAsyncVisdomAgainstReadonlyServer(AsyncClientTestCase):
         assert client.client._env_registered is False
         assert client.client._last_post_status == 403
         assert "readonly_new" not in self._app.state
+
+
+class TestAsyncTransportRedirects(AsyncHTTPTestCase):
+    """Redirect targets must never receive session cookies or login bodies."""
+
+    def get_app(self):
+        target_port = self.target_port
+
+        class Origin(tornado.web.RequestHandler):
+            def post(self):
+                if self.request.path == "/events":
+                    self.set_status(302)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/steal".format(target_port),
+                    )
+                elif self.request.path == "/login302":
+                    self.set_status(302)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/done".format(target_port),
+                    )
+                elif self.request.path == "/login307":
+                    self.set_status(307)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/steal".format(target_port),
+                    )
+
+        return tornado.web.Application([(r"/.*", Origin)])
+
+    def setUp(self):
+        self.seen = []
+        target_sock, self.target_port = bind_unused_port()
+        self.target_server = tornado.httpserver.HTTPServer(
+            tornado.web.Application([(r"/.*", self._make_target_handler())])
+        )
+        self.target_server.add_socket(target_sock)
+        super().setUp()
+
+    def tearDown(self):
+        try:
+            super().tearDown()
+        finally:
+            self.target_server.stop()
+
+    def _make_target_handler(self):
+        seen = self.seen
+
+        class Target(tornado.web.RequestHandler):
+            def get(self):
+                seen.append(("GET", self.request.headers.get("Cookie"), None))
+                self.write("<html>not logged in</html>")
+
+            def post(self):
+                seen.append(
+                    (
+                        "POST",
+                        self.request.headers.get("Cookie"),
+                        self.request.body.decode("utf-8"),
+                    )
+                )
+                self.write("<html>not logged in</html>")
+
+        return Target
+
+    @gen_test
+    async def test_cookie_authenticated_post_does_not_follow_302_redirect(self):
+        port = self.get_http_port()
+        transport = _AsyncTransport("http://127.0.0.1", port)
+        transport.cookie = "user_password=SECRET_COOKIE"
+        try:
+            status, _ = await transport._post_response(
+                "http://127.0.0.1:{}/events".format(port), "{}"
+            )
+        finally:
+            transport.close()
+
+        assert status == 302
+        assert self.seen == []
+
+    @gen_test
+    async def test_login_does_not_follow_302_or_307_redirects(self):
+        port = self.get_http_port()
+        for path in ("/login302", "/login307"):
+            transport = _AsyncTransport(
+                "http://127.0.0.1",
+                port,
+                base_url=path,
+                username="alice",
+                password="HASHED_PASSWORD",
+            )
+            try:
+                with pytest.raises(RuntimeError, match="Authentication failed"):
+                    await transport._ensure_login()
+            finally:
+                transport.close()
+            assert transport.cookie is None
+
+        assert self.seen == []

@@ -187,13 +187,16 @@ class _AsyncTransport(object):
             request_headers["Cookie"] = self.cookie
         if headers:
             request_headers.update(headers)
+        has_auth_header = any(
+            name.lower() in ("cookie", "authorization") for name in request_headers
+        )
         kwargs = {
             "method": "POST",
             "body": body,
             "headers": request_headers,
             "connect_timeout": CONNECT_TIMEOUT,
             "request_timeout": REQUEST_TIMEOUT,
-            "follow_redirects": not self.api_key,
+            "follow_redirects": not (self.api_key or self.username or has_auth_header),
         }
         if isinstance(self.ssl_verify, str):
             kwargs["ca_certs"] = self.ssl_verify
@@ -304,8 +307,12 @@ class _AsyncTransport(object):
                 raise _as_requests_error(e) from e
             if response.code != 200:
                 raise RuntimeError("Authentication failed")
+            cookie = _extract_cookie(response, "user_password")
+            value = cookie.split("=", 1)[1].strip() if cookie else ""
+            if not value or value == '""':
+                raise RuntimeError("Authentication failed")
+            self.cookie = cookie
             logger.info("Authentication succeeded")
-            self.cookie = _extract_cookie(response, "user_password")
 
     # -- Public surface -------------------------------------------------------
 
@@ -360,10 +367,11 @@ def _extract_cookie(response, name):
     """Pull one cookie out of a response's ``Set-Cookie`` headers."""
     prefix = name + "="
     for header in response.headers.get_list("Set-Cookie"):
-        for part in header.split(";"):
-            part = part.strip()
-            if part.startswith(prefix):
-                return part
+        # RFC 6265 §4.1.1: only the leading cookie-pair before ";" is the
+        # cookie itself; later segments are attributes and must be ignored.
+        cookie_pair = header.split(";", 1)[0].strip()
+        if cookie_pair.startswith(prefix):
+            return cookie_pair
     return None
 
 
