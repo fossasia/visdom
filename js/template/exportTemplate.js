@@ -67,6 +67,7 @@ const BLOCKED_TAGS = new Set([
   'base',
   'link',
   'meta',
+  'foreignobject',
   'animate',
   'set',
   'handler',
@@ -117,16 +118,68 @@ function isUnsafeUrl(tag, attrName, value) {
   return !SAFE_LINK_SCHEME_RE.test(normalized);
 }
 
+function decodeCssEscapes(input) {
+  return String(input).replace(
+    /\\\\([0-9a-fA-F]{1,6})\\s?|\\\\(.)/g,
+    (_, hex, ch) => {
+      if (hex) {
+        const code = parseInt(hex, 16);
+        if (code === 0 || code > 0x10ffff) return '\\uFFFD';
+        return String.fromCodePoint(code);
+      }
+      return ch;
+    }
+  );
+}
+
+function neutralizeCssUrls(css) {
+  let out = '';
+  let i = 0;
+  const lower = css.toLowerCase();
+  while (i < css.length) {
+    const idx = lower.indexOf('url(', i);
+    if (idx === -1) {
+      out += css.slice(i);
+      break;
+    }
+    const prev = idx > 0 ? lower[idx - 1] : '';
+    if (/[a-z0-9_-]/.test(prev)) {
+      out += css.slice(i, idx + 4);
+      i = idx + 4;
+      continue;
+    }
+    const end = css.indexOf(')', idx + 4);
+    if (end === -1) {
+      // Unterminated url( — drop the remainder in O(n) time.
+      out += css.slice(i, idx) + 'none';
+      break;
+    }
+    let inner = css.slice(idx + 4, end).trim();
+    if (
+      (inner.startsWith('"') && inner.endsWith('"')) ||
+      (inner.startsWith("'") && inner.endsWith("'"))
+    ) {
+      inner = inner.slice(1, -1);
+    }
+    const normalized = normalizeUrl(inner);
+    out += css.slice(i, idx);
+    out += normalized.startsWith('#') ? 'url(' + normalized + ')' : 'none';
+    i = end + 1;
+  }
+  return out;
+}
+
 function sanitizeStyleText(cssText) {
-  return String(cssText)
-    .replace(/\\/\\*[\\s\\S]*?\\*\\//g, '')
+  // Strip comments and decode CSS escapes before classifying rules/URLs.
+  let css = String(cssText).replace(/\\/\\*[\\s\\S]*?\\*\\//g, '');
+  if (css.indexOf('\\\\') !== -1) {
+    css = decodeCssEscapes(css);
+  }
+  css = css
     .replace(/@import[^;]*;?/gi, '')
     .replace(/@charset[^;]*;?/gi, '')
-    .replace(/(expression\\s*\\(|behavior\\s*:|-moz-binding\\s*:)/gi, '/*blocked*/')
-    .replace(/url\\s*\\(\\s*(['"]?)([^'")]+)\\1\\s*\\)/gi, (_, __, rawUrl) => {
-      const normalized = normalizeUrl(rawUrl);
-      return normalized.startsWith('#') ? 'url(' + normalized + ')' : 'none';
-    });
+    .replace(/expression\\s*\\(|behavior\\s*:|-moz-binding\\s*:/gi, ' ');
+  return neutralizeCssUrls(css);
 }
 
 function sanitizeHtmlFragment(raw) {
@@ -142,6 +195,18 @@ function sanitizeHtmlFragment(raw) {
   ).get;
   const removeAttr = Element.prototype.removeAttribute;
   const removeNode = Element.prototype.remove;
+
+  const frag = document.createDocumentFragment();
+  // HTML document parsing places leading <style> elements in doc.head.
+  Array.from(doc.head.querySelectorAll('style')).forEach((el) => {
+    el.textContent = sanitizeStyleText(el.textContent || '');
+    Array.from(getAttributes.call(el)).forEach((attr) => {
+      if (attr.name.toLowerCase().startsWith('on')) {
+        removeAttr.call(el, attr.name);
+      }
+    });
+    frag.appendChild(document.adoptNode(el));
+  });
 
   const elements = Array.from(doc.body.querySelectorAll('*'));
   elements.forEach((el) => {
@@ -164,7 +229,6 @@ function sanitizeHtmlFragment(raw) {
       }
     });
   });
-  const frag = document.createDocumentFragment();
   while (doc.body.firstChild) {
     frag.appendChild(document.adoptNode(doc.body.firstChild));
   }

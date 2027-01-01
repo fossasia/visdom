@@ -7,10 +7,30 @@
  *
  */
 
+const fs = require('fs');
+const path = require('path');
 const { test, expect } = require('@playwright/test');
 const { runDemo, closeEnvs } = require('../support/helpers');
 
 const EXPORT_BUTTON = 'button[aria-label="Export as HTML"]';
+
+function loadBuildExportHtml() {
+  const file = path.join(
+    __dirname,
+    '../../js/template/exportTemplate.js'
+  );
+  const src = fs
+    .readFileSync(file, 'utf8')
+    .replace(
+      /export\s+default\s+buildExportHtml\s*;?/,
+      'module.exports = buildExportHtml;'
+    );
+  const mod = { exports: {} };
+  return new Function('module', 'exports', src + '\nreturn module.exports;')(
+    mod,
+    mod.exports
+  );
+}
 
 async function stubBlobCapture(page) {
   await page.evaluate(() => {
@@ -103,23 +123,37 @@ test.describe('Test Export Env as HTML', () => {
     await expect(toast).toContainText('No panes available to export.');
   });
 
-  test('sanitizes active SVG/text markup in exported HTML while keeping safe content', async ({
+  test('sanitizes text and svg panes in exported HTML', async ({
     page,
     context,
   }) => {
     const env = `export_sanitize_${Math.floor(Math.random() * 1e6)}`;
-    const payload = [
+    const leadingStyle =
+      '<style>.html-lbl{color:rgb(255, 0, 0)}' +
+      '@\\69mport "https://example.invalid/esc.css";' +
+      '.esc{background:u\\72l(https://example.invalid/esc.png)}</style>';
+    const svgPayload = [
       '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="80">',
-      '<style>.lbl{fill:#0369a1}@import url(https://example.invalid/x.css);</style>',
+      '<style>.svg-lbl{fill:#0369a1}' +
+        '@import url(https://example.invalid/x.css);</style>',
+      '<script>window.__xss=true;</script>',
       '<image href="invalid://x" onerror="window.__xss=true" />',
       '<rect width="220" height="80" fill="#e0f2fe"/>',
-      '<text class="lbl" x="20" y="45">Safe SVG</text>',
-      '<foreignObject x="0" y="0" width="200" height="20"><span>Label</span></foreignObject>',
+      '<text class="svg-lbl" x="20" y="45">Safe SVG</text>',
+      '<foreignObject x="0" y="0" width="200" height="20">',
+      '<span>Blocked FO</span></foreignObject>',
       '</svg>',
-      '<form onmouseover="window.__xss=true"><input name="attributes"></form>',
-      '<a href="data:image/svg+xml,<svg onload=window.__xss=true></svg>">bad</a>',
+    ].join('');
+    const payload = [
+      leadingStyle,
+      svgPayload,
+      '<script>window.__xss=true;</script>',
+      '<form onmouseover="window.__xss=true">',
+      '<input name="attributes"><input name="tagName"></form>',
+      '<a href="data:image/svg+xml,<svg onload=window.__xss=true></svg>">',
+      'bad</a>',
       '<img src="https://example.invalid/tracker.png">',
-      '<p>Safe text</p>',
+      '<p class="html-lbl">Safe text</p>',
     ].join('');
 
     await page.evaluate(
@@ -143,46 +177,89 @@ test.describe('Test Export Env as HTML', () => {
 
     await stubBlobCapture(page);
     await page.locator(EXPORT_BUTTON).click();
-    const html = await readCapturedHtml(page);
+    const exportedTextHtml = await readCapturedHtml(page);
 
-    const exportPage = await context.newPage();
-    await exportPage.setContent(html, { waitUntil: 'domcontentloaded' });
-    await exportPage.waitForTimeout(300);
+    const buildExportHtml = loadBuildExportHtml();
+    const longUnterminated =
+      '<style>.hang{background:url(' + ' '.repeat(10000) + '</style>';
+    const exportedSvgHtml = buildExportHtml(
+      'Sanitize SVG',
+      {
+        svg_pane: {
+          type: 'svg',
+          title: 'Direct SVG',
+          content: svgPayload + longUnterminated,
+          initW: 320,
+          initH: 200,
+        },
+      },
+      ['svg_pane']
+    );
 
-    const result = await exportPage.evaluate(() => {
-      const getAttrs = Object.getOwnPropertyDescriptor(
-        Element.prototype,
-        'attributes'
-      ).get;
-      return {
-        xss: Boolean(window.__xss),
-        onAttrs: Array.from(document.querySelectorAll('*')).reduce(
-          (count, el) =>
-            count +
-            Array.from(getAttrs.call(el)).filter((a) =>
-              a.name.toLowerCase().startsWith('on')
-            ).length,
-          0
-        ),
-        hasSvgText: document.body.textContent.includes('Safe SVG'),
-        hasForeignLabel: document.body.textContent.includes('Label'),
-        hasSafeText: document.body.textContent.includes('Safe text'),
-        badLinkHref: document.querySelector('a')?.getAttribute('href'),
-        trackerSrc: document.querySelector('img')?.getAttribute('src'),
-        styleText: document.querySelector('svg style')?.textContent || '',
-      };
-    });
+    const checkExport = async (html, expectHtmlStyle) => {
+      const start = Date.now();
+      const exportPage = await context.newPage();
+      await exportPage.setContent(html, { waitUntil: 'domcontentloaded' });
+      await exportPage.waitForTimeout(300);
+      const elapsedMs = Date.now() - start;
 
-    await exportPage.close();
+      const result = await exportPage.evaluate(() => {
+        const getAttrs = Object.getOwnPropertyDescriptor(
+          Element.prototype,
+          'attributes'
+        ).get;
+        const pc = document.querySelector('#board .pc');
+        const svgTextEl = pc?.querySelector('svg text');
+        const safePEl = pc?.querySelector('p.html-lbl');
+        const allStyles = Array.from(pc?.querySelectorAll('style') || [])
+          .map((s) => s.textContent || '')
+          .join('\n');
+        const htmlStyleColor = safePEl
+          ? window.getComputedStyle(safePEl).color
+          : '';
+        return {
+          xss: Boolean(window.__xss),
+          scriptCount: pc?.querySelectorAll('script').length || 0,
+          foreignObjCount: pc?.querySelectorAll('foreignObject').length || 0,
+          onAttrs: Array.from(pc?.querySelectorAll('*') || []).reduce(
+            (count, el) =>
+              count +
+              Array.from(getAttrs.call(el)).filter((a) =>
+                a.name.toLowerCase().startsWith('on')
+              ).length,
+            0
+          ),
+          svgText: svgTextEl?.textContent || '',
+          safeText: safePEl?.textContent || '',
+          badLinkHref: pc?.querySelector('a')?.getAttribute('href') ?? null,
+          trackerSrc: pc?.querySelector('img')?.getAttribute('src') ?? null,
+          svgStyle: pc?.querySelector('svg style')?.textContent || '',
+          allStyles,
+          htmlStyleColor,
+        };
+      });
 
-    expect(result.xss).toBe(false);
-    expect(result.onAttrs).toBe(0);
-    expect(result.hasSvgText).toBe(true);
-    expect(result.hasForeignLabel).toBe(true);
-    expect(result.hasSafeText).toBe(true);
-    expect(result.badLinkHref).toBeNull();
-    expect(result.trackerSrc).toBeNull();
-    expect(result.styleText).toContain('.lbl');
-    expect(result.styleText).not.toContain('@import');
+      await exportPage.close();
+
+      expect(elapsedMs).toBeLessThan(5000);
+      expect(result.xss).toBe(false);
+      expect(result.scriptCount).toBe(0);
+      expect(result.foreignObjCount).toBe(0);
+      expect(result.onAttrs).toBe(0);
+      expect(result.svgText).toBe('Safe SVG');
+      expect(result.badLinkHref).toBeNull();
+      expect(result.trackerSrc).toBeNull();
+      expect(result.svgStyle).toContain('.svg-lbl');
+      expect(result.allStyles.toLowerCase()).not.toContain('@import');
+      expect(result.allStyles).not.toContain('example.invalid');
+      if (expectHtmlStyle) {
+        expect(result.safeText).toBe('Safe text');
+        expect(result.htmlStyleColor).toBe('rgb(255, 0, 0)');
+        expect(result.allStyles).toContain('.html-lbl');
+      }
+    };
+
+    await checkExport(exportedTextHtml, true);
+    await checkExport(exportedSvgHtml, false);
   });
 });
