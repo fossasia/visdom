@@ -945,15 +945,16 @@ def _assert_opts(opts):
             opts.get("rownames"), list
         ), "rownames should be a list with row names"
 
-    if opts.get("jpgquality"):
-        assert isnum(opts.get("jpgquality")), "JPG quality should be a number"
-        assert (
-            opts.get("jpgquality") > 0 and opts.get("jpgquality") <= 100
-        ), "JPG quality should be number between 0 and 100"
+    jpgquality = opts.get("jpgquality")
+    if jpgquality is not None:
+        if not (
+            _is_finite_real(jpgquality)
+            and 0 <= jpgquality <= 100
+            and jpgquality == int(jpgquality)
+        ):
+            raise AssertionError("JPG quality must be an integer between 0 and 100")
+        opts["jpgquality"] = int(jpgquality)
 
-    # Unlike jpgquality, this one is guarded on None rather than on being
-    # truthy: 0 is a documented level (store, no compression), not an unset
-    # value.
     if opts.get("compresslevel") is not None:
         assert isinstance(
             opts.get("compresslevel"), numbers.Integral
@@ -3015,6 +3016,28 @@ class Visdom(object):
             create=False,
         )
 
+    def get_window_history(self, win, env=None, *, offset=0, limit=1000):
+        """Read a page from a plot created with `opts.archive_history=True`.
+
+        Returns raw JSON with `points`, `offset` and `has_more`, or None offline.
+        Points are ordered by arrival, starting at zero. Missing and nonfinite
+        coordinates are JSON null. Advance the offset by the number of points
+        returned, including gaps, to read the next page.
+        """
+        if not isstr(win) or not win:
+            raise ValueError("win must be a non-empty window id")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= 10_000:
+            raise ValueError("limit must be an integer between 1 and 10000")
+        if self.offline:
+            return None
+        return self._send(
+            msg={"win": win, "eid": env, "history": {"offset": offset, "limit": limit}},
+            endpoint="win_data",
+            create=False,
+        )
+
     def set_window_data(self, data, win=None, env=None):
         """
         This function sets all the window data for a specified window in
@@ -3800,7 +3823,7 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.normalize`: min-max scale float image to [0, 255] (`boolean`; default = `False`)
-        - `opts.jpgquality`: quality of the JPEG image (`number` in (0, 100]; default = `None` for PNG)
+        - `opts.jpgquality`: JPEG quality (whole number from 0 to 100; default = `None` for PNG)
         - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.caption`: caption below the image (`string`; optional)
         - `opts.store_history`: append to image history pane (`boolean`)
@@ -3905,7 +3928,7 @@ class Visdom(object):
         - `opts.alpha`:    heatmap blend strength (`float` in [0, 1]; default = 0.5)
         - `opts.colormap`: matplotlib colormap name (`string`; default = `'jet'`)
         - `opts.caption`:  caption below the image (`string`; optional)
-        - `opts.jpgquality`: JPEG quality (`number` in (0, 100]; default = PNG)
+        - `opts.jpgquality`: JPEG quality (whole number from 0 to 100; default = PNG)
         - `opts.compresslevel`: PNG compression level (`integer` in [0, 9]; default = `6`)
         - `opts.normalize`: min-max scale the base image (`boolean`; default = `False`)
         """
@@ -4092,6 +4115,18 @@ class Visdom(object):
         https://github.com/pytorch/vision/blob/master/torchvision/utils.py
         """
 
+        # Any non-negative integer index value, such as np.array(2) or torch.tensor(2).
+        try:
+            pad = (
+                -1 if isinstance(padding, (bool, np.bool_)) else operator.index(padding)
+            )
+        except TypeError:
+            pad = -1
+        if pad < 0:
+            raise ValueError(
+                "padding should be a non-negative integer, got {!r}".format(padding)
+            )
+
         # If list of images, convert to a 4D tensor
         if isinstance(tensor, list):
             tensor = np.stack(tensor, 0)
@@ -4136,10 +4171,10 @@ class Visdom(object):
             raise ValueError("nrow should be a positive integer, got {!r}".format(nrow))
         xmaps = min(rows, nmaps)
         ymaps = int(math.ceil(float(nmaps) / xmaps))
-        height = int(tensor.shape[2] + 2 * padding)
-        width = int(tensor.shape[3] + 2 * padding)
+        height = int(tensor.shape[2] + 2 * pad)
+        width = int(tensor.shape[3] + 2 * pad)
 
-        offset = padding
+        offset = pad
         normalize = opts is not None and opts.get("normalize", False)
         if tensor.dtype != np.uint8 or normalize:
             tensor = _float_image_to_uint8(tensor.astype(np.float64), normalize)
@@ -4706,6 +4741,8 @@ class Visdom(object):
         - `opts.markerborderwidth`: marker border line width (`float`; default = 0.5)
         - `opts.dash`             : dash type (`np.array`; default = 'solid'`)
         - `opts.textlabels`       : text label for each point (`list` or `ndarray`: default = `None`)
+        - `opts.archive_history`  : archive all points of one 2D trace on disk
+                                    when using `opts.max_points`
         - `opts.legend`           : `list` or `tuple` containing legend names
         - `opts.aspectmode`       : 3D axis scaling: `'auto'`, `'cube'`, `'data'`
                                     or `'manual'` (`string`; default = `'auto'`)
@@ -4713,6 +4750,12 @@ class Visdom(object):
                                     `aspectmode` is `'manual'`
         """
         _check_line_update(update)
+        if opts and opts.get("archive_history"):
+            if opts.get("store_history"):
+                raise ValueError("archive_history and store_history cannot be combined")
+            limit = opts.get("max_points")
+            if update is None and (type(limit) is not int or limit < 1):
+                raise ValueError("archive_history requires a positive max_points")
         if opts and opts.get("store_history") and update is not None:
             raise ValueError(
                 "Cannot use store_history=True together with the update parameter"
@@ -5062,6 +5105,8 @@ class Visdom(object):
         The following `opts` are supported:
 
         - `opts.fillarea`    : fill area below line (`boolean`; not supported for 3D)
+        - `opts.archive_history`: archive all points of a single 2D line on
+                                  disk when using `opts.max_points`
         - `opts.markers`     : show markers (`boolean`; default = `false`)
         - `opts.markersymbol`: marker symbol (`string`; default = `'dot'`)
         - `opts.markersize`  : marker size (`number` or `np.array`; default = `'10'`)
@@ -7033,53 +7078,96 @@ class Visdom(object):
         self, edges, edgeLabels=None, nodeLabels=None, opts=None, env=None, win=None
     ):
         """
-        This function draws interactive network graphs. It takes list of edges as one of the arguments.
-        The user can also provide custom edge Labels and node Labels in edgeLabels and nodeLabels respectively.
-        Along with that we have different parameters in opts for making it more user friendly.
+        This function draws interactive network graphs. It takes a list of
+        edges as one of the arguments. The user can also provide custom edge
+        labels and node labels through edgeLabels and nodeLabels respectively.
+        The opts parameter provides additional customization options.
 
         Args:
             edges : list, required
-                A list of graph edges in one of the following formats (source, destination)
+                A list of graph edges in (source, destination) format.
             edgeLabels : list, optional
-                list of custom edge-labels. length should be equal to that of "edges"
+                List of custom edge labels. Length can match either the
+                original input edges or the unique links. Labels correspond
+                to input order, and when duplicate edges are collapsed, the
+                first occurrence's label is used. Labels are accessed using
+                edgeLabels[i]. Dictionary inputs must use integer keys
+                matching these positions. For pandas Series, integer keys
+                are interpreted as index labels rather than positional
+                offsets.
             nodeLabels : list, optional
-                list of custom node-labels. length should be equal to number of nodes and sequence must be in ascending order.
+                List of custom node labels. Length should be equal to the
+                number of nodes, and the sequence must follow ascending
+                node-ID order.
             opts : dict, optional
-                * `directed` : directed (True) or undirected (False) graph; False by default
-                * `showVertexLabels` : boolean , if True displays vertex labels else hides the label; "True" by default
-                * `showEdgeLabels` :  boolean , if True displays edge labels else hides the label; "False" by default
-                * `scheme` : {"same", "different"} nodes with "same" or "different" colors; "same" by default
-                * `height` : height of the Pane
-                * `width` : width of the Pane
+                * `directed` : directed (True) or undirected (False) graph;
+                  False by default.
+                * `showVertexLabels` : boolean; False by default.
+                * `showEdgeLabels` : boolean; False by default.
+                * `scheme` : {"same", "different"}; "same" by default.
+                * `height` : height of the Pane; 500 by default.
+                * `width` : width of the Pane; 500 by default.
         """
         opts = {} if opts is None else opts
+
         try:
             import networkx as nx
         except ImportError:
             raise RuntimeError("networkx must be installed to plot Graph figures")
 
         input_edges = list(edges)
-        G = nx.DiGraph() if opts.get("directed", False) else nx.Graph()
+        directed = opts.get("directed", False)
+
+        G = nx.DiGraph() if directed else nx.Graph()
         G.add_edges_from(input_edges)
+
         node_data = list(G.nodes())
-        link_data = list(G.edges())
-        if opts.get("directed", False):
-            link_data = list(dict.fromkeys(tuple(edge[:2]) for edge in input_edges))
-        else:
-            link_data = []
-            seen = set()
-            for edge in input_edges:
-                key = frozenset(edge[:2])
-                if key not in seen:
-                    seen.add(key)
-                    link_data.append(tuple(edge[:2]))
+
+        link_data = []
+        seen = set()
+
+        def edge_key(edge):
+            endpoints = tuple(edge[:2])
+            return endpoints if directed else frozenset(endpoints)
+
+        for edge in input_edges:
+            key = edge_key(edge)
+
+            if key not in seen:
+                seen.add(key)
+                link_data.append(tuple(edge[:2]))
+
         node_data.sort()
+
+        resolved_edge_labels = None
+
         if edgeLabels is not None:
-            assert len(edgeLabels) == len(
-                link_data
-            ), "shape of edgeLabels does not match with the shape of links provided {len1} != {len2}".format(
-                len1=len(edgeLabels), len2=len(link_data)
-            )
+            if len(edgeLabels) == len(input_edges):
+                labels_by_edge = {}
+
+                for i, edge in enumerate(input_edges):
+                    key = edge_key(edge)
+
+                    if key not in labels_by_edge:
+                        labels_by_edge[key] = edgeLabels[i]
+
+                resolved_edge_labels = [
+                    labels_by_edge[edge_key(edge)] for edge in link_data
+                ]
+
+            elif len(edgeLabels) == len(link_data):
+                resolved_edge_labels = [edgeLabels[i] for i in range(len(link_data))]
+
+            else:
+                raise AssertionError(
+                    "shape of edgeLabels does not match with the "
+                    "number of input edges or unique links "
+                    "{len1} != {len2} or {len3}".format(
+                        len1=len(edgeLabels),
+                        len2=len(input_edges),
+                        len3=len(link_data),
+                    )
+                )
 
         if nodeLabels is not None:
             assert len(nodeLabels) == len(
@@ -7096,7 +7184,7 @@ class Visdom(object):
                     )
                 )
 
-        opts["directed"] = opts.get("directed", False)
+        opts["directed"] = directed
         opts["showVertexLabels"] = opts.get("showVertexLabels", False)
         opts["showEdgeLabels"] = opts.get("showEdgeLabels", False)
         opts["height"] = opts.get("height", 500)
@@ -7110,21 +7198,26 @@ class Visdom(object):
             edge = {}
             edge["source"] = int(link_data[i][0])
             edge["target"] = int(link_data[i][1])
+
             edge["label"] = (
-                str(edgeLabels[i])
-                if edgeLabels is not None
+                str(resolved_edge_labels[i])
+                if resolved_edge_labels is not None
                 else str(link_data[i][0]) + "-" + str(link_data[i][1])
             )
+
             edges.append(edge)
 
         for i in range(len(node_data)):
             node = {}
             node["name"] = int(node_data[i])
+
             node["label"] = (
                 str(nodeLabels[i]) if nodeLabels is not None else str(node_data[i])
             )
+
             if opts["scheme"] == "different":
                 node["club"] = int(i)
+
             nodes.append(node)
 
         data = [{"content": {"nodes": nodes, "edges": edges}, "type": "network"}]
