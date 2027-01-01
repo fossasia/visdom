@@ -67,8 +67,6 @@ const BLOCKED_TAGS = new Set([
   'base',
   'link',
   'meta',
-  'style',
-  'foreignobject',
   'animate',
   'set',
   'handler',
@@ -82,37 +80,87 @@ const URL_ATTRS = new Set([
   'data',
   'poster',
 ]);
-const SAFE_DATA_IMAGE_RE = /^data:image\\/(png|jpe?g|gif|webp|bmp|svg\\+xml);/i;
+const RESOURCE_URL_ATTRS = new Set(['src', 'poster', 'data']);
+const SAFE_DATA_RASTER_RE = /^data:image\\/(png|jpe?g|gif|webp|bmp);/i;
+const SAFE_DATA_SVG_RE = /^data:image\\/svg\\+xml;/i;
+const SAFE_LINK_SCHEME_RE = /^(https?:|mailto:|tel:)/i;
 
-function isUnsafeUrl(value) {
-  const normalized = String(value).replace(/[\\u0000-\\u0020\\u007f]+/g, '');
+function normalizeUrl(value) {
+  return String(value).replace(/[\\u0000-\\u0020\\u007f]+/g, '');
+}
+
+function isUnsafeUrl(tag, attrName, value) {
+  const normalized = normalizeUrl(value);
+  if (!normalized || normalized.startsWith('#')) {
+    return false;
+  }
   const lower = normalized.toLowerCase();
   if (lower.startsWith('javascript:') || lower.startsWith('vbscript:')) {
     return true;
   }
-  if (lower.startsWith('data:') && !SAFE_DATA_IMAGE_RE.test(normalized)) {
+  const isSvgDataAllowed =
+    (attrName === 'src' && tag === 'img') ||
+    ((attrName === 'href' || attrName === 'xlink:href') && tag === 'image');
+  const isResourceAttr =
+    RESOURCE_URL_ATTRS.has(attrName) ||
+    (tag !== 'a' && (attrName === 'href' || attrName === 'xlink:href'));
+
+  if (lower.startsWith('data:')) {
+    if (SAFE_DATA_RASTER_RE.test(normalized)) return false;
+    if (isSvgDataAllowed && SAFE_DATA_SVG_RE.test(normalized)) return false;
     return true;
   }
-  return false;
+  if (isResourceAttr) {
+    // Prevent automatic external resource loads (tracking/exfiltration).
+    return true;
+  }
+  return !SAFE_LINK_SCHEME_RE.test(normalized);
+}
+
+function sanitizeStyleText(cssText) {
+  return String(cssText)
+    .replace(/\\/\\*[\\s\\S]*?\\*\\//g, '')
+    .replace(/@import[^;]*;?/gi, '')
+    .replace(/@charset[^;]*;?/gi, '')
+    .replace(/(expression\\s*\\(|behavior\\s*:|-moz-binding\\s*:)/gi, '/*blocked*/')
+    .replace(/url\\s*\\(\\s*(['"]?)([^'")]+)\\1\\s*\\)/gi, (_, __, rawUrl) => {
+      const normalized = normalizeUrl(rawUrl);
+      return normalized.startsWith('#') ? 'url(' + normalized + ')' : 'none';
+    });
 }
 
 function sanitizeHtmlFragment(raw) {
   const doc = new DOMParser().parseFromString(String(raw), 'text/html');
+  // Form named controls shadow Element members, so read them from prototypes.
+  const getTagName = Object.getOwnPropertyDescriptor(
+    Element.prototype,
+    'tagName'
+  ).get;
+  const getAttributes = Object.getOwnPropertyDescriptor(
+    Element.prototype,
+    'attributes'
+  ).get;
+  const removeAttr = Element.prototype.removeAttribute;
+  const removeNode = Element.prototype.remove;
+
   const elements = Array.from(doc.body.querySelectorAll('*'));
   elements.forEach((el) => {
-    const tag = el.tagName.toLowerCase();
+    const tag = getTagName.call(el).toLowerCase();
     if (BLOCKED_TAGS.has(tag)) {
-      el.remove();
+      removeNode.call(el);
       return;
     }
-    Array.from(el.attributes).forEach((attr) => {
+    if (tag === 'style') {
+      el.textContent = sanitizeStyleText(el.textContent || '');
+    }
+    Array.from(getAttributes.call(el)).forEach((attr) => {
       const name = attr.name.toLowerCase();
       if (
         name.startsWith('on') ||
         name === 'srcdoc' ||
-        (URL_ATTRS.has(name) && isUnsafeUrl(attr.value))
+        (URL_ATTRS.has(name) && isUnsafeUrl(tag, name, attr.value))
       ) {
-        el.removeAttribute(attr.name);
+        removeAttr.call(el, attr.name);
       }
     });
   });

@@ -102,4 +102,87 @@ test.describe('Test Export Env as HTML', () => {
     await expect(toast).toBeVisible();
     await expect(toast).toContainText('No panes available to export.');
   });
+
+  test('sanitizes active SVG/text markup in exported HTML while keeping safe content', async ({
+    page,
+    context,
+  }) => {
+    const env = `export_sanitize_${Math.floor(Math.random() * 1e6)}`;
+    const payload = [
+      '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="80">',
+      '<style>.lbl{fill:#0369a1}@import url(https://example.invalid/x.css);</style>',
+      '<image href="invalid://x" onerror="window.__xss=true" />',
+      '<rect width="220" height="80" fill="#e0f2fe"/>',
+      '<text class="lbl" x="20" y="45">Safe SVG</text>',
+      '<foreignObject x="0" y="0" width="200" height="20"><span>Label</span></foreignObject>',
+      '</svg>',
+      '<form onmouseover="window.__xss=true"><input name="attributes"></form>',
+      '<a href="data:image/svg+xml,<svg onload=window.__xss=true></svg>">bad</a>',
+      '<img src="https://example.invalid/tracker.png">',
+      '<p>Safe text</p>',
+    ].join('');
+
+    await page.evaluate(
+      async ({ eid, text }) => {
+        const res = await fetch('/events', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            eid,
+            data: [{ type: 'text', content: text }],
+            opts: { title: 'Sanitize test' },
+          }),
+        });
+        if (!res.ok) throw new Error(`POST /events failed: ${res.status}`);
+      },
+      { eid: env, text: payload }
+    );
+
+    await page.goto(`/env/${encodeURIComponent(env)}`);
+    await expect(page.locator('.layout .window')).toHaveCount(1);
+
+    await stubBlobCapture(page);
+    await page.locator(EXPORT_BUTTON).click();
+    const html = await readCapturedHtml(page);
+
+    const exportPage = await context.newPage();
+    await exportPage.setContent(html, { waitUntil: 'domcontentloaded' });
+    await exportPage.waitForTimeout(300);
+
+    const result = await exportPage.evaluate(() => {
+      const getAttrs = Object.getOwnPropertyDescriptor(
+        Element.prototype,
+        'attributes'
+      ).get;
+      return {
+        xss: Boolean(window.__xss),
+        onAttrs: Array.from(document.querySelectorAll('*')).reduce(
+          (count, el) =>
+            count +
+            Array.from(getAttrs.call(el)).filter((a) =>
+              a.name.toLowerCase().startsWith('on')
+            ).length,
+          0
+        ),
+        hasSvgText: document.body.textContent.includes('Safe SVG'),
+        hasForeignLabel: document.body.textContent.includes('Label'),
+        hasSafeText: document.body.textContent.includes('Safe text'),
+        badLinkHref: document.querySelector('a')?.getAttribute('href'),
+        trackerSrc: document.querySelector('img')?.getAttribute('src'),
+        styleText: document.querySelector('svg style')?.textContent || '',
+      };
+    });
+
+    await exportPage.close();
+
+    expect(result.xss).toBe(false);
+    expect(result.onAttrs).toBe(0);
+    expect(result.hasSvgText).toBe(true);
+    expect(result.hasForeignLabel).toBe(true);
+    expect(result.hasSafeText).toBe(true);
+    expect(result.badLinkHref).toBeNull();
+    expect(result.trackerSrc).toBeNull();
+    expect(result.styleText).toContain('.lbl');
+    expect(result.styleText).not.toContain('@import');
+  });
 });
