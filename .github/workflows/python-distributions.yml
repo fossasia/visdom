@@ -47,6 +47,7 @@ jobs:
           # The default build creates the wheel from the newly built source archive.
           python -m build
       - name: Test the installed wheel outside the checkout
+        timeout-minutes: 5
         run: |
           version=$(cat py/visdom/VERSION)
           test -s "dist/visdom-$version.tar.gz"
@@ -57,22 +58,39 @@ jobs:
           python -m pip download --no-index --find-links "$dist" --no-deps --only-binary=visdom "visdom==$version"
           python -m pip install ./visdom-*.whl
           python -m pip check
-          test -x venv/bin/visdom
+          venv/bin/visdom --help > help.txt
+          grep -Fq -- '-port' help.txt
           python -I - "$version" <<'PY'
           import sys
-          from importlib.metadata import distribution
+          import unittest
+          from importlib.metadata import version
           from pathlib import Path
+          from tempfile import TemporaryDirectory
 
+          from tornado.testing import AsyncHTTPTestCase
           import visdom
+          from visdom.server.app import Application
 
-          package = distribution("visdom")
-          assert package.version == visdom.__version__ == sys.argv[1]
-          # Running the command itself downloads third-party assets before parsing --help.
-          (cli,) = package.entry_points.select(group="console_scripts", name="visdom")
-          assert callable(cli.load())
-          for asset in ("index.html", "js/main.js", "css/style.css"):
-              path = Path(visdom.__file__).parent / "static" / asset
-              assert path.stat().st_size > 0, path
+          assert version("visdom") == visdom.__version__ == sys.argv[1]
+          static = Path(visdom.__file__).parent / "static"
+          assert (static / "index.html").stat().st_size > 0
+
+          class DashboardTest(AsyncHTTPTestCase):
+              def get_app(self):
+                  env_path = self.enterContext(TemporaryDirectory())
+                  app = Application(port=self.get_http_port(), env_path=env_path, readonly=True)
+                  if hasattr(app, "shutdown_storage"):
+                      self.addCleanup(app.shutdown_storage)
+                  return app
+
+              def test_assets(self):
+                  for asset in ("js/main.js", "css/style.css"):
+                      response = self.fetch("/static/" + asset)
+                      self.assertEqual(response.code, 200)
+                      self.assertTrue(response.body)
+                      self.assertEqual(response.body, (static / asset).read_bytes())
+
+          unittest.main(argv=[sys.argv[0]])
           PY
       - name: Save tested distributions
         if: github.event_name != 'pull_request' && inputs.commit != ''
