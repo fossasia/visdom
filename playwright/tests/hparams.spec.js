@@ -20,31 +20,35 @@ const RUNS = [
 test.describe('HParams Pane', () => {
   let eid;
   let envs;
-  let additionalEnvs;
 
-  test.beforeEach(async ({ page, request }) => {
+  async function openPane({ page, request }, runs = RUNS) {
     eid = 'hparams-' + Date.now();
-    envs = RUNS.map((_, i) => `${eid}-run${i}`);
-    additionalEnvs = [];
+    envs = runs.map((_, i) => `${eid}-run${i}`);
     const post = async (route, data) => {
       const response = await request.post(route, { data });
       expect(response.ok()).toBeTruthy();
     };
-    for (const [i, params] of RUNS.entries()) {
+    for (const [i, params] of runs.entries()) {
       await post('/experiments/log', { eid: envs[i], params });
     }
     await post('/experiments/hparams', { eid, env_ids: envs });
     await page.goto(`/env/${eid}`);
     await expect(page.locator('.content-hparams')).toBeVisible();
-  });
+  }
 
   test.afterEach(async ({ request }) => {
-    for (const env of [eid, ...(envs || []), ...(additionalEnvs || [])]) {
+    if (!envs) return;
+    for (const env of [eid, ...envs]) {
       await request.post('/delete_env', { data: { eid: env } });
     }
+    envs = null;
   });
 
-  test('compare treats equal list params as identical', async ({ page }) => {
+  test('compare treats equal list params as identical', async ({
+    page,
+    request,
+  }) => {
+    await openPane({ page, request });
     for (const env of envs.slice(0, 3)) {
       await page.getByLabel(`Select ${env}`).check();
     }
@@ -55,7 +59,11 @@ test.describe('HParams Pane', () => {
     );
   });
 
-  test('filters match list and dict params by content', async ({ page }) => {
+  test('filters match list and dict params by content', async ({
+    page,
+    request,
+  }) => {
+    await openPane({ page, request });
     const shown = page.locator('.hparams-filters-count');
 
     await page.getByLabel('[64,64]').check();
@@ -65,7 +73,11 @@ test.describe('HParams Pane', () => {
     await expect(shown).toHaveText('showing 2 of 5 runs');
   });
 
-  test('search and labels use the text of nested params', async ({ page }) => {
+  test('search and labels use the text of nested params', async ({
+    page,
+    request,
+  }) => {
+    await openPane({ page, request });
     const shown = page.locator('.hparams-filters-count');
     const labels = page.locator('.hparams-filter-check');
     await expect(labels.getByText('[{"width":64}]')).toBeVisible();
@@ -75,235 +87,207 @@ test.describe('HParams Pane', () => {
     await expect(shown).toHaveText('showing 2 of 5 runs');
   });
 
-  test('range filters normalize very wide finite values for the slider', async ({
+  async function openRange(page, request, values) {
+    await openPane(
+      { page, request },
+      values.map((value) => ({ rate: value }))
+    );
+    const lower = page.getByRole('slider', { name: 'rate minimum' });
+    const upper = page.getByRole('slider', { name: 'rate maximum' });
+    const labels = page.locator('.hparams-filter-bounds span');
+    const expectRuns = async (...indices) => {
+      await expect(page.locator('.hparams-filters-count')).toHaveText(
+        `showing ${indices.length} of ${values.length} runs`
+      );
+      for (const index of indices) {
+        await expect(
+          page.getByLabel('Select ' + envs[index], { exact: true })
+        ).toHaveCount(1);
+      }
+    };
+    await expect(lower).toBeVisible();
+    return { lower, upper, labels, expectRuns };
+  }
+
+  test('an overflowing integer span uses percentage steps', async ({
     page,
     request,
   }) => {
-    const wideEid = `${eid}-wide`;
-    const wideValues = [
-      -8.694736519645389e307, 0.5, 1.4348491582197345e308, 0.75, -0.25,
-    ];
-    const wideEnvs = wideValues.map((_, index) => `${wideEid}-run${index}`);
-    additionalEnvs = [wideEid, ...wideEnvs];
-    const wideIntegerValues = [-1e308, 0, 1e308, 2e307, -2e307];
-    const ordinaryLargeValues = [1e16, 1e16 + 2, 1e16 + 4, 1e16 + 6, 1e16 + 8];
-    const learningRates = [2e-5, 3e-5, 5e-5, 4e-5, 2.5e-5];
-    const integerOffsetValues = [4, 8, 12, 16, 20].map(
-      (offset) => 2 ** 54 + offset
+    const { lower, upper, labels, expectRuns } = await openRange(
+      page,
+      request,
+      [-1e308, 0, 1e308]
     );
-    for (const [index, env] of wideEnvs.entries()) {
-      const response = await request.post('/experiments/log', {
-        data: {
-          eid: env,
-          params: {
-            wide_range: wideValues[index],
-            wide_integer_range: wideIntegerValues[index],
-            ordinary_large_range: ordinaryLargeValues[index],
-            learning_rate: learningRates[index],
-            integer_offset_range: integerOffsetValues[index],
-          },
-        },
-      });
-      expect(response.ok()).toBeTruthy();
-    }
-    const response = await request.post('/experiments/hparams', {
-      data: { eid: wideEid, env_ids: wideEnvs },
-    });
-    expect(response.ok()).toBeTruthy();
-    await page.goto(`/env/${wideEid}`);
-
-    for (const label of ['wide_range', 'wide_integer_range']) {
-      const filter = page
-        .locator('.hparams-filter-row')
-        .filter({ hasText: label });
-      const handles = filter.locator('.rc-slider-handle');
-      const integerRange = label === 'wide_integer_range';
-      const min = integerRange ? -1e308 : wideValues[0];
-      const max = integerRange ? 1e308 : wideValues[2];
-      const sliderMin = '0';
-      const sliderMax = '100';
-      await expect(handles).toHaveCount(2);
-      await expect(handles.first()).toHaveAttribute('aria-valuemin', sliderMin);
-      await expect(handles.first()).toHaveAttribute('aria-valuemax', sliderMax);
-      await expect(handles.first()).toHaveAttribute('aria-valuenow', sliderMin);
-      await expect(handles.first()).toHaveAttribute(
-        'aria-valuetext',
-        String(min)
-      );
-      await expect(handles.last()).toHaveAttribute(
-        'aria-valuetext',
-        String(max)
-      );
-
-      if (integerRange) {
-        await handles.first().focus();
-        await page.keyboard.press('ArrowRight');
-        await expect(handles.first()).toHaveAttribute('aria-valuenow', '1');
-        await expect(
-          filter.locator('.hparams-filter-bounds span').first()
-        ).toHaveText('-9.8e+307');
-        await expect(
-          filter.locator('.hparams-filter-bounds span').last()
-        ).toHaveText('1e+308');
-      } else {
-        await handles.last().focus();
-        await page.keyboard.press('ArrowLeft');
-        await expect(handles.last()).toHaveAttribute('aria-valuenow', '99');
-        await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(1);
-        await expect(page.getByLabel('Select ' + wideEnvs[2])).toHaveCount(0);
-        await expect(
-          filter.locator('.hparams-filter-bounds span').first()
-        ).toHaveText(String(min));
-      }
-    }
-
-    const learningRateFilter = page
-      .locator('.hparams-filter-row')
-      .filter({ hasText: 'learning_rate' });
-    const learningRateHandles = learningRateFilter.locator('.rc-slider-handle');
-    await expect(learningRateHandles.first()).toHaveAttribute(
-      'aria-valuemin',
-      '0'
-    );
-    await expect(learningRateHandles.first()).toHaveAttribute(
-      'aria-valuemax',
-      '100'
-    );
-    await learningRateHandles.first().focus();
-    await page.keyboard.press('ArrowRight');
-    await expect(learningRateHandles.first()).toHaveAttribute(
-      'aria-valuenow',
-      '1'
-    );
-    await expect(learningRateHandles.first()).toHaveAttribute(
-      'aria-valuetext',
-      '2.030e-5'
-    );
-    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(1);
-
-    const ordinaryFilter = page
-      .locator('.hparams-filter-row')
-      .filter({ hasText: 'ordinary_large_range' });
-    const ordinaryHandles = ordinaryFilter.locator('.rc-slider-handle');
-    await expect(ordinaryHandles.first()).toHaveAttribute(
-      'aria-valuenow',
-      '10000000000000000'
-    );
-    await ordinaryHandles.first().focus();
-    await page.keyboard.press('ArrowRight');
-    await expect(ordinaryHandles.first()).toHaveAttribute(
-      'aria-valuenow',
-      '10000000000000002'
-    );
-    await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(0);
-    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(1);
-    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
-    await page.keyboard.press('End');
-    await expect(ordinaryHandles.first()).toHaveAttribute(
-      'aria-valuenow',
-      '10000000000000008'
-    );
-    await expect(page.getByLabel('Select ' + wideEnvs[3])).toHaveCount(0);
-    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
-
-    const integerOffsetFilter = page
-      .locator('.hparams-filter-row')
-      .filter({ hasText: 'integer_offset_range' });
-    const integerOffsetHandles =
-      integerOffsetFilter.locator('.rc-slider-handle');
-    await expect(integerOffsetHandles.first()).toHaveAttribute(
-      'aria-valuemin',
-      String(integerOffsetValues[0])
-    );
-    await expect(integerOffsetHandles.first()).toHaveAttribute(
-      'aria-valuemax',
-      String(integerOffsetValues[4])
-    );
-    await expect(integerOffsetHandles.first()).toHaveAttribute(
-      'aria-valuenow',
-      String(integerOffsetValues[0])
-    );
-    await integerOffsetHandles.first().focus();
-    await page.keyboard.press('ArrowRight');
-    await expect(integerOffsetHandles.first()).toHaveAttribute(
-      'aria-valuenow',
-      String(integerOffsetValues[1])
-    );
-    await expect(page.getByLabel('Select ' + wideEnvs[0])).toHaveCount(0);
-    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(1);
-    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
-    await page.keyboard.press('ArrowRight');
-    await expect(integerOffsetHandles.first()).toHaveAttribute(
-      'aria-valuenow',
-      String(integerOffsetValues[2])
-    );
-    await expect(page.getByLabel('Select ' + wideEnvs[1])).toHaveCount(0);
-    await expect(page.getByLabel('Select ' + wideEnvs[2])).toHaveCount(1);
-    await expect(page.getByLabel('Select ' + wideEnvs[4])).toHaveCount(1);
+    await expect(lower).toHaveAttribute('aria-valuemin', '0');
+    await expect(lower).toHaveAttribute('aria-valuemax', '100');
+    await expect(lower).toHaveAttribute('aria-valuetext', '-1e+308');
+    await expect(upper).toHaveAttribute('aria-valuetext', '1e+308');
+    await lower.press('ArrowRight');
+    await expect(lower).toHaveAttribute('aria-valuenow', '1');
+    await expect(labels).toHaveText(['-9.8e+307', '1e+308']);
+    await expectRuns(1, 2);
   });
 
-  test('range filters preserve close high-magnitude fractional values', async ({
+  test('moving the upper bound preserves an asymmetric minimum', async ({
     page,
     request,
   }) => {
-    const precisionEid = `${eid}-precision`;
-    const values = [
-      1e14 + 0.25,
-      1e14 + 0.75,
-      1e14 + 1.25,
-      1e14 + 1.75,
-      1e14 + 2.25,
-    ];
-    const precisionEnvs = values.map(
-      (_, index) => `${precisionEid}-run${index}`
+    const min = -8.694736519645389e307;
+    const max = 1.4348491582197345e308;
+    const { lower, upper, labels, expectRuns } = await openRange(
+      page,
+      request,
+      [min, 0.5, max]
     );
-    additionalEnvs = [precisionEid, ...precisionEnvs];
-    for (const [index, env] of precisionEnvs.entries()) {
-      const response = await request.post('/experiments/log', {
-        data: {
-          eid: env,
-          params: {
-            precise_range: values[index],
-          },
-        },
-      });
-      expect(response.ok()).toBeTruthy();
-    }
-    const response = await request.post('/experiments/hparams', {
-      data: { eid: precisionEid, env_ids: precisionEnvs },
+    await expect(lower).toHaveAttribute('aria-valuetext', String(min));
+    await expect(upper).toHaveAttribute('aria-valuetext', String(max));
+    await upper.press('ArrowLeft');
+    await expect(upper).toHaveAttribute('aria-valuenow', '99');
+    await expect(labels.first()).toHaveText(String(min));
+    await expectRuns(0, 1);
+  });
+
+  test('small learning rates advance by one percent', async ({
+    page,
+    request,
+  }) => {
+    const { lower, expectRuns } = await openRange(
+      page,
+      request,
+      [2e-5, 3e-5, 5e-5]
+    );
+    await lower.press('ArrowRight');
+    await expect(lower).toHaveAttribute('aria-valuenow', '1');
+    await expect(lower).toHaveAttribute('aria-valuetext', '2.030e-5');
+    await expectRuns(1, 2);
+  });
+
+  test('a rounded fractional minimum includes the exact match', async ({
+    page,
+    request,
+  }) => {
+    const { lower, upper, labels, expectRuns } = await openRange(
+      page,
+      request,
+      [0, 0.7, 70]
+    );
+    await lower.press('ArrowRight');
+    await expect(labels.first()).toHaveText('0.7');
+    await expect(lower).toHaveAttribute('aria-valuetext', '0.7');
+    await expectRuns(1, 2);
+    await upper.press('ArrowLeft');
+    await expectRuns(1);
+  });
+
+  for (const [base, step] of [
+    [0, 1],
+    [1e16, 2],
+    [2 ** 54 - 8, 2],
+    [2 ** 54 + 4, 4],
+    [-(2 ** 54) - 20, 4],
+  ]) {
+    test(`integer steps advance twice from ${base}`, async ({
+      page,
+      request,
+    }) => {
+      const values = [0, 1, 2, 3, 4].map((i) => base + i * step);
+      const { lower, expectRuns } = await openRange(page, request, values);
+      await expect(lower).toHaveAttribute('aria-valuemin', String(values[0]));
+      await expect(lower).toHaveAttribute('aria-valuemax', String(values[4]));
+      await lower.press('ArrowRight');
+      await expect(lower).toHaveAttribute('aria-valuenow', String(values[1]));
+      await expectRuns(1, 2, 3, 4);
+      await lower.press('ArrowRight');
+      await expect(lower).toHaveAttribute('aria-valuenow', String(values[2]));
+      await expectRuns(2, 3, 4);
+      await lower.press('End');
+      await expect(lower).toHaveAttribute('aria-valuenow', String(values[4]));
+      await expectRuns(4);
     });
-    expect(response.ok()).toBeTruthy();
-    await page.goto(`/env/${precisionEid}`);
+  }
 
-    const filter = page
-      .locator('.hparams-filter-row')
-      .filter({ hasText: 'precise_range' });
-    const handles = filter.locator('.rc-slider-handle');
-    const shown = page.locator('.hparams-filters-count');
-    await expect(handles).toHaveCount(2);
-    await expect(handles.first()).toHaveAttribute('aria-valuemin', '0');
-    await expect(handles.first()).toHaveAttribute('aria-valuemax', '100');
-
-    await handles.first().focus();
-    await page.keyboard.press('ArrowRight');
-    await expect(shown).toHaveText('showing 4 of 5 runs');
-    await expect(page.getByLabel('Select ' + precisionEnvs[0])).toHaveCount(0);
-    await expect(page.getByLabel('Select ' + precisionEnvs[4])).toHaveCount(1);
-    const lowSliderValue = Number(
-      await handles.first().getAttribute('aria-valuenow')
+  test('steps advance between sparse integer observations', async ({
+    page,
+    request,
+  }) => {
+    const base = 2 ** 54;
+    const { lower, upper, expectRuns } = await openRange(
+      page,
+      request,
+      [4, 12, 20].map((offset) => base + offset)
     );
-    expect(lowSliderValue).toBeGreaterThan(0);
-    expect(lowSliderValue).toBeLessThan(2);
+    await lower.press('ArrowRight');
+    await expect(lower).toHaveAttribute('aria-valuenow', String(base + 8));
+    await lower.press('ArrowRight');
+    await expect(lower).toHaveAttribute('aria-valuenow', String(base + 12));
+    await expectRuns(1, 2);
+    await upper.press('ArrowLeft');
+    await upper.press('ArrowLeft');
+    await expect(upper).toHaveAttribute('aria-valuenow', String(base + 12));
+    await expectRuns(1);
+  });
 
-    await handles.last().focus();
-    await page.keyboard.press('ArrowLeft');
-    await expect(shown).toHaveText('showing 3 of 5 runs');
-    await expect(page.getByLabel('Select ' + precisionEnvs[4])).toHaveCount(0);
-    await expect(page.getByLabel('Select ' + precisionEnvs[2])).toHaveCount(1);
-    const highSliderValue = Number(
-      await handles.last().getAttribute('aria-valuenow')
+  test('close fractional bounds retain their precision', async ({
+    page,
+    request,
+  }) => {
+    const values = [0.25, 0.75, 1.25, 1.75, 2.25].map(
+      (offset) => 1e14 + offset
     );
-    expect(highSliderValue).toBeLessThan(100);
-    expect(highSliderValue).toBeGreaterThan(98);
+    const { lower, upper, labels, expectRuns } = await openRange(
+      page,
+      request,
+      values
+    );
+    await lower.press('ArrowRight');
+    await expect(lower).toHaveAttribute('aria-valuenow', '1');
+    await expectRuns(1, 2, 3, 4);
+    await upper.press('ArrowLeft');
+    await expect(upper).toHaveAttribute('aria-valuenow', '99');
+    await expectRuns(1, 2, 3);
+    await expect(labels).toHaveText([
+      String(values[0] + 0.02),
+      String(values[4] - 0.02),
+    ]);
+    await expect(lower).toHaveAttribute(
+      'aria-valuetext',
+      String(values[0] + 0.02)
+    );
+  });
+
+  test('subnormal steps can reach the other endpoint without stalling', async ({
+    page,
+    request,
+  }) => {
+    const { lower, expectRuns } = await openRange(page, request, [
+      0,
+      3 * Number.MIN_VALUE,
+      6 * Number.MIN_VALUE,
+    ]);
+    await lower.press('ArrowRight');
+    await expectRuns(1, 2);
+    await lower.press('ArrowRight');
+    await expectRuns(2);
+  });
+
+  test('fractional ticks advance when one percent is below the spacing', async ({
+    page,
+    request,
+  }) => {
+    const values = [0.25, 0.5, 0.75].map((offset) => 1e14 + offset);
+    const { lower, upper, expectRuns } = await openRange(page, request, values);
+    await lower.press('ArrowRight');
+    await expectRuns(1, 2);
+    await lower.press('ArrowRight');
+    await expect(lower).toHaveAttribute('aria-valuenow', '8');
+    await expect(lower).toHaveAttribute(
+      'aria-valuetext',
+      String(values[0] + 0.08 * (values[2] - values[0]))
+    );
+    await upper.press('ArrowLeft');
+    await expectRuns(1);
+    await lower.press('Home');
+    await upper.press('End');
+    await expectRuns(0, 1, 2);
   });
 });

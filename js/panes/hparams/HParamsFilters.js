@@ -29,6 +29,11 @@ const entryFor = (spec, entry) =>
     ? { lo: spec.min, hi: spec.max, includeMissing: true }
     : { values: [], includeMissing: true });
 
+function formatBound(value) {
+  const label = formatValue(value);
+  return Number(label) === value ? label : String(value);
+}
+
 const RangeFilter = ({ spec, entry, onChange }) => {
   const normalized = spec.normalized;
   const bounds = [entry ? entry.lo : spec.min, entry ? entry.hi : spec.max];
@@ -36,12 +41,13 @@ const RangeFilter = ({ spec, entry, onChange }) => {
   const halfSpan = spec.max / 2 - spec.min / 2;
   const sliderMin = normalized ? 0 : spec.min;
   const sliderMax = normalized ? 100 : spec.max;
-  const toSliderValue = (value) =>
-    !normalized
-      ? value
-      : Number.isFinite(span)
-        ? ((value - spec.min) / span) * 100
-        : ((value / 2 - spec.min / 2) / halfSpan) * 100;
+  const toSliderValue = (value) => {
+    if (!normalized) return value;
+    const ratio = Number.isFinite(span)
+      ? (value - spec.min) / span
+      : (value / 2 - spec.min / 2) / halfSpan;
+    return Math.round((ratio * 100) / spec.step) * spec.step;
+  };
   const fromSliderValue = (value) => {
     if (!normalized) return value;
     if (value <= sliderMin) return spec.min;
@@ -64,32 +70,30 @@ const RangeFilter = ({ spec, entry, onChange }) => {
     return interpolated;
   };
   const [dragging, setDragging] = useState(null);
-  const sliderValue = dragging || bounds.map(toSliderValue);
-  const displayValue = sliderValue.map(fromSliderValue);
+  const positions = bounds.map(toSliderValue);
+  const toBound = (value, index) =>
+    value === positions[index] ? bounds[index] : fromSliderValue(value);
+  const sliderValue = dragging || positions;
+  const labels = sliderValue.map(toBound).map(formatBound);
 
   useEffect(() => {
     setDragging(null);
   }, [entry, spec.min, spec.max, spec.normalized]);
 
   const commit = (next) => {
-    const toOriginalValue = (value, index) => {
-      if (!normalized) return value;
-      if (value === toSliderValue(bounds[index])) return bounds[index];
-      return fromSliderValue(value);
-    };
     setDragging(null);
     onChange(spec.id, {
       ...entryFor(spec, entry),
-      lo: toOriginalValue(next[0], 0),
-      hi: toOriginalValue(next[1], 1),
+      lo: toBound(next[0], 0),
+      hi: toBound(next[1], 1),
     });
   };
 
   return (
     <div className="hparams-filter-range">
       <div className="hparams-filter-bounds">
-        <span>{formatValue(displayValue[0])}</span>
-        <span>{formatValue(displayValue[1])}</span>
+        <span>{labels[0]}</span>
+        <span>{labels[1]}</span>
       </div>
       <Slider
         range
@@ -101,9 +105,7 @@ const RangeFilter = ({ spec, entry, onChange }) => {
         onChange={(next) => setDragging(next)}
         onChangeComplete={commit}
         ariaLabelForHandle={[spec.label + ' minimum', spec.label + ' maximum']}
-        ariaValueTextFormatterForHandle={(value) =>
-          formatValue(fromSliderValue(value))
-        }
+        ariaValueTextFormatterForHandle={[() => labels[0], () => labels[1]]}
       />
     </div>
   );
