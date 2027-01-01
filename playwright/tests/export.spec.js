@@ -246,6 +246,9 @@ test.describe('Test Export Env as HTML', () => {
         '<rect width="4" height="4" filter="url(#local)"></rect>' +
         '<rect width="4" height="4"' +
         ' cursor="url(https://evil.example/c.cur), auto"></rect>' +
+        // u\72l( is url( to the browser, so the gate has to decode first.
+        '<rect width="4" height="4"' +
+        ' cursor="u\\72l(https://evil.example/x.png)"></rect>' +
         '<defs><filter id="local">' +
         '<feColorMatrix type="saturate" values="0"></feColorMatrix>' +
         '<feBlend mode="multiply" in="a" in2="b"></feBlend>' +
@@ -276,6 +279,7 @@ test.describe('Test Export Env as HTML', () => {
       // A local reference stays, a remote one is gone, and image-set too.
       expect(result.localFilter).toBe('url(#local)');
       expect(result.html).not.toContain('evil.example');
+      expect(result.html).not.toContain('72l(');
       // The filter settings the exporter used to keep are still there.
       expect(result.values).toBe('0');
       expect(result.mode).toBe('multiply');

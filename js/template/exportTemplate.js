@@ -183,8 +183,10 @@ function sanitizeHtml(html) {
           return;
         }
         // Presentation attributes such as fill, filter or cursor take a
-        // url() too, so anything that names one gets the CSS check.
-        const cssValue = name === 'style' || /url\s*\(/i.test(value);
+        // url() too, so anything that names one gets the CSS check. The gate
+        // runs on the decoded value, since u\72l( is url( to the browser.
+        const cssValue = name === 'style' ||
+          /url\s*\(/i.test(decodeCss(String(value)));
         if (
           name.indexOf('on') === 0 ||
           (urlAttr && !safeUrl(value, tag)) ||
