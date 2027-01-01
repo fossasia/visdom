@@ -263,6 +263,9 @@ const ApiProvider = ({ children }) => {
         apiHandlers.current.onUndoState(cmd);
         break;
       case 'notification':
+        if (cmd.data?.type === 'error') {
+          envRequests.current.receiveHandledFailure(cmd.data.message);
+        }
         showToast(cmd.data.message, cmd.data.type, {
           duration: cmd.data.duration,
         });

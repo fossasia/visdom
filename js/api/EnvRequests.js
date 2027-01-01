@@ -3,6 +3,10 @@
 
 const REFRESH_INTERVAL = 250;
 const RESPONSE_TIMEOUT = 60000;
+const INVALID_ENV =
+  'Could not load environment: invalid environment JSON format';
+const INVALID_COMPARISON =
+  'Could not compare environments: invalid environment JSON format';
 
 // HTTP completion and the socket's final layout message may arrive in either
 // order. Wait for both before asking the same subscriber for another snapshot.
@@ -49,6 +53,7 @@ export default class EnvRequests {
       target,
       panes: [],
       layout: false,
+      failed: false,
       http: false,
       timeout: setTimeout(() => {
         // Without the boundary, late frames cannot be correlated safely.
@@ -63,7 +68,8 @@ export default class EnvRequests {
       if (lost) this.reset();
       else {
         active.http = true;
-        if (!ok || active.layout) this.finish();
+        if (!ok) active.failed = true;
+        if (active.layout) this.finish();
       }
       return lost || current;
     });
@@ -74,23 +80,46 @@ export default class EnvRequests {
   }
 
   receivePane(pane) {
-    if (!this.obsolete && this.active?.target.compare && !this.active.layout) {
+    if (
+      !this.obsolete &&
+      this.active?.target.compare &&
+      !this.active.layout &&
+      !this.active.failed
+    ) {
       this.active.panes.push(pane);
     }
+  }
+
+  receiveHandledFailure(message) {
+    const active = this.active;
+    if (!active || active.layout) return;
+    // These targeted server notifications terminate a failed env request.
+    const expected = active.target.compare ? INVALID_COMPARISON : INVALID_ENV;
+    if (message !== expected) return;
+    active.failed = true;
+    this.receiveLayout();
   }
 
   receiveLayout(apply) {
     const active = this.active;
     if (!active || active.layout) return;
     active.layout = true;
-    if (!this.obsolete) apply(active.target.compare ? active.panes : null);
-    if (this.active === active && active.http) this.finish();
+    active.apply = apply;
+    if (active.http) this.finish();
   }
 
   finish() {
-    clearTimeout(this.active.timeout);
-    this.active = null;
-    this.schedule();
+    const active = this.active;
+    clearTimeout(active.timeout);
+    try {
+      // A proxy can fail the POST even after the layout has arrived.
+      if (!this.obsolete && !active.failed) {
+        active.apply(active.target.compare ? active.panes : null);
+      }
+    } finally {
+      this.active = null;
+      this.schedule();
+    }
   }
 
   reset() {

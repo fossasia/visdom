@@ -58,6 +58,7 @@ async function holdFirstRefresh(page, path, respondAfterSnapshot = false) {
     release = resolve;
   });
   let requests = 0;
+  let snapshotted = false;
   await page.route(
     (url) => url.pathname === path,
     async (route) => {
@@ -66,6 +67,7 @@ async function holdFirstRefresh(page, path, respondAfterSnapshot = false) {
       }
       if (respondAfterSnapshot) {
         const response = await route.fetch();
+        snapshotted = true;
         await hold;
         return route.fulfill({ response });
       }
@@ -73,7 +75,7 @@ async function holdFirstRefresh(page, path, respondAfterSnapshot = false) {
       return route.continue();
     }
   );
-  return { release, count: () => requests };
+  return { release, count: () => requests, snapshotted: () => snapshotted };
 }
 
 test('a burst queues at most one trailing comparison refresh', async ({
@@ -85,7 +87,7 @@ test('a burst queues at most one trailing comparison refresh', async ({
   const started = performance.now();
   try {
     await write(first, 3);
-    await expect.poll(latest).toBe(3);
+    await expect.poll(held.snapshotted).toBe(true);
     for (let value = 4; value <= 19; value++) await write(first, value);
 
     await expect
@@ -137,28 +139,110 @@ test('explicit Show All supersedes a pending refresh and closes reconcile', asyn
   }
 });
 
-test('a failed compare POST releases the next live refresh', async ({
+test('a gateway 504 drains delayed frames before opening the next snapshot', async ({
   page,
   request,
 }) => {
-  const { first, path, write, latest } = await comparison({ page, request });
-  let failed = false;
+  const { first, path, plot, write, latest } = await comparison({
+    page,
+    request,
+  });
+  let delayed;
+  let requests = 0;
+  let release;
+  const hold = new Promise((resolve) => {
+    release = resolve;
+  });
   await page.route(
     (url) => url.pathname === path,
     (route) => {
-      if (failed || route.request().method() !== 'POST')
-        return route.continue();
-      failed = true;
-      return route.fulfill({ status: 503, body: 'Unavailable' });
+      if (route.request().method() !== 'POST') return route.continue();
+      if (++requests > 1) return route.continue();
+      delayed = route.request().postData();
+      return route.fulfill({ status: 504, body: 'Gateway Timeout' });
     }
   );
 
-  await write(first, 3);
-  await expect(
-    page.getByText('Could not load the selected environments.')
-  ).toBeVisible();
-  await write(first, 4);
-  await expect.poll(latest).toBe(4);
+  try {
+    await write(first, 3);
+    await expect(
+      page.getByText('Could not load the selected environments.')
+    ).toBeVisible();
+    await expect.poll(latest).toBe(1);
+    await page.getByTitle('Show All Windows from All Environments').click();
+    await write(first, 4);
+    await expect
+      .poll(() => page.evaluate(() => window.lastSourceSample))
+      .toBe(4);
+    expect(requests).toBe(1);
+
+    // The upstream server handles the original payload after the gateway has
+    // already answered. Its pane and layout travel over the configured socket.
+    const response = await request.post(path, { data: delayed });
+    expect(response.ok()).toBeTruthy();
+    await expect.poll(() => requests).toBe(2);
+    await expect(plot).toHaveCount(0);
+    release();
+    await expect(plot).toHaveCount(3);
+  } finally {
+    release();
+  }
+});
+
+test('a handled malformed comparison releases a healthy selection', () => {
+  const EnvRequests = require('../../js/api/EnvRequests').default;
+  const error =
+    'Could not compare environments: invalid environment JSON format';
+  for (const httpFirst of [false, true]) {
+    const scheduler = new EnvRequests();
+    const sent = [];
+    const target = (key) => ({
+      key,
+      compare: true,
+      send: (settle) => sent.push(settle),
+    });
+    const applied = [];
+    try {
+      scheduler.request(target('malformed'), false);
+      if (httpFirst) sent[0](true);
+      scheduler.receiveHandledFailure(error);
+      scheduler.request(target('healthy'), false);
+      if (!httpFirst) {
+        expect(sent).toHaveLength(1);
+        sent[0](true);
+      }
+      expect(sent).toHaveLength(2);
+      scheduler.receivePane({ id: 'healthy-pane' });
+      scheduler.receiveLayout((panes) => applied.push(panes));
+      sent[1](true);
+      expect(applied).toEqual([[{ id: 'healthy-pane' }]]);
+    } finally {
+      scheduler.reset();
+    }
+  }
+});
+
+test('a layout received before a gateway failure is discarded', () => {
+  const EnvRequests = require('../../js/api/EnvRequests').default;
+  const scheduler = new EnvRequests();
+  const sent = [];
+  const applied = [];
+  const target = (key) => ({
+    key,
+    compare: true,
+    send: (settle) => sent.push(settle),
+  });
+  try {
+    scheduler.request(target('comparison'), false);
+    scheduler.receivePane({ id: 'failed-pane' });
+    scheduler.receiveLayout((panes) => applied.push(panes));
+    sent[0](false);
+    expect(applied).toEqual([]);
+    scheduler.request(target('healthy'), false);
+    expect(sent).toHaveLength(2);
+  } finally {
+    scheduler.reset();
+  }
 });
 
 test('selection changes discard obsolete snapshots in either delivery order', () => {
@@ -191,8 +275,8 @@ test('selection changes discard obsolete snapshots in either delivery order', ()
 
     scheduler.receivePane({ id: 'next' });
     scheduler.receiveLayout(apply);
-    expect(applied).toEqual([[{ id: 'next' }]]);
     sent[2].settle(true);
+    expect(applied).toEqual([[{ id: 'next' }]]);
   } finally {
     scheduler.reset();
   }
