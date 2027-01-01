@@ -843,7 +843,7 @@ def count_deleted_off_loop(handler, eid):
     return run_on_storage_executor(handler, count_deleted, handler.storage, eid)
 
 
-def save_layouts_off_loop(handler):
+def save_layouts_off_loop(handler, layouts=None):
     """Persist the app's layouts off the loop, snapshotting them first.
 
     The blob is read here, on the loop, and travels to the worker as an
@@ -851,7 +851,8 @@ def save_layouts_off_loop(handler):
     saves landing in the order the disk happened to finish them.
     """
     state = handler.server_state
-    return run_on_storage_executor(handler, state.save_layouts, state.get_layouts())
+    snapshot = state.get_layouts() if layouts is None else layouts
+    return run_on_storage_executor(handler, state.save_layouts, snapshot)
 
 
 def _log_storage_failure(future):
