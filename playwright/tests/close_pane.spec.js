@@ -303,7 +303,7 @@ test.describe('Deleting an env made with Save As', () => {
           json.messages = (json.messages || []).flatMap(deliver);
           await route.fulfill({ response, json });
         });
-        queries = turn.catch(() => { });
+        queries = turn.catch(() => {});
         await turn;
       });
     } else {
