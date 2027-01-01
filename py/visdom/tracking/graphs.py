@@ -235,6 +235,7 @@ class TrackedVisdom:
                     owner = threading.current_thread()
 
                     def capture(msg, endpoint):
+                        nonlocal prev_hook
                         # Untracked plots on the same client bypass the hook lock.
                         if threading.current_thread() is not owner:
                             if prev_hook is not None:
@@ -242,17 +243,19 @@ class TrackedVisdom:
                             return
                         if endpoint in {"events", "update"}:
                             captured_calls.append({"endpoint": endpoint, "msg": msg})
-                        if prev_hook is not None:
-                            # Temporarily expose prev_hook so nested calls from
-                            # the user hook do not record into this outer call
-                            # or re-enter capture.
-                            if self._vis._on_send is capture:
-                                self._vis._on_send = prev_hook
+                        hook = prev_hook
+                        if hook is not None:
+                            # Expose the user hook while it runs so nested calls
+                            # do not record into this outer call or re-enter capture.
+                            self._vis._on_send = hook
                             try:
-                                prev_hook(msg, endpoint)
+                                hook(msg, endpoint)
                             finally:
-                                if self._vis._on_send is prev_hook:
-                                    self._vis._on_send = capture
+                                # Keep whatever hook the user left installed, then
+                                # reinstall capture so later sends in this call are
+                                # still recorded.
+                                prev_hook = self._vis._on_send
+                                self._vis._on_send = capture
 
                     self._vis._on_send = capture
                 try:
@@ -288,6 +291,7 @@ class TrackedVisdom:
             finally:
                 if record_data:
                     object.__setattr__(self, "_captured_calls", prev_captured)
+                    capture = None
                 if hook_lock is not None:
                     hook_lock.release()
                 if began:

@@ -411,6 +411,47 @@ class TestTrackedVisdomAutoLogging(unittest.TestCase):
         self.assertIsNone(tvis._captured_calls)
         run.finish()
 
+    def test_record_data_captures_all_sends_when_hook_removes_itself(self):
+        """A multi-send plot (like embeddings) must still capture later sends
+        when a user _on_send hook removes itself on the first send, while
+        respecting the hook's removal afterwards."""
+        run = RunTracker("exp", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+
+        hook_calls = []
+
+        def self_removing_hook(msg, endpoint):
+            hook_calls.append(endpoint)
+            self.vis._on_send = None
+
+        self.vis._on_send = self_removing_hook
+        try:
+            with (
+                patch.object(self.vis, "register_event_handler"),
+                patch.object(
+                    self.vis,
+                    "_handle_post",
+                    side_effect=lambda url, data=None, **kw: json.loads(data).get(
+                        "win"
+                    ),
+                ),
+            ):
+                tvis.embeddings(
+                    features=np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]),
+                    labels=np.array([0, 1, 0, 1]),
+                    win="emb",
+                )
+
+            self.assertIsNone(self.vis._on_send)
+            self.assertIsNone(tvis._captured_calls)
+            self.assertEqual(len(hook_calls), 1)
+
+            updates = self._plot_update_events(run)
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(len(updates[0]["data"]["calls"]), 2)
+        finally:
+            run.finish()
+
 
 if __name__ == "__main__":
     unittest.main()
