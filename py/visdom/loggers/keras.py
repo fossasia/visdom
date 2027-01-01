@@ -124,6 +124,7 @@ class VisdomKerasLogger(Callback):
         # redrawn or removed yet; retried on each epoch until they are.
         self._pending_removals = set()
         self._step_wins = {}
+        self._epoch_start_iteration = None
         self._step = 0
         self._last_log_step = None
         self._epoch_start_step = 0
@@ -152,6 +153,7 @@ class VisdomKerasLogger(Callback):
         return True
 
     def on_train_begin(self, logs=None):
+        self._epoch_start_iteration = None
         self._step = 0
         self._last_log_step = None
         self._epoch_start_step = 0
@@ -175,6 +177,21 @@ class VisdomKerasLogger(Callback):
 
     def on_epoch_begin(self, epoch, logs=None):
         self._epoch_start_step = self._step
+        self._epoch_start_iteration = None
+        if (
+            self.log_every is not None
+            and getattr(self.model, "steps_per_execution", 1) > 1
+        ):
+            optimizer = getattr(self.model, "optimizer", None)
+            if not getattr(optimizer, "gradient_accumulation_steps", None):
+                self._epoch_start_iteration = self._optimizer_iterations()
+
+    def _optimizer_iterations(self):
+        optimizer = getattr(self.model, "optimizer", None)
+        try:
+            return int(optimizer.iterations)
+        except (AttributeError, TypeError, ValueError, NotImplementedError):
+            return None
 
     def on_epoch_end(self, epoch, logs=None):
         if not logs:
@@ -355,12 +372,17 @@ class VisdomKerasLogger(Callback):
     def on_train_batch_end(self, batch, logs=None):
         if self.log_every is None:
             return
-        # Keras reports the last batch index in each execution group.
-        # The final group can extend past the known number of batches.
+        # The callback reports the planned group end. The optimizer can tell
+        # us how many batches actually ran, even when the input length is unknown.
         steps = (self.params or {}).get("steps")
-        if steps is not None:
-            batch = min(batch, steps - 1)
-        self._step = self._epoch_start_step + batch
+        reported_batch = batch if steps is None else min(batch, steps - 1)
+        if self._epoch_start_iteration is not None:
+            iterations = self._optimizer_iterations()
+            if iterations is not None:
+                trained_batch = iterations - self._epoch_start_iteration - 1
+                if self._step - self._epoch_start_step <= trained_batch <= batch:
+                    reported_batch = trained_batch
+        self._step = self._epoch_start_step + reported_batch
         first_point = self._last_log_step is None
         if logs and (first_point or self._step - self._last_log_step >= self.log_every):
             self._last_log_step = self._step

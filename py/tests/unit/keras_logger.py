@@ -412,12 +412,36 @@ class TestOnTrainBatchEnd(unittest.TestCase):
     def test_partial_group_ends_at_last_batch_across_epochs(self):
         logger = _logger(log_every=1)
         logger.set_params({"steps": 6})
+        optimizer = SimpleNamespace(iterations=0, gradient_accumulation_steps=2)
+        logger.set_model(SimpleNamespace(steps_per_execution=4, optimizer=optimizer))
         for epoch in range(2):
             logger.on_epoch_begin(epoch)
             for batch in (3, 7):  # The second execution has only two batches.
+                optimizer.iterations += 2 if batch == 3 else 1
                 logger.on_train_batch_end(batch, logs={"loss": 0.5})
         steps = [c.kwargs["X"][0] for c in logger.viz.line.call_args_list]
         self.assertEqual(steps, [3, 5, 9, 11])
+
+    def test_grouped_steps_follow_completed_batches_over_two_epochs(self):
+        for steps_per_epoch, batches_trained, expected in (
+            (6, (4, 4), [3, 7, 11, 15]),  # Repeating input completes both groups.
+            (None, (4, 2), [3, 5, 9, 11]),  # Unknown-length input runs out.
+        ):
+            with self.subTest(steps_per_epoch=steps_per_epoch):
+                logger = _logger(log_every=1)
+                optimizer = SimpleNamespace(iterations=20)
+                logger.set_model(
+                    SimpleNamespace(steps_per_execution=4, optimizer=optimizer)
+                )
+                logger.set_params({"steps": steps_per_epoch})
+                for epoch in range(2):
+                    logger.on_epoch_begin(epoch)
+                    for batch, count in zip((3, 7), batches_trained):
+                        optimizer.iterations += count
+                        logger.on_train_batch_end(batch, logs={"loss": 0.5})
+                self.assertEqual(
+                    [c.kwargs["X"][0] for c in logger.viz.line.call_args_list], expected
+                )
 
     def test_grouped_batches_respect_minimum_spacing(self):
         logger = _logger(log_every=5)
