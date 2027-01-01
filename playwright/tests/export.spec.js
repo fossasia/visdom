@@ -177,6 +177,65 @@ test.describe('Test Export Env as HTML', () => {
     expect(result.pwned).toBe(false);
   });
 
+  test('exported page keeps media and SVG detail, and order between styles',
+    async ({ page, context }) => {
+      const { html, exported } = await openExport(page, context, 'text_basic');
+      const payload =
+        '<style>.lead-order{color:rgb(255, 0, 0)}</style>' +
+        '<style>.lead-order{color:rgb(0, 0, 255)}</style>' +
+        '<p class="lead-order">order</p>' +
+        '<audio controls src="data:audio/wav;base64,UklGRg=="></audio>' +
+        '<video controls width="120">' +
+        '<source src="https://example.com/a.mp4" type="video/mp4"></video>' +
+        '<svg viewBox="0 0 10 10" height="40" width="40">' +
+        '<text x="1" y="5" font-style="italic" letter-spacing="2"' +
+        ' text-rendering="optimizeLegibility" clip-rule="evenodd">t</text>' +
+        '<image width="4" height="4"' +
+        ' href="data:image/png;base64,iVBORw0KGgo="></image></svg>' +
+        '<style>@\\69 mport url("https://evil.example/x.css");</style>';
+
+      await exported.setContent(withPaneContent(html, payload), {
+        waitUntil: 'domcontentloaded',
+      });
+      await exported.waitForSelector('.pc');
+
+      const result = await exported.evaluate(() => {
+        const pane = document.querySelector('.pc');
+        const text = pane.querySelector('svg text');
+        const image = pane.querySelector('svg image');
+        const ordered = pane.querySelector('.lead-order');
+        return {
+          audioSrc: pane.querySelector('audio')
+            ? pane.querySelector('audio').getAttribute('src')
+            : null,
+          videoSource: pane.querySelector('video source')
+            ? pane.querySelector('video source').getAttribute('src')
+            : null,
+          fontStyle: text && text.getAttribute('font-style'),
+          letterSpacing: text && text.getAttribute('letter-spacing'),
+          textRendering: text && text.getAttribute('text-rendering'),
+          clipRule: text && text.getAttribute('clip-rule'),
+          imageHref:
+            image &&
+            (image.getAttribute('href') || image.getAttribute('xlink:href')),
+          color: ordered ? getComputedStyle(ordered).color : null,
+          html: pane.innerHTML,
+        };
+      });
+
+      expect(result.audioSrc).toBe('data:audio/wav;base64,UklGRg==');
+      expect(result.videoSource).toBe('https://example.com/a.mp4');
+      expect(result.fontStyle).toBe('italic');
+      expect(result.letterSpacing).toBe('2');
+      expect(result.textRendering).toBe('optimizeLegibility');
+      expect(result.clipRule).toBe('evenodd');
+      expect(result.imageHref).toContain('data:image/png;base64,');
+      // The second rule must still win: head styles keep their order.
+      expect(result.color).toBe('rgb(0, 0, 255)');
+      // The escaped @import is @import to the browser, so the block is gone.
+      expect(result.html).not.toContain('evil.example');
+    });
+
   test('shows toast notification when all panes are closed before export', async ({
     page,
   }) => {

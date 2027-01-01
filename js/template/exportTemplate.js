@@ -22,30 +22,66 @@ function sanitizeHtml(html) {
     'mark', 'ol', 'p', 'pre', 'q', 's', 'samp', 'small', 'span', 'strong',
     'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead',
     'time', 'tr', 'u', 'ul', 'var', 'style',
+    // Media panes and media embedded in a text pane keep playing.
+    'audio', 'video', 'source', 'track', 'picture',
     'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline',
     'polygon', 'text', 'tspan', 'defs', 'lineargradient', 'radialgradient',
     'stop', 'clippath', 'mask', 'symbol', 'marker', 'pattern', 'image', 'title',
-    'desc', 'use'
+    'desc', 'use', 'filter', 'fegaussianblur', 'feoffset', 'femerge',
+    'femergenode', 'fecolormatrix', 'feblend', 'foreignobject'
   ];
+  // foreignObject is parsed but dropped again below: it carries HTML inside
+  // SVG and is a known sanitizer bypass, so it is only listed to keep the
+  // walk from treating it as an unknown element.
+  const dropped = { foreignobject: true };
   const attrs = [
     'class', 'style', 'title', 'id', 'width', 'height', 'alt', 'src', 'href',
     'xlink:href', 'colspan', 'rowspan', 'align', 'dir', 'lang', 'target',
-    'rel', 'viewbox', 'xmlns', 'd', 'fill', 'stroke', 'stroke-width',
-    'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'transform',
-    'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y', 'x1', 'x2', 'y1', 'y2', 'points',
-    'opacity', 'fill-opacity', 'stroke-opacity', 'fill-rule', 'text-anchor',
-    'font-size', 'font-family', 'font-weight', 'dominant-baseline',
+    'rel', 'viewbox', 'xmlns', 'xmlns:xlink', 'version', 'role',
+    // Media elements.
+    'controls', 'autoplay', 'loop', 'muted', 'preload', 'poster',
+    'playsinline', 'type', 'kind', 'srclang', 'label', 'default', 'media',
+    // SVG geometry and structure.
+    'd', 'fill', 'stroke', 'stroke-width', 'stroke-linecap',
+    'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
+    'stroke-miterlimit', 'stroke-opacity', 'transform', 'transform-origin',
+    'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y', 'x1', 'x2', 'y1', 'y2', 'dx', 'dy',
+    'points', 'pathlength', 'opacity', 'fill-opacity', 'fill-rule',
+    'clip-rule', 'clip-path', 'text-anchor', 'textlength', 'lengthadjust',
+    'rotate', 'startoffset', 'method', 'spacing', 'side',
+    // SVG text and paint.
+    'font-size', 'font-family', 'font-weight', 'font-style', 'font-variant',
+    'font-stretch', 'letter-spacing', 'word-spacing', 'text-decoration',
+    'dominant-baseline', 'alignment-baseline', 'baseline-shift',
+    'writing-mode', 'direction', 'unicode-bidi', 'paint-order',
+    'vector-effect', 'shape-rendering', 'text-rendering', 'image-rendering',
+    'color-interpolation', 'color-interpolation-filters', 'visibility',
+    'display', 'overflow', 'pointer-events', 'cursor',
+    // Gradients, patterns, clip paths, masks and markers.
     'preserveaspectratio', 'offset', 'stop-color', 'stop-opacity',
-    'gradientunits', 'gradienttransform', 'clip-path', 'marker-end',
-    'marker-start'
+    'gradientunits', 'gradienttransform', 'spreadmethod', 'fx', 'fy', 'fr',
+    'patternunits', 'patterncontentunits', 'patterntransform',
+    'clippathunits', 'maskunits', 'maskcontentunits',
+    'marker-end', 'marker-start', 'marker-mid', 'markerwidth', 'markerheight',
+    'markerunits', 'orient', 'refx', 'refy',
+    // Filters.
+    'filter', 'filterunits', 'primitiveunits', 'in', 'in2', 'result',
+    'stddeviation',
+    'flood-color', 'flood-opacity', 'lighting-color'
   ];
   const allowedTags = {};
   tags.forEach(function (tag) { allowedTags[tag] = true; });
   const allowedAttrs = {};
   attrs.forEach(function (name) { allowedAttrs[name] = true; });
 
-  // Relative URLs stay allowed; a URL that names a scheme must name a safe one.
-  const safeUrl = function (value) {
+  // Inline media is the one place a data: URL is allowed, and only on the
+  // tags that play or show it. Elsewhere a URL that names a scheme must name
+  // a safe one; relative URLs stay allowed.
+  const mediaTags = {
+    img: true, image: true, audio: true, video: true, source: true,
+    track: true
+  };
+  const safeUrl = function (value, tag) {
     const raw = String(value);
     let url = '';
     for (let i = 0; i < raw.length; i++) {
@@ -55,15 +91,30 @@ function sanitizeHtml(html) {
     if (!scheme) return true;
     const name = scheme[1].toLowerCase();
     if (name === 'http' || name === 'https' || name === 'mailto') return true;
-    return name === 'data' &&
-      /^data:image\/(png|jpeg|gif|webp);base64,/i.test(url);
+    if (name === 'blob' && mediaTags[tag]) return true;
+    return name === 'data' && mediaTags[tag] === true;
+  };
+  // CSS escapes hide the words checked below: `@\69 mport` is `@import` to
+  // the browser. Decode them first, then test the decoded text.
+  const decodeCss = function (css) {
+    return css.replace(/\\([0-9a-fA-F]{1,6}\s?|[\s\S])/g, function (m, body) {
+      if (!/^[0-9a-fA-F]/.test(body)) return body;
+      const code = parseInt(body.replace(/\s+$/, ''), 16);
+      if (!code || code > 0x10ffff) return '\ufffd';
+      try {
+        return String.fromCodePoint(code);
+      } catch (e) {
+        return '';
+      }
+    });
   };
   // CSS may not fetch anything except an inline image or a local fragment.
   const safeCss = function (value) {
-    const css = String(value);
+    const css = decodeCss(String(value));
     if (/@import/i.test(css) || /expression\s*\(/i.test(css)) return false;
+    if (/behavior\s*:|-moz-binding/i.test(css)) return false;
     const urls = css.match(/url\s*\(\s*['"]?[^'")]*/gi) || [];
-    const inline = /url\s*\(\s*['"]?(data:image\/|#)/i;
+    const inline = /url\s*\(\s*['"]?(data:|#)/i;
     return urls.every(function (entry) {
       return inline.test(entry);
     });
@@ -83,10 +134,15 @@ function sanitizeHtml(html) {
   } catch (e) {
     return asText(source);
   }
-  // A leading <style> is parsed into the head; keep it with the pane content.
-  Array.prototype.slice.call(doc.head.childNodes).forEach(function (node) {
-    doc.body.insertBefore(node, doc.body.firstChild);
-  });
+  // A leading <style> is parsed into the head; keep it with the pane content,
+  // in the order it appeared, so later rules still override earlier ones.
+  const headNodes = Array.prototype.slice.call(doc.head.childNodes);
+  if (headNodes.length > 0) {
+    const first = doc.body.firstChild;
+    headNodes.forEach(function (node) {
+      doc.body.insertBefore(node, first);
+    });
+  }
   const stack = [doc.body];
   while (stack.length > 0) {
     const node = stack.pop();
@@ -100,6 +156,7 @@ function sanitizeHtml(html) {
       const isStyle = tag === 'style';
       if (
         !allowedTags[tag] ||
+        dropped[tag] ||
         (isStyle && !safeCss(child.textContent || ''))
       ) {
         node.removeChild(child);
@@ -111,9 +168,15 @@ function sanitizeHtml(html) {
         const urlAttr =
           name === 'href' || name === 'src' || name === 'xlink:href';
         if (
-          !allowedAttrs[name] ||
+          !allowedAttrs[name] &&
+          name.indexOf('aria-') !== 0
+        ) {
+          child.removeAttribute(attr.name);
+          return;
+        }
+        if (
           name.indexOf('on') === 0 ||
-          (urlAttr && !safeUrl(value)) ||
+          (urlAttr && !safeUrl(value, tag)) ||
           (name === 'style' && !safeCss(value))
         ) {
           child.removeAttribute(attr.name);
