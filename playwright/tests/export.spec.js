@@ -82,6 +82,101 @@ test.describe('Test Export Env as HTML', () => {
     expect(html).toContain(env);
   });
 
+  // Replace the content of the first exported pane, so the exported renderer
+  // itself has to deal with it.
+  function withPaneContent(html, content) {
+    const match = html.match(/const DATA = ([\s\S]*?);\nconst IDS/);
+    const data = JSON.parse(match[1]);
+    const id = Object.keys(data)[0];
+    data[id].content = content;
+    // Same escaping buildExportHtml applies, so the payload cannot end the
+    // inline script block.
+    const json = JSON.stringify(data).replace(/<\/script/gi, '<\\/script');
+    return html.replace(match[1], json);
+  }
+
+  async function openExport(page, context, demo) {
+    const env = `export_sanitize_${Math.floor(Math.random() * 1e6)}`;
+    await runDemo(page, demo, { env });
+    await expect(page.locator('.layout .window')).toHaveCount(1);
+
+    await stubBlobCapture(page);
+    await page.locator(EXPORT_BUTTON).click();
+    const html = await readCapturedHtml(page);
+
+    const exported = await context.newPage();
+    return { html, exported };
+  }
+
+  test('exported page strips scripts and event handlers from pane content', async ({
+    page,
+    context,
+  }) => {
+    const { html, exported } = await openExport(page, context, 'text_basic');
+    const payload =
+      '<b>kept</b><img src="x" onerror="window.__pwned = 1">' +
+      '<a href="javascript:window.__pwned = 1">link</a>' +
+      '<' +
+      'script>window.__pwned = 1<' +
+      '/script>';
+
+    await exported.setContent(withPaneContent(html, payload), {
+      waitUntil: 'domcontentloaded',
+    });
+    await exported.waitForSelector('.pc');
+
+    const result = await exported.evaluate(() => {
+      const pane = document.querySelector('.pc');
+      return {
+        html: pane.innerHTML,
+        text: pane.textContent,
+        pwned: window.__pwned === 1,
+      };
+    });
+
+    expect(result.html).toContain('<b>kept</b>');
+    expect(result.html).not.toContain('<script');
+    expect(result.html).not.toContain('onerror');
+    expect(result.html).not.toContain('javascript:');
+    expect(result.pwned).toBe(false);
+    expect(result.text).toContain('kept');
+  });
+
+  test('exported page keeps inline SVG and drops scripts inside it', async ({
+    page,
+    context,
+  }) => {
+    const { html, exported } = await openExport(page, context, 'image_svg');
+    const payload =
+      '<svg height="120" width="120" onload="window.__pwned = 1">' +
+      '<ellipse cx="60" cy="60" rx="40" ry="20" style="fill:red" />' +
+      '<foreignObject><body xmlns="http://www.w3.org/1999/xhtml">x</body>' +
+      '</foreignObject>' +
+      '<' +
+      'script>window.__pwned = 1<' +
+      '/script></svg>';
+
+    await exported.setContent(withPaneContent(html, payload), {
+      waitUntil: 'domcontentloaded',
+    });
+    await exported.waitForSelector('.pc');
+
+    const result = await exported.evaluate(() => {
+      const pane = document.querySelector('.pc');
+      return {
+        html: pane.innerHTML,
+        pwned: window.__pwned === 1,
+      };
+    });
+
+    expect(result.html).toContain('<ellipse');
+    expect(result.html).toContain('fill:red');
+    expect(result.html).not.toContain('<script');
+    expect(result.html).not.toContain('onload');
+    expect(result.html).not.toContain('foreignObject');
+    expect(result.pwned).toBe(false);
+  });
+
   test('shows toast notification when all panes are closed before export', async ({
     page,
   }) => {

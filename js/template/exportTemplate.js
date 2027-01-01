@@ -7,6 +7,130 @@
  *
  */
 
+// Exported standalone files are opened outside Visdom's origin, so pane HTML
+// cannot be trusted. Keep formatting and inline SVG, drop anything that can
+// run script. Inlined into the exported page with toString() so the file stays
+// self-contained; keep the function free of outer references.
+function sanitizeHtml(html) {
+  const source = html === null || html === undefined ? '' : String(html);
+  if (!source) return '';
+
+  const tags = [
+    'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'code', 'col', 'colgroup',
+    'dd', 'del', 'details', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'ins', 'kbd', 'li',
+    'mark', 'ol', 'p', 'pre', 'q', 's', 'samp', 'small', 'span', 'strong',
+    'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead',
+    'time', 'tr', 'u', 'ul', 'var', 'style',
+    'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline',
+    'polygon', 'text', 'tspan', 'defs', 'lineargradient', 'radialgradient',
+    'stop', 'clippath', 'mask', 'symbol', 'marker', 'pattern', 'image', 'title',
+    'desc', 'use'
+  ];
+  const attrs = [
+    'class', 'style', 'title', 'id', 'width', 'height', 'alt', 'src', 'href',
+    'xlink:href', 'colspan', 'rowspan', 'align', 'dir', 'lang', 'target',
+    'rel', 'viewbox', 'xmlns', 'd', 'fill', 'stroke', 'stroke-width',
+    'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'transform',
+    'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y', 'x1', 'x2', 'y1', 'y2', 'points',
+    'opacity', 'fill-opacity', 'stroke-opacity', 'fill-rule', 'text-anchor',
+    'font-size', 'font-family', 'font-weight', 'dominant-baseline',
+    'preserveaspectratio', 'offset', 'stop-color', 'stop-opacity',
+    'gradientunits', 'gradienttransform', 'clip-path', 'marker-end',
+    'marker-start'
+  ];
+  const allowedTags = {};
+  tags.forEach(function (tag) { allowedTags[tag] = true; });
+  const allowedAttrs = {};
+  attrs.forEach(function (name) { allowedAttrs[name] = true; });
+
+  // Relative URLs stay allowed; a URL that names a scheme must name a safe one.
+  const safeUrl = function (value) {
+    const raw = String(value);
+    let url = '';
+    for (let i = 0; i < raw.length; i++) {
+      if (raw.charCodeAt(i) > 32) url += raw.charAt(i);
+    }
+    const scheme = url.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (!scheme) return true;
+    const name = scheme[1].toLowerCase();
+    if (name === 'http' || name === 'https' || name === 'mailto') return true;
+    return name === 'data' &&
+      /^data:image\/(png|jpeg|gif|webp);base64,/i.test(url);
+  };
+  // CSS may not fetch anything except an inline image or a local fragment.
+  const safeCss = function (value) {
+    const css = String(value);
+    if (/@import/i.test(css) || /expression\s*\(/i.test(css)) return false;
+    const urls = css.match(/url\s*\(\s*['"]?[^'")]*/gi) || [];
+    const inline = /url\s*\(\s*['"]?(data:image\/|#)/i;
+    return urls.every(function (entry) {
+      return inline.test(entry);
+    });
+  };
+
+  // Markup the browser cannot parse or serialize (for example absurd nesting)
+  // is shown as text rather than dropped.
+  const asText = function (value) {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  };
+  let doc;
+  try {
+    doc = new DOMParser().parseFromString(source, 'text/html');
+  } catch (e) {
+    return asText(source);
+  }
+  // A leading <style> is parsed into the head; keep it with the pane content.
+  Array.prototype.slice.call(doc.head.childNodes).forEach(function (node) {
+    doc.body.insertBefore(node, doc.body.firstChild);
+  });
+  const stack = [doc.body];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    Array.prototype.slice.call(node.childNodes).forEach(function (child) {
+      if (child.nodeType === 8) {
+        node.removeChild(child);
+        return;
+      }
+      if (child.nodeType !== 1) return;
+      const tag = child.tagName.toLowerCase();
+      const isStyle = tag === 'style';
+      if (
+        !allowedTags[tag] ||
+        (isStyle && !safeCss(child.textContent || ''))
+      ) {
+        node.removeChild(child);
+        return;
+      }
+      Array.prototype.slice.call(child.attributes).forEach(function (attr) {
+        const name = attr.name.toLowerCase();
+        const value = attr.value;
+        const urlAttr =
+          name === 'href' || name === 'src' || name === 'xlink:href';
+        if (
+          !allowedAttrs[name] ||
+          name.indexOf('on') === 0 ||
+          (urlAttr && !safeUrl(value)) ||
+          (name === 'style' && !safeCss(value))
+        ) {
+          child.removeAttribute(attr.name);
+        }
+      });
+      stack.push(child);
+    });
+  }
+  try {
+    return doc.body.innerHTML;
+  } catch (e) {
+    return asText(source);
+  }
+}
+
+export { sanitizeHtml };
+
 function buildExportHtml(title, paneData, validIds) {
   const safeData = JSON.stringify(paneData).replace(
     /<\/script/gi,
@@ -49,6 +173,8 @@ const DATA = ${safeData};
 const IDS  = ${safeIds};
 
 const plotEls = {};
+
+const sanitizeHtml = ${sanitizeHtml.toString()};
 
 function mkEl(tag, cls) {
   const e = document.createElement(tag);
@@ -125,7 +251,7 @@ function renderContent(id, pane, pc) {
   if (t === 'text') {
     const d = mkEl('div', 'pad');
     d.style.fontSize = '13px';
-    d.innerHTML = c ? String(c) : '';
+    d.innerHTML = sanitizeHtml(c ? String(c) : '');
     pc.appendChild(d);
     return;
   }
@@ -135,7 +261,7 @@ function renderContent(id, pane, pc) {
     const raw = c ? (c.content || (typeof c === 'string' ? c : '')) : '';
     const d = mkEl('div', 'pad');
     d.style.textAlign = 'center';
-    d.innerHTML = raw;
+    d.innerHTML = sanitizeHtml(raw);
     const s = d.querySelector('svg');
     if (s) { s.style.maxWidth = '100%'; s.style.height = 'auto'; }
     pc.appendChild(d);
