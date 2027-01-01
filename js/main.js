@@ -486,16 +486,25 @@ const App = () => {
   const dropPanesClosedOffline = () => {
     const received = _panesSinceConnect.current;
     _panesSinceConnect.current = null;
-    const known = Object.keys(latestRef.current.storeData.panes);
-    if (!received || known.every((id) => received.has(id))) return;
+    if (!received) return;
 
-    setStoreData((prev) => ({
-      ...prev,
+    // updates can still be queued from before the connection was lost
+    Object.keys(_pendingPanesVersions.current).forEach((id) => {
+      if (!received.has(id)) dropPendingPanes(id);
+    });
+    const known = Object.keys(latestRef.current.storeData.panes);
+    if (known.every((id) => received.has(id))) return;
+
+    const keepReceived = (data) => ({
+      ...data,
       panes: Object.fromEntries(
-        Object.entries(prev.panes).filter(([id]) => received.has(id))
+        Object.entries(data.panes).filter(([id]) => received.has(id))
       ),
-      layout: prev.layout.filter((item) => received.has(item.i)),
-    }));
+      layout: data.layout.filter((item) => received.has(item.i)),
+    });
+    // the next batch may be processed before the state below is rendered
+    latestRef.current.storeData = keepReceived(latestRef.current.storeData);
+    setStoreData(keepReceived);
     setFocusedPaneID((id) => (received.has(id) ? id : null));
   };
 
