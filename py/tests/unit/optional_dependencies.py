@@ -10,6 +10,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import numpy as np
@@ -36,21 +37,44 @@ def terminal(monkeypatch):
     return answer, run
 
 
-def test_yes_installs_in_current_interpreter_and_continues(
-    terminal, monkeypatch, capture_send
+def _client(**kwargs):
+    return visdom.Visdom(offline=True, log_to_filename=os.devnull, **kwargs)
+
+
+def test_no_startup_prompt_when_all_plot_packages_are_loaded(terminal, monkeypatch):
+    answer, run = terminal
+    for name in ("networkx", "scipy", "openTSNE"):
+        monkeypatch.setitem(sys.modules, name, object())
+    _client(prompt_install=True)
+    answer.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("replies", [(" YES ",), ("no", "y")])
+def test_install_consent_is_per_client_and_only_used_when_needed(
+    terminal, monkeypatch, replies
 ):
     import networkx
 
     answer, run = terminal
     monkeypatch.setitem(sys.modules, "networkx", None)
-    answer.return_value = " YES "
+    answer.side_effect = replies
+    client = _client(prompt_install=True)
+    answer.assert_called_once()
+    run.assert_not_called()
+    with pytest.raises(RuntimeError, match=r"visdom\[graph\]"):
+        _client().graph([(0, 1)])
+    answer.assert_called_once()
+    run.assert_not_called()
     run.side_effect = lambda *a, **kw: monkeypatch.setitem(
         sys.modules, "networkx", networkx
     )
+    client._send = Mock()
     for _ in range(2):
-        sent = capture_send(lambda v: v.graph([(0, 1)]))
-        assert sent["payload"]["data"][0]["type"] == "network"
-    answer.assert_called_once()
+        client.graph([(0, 1)])
+    assert client._send.call_count == 2
+    assert client._send.call_args.args[0]["data"][0]["type"] == "network"
+    assert answer.call_count == len(replies)
     assert "networkx" in answer.call_args.args[0]
     run.assert_called_once_with(
         [sys.executable, "-P", "-m", "pip", "install", "--no-input", "networkx"],
@@ -60,13 +84,29 @@ def test_yes_installs_in_current_interpreter_and_continues(
     )
 
 
-@pytest.mark.parametrize("reply", ["", "n", "no", "maybe", EOFError()])
-def test_only_an_explicit_yes_installs(terminal, monkeypatch, offline_client, reply):
+@pytest.mark.parametrize(
+    "replies",
+    [("",), ("maybe",), (EOFError(),), ("n", ""), ("no", "n"), ("n", "maybe")],
+)
+def test_only_an_explicit_yes_installs(terminal, monkeypatch, replies):
     answer, run = terminal
-    answer.side_effect = [reply]
+    answer.side_effect = replies
     monkeypatch.setitem(sys.modules, "networkx", None)
+    client = _client(prompt_install=True)
     with pytest.raises(RuntimeError, match=r"visdom\[graph\]"):
-        offline_client.graph([(0, 1)])
+        client.graph([(0, 1)])
+    assert answer.call_count == len(replies)
+    run.assert_not_called()
+
+
+def test_startup_permission_does_not_extend_to_worker_threads(terminal, monkeypatch):
+    answer, run = terminal
+    answer.return_value = "yes"
+    monkeypatch.setitem(sys.modules, "networkx", None)
+    client = _client(prompt_install=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match=r"visdom\[graph\]"):
+            pool.submit(client.graph, [(0, 1)]).result()
     answer.assert_called_once()
     run.assert_not_called()
 
@@ -74,9 +114,7 @@ def test_only_an_explicit_yes_installs(terminal, monkeypatch, offline_client, re
 @pytest.mark.parametrize(
     "noninteractive", ["CI", "stdin", "stdout", "closed", "background"]
 )
-def test_unattended_audio_never_prompts(
-    terminal, monkeypatch, offline_client, noninteractive
-):
+def test_unattended_audio_never_prompts(terminal, monkeypatch, noninteractive):
     answer, run = terminal
     if noninteractive == "CI":
         monkeypatch.setenv("CI", "true")
@@ -92,7 +130,7 @@ def test_unattended_audio_never_prompts(
         monkeypatch.setattr(getattr(sys, noninteractive), "isatty", lambda: False)
     monkeypatch.setitem(sys.modules, "scipy", None)
     with pytest.raises(RuntimeError, match=r"scipy.*visdom\[audio\]"):
-        offline_client.audio(tensor=np.zeros(5))
+        _client(prompt_install=True).audio(tensor=np.zeros(5))
     answer.assert_not_called()
     run.assert_not_called()
 
@@ -113,9 +151,7 @@ def test_broken_dependency_does_not_trigger_install(
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
-def test_failed_install_shows_recovery_command(
-    terminal, monkeypatch, offline_client, platform
-):
+def test_failed_install_shows_recovery_command(terminal, monkeypatch, platform):
     answer, run = terminal
     executable = (
         r"C:\My&Env\O'Brien\python.exe" if platform == "win32" else "/my env/bin/python"
@@ -126,7 +162,7 @@ def test_failed_install_shows_recovery_command(
     run.side_effect = subprocess.CalledProcessError(1, ["pip"])
     monkeypatch.setitem(sys.modules, "networkx", None)
     with pytest.raises(RuntimeError, match=r"pip install .*visdom\[graph\]") as error:
-        offline_client.graph([(0, 1)])
+        _client(prompt_install=True).graph([(0, 1)])
     assert error.value.__cause__ is run.side_effect
     command = str(error.value).split("Run ", 1)[1]
     if platform == "win32":
@@ -145,20 +181,18 @@ def test_failed_install_shows_recovery_command(
     run.assert_called_once()
 
 
-def test_declining_embeddings_leaves_no_loading_window(
-    terminal, monkeypatch, offline_client
-):
+def test_declining_embeddings_leaves_no_loading_window(terminal, monkeypatch):
     answer, run = terminal
     monkeypatch.setattr(visdom, "_tsne_backend", None)
     monkeypatch.setitem(sys.modules, "openTSNE", None)
     monkeypatch.setitem(sys.modules, "visdom.extra_deps.bhtsne.bhtsne", None)
-    send = Mock()
-    monkeypatch.setattr(offline_client, "_send", send)
+    client = _client(prompt_install=True)
+    client._send = Mock()
     with pytest.raises(RuntimeError, match=r"visdom\[embeddings\]"):
-        offline_client.embeddings(np.zeros((3, 2)), [1, 2, 3])
-    answer.assert_called_once()
+        client.embeddings(np.zeros((3, 2)), [1, 2, 3])
+    assert answer.call_count == 2
     run.assert_not_called()
-    send.assert_not_called()
+    client._send.assert_not_called()
 
 
 def test_demo_skips_missing_plot_extras(monkeypatch, capsys):

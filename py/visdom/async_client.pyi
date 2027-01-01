@@ -214,6 +214,7 @@ class AsyncVisdom:
         session_idle_check_interval: Union[int, float] = ...,
         ssl_verify: Optional[Union[bool, Text]] = ...,
         use_preflight_checks: bool = ...,
+        prompt_install: bool = ...,
     ) -> _A: ...
     def __dir__(self) -> List[Text]: ...
 

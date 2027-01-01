@@ -60,13 +60,26 @@ pip install visdom
 | All three plotting extras | `python -m pip install "visdom[full]"` |
 | IPython for notebooks | `python -m pip install "visdom[notebook]"` |
 
-When a plotting dependency is missing in an interactive terminal, Visdom asks
-whether to install it. Enter `y` or `yes` to run pip in the current Python
-environment and continue the call. Pressing Enter or giving any other answer
-cancels the install and raises an error with the install command.
+By default, calling a feature with a missing dependency raises an error with
+the install command. Install the extras before starting an unattended run.
 
-In CI, worker threads and noninteractive sessions, Visdom gives the same error
-without prompting. Install the extras you need before starting an unattended run.
+To enable installation for one Python client, start it in a foreground terminal.
+
+```python
+from visdom import Visdom
+
+vis = Visdom(prompt_install=True)
+```
+
+If any of the three plotting packages are missing, Visdom asks once at startup.
+
+- **Yes** (`y` or `yes`) allows pip to install a missing package when you first use its feature.
+- **No** (`n` or `no`) asks before each install. Only `y` or `yes` approves that package.
+- **Enter** or any other response leaves installation disabled.
+
+The choice lasts for this client. Installed packages stay in the current Python
+environment and pip may change dependency versions. CI, background jobs, worker
+threads (including `AsyncVisdom`) and noninteractive sessions never prompt or run pip.
 
 **Upgrading?** Run `python -m pip install --upgrade "visdom[full]"` to keep
 the previous default dependencies. Use `visdom[full]` in requirements files

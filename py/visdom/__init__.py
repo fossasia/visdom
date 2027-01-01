@@ -17,8 +17,7 @@ from visdom.utils.shared_utils import (
     _resolve_torch_types,
     log_axis_range,
 )
-from visdom import server
-from visdom._optional import require as _require_optional
+from visdom import _optional, server
 import os
 import os.path
 import requests
@@ -105,7 +104,7 @@ def _get_perplexity(num_entities):
 _tsne_backend = None
 
 
-def _resolve_tsne_backend():
+def _resolve_tsne_backend(install_mode):
     """Prefer openTSNE and use an existing bhtsne before offering an install."""
     try:
         from openTSNE import TSNE as TSNE_OPEN
@@ -113,7 +112,7 @@ def _resolve_tsne_backend():
         try:
             import visdom.extra_deps.bhtsne.bhtsne as bhtsne
         except ImportError:
-            TSNE_OPEN = _require_optional("embeddings").TSNE
+            TSNE_OPEN = _optional.require("embeddings", install_mode).TSNE
         else:
 
             def with_bhtsne(X):
@@ -134,10 +133,10 @@ def _resolve_tsne_backend():
     return with_opentsne
 
 
-def _get_tsne_backend():
+def _get_tsne_backend(install_mode="never"):
     global _tsne_backend
     if _tsne_backend is None:
-        _tsne_backend = _resolve_tsne_backend()
+        _tsne_backend = _resolve_tsne_backend(install_mode)
     return _tsne_backend
 
 
@@ -1878,6 +1877,7 @@ class Visdom(object):
         session_idle_check_interval=SESSION_IDLE_CHECK_INTERVAL,
         ssl_verify=None,
         use_preflight_checks=True,
+        prompt_install=False,
     ):
         parsed_url = urlparse(server)
         if not parsed_url.scheme:
@@ -1991,6 +1991,7 @@ class Visdom(object):
                 )
 
         self.win_data = {}
+        self._install_mode = _optional.choose_install_mode(prompt_install)
         if self.offline:
             self.use_socket = False
             assert (
@@ -3661,7 +3662,7 @@ class Visdom(object):
 
         eid = _url_eid(self.env if env is None else env)
         # A declined install must not create or replace a pane.
-        _get_tsne_backend()
+        _get_tsne_backend(self._install_mode)
         loading_message = {
             "content": {"isLoading": True},
             "type": "embeddings",
@@ -4194,7 +4195,7 @@ class Visdom(object):
             )
 
         if tensor is not None:
-            _require_optional("audio")
+            _optional.require("audio", self._install_mode)
             from scipy.io import wavfile  # type: ignore
 
             # Non-finite samples (NaN, +/-inf) would make max_val, and the
@@ -7062,7 +7063,7 @@ class Visdom(object):
         """
         opts = {} if opts is None else opts
 
-        nx = _require_optional("graph")
+        nx = _optional.require("graph", self._install_mode)
 
         input_edges = list(edges)
         directed = opts.get("directed", False)

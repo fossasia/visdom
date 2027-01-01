@@ -196,11 +196,20 @@ Install extras in the environment that runs your Python client.
 | [Embeddings](#visembeddings) with openTSNE | `python -m pip install "visdom[embeddings]"` |
 | All three plotting extras | `python -m pip install "visdom[full]"` |
 
-In an interactive terminal, Visdom asks before installing a missing plotting
-dependency. Enter `y` or `yes` to run pip in the current Python environment
-and continue the call. Pressing Enter or giving any other answer cancels the install.
-If you decline, or if the call runs in CI, a worker thread or a noninteractive
-session, Visdom raises an error with the install command.
+By default, a missing plotting dependency raises an error with the install
+command. Visdom never prompts or runs pip unless you opt in on the Python client.
+
+```python
+from visdom import Visdom
+
+vis = Visdom(prompt_install=True)
+```
+
+If a plotting package is missing, the client asks once at startup in a foreground
+terminal. Choose `y` to allow this client to install packages as needed, `n` to
+ask before each install, or press Enter to keep installation disabled.
+Nothing is installed at startup. Pip can change other package versions in the
+current Python environment. For unattended jobs, install the extras up front.
 
 **Upgrading?** Run `python -m pip install --upgrade "visdom[full]"` to keep
 the previous default dependencies. Use `visdom[full]` in requirements files
@@ -340,6 +349,7 @@ The python visdom client takes a few options:
 - `workspace`: workspace sent as the `X-Visdom-Workspace` header alongside `api_key`, required when `api_key` is given (default: `None`)
 - `proxies`: Dictionary mapping protocol to the URL of the proxy (e.g. {`http`: `foo.bar:3128`}) to be used on each Request. (default: `None`)
 - `offline`: Flag to run visdom in offline mode, where all requests are logged to file rather than to the server. Requires `log_to_filename` is set. In offline mode, all visdom commands that don't create or update plots will simply return `True`. (default: `False`)
+- `prompt_install` (default `False`) enables the [startup choice for optional plotting packages](#setup). CI, background jobs, worker threads and noninteractive sessions never prompt or run pip.
 - `use_preflight_checks`: Ask the server whether a window exists before an `update='append'` or a `store_history=True` frame, which costs a second round trip per call. Set it to `False` to send one request and let the server create the window if it isn't there -- roughly halving the requests of an append loop. Requires a server new enough to lay out a window it creates from an append; against an older one such a window comes out unstyled. (default: `True`)
 
 Other options are either currently unused (endpoint, ipv6) or used for internal functionality.
@@ -1229,7 +1239,7 @@ viz.save_plotly_figure(fig, "my_plot.png")
 
 This function visualizes features using t-SNE dimensionality reduction. Run
 `python -m pip install "visdom[embeddings]"` to install [openTSNE](https://github.com/pavlin-policar/openTSNE).
-If openTSNE is unavailable, Visdom checks for [bhtsne](https://github.com/lvdmaaten/bhtsne) before offering to install openTSNE.
+If openTSNE is unavailable, Visdom uses [bhtsne](https://github.com/lvdmaaten/bhtsne) when installed.
 
 The function accepts the following arguments:
 - `features`: a list of tensors

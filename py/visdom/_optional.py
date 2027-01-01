@@ -4,6 +4,7 @@
 """Load optional plotting dependencies on demand."""
 
 import importlib
+from importlib.util import find_spec
 import os
 import shlex
 import subprocess
@@ -18,7 +19,7 @@ _PACKAGES = {
 }
 
 
-def _confirm_install(feature, package):
+def _interactive():
     # Worker threads (including AsyncVisdom) must never read the caller's input.
     if (
         threading.current_thread() is not threading.main_thread()
@@ -35,14 +36,51 @@ def _confirm_install(feature, package):
             and os.tcgetpgrp(sys.stdin.fileno()) != os.getpgrp()
         ):
             return False
-        answer = input(
-            f"vis.{feature}() needs {package}. "
-            f"Install it and its dependencies with pip using {sys.executable}? [y/N] "
-        )
-    except (AttributeError, EOFError, OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         # A closed stream or an output wrapper may not support isatty().
         return False
-    return answer.strip().lower() in {"y", "yes"}
+    return True
+
+
+def _ask(question):
+    try:
+        return input(question).strip().lower()
+    except (EOFError, OSError, ValueError):
+        return ""
+
+
+def choose_install_mode(enabled):
+    """Ask once per opted-in client. Never install anything during setup."""
+    if enabled is not True or not _interactive():
+        return "never"
+    if all(
+        sys.modules.get(name) is not None or find_spec(name) is not None
+        for name in _PACKAGES.values()
+    ):
+        return "never"
+    answer = _ask(
+        "Allow this client to install missing plotting packages "
+        f"({', '.join(_PACKAGES.values())}) and their dependencies as needed? "
+        f"pip may change package versions in {sys.executable}. "
+        "[y = allow, n = ask each time, Enter = never] "
+    )
+    if answer in {"y", "yes"}:
+        return "auto"
+    if answer in {"n", "no"}:
+        return "ask"
+    return "never"
+
+
+def _confirm_install(feature, package, mode):
+    # An opted-in client may later be used by a worker or a background job.
+    if mode == "never" or not _interactive():
+        return False
+    if mode == "auto":
+        return True
+    return _ask(
+        f"vis.{feature}() needs {package}. "
+        f"Install it and its dependencies with pip using {sys.executable}? [y/N] "
+    ) in {"y", "yes"}
 
 
 def _install_command(feature):
@@ -55,8 +93,8 @@ def _install_command(feature):
     return shlex.join([executable, "-m", "pip", "install", extra])
 
 
-def require(feature):
-    """Import the feature's module, offering one installation on a terminal."""
+def require(feature, install_mode):
+    """Import the feature's module, respecting this client's install choice."""
     package = _PACKAGES[feature]
     try:
         return importlib.import_module(package)
@@ -66,7 +104,7 @@ def require(feature):
             raise
 
     command = _install_command(feature)
-    if not _confirm_install(feature, package):
+    if not _confirm_install(feature, package, install_mode):
         alternative = " (or use bhtsne)" if feature == "embeddings" else ""
         raise RuntimeError(
             f"{package} must be installed for {feature}{alternative}. Run {command}"

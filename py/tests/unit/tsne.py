@@ -8,7 +8,7 @@
 
 """Unit tests for the t-SNE helpers and backend selection.
 
-``do_tsne`` looks for openTSNE and then bhtsne before offering installation.
+``do_tsne`` looks for openTSNE and then bhtsne without prompting.
 It keeps a working backend in
 ``visdom._tsne_backend``. Importing visdom must not run that search, because
 openTSNE drags scikit-learn and SciPy in behind it; the guard for that is
