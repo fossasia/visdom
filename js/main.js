@@ -543,7 +543,8 @@ const App = () => {
     setState = true,
     tellServer = true
   ) => {
-    if (latestRef.current.sessionInfo.readonly) {
+    // a viewer can't close panes, but has to follow when the server does
+    if (tellServer && latestRef.current.sessionInfo.readonly) {
       return;
     }
     dropPendingPanes(paneID);
