@@ -13,6 +13,7 @@ const { resolve } = require('path');
 
 let buildLatexSnippet;
 let buildLatexTableSnippet;
+let copyTextToClipboard;
 
 test.beforeAll(async () => {
   // Load the dependency-free ES module from this CommonJS test suite.
@@ -25,6 +26,7 @@ test.beforeAll(async () => {
   );
   buildLatexSnippet = moduleExports.buildLatexSnippet;
   buildLatexTableSnippet = moduleExports.buildLatexTableSnippet;
+  copyTextToClipboard = moduleExports.copyTextToClipboard;
 });
 
 function expectEmptyCaptionBeforeLabel(latex, label) {
@@ -76,3 +78,93 @@ for (const style of ['ieee', 'springer', 'generic']) {
     expectEmptyCaptionBeforeLabel(latex, 'fig:sample');
   });
 }
+
+function installFakeDocument({ onFocus } = {}) {
+  const body = {
+    children: [],
+    appendChild(element) {
+      this.children.push(element);
+      element.parentNode = this;
+    },
+    removeChild(element) {
+      const index = this.children.indexOf(element);
+      if (index >= 0) {
+        this.children.splice(index, 1);
+        element.parentNode = null;
+      }
+    },
+  };
+  const installed = {
+    document: {
+      body,
+      createElement() {
+        return {
+          style: {},
+          value: '',
+          parentNode: null,
+          setAttribute() {},
+          focus() {
+            if (onFocus) {
+              onFocus();
+            }
+          },
+          select() {},
+          setSelectionRange() {},
+        };
+      },
+      execCommand() {
+        return true;
+      },
+    },
+    navigator: {},
+    window: {},
+  };
+  // Node exposes navigator as a getter on the global object, so the globals
+  // are swapped through their property descriptors rather than assigned.
+  const previous = {};
+  for (const key of Object.keys(installed)) {
+    previous[key] = Object.getOwnPropertyDescriptor(global, key);
+    Object.defineProperty(global, key, {
+      value: installed[key],
+      configurable: true,
+      writable: true,
+    });
+  }
+  return {
+    body,
+    restore() {
+      for (const key of Object.keys(installed)) {
+        if (previous[key]) {
+          Object.defineProperty(global, key, previous[key]);
+        } else {
+          delete global[key];
+        }
+      }
+    },
+  };
+}
+
+test('a copy that throws leaves no temporary textarea behind', async () => {
+  const env = installFakeDocument({
+    onFocus: () => {
+      throw new Error('focus blocked');
+    },
+  });
+  try {
+    await expect(copyTextToClipboard('text')).rejects.toThrow('focus blocked');
+    expect(env.body.children).toHaveLength(0);
+  } finally {
+    env.restore();
+  }
+});
+
+test('a refused copy leaves no temporary textarea behind', async () => {
+  const env = installFakeDocument();
+  global.document.execCommand = () => false;
+  try {
+    await expect(copyTextToClipboard('text')).rejects.toThrow('returned false');
+    expect(env.body.children).toHaveLength(0);
+  } finally {
+    env.restore();
+  }
+});
