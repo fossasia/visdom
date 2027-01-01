@@ -121,15 +121,28 @@ test('a pane recovers after a failed reload', async ({
   }
 });
 
-test('repeated failures show a single toast', async ({ page }) => {
-  let failures = 0;
-  await page.route('**/env/main', (route) => {
+test('a new failure replaces the previous toast', async ({ page }) => {
+  let failLater;
+  const firstToastSeen = new Promise((resolve) => {
+    failLater = resolve;
+  });
+  let queries = 0;
+  await page.route('**/env/main', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
-    failures += 1;
-    return route.abort('connectionrefused');
+    queries += 1;
+    if (queries === 1) return route.abort('connectionrefused');
+    await firstToastSeen;
+    return route.fulfill({ status: 500, body: 'error' });
   });
 
+  // The dashboard queries its environment twice while it starts.
   await page.goto('/');
-  await expect.poll(() => failures).toBeGreaterThan(1);
-  await expect(page.locator('.visdom-toast')).toHaveCount(1);
+  const toasts = page.locator('.visdom-toast');
+  await expect(toasts).toContainText('Unable to reach the server.');
+
+  failLater();
+  await expect(
+    toasts.filter({ hasText: 'Unable to load the environment.' })
+  ).toBeVisible();
+  await expect(toasts).toHaveCount(1, { timeout: 1000 });
 });
