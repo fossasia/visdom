@@ -280,25 +280,20 @@ def test_polling_close_routes_through_on_close(app):
     assert app.subs == {}
 
 
-def test_reopening_keeps_the_socket_under_its_first_sid(app):
-    """A second ``open`` mints a new sid but does not re-register.
-
-    ``open`` assigns ``self.sid`` before checking membership, so an already
-    registered socket keeps its registry entry under the *old* sid while
-    carrying the new one. ``on_close`` pops ``self.sid``, so the entry then
-    outlives the socket. Pinned down here as current behaviour; nothing in the
-    server reopens a live socket today.
-    """
+def test_reopening_keeps_a_consistent_sid_and_subscription(app):
     sub = open_sub(app)
     first_sid = sub.sid
+    sub.eid = ["experiment", "main"]
 
     sub.open()
 
-    assert sub.sid != first_sid
+    assert sub.sid == first_sid
     assert list(app.subs) == [first_sid]
+    assert app.server_state.subscribers_for_env("experiment") == (sub,)
 
     sub.on_close()
-    assert list(app.subs) == [first_sid]
+    assert app.subs == {}
+    assert app.server_state.subscribers_for_env("experiment") == ()
 
 
 # -- Shutdown ----------------------------------------------------------------

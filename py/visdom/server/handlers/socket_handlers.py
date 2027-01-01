@@ -126,6 +126,9 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         super().__init__(*args, **kwargs)
 
     def open(self, register_to="sources"):
+        registry = self.sources if register_to == "sources" else self.subs
+        if registry.get(getattr(self, "sid", None)) is self:
+            return True
         self.sid = get_rand_id()
         # Scope this socket to its workspace before it registers, so its env list
         # and every broadcast it sends/receives stay within that workspace.
@@ -139,10 +142,11 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
         if resolved is not None:
             workspace_id, self.workspace_role = resolved
             self.bind_workspace(workspace_id)
-        register_list = self.sources if register_to == "sources" else self.subs
-        if self not in list(register_list.values()):
-            self.eid = "main"
-            register_list[self.sid] = self
+        self.eid = "main"
+        if register_to == "sources":
+            self.sources[self.sid] = self
+        else:
+            self.server_state.register_subscriber(self)
         return True
 
     def broadcast_layouts(self, target_subs=None):
@@ -962,9 +966,19 @@ class SocketHandlerOrWrapper(AnySocketHandlerOrWrapper):
         super().initialize(server_state)
         self.broadcast_layouts()
 
+    _eid = None
+
+    @property
+    def eid(self):
+        return self._eid
+
+    @eid.setter
+    def eid(self, selection):
+        self.server_state.update_subscriber_selection(self, self._eid, selection)
+        self._eid = selection
+
     def on_close(self):
-        if self in list(self.subs.values()):
-            self.subs.pop(self.sid, None)
+        self.server_state.unregister_subscriber(self)
 
 
 class SocketHandler(SocketHandlerOrWrapper):

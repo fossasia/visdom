@@ -178,6 +178,7 @@ class ServerState:
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
         self.subs = subs
+        self._subs_by_env = {}
         self.sources = sources
         self.storage = storage
 
@@ -594,6 +595,42 @@ class ServerState:
             self.dirty_envs.clear()
             self.saving_envs.clear()
 
+    @staticmethod
+    def _subscription_envs(selection):
+        if isinstance(selection, (list, dict, set)):
+            return set(selection)
+        return set() if selection is None else {selection}
+
+    def register_subscriber(self, subscriber):
+        self.subs[subscriber.sid] = subscriber
+        self.update_subscriber_selection(subscriber, None, subscriber.eid)
+
+    def update_subscriber_selection(self, subscriber, previous, current):
+        sid = getattr(subscriber, "sid", None)
+        if sid is None or self.subs.get(sid) is not subscriber:
+            return
+        old_envs = self._subscription_envs(previous)
+        new_envs = self._subscription_envs(current)
+        for eid in old_envs - new_envs:
+            bucket = self._subs_by_env.get(eid)
+            if bucket is not None:
+                bucket.pop(sid, None)
+                if not bucket:
+                    del self._subs_by_env[eid]
+        for eid in new_envs - old_envs:
+            self._subs_by_env.setdefault(eid, {})[sid] = subscriber
+
+    def unregister_subscriber(self, subscriber):
+        sid = getattr(subscriber, "sid", None)
+        if sid is not None and self.subs.get(sid) is subscriber:
+            self.update_subscriber_selection(subscriber, subscriber.eid, None)
+            del self.subs[sid]
+
+    def subscribers_for_env(self, eid):
+        # A polling socket can unregister itself during delivery.
+        bucket = self._subs_by_env.get(eid)
+        return tuple(bucket.values()) if bucket else ()
+
     # ----- polling socket monitor ----- #
 
     def ensure_socket_monitor(self, interval_ms=15000):
@@ -648,3 +685,4 @@ class ServerState:
                 except Exception:
                     logging.exception("Failed to close a client connection")
             connections.clear()
+        self._subs_by_env.clear()

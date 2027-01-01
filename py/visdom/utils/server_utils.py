@@ -1817,19 +1817,24 @@ def load_env(state, eid, socket, store, undo_count=None, warmed=False):
 
 
 def broadcast(self, msg, eid):
-    # A polling socket can close and unregister itself inside write_message.
-    # Snapshot recipients before the first write, as broadcast_envs does.
-    sent = 0
-    for sub in list(self.subs.values()):
-        if isinstance(sub.eid, (list, dict, set)):
-            if eid not in sub.eid:
-                continue
-        elif sub.eid != eid:
-            continue
+    state = getattr(self, "server_state", None)
+    if state is None:
+        # Bare handlers used by plugin callers and tests have only a SID map.
+        recipients = [
+            sub
+            for sub in self.subs.values()
+            if (
+                eid in sub.eid
+                if isinstance(sub.eid, (list, dict, set))
+                else sub.eid == eid
+            )
+        ]
+    else:
+        recipients = state.subscribers_for_env(eid)
+    for sub in recipients:
         sub.write_message(msg)
-        sent += 1
-    if sent:
-        record_workspace_broadcast(self, sent, msg)
+    if recipients:
+        record_workspace_broadcast(self, len(recipients), msg)
 
 
 def _sent_size(msg):
