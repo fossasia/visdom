@@ -1219,6 +1219,22 @@ def test_audio_all_minimum_int16_stays_negative(capture_send):
     assert np.all(decoded == -32767)
 
 
+@pytest.mark.parametrize(
+    "samples, expected",
+    [
+        ([128, 128, 128], [0, 0, 0]),
+        ([0, 64, 128, 192], [-32767, -16383, 0, 16383]),
+        ([128, 255, 1], [0, 32767, -32767]),
+        ([[128, 0], [192, 128]], [[0, -32767], [16383, 0]]),
+    ],
+    ids=["silence", "full-negative", "symmetric", "stereo"],
+)
+def test_audio_centres_unsigned_8_bit_samples(capture_send, samples, expected):
+    tensor = np.array(samples, dtype=np.uint8)
+    sent = capture_send(lambda v: v.audio(tensor=tensor))
+    np.testing.assert_array_equal(_wav(sent), expected)
+
+
 def test_audio_float16_peak_keeps_its_sign(capture_send):
     """float16 rounds 32767 up to 32768, which wrapped to -32768 in int16."""
     samples = np.array([0.5, 1.0, -1.0, 0.25], dtype=np.float16)
