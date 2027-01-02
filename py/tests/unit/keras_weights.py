@@ -93,3 +93,38 @@ def test_real_keras_dense_weights_make_histogram_payload(tmp_path):
     data = viz._send.call_args.args[0]["data"][0]
     assert sum(data["y"]) == 4
     assert data["y"] == [2, 2]
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "bool"])
+def test_real_keras_special_weight_dtypes(dtype, tmp_path):
+    keras = pytest.importorskip("keras")
+    from visdom import Visdom
+
+    class WeightLayer(keras.layers.Layer):
+        def build(self, input_shape):
+            self.weight = self.add_weight(
+                shape=(2,), dtype=dtype, initializer="zeros", trainable=False
+            )
+
+        def call(self, inputs):
+            return inputs
+
+    model = keras.Sequential([keras.Input(shape=(2,)), WeightLayer(name="special")])
+    model.get_layer("special").weight.assign([0, 1])
+    viz = Visdom(offline=True, log_to_filename=str(tmp_path / "offline.log"))
+    viz._send = Mock(return_value="window")
+    assert plot_keras_weights(viz, model, "special", opts={"numbins": 2}) == "window"
+    assert sum(viz._send.call_args.args[0]["data"][0]["y"]) == 2
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_nonfinite_bfloat16_is_rejected(value):
+    ml_dtypes = pytest.importorskip("ml_dtypes")
+    model = Mock()
+    model.get_layer.return_value.get_weights.return_value = [
+        np.array([value], dtype=ml_dtypes.bfloat16)
+    ]
+    viz = Mock()
+    with pytest.raises(ValueError, match="weight array"):
+        plot_keras_weights(viz, model, "dense")
+    viz.histogram.assert_not_called()

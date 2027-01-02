@@ -38,6 +38,11 @@ def plot_keras_weights(
             "layer {!r} has no weight array at index {}".format(layer_name, index)
         )
     values = np.asarray(weights[index])
+    # NumPy represents ml_dtypes.bfloat16 as kind "V"; widen it before
+    # validation. Booleans need conversion because histogram binning uses
+    # arithmetic that is not defined for boolean arrays.
+    if values.dtype.name == "bfloat16" or values.dtype.kind == "b":
+        values = values.astype(np.float64)
     if (
         values.size == 0
         or values.dtype.kind not in "iuf"
