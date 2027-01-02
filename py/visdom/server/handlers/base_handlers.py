@@ -12,6 +12,7 @@ Contain the basic web request handlers that all other handlers derive from
 
 import json
 import logging
+import os
 import re
 import traceback
 import http.client
@@ -235,8 +236,38 @@ class WorkspaceScopedMixin:
         self.server_state = self.workspace_env_manager.space(workspace_id, slug=slug)
 
 
+class NosniffMixin:
+    """Stop browsers from guessing another type than the one a response declares.
+
+    Tornado calls ``set_default_headers`` again when it resets a response to
+    report an error, so error pages carry the header too.
+    """
+
+    def set_default_headers(self):
+        super().set_default_headers()
+        self.set_header("X-Content-Type-Options", "nosniff")
+
+
+class VisdomStaticFileHandler(NosniffMixin, tornado.web.StaticFileHandler):
+    """Serve static files with ``nosniff`` and a dependable script type.
+
+    With ``nosniff`` a browser refuses a script or stylesheet that is declared
+    as anything else. Tornado takes the type from the operating system, and a
+    Windows registry can map ``.js`` to ``text/plain``, so these are fixed here.
+    """
+
+    CONTENT_TYPES = {".js": "text/javascript", ".css": "text/css"}
+
+    def get_content_type(self):
+        extension = os.path.splitext(self.absolute_path)[1].lower()
+        return self.CONTENT_TYPES.get(extension) or super().get_content_type()
+
+
 class BaseWebSocketHandler(
-    WorkspaceScopedMixin, StateAccessorsMixin, tornado.websocket.WebSocketHandler
+    NosniffMixin,
+    WorkspaceScopedMixin,
+    StateAccessorsMixin,
+    tornado.websocket.WebSocketHandler,
 ):
     """
     Implements any required overriden functionality from the basic tornado
@@ -293,7 +324,7 @@ def _reason_phrase(text):
 
 
 class BaseHandler(
-    WorkspaceScopedMixin, StateAccessorsMixin, tornado.web.RequestHandler
+    NosniffMixin, WorkspaceScopedMixin, StateAccessorsMixin, tornado.web.RequestHandler
 ):
     """
     Implements any required overriden functionality from the basic tornado
@@ -340,7 +371,6 @@ class BaseHandler(
             .replace("&", "\\u0026")
         )
         self.set_header("Content-Type", "application/json; charset=UTF-8")
-        self.set_header("X-Content-Type-Options", "nosniff")
         self.finish(body)
 
     def render(self, template_name, **kwargs):
@@ -363,7 +393,6 @@ class BaseHandler(
         ``nosniff`` stops the declared type being guessed back to HTML.
         """
         self.set_header("Content-Type", "text/plain; charset=UTF-8")
-        self.set_header("X-Content-Type-Options", "nosniff")
         self.finish(body)
 
     def is_authorized(self):

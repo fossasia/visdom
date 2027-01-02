@@ -114,6 +114,16 @@ def restore_root_log_level():
     logging.getLogger().setLevel(previous)
 
 
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_cli_help_does_not_download_assets(monkeypatch, flag):
+    monkeypatch.setattr("sys.argv", ["visdom", flag])
+    with mock.patch.object(run_server, "download_scripts") as download:
+        with pytest.raises(SystemExit) as exc:
+            run_server.download_scripts_and_run()
+    assert exc.value.code == 0
+    download.assert_not_called()
+
+
 def test_the_default_base_url_becomes_an_empty_prefix(started):
     """Routes append their own leading slash, so the default must not add one."""
     assert started()["base_url"] == ""
