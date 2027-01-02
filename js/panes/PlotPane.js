@@ -45,6 +45,14 @@ const smoothingCopy = (trace) => {
   return copy;
 };
 
+// The trace with a lower opacity. It is not a copy, because what Plotly writes
+// to it, like a line hidden in the legend, has to reach the trace.
+const fadedTrace = (trace) =>
+  new Proxy(trace, {
+    get: (target, key) =>
+      key === 'opacity' ? 0.35 * target.opacity : target[key],
+  });
+
 // A 2D mesh is drawn with lines too, but it is a shape, not a series to smooth.
 const isLinePlot = (trace) =>
   trace['type'] == 'scatter' &&
@@ -243,8 +251,10 @@ var PlotPane = (props) => {
     isHistory ? selected || 0 : 0
   );
   const { sendPlotLayoutUpdate, sessionInfo } = useContext(ApiContext);
-  const layoutUpdateTimeout = useRef(null);
   const userCameras = useRef({});
+  const userDragmode = useRef(undefined);
+  const unansweredSaves = useRef([]);
+  const seenLayouts = useRef(new WeakSet());
   const redrawn = useRef(Promise.resolve(true));
   const pendingOperations = useRef(new Set());
   const plotGeneration = useRef(0);
@@ -268,14 +278,26 @@ var PlotPane = (props) => {
     }
   }, [selected]);
 
+  const frame = isHistory ? actualSelected : undefined;
+
+  // Save an edit, and remember it until the server answers, together with the
+  // unanswered edits before it.
+  const saveLayout = (patch) => {
+    const saves = unansweredSaves.current;
+    const edited = { ...saves.findLast((s) => s.frame === frame)?.edited };
+    for (const key in patch) edited[key] = JSON.stringify(patch[key]);
+    saves.push({ frame, edited });
+    sendPlotLayoutUpdate(props.envID, props.id, patch, frame);
+  };
+
   const annotations = useAnnotations({
     plotlyRef,
     trackOperation,
     content,
     envID: props.envID,
     paneID: props.id,
-    frame: isHistory ? actualSelected : undefined,
-    sendPlotLayoutUpdate,
+    frame,
+    saveLayout,
     readonly: !!sessionInfo?.readonly,
   });
 
@@ -434,6 +456,26 @@ var PlotPane = (props) => {
     };
   }, []);
   useEffect(() => {
+    // The server answers every save with the layout it stored. Put back the
+    // edits made since the save that is answered here.
+    const layout = content?.layout;
+    if (layout && !seenLayouts.current.has(layout)) {
+      seenLayouts.current.add(layout);
+      const isOfFrame = (save) => save.frame === frame;
+      const saves = unansweredSaves.current.filter(isOfFrame);
+      const answered = saves.findLastIndex(({ edited }) =>
+        Object.entries(edited).every(
+          ([key, value]) => JSON.stringify(layout[key]) === value
+        )
+      );
+      const newer = answered === -1 ? [] : saves.slice(answered + 1);
+      const edited = newer.at(-1)?.edited;
+      for (const key in edited) layout[key] = JSON.parse(edited[key]);
+      unansweredSaves.current = unansweredSaves.current
+        .filter((save) => !isOfFrame(save))
+        .concat(newer);
+    }
+
     if (previousContent && content) {
       // Retain trace visibility between old and new plots
       let trace_visibility_by_name = {};
@@ -468,6 +510,10 @@ var PlotPane = (props) => {
           nextLayout[axis] = merged;
         }
       }
+      // Keep the tool picked in the modebar, or drawing ends with every redraw
+      if (nextLayout.dragmode === undefined && userDragmode.current) {
+        nextLayout.dragmode = userDragmode.current;
+      }
       // an append reuses the layout, with the camera Plotly wrote to it
       keepCameras(
         fullLayout,
@@ -495,6 +541,9 @@ var PlotPane = (props) => {
     if (!plotElement) return;
 
     const handleRelayout = (eventdata) => {
+      if (eventdata && 'dragmode' in eventdata) {
+        userDragmode.current = eventdata.dragmode;
+      }
       for (const key of Object.keys(plotElement.layout).filter(isScene)) {
         userCameras.current[key] = JSON.stringify(
           plotElement.layout[key].camera
@@ -507,38 +556,30 @@ var PlotPane = (props) => {
       const dragged = draggedIndexes(eventdata);
       if (!touchedShapes && !dragged.length) return;
 
-      clearTimeout(layoutUpdateTimeout.current);
-      layoutUpdateTimeout.current = setTimeout(() => {
-        const shapes = plotElement.layout?.shapes || [];
-        const patch = { shapes };
+      // Save right away, new data or another plot can take its place any time.
+      const shapes = plotElement.layout?.shapes || [];
+      const patch = { shapes };
 
-        if (dragged.length) {
-          patch.annotations = pinDragged(
-            plotElement.layout?.annotations,
-            dragged
-          );
-        }
-
-        if (content && content.layout) {
-          content.layout.shapes = shapes;
-          if (patch.annotations) {
-            content.layout.annotations = patch.annotations;
-          }
-        }
-
-        sendPlotLayoutUpdate(
-          props.envID,
-          props.id,
-          patch,
-          isHistory ? actualSelected : undefined
+      if (dragged.length) {
+        patch.annotations = pinDragged(
+          plotElement.layout?.annotations,
+          dragged
         );
-      }, 300);
+      }
+
+      if (content && content.layout) {
+        content.layout.shapes = shapes;
+        if (patch.annotations) {
+          content.layout.annotations = patch.annotations;
+        }
+      }
+
+      saveLayout(patch);
     };
 
     plotElement.on('plotly_relayout', handleRelayout);
     return () => {
       plotElement.removeListener('plotly_relayout', handleRelayout);
-      clearTimeout(layoutUpdateTimeout.current);
     };
   }, [props.envID, props.id, actualSelected, content]);
 
@@ -564,7 +605,11 @@ var PlotPane = (props) => {
 
     // add smoothed line plots for existing line plots
     var smooth_data = [];
+    content.data.filter(isLinePlot).forEach((d) => {
+      d.opacity = d.opacity ?? 1.0;
+    });
     if (smoothWidgetActive) {
+      const faded = new Map();
       smooth_data = data.filter(isLinePlot).map((d) => {
         var smooth_d = smoothingCopy(d);
         var windowSize = 2 * smoothvalue + 1;
@@ -576,7 +621,8 @@ var PlotPane = (props) => {
 
         // turn off smoothing for smoothvalue of 3 or too small arrays
         if (windowSize < 5 || drawn.length <= 5) {
-          d.opacity = 1.0;
+          // it is the same line, a second one would make a faded line darker
+          smooth_d.opacity = 0;
 
           return smooth_d;
         }
@@ -601,8 +647,7 @@ var PlotPane = (props) => {
         });
 
         // adapt color & transparency
-        d.opacity = 0.35;
-        smooth_d.opacity = 1.0;
+        faded.set(d, fadedTrace(d));
         if (smooth_d.marker?.line) smooth_d.marker.line.color = 0;
 
         return smooth_d;
@@ -611,14 +656,11 @@ var PlotPane = (props) => {
       // pad data in case we have some smoothed lines
       // (lets plotly use the same colors if no colors are given by the user)
       if (smooth_data.length > 0) {
-        data = Array.from(data);
+        data = data.map((d) => faded.get(d) || d);
         let num_to_fill = 10 - (data.length % 10);
         for (let i = 0; i < num_to_fill; i++) data.push({});
       }
-    } else
-      content.data.filter(isLinePlot).map((d) => {
-        d.opacity = 1.0;
-      });
+    }
 
     // required for Plotly.react to register the update
     const layout = content.layout || (content.layout = {});
