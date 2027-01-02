@@ -132,6 +132,19 @@ def test_deep_chain_adjacent_arrows_have_no_standoff():
     assert all(a["standoff"] == a["startstandoff"] == 0 for a in layout["annotations"])
 
 
+def test_deep_model_default_width_grows_but_explicit_width_is_preserved():
+    inputs = keras.Input(shape=(3,))
+    x = inputs
+    for _ in range(120):
+        x = keras.layers.Dense(3)(x)
+    model = keras.Model(inputs, keras.layers.Add()([inputs, x]))
+    viz = Mock()
+    plot_keras_model(viz, model)
+    assert viz.scatter.call_args.kwargs["opts"]["width"] == 200 + 20 * 122
+    plot_keras_model(viz, model, opts={"width": 700})
+    assert viz.scatter.call_args.kwargs["opts"]["width"] == 700
+
+
 def test_deep_residual_arrow_stays_within_target_column_gap():
     inputs = keras.Input(shape=(3,))
     x = inputs

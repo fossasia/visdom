@@ -157,7 +157,9 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
     graph_opts.update(
         textlabels=labels,
     )
-    graph_opts.setdefault("width", 1000)
+    # Keep routed arrowheads long enough at the initial zoom of deep models.
+    # An explicit caller width remains authoritative.
+    graph_opts.setdefault("width", max(1000, 200 + 20 * len(by_depth)))
     graph_opts.setdefault("height", 600)
     graph_opts.setdefault("title", "Model structure: {}".format(model.name))
     return viz.scatter(np.asarray(coordinates), opts=graph_opts, env=env, win=win)
