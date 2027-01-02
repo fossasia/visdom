@@ -109,6 +109,18 @@ class TestRestoreRunEndToEnd(unittest.TestCase):
         self.assertTrue(all(m["eid"] == "replay_env" for m in sent))
         self.assertEqual(sent[0]["win"], win)
 
+    def test_restore_rejects_same_window_in_different_envs_before_sending(self):
+        with RunTracker("run", out_dir=self.out_dir, record_data=True) as run:
+            tracked = run.track(self.vis)
+            tracked.line(X=[1], Y=[0.9], env="train", win="loss")
+            tracked.line(X=[1], Y=[0.6], env="val", win="loss")
+            tracked.line(X=[2], Y=[0.3], env="train", win="loss", update="append")
+
+        replay = _unconnected_visdom()
+        with self.assertRaisesRegex(RunRestoreError, "loss.*train.*val"):
+            replay.restore_run(run.path, env="replay")
+        replay._handle_post.assert_not_called()
+
     def test_default_client_preflight_checks_are_not_recorded_as_replay_calls(self):
         """The default synchronous client probes win_exists before updates,
         but those checks are not plot mutations and cannot be replayed."""
@@ -1041,6 +1053,49 @@ class TestReplayCalls(unittest.TestCase):
 
 
 class TestValidateCallsForReplay(unittest.TestCase):
+    def test_distinct_windows_and_updates_to_the_same_escaped_env_are_valid(self):
+        validate_calls_for_replay(
+            [
+                {"endpoint": "events", "msg": {"win": "loss", "eid": "train/run"}},
+                {"endpoint": "events", "msg": {"win": "val_loss", "eid": "val"}},
+                {"endpoint": "update", "msg": {"win": "loss", "eid": "train_run"}},
+            ]
+        )
+
+    def test_window_ids_are_compared_as_the_server_stores_them(self):
+        for first, second in ((42, "42"), ("", "")):
+            with self.subTest(first=first, second=second):
+                calls = [
+                    {"endpoint": "events", "msg": {"win": first, "eid": "train"}},
+                    {"endpoint": "events", "msg": {"win": second, "eid": "val"}},
+                ]
+                with self.assertRaises(RunRestoreError):
+                    validate_calls_for_replay(calls)
+
+    def test_update_from_another_environment_also_conflicts(self):
+        calls = [
+            {"endpoint": "events", "msg": {"win": "loss", "eid": "train"}},
+            {"endpoint": "update", "msg": {"win": "loss", "eid": "val"}},
+        ]
+        with self.assertRaises(RunRestoreError):
+            validate_calls_for_replay(calls)
+
+    def test_missing_source_env_defaults_to_main(self):
+        calls = [
+            {"endpoint": "events", "msg": {"win": "loss"}},
+            {"endpoint": "update", "msg": {"win": "loss", "eid": "main"}},
+        ]
+        validate_calls_for_replay(calls)
+        calls.append({"endpoint": "update", "msg": {"win": "loss", "eid": "val"}})
+        with self.assertRaisesRegex(RunRestoreError, "loss.*main.*val"):
+            validate_calls_for_replay(calls)
+
+    def test_invalid_source_env_is_a_restore_error(self):
+        with self.assertRaisesRegex(RunRestoreError, "invalid environment id"):
+            validate_calls_for_replay(
+                [{"endpoint": "events", "msg": {"win": "loss", "eid": []}}]
+            )
+
     def test_events_and_update_calls_are_accepted(self):
         calls = [
             {"endpoint": "events", "msg": {"win": "a"}},

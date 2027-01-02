@@ -1902,6 +1902,8 @@ Arguments:
 
 Returns a dict: `run_id`, `name`, `status`, `eid` (the env replayed into), `total` (calls recorded), `replayed` (successfully resent), `failed`, and `errors` (one message per failed call, if any). Raises `visdom.tracking.restore.RunRestoreError` if the run has no replayable data recorded, and `ValueError` up front for an invalid `delay`.
 
+Replay sends all charts to one environment. If you record charts in different environments, use distinct window IDs such as `train_loss` and `val_loss`. If two source environments share a window ID, `restore_run` raises `RunRestoreError` and `POST /restore_run` returns HTTP 422 before changing the destination.
+
 Also available as `POST /restore_run` (body: `{"path": ..., "eid": ..., "delay": ...}`, `path` resolved under the `VISDOM_TRACKING_DIR` environment variable, defaulting to `visdom_runs`), so a run can be replayed directly into a running server without a Python client in between. Refused (`403`) in `-readonly` mode, and subject to the same per-workspace storage limits as any other write.
 
 #### vis.show

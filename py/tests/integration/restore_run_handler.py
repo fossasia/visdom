@@ -516,6 +516,25 @@ class TestRestoreRunRejectsBadInput(RestoreRunCase):
         self.assertEqual(resp.code, 422)
         self.assertNotIn("untouched", self._app.state)
 
+    def test_window_collision_leaves_the_default_target_untouched(self):
+        self.create_text_window(eid="train", win="loss", content="original")
+        path = self.write_run(
+            "collision",
+            [
+                {
+                    "endpoint": "events",
+                    "msg": content_args("text", eid, eid=eid, win="loss"),
+                }
+                for eid in ("train", "val")
+            ],
+        )
+
+        resp = self.post_json("/restore_run", {"path": path})
+
+        self.assertEqual(resp.code, 422, resp.body)
+        self.assertIn("loss", json.loads(resp.body)["error"])
+        self.assertEqual(self.panes("train")["loss"]["content"], "original")
+
     def test_a_call_missing_a_window_id_is_rejected_before_any_dispatch(self):
         rel_path = self.write_run(
             "run_missing_win",

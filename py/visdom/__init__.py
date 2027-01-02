@@ -3272,7 +3272,8 @@ class Visdom(object):
         wait between calls.
 
         Returns a summary with the run details and replay results. Raises
-        ``RunRestoreError`` if the files contain no replayable calls and
+        ``RunRestoreError`` before replay if the files contain no replayable
+        calls or different source environments share a window ID. Raises
         ``ValueError`` if ``delay`` is invalid.
         """
         from visdom.tracking.restore import restore_run
