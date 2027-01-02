@@ -374,7 +374,7 @@ const ApiProvider = ({ children }) => {
 
   // Send request to save the current environment
   const sendEnvSave = (envID, prev_envID, data) => {
-    sendSocketMessage({
+    return sendSocketMessage({
       cmd: 'save',
       data: data,
       prev_eid: prev_envID,

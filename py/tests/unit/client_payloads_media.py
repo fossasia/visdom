@@ -2006,7 +2006,7 @@ def test_gif_rejects_unsupported_channels(offline_client):
         ),
         (
             dict(tensor=np.zeros((2, 4, 4, 3)), opts={"fps": 0}),
-            "fps should be positive",
+            "fps must be greater than 0",
         ),
     ],
 )
