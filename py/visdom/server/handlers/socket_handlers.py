@@ -30,6 +30,7 @@ from visdom.server.handlers.base_handlers import (
     _decode_json_body,
 )
 from visdom.server.workspace_manager import WorkspaceAuthError
+from visdom.server import scalar_history
 from visdom.utils.shared_utils import get_new_window_id, get_rand_id, NanSafeEncoder
 from visdom.utils.server_utils import (
     check_auth,
@@ -211,7 +212,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # sources always saw pane_data: None -- and when the raw id was
                 # not itself a key in state, the lookup returned None and the
                 # close was never announced at all.
-                env = await ensure_env_loaded(self, eid)
+                env = await scalar_history.settled_env(self, eid, msg["data"])
                 if env is None:
                     return
                 with hold_envs(self, [eid]):
@@ -306,14 +307,15 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 # from here, on the loop. It waits for a pending metadata save,
                 # so a change that is rolled back is not cloned.
                 async with metadata_write_lock(self, prev_eid):
-                    source = await ensure_env_loaded(self, prev_eid)
+                    source = await scalar_history.settled_env(self, prev_eid)
                     if source is None:
                         # the env being saved under a new id was deleted while
                         # it was being read; there is nothing left to copy.
                         return
-                    self.state[msg["eid"]] = retarget_experiment(
-                        snapshot_env(source), msg["eid"]
-                    )
+                    if prev_eid != msg["eid"]:
+                        source = snapshot_env(source)
+                        scalar_history.detach(source["jsons"])
+                    self.state[msg["eid"]] = retarget_experiment(source, msg["eid"])
                 self.state[msg["eid"]]["reload"] = msg["data"]
                 self.eid = msg["eid"]
                 await save_env_off_loop(self, self.eid)
@@ -338,8 +340,31 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
         elif cmd == "save_layouts":
             if "data" in msg:
-                self.server_state.set_layouts(msg.get("data"))
-                await save_layouts_off_loop(self)
+                layouts = msg.get("data")
+                if not isinstance(layouts, str):
+                    logging.warning(
+                        f"save_layouts: expected str payload, got"
+                        f" {type(layouts).__name__!r}, dropping save"
+                    )
+                    notify(
+                        self,
+                        "Layouts were not saved: layout data must be a string.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
+                try:
+                    await save_layouts_off_loop(self, layouts)
+                except Exception as exc:
+                    logging.error(f"save_layouts: failed to save layouts: {exc}")
+                    notify(
+                        self,
+                        "Layouts could not be saved due to a storage error.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
+                self.server_state.set_layouts(layouts)
                 self.broadcast_layouts()
 
         elif cmd == "forward_to_vis":
@@ -422,7 +447,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            environment = await ensure_env_loaded(self, eid)
+            environment = await scalar_history.settled_env(self, eid, win)
             if environment is None:
                 return
             env = environment["jsons"]
@@ -507,7 +532,7 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                 )
                 return
 
-            environment = await ensure_env_loaded(self, eid)
+            environment = await scalar_history.settled_env(self, eid, win)
             if environment is None:
                 return
             env = environment["jsons"]
@@ -950,7 +975,21 @@ class SocketWrapper(SocketHandlerOrWrapper, AnySocketWrapper):
     # this ignores tornados initialization
     def __init__(self):
         self.polling = True
-        pass
+        self.batch = 0
+        self.batch_messages = []
+
+    def read_batch(self, batch):
+        # The next number acknowledges dispatch of the previous batch. A
+        # timed-out query can repeat its number without draining newer events.
+        if type(batch) is not int or batch < 1:
+            return None
+        if batch == self.batch + 1:
+            self.batch_messages = self.get_messages()
+            self.batch = batch
+        if batch != self.batch:
+            return None
+        self.last_read_time = time.time()
+        return self.batch_messages
 
 
 class SocketFailureReason(Enum):
@@ -967,7 +1006,7 @@ class SocketFailureReason(Enum):
     )
     INVALID_MESSAGE_TYPE = (
         "invalid",
-        "Unrecognized message_type; expected 'query' or 'send'",
+        "Unrecognized message_type; expected 'query', 'heartbeat' or 'send'",
     )
 
     def __new__(cls, value, detail=""):
@@ -1063,8 +1102,19 @@ def WrapSocketWrapper(BaseWrapper):
                 return
 
             if msg_type == "query":
-                messages = socket_wrap.get_messages()
+                if BaseWrapper == SocketWrapper and "batch" in args:
+                    messages = socket_wrap.read_batch(args["batch"])
+                    if messages is None:
+                        self.write({"success": False, "reason": "invalid batch"})
+                        return
+                else:
+                    messages = socket_wrap.get_messages()
                 self.write(json.dumps({"success": True, "messages": messages}))
+            elif msg_type == "heartbeat":
+                # A browser can still be reading the previous query's body.
+                # Renew its lease without draining the next ordered batch.
+                socket_wrap.last_read_time = time.time()
+                self.write(json.dumps({"success": True}))
             elif msg_type == "send":
                 if "message" not in args:
                     self.write(
