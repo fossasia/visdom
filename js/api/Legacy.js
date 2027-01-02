@@ -1,5 +1,13 @@
 import { POLLING_INTERVAL } from '../settings.js';
 
+// Allow slow message batches while keeping the server's 15-second lease alive.
+const QUERY_TIMEOUT = 60000;
+const HEARTBEAT_INTERVAL = 5000;
+const HEARTBEAT_TIMEOUT = 10000;
+const MAX_HEARTBEATS_PENDING = 2;
+const SETUP_TIMEOUT = 30000;
+const SEND_TIMEOUT = 60000;
+
 /**
  * Dispatch an array of raw server messages through a handler.
  *
@@ -31,12 +39,7 @@ function dispatchMessages(messages, handler) {
   });
 }
 
-// Give up on a command without an answer, as the next ones wait for it.
-const SEND_TIMEOUT = 60 * 1000;
-// The same for a query: the server answers one at once, and the next waits.
-const QUERY_TIMEOUT = SEND_TIMEOUT;
-
-function postData(url = ``, data = {}, signal = undefined) {
+function postData(url = ``, data = {}, signal) {
   return fetch(url, {
     method: 'POST',
     mode: 'cors',
@@ -58,95 +61,138 @@ class Poller {
    * through a POST-based polling loop
    */
   constructor(correctPathname, _handleMessage, onConnect, onDisconnect) {
-    this.closed = false;
-    this.lastSend = Promise.resolve();
-    this.querying = false;
-    this.queryAgain = false;
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
+    this.queryPending = false;
+    this.batch = 1;
+    this.queryTimeout = QUERY_TIMEOUT;
+    this.queryAgain = false;
+    this.heartbeatsPending = 0;
+    this.closed = false;
+    this.lastSend = Promise.resolve();
+    this.requests = new Map();
     var url = window.location;
     this.target =
       url.protocol + '//' + url.host + correctPathname() + 'socket_wrap';
     this.onmessage = _handleMessage;
-    fetch(this.target)
-      .then((res) => {
-        return res.json();
-      })
+    this.request('setup', SETUP_TIMEOUT)
       .then((data) => {
+        if (typeof data.sid !== 'string' || !data.sid) {
+          throw new Error('Missing polling session id');
+        }
         this.finishSetup(data.sid);
-      });
+      })
+      .catch(() => this.close());
   }
 
   finishSetup = (sid) => {
+    if (this.closed) return;
     this.sid = sid;
+    this.lastHeartbeat = performance.now();
     this.poller_id = window.setInterval(() => this.poll(), POLLING_INTERVAL);
     this.onConnect(true);
   };
 
   close = () => {
+    if (this.closed) return;
     this.closed = true;
-    this.onDisconnect();
     window.clearInterval(this.poller_id);
+    this.requests.forEach((timer, controller) => {
+      window.clearTimeout(timer);
+      controller.abort();
+    });
+    this.requests.clear();
+    this.queryPending = false;
+    this.queryAgain = false;
+    this.onDisconnect();
+  };
+
+  request = (messageType, timeout, message) => {
+    const controller = new AbortController();
+    // The deadline includes both receiving headers and reading the JSON body.
+    const deadline = new Promise((_, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new DOMException('Polling request timed out', 'TimeoutError'));
+        controller.abort();
+      }, timeout);
+      this.requests.set(controller, timer);
+    });
+    const response =
+      messageType === 'setup'
+        ? fetch(this.target, { signal: controller.signal })
+        : postData(
+            this.target,
+            {
+              message_type: messageType,
+              sid: this.sid,
+              message,
+              batch: messageType === 'query' ? this.batch : undefined,
+            },
+            controller.signal
+          );
+    return Promise.race([response.then((res) => res.json()), deadline]).finally(
+      () => {
+        window.clearTimeout(this.requests.get(controller));
+        this.requests.delete(controller);
+      }
+    );
+  };
+
+  keepAlive = () => {
+    if (
+      this.heartbeatsPending >= MAX_HEARTBEATS_PENDING ||
+      performance.now() - this.lastHeartbeat < HEARTBEAT_INTERVAL
+    ) {
+      return;
+    }
+    this.lastHeartbeat = performance.now();
+    this.heartbeatsPending++;
+    this.request('heartbeat', HEARTBEAT_TIMEOUT)
+      .then((result) => {
+        if (!this.closed && !result.success) this.close();
+      })
+      .catch(() => this.close())
+      .finally(() => {
+        this.heartbeatsPending--;
+      });
   };
 
   send = (msg) => {
-    // Post a messge containing the desired command, after the previous one is
-    // answered: requests sent side by side can arrive in any order.
-    this.lastSend = this.lastSend.then(() => {
-      if (this.closed) return undefined;
-      return postData(
-        this.target,
-        { message_type: 'send', sid: this.sid, message: msg },
-        AbortSignal.timeout(SEND_TIMEOUT)
-      )
-        .then((res) => res.json())
-        .then(
-          (result) => {
-            if (!result.success) {
-              this.close();
-            } else if (!this.closed) {
-              this.poll(); // Get a response right now if there is one
-            }
-          },
-          () => {
-            this.close();
-          }
-        );
+    if (this.closed) return;
+    // Wait for the previous command's acknowledgment before sending the next.
+    this.lastSend = this.lastSend.then(async () => {
+      if (this.closed) return;
+      try {
+        const result = await this.request('send', SEND_TIMEOUT, msg);
+        if (this.closed) return;
+        if (!result.success) {
+          this.close();
+        } else {
+          // Query once the current batch has been dispatched.
+          this.poll(true);
+        }
+      } catch {
+        // A timed-out command may already have run. Never replay it.
+        this.close();
+      }
     });
   };
 
-  poll = () => {
-    // Post message to query possible socket messages, one query at a time:
-    // each takes every message queued so far, so a later query answered first
-    // would hand the page newer messages ahead of older ones.
+  poll = (followUp = false) => {
     if (this.closed) return;
-    if (this.querying) {
-      // Asked again meanwhile, by the timer or after a send: query once more
-      // when this one is answered, for what was queued after it was taken.
-      this.queryAgain = true;
+    // Keep response batches in order, including polls triggered by send().
+    // A query stays pending until its body has been read and dispatched.
+    if (this.queryPending) {
+      // Only send acknowledgments request an immediate follow-up. Timer ticks
+      // keep the session alive without draining another batch out of order.
+      if (followUp) this.queryAgain = true;
+      this.keepAlive();
       return;
     }
-    this.querying = true;
-    let signal;
-    let timer = null;
-    if (
-      typeof AbortSignal !== 'undefined' &&
-      typeof AbortSignal.timeout === 'function'
-    ) {
-      signal = AbortSignal.timeout(QUERY_TIMEOUT);
-    } else {
-      // Without AbortSignal.timeout, a timer gives up on the query and closes.
-      // The next query still waits for this one to settle.
-      const controller =
-        typeof AbortController === 'function' ? new AbortController() : null;
-      signal = controller ? controller.signal : undefined;
-      timer = window.setTimeout(() => {
-        if (controller) controller.abort();
-        if (!this.closed) this.close();
-      }, QUERY_TIMEOUT);
-    }
-    postData(this.target, { message_type: 'query', sid: this.sid }, signal)
-      .then((res) => res.json())
+    this.queryPending = true;
+    this.lastHeartbeat = performance.now();
+    // Post message to query possible socket messages
+    this.request('query', this.queryTimeout)
       .then(
         (result) => {
           if (this.closed) return;
@@ -154,16 +200,24 @@ class Poller {
             this.close();
           } else {
             dispatchMessages(result.messages, this.onmessage);
+            this.batch++;
+            this.queryTimeout = QUERY_TIMEOUT;
           }
         },
-        () => {
-          if (!this.closed) this.close();
+        (error) => {
+          if (error.name === 'TimeoutError') {
+            // Retry the same batch. Allow a slow transfer longer on replay.
+            // The largest timeout supported by browser timers is 2^31 - 1 ms.
+            this.queryTimeout = Math.min(this.queryTimeout * 2, 0x7fffffff);
+            this.queryAgain = true;
+          } else {
+            this.close();
+          }
         }
       )
       .finally(() => {
-        window.clearTimeout(timer);
-        this.querying = false;
-        if (this.queryAgain) {
+        this.queryPending = false;
+        if (!this.closed && this.queryAgain) {
           this.queryAgain = false;
           this.poll();
         }
