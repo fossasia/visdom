@@ -23,6 +23,7 @@ Application belongs.
 import asyncio
 import json
 import threading
+import time
 from unittest import mock
 
 import pytest
@@ -368,6 +369,41 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
         )
         self.assertEqual(resp.code, 409)
         self.assertEqual(len(self.read_experiment("main").metrics), 1)
+
+    def test_a_replayed_write_is_stamped_with_its_time(self):
+        log = {"eid": "main", "action": "log", "name": "r", "timestamp": 100.0}
+        self.assertEqual(self.post_json("/experiments/log", log).code, 200)
+        metrics = {"eid": "main", "action": "metrics", "metrics": {"acc": 0.5}}
+        metrics.update(step=1, timestamp=200)
+        self.assertEqual(self.post_json("/experiments/log", metrics).code, 200)
+        finish = {"eid": "main", "action": "finish", "timestamp": 300.5}
+        self.assertEqual(self.post_json("/experiments/log", finish).code, 200)
+        exp = self.read_experiment("main")
+        self.assertEqual(exp.created_at, 100.0)
+        self.assertEqual([m.timestamp for m in exp.metrics], [200.0])
+        self.assertEqual(exp.finished_at, 300.5)
+
+    def test_metrics_create_a_run_at_their_time(self):
+        metrics = {"eid": "main", "action": "metrics", "metrics": {"acc": 0.5}}
+        metrics["timestamp"] = 50
+        self.assertEqual(self.post_json("/experiments/log", metrics).code, 200)
+        self.assertEqual(self.read_experiment("main").created_at, 50.0)
+
+    def test_a_write_without_a_timestamp_is_stamped_now(self):
+        before = time.time()
+        self.post_json("/experiments/log", {"eid": "main", "action": "log"})
+        self.post_json("/experiments/log", {"eid": "main", "action": "finish"})
+        exp = self.read_experiment("main")
+        self.assertTrue(before <= exp.created_at <= exp.finished_at <= time.time())
+
+    def test_a_bad_timestamp_is_400_and_writes_nothing(self):
+        msg = {"eid": "main", "action": "metrics", "metrics": {"a": 1}}
+        nan, inf = float("nan"), float("inf")
+        for bad in (True, "100", -1, inf, nan, 10**400, [1], {"t": 1}):
+            body = json.dumps(dict(msg, timestamp=bad))
+            resp = self.fetch("/experiments/log", method="POST", body=body)
+            self.assertEqual(resp.code, 400, bad)
+        self.assertIsNone(self.read_experiment("main"))
 
     def test_unknown_action_is_400(self):
         resp = self.post_json("/experiments/log", {"eid": "main", "action": "bogus"})

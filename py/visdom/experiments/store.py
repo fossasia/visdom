@@ -275,10 +275,27 @@ class ExperimentStore:
                 )
             )
 
+    @staticmethod
+    def _new_experiment(env_id, timestamp=None, **fields):
+        """A new experiment, created at ``timestamp`` if given, else now."""
+        experiment = Experiment(env_id=env_id, **fields)
+        if timestamp is not None:
+            experiment.created_at = timestamp
+        return experiment
+
     def log_experiment(
-        self, env_id, name=None, params=None, tags=None, description=None
+        self,
+        env_id,
+        name=None,
+        params=None,
+        tags=None,
+        description=None,
+        timestamp=None,
     ):
         """Create or update the experiment for ``env_id`` and persist it.
+
+        ``timestamp`` is when the write was made (a replayed log passes it); a
+        new experiment is created at that time.
 
         Calling this repeatedly for the same ``env_id`` updates the existing
         record (merging in any ``params``/``tags`` and overwriting ``name``/
@@ -287,8 +304,9 @@ class ExperimentStore:
         """
         env, experiment = self._read(env_id)
         if experiment is None:
-            experiment = Experiment(
-                env_id=env_id,
+            experiment = self._new_experiment(
+                env_id,
+                timestamp,
                 name=name or env_id,
                 description=description or "",
             )
@@ -311,7 +329,7 @@ class ExperimentStore:
         """
         return self.log_metrics(env_id, ((key, value),), step=step, fired=fired)
 
-    def log_metrics(self, env_id, observations, step=None, fired=None):
+    def log_metrics(self, env_id, observations, step=None, fired=None, timestamp=None):
         """Append several observations in one read-append-write, creating as needed.
 
         ``observations`` is a mapping or an iterable of ``(key, value)`` pairs,
@@ -360,9 +378,9 @@ class ExperimentStore:
         if not items:
             return experiment
         if experiment is None:
-            experiment = Experiment(env_id=env_id, name=env_id)
+            experiment = self._new_experiment(env_id, timestamp, name=env_id)
         for key, value in items:
-            experiment.add_metric(key, value, step)
+            experiment.add_metric(key, value, step, timestamp)
         events = alert_rules.evaluate(experiment, items, step)
         # Handed over only once the write succeeds, so a retry cannot report a firing twice.
         written = self._write(env_id, env, experiment)
@@ -370,7 +388,7 @@ class ExperimentStore:
             fired.extend(events)
         return written
 
-    def update_tags(self, env_id, tags, append=False, env_data=None):
+    def update_tags(self, env_id, tags, append=False, env_data=None, timestamp=None):
         """Replace or append organizational tags for ``env_id``.
 
         ``tags`` is the model's ``{key: value}`` representation.  Unlike run
@@ -397,7 +415,7 @@ class ExperimentStore:
             if experiment is not None:
                 experiment.env_id = env_id
         if experiment is None:
-            experiment = Experiment(env_id=env_id, name=env_id)
+            experiment = self._new_experiment(env_id, timestamp, name=env_id)
         if append:
             final_tag_names = {tag.key for tag in experiment.tags}
             final_tag_names.update(tags)
@@ -411,7 +429,7 @@ class ExperimentStore:
             experiment.set_tag(key, value)
         return self._write(env_id, env, experiment)
 
-    def finish_experiment(self, env_id, status=STATUS_FINISHED):
+    def finish_experiment(self, env_id, status=STATUS_FINISHED, timestamp=None):
         """Mark ``env_id``'s experiment terminal; raise if none was logged.
 
         An experiment that is already terminal is rejected rather than
@@ -422,7 +440,7 @@ class ExperimentStore:
         if experiment is None:
             raise KeyError("no experiment logged for env {0!r}".format(env_id))
         self._reject_if_terminal(env_id, experiment, "finish")
-        experiment.finish(status)
+        experiment.finish(status, timestamp)
         return self._write(env_id, env, experiment)
 
     def set_alert(self, env_id, alert):

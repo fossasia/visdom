@@ -371,7 +371,13 @@ class Experiment:
                 return param
         return None
 
-    def add_metric(self, key: str, value: float, step: Optional[int] = None) -> Metric:
+    def add_metric(
+        self,
+        key: str,
+        value: float,
+        step: Optional[int] = None,
+        timestamp: Optional[float] = None,
+    ) -> Metric:
         """Append a metric observation to this experiment's time series.
 
         An experiment read from a stored blob holds its series as a
@@ -381,6 +387,8 @@ class Experiment:
         logged ten observations or ten thousand.
         """
         metric = Metric(key=key, value=value, step=step)
+        if timestamp is not None:
+            metric.timestamp = timestamp
         self.metrics.append(metric)
         return metric
 
@@ -493,8 +501,12 @@ class Experiment:
         """True if the experiment is in a terminal state (finished/failed)."""
         return self.status in (STATUS_FINISHED, STATUS_FAILED)
 
-    def finish(self, status: str = STATUS_FINISHED) -> None:
+    def finish(
+        self, status: str = STATUS_FINISHED, timestamp: Optional[float] = None
+    ) -> None:
         """Mark the experiment terminal and stamp ``finished_at``.
+
+        ``timestamp`` is the time to stamp, now if not given.
 
         ``status`` must be a terminal state (``finished`` or ``failed``);
         passing ``running`` is rejected since finishing implies it stopped.
@@ -506,7 +518,7 @@ class Experiment:
                 )
             )
         self.status = status
-        self.finished_at = time.time()
+        self.finished_at = time.time() if timestamp is None else timestamp
 
     def to_dict(self) -> dict:
         """Return the JSON-serialisable dict stored under ``env["experiment"]``.
