@@ -1,7 +1,7 @@
 import $ from 'jquery';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
-import { showToast } from '../toasts/toastEvents';
+import { dismissToast, showToast } from '../toasts/toastEvents';
 import ApiContext from './ApiContext';
 import Poller from './Legacy';
 import serverPath from './serverPath';
@@ -270,36 +270,42 @@ const ApiProvider = ({ children }) => {
   // API send events //
   // ----------------//
 
+  const envQueryErrorToast = useRef(null);
+
+  // A failed query must not take the user away from the open dashboard.
+  const onEnvQueryError = (xhr) => {
+    // jQuery reports status 0 when no response arrived at all.
+    const message =
+      xhr.status === 0
+        ? 'Unable to reach the server.'
+        : 'Unable to load the environment.';
+    // Keep one toast on screen when several queries fail in a row.
+    dismissToast(envQueryErrorToast.current);
+    envQueryErrorToast.current = showToast(message, 'error');
+  };
+
   // Request environment data from the server
   const sendEnvQuery = (envIDs, showAll) => {
     // This kicks off a new stream of events from the socket so there's nothing
-    // to handle here. We might want to surface the error state.
+    // to handle here on success.
     if (!sessionInfo.id) {
       return;
     }
     if (envIDs.length == 1) {
-      $.post(
+      return $.post(
         correctPathname() + 'env/' + envIDs[0],
         JSON.stringify({
           sid: sessionInfo.id,
         })
-      ).fail((xhr) => {
-        document.open();
-        document.write(xhr.responseText);
-        document.close();
-      });
+      ).fail(onEnvQueryError);
     } else if (envIDs.length > 1) {
-      $.post(
+      return $.post(
         correctPathname() + 'compare/' + envIDs.join('+'),
         JSON.stringify({
           sid: sessionInfo.id,
           show_all: !!showAll,
         })
-      ).fail((xhr) => {
-        document.open();
-        document.write(xhr.responseText);
-        document.close();
-      });
+      ).fail(onEnvQueryError);
     }
   };
 
@@ -476,17 +482,6 @@ const ApiProvider = ({ children }) => {
   // ------- //
   // Effects //
   // ------- //
-
-  // Redirect for POST request errors
-  useEffect(() => {
-    $(document).on('ajaxError', () => {
-      window.location.href = correctPathname() + 'error/500';
-    });
-
-    return () => {
-      $(document).off('ajaxError');
-    };
-  }, []);
 
   // connect on mount, disconnect on unmount
   useEffect(() => {
