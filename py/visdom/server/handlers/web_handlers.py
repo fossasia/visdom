@@ -1211,6 +1211,7 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
+
     @staticmethod
     def wrap_func(handler, args):
         UpdateHandler.validate_request(args)
