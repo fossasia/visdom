@@ -255,8 +255,10 @@ def test_setup_polling_uses_merged_socket_setup():
         (True, "_run_polling"),
     ],
 )
-def test_setup_socket_selects_daemon_runner(polling, runner_name):
+def test_setup_socket_selects_daemon_runner(polling, runner_name, monkeypatch):
     client = _client()
+    runner = mock.Mock()
+    monkeypatch.setattr(client, runner_name, runner)
     thread = mock.Mock()
 
     with mock.patch.object(
@@ -264,11 +266,11 @@ def test_setup_socket_selects_daemon_runner(polling, runner_name):
     ) as thread_class:
         client.setup_socket(polling=polling)
 
-    thread_class.assert_called_once_with(
-        target=getattr(client, runner_name),
-        name="Visdom-Socket-Thread",
-        daemon=True,
-    )
+    options = thread_class.call_args.kwargs
+    assert options["name"] == "Visdom-Socket-Thread"
+    assert options["daemon"] is True
+    options["target"]()
+    runner.assert_called_once_with()
     thread.start.assert_called_once_with()
     assert client.socket_thread is thread
 
