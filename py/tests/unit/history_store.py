@@ -140,6 +140,37 @@ def test_failed_batch_can_be_retried_without_duplicate_points(tmp_path, failure)
     assert [p["x"] for p in store.read("main", "loss")] == [1, 2, 3]
 
 
+def test_other_writer_appends_after_rollback(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = ScalarHistoryStore(tmp_path)
+    other = ScalarHistoryStore(tmp_path)
+    store.append("main", "loss", "", [1], [10])
+    path = store._window_path("main", "loss")
+    started = threading.Event()
+
+    def append_other():
+        started.set()
+        other.append("main", "loss", "", [3], [30])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def fail_after_write(*args):
+            nonlocal writer
+            writer = pool.submit(append_other)
+            assert started.wait(5)
+            with pytest.raises(TimeoutError):
+                writer.result(timeout=0.2)
+            raise OSError("failed before close")
+
+        writer = None
+        with patch.object(store._index(path), "appended", fail_after_write):
+            with pytest.raises(OSError, match="failed before close"):
+                store.append("main", "loss", "", [2], [20])
+        writer.result(timeout=5)
+    assert [p["x"] for p in store.read("main", "loss")] == [1, 3]
+
+
 def test_rollback_does_not_truncate_a_replacement_archive(tmp_path):
     store = ScalarHistoryStore(tmp_path)
     store.append("main", "loss", "", [1], [10])

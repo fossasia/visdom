@@ -15,7 +15,9 @@ Python client in between.
 
 import asyncio
 import json
+import logging
 import os
+import secrets
 from typing import Optional
 
 import tornado.escape
@@ -78,6 +80,7 @@ class _CaptureHandler:
     """
 
     def __init__(self, handler):
+        self.changed = False
         self._handler = handler
         self.status_code = 200
         self.written = []
@@ -120,7 +123,7 @@ async def _replay_calls_paced(calls, send, delay=None):
             await send(msg, endpoint)
         except Exception as exc:
             errors.append(
-                f"{endpoint} (win={msg['win']!r}) failed: {type(exc).__name__}: {exc}"
+                f"call {index}: {endpoint} (win={msg['win']!r}) failed: {type(exc).__name__}: {exc}"
             )
         else:
             replayed += 1
@@ -381,25 +384,52 @@ class RestoreRunHandler(BaseHandler):
         calls = retarget_calls(calls, eid)
 
         await ensure_env_loaded(self, eid)
-        capture = _CaptureHandler(self)
-        summary = await _replay_calls_paced(
-            calls,
-            lambda msg, endpoint: self._dispatch_call(capture, msg, endpoint, eid),
-            delay=delay,
-        )
+        # A retry saves the existing live environment. It must never fall
+        # through to dispatch, even when its token is stale or malformed.
+        pending = self.server_state.pending_restore_saves
+        key = (json_path, metadata.get("run_id"), eid)
+        if "retry_token" in args:
+            token = args["retry_token"]
+            entry = pending.get(token) if isinstance(token, str) else None
+            if not entry or entry[0] != key or entry[1] != self._revision(eid):
+                self.set_status(409)
+                self.write_json({"error": "restore retry is no longer available"})
+                return
+            # Reserve the token before awaiting storage so two concurrent
+            # retries cannot both consume it.
+            pending.pop(token)
+            summary = entry[2].copy()
+            changed = True
+        else:
+            token = None
+            capture = _CaptureHandler(self)
+            summary = await _replay_calls_paced(
+                calls,
+                lambda msg, endpoint: self._dispatch_call(capture, msg, endpoint, eid),
+                delay=delay,
+            )
+            changed = capture.changed
 
         warning = run_event_consistency_warning(metadata, event_count)
-        # If every write failed, saving an unchanged or missing environment
-        # can mask the replay errors (for example when the disk is full).
-        if summary["replayed"] and eid in self.state:
+        if changed and eid in self.state:
+            revision = self._revision(eid)
             try:
-                await save_env_off_loop(self, eid)
-            except OSError:
-                # Retain the error status and tell the caller which calls
-                # already ran so it can avoid repeating successful appends.
+                saved = await save_env_off_loop(self, eid)
+            except Exception:
+                logging.exception("Could not save restored environment")
+                saved = False
+            if not saved:
                 self.set_status(500)
                 unsaved = "The replayed plots are in memory but could not be saved."
                 warning = f"{warning} {unsaved}" if warning else unsaved
+                # Bound both the number and size of retained failures. A run
+                # can contain thousands of errors with user-supplied messages.
+                if token is not None or len(json.dumps(summary)) <= 65536:
+                    token = token or secrets.token_urlsafe()
+                    if len(pending) >= 16:
+                        pending.pop(next(iter(pending)))
+                    pending[token] = (key, revision, summary.copy())
+                    summary["retry_token"] = token
             broadcast_envs(self)
 
         summary.update(
@@ -413,6 +443,19 @@ class RestoreRunHandler(BaseHandler):
         )
         self.write_json(summary)
 
+    def _revision(self, eid):
+        # Remember only a fingerprint, never retain the environment itself.
+        env = self.state.get(eid)
+        if env is None:
+            return None
+        return id(env), hash(
+            tuple(
+                (win, id(pane), repr(pane.get("contentID")), repr(pane.get("version")))
+                for win, pane in env["jsons"].items()
+                if isinstance(pane, dict)
+            )
+        )
+
     async def _dispatch_call(self, capture, msg, endpoint, eid):
         """Dispatch one captured call through the normal server handlers."""
         from visdom.server.handlers.web_handlers import PostHandler, UpdateHandler
@@ -420,7 +463,16 @@ class RestoreRunHandler(BaseHandler):
         capture.reset()
         msg = dict(msg, eid=eid)
         dispatcher = {"events": PostHandler, "update": UpdateHandler}[endpoint]
-        await dispatcher.dispatch(capture, msg, eid)
+        # An archived replot publishes a new pane before attempting its
+        # own save. Even a failed dispatch can therefore require a save.
+        win = msg["win"]
+        before = self.state.get(eid, {}).get("jsons", {}).get(win)
+        try:
+            await dispatcher.dispatch(capture, msg, eid)
+        finally:
+            after = self.state.get(eid, {}).get("jsons", {}).get(win)
+            if after is not before:
+                capture.changed = True
 
         expected_win = msg.get("win")
         response = capture.written[-1] if capture.written else None
@@ -430,4 +482,5 @@ class RestoreRunHandler(BaseHandler):
                     endpoint, expected_win, capture.status_code, capture.written
                 )
             )
+        capture.changed = True
         return response

@@ -177,6 +177,7 @@ class ServerState:
     ):
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
+        self.pending_restore_saves = {}
         self.subs = subs
         self.sources = sources
         self.storage = storage
