@@ -113,12 +113,19 @@ class TestToFloat(unittest.TestCase):
     def test_multi_element_sequence_is_none(self):
         self.assertIsNone(VisdomLightningLogger._to_float([1, 2]))
 
-    def test_runtime_error_from_dunder_float_is_none(self):
-        class _NonScalar:
-            def __float__(self):
-                raise RuntimeError("cannot convert to scalar")
+    def test_overflow_int_is_none(self):
+        self.assertIsNone(VisdomLightningLogger._to_float(10**400))
 
-        self.assertIsNone(VisdomLightningLogger._to_float(_NonScalar()))
+    def test_scalar_runtime_error_propagates(self):
+        class _FailingScalar:
+            def numel(self):
+                return 1
+
+            def __float__(self):
+                raise RuntimeError("cuda device error")
+
+        with self.assertRaises(RuntimeError):
+            VisdomLightningLogger._to_float(_FailingScalar())
 
     @unittest.skipUnless(find_spec("torch"), "torch is not installed")
     def test_non_scalar_torch_tensors_are_none(self):

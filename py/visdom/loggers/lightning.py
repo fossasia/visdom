@@ -110,9 +110,18 @@ class VisdomLightningLogger(Logger):
     def _to_float(value):
         """Coerce a logged value to a plottable float, or None if it is
         not numeric (a string, None, a multi-element array, ...)."""
+        if not isinstance(value, type):
+            numel = getattr(value, "numel", None)
+            if callable(numel):
+                try:
+                    n = numel()
+                except TypeError:
+                    n = None
+                if isinstance(n, int) and not isinstance(n, bool) and n != 1:
+                    return None
         try:
             return float(value)
-        except (TypeError, ValueError, RuntimeError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _plot(self, key, x, value):
