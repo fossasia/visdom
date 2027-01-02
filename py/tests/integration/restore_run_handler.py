@@ -28,7 +28,7 @@ from visdom.server.handlers import tracking_restore_handler
 from visdom.server.workspace_manager import WorkspaceAuthError
 
 from testutils.http import VisdomHTTPTestCase
-from testutils.payloads import content_args
+from testutils.payloads import content_args, plot_data, window_args
 
 pytestmark = pytest.mark.integration
 
@@ -89,6 +89,59 @@ class RestoreRunCase(VisdomHTTPTestCase):
 
 
 class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
+    def test_restore_rebuilds_an_archive_in_the_target_environment(self):
+        xs = list(range(21))
+        ys = [None if i == 8 else i * 2 for i in xs]
+        create = window_args(
+            [plot_data(x=xs[:10], y=ys[:10])],
+            win="loss",
+            eid="orig",
+            opts={"max_points": 5, "archive_history": True},
+        )
+        append = window_args([plot_data(x=xs[10:], y=ys[10:])], win="loss", eid="orig")
+        append["append"] = True
+        path = self.write_run(
+            "rolling",
+            [
+                {"endpoint": "events", "msg": create},
+                {"endpoint": "update", "msg": append},
+            ],
+        )
+        response = self.post_json("/restore_run", {"path": path, "eid": "restored"})
+        assert response.code == 200
+        result = json.loads(response.body)
+        assert result["replayed"] == 2 and result["failed"] == 0, result
+        assert "orig" not in self._app.state
+        live = self.get_win_data("loss", eid="restored")["content"]["data"][0]
+        assert live["x"] == xs[-5:] and live["y"] == ys[-5:]
+        page = self.post_json(
+            "/win_data", {"eid": "restored", "win": "loss", "history": {}}
+        )
+        assert page.code == 200
+        points = json.loads(page.body)["points"]
+        assert [(p["x"], p["y"]) for p in points] == list(zip(xs, ys))
+
+    def test_restore_reports_a_failed_archive_write_and_continues(self):
+        create = window_args(
+            win="loss", opts={"max_points": 2, "archive_history": True}
+        )
+        path = self.write_run(
+            "rolling",
+            [
+                {"endpoint": "events", "msg": create},
+                {"endpoint": "events", "msg": content_args("text", "done", win="ok")},
+            ],
+        )
+        with patch(
+            "visdom.server.scalar_history._append", side_effect=OSError("disk full")
+        ):
+            response = self.post_json("/restore_run", {"path": path, "eid": "restored"})
+        assert response.code == 200
+        result = json.loads(response.body)
+        assert result["replayed"] == 1 and result["failed"] == 1
+        assert "loss" in result["errors"][0]
+        assert set(self.panes("restored")) == {"ok"}
+
     def test_a_create_and_an_append_replay_into_a_fresh_env(self):
         calls = [
             {
@@ -209,6 +262,40 @@ class TestRestoreRunReplaysIntoTheApplication(RestoreRunCase):
         self.assertEqual(resp.code, 200, resp.body)
         self.assertEqual(json.loads(resp.body)["eid"], "original_env")
         self.assertEqual(len(self.panes("original_env")), 1)
+
+    def test_an_unescaped_eid_replays_into_its_escaped_env(self):
+        for eid, escaped in (
+            ("exp/run1", "exp_run1"),
+            ("exp\\run2", "exp_run2"),
+            ("exp\nrun3", "exp-run3"),
+            (" exp_run4 ", "exp_run4"),
+        ):
+            self.create_text_window(eid=escaped, win="notes")
+            calls = [
+                {
+                    "endpoint": "events",
+                    "msg": content_args("text", "epoch 0", win="w1", eid=eid),
+                },
+                {
+                    "endpoint": "update",
+                    "msg": {
+                        "win": "w1",
+                        "eid": eid,
+                        "data": [{"type": "text", "content": "epoch 1"}],
+                    },
+                },
+            ]
+            rel_path = self.write_run("run_" + escaped, calls)
+            for body in ({"path": rel_path}, {"path": rel_path, "eid": eid}):
+                with self.subTest(body=body):
+                    resp = self.post_json("/restore_run", body)
+
+                    self.assertEqual(resp.code, 200, resp.body)
+                    self.assertEqual(json.loads(resp.body)["eid"], escaped)
+                    self.assertNotIn(eid, self._app.state)
+                    saved = self._app.storage.load_env(escaped)["jsons"]
+                    self.assertEqual(set(saved), {"notes", "w1"})
+                    self.assertEqual(saved["w1"]["content"], "epoch 0<br>epoch 1")
 
     def test_broadcasts_the_new_environment_to_env_state(self):
         calls = [
@@ -564,6 +651,38 @@ class TestRestoreRunRejectsBadInput(RestoreRunCase):
                     "endpoint": "update",
                     "msg": {"win": "w1", "opts": {}, "layout_create": "nope"},
                 }
+            ],
+        )
+
+        resp = self.post_json("/restore_run", {"path": rel_path, "eid": "untouched"})
+
+        self.assertEqual(resp.code, 422)
+        self.assertNotIn("untouched", self._app.state)
+
+    def test_a_later_non_object_opts_create_is_rejected_before_dispatch(self):
+        """Checked up front, so the first call doesn't leave a partial restore."""
+        rel_path = self.write_run(
+            "run_bad_opts_create",
+            [
+                {
+                    "endpoint": "events",
+                    "msg": {
+                        "win": "w1",
+                        "data": [{"x": [1], "y": [1], "type": "scatter"}],
+                        "layout": {},
+                        "opts": {},
+                    },
+                },
+                {
+                    "endpoint": "update",
+                    "msg": {
+                        "win": "w1",
+                        "data": [{"x": [2], "y": [2]}],
+                        "append": True,
+                        "opts": {},
+                        "opts_create": "nope",
+                    },
+                },
             ],
         )
 

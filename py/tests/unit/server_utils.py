@@ -105,12 +105,8 @@ def test_extract_eid(args, eid):
 
 
 @pytest.mark.parametrize("empty", ["", " ", "   ", "\t "], ids=repr)
-def test_extract_eid_rejects_an_empty_eid(empty):
-    """An eid that strips down to nothing would make a nameless env."""
-    with pytest.raises(tornado.web.HTTPError) as err:
-        extract_eid({"eid": empty})
-    assert err.value.status_code == 400
-    assert err.value.reason == "eid must not be empty"
+def test_extract_eid_defaults_to_main_for_blank_strings(empty):
+    assert extract_eid({"eid": empty}) == "main"
 
 
 @pytest.mark.parametrize("bad", [5, 1.5, True, [], ["main"], {}, {"a": 1}], ids=repr)
@@ -173,6 +169,40 @@ def test_layout_create_only_fills_in_the_empty_layout_an_append_sends():
     assert create_args_for_append(both)["layout"] == {"title": "explicit"}
 
     assert create_args_for_append({"data": []})["layout"] == {}
+
+
+def test_a_created_heatmap_gets_the_default_for_a_null_colorscale_only():
+    traces = [
+        {"type": "heatmap", "colorscale": None},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    args = {"data": traces}
+    assert create_args_for_append(args)["data"] == [
+        {"type": "heatmap", "colorscale": "Viridis"},
+        {"type": "heatmap", "colorscale": "Hot"},
+        {"type": "heatmap"},
+        {"type": "scatter", "colorscale": None},
+    ]
+    assert traces[0]["colorscale"] is None, "the request itself is left alone"
+
+
+def test_append_takes_opts_create_under_the_opts_it_sends():
+    args = {"data": [], "opts": {"xlabel": "epoch"}, "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(args)["opts"] == {"xlabel": "epoch", "title": "Loss"}
+
+    empty = {"data": [], "opts": {"title": ""}, "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(empty)["opts"]["title"] == ""
+
+    no_opts = {"data": [], "opts_create": {"title": "Loss"}}
+    assert create_args_for_append(no_opts)["opts"] == {"title": "Loss"}
+
+
+def test_append_doesnt_name_the_pane_after_the_layout():
+    """As on a create: the layout's title isn't the pane's, which comes from opts."""
+    args = {"data": [], "opts": {}, "layout_create": {"title": {"text": "Inner"}}}
+    assert create_args_for_append(args)["opts"] == {}
 
 
 # --------------------------------------------------------------- stringify ----

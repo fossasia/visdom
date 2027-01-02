@@ -15,16 +15,38 @@ missing envs and windows, twenty creations in a row, empty and enormous and
 markup-bearing content, and the pages that render straight from state.
 """
 
+import json
 import logging
 import os
 import unittest
+import urllib.parse
 
 import pytest
+
+from visdom.utils.server_utils import LazyEnvData
 
 from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
 
 pytestmark = pytest.mark.integration
+
+
+class TestRootBaseURL(VisdomHTTPTestCase):
+    app_kwargs = {"base_url": "/"}
+
+    def test_events_endpoint_works_with_root_base_url(self):
+        response = self.post_json(
+            "/events",
+            {
+                "data": [{"type": "text", "content": "root base URL"}],
+                "eid": "main",
+                "layout": {},
+            },
+        )
+
+        self.assertEqual(response.code, 200)
+        window_id = response.body.decode()
+        self.assertIn(window_id, self._app.state["main"]["jsons"])
 
 
 class TestEnvIdEscaping(VisdomHTTPTestCase):
@@ -37,6 +59,10 @@ class TestEnvIdEscaping(VisdomHTTPTestCase):
 
     def test_forward_slash_becomes_underscore(self):
         self._assert_escaped_to("a/b", "a_b")
+
+    def test_env_page_escapes_environment_ids(self):
+        self._assert_escaped_to("a/b", "a_b")
+        self.assertEqual(self.fetch("/env/a%2Fb").code, 200)
 
     def test_backslash_becomes_underscore(self):
         self._assert_escaped_to("a\\b", "a_b")
@@ -72,42 +98,24 @@ class TestErrorRoutes(VisdomHTTPTestCase):
 
 
 class TestMalformedRequests(VisdomHTTPTestCase):
-    EMPTY_EIDS = ("", " ", "   ")
-
-    def test_creating_a_window_in_an_empty_env_is_a_bad_request(self):
-        for eid in self.EMPTY_EIDS:
+    def test_blank_eids_target_windows_in_main(self):
+        for eid in ("", "   ", "\t"):
             with self.subTest(eid=eid):
                 resp = self.post_json(
                     "/events",
                     {"eid": eid, "data": [{"type": "text", "content": "x"}]},
                 )
-                self.assertEqual(resp.code, 400)
-                self.assertIn("eid must not be empty", resp.reason)
+                self.assertEqual(resp.code, 200)
+                win = resp.body.decode()
+                self.assertTrue(self.win_exists(win, eid="main"))
+                self.assertTrue(self.win_exists(win, eid=eid))
+                self.assertEqual(
+                    self.update(win, [{"content": "y"}], eid=eid).code, 200
+                )
+                self.assertEqual(self.get_win_data(win, eid=eid)["content"], "x<br>y")
+                self.assertEqual(self.close_window(win, eid=eid).code, 200)
+                self.assertFalse(self.win_exists(win, eid="main"))
         self.assertNotIn("", self.get_envs())
-
-    def test_other_routes_refuse_an_empty_env_too(self):
-        win = self.create_text_window(content="kept")
-        requests = [
-            ("/update", {"eid": "", "win": win, "data": [{"content": "y"}]}),
-            (
-                "/update",
-                {
-                    "eid": "",
-                    "win": "new",
-                    "append": True,
-                    "data": [{"x": [1], "y": [2]}],
-                },
-            ),
-            ("/win_data", {"eid": "", "win": None, "data": "{}"}),
-            ("/win_data", {"eid": "", "win": None}),
-            ("/win_exists", {"eid": "", "win": win}),
-            ("/close", {"eid": "", "win": None}),
-        ]
-        for path, body in requests:
-            with self.subTest(path=path, body=body):
-                self.assertEqual(self.post_json(path, body).code, 400)
-        self.assertNotIn("", self.get_envs())
-        self.assertEqual(self.get_win_data(win)["content"], "kept")
 
     NON_STRING_EIDS = (5, 1.5, True, [1], {}, {"a": 1})
 
@@ -127,7 +135,12 @@ class TestMalformedRequests(VisdomHTTPTestCase):
                 with self.subTest(path=path, eid=eid):
                     resp = self.post_json(path, body)
                     self.assertEqual(resp.code, 400)
-                    self.assertIn("eid must be a string", resp.reason)
+                    expected = (
+                        "invalid required field: eid"
+                        if path in ("/win_data", "/win_exists", "/close")
+                        else "eid must be a string"
+                    )
+                    self.assertEqual(resp.reason, expected)
         self.assertEqual(self.get_envs(), envs_before)
         self.assertEqual(self.get_win_data(win)["content"], "kept")
 
@@ -277,6 +290,34 @@ class TestRenderedPages(VisdomHTTPTestCase):
         """Compare page sanitizes environment IDs containing surrounding whitespace."""
         self.assertEqual(self.fetch("/compare/%20main%20+main").code, 200)
 
+    def test_missing_env_pages_name_the_env_in_ascii(self):
+        """The 404 names the missing env, with non-ASCII characters escaped."""
+        for eid, shown in (
+            ("missing_env", "missing_env"),
+            ("two  spaces", "two  spaces"),
+            ("tab \t and  spaces", "tab and  spaces"),
+            ("测试", r"\u6d4b\u8bd5"),
+            ("🚀", r"\U0001f680"),
+            ("éàü", r"\xe9\xe0\xfc"),
+            ("a\x01b", r"a\x01b"),
+        ):
+            quoted = urllib.parse.quote(eid)
+            for path in (
+                f"/env/{quoted}",
+                f"/compare/main+{quoted}",
+                f"/compare/{quoted}+main",
+            ):
+                with self.subTest(path=path):
+                    resp = self.fetch(path)
+                    self.assertEqual(resp.code, 404)
+                    self.assertEqual(resp.reason, f"Environment '{shown}' not found")
+
+    def test_existing_non_ascii_env_pages_render(self):
+        self.create_text_window(eid="测试", content="ok")
+        quoted = urllib.parse.quote("测试")
+        self.assertEqual(self.fetch(f"/env/{quoted}").code, 200)
+        self.assertEqual(self.fetch(f"/compare/main+{quoted}").code, 200)
+
 
 class TestCompareEndpoint(VisdomHTTPTestCase):
     """Integration tests for POST ``/compare/<eids>`` payload validation."""
@@ -351,6 +392,44 @@ class TestCompareEndpoint(VisdomHTTPTestCase):
         self.assertEqual(resp.body, b"")
         self.assertEqual(subscriber.eid, ["main", "main"])
         self.assertEqual(subscriber.commands(), ["reload", "window", "layout"])
+
+
+class TestMalformedEnvFile(VisdomHTTPTestCase):
+    """An env file that is not shaped like an env is reported, not served."""
+
+    payload = {"jsons": [], "reload": {}}
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.env_path, "broken.json")
+        with open(self.path, "w") as fn:
+            json.dump(self.payload, fn)
+        self._app.state["broken"] = LazyEnvData(self._app.storage, "broken")
+        self.subscriber = FakeSocket(sid="valid-session-id")
+        self._app.subs[self.subscriber.sid] = self.subscriber
+
+    def assert_reported(self, resp, message):
+        self.assertEqual(resp.code, 200)
+        notes = [m for m in self.subscriber.sent if m.get("command") == "notification"]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["data"]["type"], "error")
+        self.assertEqual(notes[0]["data"]["message"], message)
+        with open(self.path) as fn:
+            self.assertEqual(json.load(fn), self.payload)
+
+    def test_opening_it_reports_an_invalid_env(self):
+        resp = self.post_json("/env/broken", {"sid": "valid-session-id"})
+        self.assert_reported(
+            resp, "Could not load environment: invalid environment JSON format"
+        )
+
+    def test_comparing_it_reports_an_invalid_env(self):
+        resp = self.post_json(
+            "/compare/main+broken", {"sid": "valid-session-id", "show_all": False}
+        )
+        self.assert_reported(
+            resp, "Could not compare environments: invalid environment JSON format"
+        )
 
 
 if __name__ == "__main__":

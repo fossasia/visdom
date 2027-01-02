@@ -94,6 +94,9 @@ def start_server(
     internal_ssl_certfile=None,
     internal_ssl_keyfile=None,
     env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+    *,
+    max_poll_queue_bytes=0,
+    max_poll_queue_messages=0,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
@@ -118,6 +121,8 @@ def start_server(
             save_interval=save_interval,
             save_threshold=save_threshold,
             env_idle_seconds=env_idle_seconds,
+            max_poll_queue_bytes=max_poll_queue_bytes,
+            max_poll_queue_messages=max_poll_queue_messages,
             internal_port=internal_port,
             internal_ssl_ctx=internal_ssl_ctx,
         )
@@ -217,6 +222,9 @@ async def _serve(
     internal_port=None,
     internal_ssl_ctx=None,
     env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+    *,
+    max_poll_queue_bytes=0,
+    max_poll_queue_messages=0,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 
@@ -237,6 +245,8 @@ async def _serve(
         save_interval=save_interval,
         save_threshold=save_threshold,
         env_idle_seconds=env_idle_seconds,
+        max_poll_queue_bytes=max_poll_queue_bytes,
+        max_poll_queue_messages=max_poll_queue_messages,
     )
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
@@ -271,7 +281,8 @@ async def _serve(
         logging.info(f"Internal endpoints on port {internal_port}")
 
     logging.info("Application Started")
-    logging.info(f"Working directory: {os.path.abspath(env_path)}")
+    work_dir = os.path.abspath(env_path) if env_path is not None else "None (in-memory)"
+    logging.info("Working directory: %s", work_dir)
 
     # Still registered: the graceful path below covers a signal or a normal
     # exit, this covers the ones that never unwind through it. The drain is
@@ -433,6 +444,20 @@ def main(print_func=None):
         "so a busy one is not left unsaved for a whole interval. 0 disables.",
     )
     parser.add_argument(
+        "-max_poll_queue_bytes",
+        type=int,
+        default=0,
+        help="Maximum queued payload bytes per HTTP polling session. "
+        "Close the session on overflow. 0 disables the limit.",
+    )
+    parser.add_argument(
+        "-max_poll_queue_messages",
+        type=int,
+        default=0,
+        help="Maximum queued messages per HTTP polling session. "
+        "Close the session on overflow. 0 disables the limit.",
+    )
+    parser.add_argument(
         "-env_idle_seconds",
         metavar="env_idle_seconds",
         type=int,
@@ -460,6 +485,8 @@ def main(print_func=None):
         "Must be used together with -ssl_certfile.",
     )
     FLAGS = parser.parse_args()
+    if FLAGS.max_poll_queue_bytes < 0 or FLAGS.max_poll_queue_messages < 0:
+        parser.error("polling queue limits must be non-negative")
 
     # Process base_url
     base_url = FLAGS.base_url if FLAGS.base_url != DEFAULT_BASE_URL else ""
@@ -517,6 +544,8 @@ def main(print_func=None):
         user_credential = {
             "username": username,
             "password": hash_password(client_hash),
+            # Derives the session token; the app does not keep it.
+            "client_hash": client_hash,
         }
 
         need_to_set_cookie = (
@@ -565,6 +594,8 @@ def main(print_func=None):
         save_interval=FLAGS.save_interval,
         save_threshold=FLAGS.save_threshold,
         env_idle_seconds=FLAGS.env_idle_seconds,
+        max_poll_queue_bytes=FLAGS.max_poll_queue_bytes,
+        max_poll_queue_messages=FLAGS.max_poll_queue_messages,
         internal_port=FLAGS.internal_port,
         internal_ssl_certfile=FLAGS.internal_ssl_certfile,
         internal_ssl_keyfile=FLAGS.internal_ssl_keyfile,

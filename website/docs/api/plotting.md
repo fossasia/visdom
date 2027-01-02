@@ -16,7 +16,7 @@ The exact inputs into the plotting functions vary, although most of them take as
 vis.scatter(X, Y=None, win=None, env=None, opts=None, update=None, name=None)
 ```
 
-This function draws a 2D or 3D scatter plot. It takes as input an `Nx2` or `Nx3` tensor `X` that specifies the locations of the `N` points in the scatter plot. An optional `N` tensor `Y` containing discrete labels that range between `1` and `K` can be specified as well — the labels will be reflected in the colors of the markers.
+This function draws a 2D or 3D scatter plot. It takes as input an `Nx2` or `Nx3` tensor `X` that specifies the locations of the `N` points in the scatter plot. An optional `N` tensor `Y` containing discrete labels that range between `1` and `K` can be specified as well — the labels will be reflected in the colors of the markers. Dates in `X` are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use `'append'` to append data, `'replace'` to use new data, or `'remove'` to remove the trace specified by `name`. Using `update='append'` will create a plot if it doesn't exist and append to the existing plot otherwise. If updating a single trace, use `name` to specify the name of the trace to be updated. Update data that is all NaN is ignored (can be used for masking update).
 
@@ -52,7 +52,7 @@ vis.scatter(X=np.random.rand(20, 2), win=win, update='append')
 | `opts.markercolor` | `nil` | Color per marker (`torch.*Tensor`) |
 | `opts.markerborderwidth` | `0.5` | Marker border line width (`float`) |
 | `opts.legend` | — | Table containing legend names |
-| `opts.textlabels` | `None` | Text label for each point (`list`) |
+| `opts.textlabels` | `None` | Text label for each point (`list` or `ndarray`) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 | `opts.traceopts` | — | Dict mapping trace names to additional trace options |
 | `opts.webgl` | `false` | Use WebGL for plotting (`boolean`) |
@@ -94,7 +94,7 @@ vis.sunburst(
 vis.line(Y, X=None, win=None, env=None, opts=None, update=None, name=None)
 ```
 
-This function draws a line plot. It takes as input an `N` or `NxM` tensor `Y` that specifies the values of the `M` lines (that connect `N` points) to plot. It also takes an optional `X` tensor that specifies the corresponding x-axis values; `X` can be an `N` tensor (in which case all lines will share the same x-axis values) or have the same size as `Y`.
+This function draws a line plot. It takes as input an `N` or `NxM` tensor `Y` that specifies the values of the `M` lines (that connect `N` points) to plot. It also takes an optional `X` tensor that specifies the corresponding x-axis values; `X` can be an `N` tensor (in which case all lines will share the same x-axis values) or have the same size as `Y`. Dates (`datetime64`, `datetime` or `date` values) are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use `'append'` to append data, `'replace'` to use new data, or `'remove'` to remove the trace specified by `name`.
 
@@ -144,7 +144,7 @@ for epoch in range(2, 100):
 vis.stem(X, Y=None, win=None, env=None, opts=None)
 ```
 
-This function draws a stem plot. It takes as input an `N` or `NxM` tensor `X` that specifies the values of the `N` points in the `M` time series. An optional `N` or `NxM` tensor `Y` containing timestamps can be specified as well.
+This function draws a stem plot. It takes as input an `N` or `NxM` tensor `X` that specifies the values of the `N` points in the `M` time series. An optional `N` or `NxM` tensor `Y` containing timestamps can be specified as well. Timestamps can be numbers or dates, and times with a time zone are shown in UTC.
 
 ```python
 import numpy as np
@@ -191,11 +191,11 @@ vis.heatmap(
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.colormap` | `'Viridis'` | Colormap (`string`) |
+| `opts.colormap` | `'Viridis'` | Colormap (`string`); appending or prepending keeps the existing one unless given |
 | `opts.xmin` | `X:min()` | Clip minimum value (`number`) |
 | `opts.xmax` | `X:max()` | Clip maximum value (`number`) |
-| `opts.columnnames` | — | Table containing x-axis labels |
-| `opts.rownames` | — | Table containing y-axis labels |
+| `opts.columnnames` | — | `list` or `ndarray` containing x-axis labels |
+| `opts.rownames` | — | `list` or `ndarray` containing y-axis labels |
 | `opts.layoutopts` | — | Dict of additional layout options |
 | `opts.nancolor` | `None` | Color for plotting `NaN`s (`string`) |
 
@@ -206,6 +206,14 @@ vis.bar(X, Y=None, win=None, env=None, opts=None)
 ```
 
 This function draws a regular, stacked, or grouped bar plot. It takes as input an `N` or `NxM` tensor `X` that specifies the height of each bar.
+
+Datetime positions are serialized as ISO strings and bytes positions as decoded
+text. Fixed-length NumPy and Python durations are normalized to floating-point
+seconds, including fractional and negative values, with normal float precision.
+Generic unitless NumPy durations retain native integer counts; no seconds unit is
+assumed. Calendar-dependent month/year durations require explicit conversion to
+fixed-length units (or `opts.rownames`). Temporal NaT values and masked entries
+become JSON null. Explicit `opts.rownames` take precedence over `Y` positions.
 
 ```python
 import numpy as np
@@ -232,7 +240,7 @@ vis.bar(
 
 | Option | Description |
 |--------|-------------|
-| `opts.rownames` | Table containing x-axis labels |
+| `opts.rownames` | `list` or `ndarray` containing x-axis labels |
 | `opts.stacked` | Stack multiple columns in `X` |
 | `opts.legend` | Table containing legend labels |
 | `opts.layoutopts` | Dict of additional layout options |
@@ -243,7 +251,7 @@ vis.bar(
 vis.histogram(X, win=None, env=None, opts=None)
 ```
 
-This function draws a histogram of the specified data. It takes as input an `N` tensor `X`.
+This function draws a histogram of the specified data. It takes as input an `N` tensor `X`. Masked entries in a NumPy masked array are not counted.
 
 ```python
 import numpy as np
@@ -258,7 +266,7 @@ vis.histogram(
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `opts.numbins` | `30` | Number of bins (`number`) |
+| `opts.numbins` | One bin per sample, capped at 30; one bin for empty input | Number of bins (`number`) |
 | `opts.layoutopts` | — | Dict of additional layout options |
 
 ## vis.boxplot
@@ -372,7 +380,7 @@ vis.quiver(X=U, Y=V, opts=dict(title='Quiver Plot'))
 vis.mesh(X, Y=None, win=None, env=None, opts=None)
 ```
 
-This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`.
+This function draws a mesh plot from a set of vertices defined in an `Nx2` or `Nx3` matrix `X`, and polygons defined in an optional `Mx2` or `Mx3` matrix `Y`. In 2D, each row of `Y` is an edge between two vertices; without `Y`, the vertices outline one filled polygon.
 
 **Supported opts:**
 
@@ -430,3 +438,4 @@ vis.dual_axis_lines(X=X, Y1=Y1, Y2=Y2, opts=dict(
 | `opts.bottom` | Set the bottom margin |
 | `opts.right` | Set the right margin |
 | `opts.left` | Set the left margin |
+| `opts.xtype` | Type of the x-axis (`'linear'`, `'log'`, `'date'`, or `'category'`). Inferred automatically when `X` contains datetime (`'date'`) or string/categorical (`'category'`) values |

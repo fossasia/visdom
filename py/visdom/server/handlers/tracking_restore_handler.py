@@ -27,7 +27,6 @@ from visdom.tracking.restore import (
     SUPPORTED_REPLAY_ENDPOINTS,
     RunRestoreError,
     _iter_calls_from_event,
-    _replay_one,
     default_target_eid,
     iter_run_events,
     load_run_file,
@@ -43,10 +42,9 @@ from visdom.utils.server_utils import (
     check_auth,
     check_readonly_message,
     ensure_env_loaded,
-    register_window,
+    escape_eid,
     run_on_storage_executor,
     save_env_off_loop,
-    window,
 )
 
 #: Root directory for run files. Override with ``VISDOM_TRACKING_DIR``.
@@ -115,11 +113,17 @@ async def _replay_calls_paced(calls, send, delay=None):
     replayed = 0
     last_index = len(calls) - 1
     for index, call in enumerate(calls):
-        error = _replay_one(call, send)
-        if error is None:
-            replayed += 1
+        # Calls are validated up front. Await each dispatch so the next append
+        # sees the pane published by the preceding archive write.
+        msg, endpoint = call["msg"], call["endpoint"]
+        try:
+            await send(msg, endpoint)
+        except Exception as exc:
+            errors.append(
+                f"{endpoint} (win={msg['win']!r}) failed: {type(exc).__name__}: {exc}"
+            )
         else:
-            errors.append(error)
+            replayed += 1
         if delay and index < last_index:
             await asyncio.sleep(delay)
     return {
@@ -237,12 +241,12 @@ def _validate_calls_for_server_replay(calls):
                     "recorded call {0} (update) has append set but no "
                     "data".format(index)
                 )
-            layout_create = msg.get("layout_create", {})
-            if not isinstance(layout_create, dict):
-                raise RunRestoreError(
-                    "recorded call {0} (update) has a non-object "
-                    "layout_create".format(index)
-                )
+            for key in ("layout_create", "opts_create"):
+                if not isinstance(msg.get(key, {}), dict):
+                    raise RunRestoreError(
+                        "recorded call {0} (update) has a non-object "
+                        "{1}".format(index, key)
+                    )
 
 
 class RestoreRunHandler(BaseHandler):
@@ -373,7 +377,7 @@ class RestoreRunHandler(BaseHandler):
             self.write_json({"error": str(e)})
             return
 
-        eid = eid or default_target_eid(calls, metadata, None)
+        eid = escape_eid(eid or default_target_eid(calls, metadata, None))
         calls = retarget_calls(calls, eid)
 
         await ensure_env_loaded(self, eid)
@@ -398,20 +402,14 @@ class RestoreRunHandler(BaseHandler):
         )
         self.write_json(summary)
 
-    def _dispatch_call(self, capture, msg, endpoint, eid):
+    async def _dispatch_call(self, capture, msg, endpoint, eid):
         """Dispatch one captured call through the normal server handlers."""
-        capture.reset()
-        msg = dict(msg)
-        msg["eid"] = eid
-        if endpoint == "events":
-            p = window(msg)
-            register_window(capture, p, eid)
-        elif endpoint == "update":
-            from visdom.server.handlers.web_handlers import UpdateHandler
+        from visdom.server.handlers.web_handlers import PostHandler, UpdateHandler
 
-            UpdateHandler.wrap_func(capture, msg)
-        else:
-            raise RuntimeError("cannot replay a recorded {0!r} call".format(endpoint))
+        capture.reset()
+        msg = dict(msg, eid=eid)
+        dispatcher = {"events": PostHandler, "update": UpdateHandler}[endpoint]
+        await dispatcher.dispatch(capture, msg, eid)
 
         expected_win = msg.get("win")
         response = capture.written[-1] if capture.written else None
