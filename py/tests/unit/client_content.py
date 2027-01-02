@@ -1749,6 +1749,9 @@ def test_finish_experiment_defaults_to_finished(offline_client):
         lambda v: v.log_metrics({"acc": "abc"}),
         lambda v: v.log_metrics({"acc": True}),
         lambda v: v.log_metrics({"acc": 1}, step="abc"),
+        lambda v: v.log_metrics({1: 0.5}),
+        lambda v: v.experiment(name=123),
+        lambda v: v.experiment(description=["x"]),
     ],
     ids=[
         "params",
@@ -1758,6 +1761,9 @@ def test_finish_experiment_defaults_to_finished(offline_client):
         "string_value",
         "bool_value",
         "string_step",
+        "non_string_name",
+        "non_string_run_name",
+        "non_string_description",
     ],
 )
 def test_experiment_methods_reject_malformed_input(offline_client, call):
@@ -1765,9 +1771,19 @@ def test_experiment_methods_reject_malformed_input(offline_client, call):
         call(offline_client)
 
 
-def test_log_metrics_rejects_blank_metric_names(offline_client):
+@pytest.mark.parametrize(
+    "metrics, step",
+    [
+        ({" ": 1}, None),
+        ({"acc": 1}, float("nan")),
+        ({"acc": 1}, float("inf")),
+        ({"acc": 1}, 10**400),
+    ],
+    ids=["blank_name", "nan_step", "inf_step", "huge_step"],
+)
+def test_log_metrics_rejects_out_of_range_input(offline_client, metrics, step):
     with pytest.raises(ValueError):
-        offline_client.log_metrics({" ": 1})
+        offline_client.log_metrics(metrics, step=step)
 
 
 def test_log_metrics_accepts_torch_tensors(offline_client):

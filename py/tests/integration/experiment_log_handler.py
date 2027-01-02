@@ -386,6 +386,9 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
             {"action": "metrics", "metrics": {"acc": True}},
             {"action": "metrics", "metrics": {" ": 1}},
             {"action": "metrics", "metrics": {"acc": 1}, "step": "abc"},
+            {"action": "metrics", "metrics": {"acc": 1}, "step": float("nan")},
+            {"action": "metrics", "metrics": {"acc": 1}, "step": float("inf")},
+            {"action": "metrics", "metrics": {"acc": 1}, "step": 10**400},
             {"name": 123},
             {"description": ["x"]},
         ):
@@ -397,7 +400,12 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
     def test_fractional_step_and_missing_value_are_accepted(self):
         resp = self.post_json(
             "/experiments/log",
-            {"eid": "main", "action": "metrics", "metrics": {"acc": None}, "step": 0.5},
+            {
+                "eid": "main",
+                "action": "metrics",
+                "metrics": {"acc": None, "loss": float("nan")},
+                "step": 0.5,
+            },
         )
         self.assertEqual(resp.code, 200)
 

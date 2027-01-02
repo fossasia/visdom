@@ -2374,13 +2374,21 @@ class ExperimentLogHandler(BaseHandler):
         return value
 
     @staticmethod
-    def _is_number(value):
-        """Whether ``value`` is a real number; ``bool`` is not one here."""
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    def _is_number(value, finite=False):
+        """Whether ``value`` is a real number (``finite``: one a float holds)."""
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return False
+        if not finite:
+            return True
+        try:
+            number = float(value)
+        except OverflowError:
+            return False
+        return math.isfinite(number)
 
     @staticmethod
     def _validate_metrics(metrics, step):
-        """Reject blank metric names and values or steps that are not numbers."""
+        """Reject blank metric names, non-number values and non-finite steps."""
         for key, value in metrics.items():
             if not key.strip():
                 raise tornado.web.HTTPError(
@@ -2390,8 +2398,8 @@ class ExperimentLogHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="metric {0!r} must be a number".format(key)
                 )
-        if step is not None and not ExperimentLogHandler._is_number(step):
-            raise tornado.web.HTTPError(400, reason="'step' must be a number")
+        if step is not None and not ExperimentLogHandler._is_number(step, True):
+            raise tornado.web.HTTPError(400, reason="'step' must be a finite number")
 
     @staticmethod
     async def wrap_func(handler, args):
