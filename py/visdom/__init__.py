@@ -4137,7 +4137,8 @@ class Visdom(object):
         """
         assert win is not None, "update_image_slider requires a window id"
         if isinstance(index, list):
-            index = np.array(index)
+            # Keep the mask of a masked element so it is rejected, not unwrapped.
+            index = np.ma.array(index)
         index = _coerce_image_slider_index(index)
         return self._send(
             {

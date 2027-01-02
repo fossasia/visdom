@@ -142,6 +142,30 @@ def test_client_payload_coerces_single_element_lists(capture_send, offline_clien
         offline_client.update_image_slider("win_a", [])
 
 
+@pytest.mark.parametrize(
+    "masked_index",
+    [
+        np.ma.array([7], mask=[True]),
+        np.ma.array(7, mask=True),
+        np.ma.masked,
+    ],
+    ids=["masked-array", "masked-0d", "masked-scalar"],
+)
+def test_client_payload_rejects_masked_indexes(offline_client, masked_index):
+    with pytest.raises(ValueError, match="masked"):
+        offline_client.update_image_slider("win_a", masked_index)
+
+
+@pytest.mark.parametrize(
+    "masked_item",
+    [np.ma.array([7], mask=[True]), np.ma.masked],
+    ids=["masked-array", "masked-scalar"],
+)
+def test_client_payload_rejects_masked_list_items(offline_client, masked_item):
+    with pytest.raises(ValueError, match="masked"):
+        offline_client.update_image_slider("win_a", [masked_item])
+
+
 def test_client_payload_coerces_torch_scalar_tensors(capture_send):
     torch = pytest.importorskip("torch")
     cases = [
