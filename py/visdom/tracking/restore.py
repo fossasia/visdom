@@ -171,7 +171,16 @@ def validate_delay(delay: Optional[float]) -> Optional[float]:
         return None
     if isinstance(delay, bool) or not isinstance(delay, (int, float)):
         raise ValueError("delay must be a number of seconds, got {0!r}".format(delay))
-    value = float(delay)
+    try:
+        value = float(delay)
+    except OverflowError:
+        try:
+            rendered = repr(delay)
+        except ValueError:
+            rendered = "<int>"
+        raise ValueError(
+            "delay must be a finite number of seconds, got {0}".format(rendered)
+        ) from None
     if not math.isfinite(value):
         raise ValueError(
             "delay must be a finite number of seconds, got {0!r}".format(delay)
