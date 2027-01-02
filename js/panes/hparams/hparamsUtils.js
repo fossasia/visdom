@@ -413,6 +413,38 @@ function distinctValues(records, accessor) {
   return { values: Array.from(seen.values()), missing };
 }
 
+function rangeSliderSpec(min, max, integral) {
+  const span = max - min;
+  if (!Number.isFinite(span)) return { normalized: true, step: 1 };
+
+  // Size ticks for the widest gap between consecutive doubles anywhere in
+  // the range, including positions between recorded values. At a power of
+  // two the gap on the inside of the endpoint is half the gap above it.
+  const magnitude = Math.max(Math.abs(min), Math.abs(max));
+  const exponent = Math.floor(Math.log2(magnitude));
+  const spacing = Math.max(
+    Number.MIN_VALUE,
+    2 ** (magnitude > 2 ** exponent ? exponent - 52 : exponent - 53)
+  );
+  const step = Math.max(1, spacing);
+  if (
+    integral &&
+    Number.isSafeInteger(span / step) &&
+    min % step === 0 &&
+    max % step === 0
+  ) {
+    return { normalized: false, step };
+  }
+
+  // Choose a divisor of 100 so both endpoints stay on the grid. Allow one
+  // extra unit for rounding subnormal offsets before adding them to min.
+  const availableSteps = span / (spacing + Number.MIN_VALUE);
+  const percent = [1, 2, 4, 5, 10, 20, 25, 50].find(
+    (tick) => 100 / tick <= availableSteps
+  );
+  return { normalized: true, step: percent || 50 };
+}
+
 export function buildFilterSpecs(records, columns) {
   const specs = [];
   (columns || []).forEach((col) => {
@@ -424,7 +456,6 @@ export function buildFilterSpecs(records, columns) {
     if (numericColumn && values.length > 2) {
       const extent = numericExtent(records, col.accessor);
       const integral = values.every((value) => Number.isInteger(value));
-      const span = extent.max - extent.min;
       specs.push({
         id: col.id,
         label: col.label,
@@ -433,7 +464,7 @@ export function buildFilterSpecs(records, columns) {
         kind: 'range',
         min: extent.min,
         max: extent.max,
-        step: integral ? 1 : span / 100 || 1,
+        ...rangeSliderSpec(extent.min, extent.max, integral),
         missing,
       });
       return;
