@@ -1547,6 +1547,7 @@ to construct the `M` boxplots.
 The following plot-specific `opts` are currently supported:
 
 - `opts.legend`: labels for each of the columns in `X`
+- `opts.orientation`: `v` for vertical (default) or `h` for horizontal boxplots. Horizontal plots place samples on the x-axis and column labels on the y-axis, with a unified hover tooltip and automatic category-label margins by default. Override these defaults using `opts.layoutopts`.
 - `opts.layoutopts`  : `dict` of any additional options that the graph backend accepts for a layout. For example `layoutopts = {'plotly': {'legend': {'x':0, 'y':0}}}`.
 
 #### vis.violin

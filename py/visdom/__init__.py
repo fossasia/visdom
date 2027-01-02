@@ -6131,6 +6131,7 @@ class Visdom(object):
 
         The following plot-specific `opts` are currently supported:
         - `opts.legend`: labels for each of the columns in `X`
+        - `opts.orientation`: `v` (vertical, default) or `h` (horizontal)
         """
 
         # np.ma.asarray, not np.asarray: a masked array's mask marks entries
@@ -6162,17 +6163,28 @@ class Visdom(object):
                 len(opts["legend"]) == X.shape[1]
             ), "number of legend labels must match number of columns"
 
+        orientation = opts.get("orientation")
+        if orientation is None:
+            orientation = "v"
+        if not isinstance(orientation, str) or orientation not in ("v", "h"):
+            raise ValueError(
+                "opts.orientation must be 'v' (vertical) or 'h' (horizontal)"
+            )
+        axis = "x" if orientation == "h" else "y"
+
         data = []
         for k in range(X.shape[1]):
             column = X.take(k, 1)
             _data = {
-                "y": (
+                axis: (
                     column.compressed().tolist()
                     if np.ma.is_masked(column)
                     else column.tolist()
                 ),
                 "type": "box",
             }
+            if orientation == "h":
+                _data["orientation"] = "h"
             if opts.get("legend") is not None:
                 _data["name"] = opts["legend"][k]
             else:
@@ -6180,12 +6192,21 @@ class Visdom(object):
 
             data.append(_data)
 
+        layout = _opts2layout(opts)
+        if orientation == "h":
+            # Separate horizontal statistics can overlap and rotate. A unified
+            # tooltip keeps them readable; grow the margin for category labels.
+            layout.setdefault("hovermode", "y unified")
+            yaxis = layout.setdefault("yaxis", {})
+            if isinstance(yaxis, dict):
+                yaxis.setdefault("automargin", True)
+
         return self._send(
             {
                 "data": data,
                 "win": win,
                 "eid": env,
-                "layout": _opts2layout(opts),
+                "layout": layout,
                 "opts": opts,
             }
         )
