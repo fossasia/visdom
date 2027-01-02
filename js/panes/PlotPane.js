@@ -253,6 +253,7 @@ var PlotPane = (props) => {
   const syncLastLayout = () => {
     const prevLayoutPair = lastLayoutRef.current;
     if (!prevLayoutPair) return;
+    lastLayoutRef.current = null;
     for (const key of Object.keys(prevLayoutPair.plotly)) {
       if (key !== 'shapes' && key !== 'annotations') {
         prevLayoutPair.source[key] = prevLayoutPair.plotly[key];
