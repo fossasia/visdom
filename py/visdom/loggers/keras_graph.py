@@ -70,8 +70,9 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
             "text": "",
             "showarrow": True,
             "arrowhead": 2,
-            "standoff": 10,
-            "startstandoff": 10,
+            # Zero standoffs keep short edges visible in dense graphs.
+            "standoff": 0,
+            "startstandoff": 0,
         }
         for source, target in edges
         if abs(coordinates[target][0] - coordinates[source][0]) <= 1
@@ -91,6 +92,7 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
             (sx + direction * 0.2, lane),
             (tx - direction * 0.2, lane),
             (tx - direction * 0.2, ty),
+            (tx, ty),
         ]
         for start, end in zip(points, points[1:]):
             shapes.append(
@@ -109,16 +111,16 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
             {
                 "x": tx,
                 "y": ty,
-                "ax": points[-1][0],
-                "ay": points[-1][1],
+                "ax": -30 * direction,
+                "ay": 0,
                 "xref": "x",
                 "yref": "y",
-                "axref": "x",
-                "ayref": "y",
+                "axref": "pixel",
+                "ayref": "pixel",
                 "text": "",
                 "showarrow": True,
                 "arrowhead": 2,
-                "standoff": 10,
+                "standoff": 0,
             }
         )
     graph_opts = deepcopy(opts or {})

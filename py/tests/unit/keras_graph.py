@@ -115,6 +115,37 @@ def test_residual_connection_uses_separate_lane_and_preserves_options():
     assert layout["annotations"][0]["text"] == "custom"
     assert sent["traceopts"]["plotly"]["1"]["marker"]["color"] == "red"
     assert sent["traceopts"]["plotly"]["1"]["textposition"] == "top center"
-    assert len(layout["shapes"]) == 4
+    assert len(layout["shapes"]) == 5
     assert min(shape["y0"] for shape in layout["shapes"]) < 0
     assert layout["yaxis"]["range"][0] < min(shape["y0"] for shape in layout["shapes"])
+
+
+def test_deep_chain_adjacent_arrows_have_no_standoff():
+    inputs = keras.Input(shape=(3,))
+    x = inputs
+    for _ in range(60):
+        x = keras.layers.Dense(3)(x)
+    viz = Mock()
+    plot_keras_model(viz, keras.Model(inputs, x))
+    layout = viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"]
+    assert len(layout["annotations"]) == 60
+    assert all(a["standoff"] == a["startstandoff"] == 0 for a in layout["annotations"])
+
+
+def test_deep_residual_arrowhead_has_fixed_pixel_length():
+    inputs = keras.Input(shape=(3,))
+    x = inputs
+    for _ in range(25):
+        x = keras.layers.Dense(3)(x)
+    output = keras.layers.Add()([inputs, x])
+    viz = Mock()
+    plot_keras_model(viz, keras.Model(inputs, output))
+    layout = viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"]
+    skip = [a for a in layout["annotations"] if a["axref"] == "pixel"]
+    assert len(skip) == 1
+    assert skip[0]["ax"] == -30 and skip[0]["ay"] == 0
+    assert skip[0]["standoff"] == 0
+    assert any(
+        shape["x1"] == skip[0]["x"] and shape["y1"] == skip[0]["y"]
+        for shape in layout["shapes"]
+    )
