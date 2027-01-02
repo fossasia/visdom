@@ -153,8 +153,9 @@ async def write_if_archived(handler, args, eid, *, update_handler=None):
     win = args.get("win")
     if isinstance(win, (dict, list)):
         raise HTTPError(400, reason="invalid window id")
-    if creating and win is not None:
+    if win is not None:
         win = str(win)  # window() keys the published pane by its string id.
+        args = dict(args, win=win)
     locks = handler.history_locks
     key = (eid, win)
     requested = opts.get("archive_history", False)

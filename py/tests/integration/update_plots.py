@@ -640,6 +640,39 @@ class TestUnsupportedUpdate(PlotUpdateTestCase):
         resp = self.update("no_such_win", [{"type": "scatter", "x": [1], "y": [2]}])
         self.assertEqual(resp.body, b"win does not exist")
 
+    def test_update_accepts_integer_window_id_without_overwriting(self):
+        """window() stores win=42 under '42'; /update must match it."""
+        win = self.create_window(
+            [{"type": "scatter", "x": [1, 2], "y": [10, 20], "name": "t1"}],
+            win=42,
+            layout={"title": "int_win"},
+        )
+        self.assertEqual(win, "42")
+
+        append_resp = self.update(
+            42,
+            [{"type": "scatter", "x": [3], "y": [30], "name": "t1"}],
+            append=True,
+        )
+        self.assertEqual(append_resp.code, 200)
+        self.assertEqual(append_resp.body, b"42")
+        self.assertEqual(self.traces("42")[0]["x"], [1, 2, 3])
+
+        replace_resp = self.update(
+            42,
+            [{"type": "scatter", "x": [9], "y": [90], "name": "t1"}],
+            append=False,
+        )
+        self.assertEqual(replace_resp.code, 200)
+        self.assertEqual(replace_resp.body, b"42")
+        self.assertEqual(self.traces("42")[0]["x"], [9])
+
+    def test_update_rejects_unhashable_window_id(self):
+        for bad_win in ([], {}):
+            with self.subTest(win=bad_win):
+                resp = self.update(bad_win, [{"type": "scatter", "x": [1], "y": [2]}])
+                self.assertEqual(resp.code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

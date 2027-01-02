@@ -1152,6 +1152,12 @@ class UpdateHandler(BaseHandler):
         if eid not in handler.state:
             handler.state[eid] = {"jsons": {}, "reload": {}}
 
+        win = args["win"]
+        if isinstance(win, (dict, list)):
+            raise tornado.web.HTTPError(400, reason="invalid window id")
+        if win is not None:
+            args = dict(args, win=str(win))
+
         if args["win"] not in handler.state[eid]["jsons"]:
             # Append to a window that doesn't exist attempts to create
             # that window

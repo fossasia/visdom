@@ -430,3 +430,33 @@ class TestScalarHistory(VisdomHTTPTestCase):
             == 400
         )
         assert len(self.page()["points"]) == 3
+
+    def test_update_with_integer_window_id_appends_to_existing_archive(self):
+        """window() stores win=42 under '42'; updating with 42 keeps its archive."""
+        created = self.create_window(
+            [plot_data(name="train")],
+            win=42,
+            opts={"max_points": 2, "archive_history": True},
+        )
+        assert created == "42"
+        original_history_id = self.get_win_data("42")["history_id"]
+
+        response = self.update(
+            42,
+            [plot_data(x=[4], y=[7])],
+            append=True,
+            opts_create={"archive_history": True, "max_points": 2},
+        )
+        assert response.code == 200
+        assert response.body == b"42"
+        pane = self.get_win_data("42")
+        assert pane["history_id"] == original_history_id
+        assert pane["content"]["data"][0]["x"] == [3, 4]
+        page_resp = self.post_json(
+            "/win_data",
+            {"eid": "main", "win": "42", "history": {"offset": 0, "limit": 10}},
+        )
+        assert page_resp.code == 200
+        assert [p["x"] for p in json.loads(page_resp.body)["points"]] == [1, 2, 3, 4]
+        history_files = list((Path(self.env_path) / "history").rglob("*.jsonl"))
+        assert len(history_files) == 1
