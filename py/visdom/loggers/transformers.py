@@ -207,17 +207,12 @@ class VisdomCallback(TrainerCallback):
         for key, value in logs.items():
             if key == "epoch":
                 continue
+            numel = getattr(value, "numel", None)
+            if callable(numel) and numel() != 1:
+                continue
             try:
                 metrics[key] = float(value)
             except (TypeError, ValueError):
-                continue
-            except RuntimeError as e:
-                message_parts = (
-                    "only one element tensors can be converted",
-                    "elements cannot be converted",
-                )
-                if not any(part in str(e) for part in message_parts):
-                    raise
                 continue
         if not metrics:
             return
