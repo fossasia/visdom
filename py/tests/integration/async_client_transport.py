@@ -200,6 +200,48 @@ class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
         with open("%s/saved.json" % self.env_path) as handle:
             assert "w1" in json.load(handle)["jsons"]
 
+    @gen_test
+    async def test_set_window_data_round_trips_python_objects(self):
+        """The whole write path, over the real transport.
+
+        ``set_window_data`` used to send the pane as a bare object, which the
+        server's ``/win_data`` route rejects -- it reads the pane as JSON
+        text. A pane taken from ``get_window_data`` as Python objects has to
+        travel as that text for the write to land at all.
+        """
+        client = await self.connect()
+        await client.text("hello", win="w1")
+        pane = json.loads(await client.get_window_data("w1"))
+
+        await client.set_window_data({**pane, "content": "edited"}, win="w1")
+
+        assert self.panes("main")["w1"]["content"] == "edited"
+
+    @gen_test
+    async def test_set_window_data_echoes_the_text_get_window_data_returns(self):
+        """The JSON text ``get_window_data`` returns is sent through as-is."""
+        client = await self.connect()
+        await client.text("hello", win="w1")
+        text = await client.get_window_data("w1")
+
+        await client.set_window_data(text, win="w1")
+
+        assert self.panes("main")["w1"] == json.loads(text)
+
+    @gen_test
+    async def test_set_window_data_carries_nan_without_a_400(self):
+        """A NaN in the pane travels as null, so the write survives the route.
+
+        ``json.dumps`` alone would emit the invalid ``NaN`` token; the
+        encoder the rest of the client already uses writes ``null``.
+        """
+        client = await self.connect()
+        await client.text("hello", win="w1")
+
+        await client.set_window_data({"content": float("nan")}, win="w1")
+
+        assert self.panes("main")["w1"]["content"] is None
+
 
 class TestAsyncVisdomBackchannel(AsyncClientTestCase):
     """The real handshake, over a real socket, against the real routes."""

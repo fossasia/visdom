@@ -3087,9 +3087,15 @@ class Visdom(object):
         """
         This function sets all the window data for a specified window in
         an environment. Use `win=None` to set the data for all the windows in
-        the given environment. Env defaults to main. `data` should be as returned
-        from `get_window_data`.
+        the given environment. Env defaults to main. `data` may be Python
+        objects as parsed from `get_window_data`, or the JSON text
+        `get_window_data` returns unchanged.
         """
+        if not isstr(data):
+            # The server reads the pane as a JSON-encoded string, so a Python
+            # object sent as-is used to crash the route. Encode it with the
+            # same NaN-safe encoder the rest of the client already uses.
+            data = json.dumps(data, cls=NanSafeEncoder)
         return self._send(
             msg={"win": win, "eid": env, "data": data},
             endpoint="win_data",

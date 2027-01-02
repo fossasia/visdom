@@ -1440,10 +1440,24 @@ def test_management_routes(capture_send, call, endpoint, expected):
     assert sent["payload"] == expected
 
 
-def test_set_window_data_carries_the_payload(capture_send):
+def test_set_window_data_encodes_python_objects(capture_send):
     sent = capture_send(lambda v: v.set_window_data({"jsons": {}}, win="w1", env="e1"))
     assert sent["endpoint"] == "win_data"
-    assert sent["payload"]["data"] == {"jsons": {}}
+    assert sent["payload"]["data"] == '{"jsons": {}}'
+
+
+def test_set_window_data_passes_the_get_window_data_text_through(capture_send):
+    """``get_window_data`` returns the pane as JSON text; echo it unchanged."""
+    sent = capture_send(
+        lambda v: v.set_window_data('{"content": "kept"}', win="w1", env="e1")
+    )
+    assert sent["payload"]["data"] == '{"content": "kept"}'
+
+
+def test_set_window_data_encodes_nan_like_the_rest_of_the_client(capture_send):
+    """A NaN pane value travels as null, not as the invalid ``NaN`` token."""
+    sent = capture_send(lambda v: v.set_window_data({"v": float("nan")}, win="w1"))
+    assert sent["payload"]["data"] == '{"v": null}'
 
 
 def test_save_accepts_an_empty_list(capture_send):
