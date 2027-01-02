@@ -377,6 +377,18 @@ class TestMalformedEnvFile(VisdomHTTPTestCase):
             resp, "Could not compare environments: invalid environment JSON format"
         )
 
+    def test_failed_comparison_only_notifies_and_healthy_request_has_boundary(self):
+        session = {"sid": self.subscriber.sid}
+        broken = self.post_json("/compare/main+broken", session)
+        self.assertEqual(broken.code, 200)
+        self.assertEqual(
+            [msg["command"] for msg in self.subscriber.sent], ["notification"]
+        )
+        self.subscriber.messages.clear()
+        healthy = self.post_json("/compare/main+main", session)
+        self.assertEqual(healthy.code, 200)
+        self.assertEqual(self.subscriber.sent[-1]["command"], "layout")
+
 
 if __name__ == "__main__":
     unittest.main()

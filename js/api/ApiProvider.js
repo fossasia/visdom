@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { showToast } from '../toasts/toastEvents';
 import ApiContext from './ApiContext';
+import EnvRequests from './EnvRequests';
 import Poller from './Legacy';
 import serverPath from './serverPath';
 
@@ -12,6 +13,8 @@ const ApiProvider = ({ children }) => {
   const _socket = useRef(null);
   const apiHandlers = useRef(null);
   const pendingTagSync = useRef(null);
+  const envRequests = useRef(null);
+  if (!envRequests.current) envRequests.current = new EnvRequests();
 
   // ---------------- //
   // helper functions //
@@ -73,6 +76,8 @@ const ApiProvider = ({ children }) => {
       if (_socket.current !== transport) return;
       _socket.current = null;
       pendingTagSync.current = null;
+      envRequests.current.reset();
+      setSessionInfo({ id: null, readonly: false });
       setConnected(false);
     };
 
@@ -103,7 +108,9 @@ const ApiProvider = ({ children }) => {
     const socket = new WebSocket(wsUrl);
     transport = socket;
 
-    socket.onmessage = handleMessage;
+    socket.onmessage = (event) => {
+      if (_socket.current === socket) handleMessage(event);
+    };
     socket.onopen = _onConnect;
     socket.onerror = (event) => {
       // Log error but don't call _onDisconnect here (let onclose handle it)
@@ -132,6 +139,8 @@ const ApiProvider = ({ children }) => {
   // Close the server connection and reset the _socket ref
   const disconnect = () => {
     pendingTagSync.current = null;
+    envRequests.current.reset();
+    setSessionInfo({ id: null, readonly: false });
     if (_socket.current) {
       const socket = _socket.current;
       _socket.current = null;
@@ -189,6 +198,7 @@ const ApiProvider = ({ children }) => {
     var cmd = JSON.parse(evt.data);
     switch (cmd.command) {
       case 'register':
+        envRequests.current.reset();
         setSessionInfo((prev) => ({
           ...prev,
           id: cmd.data,
@@ -202,23 +212,34 @@ const ApiProvider = ({ children }) => {
       case 'pane':
       case 'window':
       case 'window_update':
-        apiHandlers.current.onWindowMessage({
-          cmd: cmd,
-          update: cmd.command === 'window_update',
-        });
+        envRequests.current.receivePane(cmd);
+        if (
+          !(cmd.has_compare === true && cmd.eid === undefined) &&
+          !envRequests.current.obsolete
+        ) {
+          apiHandlers.current.onWindowMessage({
+            cmd,
+            update: cmd.command === 'window_update',
+          });
+        }
         break;
       case 'reload':
-        apiHandlers.current.onReloadMessage(cmd.data);
+        envRequests.current.receiveReload();
+        if (!envRequests.current.obsolete) {
+          apiHandlers.current.onReloadMessage(cmd.data);
+        }
         break;
       case 'close':
         apiHandlers.current.onCloseMessage(cmd.data);
         break;
       case 'layout':
-      case 'layout_update':
-        apiHandlers.current.onLayoutMessage({
-          data: cmd.data,
-          update: cmd.command === 'layout_update',
+        envRequests.current.receiveLayout((panes) => {
+          if (panes) apiHandlers.current.onCompareSnapshot(panes);
+          else apiHandlers.current.onLayoutMessage({ update: false });
         });
+        break;
+      case 'layout_update':
+        apiHandlers.current.onLayoutMessage({ data: cmd.data, update: true });
         break;
       case 'env_update': {
         const sync = pendingTagSync.current;
@@ -247,6 +268,9 @@ const ApiProvider = ({ children }) => {
         apiHandlers.current.onUndoState(cmd);
         break;
       case 'notification':
+        if (cmd.data?.type === 'error') {
+          envRequests.current.receiveHandledFailure(cmd.data.message);
+        }
         showToast(cmd.data.message, cmd.data.type, {
           duration: cmd.data.duration,
         });
@@ -271,36 +295,55 @@ const ApiProvider = ({ children }) => {
   // ----------------//
 
   // Request environment data from the server
-  const sendEnvQuery = (envIDs, showAll) => {
-    // This kicks off a new stream of events from the socket so there's nothing
-    // to handle here. We might want to surface the error state.
-    if (!sessionInfo.id) {
+  const sendEnvQuery = (envIDs, showAll, live = false) => {
+    if (envIDs.length === 0) {
+      envRequests.current.invalidate();
       return;
     }
-    if (envIDs.length == 1) {
-      $.post(
-        correctPathname() + 'env/' + envIDs[0],
-        JSON.stringify({
-          sid: sessionInfo.id,
-        })
-      ).fail((xhr) => {
-        document.open();
-        document.write(xhr.responseText);
-        document.close();
-      });
-    } else if (envIDs.length > 1) {
-      $.post(
-        correctPathname() + 'compare/' + envIDs.join('+'),
-        JSON.stringify({
-          sid: sessionInfo.id,
-          show_all: !!showAll,
-        })
-      ).fail((xhr) => {
-        document.open();
-        document.write(xhr.responseText);
-        document.close();
-      });
-    }
+    const sid = sessionInfo.id;
+    if (!sid || !_socket.current) return;
+    const compare = envIDs.length > 1;
+    const key = JSON.stringify([sid, envIDs, compare && !!showAll]);
+    const route = compare ? 'compare/' + envIDs.join('+') : 'env/' + envIDs[0];
+    envRequests.current.request(
+      {
+        key,
+        compare,
+        eid: envIDs[0],
+        selectionKey: JSON.stringify(envIDs),
+        reconnect: () => {
+          disconnect();
+          connect();
+        },
+        send: (settle) => {
+          $.ajax({
+            url: correctPathname() + route,
+            method: 'POST',
+            data: JSON.stringify(
+              compare ? { sid, show_all: !!showAll } : { sid }
+            ),
+            global: false,
+          })
+            .done(() => settle(true))
+            .fail((xhr) => {
+              if (xhr.status === 0) {
+                // The server may still send a response on this socket.
+                if (settle(false, true)) disconnect();
+              } else if (settle(false)) {
+                showToast('Could not load the selected environments.', 'error');
+              }
+            });
+        },
+        timeout: () => {
+          disconnect();
+          showToast(
+            'Environment loading timed out. Reconnect to retry.',
+            'error'
+          );
+        },
+      },
+      live
+    );
   };
 
   // Toggle connection state between online and offline
@@ -373,12 +416,26 @@ const ApiProvider = ({ children }) => {
   };
 
   // Send request to save the current environment
-  const sendEnvSave = (envID, prev_envID, data) => {
-    sendSocketMessage({
-      cmd: 'save',
-      data: data,
-      prev_eid: prev_envID,
-      eid: envID,
+  const sendEnvSave = (envID, prev_envID, data, onSent) => {
+    const requests = envRequests.current;
+    requests.invalidate();
+    // An earlier POST can still change the subscription on this SID.
+    // Send Save only after that request has retired.
+    requests.afterSnapshot((ready) => {
+      if (!ready) {
+        showToast(
+          'A newer environment selection superseded this save.',
+          'info'
+        );
+        return;
+      }
+      const sent = sendSocketMessage({
+        cmd: 'save',
+        data,
+        prev_eid: prev_envID,
+        eid: envID,
+      });
+      if (sent) onSent();
     });
   };
 
