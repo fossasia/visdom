@@ -15,14 +15,12 @@ openTSNE drags scikit-learn and SciPy in behind it; the guard for that is
 ``test_importing_visdom_does_not_pull_in_a_backend``, which has to measure a
 clean interpreter and so runs in a subprocess.
 
-The ladder itself is still exercised by reloading the module with the
-candidate backends faked out: a reload resets the cached choice, and it also
-covers the import machinery the fakes stand in for. That mutates global state
-for the rest of the session, so every reload goes through ``reloaded_visdom``,
-which restores the real module even when the test fails.
+The ladder itself is still exercised by resetting ``visdom._tsne_backend`` with
+the candidate backends faked out in ``sys.modules``. All overrides go through
+``reloaded_visdom``, which uses ``monkeypatch`` so global state is restored
+even when a test fails.
 """
 
-import importlib
 import os
 import subprocess
 import sys
@@ -38,35 +36,22 @@ from visdom import _get_perplexity, _normalize_tsne
 
 pytestmark = pytest.mark.unit
 
-_MISSING = object()
-
 
 @pytest.fixture
-def reloaded_visdom():
-    """Reload ``visdom`` with a patched ``sys.modules``, then put it back.
+def reloaded_visdom(monkeypatch):
+    """Reset ``visdom._tsne_backend`` with a patched ``sys.modules``.
 
-    Yields a callable taking the ``sys.modules`` overrides to apply; it returns
-    the freshly reloaded module. The teardown reload runs unconditionally, so a
-    failing assertion cannot leave the rest of the suite running against a
-    mocked backend.
+    Returns a callable taking the ``sys.modules`` overrides to apply; it resets
+    the cached backend and returns ``visdom`` without reloading the package.
     """
-    saved = {}
 
-    def reload_with(overrides):
+    def load_with(overrides):
         for name, module in overrides.items():
-            saved[name] = sys.modules.get(name, _MISSING)
-            sys.modules[name] = module
-        return importlib.reload(visdom)
+            monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.setattr(visdom, "_tsne_backend", None)
+        return visdom
 
-    try:
-        yield reload_with
-    finally:
-        for name, module in saved.items():
-            if module is _MISSING:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
-        importlib.reload(visdom)
+    return load_with
 
 
 def _fake_opentsne(embedding):
