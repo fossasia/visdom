@@ -16,18 +16,28 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import quote
 import webbrowser
+
+from requests import Request
 
 _HOST = "127.0.0.1"
 _STARTUP_TIMEOUT = 60
 _BUSY = 75
 
 
+def _root():
+    return Path.home() / ".visdom" / "autostart"
+
+
 def _directory(port, base_url):
+    # A shared home must not give two hosts the same lock or saved plots.
+    # Keep hostnames out of paths, including separators and reserved names.
+    host = sha256(os.fsencode(socket.gethostname())).hexdigest()[:16]
     # Keep the store stable even if Tornado picks a different port next time.
     # Preserve case even on case-insensitive filesystems and bound path length.
     suffix = "-" + sha256(base_url.encode("utf-8")).hexdigest() if base_url else ""
-    return Path.home() / ".visdom" / "autostart" / f"{port}{suffix}"
+    return _root() / f"host-{host}" / f"{port}{suffix}"
 
 
 def _get(port, path, deadline):
@@ -78,7 +88,7 @@ def _is_visdom(port, base_url, deadline=float("inf")):
     if b"<title>visdom</title>" not in page or b"js/main.js" not in page:
         return False
     try:
-        with _listener_path(port).open("rb") as marker:
+        with _listener_path(port, base_url).open("rb") as marker:
             # Multiple probes must never lock one another out on a stale file.
             # Windows byte locks deny reads, even its read locks are exclusive.
             if os.name == "nt":
@@ -92,19 +102,21 @@ def _is_visdom(port, base_url, deadline=float("inf")):
         return False
 
 
-def _listener_path(port):
-    directory = Path.home() / ".visdom" / "autostart" / "listeners"
+def _listener_path(port, base_url):
+    # Match the exact prefix even if the server's route matches another URL.
+    store = _directory(port, base_url)
+    directory = store.parent / "listeners"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
         info = directory.stat()
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise PermissionError(f"Visdom needs a private directory: {directory}")
-    return directory / str(port)
+    return directory / store.name
 
 
-def _register_listener(port):
-    """Hold the user's per-port marker only while the HTTP server is bound."""
-    marker = _listener_path(port).open("a+b")
+def _register_listener(port, base_url=""):
+    """Register this host, bound port and base URL while the server runs."""
+    marker = _listener_path(port, base_url).open("a+b")
     try:
         if os.name == "nt":
             if not marker.tell():
@@ -171,18 +183,20 @@ class _OwnedServer:
         self.pid = pid
         self.log = directory / "server.log"
         self.owner = os.getpid()
+        self._stop_lock = threading.Lock()
 
     def stop(self):
         # A forked training worker inherits the pipe, not ownership.
         if self.owner != os.getpid():
             return
-        pipe = self.process.stdin
-        if not pipe.closed:
-            try:
-                with pipe:
-                    pipe.write(b"s")
-            except BrokenPipeError:
-                pass
+        with self._stop_lock:
+            pipe = self.process.stdin
+            if not pipe.closed:
+                try:
+                    with pipe:
+                        pipe.write(b"s")
+                except BrokenPipeError:
+                    pass
         try:
             status = self.process.wait(timeout=30)
         except subprocess.TimeoutExpired as exc:
@@ -199,6 +213,15 @@ def ensure_running(port, base_url):
     from visdom.server.run_server import valid_port
 
     port = valid_port(port)
+    if base_url:
+        # Discovery, Tornado routes and client POSTs must agree on the path.
+        # Preparing a request checks URL normalization without sending it.
+        path = Request("GET", f"http://{_HOST}{base_url}/").prepare().path_url
+        if path != base_url + "/" or quote(base_url, safe="/%:@!&',;=") != base_url:
+            raise ValueError(
+                "Use a literal base_url path without dot segments for autostart. "
+                "Encode special characters with uppercase escapes, e.g. '/lab%20one'."
+            )
     deadline = time.monotonic() + _STARTUP_TIMEOUT
     if _is_visdom(port, base_url, deadline):
         return port, None
@@ -307,7 +330,7 @@ def _serve(port, base_url):
             sys.exit(_BUSY)
         # Separate stores still write the same browser assets. The parent
         # bounds startup, including time spent waiting for another download.
-        with (directory.parent / "assets.lock").open("a+b") as assets:
+        with (_root() / "assets.lock").open("a+b") as assets:
             while not _try_lock(assets):
                 time.sleep(0.05)
             download_scripts(strict=True)

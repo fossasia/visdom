@@ -211,10 +211,11 @@ one. To connect to an older server directly, use `Visdom(port=8097)` with
 its port. The first start may need internet access to download browser assets.
 
 A new server listens on `127.0.0.1` and stays up after the script exits.
-It saves environments under `~/.visdom/autostart/`, separately from manually
-started servers. Call `vis.stop_server()` before exiting to stop a server this
-client started. It leaves reused servers alone. On shared machines, run a
-server with login enabled instead.
+It saves environments under `~/.visdom/autostart/`, grouped by hostname,
+requested port and base URL. Servers started manually keep their own storage
+settings. Call `vis.stop_server()` before exiting to stop a server this client
+started. It leaves reused servers alone. On shared machines, run a server
+with login enabled instead.
 
 To manage the server separately, start it from the command line:
 

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import threading
 import time
 from unittest.mock import Mock
@@ -66,9 +67,27 @@ def test_reuse_and_graceful_stop_persist_the_plot(port, monkeypatch, capsys):
     assert not _local_server._is_visdom(port, "/lab")
     restarted = Visdom(**options, use_incoming_socket=False)
     try:
+        if sys.platform.startswith("linux"):
+            assert restarted.port == port
         assert restarted.win_exists("sample")
     finally:
         restarted.stop_server()
+
+
+def test_reuse_requires_the_exact_base_url(port):
+    options = dict(autostart=True, port=port, use_incoming_socket=False)
+    first = Visdom(base_url="/lab.v1", **options)
+    try:
+        first.text("private", win="sample")
+        # Both URLs match the first server's route pattern.
+        second = Visdom(base_url="/labXv1", **options)
+        try:
+            assert second.port != first.port
+            assert not second.win_exists("sample")
+        finally:
+            second.stop_server()
+    finally:
+        first.stop_server()
 
 
 def test_failed_reuse_releases_client_and_keeps_server(port, monkeypatch):

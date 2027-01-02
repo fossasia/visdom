@@ -261,7 +261,9 @@ async def _serve(
     )
 
     def bind_sockets(number):
-        if not _autostart:
+        # Linux can reuse a recently closed port without taking traffic
+        # from an active wildcard listener. Let Tornado set SO_REUSEADDR.
+        if not _autostart or sys.platform.startswith("linux"):
             return tornado.netutil.bind_sockets(
                 number, address=bind_addr, family=family
             )
@@ -335,7 +337,7 @@ async def _serve(
             from visdom._local_server import _register_listener
 
             try:
-                marker = _register_listener(port)
+                marker = _register_listener(port, app.base_url)
             except (OSError, RuntimeError):
                 # A manually started server can still run with a read-only home.
                 if _autostart:

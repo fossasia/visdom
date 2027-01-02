@@ -22,16 +22,20 @@ account. If another app or an unregistered server uses that port, Visdom
 starts a dashboard on a free loopback port and prints its URL. To connect
 directly to an older server, pass its port without `autostart=True`.
 Omit `open_browser=True` to print the URL without launching a browser.
-Both options default to `False`.
+Both options default to `False`. Use a `base_url` without `.` or `..` path
+segments. Encode spaces and special characters with uppercase percent escapes,
+for example `/lab%20one` or `/lab%2Btwo`.
 
 The first launch may download browser assets. Startup waits up to 60 seconds.
 If it fails, check the server log named in the error.
 
 A new dashboard keeps running after the script exits. It uses the usual
 autosave and `vis.save([vis.env])` behavior. Its files live under
-`~/.visdom/autostart/`, grouped by the requested port and base URL. Use the
-same settings on your next run to reopen your plots. An existing server
-keeps its own storage settings.
+`~/.visdom/autostart/`, grouped by hostname, requested port and base URL.
+Machines with distinct hostnames can share a home directory without sharing
+plots. Use the same settings on the same host to reopen your plots, even if
+the server picked a different port. A manually started server keeps its own
+storage settings.
 
 To stop the dashboard from the script that started it, call
 `vis.stop_server()` (or `await vis.stop_server()` with `AsyncVisdom`).
@@ -46,9 +50,10 @@ Autostart applies to direct HTTP connections to `localhost` or `127.0.0.1`.
 It leaves offline logging, remote servers, HTTPS, explicit proxies and
 authenticated clients unchanged. Only use autostart on a trusted machine.
 Alongside the health and dashboard checks, Visdom checks for a live file lock
-in `~/.visdom/autostart/listeners/`. Processes running under your account
-can access that directory. On shared machines, start a server manually with
-`-bind_local` and `-enable_login`.
+under `~/.visdom/autostart/host-<hash>/listeners/` for the exact port and
+base URL. Processes running under your account can access that directory.
+On shared machines, start a server manually with `-bind_local` and
+`-enable_login`.
 
 ### Start from the terminal
 
