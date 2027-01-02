@@ -150,19 +150,15 @@ def _comparison_steps(
     return True
 
 
-def _group_values(present: dict) -> list:
+def _group_structural_values(present: dict) -> list:
     """Cluster ``{env_id: value}`` into ``[{"value": v, "env_ids": [...]}, ...]``.
 
     Answers "which runs used the same value?" rather than only "did they all?" —
     with three runs on two learning rates, the two that match end up in one group
     and the odd one out in another.
 
-    The obvious ``defaultdict`` keyed by value cannot be used here. Values need
-    not be hashable (a param may hold a list), ``hash(True) == hash(1)`` with
-    ``True == 1`` so a dict would silently merge them and undo the bool rule
-    :func:`_same_value` exists to enforce, and NaN never equals itself so it would
-    never group. Scanning the groups with :func:`_same_value` keeps one definition
-    of sameness for the whole module; the run count per comparison is small.
+    Keep the established structural comparison for fields containing values
+    whose equality cannot be represented by a scalar dictionary key.
 
     Groups appear in the order their value was first seen, and env_ids within a
     group keep the order the runs were compared in.
@@ -178,6 +174,36 @@ def _group_values(present: dict) -> list:
     return groups
 
 
+_SCALAR_TYPES = (type(None), bool, int, float, str)
+_NAN_GROUP = object()
+
+
+def _scalar_group_key(value):
+    if type(value) is bool:
+        return (bool, value)
+    if type(value) is float and math.isnan(value):
+        return _NAN_GROUP
+    # Native numeric equality and hashing preserve int/float agreement without
+    # rounding large integers. Only bool and NaN need separate keys.
+    return value
+
+
+def _group_values(present: dict) -> list:
+    # Fall back for the whole field: a custom or structural value may compare
+    # equal to a scalar, and the first representative defines the group.
+    if not all(type(value) in _SCALAR_TYPES for value in present.values()):
+        return _group_structural_values(present)
+    groups = {}
+    for env_id, value in present.items():
+        key = _scalar_group_key(value)
+        group = groups.get(key)
+        if group is None:
+            group = {"value": value, "env_ids": []}
+            groups[key] = group
+        group["env_ids"].append(env_id)
+    return list(groups.values())
+
+
 def _compare_section(per_env: dict) -> dict:
     """Diff one section across the experiments in ``per_env``.
 
@@ -190,15 +216,12 @@ def _compare_section(per_env: dict) -> dict:
     difference between the runs, not a consensus among those that happen to have
     it, and that run appears in no group for the field.
     """
-    fields = sorted({field for values in per_env.values() for field in values})
-    values = {
-        field: {
-            env_id: env_values[field]
-            for env_id, env_values in per_env.items()
-            if field in env_values
-        }
-        for field in fields
-    }
+    by_field = {}
+    for env_id, env_values in per_env.items():
+        for field, value in env_values.items():
+            by_field.setdefault(field, {})[env_id] = value
+    fields = sorted(by_field)
+    values = {field: by_field[field] for field in fields}
     groups = {field: _group_values(values[field]) for field in fields}
     shared = {
         field: groups[field][0]["value"]
