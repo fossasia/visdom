@@ -427,6 +427,27 @@ def _finite_range(ar, *, as_float=True):
     return ar_min.item(), ar_max.item()
 
 
+def _top_score_indices(scores, limit):
+    """Rank a small score selection, retaining input order at tied cutoffs."""
+    ranked = -scores
+    # Selection overhead is not worthwhile for short inputs or large caps.
+    if scores.size < 1024 or limit * 4 >= scores.size:
+        return np.argsort(ranked, kind="stable")[:limit]
+
+    cutoff = np.partition(ranked, limit - 1)[limit - 1]
+    if np.isnan(cutoff):
+        # A cap past the measured scores includes the first missing ones.
+        missing = np.isnan(ranked)
+        better = np.flatnonzero(~missing)
+        tied = np.flatnonzero(missing)
+    else:
+        better = np.flatnonzero(ranked < cutoff)
+        tied = np.flatnonzero(ranked == cutoff)
+    selected = np.concatenate((better, tied[: limit - len(better)]))
+    # flatnonzero keeps ties in input order, including at the cutoff.
+    return selected[np.argsort(ranked[selected], kind="stable")]
+
+
 def _split_i64_u64_to_f64_parts(array):
     """Split integer values into exact float64 high and low 32-bit parts."""
     integer = np.uint64 if array.dtype.kind == "u" else np.int64
@@ -7358,8 +7379,7 @@ class Visdom(object):
                 and max_exp >= 1
             ), "opts.max_experiments must be a positive integer"
             if N > max_exp:
-                # Negate Y so argsort places NaN scores last instead of first.
-                top_idx = np.argsort(-Y, kind="stable")[:max_exp]
+                top_idx = _top_score_indices(Y, max_exp)
                 if rows is None:
                     X = X[top_idx]
                 else:
