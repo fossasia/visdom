@@ -109,6 +109,27 @@ class TestRestoreRunEndToEnd(unittest.TestCase):
         self.assertTrue(all(m["eid"] == "replay_env" for m in sent))
         self.assertEqual(sent[0]["win"], win)
 
+    def test_restore_run_accepts_stringified_integer_window_id(self):
+        """End-to-end replay succeeds when server echoes str(42) for win=42."""
+        self.vis._handle_post = Mock(
+            side_effect=lambda url, data=None, **kw: str(json.loads(data).get("win"))
+        )
+        run = RunTracker("int_win", out_dir=self.out_dir, record_data=True)
+        tvis = run.track(self.vis)
+        tvis.line(X=np.array([0]), Y=np.array([1.0]), win=42, env="orig")
+        run.finish()
+
+        replayed_vis = _unconnected_visdom()
+        replayed_vis._handle_post = Mock(
+            side_effect=lambda url, data=None, **kw: str(json.loads(data).get("win"))
+        )
+        result = restore_run(run.path, replayed_vis, env="replay_int")
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["replayed"], 1)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["errors"], [])
+
     def test_default_client_preflight_checks_are_not_recorded_as_replay_calls(self):
         """The default synchronous client probes win_exists before updates,
         but those checks are not plot mutations and cannot be replayed."""
@@ -1038,6 +1059,34 @@ class TestReplayCalls(unittest.TestCase):
         self.assertEqual(result["replayed"], 0)
         self.assertEqual(result["failed"], 1)
         self.assertIn("win does not exist", result["errors"][0])
+
+    def test_integer_window_id_matches_stringified_server_response(self):
+        """Server window() converts ids with str(uid), so win=42 echoes '42'."""
+        for win, response in ((42, "42"), (0, "0"), (42, 42)):
+            with self.subTest(win=win, response=response):
+                result = replay_calls(
+                    [{"endpoint": "events", "msg": {"win": win}}],
+                    lambda msg, endpoint, r=response: r,
+                )
+                self.assertEqual(
+                    result, {"total": 1, "replayed": 1, "failed": 0, "errors": []}
+                )
+
+    def test_mismatched_or_bool_window_id_responses_fail(self):
+        """Reject wrong ids, bool True matching 1, float matching int, and 'None'."""
+        for win, response in (
+            (42, "43"),
+            (42, 42.0),
+            (1, True),
+            (None, "None"),
+        ):
+            with self.subTest(win=win, response=response):
+                result = replay_calls(
+                    [{"endpoint": "events", "msg": {"win": win}}],
+                    lambda msg, endpoint, r=response: r,
+                )
+                self.assertEqual(result["replayed"], 0)
+                self.assertEqual(result["failed"], 1)
 
 
 class TestValidateCallsForReplay(unittest.TestCase):
