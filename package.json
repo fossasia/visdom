@@ -22,7 +22,7 @@
     "prettier": "^3.10.3",
     "react-devtools": "^8.0.1",
     "webpack": "^5.114.4",
-    "webpack-cli": "^7.3.4",
+    "webpack-cli": "^8.0.0",
     "webpack-merge": "^6.0.1"
   },
   "scripts": {
@@ -57,7 +57,7 @@
     "rc-tree-select": "^5.27.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-grid-layout": "^2.4.0",
+    "react-grid-layout": "^3.1.0",
     "react-modal": "^3.16.3",
     "react-resize-detector": "^12.3.1",
     "react-scroll-to-bottom": "^4.2.0",
