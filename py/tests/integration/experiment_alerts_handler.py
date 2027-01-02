@@ -23,9 +23,12 @@ import json
 import os
 import threading
 from unittest import mock
+from urllib.parse import urlsplit
 
 import pytest
+import requests
 
+import visdom
 from visdom.data_model import JSONStore
 from visdom.server.handlers import socket_handlers, web_handlers
 from visdom.experiments import ExperimentStore
@@ -1264,3 +1267,34 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(answered.code, 200)
         self.assertEqual(self.live_alerts(), ["loss", "lr"])
         self.assertEqual([r["metric"] for r in self.stored_alerts()], ["loss", "lr"])
+
+
+class TestALostSetResponse(AlertsTestCase):
+    def test_a_streak_fires_once_when_the_response_to_a_set_is_lost(self):
+        """The server stores the rule, but its first response never arrives."""
+        sub = self.subscribe()
+        posts = []
+
+        def post(url, data=None, timeout=None):
+            response = self.fetch(urlsplit(url).path, method="POST", body=data)
+            posts.append(response.code)
+            if len(posts) == 1:
+                self.log_metric(2.5)
+                raise requests.ConnectionError("response lost")
+            return mock.Mock(status_code=response.code, text=response.body.decode())
+
+        with mock.patch.object(visdom.Visdom, "_handle_post", return_value=True):
+            client = visdom.Visdom(use_incoming_socket=False, raise_exceptions=True)
+        session = mock.Mock(post=post)
+        client._session = session
+        with mock.patch.object(
+            visdom.Visdom, "session", new_callable=mock.PropertyMock
+        ) as current:
+            current.return_value = session
+            with self.assertRaises(ConnectionError):
+                client.set_alert("loss", "> 2.0", env="main")
+        self.log_metric(2.5)
+
+        self.assertEqual(posts, [200])
+        self.assertEqual(len(self.notifications(sub)), 1)
+        self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
