@@ -48,18 +48,52 @@ var ImageComparePane = function (props) {
     return <Pane {...props}>Invalid Image Data</Pane>;
   }
 
+  const filenameFor = (img, index) => {
+    // Keep the same basename usable in a download and a LaTeX file argument.
+    const basename = String(title || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/[\\/:*?"<>|{}$&#%^~]/g, '-');
+    const suffix = content.length > 1 ? `_${index + 1}` : '';
+    return `${basename || 'visdom_compare'}${suffix}${imageSuffix(img.src)}`;
+  };
+
   const handleDownload = () => {
     content.forEach((img, index) => {
-      setTimeout(() => {
-        let link = document.createElement('a');
-
-        let filenameSuffix = content.length > 1 ? `_${index + 1}` : '';
-        link.download = `${title || 'visdom_compare'}${filenameSuffix}${imageSuffix(img.src)}`;
-
+      setTimeout(async () => {
+        const link = document.createElement('a');
+        link.download = filenameFor(img, index);
         link.href = img.src;
+
+        // Browsers ignore download names on cross-origin links.
+        let blobUrl;
+        if (
+          /^https?:$/.test(link.protocol) &&
+          link.origin !== window.location.origin
+        ) {
+          try {
+            const response = await fetch(link.href);
+            if (!response.ok) throw new Error(response.statusText);
+            const image = await response.blob();
+            if (!image.type.startsWith('image/'))
+              throw new Error('Expected an image');
+            blobUrl = URL.createObjectURL(image);
+            link.href = blobUrl;
+          } catch {
+            // The host may allow displaying the image but block CORS reads.
+            showToast(
+              `Save the linked image as ${link.download} for LaTeX.`,
+              'info'
+            );
+            link.target = '_blank';
+            link.rel = 'noopener';
+          }
+        }
+
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        if (blobUrl) setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       }, index * 300);
     });
   };
@@ -69,10 +103,14 @@ var ImageComparePane = function (props) {
     copyLatexToClipboard(style, {
       contentID,
       id,
+      filename: content.length === 1 ? filenameFor(content[0], 0) : undefined,
       caption: title || (isSingleImage ? content[0]?.caption : undefined),
       images: isSingleImage
         ? undefined
-        : content.map((imgItem) => ({ caption: imgItem.caption })),
+        : content.map((img, index) => ({
+            filename: filenameFor(img, index),
+            caption: img.caption,
+          })),
     })
       .then(() =>
         showToast('Copied!', 'success', {

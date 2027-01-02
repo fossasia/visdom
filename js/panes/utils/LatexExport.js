@@ -181,14 +181,17 @@ export function buildLatexSnippet(style, meta = {}) {
 
   if (Array.isArray(meta.images) && meta.images.length > 0) {
     const images = meta.images.map((img, idx) => ({
-      filename: buildFilename(img.id, `${fallbackId}-${idx + 1}`, img.ext),
+      filename:
+        img.filename ||
+        buildFilename(img.id, `${fallbackId}-${idx + 1}`, img.ext),
       caption: resolveCaption(img.caption),
       label: `${label}-${idx + 1}`,
     }));
     return COMPARE_TEMPLATES[style]({ images, caption, label });
   }
 
-  const filename = buildFilename(meta.contentID, fallbackId, meta.ext);
+  const filename =
+    meta.filename || buildFilename(meta.contentID, fallbackId, meta.ext);
   return SINGLE_TEMPLATES[style]({ filename, caption, label });
 }
 
