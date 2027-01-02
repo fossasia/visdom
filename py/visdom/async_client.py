@@ -187,13 +187,24 @@ class _AsyncTransport(object):
             request_headers["Cookie"] = self.cookie
         if headers:
             request_headers.update(headers)
+        has_auth_header = any(
+            name.lower()
+            in ("cookie", "authorization", "proxy-authorization", "x-api-key")
+            for name in request_headers
+        )
+        parsed_url = urlparse(url)
+        has_url_userinfo = (
+            parsed_url.username is not None or parsed_url.password is not None
+        )
         kwargs = {
             "method": "POST",
             "body": body,
             "headers": request_headers,
             "connect_timeout": CONNECT_TIMEOUT,
             "request_timeout": REQUEST_TIMEOUT,
-            "follow_redirects": not self.api_key,
+            "follow_redirects": not (
+                self.api_key or self.username or has_auth_header or has_url_userinfo
+            ),
         }
         if isinstance(self.ssl_verify, str):
             kwargs["ca_certs"] = self.ssl_verify
@@ -304,8 +315,14 @@ class _AsyncTransport(object):
                 raise _as_requests_error(e) from e
             if response.code != 200:
                 raise RuntimeError("Authentication failed")
+            cookie = _extract_cookie(response, "user_password")
+            value = cookie.split("=", 1)[1].strip() if cookie else ""
+            if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+                value = value[1:-1].strip()
+            if not value:
+                raise RuntimeError("Authentication failed")
+            self.cookie = cookie
             logger.info("Authentication succeeded")
-            self.cookie = _extract_cookie(response, "user_password")
 
     # -- Public surface -------------------------------------------------------
 
@@ -359,12 +376,14 @@ class _AsyncTransport(object):
 def _extract_cookie(response, name):
     """Pull one cookie out of a response's ``Set-Cookie`` headers."""
     prefix = name + "="
+    cookie = None
     for header in response.headers.get_list("Set-Cookie"):
-        for part in header.split(";"):
-            part = part.strip()
-            if part.startswith(prefix):
-                return part
-    return None
+        # RFC 6265 §4.1.1 / §5.3: only the leading cookie-pair before ";" is
+        # the cookie itself, and later matching headers replace earlier ones.
+        cookie_pair = header.split(";", 1)[0].strip()
+        if cookie_pair.startswith(prefix):
+            cookie = cookie_pair
+    return cookie
 
 
 def _as_requests_error(error):

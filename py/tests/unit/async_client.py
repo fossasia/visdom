@@ -213,6 +213,29 @@ def test_extract_cookie_returns_none_when_absent():
     )
 
 
+def test_extract_cookie_ignores_attributes_after_semicolon():
+    response = _FakeResponse(set_cookie=["other=1; user_password=evil; Path=/"])
+    assert _extract_cookie(response, "user_password") is None
+
+
+def test_extract_cookie_uses_last_matching_header():
+    cleared_then_set = _FakeResponse(
+        set_cookie=[
+            "user_password=; Max-Age=0",
+            "user_password=GOOD; Path=/",
+        ]
+    )
+    assert _extract_cookie(cleared_then_set, "user_password") == "user_password=GOOD"
+
+    set_then_cleared = _FakeResponse(
+        set_cookie=[
+            "user_password=GOOD; Path=/",
+            "user_password=; Max-Age=0",
+        ]
+    )
+    assert _extract_cookie(set_then_cleared, "user_password") == "user_password="
+
+
 def test_ssl_failures_translate_to_the_requests_ssl_error():
     """``_send`` matches on ``requests.exceptions.SSLError`` to print the
     mkcert hint, so a tornado TLS failure has to arrive as that type."""
@@ -252,6 +275,74 @@ def test_request_carries_the_login_cookie_once_set():
     transport.cookie = "user_password=abc"
     request = transport._request("http://x", "")
     assert request.headers["Cookie"] == "user_password=abc"
+
+
+def test_request_disables_redirects_for_credentialed_requests():
+    assert (
+        _AsyncTransport("http://localhost", 8097)
+        ._request("http://x", "")
+        .follow_redirects
+        is True
+    )
+
+    by_username = _AsyncTransport("http://localhost", 8097, username="u", password="p")
+    assert by_username._request("http://x", "").follow_redirects is False
+
+    by_cookie = _AsyncTransport("http://localhost", 8097)
+    by_cookie.cookie = "user_password=abc"
+    assert by_cookie._request("http://x", "").follow_redirects is False
+
+    by_api_key = _AsyncTransport("https://localhost", 443, api_key="k", workspace="w")
+    assert by_api_key._request("https://x", "").follow_redirects is False
+
+    by_cookie_header = _AsyncTransport("http://localhost", 8097)
+    assert (
+        by_cookie_header._request(
+            "http://x", "", headers={"cookie": "user_password=abc"}
+        ).follow_redirects
+        is False
+    )
+
+    by_auth_header = _AsyncTransport("http://localhost", 8097)
+    assert (
+        by_auth_header._request(
+            "http://x", "", headers={"Authorization": "Bearer tok"}
+        ).follow_redirects
+        is False
+    )
+
+    by_proxy_auth_header = _AsyncTransport("http://localhost", 8097)
+    assert (
+        by_proxy_auth_header._request(
+            "http://x", "", headers={"Proxy-Authorization": "Basic dXNlcjpwYXNz"}
+        ).follow_redirects
+        is False
+    )
+
+    by_api_key_header = _AsyncTransport("http://localhost", 8097)
+    assert (
+        by_api_key_header._request(
+            "http://x", "", headers={"x-api-key": "visdom_live_abc"}
+        ).follow_redirects
+        is False
+    )
+
+    for url in (
+        "http://alice:secret@x/events",
+        "http://alice@x/events",
+        "http://:secret@x/events",
+        "http://@x/events",
+    ):
+        assert (
+            _AsyncTransport("http://localhost", 8097)._request(url, "").follow_redirects
+            is False
+        )
+    assert (
+        _AsyncTransport("http://localhost", 8097)
+        ._request("http://x/events?u=a:b@c", "")
+        .follow_redirects
+        is True
+    )
 
 
 def test_ssl_verify_string_becomes_a_ca_bundle():
@@ -674,6 +765,56 @@ class TestTransportLogin(tornado.testing.AsyncTestCase):
         transport._fetch = _fetch
         with pytest.raises(RuntimeError, match="Authentication failed"):
             await transport._ensure_login()
+
+    @gen_test
+    async def test_login_rejects_redirects_and_missing_or_empty_cookies(self):
+        cases = (
+            _FakeResponse(code=302, set_cookie=["user_password=abc; Path=/"]),
+            _FakeResponse(code=307),
+            _FakeResponse(code=200),
+            _FakeResponse(code=200, set_cookie=["other=1; user_password=evil; Path=/"]),
+            _FakeResponse(code=200, set_cookie=["user_password=; Max-Age=0"]),
+            _FakeResponse(
+                code=200,
+                set_cookie=[
+                    "user_password=GOOD; Path=/",
+                    "user_password=; Max-Age=0",
+                ],
+            ),
+            _FakeResponse(code=200, set_cookie=['user_password=""; Path=/']),
+            _FakeResponse(code=200, set_cookie=['user_password="   "; Path=/']),
+        )
+        for response in cases:
+            transport = _AsyncTransport(
+                "http://localhost", 8097, username="u", password="p"
+            )
+
+            async def _fetch(request, reply=response):
+                return reply
+
+            transport._fetch = _fetch
+            with pytest.raises(RuntimeError, match="Authentication failed"):
+                await transport._ensure_login()
+            assert transport.cookie is None
+
+    @gen_test
+    async def test_login_accepts_last_valid_cookie_after_clearing_header(self):
+        transport = _AsyncTransport(
+            "http://localhost", 8097, username="u", password="p"
+        )
+
+        async def _fetch(request):
+            return _FakeResponse(
+                code=200,
+                set_cookie=[
+                    "user_password=; Max-Age=0",
+                    "user_password=GOOD; Path=/",
+                ],
+            )
+
+        transport._fetch = _fetch
+        await transport._ensure_login()
+        assert transport.cookie == "user_password=GOOD"
 
     @staticmethod
     def _logging_in(server):

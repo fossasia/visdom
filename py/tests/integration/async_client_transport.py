@@ -22,9 +22,12 @@ import logging
 import time
 
 import pytest
-from tornado.testing import gen_test
+import tornado.httpserver
+import tornado.routing
+import tornado.web
+from tornado.testing import bind_unused_port, gen_test
 
-from visdom.async_client import AsyncVisdom
+from visdom.async_client import AsyncVisdom, _AsyncTransport
 
 from testutils.http import VisdomHTTPTestCase
 
@@ -274,3 +277,155 @@ class TestAsyncVisdomAgainstReadonlyServer(AsyncClientTestCase):
         assert client.client._env_registered is False
         assert client.client._last_post_status == 403
         assert "readonly_new" not in self._app.state
+
+
+class TestAsyncTransportRedirects(VisdomHTTPTestCase):
+    """Redirect targets must never receive session cookies or login bodies."""
+
+    def get_app(self):
+        app = super().get_app()
+        target_port = self.target_port
+
+        class Origin(tornado.web.RequestHandler):
+            def post(self):
+                if self.request.path == "/events":
+                    self.set_status(302)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/steal".format(target_port),
+                    )
+                elif self.request.path == "/login302":
+                    self.set_status(302)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/done".format(target_port),
+                    )
+                elif self.request.path == "/login307":
+                    self.set_status(307)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/steal".format(target_port),
+                    )
+                elif self.request.path == "/events307":
+                    self.set_status(307)
+                    self.set_header(
+                        "Location",
+                        "http://127.0.0.1:{}/steal".format(target_port),
+                    )
+
+        app.wildcard_router.rules[0:0] = [
+            tornado.routing.Rule(tornado.routing.PathMatches(path), Origin)
+            for path in (r"/events", r"/events307", r"/login302", r"/login307")
+        ]
+        return app
+
+    def setUp(self):
+        self.seen = []
+        self.target_server = None
+        # Bind before super().setUp() so get_app() knows target_port, but
+        # attach target_server after super().setUp() installs the test loop.
+        self.target_sock, self.target_port = bind_unused_port()
+        try:
+            super().setUp()
+        except Exception:
+            self.target_sock.close()
+            raise
+        self.target_server = tornado.httpserver.HTTPServer(
+            tornado.web.Application([(r"/.*", self._make_target_handler())])
+        )
+        self.target_server.add_socket(self.target_sock)
+
+    def tearDown(self):
+        try:
+            if self.target_server is not None:
+                self.target_server.stop()
+            else:
+                self.target_sock.close()
+        finally:
+            super().tearDown()
+
+    def _make_target_handler(self):
+        seen = self.seen
+
+        class Target(tornado.web.RequestHandler):
+            def get(self):
+                seen.append(("GET", self.request.headers.get("Cookie"), None))
+                self.write("<html>not logged in</html>")
+
+            def post(self):
+                seen.append(
+                    (
+                        "POST",
+                        self.request.headers.get("Cookie"),
+                        self.request.body.decode("utf-8"),
+                    )
+                )
+                self.write("<html>not logged in</html>")
+
+        return Target
+
+    @gen_test
+    async def test_anonymous_post_still_follows_redirect_to_target(self):
+        port = self.get_http_port()
+        transport = _AsyncTransport("http://127.0.0.1", port)
+        try:
+            status, body = await transport._post_response(
+                "http://127.0.0.1:{}/events".format(port), "{}"
+            )
+        finally:
+            transport.close()
+
+        assert status == 200
+        assert "not logged in" in body
+        assert self.seen == [("GET", None, None)]
+
+    @gen_test
+    async def test_cookie_authenticated_post_does_not_follow_302_redirect(self):
+        port = self.get_http_port()
+        transport = _AsyncTransport("http://127.0.0.1", port)
+        transport.cookie = "user_password=SECRET_COOKIE"
+        try:
+            status, _ = await transport._post_response(
+                "http://127.0.0.1:{}/events".format(port), "{}"
+            )
+        finally:
+            transport.close()
+
+        assert status == 302
+        assert self.seen == []
+
+    @gen_test
+    async def test_userinfo_post_does_not_follow_302_or_307_redirects(self):
+        port = self.get_http_port()
+        for path, expected_status in (("/events", 302), ("/events307", 307)):
+            transport = _AsyncTransport("http://alice:secret@127.0.0.1", port)
+            try:
+                status, _ = await transport._post_response(
+                    "http://alice:secret@127.0.0.1:{}{}".format(port, path),
+                    "SENSITIVE_BODY",
+                )
+            finally:
+                transport.close()
+            assert status == expected_status
+
+        assert self.seen == []
+
+    @gen_test
+    async def test_login_does_not_follow_302_or_307_redirects(self):
+        port = self.get_http_port()
+        for path in ("/login302", "/login307"):
+            transport = _AsyncTransport(
+                "http://127.0.0.1",
+                port,
+                base_url=path,
+                username="alice",
+                password="HASHED_PASSWORD",
+            )
+            try:
+                with pytest.raises(RuntimeError, match="Authentication failed"):
+                    await transport._ensure_login()
+            finally:
+                transport.close()
+            assert transport.cookie is None
+
+        assert self.seen == []
