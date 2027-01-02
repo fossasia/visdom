@@ -5896,6 +5896,179 @@ class Visdom(object):
             endpoint = "update"
         return self._send(data_to_send, endpoint=endpoint)
 
+    def feature_importance(
+        self,
+        names,
+        scores,
+        errors=None,
+        top_k=None,
+        sort_by="abs",
+        win=None,
+        env=None,
+        opts=None,
+    ):
+        """
+        Draw a sorted horizontal bar chart of model feature importances.
+
+        Parameters
+        ----------
+        names : sequence of str
+            Feature names (1D sequence of length ``N``).
+        scores : sequence or 1D array of float/int
+            Importance score for each feature (length ``N``; finite numbers).
+        errors : sequence or 1D array of float/int, optional
+            Non-negative error-bar half-widths (e.g., std across CV folds).
+        top_k : int, optional
+            If provided, show only the top ``top_k`` features after sorting.
+        sort_by : {'abs', 'value', 'none'}, default 'abs'
+            Sorting mode before applying ``top_k``:
+            - ``'abs'``: descending by ``abs(score)``
+            - ``'value'``: descending by signed score
+            - ``'none'``: preserve input order
+        win : str, optional
+            Target window id.
+        env : str, optional
+            Target environment id.
+        opts : dict, optional
+            Supports ``title``, ``xlabel``, ``ylabel``, ``color``,
+            ``positive_color``, ``negative_color``, and ``layoutopts``.
+        """
+        opts = {} if opts is None else dict(opts)
+        _title2str(opts)
+        _assert_opts(opts)
+
+        if isinstance(names, (str, bytes)):
+            raise TypeError("names must be a sequence of feature labels, not a string")
+        names = _to_numpy(names)
+        names_arr = np.asarray(names, dtype=object)
+        if names_arr.ndim != 1 or names_arr.size == 0:
+            raise ValueError("names must be a non-empty 1D sequence")
+        feature_names = [str(n) for n in names_arr.tolist()]
+        if len(set(feature_names)) != len(feature_names):
+            raise ValueError("names must contain unique feature labels")
+
+        def _validate_numeric_sequence(values, label, non_negative=False):
+            if isinstance(values, (str, bytes)):
+                kind = "non-negative" if non_negative else "finite"
+                raise TypeError(f"{label} must be a 1D sequence of {kind} numbers")
+            # Check before _to_numpy/np.asarray drops masks from MaskedArray inputs.
+            if np.ma.is_masked(values):
+                raise ValueError(f"{label} must not contain masked values")
+            if isinstance(values, list) and any(
+                isinstance(v, (bool, np.bool_)) for v in values
+            ):
+                raise ValueError(f"{label} must contain only numeric values")
+            if isinstance(values, list) and any(v is np.ma.masked for v in values):
+                raise ValueError(f"{label} must not contain masked values")
+            raw = np.asarray(_to_numpy(values), dtype=object)
+            if raw.ndim != 1:
+                raise ValueError(f"{label} must be a 1D sequence")
+            if raw.size != len(feature_names):
+                if non_negative:
+                    raise ValueError(f"{label} must have the same length as scores")
+                raise ValueError(f"names and {label} must have the same length")
+
+            validated = []
+            for v in raw.tolist():
+                if v is np.ma.masked or np.ma.is_masked(v):
+                    raise ValueError(f"{label} must not contain masked values")
+                if not isinstance(v, (str, bytes)):
+                    v = _plain_scalar(v, f"{label} entry")
+                if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float)):
+                    raise ValueError(f"{label} must contain only numeric values")
+                try:
+                    v_float = float(v)
+                    is_finite = math.isfinite(v_float)
+                except OverflowError:
+                    is_finite = False
+                if not is_finite or (non_negative and v_float < 0):
+                    if non_negative:
+                        raise ValueError(
+                            f"{label} must contain only finite non-negative numbers"
+                        )
+                    raise ValueError(f"{label} must contain only finite numeric values")
+                validated.append(v_float if non_negative else v)
+            return validated
+
+        score_vals = _validate_numeric_sequence(scores, "scores")
+        error_vals = (
+            _validate_numeric_sequence(errors, "errors", non_negative=True)
+            if errors is not None
+            else None
+        )
+
+        if sort_by not in ("abs", "value", "none"):
+            raise ValueError(
+                "sort_by must be one of 'abs', 'value', or 'none', got {!r}".format(
+                    sort_by
+                )
+            )
+
+        indices = list(range(len(feature_names)))
+        if sort_by == "abs":
+            indices.sort(key=lambda i: abs(score_vals[i]), reverse=True)
+        elif sort_by == "value":
+            indices.sort(key=lambda i: score_vals[i], reverse=True)
+
+        if top_k is not None:
+            if isinstance(top_k, bool):
+                raise ValueError("top_k must be a positive integer")
+            try:
+                top_k_int = operator.index(top_k)
+            except TypeError as exc:
+                raise ValueError("top_k must be a positive integer") from exc
+            if top_k_int <= 0:
+                raise ValueError("top_k must be a positive integer")
+            indices = indices[:top_k_int]
+
+        # Reverse so the highest-ranked feature sits at the top of the h-bar chart.
+        ordered = list(reversed(indices))
+        y_labels = [feature_names[i] for i in ordered]
+        x_values = [float(score_vals[i]) for i in ordered]
+
+        has_negative = any(v < 0 for v in x_values)
+        if has_negative:
+            pos_color = opts.get("positive_color", "#1f77b4")
+            neg_color = opts.get("negative_color", "#d62728")
+            bar_color = [neg_color if v < 0 else pos_color for v in x_values]
+        else:
+            bar_color = opts.get("color", "#1f77b4")
+
+        trace = {
+            "type": "bar",
+            "orientation": "h",
+            "x": x_values,
+            "y": y_labels,
+            "marker": {"color": bar_color},
+        }
+        if error_vals is not None:
+            trace["error_x"] = {
+                "type": "data",
+                "array": [error_vals[i] for i in ordered],
+                "visible": True,
+            }
+
+        opts["title"] = opts.get("title", "Feature Importance")
+        opts["xlabel"] = opts.get("xlabel", "Importance")
+        opts["ylabel"] = opts.get("ylabel", "")
+
+        layout = _opts2layout(opts)
+        layout["xaxis"] = layout.get("xaxis", {})
+        layout["xaxis"].setdefault("title", {"text": opts["xlabel"]})
+        layout["yaxis"] = layout.get("yaxis", {})
+        layout["yaxis"].setdefault("title", {"text": opts["ylabel"]})
+        layout["yaxis"].setdefault("automargin", True)
+        layout["yaxis"].setdefault("type", "category")
+
+        data_to_send = {
+            "data": [trace],
+            "win": win,
+            "eid": env,
+            "layout": layout,
+            "opts": opts,
+        }
+        return self._send(data_to_send, endpoint="events")
+
     @pytorch_wrap
     def bar(self, X, Y=None, win=None, env=None, opts=None):
         """
