@@ -168,8 +168,20 @@ class TestDeleteMissingEnv(VisdomHTTPTestCase):
             self.post_json("/delete_env", {"eid": "never_existed"}).code, 200
         )
 
-    def test_deleting_a_none_env_is_a_no_op(self):
-        self.assertEqual(self.post_json("/delete_env", {"eid": None}).code, 200)
+    def test_deleting_missing_or_non_string_eid_returns_400(self):
+        for payload in (
+            {},
+            {"eid": None},
+            {"eid": ""},
+            {"eid": 123},
+            {"eid": ["expt"]},
+            {"eid": {"id": "expt"}},
+        ):
+            with self.subTest(payload=payload):
+                resp = self.post_json("/delete_env", payload)
+                self.assertEqual(resp.code, 400)
+                body = json.loads(resp.body)
+                self.assertIn("eid", body["error"])
 
 
 class TestErrorPageDetails(VisdomHTTPTestCase):

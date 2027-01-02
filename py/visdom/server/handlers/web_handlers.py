@@ -1419,8 +1419,10 @@ class DeleteEnvHandler(BaseHandler):
         request handler below, and tests -- await what comes back. ``None``
         means there was nothing to delete.
         """
-        eid = args.get("eid")
-        if eid is None:
+        eid = args.get("eid") if isinstance(args, dict) else None
+        if not isinstance(eid, str) or not eid:
+            handler.set_status(400)
+            handler.write(json.dumps({"error": "eid must be a non-empty string"}))
             return None
         eid = escape_eid(eid)
         if eid == "main":
@@ -1433,8 +1435,8 @@ class DeleteEnvHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
+        args = _decode_json_body(
+            self.request.body, blank_body_reason="request body must be valid JSON"
         )
         removal = self.wrap_func(self, args)
         if removal is not None:
