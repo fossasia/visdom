@@ -79,6 +79,14 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
     ]
     shapes = []
     bottom = min(y for _, y in coordinates)
+    columns = {}
+    for index, (column, _) in enumerate(coordinates):
+        columns.setdefault(column, []).append(index)
+
+    def offset(index):
+        members = columns[coordinates[index][0]]
+        return 0.1 + 0.35 * (members.index(index) + 1) / (len(members) + 1)
+
     for source, target in edges:
         sx, sy = coordinates[source]
         tx, ty = coordinates[target]
@@ -88,10 +96,10 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
         direction = 1 if tx > sx else -1
         points = [
             (sx, sy),
-            (sx + direction * 0.2, sy),
-            (sx + direction * 0.2, lane),
-            (tx - direction * 0.2, lane),
-            (tx - direction * 0.2, ty),
+            (sx + direction * offset(source), sy),
+            (sx + direction * offset(source), lane),
+            (tx - direction * offset(target), lane),
+            (tx - direction * offset(target), ty),
             (tx, ty),
         ]
         for start, end in zip(points, points[1:]):
@@ -111,12 +119,12 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
             {
                 "x": tx,
                 "y": ty,
-                "ax": -30 * direction,
-                "ay": 0,
+                "ax": points[-2][0],
+                "ay": points[-2][1],
                 "xref": "x",
                 "yref": "y",
-                "axref": "pixel",
-                "ayref": "pixel",
+                "axref": "x",
+                "ayref": "y",
                 "text": "",
                 "showarrow": True,
                 "arrowhead": 2,

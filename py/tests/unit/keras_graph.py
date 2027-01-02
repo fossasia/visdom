@@ -132,7 +132,7 @@ def test_deep_chain_adjacent_arrows_have_no_standoff():
     assert all(a["standoff"] == a["startstandoff"] == 0 for a in layout["annotations"])
 
 
-def test_deep_residual_arrowhead_has_fixed_pixel_length():
+def test_deep_residual_arrow_stays_within_target_column_gap():
     inputs = keras.Input(shape=(3,))
     x = inputs
     for _ in range(25):
@@ -141,11 +141,79 @@ def test_deep_residual_arrowhead_has_fixed_pixel_length():
     viz = Mock()
     plot_keras_model(viz, keras.Model(inputs, output))
     layout = viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"]
-    skip = [a for a in layout["annotations"] if a["axref"] == "pixel"]
+    last = layout["shapes"][-1]
+    skip = [
+        a
+        for a in layout["annotations"]
+        if a["x"] == last["x1"]
+        and a["y"] == last["y1"]
+        and a["ax"] == last["x0"]
+        and a["ay"] == last["y0"]
+    ]
     assert len(skip) == 1
-    assert skip[0]["ax"] == -30 and skip[0]["ay"] == 0
+    assert skip[0]["axref"] == "x" and skip[0]["ayref"] == "y"
+    assert 0 < skip[0]["x"] - skip[0]["ax"] < 0.5
     assert skip[0]["standoff"] == 0
     assert any(
         shape["x1"] == skip[0]["x"] and shape["y1"] == skip[0]["y"]
         for shape in layout["shapes"]
     )
+
+
+def test_parallel_residuals_use_distinct_vertical_lanes():
+    a = keras.Input(shape=(3,), name="a")
+    b = keras.Input(shape=(3,), name="b")
+    out_a = keras.layers.Add()([a, keras.layers.Dense(3)(a)])
+    out_b = keras.layers.Add()([b, keras.layers.Dense(3)(b)])
+    viz = Mock()
+    plot_keras_model(viz, keras.Model([a, b], [out_a, out_b]))
+    shapes = viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"]["shapes"]
+    assert len(shapes) == 10
+    assert shapes[1]["x0"] != shapes[6]["x0"]
+    assert shapes[3]["x0"] != shapes[8]["x0"]
+
+
+def test_reversed_axis_keeps_skip_arrow_aligned_with_last_segment():
+    inputs = keras.Input(shape=(3,))
+    output = keras.layers.Add()([inputs, keras.layers.Dense(3)(inputs)])
+    viz = Mock()
+    plot_keras_model(
+        viz,
+        keras.Model(inputs, output),
+        opts={"layoutopts": {"plotly": {"xaxis": {"range": [2.6, -0.6]}}}},
+    )
+    layout = viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"]
+    last = layout["shapes"][-1]
+    skip = [
+        a
+        for a in layout["annotations"]
+        if (a["ax"], a["ay"], a["x"], a["y"])
+        == (last["x0"], last["y0"], last["x1"], last["y1"])
+    ]
+    assert len(skip) == 1
+    assert skip[0]["axref"] == "x" and skip[0]["ayref"] == "y"
+    assert layout["xaxis"]["range"] == [2.6, -0.6]
+
+
+def test_deep_trunk_short_output_arrow_does_not_reach_previous_column():
+    inputs = keras.Input(shape=(3,))
+    trunk = inputs
+    for _ in range(60):
+        trunk = keras.layers.Dense(3)(trunk)
+    outputs = [
+        keras.layers.Activation("linear")(trunk),
+        keras.layers.Activation("linear")(inputs),
+        keras.layers.Activation("linear")(trunk),
+    ]
+    viz = Mock()
+    plot_keras_model(viz, keras.Model(inputs, outputs))
+    layout = viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"]
+    last = layout["shapes"][-1]
+    arrow = next(
+        a
+        for a in layout["annotations"]
+        if (a["ax"], a["ay"], a["x"], a["y"])
+        == (last["x0"], last["y0"], last["x1"], last["y1"])
+    )
+    assert arrow["axref"] == "x" and arrow["ayref"] == "y"
+    assert 0 < arrow["x"] - arrow["ax"] < 0.5
