@@ -18,6 +18,7 @@ from visdom.utils.server_utils import (
     create_args_for_append,
     ensure_env_loaded,
     hold_envs,
+    normalize_win_id,
     publish_window,
     run_on_storage_executor,
     save_env_off_loop,
@@ -150,11 +151,11 @@ async def write_if_archived(handler, args, eid, *, update_handler=None):
     defaults = args.get("opts_create") or {}
     if not isinstance(opts, dict):
         raise HTTPError(400, reason="opts must be an object")
-    win = args.get("win")
-    if isinstance(win, (dict, list)):
-        raise HTTPError(400, reason="invalid window id")
+    try:
+        win = normalize_win_id(args.get("win"))
+    except ValueError as error:
+        raise HTTPError(400, reason=str(error)) from error
     if win is not None:
-        win = str(win)  # window() keys the published pane by its string id.
         args = dict(args, win=win)
     locks = handler.history_locks
     key = (eid, win)

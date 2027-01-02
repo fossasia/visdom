@@ -38,6 +38,7 @@ from visdom.utils.shared_utils import (
     NanSafeEncoder,
 )
 from visdom.utils.server_utils import (
+    CONTENT_PANE_TYPES,
     check_auth,
     check_readonly,
     create_args_for_append,
@@ -72,6 +73,7 @@ from visdom.utils.server_utils import (
     push_deleted_many_off_loop,
     forget_closed_panes,
     notify,
+    normalize_win_id,
     send_to_sources,
     LazyEnvData,
     check_max_points,
@@ -79,6 +81,9 @@ from visdom.utils.server_utils import (
     with_default_colorscale,
 )
 from visdom.server import internal, metrics, scalar_history
+from visdom.experiments.read_views import VERSION_HEADER, VERSION
+from visdom.server.handlers import compact_reads
+from visdom.server.handlers.compact_reads import CompactReadHandler
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -98,13 +103,25 @@ logger = logging.getLogger(__name__)
 
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
+def _validated_create_traces(args):
+    data = args.get("data")
+    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
+        raise tornado.web.HTTPError(
+            400, reason="'data' must be a non-empty list of traces"
+        )
+    if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
+        raise tornado.web.HTTPError(
+            400,
+            reason="the first entry of 'data' must be an object with a string 'type'",
+        )
+    return data
+
+
 class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        req = _decode_json_body(self.request.body)
 
         if req.get("func") is not None:
             raise Exception(
@@ -114,7 +131,29 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
-        eid = extract_eid(req)
+        data = _validated_create_traces(req)
+        if "opts" in req and not isinstance(req["opts"], Mapping):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
+
+        is_visdom_content_pane = (
+            data[0]["type"] in CONTENT_PANE_TYPES and "content" in data[0]
+        )
+        if (
+            data[0]["type"] == "embeddings"
+            and "content" in data[0]
+            and not isinstance(data[0]["content"], Mapping)
+        ):
+            raise tornado.web.HTTPError(
+                400, reason="'content' must be an object for embeddings requests"
+            )
+        if not is_visdom_content_pane:
+            layout = req.get("layout")
+            if layout is not None and not isinstance(layout, Mapping):
+                raise tornado.web.HTTPError(
+                    400, reason="'layout' must be an object for plot requests"
+                )
+
+        eid = _validated_eid(req)
         await ensure_env_loaded(self, eid)
 
         await self.dispatch(self, req, eid)
@@ -705,9 +744,17 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="embeddings update data must be an object"
             )
+        if "update_type" not in data:
+            raise tornado.web.HTTPError(
+                400, reason="embeddings update data must include update_type"
+            )
         update_type = data["update_type"]
-        content_id = get_rand_id()
         if update_type == "EntitySelected":
+            if "selected" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="EntitySelected update must include selected"
+                )
+            content_id = get_rand_id()
             selected = data["selected"]
             p["content"]["selected"] = selected
             p["contentID"] = content_id
@@ -720,6 +767,11 @@ class UpdateHandler(BaseHandler):
                 {"op": "replace", "path": "/version", "value": version},
             ]
         if update_type == "RegionSelected":
+            if "points" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="RegionSelected update must include points"
+                )
+            content_id = get_rand_id()
             old_data = p["content"]["data"]
             new_data = data["points"]
             p["old_content"].append(old_data)
@@ -782,7 +834,7 @@ class UpdateHandler(BaseHandler):
         # Update text in window, separated by a line break
         if p["type"] == "text":
             p["content"] += "<br>" + args["data"][0]["content"]
-            lines = p["content"].split("<br>")
+            lines = p["content"].rsplit("<br>", max_text_lines)
             if len(lines) > max_text_lines:
                 p["content"] = "<br>".join(lines[-max_text_lines:])
             return p
@@ -1120,6 +1172,7 @@ class UpdateHandler(BaseHandler):
         return total
 
     @staticmethod
+    @staticmethod
     def existing_window_args(args):
         create_only = args.get("opts_create")
         if create_only and isinstance(args.get("opts"), dict):
@@ -1131,14 +1184,33 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def validate_request(args):
-        if "win" not in args:
-            raise tornado.web.HTTPError(400, reason="missing required field: win")
+        _validated_win(args, required=True)
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:
             raise tornado.web.HTTPError(
                 400, reason="request must include one of: data, layout, or opts"
             )
+        if "data" in args and args["data"] is not None:
+            is_valid_list = isinstance(args["data"], Sequence) and not isinstance(
+                args["data"], (str, bytes)
+            )
+            if not (is_valid_list or isinstance(args["data"], Mapping)):
+                raise tornado.web.HTTPError(
+                    400, reason="'data' must be a list of traces or an object"
+                )
+        if (
+            "layout" in args
+            and args["layout"] is not None
+            and not isinstance(args["layout"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'layout' must be an object")
+        if (
+            "opts" in args
+            and args["opts"] is not None
+            and not isinstance(args["opts"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
@@ -1147,25 +1219,28 @@ class UpdateHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
         UpdateHandler.validate_request(args)
-        eid = extract_eid(args)
-
-        if eid not in handler.state:
-            handler.state[eid] = {"jsons": {}, "reload": {}}
-
-        win = args["win"]
-        if isinstance(win, (dict, list)):
-            raise tornado.web.HTTPError(400, reason="invalid window id")
+        try:
+            win = normalize_win_id(args["win"])
+        except ValueError as error:
+            raise tornado.web.HTTPError(400, reason=str(error)) from error
         if win is not None:
-            args = dict(args, win=str(win))
+            args = dict(args, win=win)
+        eid = _validated_eid(args)
+        env_exists = eid in handler.state
+        win_exists = env_exists and win in handler.state[eid]["jsons"]
 
-        if args["win"] not in handler.state[eid]["jsons"]:
+        if not win_exists:
             # Append to a window that doesn't exist attempts to create
             # that window
-            append = args.get("append")
-            if append:
+            if args.get("append"):
+                _validated_create_traces(args)
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 p = window(create_args_for_append(args))
                 register_window(handler, p, eid)
             else:
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.write("win does not exist")
             return
 
@@ -1214,7 +1289,7 @@ class UpdateHandler(BaseHandler):
             )
             return
 
-        if p["type"] == "embeddings" and args.get("data"):
+        if p["type"] == "embeddings" and args.get("data") not in (None, []):
             diff_packet = UpdateHandler.update_embeddings_packet(
                 p, args, handler.max_old_content
             )
@@ -1279,10 +1354,8 @@ class UpdateHandler(BaseHandler):
         if self.login_enabled and not self.current_user:
             self.set_status(400)
             return
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        eid = extract_eid(args)
+        args = _decode_json_body(self.request.body)
+        eid = _validated_eid(args)
         await ensure_env_loaded(self, eid)
         await self.dispatch(self, args, eid)
 
@@ -1447,7 +1520,7 @@ class DeleteEnvHandler(BaseHandler):
             await removal
 
 
-class EnvStateHandler(BaseHandler):
+class EnvStateHandler(CompactReadHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = args.get("eid")
@@ -1464,9 +1537,9 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        if self.arguments.get("view") == "summary":
+            return await self.compact_environment()
+        args = self.arguments
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))
@@ -1759,7 +1832,10 @@ class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = extract_eid(args)
-        win = _validated_win(args, required=True)
+        try:
+            win = normalize_win_id(_validated_win(args, required=True))
+        except ValueError as error:
+            raise tornado.web.HTTPError(400, reason=str(error)) from error
 
         if "data" in args:
             # Load data from client. This is the one write behind an endpoint
@@ -2540,7 +2616,7 @@ class ExperimentLogHandler(BaseHandler):
         await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
-class ExperimentSearchHandler(BaseHandler):
+class ExperimentSearchHandler(CompactReadHandler):
     """POST ``/experiments/search`` — find experiments across all environments.
 
     The JSON body carries a ``query`` in the syntax of
@@ -2699,10 +2775,12 @@ class ExperimentSearchHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.search, self.MAX_WINDOW)
+        await self.wrap_func(self, self.arguments)
 
 
-class ExperimentCompareHandler(BaseHandler):
+class ExperimentCompareHandler(CompactReadHandler):
     """POST ``/experiments/compare`` — diff the named experiments field by field.
 
     The JSON body names the runs to compare::
@@ -2790,7 +2868,9 @@ class ExperimentCompareHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.compare)
+        await self.wrap_func(self, self.arguments)
 
 
 class ExperimentSuggestHandler(BaseHandler):
@@ -3211,6 +3291,7 @@ class AlertsHandler(BaseHandler):
 
 class HealthHandler(BaseHandler):
     def get(self):
+        self.set_header(VERSION_HEADER, VERSION)
         self.write({"status": "ok"})
 
 

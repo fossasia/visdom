@@ -15,6 +15,7 @@ Once ``UpdateHandler.update`` is past the content panes it works on
 update. Every one of those branches is driven here over HTTP.
 """
 
+import json
 import unittest
 
 import pytest
@@ -667,11 +668,43 @@ class TestUnsupportedUpdate(PlotUpdateTestCase):
         self.assertEqual(replace_resp.body, b"42")
         self.assertEqual(self.traces("42")[0]["x"], [9])
 
-    def test_update_rejects_unhashable_window_id(self):
-        for bad_win in ([], {}):
+    def test_update_rejects_invalid_window_id_types(self):
+        for bad_win in ([], {}, True, False, 42.0, 1.5):
             with self.subTest(win=bad_win):
                 resp = self.update(bad_win, [{"type": "scatter", "x": [1], "y": [2]}])
                 self.assertEqual(resp.code, 400)
+
+    def test_win_data_import_update_and_read_with_integer_window_id(self):
+        """/win_data must normalize win=42 so /update and reads share key '42'."""
+        pane = {
+            "id": "42",
+            "type": "plot",
+            "title": "imported",
+            "content": {
+                "data": [{"type": "scatter", "x": [1, 2], "y": [10, 20], "name": "t1"}],
+                "layout": {},
+            },
+        }
+        import_resp = self.post_json(
+            "/win_data", {"eid": "main", "win": 42, "data": json.dumps(pane)}
+        )
+        self.assertEqual(import_resp.code, 200)
+        self.assertIn("42", self.panes("main"))
+        self.assertNotIn(42, self.panes("main"))
+
+        update_resp = self.update(
+            42,
+            [{"type": "scatter", "x": [3], "y": [30], "name": "t1"}],
+            append=True,
+        )
+        self.assertEqual(update_resp.code, 200)
+        self.assertEqual(update_resp.body, b"42")
+
+        for win in (42, "42"):
+            read_resp = self.post_json("/win_data", {"eid": "main", "win": win})
+            self.assertEqual(read_resp.code, 200)
+            loaded = json.loads(read_resp.body)
+            self.assertEqual(loaded["content"]["data"][0]["x"], [1, 2, 3])
 
 
 if __name__ == "__main__":

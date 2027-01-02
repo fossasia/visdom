@@ -460,3 +460,14 @@ class TestScalarHistory(VisdomHTTPTestCase):
         assert [p["x"] for p in json.loads(page_resp.body)["points"]] == [1, 2, 3, 4]
         history_files = list((Path(self.env_path) / "history").rglob("*.jsonl"))
         assert len(history_files) == 1
+
+    def test_archive_rejects_bool_and_float_window_ids(self):
+        for bad_win in (True, False, 42.0, 1.5):
+            with self.subTest(win=bad_win):
+                resp = self.update(
+                    bad_win,
+                    [plot_data(x=[1], y=[2])],
+                    append=True,
+                    opts_create={"archive_history": True, "max_points": 2},
+                )
+                assert resp.code == 400

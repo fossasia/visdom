@@ -605,6 +605,24 @@ class EnvDeleteWatch:
     def __init__(self, deleted=False):
         self.deleted = deleted
 
+    def note_delete(self, eid):
+        self.deleted = True
+
+
+_ALL_ENVIRONMENTS = object()
+
+
+@contextlib.contextmanager
+def _watch_deletes(handler, key, notify):
+    watches = handler.env_delete_watches.setdefault(key, [])
+    watches.append(notify)
+    try:
+        yield
+    finally:
+        watches.remove(notify)
+        if not watches:
+            del handler.env_delete_watches[key]
+
 
 @contextlib.contextmanager
 def watch_env_deletes(handler, eid):
@@ -616,15 +634,16 @@ def watch_env_deletes(handler, eid):
     holder looks.
     """
     watch = EnvDeleteWatch(env_is_deleting(handler, eid))
-    handler.env_delete_watches.setdefault(eid, []).append(watch)
-    try:
+    with _watch_deletes(handler, eid, watch.note_delete):
         yield watch
-    finally:
-        watches = handler.env_delete_watches.get(eid)
-        if watches is not None and watch in watches:
-            watches.remove(watch)
-            if not watches:
-                handler.env_delete_watches.pop(eid, None)
+
+
+@contextlib.contextmanager
+def watch_env_list_deletes(handler):
+    """Collect IDs whose deletion overlaps a directory listing."""
+    deleted = set(handler.deleting_envs)
+    with _watch_deletes(handler, _ALL_ENVIRONMENTS, deleted.add):
+        yield deleted
 
 
 def _note_env_deleting(handler, eid):
@@ -632,8 +651,9 @@ def _note_env_deleting(handler, eid):
     handler.deleting_envs[eid] = handler.deleting_envs.get(eid, 0) + 1
     # tell everyone holding this env off the loop, before the delete settles
     # and the record above is dropped again.
-    for watch in handler.env_delete_watches.get(eid, ()):
-        watch.deleted = True
+    for key in (eid, _ALL_ENVIRONMENTS):
+        for notify in handler.env_delete_watches.get(key, ()):
+            notify(eid)
 
 
 def _note_env_deleted(handler, eid):
@@ -897,6 +917,20 @@ def extract_eid(args):
     it returns 'main'."""
     eid = "main" if args.get("eid") is None else args.get("eid")
     return escape_eid(eid)
+
+
+def normalize_win_id(win):
+    """Normalize a window id to ``str`` (matching ``window()``), or keep ``None``.
+
+    Only ``None``, ``str``, and non-boolean ``int`` ids are accepted so that
+    scalars like ``bool`` (``True`` -> ``"True"``) or ``float`` (``42.0`` ->
+    ``"42.0"``) cannot silently diverge from ``42`` (``"42"``).
+    """
+    if win is None or isinstance(win, str):
+        return win
+    if isinstance(win, int) and not isinstance(win, bool):
+        return str(win)
+    raise ValueError("invalid window id")
 
 
 def is_legend(value):
@@ -1256,7 +1290,7 @@ def update_window(p, args):
     """
     content = p["content"]
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
-    layout_update = args.get("layout", {})
+    layout_update = args.get("layout") or {}
     if has_layout:
         options_only = (
             not args.get("data") and not args.get("delete") and args.get("name") is None
@@ -1277,7 +1311,7 @@ def update_window(p, args):
                 _merge_scene(content, layout_val, args.get("opts"))
             else:
                 content["layout"][layout_name] = layout_val
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
             if opt_name == "legend" and not is_legend(opt_val):
@@ -1354,6 +1388,21 @@ def create_args_for_append(args):
     return created
 
 
+CONTENT_PANE_TYPES = frozenset(
+    (
+        "image_history",
+        "plot_history",
+        "image",
+        "text",
+        "properties",
+        "hparams",
+        "table",
+        "network",
+        "embeddings",
+    )
+)
+
+
 def with_default_colorscale(trace):
     """Fill in the null ``colorscale`` of a heatmap trace.
 
@@ -1376,7 +1425,7 @@ def window(args):
     version = args.get("version", 1)
     if uid is None:
         uid = get_new_window_id()
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
 
     ptype = args["data"][0]["type"]
     is_visdom_type = "content" in args["data"][0]
@@ -1434,7 +1483,7 @@ def window(args):
     else:
         p["content"] = {
             "data": args["data"],
-            "layout": args["layout"],
+            "layout": args.get("layout") or {},
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
