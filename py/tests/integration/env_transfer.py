@@ -257,6 +257,20 @@ class TestSaveEnvTransfer(VisdomHTTPTestCase):
 
 
 class TestEnvStateTransfer(VisdomHTTPTestCase):
+    def test_empty_body_lists_environments(self):
+        self.create_text_window(eid="one")
+        for body in (b"", b" \r\n\t"):
+            with self.subTest(body=body):
+                response = self.fetch("/env_state", method="POST", body=body)
+                self.assertEqual(response.code, 200)
+                self.assertEqual(sorted(json.loads(response.body)), ["main", "one"])
+
+    def test_invalid_body_returns_bad_request(self):
+        for body in (b"{", b"[]", b"null", b"\xff", b"[" * 2000 + b"]" * 2000):
+            with self.subTest(body=body):
+                response = self.fetch("/env_state", method="POST", body=body)
+                self.assertEqual(response.code, 400)
+
     def test_an_unknown_env_is_a_not_found(self):
         resp = self.post_json("/env_state", {"eid": "ghost"})
         self.assertEqual(resp.code, 404)
