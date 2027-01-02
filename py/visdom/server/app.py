@@ -69,6 +69,7 @@ from visdom.server.handlers.web_handlers import (
     ErrorHandler,
     ExistsHandler,
     ExperimentCompareHandler,
+    ExperimentImportHandler,
     ExperimentLogHandler,
     ExperimentSearchHandler,
     ExperimentSuggestHandler,
@@ -306,6 +307,11 @@ class Application(tornado.web.Application):
             (r"%s/fork_env" % self.base_url, ForkEnvHandler, server_state_args),
             (r"%s/restore_run" % self.base_url, RestoreRunHandler, server_state_args),
             (r"%s/log" % experiments_url, ExperimentLogHandler, server_state_args),
+            (
+                r"%s/import" % experiments_url,
+                ExperimentImportHandler,
+                server_state_args,
+            ),
             (
                 r"%s/search" % experiments_url,
                 ExperimentSearchHandler,

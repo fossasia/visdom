@@ -85,9 +85,11 @@ from visdom.experiments import (
     DEFAULT_SORT_FIELD,
     Experiment,
     ExperimentStore,
+    ExperimentExistsError,
     ExperimentFinishedError,
     METADATA_KEY,
     QueryParseError,
+    build_imported_experiment,
     retarget_experiment,
     STATUS_FINISHED,
     tags_to_mapping,
@@ -2529,6 +2531,45 @@ class ExperimentLogHandler(BaseHandler):
     @check_auth
     @check_readonly_message(
         "Experiment logging is disabled while the server is in readonly mode"
+    )
+    async def post(self):
+        await self.wrap_func(self, _decode_json_body(self.request.body))
+
+
+class ExperimentImportHandler(BaseHandler):
+    @staticmethod
+    async def wrap_func(handler, args):
+        if not isinstance(args.get("eid"), str) or not args["eid"].strip():
+            raise tornado.web.HTTPError(400, reason="'eid' must be a non-empty string")
+        overwrite = args.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            raise tornado.web.HTTPError(400, reason="'overwrite' must be a boolean")
+        eid = extract_eid(args)
+        try:
+            imported = await asyncio.to_thread(build_imported_experiment, eid, args)
+            experiment, is_new_env, still_current = await _write_experiment_metadata(
+                handler,
+                eid,
+                lambda store: store.import_experiment(eid, imported, overwrite),
+            )
+        except ExperimentExistsError as error:
+            raise tornado.web.HTTPError(409, reason=str(error))
+        except ValueError as error:
+            raise tornado.web.HTTPError(400, reason=str(error))
+
+        handler.mark_dirty(eid)
+        if is_new_env:
+            broadcast_envs(handler)
+        if still_current:
+            broadcast_tags(handler, eid, tags_to_mapping(experiment.tags))
+        live_updates = getattr(handler, "live_updates", None)
+        if live_updates is not None:
+            live_updates.mark(eid)
+        handler.write_json({"eid": eid, "observations": len(experiment.metrics)})
+
+    @check_auth
+    @check_readonly_message(
+        "Experiment imports are disabled while the server is in readonly mode"
     )
     async def post(self):
         await self.wrap_func(self, _decode_json_body(self.request.body))
