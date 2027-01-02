@@ -973,6 +973,7 @@ def _assert_opts(opts):
 
     if opts.get("fps"):
         assert isnum(opts.get("fps")), "fps should be a number"
+        assert math.isfinite(float(opts.get("fps"))), "fps should be finite"
         assert opts.get("fps") > 0, "fps must be greater than 0"
 
     if "title" in opts and opts.get("title") is not None:
@@ -4486,6 +4487,21 @@ class Visdom(object):
         """
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
+        # A valid explicit duration overrides fps for GIF encoding, so fps
+        # is not the effective frame timing here. Keep this exception inside
+        # gif(): duration is GIF-specific, and _assert_opts must still reject
+        # invalid fps for video().
+        if opts.get("duration") is not None:
+            try:
+                duration_ms = float(opts["duration"])
+            except (TypeError, ValueError):
+                duration_ms = None
+            if (
+                duration_ms is not None
+                and math.isfinite(duration_ms)
+                and duration_ms > 0
+            ):
+                opts.pop("fps", None)
         _assert_opts(opts)
         assert (
             tensor is not None or giffile is not None
@@ -4542,11 +4558,18 @@ class Visdom(object):
 
             if "duration" in opts and opts["duration"] is not None:
                 duration_ms = float(opts["duration"])
+                assert math.isfinite(duration_ms), "duration should be finite"
                 assert duration_ms > 0, "duration should be positive"
             else:
-                fps = opts.get("fps", 10)
+                fps = float(opts.get("fps", 10))
+                assert math.isfinite(fps), "fps should be finite"
                 assert fps > 0, "fps should be positive"
                 duration_ms = 1000.0 / fps
+            # A tiny positive fps can overflow to an infinite delay or exceed
+            # the GIF encoder's 16-bit centisecond delay limit (655350 ms),
+            # so validate the computed delay before rounding/encoding.
+            assert math.isfinite(duration_ms), "duration should be finite"
+            assert duration_ms <= 655350, "duration should not exceed 655350 ms"
             duration = max(20, int(round(duration_ms / 10.0)) * 10)
 
             loop_opt = opts.get("loop", 0)

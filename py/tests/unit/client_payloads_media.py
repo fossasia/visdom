@@ -2099,6 +2099,54 @@ def test_gif_accepts_numpy_integer_loop_count(capture_send):
         assert im.info["loop"] == 2
 
 
+@pytest.mark.parametrize(
+    "opts,message",
+    [
+        ({"fps": float("inf")}, "fps should be finite"),
+        ({"fps": float("nan")}, "fps should be finite"),
+        ({"duration": float("inf")}, "duration should be finite"),
+        ({"duration": float("nan")}, "duration should be finite"),
+    ],
+)
+def test_gif_rejects_non_finite_timing(offline_client, opts, message):
+    frames = np.zeros((2, 2, 2, 1), dtype=np.uint8)
+    with pytest.raises(AssertionError, match=message):
+        offline_client.gif(tensor=frames, opts=opts)
+
+
+@pytest.mark.parametrize(
+    "opts,message",
+    [
+        # 1000.0 / 1e-307 overflows to an infinite frame delay.
+        ({"fps": 1e-307}, "duration should be finite"),
+        # 1000.0 / 1e-5 = 100000000 ms, past the GIF delay limit.
+        ({"fps": 1e-5}, "duration should not exceed 655350 ms"),
+        ({"duration": 655351}, "duration should not exceed 655350 ms"),
+    ],
+)
+def test_gif_rejects_frame_delay_past_encoder_limit(offline_client, opts, message):
+    frames = np.zeros((2, 2, 2, 1), dtype=np.uint8)
+    with pytest.raises(AssertionError, match=message):
+        offline_client.gif(tensor=frames, opts=opts)
+
+
+def test_gif_valid_duration_overrides_non_finite_fps(capture_send):
+    frames = np.zeros((2, 2, 2, 1), dtype=np.uint8)
+    frames[1] = 255  # distinct frames, or PIL merges them and doubles duration
+    sent = capture_send(
+        lambda v: v.gif(tensor=frames, opts={"fps": float("inf"), "duration": 120})
+    )
+    with _decode_gif_payload(sent) as im:
+        assert im.info["duration"] == 120
+
+
+def test_video_rejects_non_finite_fps_even_with_duration(offline_client):
+    # duration is GIF-specific, so it must not bypass fps validation in video().
+    frames = np.zeros((2, 2, 2, 3), dtype=np.uint8)
+    with pytest.raises(AssertionError, match="fps should be finite"):
+        offline_client.video(tensor=frames, opts={"fps": float("inf"), "duration": 120})
+
+
 def test_async_visdom_exposes_gif_in_proxied():
     from visdom.async_client import _PROXIED
 
