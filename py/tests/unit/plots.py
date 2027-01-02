@@ -1159,6 +1159,69 @@ def test_boxplot_column_values_go_to_y(capture_send):
     assert sent["payload"]["data"][1]["y"] == [2.0, 4.0]
 
 
+@pytest.mark.parametrize(
+    "X, expected",
+    [
+        (np.array([1.0, 2.0, 3.0]), [[1.0, 2.0, 3.0]]),
+        (np.array([[1.0, 2.0], [3.0, 4.0]]), [[1.0, 3.0], [2.0, 4.0]]),
+        (np.array([[1.0, 2.0]]), [[1.0], [2.0]]),
+        (np.array([7.0]), [[7.0]]),
+        (
+            np.ma.array([[1.0, 99.0], [99.0, 4.0]], mask=[[0, 1], [1, 0]]),
+            [[1.0], [4.0]],
+        ),
+        (np.ma.array([99.0], mask=[True]), [[]]),
+    ],
+)
+def test_boxplot_horizontal_preserves_columns_and_masks(capture_send, X, expected):
+    legend = [f"group {index}" for index in range(len(expected))]
+    sent = capture_send(
+        lambda v: v.boxplot(X, opts={"orientation": "h", "legend": legend})
+    )
+    traces = sent["payload"]["data"]
+    assert [trace["x"] for trace in traces] == expected
+    assert [trace["name"] for trace in traces] == legend
+    assert all(trace["orientation"] == "h" and "y" not in trace for trace in traces)
+
+
+def test_boxplot_horizontal_uses_readable_hover_and_category_labels(capture_send):
+    sent = capture_send(
+        lambda v: v.boxplot(np.array([1, 2, 3]), opts={"orientation": "h"})
+    )
+    layout = sent["payload"]["layout"]
+    assert layout["hovermode"] == "y unified"
+    assert layout["yaxis"]["automargin"] is True
+
+
+def test_boxplot_horizontal_respects_explicit_layout_options(capture_send):
+    opts = {
+        "orientation": "h",
+        "layoutopts": {
+            "plotly": {"hovermode": "closest", "yaxis": {"automargin": False}}
+        },
+    }
+    sent = capture_send(lambda v: v.boxplot(np.array([1, 2, 3]), opts=opts))
+    layout = sent["payload"]["layout"]
+    assert layout["hovermode"] == "closest"
+    assert layout["yaxis"]["automargin"] is False
+    assert opts["layoutopts"]["plotly"]["yaxis"] == {"automargin": False}
+
+
+@pytest.mark.parametrize("orientation", ["v", None])
+def test_boxplot_explicit_vertical_matches_default(capture_send, orientation):
+    X = np.array([[1.0, 2.0], [3.0, 4.0]])
+    default = capture_send(lambda v: v.boxplot(X))["payload"]
+    explicit = capture_send(lambda v: v.boxplot(X, opts={"orientation": orientation}))
+    assert explicit["payload"]["data"] == default["data"]
+    assert explicit["payload"]["layout"] == default["layout"]
+
+
+@pytest.mark.parametrize("orientation", ["horizontal", "", 1, False, ["h", "v"]])
+def test_boxplot_rejects_invalid_orientation(offline_client, orientation):
+    with pytest.raises(ValueError, match="opts.orientation"):
+        offline_client.boxplot(np.array([1, 2]), opts={"orientation": orientation})
+
+
 def test_boxplot_default_names_are_column_indexed(capture_send):
     """Without a legend each box is named after its column index."""
     X = np.array([[1.0, 2.0], [3.0, 4.0]])
