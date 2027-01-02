@@ -69,6 +69,12 @@ class TestInit(unittest.TestCase):
         viz = SimpleNamespace(env=None)
         self.assertTrue(VisdomLightningLogger(viz).env.startswith("lightning_"))
 
+    def test_default_envs_do_not_collide(self):
+        viz = SimpleNamespace(env=None)
+        self.assertNotEqual(
+            VisdomLightningLogger(viz).env, VisdomLightningLogger(viz).env
+        )
+
     def test_initial_state(self):
         logger = _logger()
         self.assertEqual(logger._wins, {})
