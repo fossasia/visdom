@@ -251,7 +251,7 @@ class Comparison(Node):
         self.value = value
 
     def matches(self, record: dict) -> bool:
-        actual = _lookup(record, self.key)
+        actual = lookup_field(record, self.key, _MISSING)
         if actual is _MISSING:
             return False
         return _compare(actual, self.op, self.value)
@@ -390,19 +390,49 @@ def parse_query(text: str) -> Node:
     return _Parser(tokenize(text)).parse()
 
 
-def _lookup(record: dict, key: str) -> Any:
-    """Resolve ``key`` in ``record``: exact key first, then dotted traversal."""
+_NAMESPACES = ("param.", "metric.", "tag.")
+
+
+def _walk(value: Any, path: str) -> Any:
+    """Follow the dotted ``path`` into nested dicts, or return ``_MISSING``."""
+    for part in path.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return _MISSING
+        value = value[part]
+    return value
+
+
+def _walk_prefixed(record: dict, key: str, names: list) -> Any:
+    """Walk the rest of ``key`` from the longest of ``names`` it starts with."""
+    for name in sorted(names, key=len, reverse=True):
+        value = _walk(record[name], key[len(name) + 1 :])
+        if value is not _MISSING:
+            return value
+    return _MISSING
+
+
+def lookup_field(record: dict, key: str, default: Any = None) -> Any:
+    """Resolve ``key`` in ``record``: exact key first, then into nested dicts.
+
+    A name in the record can have dots itself, as ``param.optimizer`` does, so
+    if walking ``key`` part by part finds nothing, the names it starts with are
+    tried, longest first. A namespaced key such as ``param.optimizer.lr`` is
+    only read from the namespaced names, so a param that is itself called
+    ``param`` cannot answer for it.
+    """
     if not isinstance(record, dict):
-        return _MISSING
+        return default
     if key in record:
         return record[key]
-    cursor: Any = record
-    for part in key.split("."):
-        if isinstance(cursor, dict) and part in cursor:
-            cursor = cursor[part]
-        else:
-            return _MISSING
-    return cursor
+    names = [n for n in record if isinstance(n, str) and key.startswith(n + ".")]
+    if key.startswith(_NAMESPACES):
+        names = [n for n in names if n.startswith(_NAMESPACES)]
+        value = _MISSING
+    else:
+        value = _walk(record, key)
+    if value is _MISSING:
+        value = _walk_prefixed(record, key, names)
+    return default if value is _MISSING else value
 
 
 def _to_number(value: Any) -> Optional[int | float]:

@@ -1043,3 +1043,74 @@ def test_lazy_metric_list_equality_tracks_edits_to_appended_metrics():
 
     added_a.value = 0.5
     assert exp_a.metrics == exp_b.metrics
+
+
+# -- sorting by a value inside a dict param -----------------------------------
+
+
+@pytest.fixture
+def nested_runs(experiments):
+    """Three runs with a nested rate, and one that has no optimizer."""
+    for env_id, lr in (("run_a", 0.01), ("run_b", 0.1), ("run_c", 0.001)):
+        experiments.log_experiment(env_id, params={"optimizer": {"lr": lr}})
+    experiments.log_experiment("run_0", params={"optimizer": "off"})
+    return experiments
+
+
+@pytest.mark.parametrize("field", ["optimizer.lr", "param.optimizer.lr"])
+def test_search_sorts_by_a_nested_param(nested_runs, field):
+    """The sort used to read the field as absent and keep the scan order."""
+    for descending, ranked in (
+        (True, ["run_b", "run_a", "run_c"]),
+        (False, ["run_c", "run_a", "run_b"]),
+    ):
+        found = nested_runs.search(sort_by=field, descending=descending)
+        assert [exp.env_id for exp in found] == ranked + ["run_0"]
+
+
+@pytest.mark.parametrize("field", ["optimizer.lr", "param.optimizer.lr"])
+def test_a_page_filtered_and_sorted_by_a_nested_param(nested_runs, field):
+    """The query and the sort read the same field, so the best run leads."""
+    page, total = nested_runs.search_page(field + " > 0.005", sort_by=field, limit=1)
+    assert [exp.env_id for exp in page] == ["run_b"]
+    assert total == 2
+
+
+def test_a_bare_path_reads_the_nested_param_before_a_dotted_name(experiments):
+    """Both params spell ``optimizer.schedule.lr``; the nested one comes first."""
+    experiments.log_experiment(
+        "run",
+        params={
+            "optimizer": {"schedule": {"lr": 0.01}},
+            "optimizer.schedule": {"lr": 0.9},
+        },
+    )
+    assert len(experiments.search("optimizer.schedule.lr = 0.01")) == 1
+    assert experiments.search("optimizer.schedule.lr = 0.9") == []
+
+
+def test_a_dict_param_with_a_dotted_name_is_reached_namespaced(experiments):
+    """``param.optimizer.schedule`` is one name, with ``lr`` inside it."""
+    for env_id, lr in (("run_a", 0.01), ("run_b", 0.1), ("run_c", 0.001)):
+        experiments.log_experiment(env_id, params={"optimizer.schedule": {"lr": lr}})
+    field = "param.optimizer.schedule.lr"
+    found = experiments.search(field + " > 0.005", sort_by=field)
+    assert [exp.env_id for exp in found] == ["run_b", "run_a"]
+
+
+def test_a_param_named_param_does_not_answer_for_the_namespace(experiments):
+    """``param.optimizer.lr`` reads the ``optimizer`` param, not ``param``'s."""
+    runs = (("run_a", {"lr": 0.01}, 0.9), ("run_b", {"lr": 0.5}, 0.1))
+    runs += (("run_c", "off", 0.9),)
+    for env_id, optimizer, decoy in runs:
+        experiments.log_experiment(
+            env_id,
+            params={"optimizer": optimizer, "param": {"optimizer": {"lr": decoy}}},
+        )
+    field = "param.optimizer.lr"
+    assert [exp.env_id for exp in experiments.search(field + " > 0.2")] == ["run_b"]
+    assert experiments.search(field + " = 0.9") == []
+    found = experiments.search(sort_by=field, descending=True)
+    assert [exp.env_id for exp in found] == ["run_b", "run_a", "run_c"]
+    found = experiments.search("param.param.optimizer.lr > 0.5")
+    assert sorted(exp.env_id for exp in found) == ["run_a", "run_c"]
