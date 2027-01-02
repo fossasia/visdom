@@ -3882,6 +3882,15 @@ class Visdom(object):
         _assert_opts(opts)
         if np.issubdtype(img.dtype, np.floating):
             img = _float_image_to_uint8(img, opts.get("normalize", False))
+        elif img.dtype == np.bool_:
+            img = img.astype(np.uint8) * 255
+        elif np.issubdtype(img.dtype, np.integer) and img.dtype != np.uint8:
+            img = np.uint8(np.clip(img, 0, 255))
+        elif img.dtype != np.uint8:
+            raise TypeError(
+                f"Unsupported tensor dtype for image: {img.dtype}. "
+                "Expected uint8, integer, bool, or float."
+            )
 
         # extract dimensions and process formats
         if img.ndim == 2:
