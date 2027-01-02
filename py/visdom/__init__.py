@@ -3868,6 +3868,8 @@ class Visdom(object):
                 # lasso events give us a subset of the data to re-run tsne on
                 # so we generate
                 selection = event["selectedIdxs"]
+                # Read the labels by position, as they are now.
+                label_list = list(labels)
                 sub_features = np.take(features, selection, axis=0)
                 Y = do_tsne(sub_features)
                 points = [
@@ -3875,7 +3877,7 @@ class Visdom(object):
                         "group": int(label_groups[i]),
                         "name": "Entity {}".format(i),
                         "position": xy,
-                        "label": labels[i],
+                        "label": label_list[i],
                         "idx": i,
                     }
                     for i, xy in zip(selection, Y)
@@ -3970,11 +3972,13 @@ class Visdom(object):
 
         labels_normalized, _, _ = _normalize_labels(labels)
         _, label_groups = np.unique(labels_normalized, return_inverse=True)
+        # A pandas Series looks labels[i] up by index, not by position.
+        label_list = list(labels)
         points = [
             {
                 "group": int(label_groups[i]),
                 "name": "Entity {}".format(i),
-                "label": labels[i],
+                "label": label_list[i],
                 "position": xy,
                 "idx": i,
             }
@@ -4492,7 +4496,9 @@ class Visdom(object):
             # float16 rounds 32767 up to 32768, which wraps; float32 is exact.
             # Wider floats keep their dtype so extended-precision samples
             # that float64 would underflow or overflow stay intact.
-            if np.issubdtype(tensor.dtype, np.integer):
+            if tensor.dtype == np.uint8:
+                work = tensor.astype(np.float64) - 128.0
+            elif np.issubdtype(tensor.dtype, np.integer):
                 work = tensor.astype(np.float64)
             elif np.issubdtype(tensor.dtype, np.float16):
                 work = tensor.astype(np.float32)
