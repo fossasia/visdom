@@ -21,15 +21,9 @@ for (const success of [false, true]) {
       'Polling transport only'
     );
     const env = `tagpoll-${Date.now()}`;
-    let releasePoll, releaseSnapshot, markPoll, markSnapshot;
-    const heldPoll = new Promise((resolve) => {
-      releasePoll = resolve;
-    });
+    let releaseSnapshot, markSnapshot;
     const heldSnapshot = new Promise((resolve) => {
       releaseSnapshot = resolve;
-    });
-    const pollStarted = new Promise((resolve) => {
-      markPoll = resolve;
     });
     const snapshotStarted = new Promise((resolve) => {
       markSnapshot = resolve;
@@ -51,6 +45,11 @@ for (const success of [false, true]) {
             const json = response.json.bind(response);
             response.json = async () => {
               const data = await json();
+              // Disconnect aborts the fetch. Hold the already-read reply so
+              // the old poll still settles after the new session registers.
+              await new Promise((resolve) => {
+                window.releaseStalePoll = resolve;
+              });
               setTimeout(() => {
                 document.documentElement.dataset.stalePollDone = 'true';
               }, 0);
@@ -74,8 +73,6 @@ for (const success of [false, true]) {
           return route.fallback();
         }
         interceptedPoll = true;
-        markPoll();
-        await heldPoll;
         await route.fulfill({
           json: success
             ? {
@@ -91,7 +88,7 @@ for (const success of [false, true]) {
           headers: { 'x-stale-poll': 'true' },
         });
       });
-      await pollStarted;
+      await page.waitForFunction(() => Boolean(window.releaseStalePoll));
       const online = page.getByText('online', { exact: true });
       await online.click();
       await page.route(
@@ -108,7 +105,7 @@ for (const success of [false, true]) {
       );
       await page.getByText('offline', { exact: true }).click();
       await snapshotStarted;
-      releasePoll();
+      await page.evaluate(() => window.releaseStalePoll());
       await expect(page.locator('html')).toHaveAttribute(
         'data-stale-poll-done',
         'true'
@@ -120,7 +117,6 @@ for (const success of [false, true]) {
         page.getByText(`${env} [stage=replacement-snapshot]`, { exact: true })
       ).toBeVisible();
     } finally {
-      releasePoll();
       releaseSnapshot();
       await page.unrouteAll({ behavior: 'wait' });
       await request.post('/delete_env', { data: { eid: env } });
