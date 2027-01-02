@@ -491,6 +491,31 @@ class TestMalformedTraceData(PlotUpdateTestCase):
             win, [{"x": [5], "y": [6]}, {"x": [5], "y": None}], append=True
         )
 
+    def test_bad_stored_second_trace_rejects_the_whole_append(self):
+        first = {"type": "scatter", "x": [1], "y": [2], "marker": {"color": ["blue"]}}
+        point = {"x": [3], "y": [4], "marker": {"color": ["green"]}}
+        for bad in ({"marker": {"color": "red"}}, {"marker": None}, {"y": None}):
+            with self.subTest(bad=bad):
+                win = self.create_window([first, {**first, **bad}])
+                before = self.get_win_data(win)
+                resp = self.update(win, [point, point], append=True)
+                self.assertEqual(resp.code, 400, resp.body)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_typed_arrays_can_replace_axes_but_cannot_be_extended(self):
+        win = self.create_scatter()
+        axes = {
+            "x": {"dtype": "i1", "bdata": "AQI="},
+            "y": {"dtype": "i1", "bdata": "AwQ="},
+        }
+        self.assert_rejected(win, [axes], append=True)
+        resp = self.update(win, [axes], append=False)
+        self.assertEqual(resp.code, 200, resp.body)
+        trace = self.traces(win)[0]
+        self.assertEqual(trace["x"], axes["x"])
+        self.assertEqual(trace["y"], axes["y"])
+        self.assert_rejected(win, [{"x": [5], "y": [6]}], append=True)
+
     def test_a_3d_trace_needs_z(self):
         win = self.create_window(
             [{"type": "scatter3d", "x": [1], "y": [2], "z": [3], "name": "a"}]

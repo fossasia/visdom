@@ -727,16 +727,11 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def check_trace_data(p, args):
-        """Answer 400 for ``data`` that ``update()`` would crash on.
+        """Validate every affected trace before the first in-place change.
 
-        ``update()`` changes the stored pane in place, one trace at a time, so a
-        bad entry found partway through would leave the traces before it
-        already changed. Everything is checked here first, following the same
-        path ``update()`` takes: an entry that adds a new trace only has to be
-        an object, while one that updates an existing trace needs its axes as
-        lists, and on an append its marker properties as well (they are
-        extended, so a string would be split into characters). Heatmap updates
-        take their own path and are left to it.
+        Appends extend both axes and marker colors, so the incoming values and
+        the stored destinations must be lists. Replacements assign the values
+        directly and can also use Plotly typed arrays or scalar colors.
         """
         data = args.get("data")
         if not data or p["type"] == "embeddings":
@@ -763,17 +758,29 @@ class UpdateHandler(BaseHandler):
             return  # a new trace is stored as it is
         if len(idxs) == 1 and pdata[idxs[0]].get("type") == "heatmap":
             return
+        append = args.get("append")
         for idx, new_trace in zip(idxs, data):
+            target = pdata[idx]
             xs = new_trace.get("x")
-            if not isinstance(xs, list):
-                raise tornado.web.HTTPError(400, reason="trace x must be a list")
-            if all(_is_missing_value(i) for i in xs):
-                continue  # ``update()`` skips a trace with no points
-            axes = ["y", "z"] if pdata[idx].get("type") == "scatter3d" else ["y"]
+            if isinstance(xs, list) and all(_is_missing_value(i) for i in xs):
+                continue  # update() skips traces with no points
+            axes = ("x", "y", "z") if target.get("type") == "scatter3d" else ("x", "y")
             for axis in axes:
-                if not isinstance(new_trace.get(axis), list):
+                values = new_trace.get(axis)
+                if append:
+                    if not isinstance(values, list) or not isinstance(
+                        target.get(axis), list
+                    ):
+                        raise tornado.web.HTTPError(
+                            400, reason=f"trace {axis} must be a list for append"
+                        )
+                elif not isinstance(values, list) and not (
+                    isinstance(values, dict)
+                    and isinstance(values.get("dtype"), str)
+                    and isinstance(values.get("bdata"), str)
+                ):
                     raise tornado.web.HTTPError(
-                        400, reason="trace {} must be a list".format(axis)
+                        400, reason=f"trace {axis} must be a list or typed array"
                     )
             if "marker" not in new_trace:
                 continue
@@ -782,13 +789,22 @@ class UpdateHandler(BaseHandler):
                 raise tornado.web.HTTPError(
                     400, reason="trace marker must be an object"
                 )
-            if not args.get("append"):
-                continue  # a replace stores it as it is: "red" is a valid color
-            for prop in UpdateHandler.APPENDABLE_MARKER_PROPS:
-                if prop in marker and not isinstance(marker[prop], list):
-                    raise tornado.web.HTTPError(
-                        400, reason="trace marker {} must be a list".format(prop)
-                    )
+            if "color" not in marker:
+                continue
+            # A missing marker or color is created on demand. An explicit
+            # null marker cannot be indexed, even on a replacement.
+            stored = target.get("marker", {})
+            if not isinstance(stored, dict):
+                raise tornado.web.HTTPError(
+                    400, reason="stored marker must be an object"
+                )
+            if append and (
+                not isinstance(marker["color"], list)
+                or ("color" in stored and not isinstance(stored["color"], list))
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason="trace marker color must be a list"
+                )
 
     @staticmethod
     def window_update_message(args, eid, p, diff_packet):
