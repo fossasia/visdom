@@ -3685,6 +3685,8 @@ class Visdom(object):
                 # lasso events give us a subset of the data to re-run tsne on
                 # so we generate
                 selection = event["selectedIdxs"]
+                # Read the labels by position, as they are now.
+                label_list = list(labels)
                 sub_features = np.take(features, selection, axis=0)
                 Y = do_tsne(sub_features)
                 points = [
@@ -3692,7 +3694,7 @@ class Visdom(object):
                         "group": int(label_groups[i]),
                         "name": "Entity {}".format(i),
                         "position": xy,
-                        "label": labels[i],
+                        "label": label_list[i],
                         "idx": i,
                     }
                     for i, xy in zip(selection, Y)
@@ -3787,11 +3789,13 @@ class Visdom(object):
 
         labels_normalized, _, _ = _normalize_labels(labels)
         _, label_groups = np.unique(labels_normalized, return_inverse=True)
+        # A pandas Series looks labels[i] up by index, not by position.
+        label_list = list(labels)
         points = [
             {
                 "group": int(label_groups[i]),
                 "name": "Entity {}".format(i),
-                "label": labels[i],
+                "label": label_list[i],
                 "position": xy,
                 "idx": i,
             }
@@ -4309,7 +4313,9 @@ class Visdom(object):
             # float16 rounds 32767 up to 32768, which wraps; float32 is exact.
             # Wider floats keep their dtype so extended-precision samples
             # that float64 would underflow or overflow stay intact.
-            if np.issubdtype(tensor.dtype, np.integer):
+            if tensor.dtype == np.uint8:
+                work = tensor.astype(np.float64) - 128.0
+            elif np.issubdtype(tensor.dtype, np.integer):
                 work = tensor.astype(np.float64)
             elif np.issubdtype(tensor.dtype, np.float16):
                 work = tensor.astype(np.float32)
@@ -7194,17 +7200,20 @@ class Visdom(object):
 
         link_data = []
         seen = set()
+        first_positions = []
 
         def edge_key(edge):
             endpoints = tuple(edge[:2])
             return endpoints if directed else frozenset(endpoints)
 
-        for edge in input_edges:
+        for i, edge in enumerate(input_edges):
             key = edge_key(edge)
 
             if key not in seen:
                 seen.add(key)
                 link_data.append(tuple(edge[:2]))
+                if edgeLabels is not None:
+                    first_positions.append(i)
 
         node_data.sort()
 
@@ -7212,17 +7221,7 @@ class Visdom(object):
 
         if edgeLabels is not None:
             if len(edgeLabels) == len(input_edges):
-                labels_by_edge = {}
-
-                for i, edge in enumerate(input_edges):
-                    key = edge_key(edge)
-
-                    if key not in labels_by_edge:
-                        labels_by_edge[key] = edgeLabels[i]
-
-                resolved_edge_labels = [
-                    labels_by_edge[edge_key(edge)] for edge in link_data
-                ]
+                resolved_edge_labels = [edgeLabels[i] for i in first_positions]
 
             elif len(edgeLabels) == len(link_data):
                 resolved_edge_labels = [edgeLabels[i] for i in range(len(link_data))]

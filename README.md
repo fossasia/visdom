@@ -226,6 +226,21 @@ Requires `-enable_login`.
 11. `-internal_port` : A second port for the endpoints a gateway calls: `/_activity` and `/_metrics` to read, `/_evict` to close a workspace's sockets, `/_retire` to remove a workspace's environments older than a given number of days (a dry run unless asked otherwise), and `/_drop` to remove a whole workspace. They are not served at all without it, and never on the main port.
 12. `-internal_ssl_certfile` and `-internal_ssl_keyfile` : The certificate and key the internal port is served with. Both are required with `-internal_port`, which never answers plain HTTP. A self-signed certificate is enough when the caller pins it, for example with `openssl req -x509 -newkey rsa:3072 -nodes -days 730 -subj "/CN=visdom-internal" -keyout internal.key -out internal.crt`.
 13. `-max_poll_queue_bytes` and `-max_poll_queue_messages` set per-session limits on pending HTTP polling messages. Both default to 0 (unlimited). Exceeding either limit closes that session and clears its queue. Allow enough room for the initial dashboard load, including its largest pane. WebSockets are unaffected.
+14. `-use_frontend_client_polling` : Have the browser use HTTP polling instead of WebSockets.
+
+Frontend polling reads one message batch at a time to preserve update order.
+While a batch is pending, a heartbeat every 5 seconds keeps the session alive
+without consuming queued messages. The server retains the current numbered batch
+until the browser asks for the next one. If a query exceeds 60 seconds, the
+browser aborts that request and retries the same batch on the same session,
+doubling the deadline on each retry to allow slow transfers to finish.
+A heartbeat has a 10-second deadline. A successful send queues an
+immediate follow-up query if a batch is already being read. Initial setup has a
+30-second deadline, and send requests have a 60-second deadline, also covering
+headers and body. Timed-out sends are never retried automatically: the server
+may already have carried out the command even if its response was lost.
+Heartbeats keep their cadence while earlier heartbeat bodies are transferring,
+with at most two outstanding.
 
 The internal port only answers signed requests, except that `/_metrics` also answers a metrics token. Set the keys in the environment, comma separated so one can be replaced while the old one still works:
 
@@ -590,7 +605,7 @@ See `example/train_lightning_example.py` for a full working example.
 
 **Plain estimators** (classifiers, regressors, clusterers) produce a text pane with the estimator name, dataset shape, training score, fit time, and all hyperparameters.
 
-**GridSearchCV / RandomizedSearchCV** produce a bar chart of `mean_test_score` per parameter combination and a text pane with `best_score_`, `best_params_`, and fit time.
+**GridSearchCV / RandomizedSearchCV** produce a bar chart of `mean_test_score` per parameter combination and a text pane with `best_score_`, `best_params_`, and fit time. With a callable `refit`, scikit-learn sets no `best_score_`, so the pane shows a note instead.
 
 **Iterative estimators** additionally get a line chart of their per-iteration training history: `MLPClassifier`/`MLPRegressor` plot `loss_curve_` (plus `validation_scores_` when fit with `early_stopping=True`), and `GradientBoostingClassifier`/`GradientBoostingRegressor` plot `train_score_`.
 
@@ -1976,6 +1991,66 @@ convenience `pip install visdom[notebook]` installs it alongside visdom.
 ### Experiments
 
 Attach experiment metadata — hyper-parameters, metric observations and tags — to an environment, then search and compare runs across your server. Metadata is stored under the environment's `experiment` key and persisted through the server's data store, so a server started without a persistence path (`env_path=None`) has nothing to store, search or compare. Each function returns the server's reply decoded as a dict.
+
+#### Read a page of experiment data
+
+Send `{"view":"summary"}` to `POST /experiments/search` or `POST /env_state`
+to list runs or environments. Add `env_ids` to a summary request to
+`POST /experiments/compare` to read one run or compare up to ten.
+Use `POST /experiments/history` for a page of samples from one metric.
+Pass the returned `next_offset` as `offset` to read the next page.
+The [HTTP API specification](openapi.yaml) lists the fields and limits.
+
+#### Read experiments over MCP
+
+Install the optional command from this checkout with `python -m pip install -e '.[mcp]'`.
+Start a Visdom server from the same version. In your MCP client's configuration,
+add a stdio server with the following command and environment.
+
+```json
+{
+  "mcpServers": {
+    "visdom": {
+      "command": "visdom-mcp",
+      "env": {"VISDOM_MCP_URL": "http://localhost:8097"}
+    }
+  }
+}
+```
+
+Use the full path to the installed command if the client uses a different
+Python environment. The default URL is `http://localhost:8097`. A local server
+without login needs no credentials. Only loopback addresses allow this mode.
+Local connections bypass environment proxies. Hosted connections respect the
+configured proxies. Treat text in run metadata and windows as untrusted data.
+
+For a hosted deployment running this version, set `VISDOM_MCP_URL` to its
+HTTPS base URL (for example, `https://visdom.dev/vis/`), `VISDOM_WORKSPACE`
+to the workspace slug and `VISDOM_API_KEY` through the client's secret settings.
+Each connection reads one configured workspace.
+
+MCP cannot sign in to password-protected standalone servers. Leave
+`VISDOM_USERNAME` and `VISDOM_PASSWORD` unset in the MCP process. The browser
+and regular Python client still support password login.
+
+- `search_runs` finds tracked runs by query, including tags and latest metrics.
+- `get_run` returns settings, tags, status and the latest samples.
+- `get_metric_history` pages through a metric's recorded values, steps and times.
+- `compare_runs` accepts 1–10 distinct run IDs. One ID returns details under
+  `run`, while multiple IDs return comparison sections. For example, use `metric="loss"`,
+  `statistic="min"` and `order="ascending"` to find the lowest recorded loss.
+  Use `statistic="last"` to rank by the final logged sample.
+- `list_environments` and `inspect_environment` also read plot-only dashboards.
+  Pass the exact `win` string from the listing as `window_id` and select a trace
+  index to page through its x/y coordinates. If a numeric ID such as `19` and
+  the text ID `"19"` coexist, the numeric one gets a `#` prefix until unique.
+
+List and history calls return `next_offset` when another page is available.
+Each search page reads the current workspace. If runs are added, removed or
+reordered between pages, a run can appear twice or be skipped.
+The first call checks server compatibility. Each hosted result confirms the
+workspace that served it. Tool discovery and idle connections generate no
+Visdom requests.
 
 #### vis.experiment
 
