@@ -7028,9 +7028,8 @@ class Visdom(object):
         elif len(X) == 0:
             X = []
         elif all(
-            isinstance(val, (datetime.date, datetime.datetime, np.datetime64))
-            for val in X
-        ):
+            val is None or isinstance(val, (datetime.date, np.datetime64)) for val in X
+        ) and any(val is not None for val in X):
             X = _dates_to_text(X).tolist()
             inferred_xtype = "date"
         elif all(isinstance(val, str) for val in X):

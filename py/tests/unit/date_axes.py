@@ -108,6 +108,7 @@ def test_times_with_a_time_zone_are_sent_in_utc(capture_send, method):
             ["2026-01-01T08:00:00+00:00", "2026-01-01T09:00:00+00:00"],
         ),
         (np.array(["2026", "NaT"], dtype="datetime64[Y]"), ["2026-01-01", None]),
+        ([datetime.date(2026, 1, 1), None], ["2026-01-01", None]),
     ],
 )
 def test_dual_axis_lines_uses_the_same_dates_for_both_traces(
