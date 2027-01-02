@@ -70,6 +70,9 @@ def test_sequential_graph_and_unsupported_model():
     viz = Mock()
     plot_keras_model(viz, model)
     assert len(viz.scatter.call_args.args[0]) == 2
+    arrows = viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"]["annotations"]
+    assert len(arrows) == 1
+    assert arrows[0]["ax"] != arrows[0]["x"]
     with pytest.raises(ValueError, match="Functional or Sequential"):
         plot_keras_model(viz, keras.Model())
 
@@ -82,3 +85,36 @@ def test_single_input_model_keeps_isolated_operation():
     assert not viz.scatter.call_args.kwargs["opts"]["layoutopts"]["plotly"][
         "annotations"
     ]
+
+
+def test_residual_connection_uses_separate_lane_and_preserves_options():
+    from copy import deepcopy
+
+    inputs = keras.Input(shape=(3,), name="input")
+    dense = keras.layers.Dense(3, name="dense")(inputs)
+    output = keras.layers.Add(name="sum")([inputs, dense])
+    model = keras.Model(inputs, output)
+    opts = {
+        "layoutopts": {
+            "plotly": {
+                "paper_bgcolor": "pink",
+                "annotations": [{"text": "custom", "x": 0, "y": 0}],
+                "xaxis": {"showgrid": True},
+            }
+        },
+        "traceopts": {"plotly": {"1": {"marker": {"color": "red"}}}},
+    }
+    original = deepcopy(opts)
+    viz = Mock()
+    plot_keras_model(viz, model, opts=opts)
+    sent = viz.scatter.call_args.kwargs["opts"]
+    layout = sent["layoutopts"]["plotly"]
+    assert opts == original
+    assert layout["paper_bgcolor"] == "pink"
+    assert layout["xaxis"]["showgrid"] is True
+    assert layout["annotations"][0]["text"] == "custom"
+    assert sent["traceopts"]["plotly"]["1"]["marker"]["color"] == "red"
+    assert sent["traceopts"]["plotly"]["1"]["textposition"] == "top center"
+    assert len(layout["shapes"]) == 4
+    assert min(shape["y0"] for shape in layout["shapes"]) < 0
+    assert layout["yaxis"]["range"][0] < min(shape["y0"] for shape in layout["shapes"])

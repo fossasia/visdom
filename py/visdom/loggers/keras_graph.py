@@ -7,6 +7,8 @@
 
 """Visualize the symbolic structure of a Keras 3 model in Visdom."""
 
+from copy import deepcopy
+
 import numpy as np
 
 
@@ -72,27 +74,78 @@ def plot_keras_model(viz, model, *, env=None, win=None, opts=None):
             "startstandoff": 10,
         }
         for source, target in edges
+        if abs(coordinates[target][0] - coordinates[source][0]) <= 1
     ]
-    graph_opts = dict(opts or {})
+    shapes = []
+    bottom = min(y for _, y in coordinates)
+    for source, target in edges:
+        sx, sy = coordinates[source]
+        tx, ty = coordinates[target]
+        if abs(tx - sx) <= 1:
+            continue
+        lane = bottom - 0.7 - len(shapes) * 0.15
+        direction = 1 if tx > sx else -1
+        points = [
+            (sx, sy),
+            (sx + direction * 0.2, sy),
+            (sx + direction * 0.2, lane),
+            (tx - direction * 0.2, lane),
+            (tx - direction * 0.2, ty),
+        ]
+        for start, end in zip(points, points[1:]):
+            shapes.append(
+                {
+                    "type": "line",
+                    "xref": "x",
+                    "yref": "y",
+                    "x0": start[0],
+                    "y0": start[1],
+                    "x1": end[0],
+                    "y1": end[1],
+                    "line": {"color": "#444", "width": 2},
+                }
+            )
+        arrows.append(
+            {
+                "x": tx,
+                "y": ty,
+                "ax": points[-1][0],
+                "ay": points[-1][1],
+                "xref": "x",
+                "yref": "y",
+                "axref": "x",
+                "ayref": "y",
+                "text": "",
+                "showarrow": True,
+                "arrowhead": 2,
+                "standoff": 10,
+            }
+        )
+    graph_opts = deepcopy(opts or {})
+    trace_opts = graph_opts.setdefault("traceopts", {}).setdefault("plotly", {})
+    trace_opts.setdefault("1", {}).setdefault("textposition", "top center")
+    layout = graph_opts.setdefault("layoutopts", {}).setdefault("plotly", {})
+    layout["annotations"] = list(layout.get("annotations", [])) + arrows
+    layout["shapes"] = list(layout.get("shapes", [])) + shapes
+    xaxis = layout.setdefault("xaxis", {})
+    xaxis.setdefault("visible", False)
+    xaxis.setdefault("range", [-0.6, max(x for x, _ in coordinates) + 0.6])
+    yaxis = layout.setdefault("yaxis", {})
+    yaxis.setdefault("visible", False)
+    yaxis.setdefault(
+        "range",
+        [
+            min(
+                [bottom]
+                + [shape["y0"] for shape in shapes]
+                + [shape["y1"] for shape in shapes]
+            )
+            - 0.7,
+            max(y for _, y in coordinates) + 0.7,
+        ],
+    )
     graph_opts.update(
         textlabels=labels,
-        traceopts={"plotly": {"1": {"textposition": "top center"}}},
-        layoutopts={
-            "plotly": {
-                "annotations": arrows,
-                "xaxis": {
-                    "visible": False,
-                    "range": [-0.6, max(x for x, _ in coordinates) + 0.6],
-                },
-                "yaxis": {
-                    "visible": False,
-                    "range": [
-                        min(y for _, y in coordinates) - 0.7,
-                        max(y for _, y in coordinates) + 0.7,
-                    ],
-                },
-            }
-        },
     )
     graph_opts.setdefault("width", 1000)
     graph_opts.setdefault("height", 600)
