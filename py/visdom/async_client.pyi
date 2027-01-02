@@ -214,6 +214,8 @@ class AsyncVisdom:
         session_idle_check_interval: Union[int, float] = ...,
         ssl_verify: Optional[Union[bool, Text]] = ...,
         use_preflight_checks: bool = ...,
+        autostart: bool = ...,
+        open_browser: bool = ...,
     ) -> _A: ...
     def __dir__(self) -> List[Text]: ...
 
@@ -247,6 +249,7 @@ class AsyncVisdom:
 
     # -- Lifecycle ------------------------------------------------------------
     async def shutdown(self) -> None: ...
+    async def stop_server(self) -> None: ...
     async def __aenter__(self: _A) -> _A: ...
     async def __aexit__(
         self,

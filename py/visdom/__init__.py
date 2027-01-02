@@ -1970,6 +1970,8 @@ class Visdom(object):
     # A class attribute rather than a constructor argument: the constructor
     # POSTs before it returns, so there is no instance to set it on yet.
     post_timeout = POST_TIMEOUT
+    _local_client = False
+    _local_server = None
 
     def __init__(
         self,
@@ -1996,6 +1998,8 @@ class Visdom(object):
         session_idle_check_interval=SESSION_IDLE_CHECK_INTERVAL,
         ssl_verify=None,
         use_preflight_checks=True,
+        autostart=False,
+        open_browser=False,
     ):
         parsed_url = urlparse(server)
         if not parsed_url.scheme:
@@ -2116,10 +2120,56 @@ class Visdom(object):
             ), "Must use a log_to_filename for offline visdom"
 
             return  # No need for the rest of this setup in offline visdom
-        # storage for data associated with specific windows
+        if (
+            autostart
+            and parsed_url.scheme == "http"
+            and self.server_base_name.lower() in ("localhost", "127.0.0.1")
+            and not (username or password or api_key or workspace)
+            and not (self.proxies or http_proxy_host or http_proxy_port)
+        ):
+            from visdom import _local_server
 
+            self.port, self._local_server = _local_server.ensure_running(
+                port, self.base_url
+            )
+            self._local_client = True
+            self.server_base_name = "127.0.0.1"
+            self.server = "http://" + self.server_base_name
+            try:
+                self._connect(env, use_incoming_socket, use_polling, open_browser)
+            except BaseException:
+                if self._local_server is None:
+                    self.use_socket = False
+                    self._stop_session_reaper()
+                else:
+                    self.stop_server()
+                raise
+        else:
+            self._connect(env, use_incoming_socket, use_polling)
+
+    def _connect(self, env, use_incoming_socket, use_polling, open_browser=False):
         # Setup for online interactions
-        if not self._register_env(env):
+        if self._local_client:
+            from visdom import _local_server
+
+            # Bound the opening POST without limiting later uploads.
+            self.post_timeout = (2, 5)
+            try:
+                reached = self._register_env(env)
+            finally:
+                del self.post_timeout
+            if not self._env_registered:
+                raise ConnectionError(
+                    f"Could not register the environment on {self.server}:{self.port}."
+                )
+            # A closed stdout can raise before the caller receives the client.
+            # Announce it before starting any long-lived background threads.
+            _local_server.show_dashboard(
+                self._dashboard_url(), open_browser, self._local_server
+            )
+        else:
+            reached = self._register_env(env)
+        if not reached:
             # Without the userinfo: a notebook saves this message into the
             # .ipynb, which is no place for a password typed into server=.
             unreachable = "Could not connect to server at {}:{}.".format(
@@ -2156,6 +2206,18 @@ class Visdom(object):
                 "this request to timeout."
             )
 
+    def stop_server(self):
+        """Stop only the local dashboard this client started. Safe to repeat."""
+        server = self._local_server
+        if server is None:
+            return
+        self.use_socket = False
+        try:
+            server.stop()
+        finally:
+            self._stop_session_reaper()
+        self._local_server = None
+
     @property
     def session(self):
         with self._session_lock:
@@ -2171,6 +2233,8 @@ class Visdom(object):
             self._pid = current_pid
             logger.warning("Setting up a new session...")
             sess = _KeySession()
+            if self._local_client:
+                sess.trust_env = False
             if self.proxies:
                 sess.proxies.update(self.proxies)
             if isinstance(self.ssl_verify, str):
@@ -2386,6 +2450,8 @@ class Visdom(object):
                     "http_proxy_host": self.http_proxy_host,
                     "http_proxy_port": proxy_port,
                 }
+                if self._local_client:
+                    connect_kwargs["http_no_proxy"] = ["127.0.0.1"]
                 if getattr(self, "http_proxy_auth", None) is not None:
                     connect_kwargs["http_proxy_auth"] = self.http_proxy_auth
                 if self.http_proxy_host:

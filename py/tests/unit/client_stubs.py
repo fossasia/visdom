@@ -45,7 +45,7 @@ CLIENT_STUB = os.path.join(STUB_DIR, "__init__.pyi")
 ASYNC_STUB = os.path.join(STUB_DIR, "async_client.pyi")
 
 # Declared on ``AsyncVisdom`` itself rather than proxied through to the inner
-# client, so they have no counterpart in the synchronous stub.
+# client, including the lifecycle methods that need an async-specific drain.
 ASYNC_ONLY = frozenset(
     {
         "__aenter__",
@@ -56,6 +56,7 @@ ASYNC_ONLY = frozenset(
         "create",
         "register_event_handler",
         "shutdown",
+        "stop_server",
     }
 )
 
@@ -359,7 +360,12 @@ class TestAsyncStub:
 
     def test_own_signatures_match(self, async_stub):
         stubbed = stub_functions(async_stub)
-        for name in ("shutdown", "register_event_handler", "clear_event_handlers"):
+        for name in (
+            "shutdown",
+            "stop_server",
+            "register_event_handler",
+            "clear_event_handlers",
+        ):
             assert stub_signature(stubbed[name]) == runtime_signature(
                 getattr(AsyncVisdom, name)
             ), name

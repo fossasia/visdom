@@ -559,6 +559,16 @@ def test_a_failed_download_is_logged_and_the_rest_continue(
     assert (tmp_path / "static" / "js" / "d3.v3.min.js").exists()
 
 
+def test_strict_download_fails_before_marking_incomplete_assets_ready(
+    offline_downloads, tmp_path
+):
+    url = "https://d3js.org/d3-selection-multi.v1.js"
+    offline_downloads(FakeOpener(failures={url: URLError("offline")}))
+    with pytest.raises(URLError, match="offline"):
+        build.download_scripts(install_dir=str(tmp_path), strict=True)
+    assert not (tmp_path / "static" / "version.built").exists()
+
+
 def test_proxies_are_passed_to_the_opener(offline_downloads, tmp_path):
     handlers = offline_downloads(FakeOpener())
     build.download_scripts(

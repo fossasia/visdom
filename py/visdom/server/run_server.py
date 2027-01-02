@@ -97,6 +97,7 @@ def start_server(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
+    _autostart=False,
 ):
     logging.info("Server started")
     # Reading the certificate before anything is constructed keeps a bad path
@@ -125,6 +126,7 @@ def start_server(
             max_poll_queue_messages=max_poll_queue_messages,
             internal_port=internal_port,
             internal_ssl_ctx=internal_ssl_ctx,
+            _autostart=_autostart,
         )
     )
 
@@ -225,6 +227,7 @@ async def _serve(
     *,
     max_poll_queue_bytes=0,
     max_poll_queue_messages=0,
+    _autostart=False,
 ):
     """Build the server on a running loop, then serve until asked to stop.
 
@@ -248,6 +251,8 @@ async def _serve(
         max_poll_queue_bytes=max_poll_queue_bytes,
         max_poll_queue_messages=max_poll_queue_messages,
     )
+    if _autostart:
+        app.settings["pending_posts"] = set()
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
 
@@ -255,12 +260,33 @@ async def _serve(
         app, max_buffer_size=1024**3, ssl_options=ssl_ctx
     )
 
+    def bind_sockets(number):
+        # Linux can reuse a recently closed port without taking traffic
+        # from an active wildcard listener. Let Tornado set SO_REUSEADDR.
+        if not _autostart or sys.platform.startswith("linux"):
+            return tornado.netutil.bind_sockets(
+                number, address=bind_addr, family=family
+            )
+
+        # Tornado sets SO_REUSEADDR. On macOS and BSD that can redirect
+        # loopback traffic away from a listener bound to all interfaces.
+        # Keep the socket we bind so another app cannot race a port probe.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setblocking(False)
+            listener.bind(("127.0.0.1", number))
+            listener.listen()
+            return [listener]
+        except BaseException:
+            listener.close()
+            raise
+
     try:
-        sockets = tornado.netutil.bind_sockets(port, address=bind_addr, family=family)
+        sockets = bind_sockets(port)
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             logging.warning(f"Port {port} is already in use, assigning a free port")
-            sockets = tornado.netutil.bind_sockets(0, address=bind_addr, family=family)
+            sockets = bind_sockets(0)
         else:
             logging.error(f"Failed to bind to port {port}: {e}")
             raise
@@ -301,20 +327,46 @@ async def _serve(
 
     scheme = "https" if ssl_ctx else "http"
 
-    if print_func is None:
-        print("You can navigate to %s://%s:%s%s" % (scheme, hostname, port, base_url))
-    else:
-        print_func(port)
-
+    marker = None
     try:
+        if (
+            not ssl_ctx
+            and not user_credential
+            and any(sock.family == socket.AF_INET for sock in sockets)
+        ):
+            from visdom._local_server import _register_listener
+
+            try:
+                marker = _register_listener(port, app.base_url)
+            except (OSError, RuntimeError):
+                # A manually started server can still run with a read-only home.
+                if _autostart:
+                    raise
+                logging.warning("Local dashboard discovery unavailable", exc_info=True)
+
+        if print_func is None:
+            print(
+                "You can navigate to %s://%s:%s%s" % (scheme, hostname, port, base_url)
+            )
+        else:
+            print_func(port)
         await stop.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         logging.info("Shutting down")
+        if marker is not None:
+            marker.close()
         server.stop()
         if internal_server is not None:
             internal_server.stop()
+        if _autostart:
+            # A handler loading an environment can still be between accepting
+            # a plot and adding it to the state that shutdown_storage saves.
+            pending = app.settings["pending_posts"]
+            app.settings["pending_posts"] = None
+            if pending:
+                await asyncio.wait(pending)
         app.drain_sockets()
         # Through the state that owns them: rebinding ``app.subs`` left both
         # the live sockets and the dictionaries the handlers share untouched.

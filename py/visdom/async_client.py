@@ -1060,6 +1060,7 @@ class AsyncVisdom(object):
         # Held on the instance so that a caller who cancels its ``shutdown``
         # does not take the cleanup down with it.
         self._finalizer = None
+        self._server_stop = None
         # Coroutine handlers currently parked on this loop, held by the thread
         # that bridged them. Shutdown cancels any that outlast the drain --
         # that thread cannot be interrupted, and what it waits on is about to
@@ -1152,6 +1153,12 @@ class AsyncVisdom(object):
             await backchannel.drain()
             close(inner)
 
+        def stop_unused(inner):
+            try:
+                inner.stop_server()
+            except Exception:
+                logger.exception("Stopping unused server failed")
+
         def release(inner):
             """Release a client the caller will never see. Runs on the loop.
 
@@ -1182,6 +1189,10 @@ class AsyncVisdom(object):
                     # Nobody is waiting for this any more, so releasing it is
                     # this thread's job -- on the loop, which is the only
                     # thread allowed to close the HTTP client.
+                    # Stop the child on this worker. The loop and its default
+                    # executor may already be shutting down.
+                    if inner._local_server is not None:
+                        stop_unused(inner)
                     try:
                         loop.call_soon_threadsafe(release, inner)
                     except RuntimeError:
@@ -1201,7 +1212,10 @@ class AsyncVisdom(object):
             else:
                 abandoned = state.abandon()
                 if abandoned is not None:
-                    # The worker finished first; it left the release to us.
+                    # The worker finished first. Queue the stop on our own pool
+                    # before release shuts it down without cancelling queued work.
+                    if abandoned._local_server is not None:
+                        executor.submit(stop_unused, abandoned)
                     release(abandoned)
             raise
         return cls(inner, executor)
@@ -1338,6 +1352,30 @@ class AsyncVisdom(object):
         return run
 
     # -- Lifecycle ------------------------------------------------------------
+
+    async def stop_server(self):
+        """Disconnect an autostart client and stop only a server it started."""
+        if self._inner._local_server is None:
+            if self._inner._local_client:
+                await self.shutdown()
+            return
+
+        # A handler joining an existing stop must not wait for its own drain.
+        if _HANDLER_CLIENT.get() is self:
+            self._handler_shutdown.set()
+
+        async def drain_and_stop():
+            try:
+                await self.shutdown()
+            finally:
+                # Both the client pool and the default executor may be closed.
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    await asyncio.wrap_future(worker.submit(self._inner.stop_server))
+
+        # Share one pipe write and wait. A timeout keeps the handle for a retry.
+        if self._server_stop is None or self._server_stop.done():
+            self._server_stop = _run_cleanup(drain_and_stop(), "Stopping local server")
+        await asyncio.shield(self._server_stop)
 
     async def shutdown(self):
         """Release the HTTP client and the worker pool.

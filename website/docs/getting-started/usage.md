@@ -8,7 +8,56 @@ description: How to start and use the Visdom server
 
 ## Starting the Server
 
-Start the server (probably in a `screen` or `tmux`) from the command line:
+### Start from Python
+
+```python
+from visdom import Visdom
+
+vis = Visdom(autostart=True, open_browser=True)
+vis.line(Y=[1, 2, 3])
+```
+
+Visdom checks port 8097 for a local dashboard registered by your user
+account. If another app or an unregistered server uses that port, Visdom
+starts a dashboard on a free loopback port and prints its URL. To connect
+directly to an older server, pass its port without `autostart=True`.
+Omit `open_browser=True` to print the URL without launching a browser.
+Both options default to `False`. Use a `base_url` without `.` or `..` path
+segments. Encode spaces and special characters with uppercase percent escapes,
+for example `/lab%20one` or `/lab%2Btwo`.
+
+The first launch may download browser assets. Startup waits up to 60 seconds.
+If it fails, check the server log named in the error.
+
+A new dashboard keeps running after the script exits. It uses the usual
+autosave and `vis.save([vis.env])` behavior. Its files live under
+`~/.visdom/autostart/`, grouped by hostname, requested port and base URL.
+Machines with distinct hostnames can share a home directory without sharing
+plots. Use the same settings on the same host to reopen your plots, even if
+the server picked a different port. A manually started server keeps its own
+storage settings.
+
+To stop the dashboard from the script that started it, call
+`vis.stop_server()` (or `await vis.stop_server()` with `AsyncVisdom`).
+Finish outstanding plot calls from other clients first. A reused server
+keeps running. A synchronous client that reused it stays connected, while
+`await vis.stop_server()` disconnects an async client. Use
+`await vis.shutdown()` to disconnect an async client and keep its own server
+running. If the script has exited, use the server PID printed at startup to
+identify it in your system's process manager. `vis.close()` closes plot windows.
+
+Autostart applies to direct HTTP connections to `localhost` or `127.0.0.1`.
+It leaves offline logging, remote servers, HTTPS, explicit proxies and
+authenticated clients unchanged. Only use autostart on a trusted machine.
+Alongside the health and dashboard checks, Visdom checks for a live file lock
+under `~/.visdom/autostart/host-<hash>/listeners/` for the exact port and
+base URL. Processes running under your account can access that directory.
+On shared machines, start a server manually with `-bind_local` and
+`-enable_login`.
+
+### Start from the terminal
+
+You can also start the server from the command line:
 
 ```bash
 visdom
