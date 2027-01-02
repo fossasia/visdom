@@ -2099,6 +2099,27 @@ def test_gif_accepts_numpy_integer_loop_count(capture_send):
         assert im.info["loop"] == 2
 
 
+def test_gif_handles_numpy_bool_and_none_loop(capture_send):
+    frames = np.zeros((2, 2, 2, 3), dtype=np.uint8)
+    frames[1] = 255
+
+    sent_true = capture_send(
+        lambda v: v.gif(tensor=frames, opts={"loop": np.bool_(True)})
+    )
+    with _decode_gif_payload(sent_true) as im:
+        assert im.info["loop"] == 0
+
+    sent_false = capture_send(
+        lambda v: v.gif(tensor=frames, opts={"loop": np.bool_(False)})
+    )
+    with _decode_gif_payload(sent_false) as im:
+        assert "loop" not in im.info
+
+    sent_none = capture_send(lambda v: v.gif(tensor=frames, opts={"loop": None}))
+    with _decode_gif_payload(sent_none) as im:
+        assert im.info["loop"] == 0
+
+
 def test_async_visdom_exposes_gif_in_proxied():
     from visdom.async_client import _PROXIED
 
