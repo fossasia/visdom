@@ -988,6 +988,7 @@ _PROXIED = frozenset(
         "image_heatmap",
         "image_select",
         "images",
+        "import_experiment",
         "learning_curve",
         "line",
         "log_metrics",

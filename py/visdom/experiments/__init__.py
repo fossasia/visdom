@@ -19,9 +19,11 @@ from visdom.experiments.compare import (
     SECTIONS,
     build_comparison,
 )
+from visdom.experiments.importing import build_imported_experiment
 from visdom.experiments.models import (
     Experiment,
     LazyMetricList,
+    ExperimentExistsError,
     ExperimentFinishedError,
     Metric,
     Param,
@@ -71,6 +73,7 @@ __all__ = [
     "DEFAULT_SORT_FIELD",
     "Experiment",
     "LazyMetricList",
+    "ExperimentExistsError",
     "ExperimentFinishedError",
     "ExperimentLike",
     "ExperimentStore",
@@ -91,6 +94,7 @@ __all__ = [
     "tags_to_mapping",
     "build_alert",
     "build_comparison",
+    "build_imported_experiment",
     "build_record",
     "condition_name",
     "flatten_experiments",

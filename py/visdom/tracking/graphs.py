@@ -91,6 +91,7 @@ NON_GRAPH_METHODS = frozenset(
         "finish_experiment",
         "get_tags",
         "hparams",
+        "import_experiment",
         "log_metrics",
         "search_experiments",
         "set_tags",

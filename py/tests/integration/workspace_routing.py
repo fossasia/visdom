@@ -200,6 +200,7 @@ class TestRequestsAreRefusedAtTheDoor(WorkspaceRoutingCase):
     def test_a_viewer_cannot_change_experiments(self):
         for path, body in [
             ("/experiments/log", {"eid": "main", "name": "run"}),
+            ("/experiments/import", {"eid": "main", "source": "csv"}),
             ("/experiments/tags", {"action": "set", "eid": "main", "tags": ["a"]}),
             ("/experiments/hparams/update", {"eid": "main", "values": {}}),
         ]:

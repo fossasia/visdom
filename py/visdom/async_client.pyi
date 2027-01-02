@@ -277,6 +277,20 @@ class AsyncVisdom:
     async def finish_experiment(
         self, status: Text = ..., env: _OptStr = ...
     ) -> Mapping[Text, Any]: ...
+    async def import_experiment(
+        self,
+        env: Text,
+        source: Text,
+        name: _OptStr = ...,
+        params: _OptOps = ...,
+        metrics: Optional[Mapping[Text, Any]] = ...,
+        tags: Optional[Mapping[Text, Text]] = ...,
+        description: _OptStr = ...,
+        status: Text = ...,
+        created_at: Optional[float] = ...,
+        finished_at: Optional[float] = ...,
+        overwrite: bool = ...,
+    ) -> Mapping[Text, Any]: ...
     async def set_tags(
         self,
         tags: _TagMap,
