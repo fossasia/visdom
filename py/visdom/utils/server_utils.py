@@ -27,7 +27,7 @@ import errno
 import secrets
 import time
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 import tornado.escape
 import tornado.ioloop
@@ -1494,6 +1494,31 @@ def _is_named_trace(trace):
     return isinstance(trace, dict) and "name" in trace
 
 
+def _title_to_match(win):
+    """Return the title of ``win``, or "" if it is a list or dict.
+
+    The client only sends strings, but the server stores any JSON value, and a
+    list or dict cannot be a key to look titles up by.
+    """
+    title = win.get("title", "")
+    return "" if isinstance(title, (list, dict)) else title
+
+
+def _shared_text_titles(envs):
+    """Return the titles of text panes that at least two of ``envs`` have."""
+    counts = Counter()
+    for env in envs.values():
+        # A set, so two panes with the same title in one env count once.
+        counts.update(
+            {
+                _title_to_match(win)
+                for win in env.get("jsons", {}).values()
+                if win.get("type") == "text" and _title_to_match(win)
+            }
+        )
+    return {title for title, count in counts.items() if count > 1}
+
+
 def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     """Send a comparison of the named envs to one subscriber.
 
@@ -1531,7 +1556,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     # base to copy it as JSON reads nothing that was not about to be read.
     res = copy_json_data(dict(envs[base_eid]))
     name2Wid = {
-        res["jsons"][wid].get("title", None): wid + "_compare"
+        _title_to_match(res["jsons"][wid]): wid + "_compare"
         for wid in res.get("jsons", {})
         if "title" in res["jsons"][wid]
     }
@@ -1560,7 +1585,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 continue  # pane content is missing or not in the expected shape
             if "title" not in win:
                 continue
-            title = win["title"]
+            title = _title_to_match(win)
             if title not in name2Wid or title == "":
                 continue
 
@@ -1670,22 +1695,41 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         ):
             del res["jsons"][destWid]
 
-    if show_all:
-        for eid in sorted(envs.keys()):
+    # Text cannot be merged like traces, so when envs share a text title, each
+    # env's own pane is shown. ``show_all`` shows every pane this way.
+    text_titles = _shared_text_titles(envs)
+    used_ids = {win.get("id") for win in res["jsons"].values()}
+    title_order = {}
+    text_order = {}
+    if show_all or text_titles:
+        for eid, env in envs.items():
             eid_num = eidNums[eid]
-            for wid, win in envs[eid].get("jsons", {}).items():
+            for wid, win in env.get("jsons", {}).items():
                 win_title = win.get("title", "")
-                new_wid = "{}_env_{}".format(eid, wid)
-                if new_wid in res["jsons"]:
+                is_shared_text = (
+                    win.get("type") == "text" and _title_to_match(win) in text_titles
+                )
+                if not (show_all or is_shared_text):
                     continue
+                new_wid = "{}_env_{}".format(eid, wid)
+                while new_wid in res["jsons"] or new_wid in used_ids:
+                    new_wid += "_"  # another pane can have this id already
                 win_copy = copy_json_data(win)
                 win_copy["id"] = new_wid
-                label = (
-                    "[{}] {}".format(eid_num, html.escape(win_title))
-                    if win_title
-                    else "[{}]".format(eid_num)
-                )
-                win_copy["title"] = label
+                # No env has a pane with this id, so a comment could not be saved.
+                # ``show_all`` still shows the comment a pane already has.
+                win_copy["commentsDisabled"] = not (show_all and win.get("comment"))
+                if is_shared_text:
+                    # Panes of one title share the position of the first one, and
+                    # a number of their own that separates equal positions.
+                    text_order[new_wid] = title_order.setdefault(
+                        win_title, (win.get("i"), len(title_order) + 1)
+                    )
+                # React escapes the pane title itself; Plotly reads its own as HTML.
+                label = win_copy["title"] = "[{}]".format(eid_num)
+                if win_title:
+                    win_copy["title"] = "{} {}".format(label, win_title)
+                    label = "{} {}".format(label, html.escape(str(win_title)))
                 if isinstance(win_copy.get("layout"), dict):
                     win_copy["layout"]["title"] = {"text": label}
                 if isinstance(win_copy.get("content"), dict) and isinstance(
@@ -1734,9 +1778,13 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
             json.dumps({"command": "reload", "data": res["reload"]}, cls=NanSafeEncoder)
         )
 
-    jsons = list(res.get("jsons", {}).values())
-    windows = sorted(jsons, key=lambda k: ("i" not in k, k.get("i", None)))
-    for v in windows:
+    def order(item):
+        wid, win = item
+        position, group = text_order.get(wid, (win.get("i"), 0))
+        # None cannot be compared with a number, so those panes go last.
+        return position is None, position or 0, group
+
+    for _, v in sorted(res["jsons"].items(), key=order):
         socket.write_message(json.dumps(v, cls=NanSafeEncoder))
 
     socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
