@@ -1219,6 +1219,22 @@ def test_audio_all_minimum_int16_stays_negative(capture_send):
     assert np.all(decoded == -32767)
 
 
+@pytest.mark.parametrize(
+    "samples, expected",
+    [
+        ([128, 128, 128], [0, 0, 0]),
+        ([0, 64, 128, 192], [-32767, -16383, 0, 16383]),
+        ([128, 255, 1], [0, 32767, -32767]),
+        ([[128, 0], [192, 128]], [[0, -32767], [16383, 0]]),
+    ],
+    ids=["silence", "full-negative", "symmetric", "stereo"],
+)
+def test_audio_centres_unsigned_8_bit_samples(capture_send, samples, expected):
+    tensor = np.array(samples, dtype=np.uint8)
+    sent = capture_send(lambda v: v.audio(tensor=tensor))
+    np.testing.assert_array_equal(_wav(sent), expected)
+
+
 def test_audio_float16_peak_keeps_its_sign(capture_send):
     """float16 rounds 32767 up to 32768, which wrapped to -32768 in int16."""
     samples = np.array([0.5, 1.0, -1.0, 0.25], dtype=np.float16)
@@ -2081,6 +2097,27 @@ def test_gif_accepts_numpy_integer_loop_count(capture_send):
     sent = capture_send(lambda v: v.gif(tensor=frames, opts={"loop": np.int64(2)}))
     with _decode_gif_payload(sent) as im:
         assert im.info["loop"] == 2
+
+
+def test_gif_handles_numpy_bool_and_none_loop(capture_send):
+    frames = np.zeros((2, 2, 2, 3), dtype=np.uint8)
+    frames[1] = 255
+
+    sent_true = capture_send(
+        lambda v: v.gif(tensor=frames, opts={"loop": np.bool_(True)})
+    )
+    with _decode_gif_payload(sent_true) as im:
+        assert im.info["loop"] == 0
+
+    sent_false = capture_send(
+        lambda v: v.gif(tensor=frames, opts={"loop": np.bool_(False)})
+    )
+    with _decode_gif_payload(sent_false) as im:
+        assert "loop" not in im.info
+
+    sent_none = capture_send(lambda v: v.gif(tensor=frames, opts={"loop": None}))
+    with _decode_gif_payload(sent_none) as im:
+        assert im.info["loop"] == 0
 
 
 def test_async_visdom_exposes_gif_in_proxied():
