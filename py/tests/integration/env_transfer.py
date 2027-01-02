@@ -20,12 +20,16 @@ local inside ``post()``, so proving it would mean pushing an actual 100 MB body
 through the in-process server for one assertion.
 """
 
+import copy
 import json
 import os
 import uuid
+from unittest import mock
 
 import pytest
+import tornado.escape
 
+from testutils.fakes import FakeSocket
 from testutils.http import VisdomHTTPTestCase
 from testutils.payloads import env_payload
 
@@ -113,6 +117,11 @@ class TestUploadEnvNaming(UploadTestCase):
         _, body = self.upload_json("resnet.txt", self.exported_env())
         self.assertEqual(len(self._uid(body["eid"], "uploaded_")), 8)
 
+    def test_a_colon_in_the_filename_becomes_an_underscore(self):
+        _, body = self.upload_json("a:b.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
+        self.assertNotIn(":", body["eid"])
+
     def test_an_export_named_main_does_not_become_main(self):
         """``main`` is the server's own env; an upload must never land on it."""
         _, body = self.upload_json("main.json", self.exported_env())
@@ -126,6 +135,12 @@ class TestUploadEnvNaming(UploadTestCase):
     def test_separators_in_the_name_are_escaped(self):
         _, body = self.upload_json("a\\b.json", self.exported_env())
         self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
+        self.assertNotIn("\\", body["eid"])
+
+    def test_a_windows_path_keeps_every_segment(self):
+        _, body = self.upload_json("C:\\foo\\bar.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_C__foo_bar_"))
+        self.assertNotIn(":", body["eid"])
         self.assertNotIn("\\", body["eid"])
 
     def test_two_uploads_of_one_file_do_not_overwrite_each_other(self):
@@ -242,6 +257,20 @@ class TestSaveEnvTransfer(VisdomHTTPTestCase):
 
 
 class TestEnvStateTransfer(VisdomHTTPTestCase):
+    def test_empty_body_lists_environments(self):
+        self.create_text_window(eid="one")
+        for body in (b"", b" \r\n\t"):
+            with self.subTest(body=body):
+                response = self.fetch("/env_state", method="POST", body=body)
+                self.assertEqual(response.code, 200)
+                self.assertEqual(sorted(json.loads(response.body)), ["main", "one"])
+
+    def test_invalid_body_returns_bad_request(self):
+        for body in (b"{", b"[]", b"null", b"\xff", b"[" * 2000 + b"]" * 2000):
+            with self.subTest(body=body):
+                response = self.fetch("/env_state", method="POST", body=body)
+                self.assertEqual(response.code, 400)
+
     def test_an_unknown_env_is_a_not_found(self):
         resp = self.post_json("/env_state", {"eid": "ghost"})
         self.assertEqual(resp.code, 404)
@@ -262,6 +291,101 @@ class TestEnvStateTransfer(VisdomHTTPTestCase):
     def test_no_id_lists_every_environment(self):
         self.create_text_window(eid="one")
         self.assertEqual(sorted(self.get_envs()), ["main", "one"])
+
+
+class TestEnvPostValidation(VisdomHTTPTestCase):
+    """``POST /env/<id>`` loads an environment for a ``sid`` and creates one from
+    an ``eid``. A body it cannot use is the client's error: a 400, not a 500."""
+
+    def post_raw(self, body):
+        return self.fetch("/env/main", method="POST", body=body)
+
+    def subscribe(self, sid="sub_0"):
+        socket = FakeSocket(sid=sid, eid="main")
+        self._app.subs[sid] = socket
+        return socket
+
+    def test_malformed_json_is_a_bad_request(self):
+        for body in ["not json", "{", '{"eid": }']:
+            with self.subTest(body=body):
+                resp = self.post_raw(body)
+                self.assertEqual(resp.code, 400)
+                self.assertIn("valid JSON", resp.reason)
+
+    def test_a_body_that_is_not_an_object_is_a_bad_request(self):
+        for body in [[1, 2], "my_eid", 5, None]:
+            with self.subTest(body=body):
+                resp = self.post_json("/env/main", body)
+                self.assertEqual(resp.code, 400)
+                self.assertIn("must be an object", resp.reason)
+
+    def test_an_eid_that_is_not_a_non_empty_string_is_a_bad_request(self):
+        for eid in [5, None, ["x"], {"a": 1}, True, "", "   "]:
+            with self.subTest(eid=eid):
+                resp = self.post_json("/env/main", {"eid": eid})
+                self.assertEqual(resp.code, 400)
+                self.assertIn("eid must be a non-empty string", resp.reason)
+        self.assertEqual(sorted(self._app.state), ["main"])
+
+    def test_a_sid_that_is_not_a_string_is_a_bad_request(self):
+        for sid in [5, ["sub_0"], {"a": 1}]:
+            with self.subTest(sid=sid):
+                resp = self.post_json("/env/main", {"sid": sid})
+                self.assertEqual(resp.code, 400)
+                self.assertIn("sid must be a string", resp.reason)
+
+    def test_a_null_sid_changes_nothing(self):
+        """The dashboard sends this when it asks before its socket registers."""
+        socket = self.subscribe()
+        self._app.state["main"]["jsons"]["w1"] = {"id": "w1", "content": "hello"}
+        before = copy.deepcopy(self._app.state)
+        resp = self.post_json("/env/main", {"sid": None})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self._app.state, before)
+        self.assertEqual(socket.messages, [])
+
+    def test_a_null_sid_is_rejected_before_an_eid_is_created(self):
+        resp = self.post_json("/env/main", {"sid": None, "eid": "fresh"})
+        self.assertEqual(resp.code, 400)
+        self.assertNotIn("fresh", self._app.state)
+
+    def test_a_bad_eid_is_rejected_before_a_valid_sid_is_served(self):
+        socket = self.subscribe()
+        resp = self.post_json("/env/main", {"sid": "sub_0", "eid": 5})
+        self.assertEqual(resp.code, 400)
+        self.assertNotIn("layout", socket.commands())
+
+    def test_a_decoder_recursion_error_is_a_bad_request_with_no_side_effects(self):
+        # How deep JSON must nest before the decoder gives up depends on the
+        # Python version, so raise the RecursionError directly instead.
+        socket = self.subscribe()
+        with mock.patch.object(
+            tornado.escape, "json_decode", side_effect=RecursionError
+        ) as decode:
+            resp = self.post_raw('{"sid": "sub_0", "eid": "fresh"}')
+        self.assertTrue(decode.called)
+        self.assertEqual(resp.code, 400)
+        self.assertIn("valid JSON", resp.reason)
+        self.assertEqual(sorted(self._app.state), ["main"])
+        self.assertNotIn("layout", socket.commands())
+        self.assertEqual(socket.messages, [])
+
+    def test_an_empty_body_changes_nothing(self):
+        self.assertEqual(self.post_raw("").code, 200)
+        self.assertEqual(sorted(self._app.state), ["main"])
+
+    def test_a_valid_eid_creates_and_announces_the_environment(self):
+        socket = self.subscribe()
+        resp = self.post_json("/env/main", {"eid": "fresh"})
+        self.assertEqual(resp.code, 200)
+        self.assertIn("fresh", self._app.state)
+        self.assertIn("env_update", socket.commands())
+
+    def test_a_valid_sid_still_loads_the_environment(self):
+        socket = self.subscribe()
+        resp = self.post_json("/env/main", {"sid": "sub_0"})
+        self.assertEqual(resp.code, 200)
+        self.assertIn("layout", socket.commands())
 
 
 class TestWinDataTransfer(VisdomHTTPTestCase):
