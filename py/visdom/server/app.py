@@ -34,6 +34,7 @@ from visdom.utils.server_utils import (
     session_token,
 )
 from visdom.data_model.json_store import JSONStore
+from visdom.server.handlers.compact_reads import ExperimentHistoryHandler
 from visdom.server.workspace_manager import WorkspaceManager
 from visdom.server.workspace_env_manager import WorkspaceEnvManager, remove_directory
 from visdom.server.ownership import (
@@ -306,6 +307,11 @@ class Application(tornado.web.Application):
             (r"%s/fork_env" % self.base_url, ForkEnvHandler, server_state_args),
             (r"%s/restore_run" % self.base_url, RestoreRunHandler, server_state_args),
             (r"%s/log" % experiments_url, ExperimentLogHandler, server_state_args),
+            (
+                r"%s/history" % experiments_url,
+                ExperimentHistoryHandler,
+                server_state_args,
+            ),
             (
                 r"%s/search" % experiments_url,
                 ExperimentSearchHandler,
