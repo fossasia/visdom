@@ -1218,6 +1218,22 @@ def test_image_heatmap_accepts_all_masked_heatmap_and_masked_object_sentinel(
         assert pixels[0, 0].tolist() == [120, 120, 120]
 
 
+@pytest.mark.filterwarnings("ignore:the matrix subclass:PendingDeprecationWarning")
+@pytest.mark.parametrize(
+    "mask",
+    [False, [[False, True], [False, False]]],
+)
+def test_image_heatmap_accepts_masked_matrix_backing_data(capture_send, mask):
+    base = np.full((2, 2), 180, dtype=np.uint8)
+    raw = [[0.0, 1.0], [2.0, 3.0]]
+    hm_matrix = np.ma.array(np.asmatrix(raw), mask=mask)
+    hm_ndarray = np.ma.array(np.array(raw), mask=mask)
+
+    mat_sent = capture_send(lambda v: v.image_heatmap(base, hm_matrix))
+    arr_sent = capture_send(lambda v: v.image_heatmap(base, hm_ndarray))
+    assert decode(mat_sent)[1].tolist() == decode(arr_sent)[1].tolist()
+
+
 @pytest.mark.parametrize(
     "colormap", [None, "ScalarMappable", "cmaps_listed", "__name__"]
 )

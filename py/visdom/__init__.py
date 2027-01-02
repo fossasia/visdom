@@ -4061,8 +4061,8 @@ class Visdom(object):
         # nor tint the underlying pixels.
         is_masked_heatmap = np.ma.isMaskedArray(heatmap)
         heatmap_mask = np.ma.getmaskarray(heatmap) if is_masked_heatmap else None
-        raw_heatmap = (
-            np.ma.getdata(heatmap) if is_masked_heatmap else np.asarray(heatmap)
+        raw_heatmap = np.asarray(
+            np.ma.getdata(heatmap) if is_masked_heatmap else heatmap
         )
         if raw_heatmap.shape != (H, W):
             raise ValueError(
