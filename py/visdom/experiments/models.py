@@ -39,6 +39,10 @@ class ExperimentFinishedError(Exception):
     """Raised when logging to an experiment already in a terminal state."""
 
 
+class ExperimentExistsError(Exception):
+    pass
+
+
 def infer_dtype(value: Any) -> str:
     """Return a stable dtype tag (``bool``/``int``/``float``/``str``) for ``value``.
 
@@ -343,6 +347,7 @@ class Experiment:
     metrics: Sequence[Metric] = field(default_factory=list)
     tags: list[Tag] = field(default_factory=list)
     alerts: list[Alert] = field(default_factory=list)
+    source: str = ""
 
     def __post_init__(self):
         if not self.name:
@@ -534,6 +539,7 @@ class Experiment:
             "metrics": metric_data,
             "tags": [t.to_dict() for t in self.tags],
             "alerts": [a.to_dict() for a in self.alerts],
+            **({"source": self.source} if self.source else {}),
         }
 
     @classmethod
@@ -563,4 +569,5 @@ class Experiment:
             metrics=metrics,
             tags=[Tag.from_dict(t) for t in data.get("tags", [])],
             alerts=[Alert.from_dict(a) for a in data.get("alerts", [])],
+            source=data.get("source", ""),
         )

@@ -37,6 +37,7 @@ WRITE_ENDPOINTS = {
     "fork_env",
     "upload_env",
     "restore_run",
+    "import",
     # Viewers read alert rules over GET, which this does not block.
     "alerts",
 }

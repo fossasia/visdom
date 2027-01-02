@@ -24,6 +24,7 @@ from visdom.experiments import alerts as alert_rules
 from visdom.experiments.compare import build_comparison
 from visdom.experiments.models import (
     Experiment,
+    ExperimentExistsError,
     ExperimentFinishedError,
     STATUS_FINISHED,
 )
@@ -302,6 +303,18 @@ class ExperimentStore:
             experiment.set_param(key, value)
         for key, value in (tags or {}).items():
             experiment.set_tag(key, value)
+        return self._write(env_id, env, experiment)
+
+    def import_experiment(self, env_id, experiment, overwrite=False):
+        env, existing = self._read(env_id)
+        if existing is not None:
+            if not (overwrite and existing.source):
+                origin = "an imported run" if existing.source else "a Visdom run"
+                raise ExperimentExistsError(f"env {env_id!a} already holds {origin}")
+            imported_tags = {tag.key for tag in experiment.tags}
+            experiment.tags.extend(
+                tag for tag in existing.tags if tag.key not in imported_tags
+            )
         return self._write(env_id, env, experiment)
 
     def log_metric(self, env_id, key, value, step=None, fired=None):

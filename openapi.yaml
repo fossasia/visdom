@@ -498,6 +498,45 @@ paths:
             A write was attempted on a terminal (finished/failed) experiment —
             a `log`/`metrics` call, or a second `finish`.
 
+  /experiments/import:
+    post:
+      operationId: importExperiment
+      tags: [Experiments]
+      summary: Store a finished run from another tool in one request
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [eid, source]
+              properties:
+                eid: { type: string }
+                source: { type: string }
+                name: { type: [string, "null"] }
+                description: { type: [string, "null"] }
+                status: { type: string, enum: [finished, failed], default: finished }
+                created_at: { type: [number, "null"] }
+                finished_at: { type: [number, "null"] }
+                params: { type: [object, "null"], additionalProperties: true }
+                tags: { type: [object, "null"], additionalProperties: { type: string } }
+                metrics:
+                  type: [object, "null"]
+                  description: '`{name: [[step, value, timestamp], ...]}`, oldest first.'
+                  additionalProperties:
+                    type: array
+                    items: { type: array, minItems: 3, maxItems: 3 }
+                overwrite: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The stored run's `eid` and its number of `observations`.
+        "400":
+          description: Invalid request. Nothing is stored.
+        "403":
+          description: The server is in readonly mode.
+        "409":
+          description: The env holds a Visdom run, or an imported one without `overwrite`.
+
   /experiments/search:
     post:
       operationId: searchExperiments
@@ -1718,7 +1757,10 @@ components:
           description: Unix timestamp when the experiment was created.
         finished_at:
           type: [number, "null"]
-          description: Unix timestamp when finished, or `null` while running.
+          description: Unix timestamp when finished, or `null` if running or unknown.
+        source:
+          type: string
+          description: Tool an imported run came from. Absent on other runs.
         params:
           type: array
           description: Hyper-parameters, keyed by name.
