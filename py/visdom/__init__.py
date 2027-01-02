@@ -4130,14 +4130,25 @@ class Visdom(object):
             index: Frame index to display (0-based). Accepts Python integers,
                 integral floats, NumPy integer scalars or single-element
                 arrays, and single-element PyTorch tensors (including
-                bfloat16, quantized, and sparse tensors). Fractional or
-                non-finite values raise an error. Clamped to the valid range
+                bfloat16, quantized, and sparse tensors). Masked, fractional,
+                or non-finite values raise an error. Clamped to the valid range
                 by the server.
             env (str, optional): Environment ID. Defaults to ``self.env``.
         """
         assert win is not None, "update_image_slider requires a window id"
         if isinstance(index, list):
-            index = np.array(index)
+            element = index
+            container_ids = set()
+            while isinstance(element, (list, tuple)) and len(element) == 1:
+                ident = id(element)
+                if ident in container_ids:
+                    raise ValueError(
+                        "image slider index must not contain a recursive list"
+                    )
+                container_ids.add(ident)
+                element = element[0]
+            # Keep a masked singleton intact until the validator sees it.
+            index = element if np.ma.is_masked(element) else np.array(index)
         index = _coerce_image_slider_index(index)
         return self._send(
             {

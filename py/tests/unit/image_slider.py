@@ -6,6 +6,11 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -103,6 +108,46 @@ def test_client_payload_rejects_fractional_float(offline_client):
 def test_client_payload_rejects_numpy_array_multielement(offline_client):
     with pytest.raises(TypeError):
         offline_client.update_image_slider("win_a", np.array([1, 2], dtype=np.int64))
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        np.ma.masked,
+        np.ma.array([7], mask=[True]),
+        [np.ma.array([7], mask=[True])],
+        [[np.ma.masked]],
+    ],
+    ids=["scalar", "array", "list", "nested-list"],
+)
+def test_client_rejects_masked_slider_index(offline_client, index):
+    with pytest.raises(ValueError, match="image slider index must not be masked"):
+        offline_client.update_image_slider("win_a", index)
+
+
+def test_client_rejects_recursive_slider_index():
+    script = """
+import os
+from visdom import Visdom
+
+client = Visdom(offline=True, log_to_filename=os.devnull)
+index = []
+index.append(index)
+try:
+    client.update_image_slider("win_a", index)
+except ValueError:
+    pass
+else:
+    raise SystemExit("recursive index was accepted")
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=20)
+
+
+def test_client_accepts_unmasked_slider_array(capture_send):
+    index = np.ma.array([7], mask=[False])
+    sent = capture_send(lambda v: v.update_image_slider("win_a", index))
+    assert sent["payload"]["data"][0]["selected"] == 7
 
 
 def test_client_payload_coerces_numpy_scalars(capture_send):
