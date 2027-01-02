@@ -7184,17 +7184,20 @@ class Visdom(object):
 
         link_data = []
         seen = set()
+        first_positions = []
 
         def edge_key(edge):
             endpoints = tuple(edge[:2])
             return endpoints if directed else frozenset(endpoints)
 
-        for edge in input_edges:
+        for i, edge in enumerate(input_edges):
             key = edge_key(edge)
 
             if key not in seen:
                 seen.add(key)
                 link_data.append(tuple(edge[:2]))
+                if edgeLabels is not None:
+                    first_positions.append(i)
 
         node_data.sort()
 
@@ -7202,17 +7205,7 @@ class Visdom(object):
 
         if edgeLabels is not None:
             if len(edgeLabels) == len(input_edges):
-                labels_by_edge = {}
-
-                for i, edge in enumerate(input_edges):
-                    key = edge_key(edge)
-
-                    if key not in labels_by_edge:
-                        labels_by_edge[key] = edgeLabels[i]
-
-                resolved_edge_labels = [
-                    labels_by_edge[edge_key(edge)] for edge in link_data
-                ]
+                resolved_edge_labels = [edgeLabels[i] for i in first_positions]
 
             elif len(edgeLabels) == len(link_data):
                 resolved_edge_labels = [edgeLabels[i] for i in range(len(link_data))]
