@@ -1054,6 +1054,87 @@ class UpdateHandler(BaseHandler):
         return p
 
     @staticmethod
+    def check_trace_data(p, args):
+        """Validate every affected trace before the first in-place change.
+
+        Appends extend both axes and marker colors, so the incoming values and
+        the stored destinations must be lists. Replacements assign the values
+        directly and can also use Plotly typed arrays or scalar colors.
+        """
+        data = args.get("data")
+        if not data or p["type"] == "embeddings":
+            return
+        if not isinstance(data, list) or not all(
+            isinstance(entry, dict) for entry in data
+        ):
+            raise tornado.web.HTTPError(400, reason="data must be a list of objects")
+        if p["type"] in ("text", "image_history", "plot_history", "table"):
+            return
+        if args.get("delete"):
+            return
+        content = p.get("content")
+        pdata = content.get("data") if isinstance(content, dict) else None
+        if not isinstance(pdata, list) or not all(
+            isinstance(trace, dict) for trace in pdata
+        ):
+            return
+        name = args.get("name")
+        if name is not None and len(data) != 1:
+            return  # ``update()`` answers this one with its own 400
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        if not idxs:
+            return  # a new trace is stored as it is
+        if len(idxs) == 1 and pdata[idxs[0]].get("type") == "heatmap":
+            return
+        append = args.get("append")
+        for idx, new_trace in zip(idxs, data):
+            target = pdata[idx]
+            xs = new_trace.get("x")
+            if isinstance(xs, list) and all(_is_missing_value(i) for i in xs):
+                continue  # update() skips traces with no points
+            axes = ("x", "y", "z") if target.get("type") == "scatter3d" else ("x", "y")
+            for axis in axes:
+                values = new_trace.get(axis)
+                if append:
+                    if not isinstance(values, list) or not isinstance(
+                        target.get(axis), list
+                    ):
+                        raise tornado.web.HTTPError(
+                            400, reason=f"trace {axis} must be a list for append"
+                        )
+                elif not isinstance(values, list) and not (
+                    isinstance(values, dict)
+                    and isinstance(values.get("dtype"), str)
+                    and isinstance(values.get("bdata"), str)
+                ):
+                    raise tornado.web.HTTPError(
+                        400, reason=f"trace {axis} must be a list or typed array"
+                    )
+            if "marker" not in new_trace:
+                continue
+            marker = new_trace["marker"]
+            if not isinstance(marker, dict):
+                raise tornado.web.HTTPError(
+                    400, reason="trace marker must be an object"
+                )
+            if "color" not in marker:
+                continue
+            # A missing marker or color is created on demand. An explicit
+            # null marker cannot be indexed, even on a replacement.
+            stored = target.get("marker", {})
+            if not isinstance(stored, dict):
+                raise tornado.web.HTTPError(
+                    400, reason="stored marker must be an object"
+                )
+            if append and (
+                not isinstance(marker["color"], list)
+                or ("color" in stored and not isinstance(stored["color"], list))
+            ):
+                raise tornado.web.HTTPError(
+                    400, reason="trace marker color must be a list"
+                )
+
+    @staticmethod
     def window_update_message(args, eid, p, diff_packet):
         """Encode the patch broadcast for ``p``, ready to put on the wire.
 
@@ -1224,6 +1305,7 @@ class UpdateHandler(BaseHandler):
             handler.write_text(p["id"])
             return
 
+        UpdateHandler.check_trace_data(p, args)
         try:
             p, diff_packet = UpdateHandler.update_packet(
                 p,

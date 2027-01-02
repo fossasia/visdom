@@ -641,5 +641,125 @@ class TestUnsupportedUpdate(PlotUpdateTestCase):
         self.assertEqual(resp.body, b"win does not exist")
 
 
+class TestMalformedTraceData(PlotUpdateTestCase):
+    """A bad ``data`` entry is a 400, and the pane is left as it was."""
+
+    BAD_DATA = [
+        5,
+        "text",
+        {"x": [1]},
+        [None],
+        [5],
+        [{"y": [1]}],
+        [{"x": 5, "y": [1]}],
+        [{"x": [5], "y": 1}],
+        [{"x": [5]}],
+        [{"x": [5], "y": [6], "marker": 5}],
+    ]
+
+    def assert_rejected(self, win, data, **extra):
+        before = self.traces(win)
+        resp = self.update(win, data, **extra)
+        self.assertEqual(resp.code, 400, resp.body)
+        self.assertEqual(self.traces(win), before)
+
+    def test_bad_data_is_rejected(self):
+        win = self.create_scatter()
+        for data in self.BAD_DATA:
+            with self.subTest(data=data):
+                self.assert_rejected(win, data)
+
+    def test_bad_data_is_rejected_on_append(self):
+        win = self.create_scatter()
+        for data in self.BAD_DATA:
+            with self.subTest(data=data):
+                self.assert_rejected(win, data, append=True)
+
+    def test_a_string_marker_color_is_rejected_on_append(self):
+        # extending the color list with "red" would add "r", "e", "d"
+        win = self.create_scatter()
+        self.assert_rejected(
+            win, [{"x": [5], "y": [6], "marker": {"color": "red"}}], append=True
+        )
+
+    def test_a_string_marker_color_is_still_accepted_on_replace(self):
+        win = self.create_scatter()
+        resp = self.update(win, [{"x": [5], "y": [6], "marker": {"color": "red"}}])
+        self.assertEqual(resp.code, 200, resp.body)
+        self.assertEqual(self.traces(win)[0]["marker"]["color"], "red")
+
+    def test_bad_data_is_rejected_on_a_named_update(self):
+        win = self.create_scatter(name="t1")
+        self.assert_rejected(win, [{"x": [5], "y": 6}], name="t1", append=True)
+
+    def test_a_bad_second_trace_leaves_the_first_unchanged(self):
+        win = self.create_window(
+            [
+                {"type": "scatter", "x": [1], "y": [2], "name": "a"},
+                {"type": "scatter", "x": [1], "y": [2], "name": "b"},
+            ]
+        )
+        self.assert_rejected(
+            win, [{"x": [5], "y": [6]}, {"x": [5], "y": None}], append=True
+        )
+
+    def test_bad_stored_second_trace_rejects_the_whole_append(self):
+        first = {"type": "scatter", "x": [1], "y": [2], "marker": {"color": ["blue"]}}
+        point = {"x": [3], "y": [4], "marker": {"color": ["green"]}}
+        for bad in ({"marker": {"color": "red"}}, {"marker": None}, {"y": None}):
+            with self.subTest(bad=bad):
+                win = self.create_window([first, {**first, **bad}])
+                before = self.get_win_data(win)
+                resp = self.update(win, [point, point], append=True)
+                self.assertEqual(resp.code, 400, resp.body)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_typed_arrays_can_replace_axes_but_cannot_be_extended(self):
+        win = self.create_scatter()
+        axes = {
+            "x": {"dtype": "i1", "bdata": "AQI="},
+            "y": {"dtype": "i1", "bdata": "AwQ="},
+        }
+        self.assert_rejected(win, [axes], append=True)
+        resp = self.update(win, [axes], append=False)
+        self.assertEqual(resp.code, 200, resp.body)
+        trace = self.traces(win)[0]
+        self.assertEqual(trace["x"], axes["x"])
+        self.assertEqual(trace["y"], axes["y"])
+        self.assert_rejected(win, [{"x": [5], "y": [6]}], append=True)
+
+    def test_a_3d_trace_needs_z(self):
+        win = self.create_window(
+            [{"type": "scatter3d", "x": [1], "y": [2], "z": [3], "name": "a"}]
+        )
+        self.assert_rejected(win, [{"x": [5], "y": [6]}], append=True)
+
+    def test_a_text_pane_rejects_entries_that_are_not_objects(self):
+        win = self.create_text_window(content="kept")
+        resp = self.update(win, [5])
+        self.assertEqual(resp.code, 400)
+        self.assertEqual(self.get_win_data(win)["content"], "kept")
+
+    def test_a_trace_with_no_points_is_still_skipped(self):
+        win = self.create_scatter()
+        resp = self.update(win, [{"x": [], "y": None}], append=True)
+        self.assertEqual(resp.code, 200, resp.body)
+        self.assertEqual(self.traces(win)[0]["x"], [1, 2])
+
+    def test_a_new_trace_is_still_added_as_it_is(self):
+        win = self.create_scatter(name="t1")
+        resp = self.update(win, [{"type": "scatter", "x": [7], "y": [8]}], name="t2")
+        self.assertEqual(resp.code, 200, resp.body)
+        self.assertEqual(self.traces(win)[1]["x"], [7])
+
+    def test_a_valid_append_still_lands(self):
+        win = self.create_scatter()
+        resp = self.update(
+            win, [{"x": [5], "y": [6], "marker": {"color": ["red"]}}], append=True
+        )
+        self.assertEqual(resp.code, 200, resp.body)
+        self.assertEqual(self.traces(win)[0]["x"], [1, 2, 5])
+
+
 if __name__ == "__main__":
     unittest.main()
