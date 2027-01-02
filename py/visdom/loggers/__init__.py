@@ -6,10 +6,16 @@
 # LICENSE file in the root directory of this source tree.
 
 from visdom.pytorch import VisdomLogger
+from visdom.loggers.keras_weights import plot_keras_weights
 from visdom.loggers.sklearn import VisdomSklearnLogger
 from visdom.loggers.system_monitor import VisdomSystemMonitor
 
-__all__ = ["VisdomLogger", "VisdomSklearnLogger", "VisdomSystemMonitor"]
+__all__ = [
+    "VisdomLogger",
+    "VisdomSklearnLogger",
+    "VisdomSystemMonitor",
+    "plot_keras_weights",
+]
 
 try:
     from visdom.loggers.xgboost import VisdomXGBLogger

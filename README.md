@@ -797,6 +797,23 @@ Keras reports no exception to `on_train_end`, so a tracked run is always recorde
 
 See `example/train_keras_example.py` for a full working example.
 
+**Inspecting layer weight distributions with `plot_keras_weights`** — plots a one-off histogram snapshot of a single weight array from a built Keras model using `viz.histogram()`:
+
+```python
+from visdom.loggers import plot_keras_weights
+
+win = plot_keras_weights(
+    viz,
+    model,
+    layer_name="dense",
+    weight_index=0,
+    env="keras_run",
+    opts={"numbins": 30},
+)
+```
+
+`weight_index` selects an array in `layer.get_weights()` order (default `0`, typically the kernel weights; `1` for biases). Optional `win`, `env`, and `opts` are forwarded to `viz.histogram()`. Calling `layer.get_weights()` copies the layer's weight arrays to host memory; empty arrays, out-of-range indices, non-numeric dtypes, and non-finite values raise clear errors.
+
 ### Optuna
 
 **Requirements:** `pip install visdom optuna`

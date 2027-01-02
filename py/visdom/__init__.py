@@ -6088,6 +6088,13 @@ class Visdom(object):
         finite_range = _finite_range(X)
         if finite_range is not None:
             minx, maxx = finite_range
+            if minx == maxx and (minx - 0.5 == minx or maxx + 0.5 == maxx):
+                half = float(np.spacing(abs(minx))) * max(1, int(opts["numbins"]))
+                lo = minx - half
+                hi = maxx + half
+                finfo = np.finfo(np.float64)
+                minx = lo if np.isfinite(lo) else float(finfo.min)
+                maxx = hi if np.isfinite(hi) else float(finfo.max)
         else:
             minx, maxx = 0.0, 1.0
         bins, edges = np.histogram(X, bins=opts["numbins"], range=(minx, maxx))
