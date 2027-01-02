@@ -166,7 +166,6 @@ const App = () => {
     sendTagsUpdate,
     sendPaneClose,
     sendUndo,
-    sendPaneLayoutUpdate,
     sessionInfo,
     toggleOnlineState,
   } = useContext(ApiContext);
@@ -214,6 +213,7 @@ const App = () => {
   const _envReloadInFlight = useRef(false);
   const tagsSaveVersionRef = useRef({});
   const localStorageTimer = useRef(null);
+  const skipRelayout = useRef(false);
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
   const latestRef = useRef({});
@@ -249,7 +249,19 @@ const App = () => {
   // ---------------- //
 
   // append env to pane id for localStorage key
-  const keyLS = (key) => selection.envIDs[0] + '_' + key;
+  const keyLS = (key, env = selection.envIDs[0]) => env + '_' + key;
+
+  // Remember the last layout the server had for a pane, to notice when it is
+  // changed from another browser. Returns whether it differs from before.
+  const syncedKeyLS = (env, paneID) => 'synced_layout_' + env + '_' + paneID;
+  const markLayoutSynced = (env, paneID, layout) => {
+    const synced = JSON.stringify(
+      layout && [layout.x, layout.y, layout.w, layout.h]
+    );
+    if (localStorage.getItem(syncedKeyLS(env, paneID)) === synced) return false;
+    localStorage.setItem(syncedKeyLS(env, paneID), synced);
+    return true;
+  };
 
   // Ensure the regex filter is valid
   const getValidFilter = (filter) => parseFilterRegex(filter).regex;
@@ -477,14 +489,38 @@ const App = () => {
     }
   };
 
-  const onReloadMessage = (cmd) => {
-    for (var it in cmd.data) {
-      localStorage.setItem(keyLS(it), JSON.stringify(cmd.data[it]));
+  const onReloadMessage = ({ data, eid }) => {
+    const changed = {};
+    for (const paneID in data) {
+      const layoutKey = keyLS(paneID, eid);
+      // Moves and resizes only reach the server on save, so a saved layout that
+      // did not change must not replace the one in this browser.
+      const isNew = markLayoutSynced(eid, paneID, data[paneID]);
+      if (isNew || localStorage.getItem(layoutKey) === null) {
+        localStorage.setItem(layoutKey, JSON.stringify(data[paneID]));
+      }
+      if (isNew && data[paneID]) changed[paneID] = data[paneID];
     }
+
+    const { selection, filterString } = latestRef.current;
+    if (eid !== selection.envIDs[0]) return;
+
+    // After a reconnect the panes are already open and would be stored again
+    // with their old layout.
+    if (Object.keys(changed).length > 0) {
+      setStoreData((prev) => ({
+        ...prev,
+        layout: prev.layout.map((item) => changed[item.i] || item),
+      }));
+    }
+    // repacking would move the panes away from where they were left
+    skipRelayout.current =
+      selection.layoutID === DEFAULT_LAYOUT && !filterString;
   };
 
   const onLayoutMessage = ({ data, update }) => {
     if (update) parseLayoutsFromServer(data);
+    else if (skipRelayout.current) skipRelayout.current = false;
     else relayout();
   };
 
@@ -705,6 +741,9 @@ const App = () => {
       );
       payload[paneID] =
         storedLayout || getLayoutItem(storeData.layout, paneID) || null;
+      if (!sessionInfo.readonly) {
+        markLayoutSynced(env, paneID, payload[paneID]);
+      }
     });
 
     sendEnvSave(env, selection.envIDs[0], payload);
@@ -754,7 +793,6 @@ const App = () => {
     }));
     focusPane(layoutItem.i);
     updateLayout(layout);
-    sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], layoutItem);
   };
 
   const handlePaneDoubleClick = (e, panelayout) => {
@@ -795,7 +833,6 @@ const App = () => {
       }));
       focusPane(panelayout.i);
       updateLayout(updatedLayout);
-      sendPaneLayoutUpdate(latestRef.current.selection.envIDs[0], updatedItem);
     }
   };
 
@@ -1059,7 +1096,7 @@ const App = () => {
   // 2. We have a connection to the server
   useEffect(() => {
     if (windowSize.current.width <= 0 && windowSize.current.cols <= 0) return;
-    if (!sessionInfo.id) return;
+    if (!sessionInfo.id || mounted.current) return;
     mounted.current = true;
     relayout();
   }, [windowSize.current, sessionInfo]);
