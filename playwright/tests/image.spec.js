@@ -687,6 +687,7 @@ test.describe('Image Pane', () => {
     await page
       .context()
       .grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.evaluate(() => navigator.clipboard.writeText(''));
     await comparePane.getByTitle('export latex').click();
     await comparePane.getByRole('button', { name: 'Generic' }).press('Enter');
     await expect
@@ -707,13 +708,23 @@ test.describe('Image Pane', () => {
     request,
   }) => {
     const envs = ['A', 'B'].map((s) => `compare_url_${s}_${Date.now()}`);
-    for (const eid of envs) {
+    const remote = 'https://images.example.test/other.png';
+    const png = await request.get('/static/favicon.png');
+    await page.route(remote, (route) =>
+      route.fulfill({
+        response: png,
+        contentType: 'image/png',
+        headers: { 'Access-Control-Allow-Origin': '*' },
+      })
+    );
+    for (const [index, eid] of envs.entries()) {
+      const src = index === 0 ? '/static/favicon.png' : remote;
       const response = await request.post('/events', {
         data: {
           eid,
           win: 'linked',
-          opts: { title: 'Linked' },
-          data: [{ type: 'image', content: { src: '/static/favicon.png' } }],
+          opts: { title: 'Linked  \n  images' },
+          data: [{ type: 'image', content: { src } }],
         },
       });
       expect(response.ok()).toBeTruthy();
@@ -729,17 +740,21 @@ test.describe('Image Pane', () => {
       .first();
     await expect(comparePane.locator('img.content-image')).toHaveCount(2);
 
-    // Read the attribute itself: the browser may add its own extension.
+    // Check the suggested name before the browser adds an extension. The
+    // download attribute only takes effect for local links and blob URLs.
     await page.evaluate(() => {
       window.__downloadNames = [];
       HTMLAnchorElement.prototype.click = function () {
-        window.__downloadNames.push(this.download);
+        window.__downloadNames.push([this.download, this.protocol]);
       };
     });
     await comparePane.locator("button[title='save']").click();
     await expect
-      .poll(() => page.evaluate(() => window.__downloadNames))
-      .toEqual(['Linked_1', 'Linked_2']);
+      .poll(() => page.evaluate(() => window.__downloadNames.sort()))
+      .toEqual([
+        ['Linked images_1', new URL(page.url()).protocol],
+        ['Linked images_2', 'blob:'],
+      ]);
   });
 
   test('image_compare_basic: captions are visible and do not overlap images', async ({

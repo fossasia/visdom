@@ -51,6 +51,7 @@ var ImageComparePane = function (props) {
   const filenameFor = (img, index) => {
     // Keep the same basename usable in a download and a LaTeX file argument.
     const basename = String(title || '')
+      .replace(/\s+/g, ' ')
       .trim()
       .replace(/[\\/:*?"<>|{}$&#%^~]/g, '-');
     const suffix = content.length > 1 ? `_${index + 1}` : '';
@@ -59,15 +60,40 @@ var ImageComparePane = function (props) {
 
   const handleDownload = () => {
     content.forEach((img, index) => {
-      setTimeout(() => {
-        let link = document.createElement('a');
-
+      setTimeout(async () => {
+        const link = document.createElement('a');
         link.download = filenameFor(img, index);
-
         link.href = img.src;
+
+        // Browsers ignore download names on cross-origin links.
+        let blobUrl;
+        if (
+          /^https?:$/.test(link.protocol) &&
+          link.origin !== window.location.origin
+        ) {
+          try {
+            const response = await fetch(link.href);
+            if (!response.ok) throw new Error(response.statusText);
+            const image = await response.blob();
+            if (!image.type.startsWith('image/'))
+              throw new Error('Expected an image');
+            blobUrl = URL.createObjectURL(image);
+            link.href = blobUrl;
+          } catch {
+            // The host may allow displaying the image but block CORS reads.
+            showToast(
+              `Save the linked image as ${link.download} for LaTeX.`,
+              'info'
+            );
+            link.target = '_blank';
+            link.rel = 'noopener';
+          }
+        }
+
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        if (blobUrl) setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       }, index * 300);
     });
   };
