@@ -759,6 +759,15 @@ model.fit(
 )
 ```
 
+Set `log_epoch_duration=True` to plot elapsed seconds between this callback's
+epoch-begin and epoch-end hooks in an **Epoch duration** window. The timing
+includes validation and callbacks executed between those hooks. It adds one
+synchronous plot request per epoch and does not add experiment metrics.
+
+```python
+logger = VisdomKerasLogger(viz, env="keras_run", log_epoch_duration=True)
+```
+
 A metric named `val_<name>` is plotted as a `val` trace on the same window its train counterpart `<name>` plots as a `train` trace, matching how Keras already splits train/val by key prefix. One instance can be reused across multiple `fit()` calls — a new run's epoch 0 replaces the previous run's curve on the same windows in place, rather than opening a duplicate set of windows.
 
 **Per-batch logging with `log_every`** — use when you also want step-level detail on large datasets. Off by default, since `on_train_batch_end` otherwise fires every batch regardless of whether step-level detail is wanted:
@@ -789,6 +798,7 @@ Keras reports no exception to `on_train_end`, so a tracked run is always recorde
 - `viz`: a connected `visdom.Visdom()` instance
 - `env`: overrides the client environment. If omitted, the logger uses a non-default `viz.env` or generates a name when the client uses `main`.
 - `log_every`: also plot metrics at batch granularity, one send every N batches (default: `None`, disabled)
+- `log_epoch_duration`: plot elapsed seconds per epoch (default: `False`, disabled)
 - `params`: hyper-parameters to record, opting the run into experiment tracking (default: `None`, disabled)
 
 **Note:** each call to `viz.line()` is a synchronous network request made on the training thread. Pick a `log_every` large enough that it doesn't stall training waiting on the server — 50+ is a reasonable default on GPU.
