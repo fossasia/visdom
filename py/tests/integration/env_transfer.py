@@ -305,12 +305,19 @@ class TestEnvPostValidation(VisdomHTTPTestCase):
                 self.assertEqual(resp.code, 400)
                 self.assertIn("must be an object", resp.reason)
 
-    def test_an_eid_that_is_not_a_non_empty_string_is_a_bad_request(self):
-        for eid in [5, None, ["x"], {"a": 1}, True, "", "   "]:
+    def test_blank_eid_registers_main_without_creating_another_env(self):
+        for eid in ("", "   ", "\t"):
+            with self.subTest(eid=eid):
+                resp = self.post_json("/env/", {"eid": eid})
+                self.assertEqual(resp.code, 200)
+                self.assertEqual(sorted(self._app.state), ["main"])
+
+    def test_a_non_string_eid_is_a_bad_request(self):
+        for eid in [5, None, ["x"], {"a": 1}, True]:
             with self.subTest(eid=eid):
                 resp = self.post_json("/env/main", {"eid": eid})
                 self.assertEqual(resp.code, 400)
-                self.assertIn("eid must be a non-empty string", resp.reason)
+                self.assertIn("eid must be a string", resp.reason)
         self.assertEqual(sorted(self._app.state), ["main"])
 
     def test_a_sid_that_is_not_a_string_is_a_bad_request(self):

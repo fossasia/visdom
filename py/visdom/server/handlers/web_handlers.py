@@ -1568,11 +1568,11 @@ class EnvHandler(BaseHandler):
         if "sid" in msg_args and not isinstance(sid, str):
             raise tornado.web.HTTPError(400, reason="sid must be a string")
         if "eid" in msg_args:
-            new_eid = msg_args["eid"]
-            if not isinstance(new_eid, str) or not new_eid.strip():
-                raise tornado.web.HTTPError(
-                    400, reason="eid must be a non-empty string"
-                )
+            # Registration requires an explicit string, even though plot
+            # requests also accept null as the default environment.
+            if msg_args["eid"] is None:
+                raise tornado.web.HTTPError(400, reason="eid must be a string")
+            new_eid = extract_eid(msg_args)
         if "sid" in msg_args:
             # A queue overflow can unregister this viewer while warm_env runs.
             # Keep the original socket, which ignores writes once closed.
@@ -1599,8 +1599,7 @@ class EnvHandler(BaseHandler):
                     )
                     return
         if "eid" in msg_args:
-            eid = escape_eid(new_eid)
-            if eid not in self.state:
+            if new_eid not in self.state:
                 if self.readonly:
                     reject_readonly(self)
                     return
@@ -1609,7 +1608,7 @@ class EnvHandler(BaseHandler):
                     self.set_status(402)
                     self.finish({"error": refusal})
                     return
-                self.state[eid] = {"jsons": {}, "reload": {}}
+                self.state[new_eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
 
 
@@ -1685,14 +1684,7 @@ class CompareHandler(BaseHandler):
 
 
 def _validated_eid(args):
-    """Return the eid a request names, or ``main`` when it names none.
-
-    ``extract_eid`` hands whatever it finds to ``escape_eid``, which is written
-    for strings; an ``eid`` of any other type used to surface as an
-    ``AttributeError`` and a 500 rather than a request the client could read.
-    ``None`` stays the default env: the Python client sends it whenever the
-    caller did not name one.
-    """
+    """Keep the window endpoints' error reason for a non-string eid."""
     eid = args.get("eid")
     if eid is not None and not isinstance(eid, str):
         raise tornado.web.HTTPError(400, reason="invalid required field: eid")

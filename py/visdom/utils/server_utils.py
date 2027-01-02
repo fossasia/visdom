@@ -893,10 +893,13 @@ def escape_eid(eid):
 
 
 def extract_eid(args):
-    """Extract eid from args. If eid does not exist in args,
-    it returns 'main'."""
-    eid = "main" if args.get("eid") is None else args.get("eid")
-    return escape_eid(eid)
+    """Use main for missing, null or blank IDs so plots stay accessible."""
+    eid = args.get("eid")
+    if eid is None:
+        return "main"
+    if not isinstance(eid, str):
+        raise tornado.web.HTTPError(400, reason="eid must be a string")
+    return escape_eid(eid) or "main"
 
 
 def is_legend(value):

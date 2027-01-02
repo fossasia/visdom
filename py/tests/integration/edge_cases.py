@@ -98,6 +98,60 @@ class TestErrorRoutes(VisdomHTTPTestCase):
 
 
 class TestMalformedRequests(VisdomHTTPTestCase):
+    def test_blank_eids_target_windows_in_main(self):
+        for eid in ("", "   ", "\t"):
+            with self.subTest(eid=eid):
+                resp = self.post_json(
+                    "/events",
+                    {"eid": eid, "data": [{"type": "text", "content": "x"}]},
+                )
+                self.assertEqual(resp.code, 200)
+                win = resp.body.decode()
+                self.assertTrue(self.win_exists(win, eid="main"))
+                self.assertTrue(self.win_exists(win, eid=eid))
+                self.assertEqual(
+                    self.update(win, [{"content": "y"}], eid=eid).code, 200
+                )
+                self.assertEqual(self.get_win_data(win, eid=eid)["content"], "x<br>y")
+                self.assertEqual(self.close_window(win, eid=eid).code, 200)
+                self.assertFalse(self.win_exists(win, eid="main"))
+        self.assertNotIn("", self.get_envs())
+
+    NON_STRING_EIDS = (5, 1.5, True, [1], {}, {"a": 1})
+
+    def test_a_non_string_eid_is_a_bad_request(self):
+        """A number, bool, list or object is a 400, not a 500, on every route."""
+        win = self.create_text_window(content="kept")
+        envs_before = self.get_envs()
+        for eid in self.NON_STRING_EIDS:
+            requests = [
+                ("/events", {"eid": eid, "data": [{"type": "text", "content": "x"}]}),
+                ("/update", {"eid": eid, "win": win, "data": [{"content": "y"}]}),
+                ("/win_data", {"eid": eid, "win": None}),
+                ("/win_exists", {"eid": eid, "win": win}),
+                ("/close", {"eid": eid, "win": win}),
+            ]
+            for path, body in requests:
+                with self.subTest(path=path, eid=eid):
+                    resp = self.post_json(path, body)
+                    self.assertEqual(resp.code, 400)
+                    expected = (
+                        "invalid required field: eid"
+                        if path in ("/win_data", "/win_exists", "/close")
+                        else "eid must be a string"
+                    )
+                    self.assertEqual(resp.reason, expected)
+        self.assertEqual(self.get_envs(), envs_before)
+        self.assertEqual(self.get_win_data(win)["content"], "kept")
+
+    def test_a_missing_or_null_eid_still_means_main(self):
+        for body in ({}, {"eid": None}):
+            with self.subTest(body=body):
+                body = dict(body, data=[{"type": "text", "content": "x"}])
+                resp = self.post_json("/events", body)
+                self.assertEqual(resp.code, 200)
+                self.assertTrue(self.win_exists(resp.body.decode(), eid="main"))
+
     def test_reading_an_unknown_window_is_a_bad_request(self):
         resp = self.post_json("/win_data", {"eid": "main", "win": "nonexistent"})
         self.assertEqual(resp.code, 400)

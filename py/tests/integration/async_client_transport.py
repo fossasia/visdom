@@ -89,6 +89,15 @@ class TestAsyncVisdomAgainstServer(AsyncClientTestCase):
         assert client.client._last_post_status == 200
 
     @gen_test
+    async def test_blank_env_registers_and_plots_in_main(self):
+        client = await self.connect(env="")
+        assert client.client._env_registered is True
+        win = await client.text("hello", win="w1")
+        assert win == "w1"
+        assert self.panes("main")[win]["content"] == "hello"
+        assert "" not in self._app.state
+
+    @gen_test
     async def test_text_creates_a_window_on_the_server(self):
         client = await self.connect()
         win = await client.text("hello", win="w1")

@@ -319,7 +319,7 @@ The python visdom client takes a few options:
 - `server`: the hostname of your visdom server (default: `'http://localhost'`)
 - `port`: the port for your visdom server (default: `8097`)
 - `base_url`: the base visdom server url (default: `/`)
-- `env`: Default environment to plot to when no `env` is provided (default: `main`)
+- `env`: Default environment to plot to when no `env` is provided (default: `main`). Empty or whitespace-only environment names select `main`.
 - `raise_exceptions`: Raise exceptions upon failure rather than printing them (default: `True` (soon))
 - `log_to_filename`: If not none, log all plotting and updating events to the given file (append mode) so that they can be replayed later using `replay_log` (default: `None`)
 - `use_incoming_socket`: enable use of the socket for receiving events from the web client, allowing user to register callbacks (default: `True`)
