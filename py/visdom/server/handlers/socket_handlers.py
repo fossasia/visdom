@@ -315,9 +315,16 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
                     if prev_eid != msg["eid"]:
                         source = snapshot_env(source)
                         scalar_history.detach(source["jsons"])
+                    is_new_env = msg["eid"] not in self.state
                     self.state[msg["eid"]] = retarget_experiment(source, msg["eid"])
                 self.state[msg["eid"]]["reload"] = msg["data"]
                 self.eid = msg["eid"]
+                if is_new_env:
+                    # Announced before the write is awaited, in the same loop
+                    # step that added the env: a delete_env that lands during
+                    # the write then broadcasts its shorter list after this one,
+                    # so every browser sees the env listed before it is gone.
+                    broadcast_envs(self)
                 await save_env_off_loop(self, self.eid)
 
         elif cmd == "save_all":
