@@ -11,6 +11,7 @@ import warnings
 from visdom.tracking.core import RunAlreadyFinishedError
 from visdom.tracking.graphs import _send_accepted
 from visdom.utils import rank_utils
+from visdom.utils.shared_utils import get_rand_id
 
 
 class VisdomLogger:
@@ -86,9 +87,15 @@ class VisdomLogger:
                 )
             )
         self._main_override = is_main_process
-        self.env = env or "run_{}".format(
-            datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        )
+        if env:
+            self.env = env
+        else:
+            self.env = "run_{}".format(
+                datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            )
+            if params is not None:
+                # Runs created in the same second must not share an experiment.
+                self.env += f"_{get_rand_id()}"
         self.log_every = int(log_every)
         if self.log_every < 1:
             raise ValueError("log_every must be >= 1, got {}".format(log_every))
