@@ -759,6 +759,22 @@ model.fit(
 )
 ```
 
+To inspect the symbolic structure of a built Keras 3 Functional or Sequential
+model, use the optional model graph helper:
+
+```python
+from visdom.loggers.keras_graph import plot_keras_model
+
+plot_keras_model(viz, model, env="keras_run", win="model_structure")
+```
+
+Each node represents one symbolic operation call, including separate calls
+to shared layers; nested models are shown as single nodes. Subclassed models
+are not supported. This shows the Keras symbolic structure, not TensorFlow's
+low-level execution graph. See
+[`example/keras_model_graph.py`](example/keras_model_graph.py) for a runnable
+example.
+
 A metric named `val_<name>` is plotted as a `val` trace on the same window its train counterpart `<name>` plots as a `train` trace, matching how Keras already splits train/val by key prefix. One instance can be reused across multiple `fit()` calls — a new run's epoch 0 replaces the previous run's curve on the same windows in place, rather than opening a duplicate set of windows.
 
 **Per-batch logging with `log_every`** — use when you also want step-level detail on large datasets. Off by default, since `on_train_batch_end` otherwise fires every batch regardless of whether step-level detail is wanted:
