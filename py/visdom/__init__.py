@@ -6334,6 +6334,9 @@ class Visdom(object):
         assert gridX.shape == X.shape, "X and gridX should have the same size"
         assert gridY.shape == Y.shape, "Y and gridY should have the same size"
 
+        # stacking drops masks, so masked arrows are replaced by NaNs below:
+        masked = np.any([np.ma.getmaskarray(a) for a in (X, Y, gridX, gridY)], axis=0)
+
         # default options:
         opts = {} if opts is None else opts
         opts["mode"] = "lines"
@@ -6349,7 +6352,7 @@ class Visdom(object):
                 and np.isfinite(opts["normalize"])
             ), "opts.normalize should be a finite positive number"
             magnitude = np.hypot(X, Y, dtype=np.result_type(X, Y, np.float64))
-            finite_mask = np.isfinite(magnitude)
+            finite_mask = np.isfinite(magnitude) & ~masked
 
             if not np.any(finite_mask):
                 warnings.warn(
@@ -6394,6 +6397,7 @@ class Visdom(object):
         tipY = _quiver_tips(gridY, Y)
         dX = np.column_stack((gridX.flatten(), tipX.flatten(), nans))
         dY = np.column_stack((gridY.flatten(), tipY.flatten(), nans))
+        dX[masked.flatten()] = dY[masked.flatten()] = np.nan
 
         # convert data to scatter plot format:
         dX = np.resize(dX, (dX.shape[0] * 3, 1))
@@ -6415,6 +6419,7 @@ class Visdom(object):
             # add to data:
             hX = np.column_stack((lX.flatten(), tipX.flatten(), rX.flatten(), nans))
             hY = np.column_stack((lY.flatten(), tipY.flatten(), rY.flatten(), nans))
+            hX[masked.flatten()] = hY[masked.flatten()] = np.nan
             hX = np.resize(hX, (hX.shape[0] * 4, 1))
             hY = np.resize(hY, (hY.shape[0] * 4, 1))
             data = np.concatenate(

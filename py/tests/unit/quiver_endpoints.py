@@ -372,8 +372,8 @@ def test_masked_quiver_payload_matches_native_addition(
     expected = capture_send(draw)["payload"]["data"][0]
     for coordinate in ("x", "y"):
         np.testing.assert_equal(actual[coordinate], expected[coordinate])
-    # The masked shaft must not grow from the grid to the hidden displacement.
-    assert actual[axis][3] == actual[axis][4] == 20
+    # The masked arrow must not be drawn at all.
+    assert np.isnan(actual[axis][3:5]).all()
     assert actual[axis][1] == 11
 
 
@@ -394,7 +394,7 @@ def test_masked_quiver_preserves_visible_mixed_integer_cancellation(
     )
     trace = sent["payload"]["data"][0]
     assert trace[axis][1] == 5.0
-    assert trace[axis][3] == trace[axis][4] == 100
+    assert np.isnan(trace[axis][3:5]).all()
 
 
 @pytest.mark.parametrize("masked_operand", ["grid", "vectors", "both"])
