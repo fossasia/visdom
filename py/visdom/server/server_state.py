@@ -21,6 +21,7 @@ import threading
 import time
 from weakref import WeakValueDictionary
 from collections import Counter
+from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 
 import tornado.ioloop
@@ -145,6 +146,56 @@ class StateAccessorsMixin:
         return self.server_state.mark_dirty(eid)
 
 
+class SubscriberRegistry(MutableMapping):
+    """SID mapping whose mutations also update environment routing."""
+
+    def __init__(self, subscribers):
+        self._items = {}
+        self._by_env = {}
+        self._envs_by_sid = {}
+        self.update(subscribers)
+
+    def __getitem__(self, sid):
+        return self._items[sid]
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __setitem__(self, sid, subscriber):
+        if sid in self._items:
+            del self[sid]
+        self._items[sid] = subscriber
+        self.select(sid, getattr(subscriber, "eid", None))
+
+    def __delitem__(self, sid):
+        self.select(sid, None)
+        del self._items[sid]
+        self._envs_by_sid.pop(sid, None)
+
+    def select(self, sid, selection):
+        if isinstance(selection, (list, dict, set)):
+            current = set(selection)
+        else:
+            current = set() if selection is None else {selection}
+        previous = self._envs_by_sid.get(sid, set())
+        for eid in previous - current:
+            bucket = self._by_env[eid]
+            del bucket[sid]
+            if not bucket:
+                del self._by_env[eid]
+        for eid in current - previous:
+            self._by_env.setdefault(eid, {})[sid] = self._items[sid]
+        self._envs_by_sid[sid] = current
+
+    def recipients(self, eid):
+        # A polling socket can unregister itself during delivery.
+        bucket = self._by_env.get(eid)
+        return tuple(bucket.values()) if bucket else ()
+
+
 class ServerState:
     """Single shared facade over the server's data containers, configuration,
     and runtime state. Handlers depend on this rather than on ``Application``.
@@ -177,7 +228,7 @@ class ServerState:
     ):
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
-        self.subs = subs
+        self.subs = SubscriberRegistry(subs)
         self.sources = sources
         self.storage = storage
 
@@ -593,6 +644,22 @@ class ServerState:
             self._storage_shut_down = True
             self.dirty_envs.clear()
             self.saving_envs.clear()
+
+    def register_subscriber(self, subscriber):
+        self.subs[subscriber.sid] = subscriber
+
+    def update_subscriber_selection(self, subscriber, selection):
+        sid = getattr(subscriber, "sid", None)
+        if sid is not None and self.subs.get(sid) is subscriber:
+            self.subs.select(sid, selection)
+
+    def unregister_subscriber(self, subscriber):
+        sid = getattr(subscriber, "sid", None)
+        if sid is not None and self.subs.get(sid) is subscriber:
+            del self.subs[sid]
+
+    def subscribers_for_env(self, eid):
+        return self.subs.recipients(eid)
 
     # ----- polling socket monitor ----- #
 

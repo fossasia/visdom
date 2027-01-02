@@ -636,10 +636,10 @@ class LivePaneWriter:
     """
 
     def __init__(self, server_state):
-        self._server_state = server_state
+        self.server_state = server_state
 
     def __getattr__(self, name):
-        return getattr(self._server_state, name)
+        return getattr(self.server_state, name)
 
     def write(self, chunk):
         """A background operation has no client waiting for a response."""
