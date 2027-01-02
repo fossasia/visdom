@@ -34,7 +34,6 @@ import math
 import re
 import base64
 import binascii
-import datetime
 import numpy as np  # type: ignore
 from PIL import Image  # type: ignore
 import base64 as b64  # type: ignore
@@ -1623,6 +1622,37 @@ def _label_list(labels):
     ``ravel()`` leaves an ``np.matrix`` two-dimensional.
     """
     return [_json_legend_label(label) for label in labels.flat]
+
+
+def _tick_opts(opts):
+    """Return ``opts`` with ndarray tick values and labels converted to lists.
+
+    ``xtickvals``, ``ytickvals``, ``ztickvals``, ``xticklabels``,
+    ``yticklabels`` and ``zticklabels`` are sent to the server as they are and
+    copied into the layout by ``_axisformat``/``_axisformat3d``. An ndarray
+    there is not JSON serializable, so each one is flattened to a list by
+    ``_label_list``, which makes every element JSON-safe through
+    ``_json_legend_label``: dates and times become ISO 8601 strings and masked
+    entries become ``None``. A ``datetime64`` NaT also becomes ``None``, so
+    Plotly leaves that tick out; the raw element is checked rather than its
+    text, so a real ``"NaT"`` string label is kept. Values that are not
+    ndarrays are left alone.
+
+    Returns ``{}`` for ``None``, ``opts`` itself when nothing was converted
+    and a copy otherwise; the caller's dict is never changed.
+    """
+    if opts is None:
+        return {}
+    converted = {}
+    for key in (axis + kind for axis in "xyz" for kind in ("tickvals", "ticklabels")):
+        values = opts.get(key)
+        if not isndarray(values):
+            continue
+        converted[key] = [
+            None if isinstance(raw, np.datetime64) and np.isnat(raw) else label
+            for raw, label in zip(values.flat, _label_list(values))
+        ]
+    return dict(opts, **converted) if converted else opts
 
 
 def _json_legend_label(label):
@@ -4582,6 +4612,7 @@ class Visdom(object):
         that layout object. Upgrade the Python client and server together to obtain
         this behavior; older peers may retain the previous layout resets.
         """
+        opts = _tick_opts(opts)
         opts = {key: value for key, value in opts.items() if value is not None}
         layout = _opts2layout(opts, partial=True)
         # The window may be 3D, where the axes live under ``scene``. Only the
@@ -4896,6 +4927,7 @@ class Visdom(object):
         is3d = X.shape[1] == 3
 
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         explicit_opts = [
             opt
             for opt in ("mode", "markersize")
@@ -5297,6 +5329,7 @@ class Visdom(object):
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5393,6 +5426,7 @@ class Visdom(object):
         - `opts.layoutopts` : additional backend layout options (`dict`)
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5530,6 +5564,7 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        opts = _tick_opts(opts)
 
         prob_true, prob_pred, counts, ece = _compute_calibration_curve(
             y_true=y_true,
@@ -5631,7 +5666,7 @@ class Visdom(object):
         assert X.ndim == 2, "data should be two-dimensional"
         # Copied so a filled-in default cannot reach a later append that reuses
         # the caller's dict, where it would pass for a colormap they chose.
-        opts = dict(_list_name_opts(opts))
+        opts = dict(_tick_opts(_list_name_opts(opts)))
         if not is_appending:
             # An append leaves the colormap out unless it was asked for: the
             # server ignores a missing one, so the plot keeps its own.
@@ -5732,6 +5767,7 @@ class Visdom(object):
         (redraw the whole matrix in `win`) or `'remove'` (delete `win`).
         """
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -5925,7 +5961,7 @@ class Visdom(object):
         - `opts.stacked` : stack multiple columns in `X`
             - `opts.legend`  : `list` containing legend labels
         """
-        opts = _list_name_opts(_column_legend_opts(opts))
+        opts = _tick_opts(_list_name_opts(_column_legend_opts(opts)))
         legend = opts.get("legend")
         rownames = opts.get("rownames")
         if Y is not None:
@@ -6100,6 +6136,7 @@ class Visdom(object):
             X, Y = X[valid], Y[valid]
 
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         opts["colormap"] = opts.get("colormap", "Viridis")
         _title2str(opts)
         _assert_opts(opts)
@@ -6160,6 +6197,7 @@ class Visdom(object):
             X = X[:, None]
 
         opts = _column_legend_opts(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -6225,6 +6263,7 @@ class Visdom(object):
             raise AssertionError("X must not be empty")
 
         opts = {} if opts is None else opts.copy()
+        opts = _tick_opts(opts)
         explicit_bounds = opts.get("xmin") is not None or opts.get("xmax") is not None
         if stype == "surface" or explicit_bounds:
             # Only visible finite numbers set missing limits; X may have none.
@@ -6552,6 +6591,7 @@ class Visdom(object):
                                     children (`string`; default = `'remainder'`)
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
         _assert_sunburst_opts(opts)
@@ -6676,6 +6716,7 @@ class Visdom(object):
             raise AssertionError("X must contain finite values")
 
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -6732,6 +6773,7 @@ class Visdom(object):
         - `opts.aspectratio`: `{'x', 'y', 'z'}` scale dict for `'manual'` mode
         """
         opts = {} if opts is None else opts
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -6828,6 +6870,7 @@ class Visdom(object):
           `layoutopts = {'plotly': {'font': {'size': 10}}}`.
         """
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
         # opts are sent along with the plot, so they have to be JSON serializable too.
@@ -6978,6 +7021,7 @@ class Visdom(object):
         opts = {} if opts is None else dict(opts)
         _title2str(opts)
         _assert_opts(opts)
+        opts = _tick_opts(opts)
         if opts.get("xtype") is not None:
             xtype = opts.get("xtype")
             assert isstr(xtype), "xtype should be a string"
@@ -7310,6 +7354,7 @@ class Visdom(object):
         - `opts.title`:            plot title
         """
         opts = {} if opts is None else dict(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 
@@ -7514,6 +7559,7 @@ class Visdom(object):
             X = X[:, None]
 
         opts = _column_legend_opts(opts)
+        opts = _tick_opts(opts)
         _title2str(opts)
         _assert_opts(opts)
 

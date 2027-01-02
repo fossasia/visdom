@@ -29,6 +29,8 @@ Several of these functions are unusual enough to trip up a reader:
 import base64
 import binascii
 import builtins
+import datetime
+import json
 import sys
 import tracemalloc
 import types
@@ -53,9 +55,11 @@ from visdom import (
     _normalize_title_strings,
     _opts2layout,
     _scrub_dict,
+    _tick_opts,
     _title2str,
     _to_numpy,
 )
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -1421,3 +1425,291 @@ def test_finite_range_allocates_nothing_without_an_infinity(spelling):
 def test_finite_range_falls_back_to_the_mask_for_an_infinity():
     """The slow path is the only way to get the finite extremes past an inf."""
     assert _finite_range(np.array([-np.inf, 1.0, 4.0, np.inf])) == (1.0, 4.0)
+
+
+# ------------------------------------------------- ndarray tick options ----
+#
+# ``xtickvals``/``xticklabels`` and their y/z twins are sent to the server
+# inside ``opts`` and copied into the layout, so an ndarray there used to make
+# ``json.dumps`` raise "Object of type ndarray is not JSON serializable".
+
+TICK_KEYS = [axis + kind for axis in "xyz" for kind in ("tickvals", "ticklabels")]
+
+
+def test_tick_opts_turns_each_tick_array_into_a_list():
+    out = _tick_opts({key: np.array([1, 2]) for key in TICK_KEYS})
+    for key in TICK_KEYS:
+        assert type(out[key]) is list and out[key] == [1, 2]
+
+
+def test_tick_opts_flattens_a_2d_array():
+    out = _tick_opts({"xtickvals": np.array([[1, 2], [3, 4]])})
+    assert out["xtickvals"] == [1, 2, 3, 4]
+
+
+def test_tick_opts_makes_numpy_scalar_elements_plain_python_values():
+    """``tolist()`` keeps NumPy scalars inside an object array, and bytes
+    labels stay bytes; neither is JSON serializable."""
+    out = _tick_opts(
+        {
+            "xtickvals": np.array([np.float32(0.5), np.int64(3)], dtype=object),
+            "xticklabels": np.array([b"a", b"b"]),
+        }
+    )
+    assert out["xtickvals"] == [0.5, 3]
+    assert [type(v) for v in out["xtickvals"]] == [float, int]
+    assert out["xticklabels"] == ["a", "b"]
+
+
+def test_tick_opts_leaves_the_callers_dict_alone():
+    ticks = np.array([1, 2])
+    opts = {"xtickvals": ticks, "title": "t"}
+    out = _tick_opts(opts)
+    assert out is not opts
+    assert opts == {"xtickvals": ticks, "title": "t"}
+    assert opts["xtickvals"] is ticks
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [{}, {"title": "t"}, {"xtickvals": [1, 2], "yticklabels": ["a", "b"]}],
+    ids=["empty", "no-tick-keys", "lists"],
+)
+def test_tick_opts_passes_lists_and_missing_keys_through(opts):
+    assert _tick_opts(opts) is opts
+
+
+def test_tick_opts_turns_none_into_an_empty_dict():
+    assert _tick_opts(None) == {}
+
+
+def test_tick_opts_flattens_a_matrix():
+    """``np.matrix.ravel()`` stays 2D, which would send a nested list."""
+    assert _tick_opts({"xtickvals": np.matrix([[1, 2]])})["xtickvals"] == [1, 2]
+
+
+def test_tick_opts_decodes_bytes_in_a_matrix():
+    out = _tick_opts({"xticklabels": np.matrix([[b"a", b"b"]])})
+    assert out["xticklabels"] == ["a", "b"]
+
+
+def test_tick_opts_turns_masked_entries_into_none():
+    ticks = np.ma.masked_array([1, 2, 3], mask=[False, True, False])
+    assert _tick_opts({"xtickvals": ticks})["xtickvals"] == [1, None, 3]
+
+
+@pytest.mark.parametrize(
+    "unit, expected",
+    [
+        ("ns", "2024-01-02T03:04:05.000000000"),
+        ("s", "2024-01-02T03:04:05"),
+        ("D", "2024-01-02"),
+    ],
+)
+def test_tick_opts_turns_datetime64_into_iso_strings(unit, expected):
+    """``tolist()`` gives ints for ns and datetime/date objects otherwise."""
+    ticks = np.array(["2024-01-02T03:04:05"], dtype="datetime64[%s]" % unit)
+    out = _tick_opts({"xtickvals": ticks})
+    assert out["xtickvals"] == [expected]
+    json.dumps(out, cls=NanSafeEncoder)
+
+
+def test_tick_opts_turns_date_objects_into_iso_strings():
+    """An object array of ``date``/``datetime`` objects is not JSON serializable."""
+    ticks = np.array(
+        [datetime.date(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5)],
+        dtype=object,
+    )
+    out = _tick_opts({"xtickvals": ticks})
+    assert out["xtickvals"] == ["2024-01-02", "2024-01-02T03:04:05"]
+    json.dumps(out, cls=NanSafeEncoder)
+
+
+def test_tick_opts_turns_datetime64_objects_into_iso_strings():
+    """``np.datetime64`` scalars in an object array, NaT included."""
+    ticks = np.array([np.datetime64("2024-01-02"), np.datetime64("NaT")], dtype=object)
+    out = _tick_opts({"xtickvals": ticks})
+    assert out["xtickvals"] == ["2024-01-02", None]
+    json.dumps(out, cls=NanSafeEncoder)
+
+
+def test_tick_opts_turns_masked_datetime64_into_none():
+    ticks = np.ma.masked_array(
+        np.array(["2024-01-02", "2024-01-03"], dtype="datetime64[D]"),
+        mask=[False, True],
+    )
+    assert _tick_opts({"xtickvals": ticks})["xtickvals"] == ["2024-01-02", None]
+
+
+def test_tick_opts_turns_nat_into_none():
+    ticks = np.array(["2024-01-02", "NaT"], dtype="datetime64[D]")
+    assert _tick_opts({"xtickvals": ticks})["xtickvals"] == ["2024-01-02", None]
+
+
+def test_line_sends_datetime64_ticks_as_strings(capture_send):
+    ticks = np.array(["2024-01-01", "2024-01-02"], dtype="datetime64[D]")
+    sent = capture_send(
+        lambda v: v.line(Y=np.array([1.0, 2.0]), opts={"xtickvals": ticks})
+    )
+    payload = sent["payload"]
+    json.dumps(payload, cls=NanSafeEncoder)  # what _send does
+    assert payload["layout"]["xaxis"]["tickvals"] == ["2024-01-01", "2024-01-02"]
+    assert payload["opts"]["xtickvals"] == ["2024-01-01", "2024-01-02"]
+
+
+TICKS_2D = {
+    "xtickvals": np.array([0, 1, 2]),
+    "xticklabels": np.array(["a", "b", "c"]),
+    "ytickvals": np.array([0.0, 0.5]),
+    "yticklabels": np.array(["lo", "hi"]),
+}
+TICKS_3D = dict(
+    TICKS_2D, ztickvals=np.array([0.0, 1.0]), zticklabels=np.array(["z0", "z1"])
+)
+
+
+@pytest.mark.parametrize(
+    "call, axes",
+    [
+        (lambda v: v.line(Y=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), "2d"),
+        (
+            lambda v: v.scatter(X=np.array([[0.0, 1.0], [1.0, 2.0]]), opts=TICKS_2D),
+            "2d",
+        ),
+        (lambda v: v.bar(X=np.array([1.0, 2.0, 3.0]), opts=TICKS_2D), "2d"),
+        (lambda v: v.histogram(X=np.array([1.0, 2.0, 2.0]), opts=TICKS_2D), "2d"),
+        (lambda v: v.heatmap(X=np.eye(3), opts=dict(TICKS_2D)), "2d"),
+        (lambda v: v.contour(X=np.eye(3), opts=TICKS_2D), "2d"),
+        (lambda v: v.surf(X=np.eye(3), opts=TICKS_3D), "3d"),
+        (lambda v: v.update_window_opts(win="w", opts=TICKS_2D), "2d"),
+        # Builds its own layout without tick options, but still sends opts.
+        (
+            lambda v: v.dual_axis_lines(
+                X=np.array([0.0, 1.0]),
+                Y1=np.array([1.0, 2.0]),
+                Y2=np.array([3.0, 4.0]),
+                opts=dict(TICKS_2D),
+            ),
+            None,
+        ),
+    ],
+    ids=[
+        "line",
+        "scatter",
+        "bar",
+        "histogram",
+        "heatmap",
+        "contour",
+        "surf",
+        "update_window_opts",
+        "dual_axis_lines",
+    ],
+)
+def test_plot_methods_send_array_ticks_as_lists(capture_send, call, axes):
+    payload = capture_send(call)["payload"]
+    json.dumps(payload, cls=NanSafeEncoder)  # what _send does; raised before the fix
+
+    assert payload["opts"]["xtickvals"] == [0, 1, 2]
+    assert type(payload["opts"]["xtickvals"]) is list
+    if axes is None:
+        return
+    layout = payload["layout"]
+    scene = layout["scene"] if axes == "3d" else layout
+    assert scene["xaxis"]["tickvals"] == [0, 1, 2]
+    assert scene["xaxis"]["ticktext"] == ["a", "b", "c"]
+    assert scene["yaxis"]["tickvals"] == [0.0, 0.5]
+    assert scene["yaxis"]["ticktext"] == ["lo", "hi"]
+    if axes == "3d":
+        assert scene["zaxis"]["tickvals"] == [0.0, 1.0]
+        assert scene["zaxis"]["ticktext"] == ["z0", "z1"]
+
+
+def test_heatmap_sends_array_names_and_ticks_as_lists(capture_send):
+    """Names and ticks go through separate helpers; both must reach JSON."""
+    rownames = np.array(["r0", "r1"])
+    columnnames = np.array(["c0", "c1", "c2"])
+    xtickvals = np.array([0, 1, 2])
+    xticklabels = np.array(["a", "b", "c"])
+    ytickvals = np.array([0, 1])
+    yticklabels = np.array(["lo", "hi"])
+    opts = {
+        "rownames": rownames,
+        "columnnames": columnnames,
+        "xtickvals": xtickvals,
+        "xticklabels": xticklabels,
+        "ytickvals": ytickvals,
+        "yticklabels": yticklabels,
+    }
+    before = dict(opts)
+    arrays = {key: value.copy() for key, value in opts.items()}
+
+    payload = capture_send(lambda v: v.heatmap(X=np.eye(2, 3), opts=opts))["payload"]
+    json.dumps(payload, cls=NanSafeEncoder)  # what _send does
+
+    sent = payload["opts"]
+    expected = {
+        "rownames": ["r0", "r1"],
+        "columnnames": ["c0", "c1", "c2"],
+        "xtickvals": [0, 1, 2],
+        "xticklabels": ["a", "b", "c"],
+        "ytickvals": [0, 1],
+        "yticklabels": ["lo", "hi"],
+    }
+    for key, value in expected.items():
+        assert type(sent[key]) is list and sent[key] == value
+    assert payload["data"][0]["x"] == ["c0", "c1", "c2"]
+    assert payload["data"][0]["y"] == ["r0", "r1"]
+    layout = payload["layout"]
+    assert layout["xaxis"]["tickvals"] == [0, 1, 2]
+    assert layout["xaxis"]["ticktext"] == ["a", "b", "c"]
+    assert layout["yaxis"]["tickvals"] == [0, 1]
+    assert layout["yaxis"]["ticktext"] == ["lo", "hi"]
+
+    # The caller's dict keeps its keys and the very same, unchanged arrays.
+    assert opts.keys() == before.keys()
+    for key, value in before.items():
+        assert opts[key] is value
+        np.testing.assert_array_equal(opts[key], arrays[key])
+        assert opts[key].dtype == arrays[key].dtype
+
+
+def test_update_window_opts_sends_array_ticks_to_the_3d_scene(capture_send):
+    """A 3D window reads its axes from ``scene``, so all three need lists."""
+    opts = {
+        "xtickvals": np.array([0, 1]),
+        "xticklabels": np.array(["x0", "x1"]),
+        "ytickvals": np.array([0.0, 0.5]),
+        "yticklabels": np.array(["y0", "y1"]),
+        "ztickvals": np.array([1, 2, 3]),
+        "zticklabels": np.array(["z0", "z1", "z2"]),
+    }
+    payload = capture_send(lambda v: v.update_window_opts(win="w", opts=opts))[
+        "payload"
+    ]
+    json.dumps(payload, cls=NanSafeEncoder)
+
+    scene = payload["layout"]["scene"]
+    expected = {
+        "xaxis": ([0, 1], ["x0", "x1"]),
+        "yaxis": ([0.0, 0.5], ["y0", "y1"]),
+        "zaxis": ([1, 2, 3], ["z0", "z1", "z2"]),
+    }
+    for axis, (vals, text) in expected.items():
+        assert type(scene[axis]["tickvals"]) is list
+        assert scene[axis]["tickvals"] == vals
+        assert type(scene[axis]["ticktext"]) is list
+        assert scene[axis]["ticktext"] == text
+
+
+def test_tick_opts_keeps_a_nat_string_label_but_drops_a_nat_datetime():
+    """NaT is checked on the raw element, not on the text it turns into."""
+    out = _tick_opts(
+        {
+            "xticklabels": np.array(["NaT", "ok"]),
+            "xtickvals": np.array(["NaT", "2024-01-02"], dtype="datetime64[D]"),
+            "yticklabels": np.array(["NaT", np.datetime64("NaT", "D")], dtype=object),
+        }
+    )
+    assert out["xticklabels"] == ["NaT", "ok"]
+    assert out["xtickvals"] == [None, "2024-01-02"]
+    assert out["yticklabels"] == ["NaT", None]
