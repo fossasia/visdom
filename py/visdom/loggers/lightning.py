@@ -111,6 +111,13 @@ class VisdomLightningLogger(Logger):
         """Coerce a logged value to a plottable float, or None if it is
         not numeric (a string, None, a multi-element array, ...)."""
         if not isinstance(value, type):
+            is_complex = getattr(value, "is_complex", None)
+            if callable(is_complex):
+                try:
+                    if is_complex() is True:
+                        return None
+                except TypeError:
+                    pass
             numel = getattr(value, "numel", None)
             if callable(numel):
                 try:
