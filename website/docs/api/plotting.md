@@ -16,7 +16,7 @@ The exact inputs into the plotting functions vary, although most of them take as
 vis.scatter(X, Y=None, win=None, env=None, opts=None, update=None, name=None)
 ```
 
-This function draws a 2D or 3D scatter plot. It takes as input an `Nx2` or `Nx3` tensor `X` that specifies the locations of the `N` points in the scatter plot. An optional `N` tensor `Y` containing discrete labels that range between `1` and `K` can be specified as well — the labels will be reflected in the colors of the markers.
+This function draws a 2D or 3D scatter plot. It takes as input an `Nx2` or `Nx3` tensor `X` that specifies the locations of the `N` points in the scatter plot. An optional `N` tensor `Y` containing discrete labels that range between `1` and `K` can be specified as well — the labels will be reflected in the colors of the markers. Dates in `X` are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use `'append'` to append data, `'replace'` to use new data, or `'remove'` to remove the trace specified by `name`. Using `update='append'` will create a plot if it doesn't exist and append to the existing plot otherwise. If updating a single trace, use `name` to specify the name of the trace to be updated. Update data that is all NaN is ignored (can be used for masking update).
 
@@ -94,7 +94,7 @@ vis.sunburst(
 vis.line(Y, X=None, win=None, env=None, opts=None, update=None, name=None)
 ```
 
-This function draws a line plot. It takes as input an `N` or `NxM` tensor `Y` that specifies the values of the `M` lines (that connect `N` points) to plot. It also takes an optional `X` tensor that specifies the corresponding x-axis values; `X` can be an `N` tensor (in which case all lines will share the same x-axis values) or have the same size as `Y`.
+This function draws a line plot. It takes as input an `N` or `NxM` tensor `Y` that specifies the values of the `M` lines (that connect `N` points) to plot. It also takes an optional `X` tensor that specifies the corresponding x-axis values; `X` can be an `N` tensor (in which case all lines will share the same x-axis values) or have the same size as `Y`. Dates (`datetime64`, `datetime` or `date` values) are drawn on a date axis, and times with a time zone are shown in UTC.
 
 `update` can be used to efficiently update the data of an existing plot. Use `'append'` to append data, `'replace'` to use new data, or `'remove'` to remove the trace specified by `name`.
 
@@ -144,7 +144,7 @@ for epoch in range(2, 100):
 vis.stem(X, Y=None, win=None, env=None, opts=None)
 ```
 
-This function draws a stem plot. It takes as input an `N` or `NxM` tensor `X` that specifies the values of the `N` points in the `M` time series. An optional `N` or `NxM` tensor `Y` containing timestamps can be specified as well.
+This function draws a stem plot. It takes as input an `N` or `NxM` tensor `X` that specifies the values of the `N` points in the `M` time series. An optional `N` or `NxM` tensor `Y` containing timestamps can be specified as well. Timestamps can be numbers or dates, and times with a time zone are shown in UTC.
 
 ```python
 import numpy as np
@@ -206,6 +206,14 @@ vis.bar(X, Y=None, win=None, env=None, opts=None)
 ```
 
 This function draws a regular, stacked, or grouped bar plot. It takes as input an `N` or `NxM` tensor `X` that specifies the height of each bar.
+
+Datetime positions are serialized as ISO strings and bytes positions as decoded
+text. Fixed-length NumPy and Python durations are normalized to floating-point
+seconds, including fractional and negative values, with normal float precision.
+Generic unitless NumPy durations retain native integer counts; no seconds unit is
+assumed. Calendar-dependent month/year durations require explicit conversion to
+fixed-length units (or `opts.rownames`). Temporal NaT values and masked entries
+become JSON null. Explicit `opts.rownames` take precedence over `Y` positions.
 
 ```python
 import numpy as np

@@ -38,6 +38,7 @@ from visdom.utils.shared_utils import (
     NanSafeEncoder,
 )
 from visdom.utils.server_utils import (
+    CONTENT_PANE_TYPES,
     check_auth,
     check_readonly,
     create_args_for_append,
@@ -78,7 +79,10 @@ from visdom.utils.server_utils import (
     trim_plot_points,
     with_default_colorscale,
 )
-from visdom.server import internal, metrics
+from visdom.server import internal, metrics, scalar_history
+from visdom.experiments.read_views import VERSION_HEADER, VERSION
+from visdom.server.handlers import compact_reads
+from visdom.server.handlers.compact_reads import CompactReadHandler
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -98,13 +102,25 @@ logger = logging.getLogger(__name__)
 
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
+def _validated_create_traces(args):
+    data = args.get("data")
+    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
+        raise tornado.web.HTTPError(
+            400, reason="'data' must be a non-empty list of traces"
+        )
+    if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
+        raise tornado.web.HTTPError(
+            400,
+            reason="the first entry of 'data' must be an object with a string 'type'",
+        )
+    return data
+
+
 class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        req = _decode_json_body(self.request.body)
 
         if req.get("func") is not None:
             raise Exception(
@@ -114,11 +130,37 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
-        eid = extract_eid(req)
+        data = _validated_create_traces(req)
+        if "opts" in req and not isinstance(req["opts"], Mapping):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
+
+        is_visdom_content_pane = (
+            data[0]["type"] in CONTENT_PANE_TYPES and "content" in data[0]
+        )
+        if (
+            data[0]["type"] == "embeddings"
+            and "content" in data[0]
+            and not isinstance(data[0]["content"], Mapping)
+        ):
+            raise tornado.web.HTTPError(
+                400, reason="'content' must be an object for embeddings requests"
+            )
+        if not is_visdom_content_pane:
+            layout = req.get("layout")
+            if layout is not None and not isinstance(layout, Mapping):
+                raise tornado.web.HTTPError(
+                    400, reason="'layout' must be an object for plot requests"
+                )
+
+        eid = _validated_eid(req)
         await ensure_env_loaded(self, eid)
 
-        p = window(req)
-        register_window(self, p, eid)
+        await self.dispatch(self, req, eid)
+
+    @staticmethod
+    async def dispatch(handler, args, eid):
+        if not await scalar_history.write_if_archived(handler, args, eid):
+            register_window(handler, window(args), eid)
 
 
 class ExistsHandler(BaseHandler):
@@ -155,13 +197,27 @@ class UpdateHandler(BaseHandler):
     #: axis labels rather than extending a series.
     APPENDABLE_TRACE_TYPES = frozenset(("scatter", "scatter3d", "scattergl", "custom"))
 
-    #: Marker properties ``update`` appends to, rather than replaces. Shared
-    #: with ``appendable`` so the question it asks about them cannot drift from
-    #: what the append actually does.
-    APPENDABLE_MARKER_PROPS = ("color",)
+    #: Plotly.js's default layout.colorway, also used when no template supplies it.
+    PLOTLY_COLORWAY = (
+        "#1f77b4",
+        "#ff7f0e",
+        "#2ca02c",
+        "#d62728",
+        "#9467bd",
+        "#8c564b",
+        "#e377c2",
+        "#7f7f7f",
+        "#bcbd22",
+        "#17becf",
+    )
 
-    #: Per-point properties as (parent key, property, value Plotly defaults to).
-    POINT_PROPS = ((None, "text", ""), ("marker", "size", 6))
+    #: Per-point properties as (parent key, property, fill for a missing value).
+    #: The color fill is resolved separately for each trace.
+    POINT_PROPS = (
+        (None, "text", ""),
+        ("marker", "size", 6),
+        ("marker", "color", None),
+    )
 
     #: Line properties an update can restyle. The client leaves them out unless
     #: the caller chose them, so a missing one never resets an existing trace.
@@ -172,6 +228,46 @@ class UpdateHandler(BaseHandler):
         """Read a per-point property, or None when the trace does not have it."""
         owner = trace if parent is None else trace.get(parent)
         return owner.get(prop) if isinstance(owner, dict) else None
+
+    @staticmethod
+    def trace_color_defaults(traces, layout):
+        """Find each trace's palette color and default styles from its template."""
+        layout = layout if isinstance(layout, dict) else {}
+        template = layout.get("template")
+        template = template if isinstance(template, dict) else {}
+        template_layout = template.get("layout")
+        template_traces = template.get("data")
+        template_traces = template_traces if isinstance(template_traces, dict) else {}
+        template_colorway = (
+            template_layout.get("colorway")
+            if isinstance(template_layout, dict)
+            else None
+        )
+        palette = UpdateHandler.PLOTLY_COLORWAY
+        for colors in (layout.get("colorway"), template_colorway):
+            if (
+                isinstance(colors, list)
+                and colors
+                and all(isinstance(color, str) and color for color in colors)
+            ):
+                palette = colors
+                break
+
+        palette_index = 0
+        type_counts = {}
+        for trace in traces:
+            trace_type = trace.get("type", "scatter")
+            templates = template_traces.get(trace_type)
+            style = {}
+            if isinstance(templates, list) and templates:
+                type_index = type_counts.get(trace_type, 0)
+                style = templates[type_index % len(templates)]
+                style = style if isinstance(style, dict) else {}
+                type_counts[trace_type] = type_index + 1
+            yield palette[palette_index % len(palette)], style
+            # An explicitly hidden trace does not consume a Plotly palette slot.
+            if trace.get("visible") is not False:
+                palette_index += 1
 
     @staticmethod
     def point_count(trace):
@@ -226,12 +322,17 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def point_props_are_appendable(target, new_trace, args):
-        """Whether the labels and sizes are lists already in step, or not lists."""
+        """Whether per-point arrays can grow without changing earlier entries."""
         mode = UpdateHandler.updated_mode(target, new_trace, args)
         if mode != target.get("mode"):
             return False
         plotted = UpdateHandler.point_count(target)
         resized = UpdateHandler.is_explicit(args, "markersize")
+        marker = new_trace.get("marker") or {}
+        if not isinstance(marker, dict):
+            return False
+        if "color" in marker and not isinstance(marker["color"], list):
+            return False
         for parent, prop, _ in UpdateHandler.POINT_PROPS:
             current = UpdateHandler.point_prop(target, parent, prop)
             new = UpdateHandler.point_prop(new_trace, parent, prop)
@@ -255,8 +356,8 @@ class UpdateHandler(BaseHandler):
         )
 
     @staticmethod
-    def update_point_props(trace, idx, new_trace, args, record_ops=None):
-        """Carry labels and sizes over, called before the coordinates change."""
+    def update_point_props(trace, idx, new_trace, args, color_defaults, record_ops):
+        """Align per-point properties before the coordinates change."""
         append = args.get("append")
         mode = UpdateHandler.updated_mode(trace, new_trace, args)
         if mode != trace.get("mode"):
@@ -264,16 +365,63 @@ class UpdateHandler(BaseHandler):
         resized = UpdateHandler.is_explicit(args, "markersize")
         plotted = UpdateHandler.point_count(trace)
         added = UpdateHandler.point_count(new_trace)
+        marker = new_trace.get("marker") or {}
+        if append and "color" in marker and marker["color"] is None:
+            raise tornado.web.HTTPError(400, reason="Cannot append a null marker color")
         for parent, prop, default in UpdateHandler.POINT_PROPS:
+            if prop == "color" and not append:
+                # A replacement may explicitly clear the color with null.
+                if "color" in marker:
+                    if not isinstance(trace.get("marker"), dict):
+                        trace["marker"] = {}
+                    trace["marker"]["color"] = marker["color"]
+                continue
             new = UpdateHandler.point_prop(new_trace, parent, prop)
             current = UpdateHandler.point_prop(trace, parent, prop)
-            chosen = prop == "size" and resized and new is not None
+            chosen = new is not None and (
+                prop == "color" or (prop == "size" and resized)
+            )
             if not isinstance(new, list) and not isinstance(current, list):
                 if not chosen or new == current:
                     continue
-            owner = trace if parent is None else trace.setdefault(parent, {})
+            owner = trace if parent is None else trace.get(parent)
+            if not isinstance(owner, dict):
+                owner = trace[parent] = {}
+            if prop == "color":
+                palette_color, template = color_defaults
+                line_color = UpdateHandler.point_prop(trace, "line", "color")
+                template_marker = UpdateHandler.point_prop(template, "marker", "color")
+                template_line = UpdateHandler.point_prop(template, "line", "color")
+                default = next(
+                    (
+                        color
+                        for color in (current, template_marker, line_color)
+                        if isinstance(color, str) and color
+                    ),
+                    palette_color,
+                )
+                # A line can inherit a scalar marker color, but an array would
+                # make it revert to the palette. Keep the inherited stroke.
+                if (
+                    isinstance(current, str)
+                    and current
+                    and not (line_color or template_line)
+                    and (not isinstance(mode, str) or "lines" in mode.split("+"))
+                ):
+                    line = trace.get("line")
+                    if not isinstance(line, dict):
+                        line = trace["line"] = {}
+                    line["color"] = current
+                if current is None and isinstance(template_marker, list):
+                    current = [
+                        default if value is None else value
+                        for value in template_marker[:plotted]
+                    ]
+                    owner[prop] = current
             if isinstance(new, list):
                 values = new[:added]
+                if prop == "color":
+                    values = [default if value is None else value for value in values]
                 values += [default] * (added - len(values))
             elif append:
                 values = [default if new is None else new] * added
@@ -296,7 +444,7 @@ class UpdateHandler(BaseHandler):
                 # Points already plotted keep the value they were sharing.
                 current = [default if current is None else current] * plotted
                 owner[prop] = current
-            # A plot saved before labels were carried over can be out of step.
+            # A plot saved with shorter or longer arrays can be out of step.
             del current[plotted:]
             current += [default] * (plotted - len(current))
             if record_ops is not None:
@@ -573,8 +721,6 @@ class UpdateHandler(BaseHandler):
                 return False
             if target.get("type") not in UpdateHandler.APPENDABLE_TRACE_TYPES:
                 return False
-            if not UpdateHandler.marker_is_appendable(target, new_trace):
-                return False
             if not UpdateHandler.coordinates_are_appendable(target, new_trace):
                 return False
             if not UpdateHandler.point_props_are_appendable(target, new_trace, args):
@@ -596,34 +742,6 @@ class UpdateHandler(BaseHandler):
                         # from the general path, as with new marker properties.
                         return False
         return True
-
-    @staticmethod
-    def marker_is_appendable(target, new_trace):
-        """Whether appending ``new_trace``'s marker only extends what is there.
-
-        ``update`` creates ``target["marker"]`` and the property list inside it
-        when they are missing, and those are structural changes an index-form
-        ``add`` cannot describe: the client's copy has no ``marker`` object, so
-        ``add /content/data/0/marker/color/0`` has nothing to land on and the
-        whole patch fails to apply. The diffed path did not have this problem,
-        because ``make_patch`` emits the parent ``add`` carrying the container.
-
-        So an append that has to create one takes the general path, exactly as
-        the first append after a plot is created does. The one after it, with
-        the container now in place, is a plain extend and takes the fast path.
-        """
-        if "marker" not in new_trace:
-            return True
-        new_marker = new_trace["marker"]
-        target_marker = target.get("marker")
-        if not isinstance(new_marker, dict) or not isinstance(target_marker, dict):
-            return False
-        return all(
-            isinstance(target_marker.get(prop), list)
-            and isinstance(new_marker[prop], list)
-            for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
-            if prop in new_marker
-        )
 
     @staticmethod
     def bump_version(p):
@@ -758,9 +876,17 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="embeddings update data must be an object"
             )
+        if "update_type" not in data:
+            raise tornado.web.HTTPError(
+                400, reason="embeddings update data must include update_type"
+            )
         update_type = data["update_type"]
-        content_id = get_rand_id()
         if update_type == "EntitySelected":
+            if "selected" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="EntitySelected update must include selected"
+                )
+            content_id = get_rand_id()
             selected = data["selected"]
             p["content"]["selected"] = selected
             p["contentID"] = content_id
@@ -773,6 +899,11 @@ class UpdateHandler(BaseHandler):
                 {"op": "replace", "path": "/version", "value": version},
             ]
         if update_type == "RegionSelected":
+            if "points" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="RegionSelected update must include points"
+                )
+            content_id = get_rand_id()
             old_data = p["content"]["data"]
             new_data = data["points"]
             p["old_content"].append(old_data)
@@ -1062,11 +1193,28 @@ class UpdateHandler(BaseHandler):
         # Update traces. An unnamed update may carry fewer entries than the plot
         # has traces, so walk only as far as the data reaches instead of
         # indexing past the end of it.
+        colors = (
+            list(
+                UpdateHandler.trace_color_defaults(
+                    pdata, p["content"].get("layout") or {}
+                )
+            )
+            if append
+            else None
+        )
         for idx, new_trace in zip(idxs, new_data):
-            if all(_is_missing_value(i) for i in new_trace["x"]):
+            # Archived gaps occupy a position in both the file and the live tail.
+            if not p.get("archive_history") and all(
+                _is_missing_value(i) for i in new_trace["x"]
+            ):
                 continue
             UpdateHandler.update_point_props(
-                pdata[idx], idx, new_trace, args, record_ops
+                pdata[idx],
+                idx,
+                new_trace,
+                args,
+                colors[idx] if append else None,
+                record_ops,
             )
             line_style = UpdateHandler.changed_line_style(pdata[idx], new_trace)
             if line_style:
@@ -1133,34 +1281,6 @@ class UpdateHandler(BaseHandler):
                                 for at, value in enumerate(additions, len(series))
                             )
                         series.extend(additions)
-
-            # handle marker properties
-            if "marker" not in new_trace:
-                continue
-            if "marker" not in pdata[idx]:
-                pdata[idx]["marker"] = {}
-            pdata_marker = pdata[idx]["marker"]
-            for marker_prop in UpdateHandler.APPENDABLE_MARKER_PROPS:
-                if marker_prop not in new_trace["marker"]:
-                    continue
-                if marker_prop not in pdata_marker:
-                    pdata_marker[marker_prop] = []
-                new_marker = new_trace["marker"][marker_prop]
-                if not append:
-                    pdata_marker[marker_prop] = new_marker
-                    continue
-                series = pdata_marker[marker_prop]
-                if record_ops is not None:
-                    path = "/content/data/%d/marker/%s" % (idx, marker_prop)
-                    for at, value in enumerate(new_marker, len(series)):
-                        record_ops.append(
-                            {
-                                "op": "add",
-                                "path": "%s/%d" % (path, at),
-                                "value": value,
-                            }
-                        )
-                series += new_marker
 
         return p
 
@@ -1231,29 +1351,64 @@ class UpdateHandler(BaseHandler):
         return total
 
     @staticmethod
-    def wrap_func(handler, args):
-        if "win" not in args:
-            raise tornado.web.HTTPError(400, reason="missing required field: win")
+    def existing_window_args(args):
+        create_only = args.get("opts_create")
+        if create_only and isinstance(args.get("opts"), dict):
+            # Defaults for creating the window; it exists, so they must not
+            # rename it. A client also sends them in opts for older servers.
+            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
+            args = dict(args, opts=opts)
+        return args
+
+    @staticmethod
+    def validate_request(args):
+        _validated_win(args, required=True)
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:
             raise tornado.web.HTTPError(
                 400, reason="request must include one of: data, layout, or opts"
             )
+        if "data" in args and args["data"] is not None:
+            is_valid_list = isinstance(args["data"], Sequence) and not isinstance(
+                args["data"], (str, bytes)
+            )
+            if not (is_valid_list or isinstance(args["data"], Mapping)):
+                raise tornado.web.HTTPError(
+                    400, reason="'data' must be a list of traces or an object"
+                )
+        if (
+            "layout" in args
+            and args["layout"] is not None
+            and not isinstance(args["layout"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'layout' must be an object")
+        if (
+            "opts" in args
+            and args["opts"] is not None
+            and not isinstance(args["opts"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="opts_create must be an object")
-        eid = extract_eid(args)
 
-        if eid not in handler.state:
-            handler.state[eid] = {"jsons": {}, "reload": {}}
+    @staticmethod
+    def wrap_func(handler, args):
+        UpdateHandler.validate_request(args)
+        win = args["win"]
+        eid = _validated_eid(args)
+        env_exists = eid in handler.state
+        win_exists = env_exists and win in handler.state[eid]["jsons"]
 
-        if args["win"] not in handler.state[eid]["jsons"]:
+        if not win_exists:
             # Append to a window that doesn't exist attempts to create
             # that window
-            append = args.get("append")
-            if append:
+            if args.get("append"):
+                _validated_create_traces(args)
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 created = create_args_for_append(args)
                 name = args.get("name")
                 traces = created.get("data")
@@ -1266,21 +1421,18 @@ class UpdateHandler(BaseHandler):
                         or UpdateHandler._heatmap_background_index(traces) is not None
                     )
                 ):
-                    # A subsequent named update must find the created layers too.
+                    # Repeated named updates must find both created layers.
                     created["data"] = [dict(trace, name=name) for trace in traces]
                 p = window(created)
                 register_window(handler, p, eid)
             else:
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.write("win does not exist")
             return
 
         p = handler.state[eid]["jsons"][args["win"]]
-        create_only = args.get("opts_create")
-        if create_only and isinstance(args.get("opts"), dict):
-            # Defaults for creating the window; it exists, so they must not
-            # rename it. A client also sends them in opts for older servers.
-            opts = {k: v for k, v in args["opts"].items() if k not in create_only}
-            args = dict(args, opts=opts)
+        args = UpdateHandler.existing_window_args(args)
         data = args.get("data")
         is_image_slider_update = isinstance(data, list) and any(
             isinstance(entry, dict) and entry.get("type") == "image_update_selected"
@@ -1324,7 +1476,7 @@ class UpdateHandler(BaseHandler):
             )
             return
 
-        if p["type"] == "embeddings" and args.get("data"):
+        if p["type"] == "embeddings" and args.get("data") not in (None, []):
             diff_packet = UpdateHandler.update_embeddings_packet(
                 p, args, handler.max_old_content
             )
@@ -1355,6 +1507,10 @@ class UpdateHandler(BaseHandler):
                 handler.write(str(exc))
                 return
             raise
+        UpdateHandler.publish_update(handler, args, eid, p, diff_packet)
+
+    @staticmethod
+    def publish_update(handler, args, eid, p, diff_packet):
         # An empty patch means ``update_packet`` refused the update and left the
         # pane on the version the browser already holds. A ``window_update``
         # repeating that version fails the frontend's "exactly one ahead" check
@@ -1385,11 +1541,17 @@ class UpdateHandler(BaseHandler):
         if self.login_enabled and not self.current_user:
             self.set_status(400)
             return
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        await ensure_env_loaded(self, extract_eid(args))
-        self.wrap_func(self, args)
+        args = _decode_json_body(self.request.body)
+        eid = _validated_eid(args)
+        await ensure_env_loaded(self, eid)
+        await self.dispatch(self, args, eid)
+
+    @staticmethod
+    async def dispatch(handler, args, eid):
+        if not await scalar_history.write_if_archived(
+            handler, args, eid, update_handler=UpdateHandler
+        ):
+            UpdateHandler.wrap_func(handler, args)
 
 
 class CloseHandler(BaseHandler):
@@ -1417,12 +1579,11 @@ class CloseHandler(BaseHandler):
         meantime. Announcing its close would take that new pane off every
         client while the server still holds it.
         """
-        eid = extract_eid(args)
+        eid = _validated_eid(args)
         win = _validated_win(args, required=False)
-        if eid not in handler.state:
+        env = await scalar_history.settled_env(handler, eid, win)
+        if env is None:
             return
-
-        env = handler.state[eid]
         keys = list(env["jsons"].keys()) if win is None else [win]
         closed = []
         for key in keys:
@@ -1510,7 +1671,6 @@ class CloseHandler(BaseHandler):
         args = _decode_json_body(
             self.request.body, blank_body_reason="request body must be valid JSON"
         )
-        await ensure_env_loaded(self, _validated_eid(args))
         await self.wrap_func(self, args)
 
 
@@ -1547,7 +1707,7 @@ class DeleteEnvHandler(BaseHandler):
             await removal
 
 
-class EnvStateHandler(BaseHandler):
+class EnvStateHandler(CompactReadHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = args.get("eid")
@@ -1564,9 +1724,9 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        if self.arguments.get("view") == "summary":
+            return await self.compact_environment()
+        args = self.arguments
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))
@@ -1606,13 +1766,15 @@ class ForkEnvHandler(BaseHandler):
         # Wait for a pending metadata save, so a change that is rolled back
         # is not copied into the fork.
         async with metadata_write_lock(handler, prev_eid):
-            source = await ensure_env_loaded(handler, prev_eid)
+            source = await scalar_history.settled_env(handler, prev_eid)
             if source is None:
                 # the source was deleted while it was being read
                 raise tornado.web.HTTPError(
                     400, reason="env to be forked doesn't exist"
                 )
             forked_env = retarget_experiment(snapshot_env(source), eid)
+            if prev_eid != eid:
+                scalar_history.detach(forked_env["jsons"])
         # Read only tags, and capture them before another write can replace
         # the live metadata while the fork's own snapshot is being saved.
         metadata = forked_env.get("experiment")
@@ -1898,6 +2060,7 @@ class DataHandler(BaseHandler):
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
 
+            scalar_history.detach(data if win is None else {win: data})
             if win is None:
                 handler.state[eid]["jsons"] = data
             else:
@@ -1933,7 +2096,15 @@ class DataHandler(BaseHandler):
     @check_auth
     async def post(self):
         args = _decode_json_body(self.request.body)
-        await ensure_env_loaded(self, _validated_eid(args))
+        eid = _validated_eid(args)
+        await ensure_env_loaded(self, eid)
+        if "history" in args:
+            if "data" in args:
+                raise tornado.web.HTTPError(400, reason="history is read-only")
+            await scalar_history.read_page(
+                self, eid, _validated_win(args, True), args["history"]
+            )
+            return
         self.wrap_func(self, args)
 
 
@@ -2126,6 +2297,7 @@ class UploadEnvHandler(BaseHandler):
             if suggested_name and suggested_name != "main":
                 new_eid = f"uploaded_{suggested_name}_{uid}"
 
+        scalar_history.detach(data["jsons"])
         self.state[new_eid] = {"jsons": data["jsons"], "reload": data["reload"]}
 
         await save_env_off_loop(self, new_eid)
@@ -2628,7 +2800,7 @@ class ExperimentLogHandler(BaseHandler):
         await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
-class ExperimentSearchHandler(BaseHandler):
+class ExperimentSearchHandler(CompactReadHandler):
     """POST ``/experiments/search`` — find experiments across all environments.
 
     The JSON body carries a ``query`` in the syntax of
@@ -2787,10 +2959,12 @@ class ExperimentSearchHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.search, self.MAX_WINDOW)
+        await self.wrap_func(self, self.arguments)
 
 
-class ExperimentCompareHandler(BaseHandler):
+class ExperimentCompareHandler(CompactReadHandler):
     """POST ``/experiments/compare`` — diff the named experiments field by field.
 
     The JSON body names the runs to compare::
@@ -2878,7 +3052,9 @@ class ExperimentCompareHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.compare)
+        await self.wrap_func(self, self.arguments)
 
 
 class ExperimentSuggestHandler(BaseHandler):
@@ -3299,6 +3475,7 @@ class AlertsHandler(BaseHandler):
 
 class HealthHandler(BaseHandler):
     def get(self):
+        self.set_header(VERSION_HEADER, VERSION)
         self.write({"status": "ok"})
 
 
