@@ -14,13 +14,19 @@ payload, and on ``offline_client`` where only the input validation is under
 test. Neither opens a socket or reaches a server.
 """
 
+import datetime
+import json
+from fractions import Fraction
 import math
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 import numpy as np
 import pytest
 from testutils import recording_array
 import visdom
+from visdom.utils.shared_utils import NanSafeEncoder
 
 pytestmark = pytest.mark.unit
 
@@ -195,6 +201,55 @@ def test_line_inf_y_passes_through(capture_send):
     assert np.isinf(y_vals[2])
 
 
+MASKED_LINE = np.ma.array([3.0, 777.0, 5.0], mask=[False, True, False])
+
+
+@pytest.mark.parametrize(
+    "Y, kwargs",
+    [
+        (MASKED_LINE, {}),
+        (MASKED_LINE, {"X": [1, 2, 3], "win": "w", "update": "append"}),
+        (np.ma.array(np.matrix([[3.0], [777.0], [5.0]]), mask=[[0], [1], [0]]), {}),
+    ],
+    ids=["create", "append", "matrix"],
+)
+def test_line_masked_y_is_sent_as_a_gap(capture_send, Y, kwargs):
+    """A masked value breaks the line, as NaN does, instead of being drawn."""
+    sent = capture_send(lambda v: v.line(Y, **kwargs))
+    assert sent["payload"]["data"][0]["y"] == [3.0, None, 5.0]
+
+
+def test_line_masked_value_hides_only_its_own_line(capture_send):
+    """In a 2D Y, a masked value leaves the other lines complete."""
+    Y = np.ma.array([[3.0, 1.0], [777.0, 2.0]], mask=[[0, 0], [1, 0]])
+    sent = capture_send(lambda v: v.line(Y, X=[10.0, 20.0]))
+    first, second = sent["payload"]["data"]
+    assert (first["x"], first["y"]) == ([10.0, 20.0], [3.0, None])
+    assert (second["x"], second["y"]) == ([10.0, 20.0], [1.0, 2.0])
+
+
+@pytest.mark.parametrize("axis", ["X", "Z"])
+def test_line_masked_x_and_z_are_sent_as_gaps(capture_send, axis):
+    """A mask on X or Z is kept when only that input is masked."""
+    sent = capture_send(lambda v: v.line([1, 2, 3], **{axis: MASKED_LINE}))
+    assert sent["payload"]["data"][0][axis.lower()] == [3.0, None, 5.0]
+
+
+@pytest.mark.parametrize("axis", ["X", "Z"])
+def test_line_masked_x_or_z_shared_by_all_lines(capture_send, axis):
+    """A masked 1D X or Z is repeated for every line with its mask."""
+    Y = np.arange(6.0).reshape(3, 2)
+    sent = capture_send(lambda v: v.line(Y, **{axis: MASKED_LINE}))
+    traces = sent["payload"]["data"]
+    assert [t[axis.lower()] for t in traces] == [[3.0, None, 5.0]] * 2
+
+
+def test_line_fully_masked_y_is_all_gaps(capture_send):
+    """A line with every value masked is sent as gaps only."""
+    sent = capture_send(lambda v: v.line(np.ma.masked_all(3)))
+    assert sent["payload"]["data"][0]["y"] == [None, None, None]
+
+
 # ------------------------------------------------------------------- scatter ----
 
 
@@ -367,6 +422,21 @@ def test_scatter_name_based_update_1d_x_1d_y(capture_send):
     data = sent["payload"]["data"][0]
     assert data["x"] == [1.0, 2.0, 3.0]
     assert data["y"] == [4.0, 5.0, 6.0]
+
+
+@pytest.mark.parametrize("update", ["append", "replace"])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_scatter_named_update_preserves_masked_coordinates(capture_send, update, axis):
+    masked = np.ma.array([4, 999, 6], mask=[False, True, False])
+    plain = np.arange(3)
+    x, y = (masked, plain) if axis == "x" else (plain, masked)
+    sent = capture_send(
+        lambda v: v.scatter(x, Y=y, win="w", name="loss", update=update),
+        win_exists=True,
+    )
+    trace = sent["payload"]["data"][0]
+    assert trace[axis] == [4, None, 6]
+    assert trace["y" if axis == "x" else "x"] == [0, 1, 2]
 
 
 def test_scatter_3d_aspectmode_forwarded_to_scene(capture_send):
@@ -634,6 +704,41 @@ def test_heatmap_replace_sets_append_false(capture_send):
     assert not sent["payload"]["append"]
 
 
+@pytest.mark.parametrize(
+    "update", ["appendRow", "appendColumn", "prependRow", "prependColumn"]
+)
+def test_heatmap_append_sends_creation_only_layout(capture_send, update):
+    opts = dict(title="Heat", xlabel="epoch", ylabel="sample", marginleft=7)
+    normal = capture_send(lambda v: v.heatmap(np.ones((2, 2)), opts=dict(opts)))
+    appended = capture_send(
+        lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update, opts=dict(opts))
+    )
+    assert appended["payload"]["layout"] == {}
+    assert appended["payload"]["layout_create"] == normal["payload"]["layout"]
+
+
+@pytest.mark.parametrize(
+    "update", ["appendRow", "appendColumn", "prependRow", "prependColumn"]
+)
+def test_heatmap_append_only_sends_a_colormap_that_was_given(capture_send, update):
+    default = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
+    assert default["payload"]["data"][0]["colorscale"] is None
+    assert "colormap" not in default["payload"]["opts"]
+
+    explicit = capture_send(
+        lambda v: v.heatmap(
+            np.ones((2, 2)), win="w", update=update, opts=dict(colormap="Hot")
+        )
+    )
+    assert explicit["payload"]["data"][0]["colorscale"] == "Hot"
+
+
+@pytest.mark.parametrize("update", [None, "replace", "remove"])
+def test_heatmap_non_append_does_not_send_creation_layout(capture_send, update):
+    sent = capture_send(lambda v: v.heatmap(np.ones((2, 2)), win="w", update=update))
+    assert "layout_create" not in sent["payload"]
+
+
 def test_heatmap_nan_values_pass_through(capture_send):
     """NaN values in X pass through to the payload without raising."""
     X = np.array([[1.0, np.nan], [np.nan, 4.0]])
@@ -758,11 +863,189 @@ def test_bar_2d_row_vector_still_squeezes(capture_send):
     assert sent["payload"]["data"][0]["y"] == [1.0, 2.0, 3.0, 4.0, 5.0]
 
 
+@pytest.mark.parametrize(
+    "kwargs, positions, heights",
+    [
+        ({"Y": [10]}, [10], [[1], [2]]),
+        ({"Y": [10], "opts": {"rownames": None}}, [10], [[1], [2]]),
+        ({"opts": {"rownames": ["run"]}}, ["run"], [[1], [2]]),
+        ({"Y": [10, 20]}, [10, 20], [[1, 2]]),
+        ({"opts": {"rownames": ["a", "b"]}}, ["a", "b"], [[1, 2]]),
+    ],
+)
+def test_bar_row_vector_uses_explicit_row_coordinates(
+    capture_send, kwargs, positions, heights
+):
+    sent = capture_send(lambda v: v.bar(np.array([[1, 2]]), **kwargs))
+    traces = sent["payload"]["data"]
+    assert [trace["y"] for trace in traces] == heights
+    assert all(trace["x"] == positions for trace in traces)
+
+
 def test_bar_stacked_sets_barmode(capture_send):
     """stacked=True stacks the columns instead of grouping them."""
     X = np.array([[1.0, 2.0], [3.0, 4.0]])
     sent = capture_send(lambda v: v.bar(X, opts={"stacked": True}))
     assert sent["payload"]["layout"]["barmode"] == "stack"
+
+
+@pytest.mark.parametrize(
+    "positions, expected",
+    [
+        *[
+            (
+                np.array(["2026-01-01", "2026-01-02"], dtype=f"datetime64[{unit}]"),
+                [f"2026-01-01{suffix}", f"2026-01-02{suffix}"],
+            )
+            for unit, suffix in zip(
+                ["D", "s", "ms", "ns"],
+                ["", "T00:00:00", "T00:00:00.000", "T00:00:00.000000000"],
+            )
+        ],
+        *[
+            pytest.param(
+                np.array(
+                    [-(2**63 - 1), -1, 0, 1, 2**63 - 1], dtype=f"timedelta64[{unit}]"
+                ),
+                [
+                    float(Fraction(count) * Fraction(seconds))
+                    for count in [-(2**63 - 1), -1, 0, 1, 2**63 - 1]
+                ],
+                id=f"duration-{unit}",
+            )
+            for unit, seconds in [
+                ("W", "604800"),
+                ("D", "86400"),
+                ("h", "3600"),
+                ("m", "60"),
+                ("s", "1"),
+                ("ms", ".001"),
+                ("us", ".000001"),
+                ("ns", ".000000001"),
+                ("ps", ".000000000001"),
+                ("fs", ".000000000000001"),
+                ("as", ".000000000000000001"),
+                ("3h", "10800"),
+                ("2ms", ".002"),
+            ]
+        ],
+        (
+            np.array(
+                [datetime.timedelta(milliseconds=n) for n in [-1500, 250, 0]],
+                dtype=object,
+            ),
+            [-1.5, 0.25, 0.0],
+        ),
+        *[
+            (
+                np.ma.array(
+                    ["NaT", 1], dtype=f"timedelta64[{unit}]", mask=[False, True]
+                ),
+                [None, None],
+            )
+            for unit in ["M", "Y"]
+        ],
+        *[
+            (np.ma.array([1, 2], dtype=f"timedelta64[{unit}]", mask=True), [None, None])
+            for unit in ["M", "Y"]
+        ],
+        (np.array([1, 2, "NaT"], dtype="timedelta64"), [1, 2, None]),
+        (np.ma.array([1, 2], dtype="timedelta64", mask=[0, 1]), [1, None]),
+        (np.ma.array([1, 2], dtype="timedelta64", mask=True), [None, None]),
+        (np.array([10, 20, 50], dtype="timedelta64[s]"), [10.0, 20.0, 50.0]),
+        (np.array([1, 2], dtype="timedelta64[h]"), [3600.0, 7200.0]),
+        (np.array([60, 120], dtype="timedelta64[m]"), [3600.0, 7200.0]),
+        (np.array([-1500, 250], dtype="timedelta64[ms]"), [-1.5, 0.25]),
+        *[
+            (np.ma.array([10, 20], dtype="timedelta64[s]", mask=mask), expected)
+            for mask, expected in [
+                ([False, True], [10.0, None]),
+                (False, [10.0, 20.0]),
+                (True, [None, None]),
+            ]
+        ],
+        (
+            np.array([np.timedelta64(1500, "ms"), np.timedelta64("NaT")], dtype=object),
+            [1.5, None],
+        ),
+        (
+            np.array(["2026", "2027"], dtype="datetime64[Y]"),
+            ["2026-01-01", "2027-01-01"],
+        ),
+        (np.array(["2026-01-01", "NaT"], dtype="datetime64[D]"), ["2026-01-01", None]),
+        (np.array([10, "NaT"], dtype="timedelta64[s]"), [10.0, None]),
+        (np.array(["NaT", "ok"]), ["NaT", "ok"]),
+        (
+            np.array(
+                [np.datetime64("NaT", "D"), np.datetime64("2026", "Y"), "NaT"],
+                dtype=object,
+            ),
+            [None, "2026-01-01", "NaT"],
+        ),
+        (np.array([b"a", b"b"]), ["a", "b"]),
+        (np.array([10, 20], dtype=np.int64), [10, 20]),
+        (np.array([1.5, 2.5], dtype=np.float64), [1.5, 2.5]),
+    ],
+)
+@pytest.mark.parametrize("as_object", [False, True])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_bar_y_serializes_positions_as_json_safe(
+    capture_send, positions, expected, as_object, stacked
+):
+    if as_object:
+        positions = np.ma.array(list(positions.flat), dtype=object)
+    original = positions.copy()
+    heights = np.ma.array(np.ones((len(positions), 2)), mask=False)
+    heights[0, 1] = np.ma.masked
+    original_heights = heights.copy()
+    sent = capture_send(
+        lambda v: v.bar(
+            heights, Y=positions, opts={"legend": ["A", "B"], "stacked": stacked}
+        )
+    )
+    # Byte comparisons also handle NaT and inspect masked backing values.
+    for value, before in [(positions, original), (heights, original_heights)]:
+        assert np.ma.getdata(value).tobytes() == np.ma.getdata(before).tobytes()
+        np.testing.assert_array_equal(
+            np.ma.getmaskarray(value), np.ma.getmaskarray(before)
+        )
+    assert sent["payload"]["opts"]["stacked"] is stacked
+    assert [trace["name"] for trace in sent["payload"]["data"]] == ["A", "B"]
+    assert sent["payload"]["data"][1]["y"] == [None] + [1.0] * (len(positions) - 1)
+    assert all(trace["x"] == expected for trace in sent["payload"]["data"])
+    actual = sent["payload"]["data"][0]["x"]
+    assert actual == expected
+    assert [type(v) for v in actual] == [type(v) for v in expected]
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == expected
+    assert [type(v) for v in encoded["data"][0]["x"]] == [type(v) for v in expected]
+
+
+@pytest.mark.parametrize("unit", ["M", "Y", "3M", "2Y"])
+@pytest.mark.parametrize("mask", [False, [True, False]])
+@pytest.mark.parametrize("as_object", [False, True])
+def test_bar_calendar_durations_require_explicit_conversion(
+    offline_client, unit, mask, as_object
+):
+    positions = np.ma.array([1, 2], dtype=f"timedelta64[{unit}]", mask=mask)
+    if as_object:
+        positions = np.ma.array(list(positions.flat), dtype=object)
+    with pytest.raises(ValueError, match="calendar-dependent"):
+        offline_client.bar(np.ones(2), Y=positions)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["datetime64[ns]", "timedelta64[s]", "timedelta64[M]"]
+)
+def test_bar_explicit_rownames_override_temporal_y(capture_send, dtype):
+    """Explicit opts.rownames take precedence over Y."""
+    Y = np.array([1, 2], dtype=dtype)
+    sent = capture_send(
+        lambda v: v.bar(np.array([1.0, 2.0]), Y=Y, opts={"rownames": ["r1", "r2"]})
+    )
+    assert sent["payload"]["data"][0]["x"] == ["r1", "r2"]
+    encoded = json.loads(json.dumps(sent["payload"], cls=NanSafeEncoder))
+    assert encoded["data"][0]["x"] == ["r1", "r2"]
 
 
 # ----------------------------------------------------------------- histogram ----
@@ -792,18 +1075,27 @@ def test_histogram_numbins_opt_sets_bin_count(capture_send):
     assert len(sent["payload"]["data"][0]["y"]) == 10
 
 
+@pytest.mark.parametrize("count,expected", [(0, 1), (5, 5), (100, 30)])
+def test_histogram_none_numbins_uses_default(capture_send, count, expected):
+    """numbins=None is treated as unset and uses the default bin count."""
+    opts = {"numbins": None}
+    sent = capture_send(lambda v: v.histogram(np.arange(float(count)), opts=opts))
+    assert len(sent["payload"]["data"][0]["y"]) == expected
+    assert sent["payload"]["opts"]["numbins"] == expected
+    assert opts == {"numbins": None}
+
+
 def test_histogram_counts_sum_to_sample_count(capture_send):
     """Every sample lands in exactly one bin."""
     sent = capture_send(lambda v: v.histogram(np.arange(100.0), opts={"numbins": 10}))
     assert sum(sent["payload"]["data"][0]["y"]) == 100
 
 
-def test_histogram_bin_edges_span_data_range(capture_send):
-    """The x-axis runs from the minimum to the maximum of X."""
+def test_histogram_bar_centers_match_data_range(capture_send):
+    """Bars are centered inside the counted intervals, not on their boundaries."""
     sent = capture_send(lambda v: v.histogram(np.arange(100.0), opts={"numbins": 10}))
     x = sent["payload"]["data"][0]["x"]
-    assert x[0] == 0.0
-    assert x[-1] == 99.0
+    np.testing.assert_allclose([x[0], x[-1]], [4.95, 94.05])
 
 
 def test_histogram_size_one_x_renders(capture_send):
@@ -811,6 +1103,29 @@ def test_histogram_size_one_x_renders(capture_send):
     0-d array via an unconditional np.squeeze() and fail the ndim assert."""
     sent = capture_send(lambda v: v.histogram(np.array([42.0])))
     assert sum(sent["payload"]["data"][0]["y"]) == 1
+
+
+@pytest.mark.parametrize("shape", [(4,), (4, 1), (1, 4)])
+def test_histogram_excludes_masked_values(capture_send, shape):
+    X = np.ma.masked_equal([1, 2, 3, 999], 999).reshape(shape)
+    sent = capture_send(lambda v: v.histogram(X))
+    trace = sent["payload"]["data"][0]
+    np.testing.assert_allclose(trace["x"], [4 / 3, 2.0, 8 / 3])
+    assert trace["y"] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("values", [[5.0], [5.0, 6.0]])
+def test_histogram_with_every_value_masked_is_empty(capture_send, values):
+    X = np.ma.array(values, mask=True)
+    sent = capture_send(lambda v: v.histogram(X))
+    assert sent["payload"]["data"][0]["y"] == [0]
+
+
+@pytest.mark.parametrize("mask", [np.ma.nomask, [False, False, False]])
+def test_histogram_masked_array_without_masked_values(capture_send, mask):
+    X = np.ma.array([1.0, 2.0, 3.0], mask=mask)
+    sent = capture_send(lambda v: v.histogram(X))
+    assert sent["payload"]["data"][0]["y"] == [1, 1, 1]
 
 
 # ------------------------------------------------------------------- boxplot ----
@@ -875,6 +1190,82 @@ def test_boxplot_size_one_x_renders(capture_send):
     assert sent["payload"]["data"][0]["y"] == [10.5]
 
 
+def test_boxplot_single_row_matrix_one_box_per_column(capture_send):
+    """Regression test: an unconditional np.squeeze() used to collapse a
+    single-row (1, M) matrix to a 1D vector, merging its columns into one
+    box. A single-row matrix should still produce M one-observation boxes."""
+    X = np.array([[1.0, 2.0, 3.0]])
+    sent = capture_send(lambda v: v.boxplot(X))
+    assert len(sent["payload"]["data"]) == 3
+    assert [trace["y"] for trace in sent["payload"]["data"]] == [[1.0], [2.0], [3.0]]
+
+
+def test_boxplot_single_row_matrix_with_legend(capture_send):
+    """A single-row matrix with a legend assigns one label per column,
+    rather than raising a length mismatch against a collapsed vector."""
+    X = np.array([[1.0, 2.0, 3.0]])
+    sent = capture_send(
+        lambda v: v.boxplot(X, opts={"legend": ["train", "validation", "test"]})
+    )
+    names = [trace["name"] for trace in sent["payload"]["data"]]
+    assert names == ["train", "validation", "test"]
+
+
+def test_boxplot_single_column_matrix_one_box(capture_send):
+    """A single-column (N, 1) matrix still produces one box with all N
+    observations."""
+    X = np.array([[1.0], [2.0], [3.0]])
+    sent = capture_send(lambda v: v.boxplot(X))
+    assert len(sent["payload"]["data"]) == 1
+    assert sent["payload"]["data"][0]["y"] == [1.0, 2.0, 3.0]
+
+
+def test_boxplot_scalar_x_one_box(capture_send):
+    """A bare scalar still means one series with a single observation."""
+    sent = capture_send(lambda v: v.boxplot(np.float64(42.0)))
+    assert len(sent["payload"]["data"]) == 1
+    assert sent["payload"]["data"][0]["y"] == [42.0]
+
+
+def test_boxplot_all_singleton_shape_one_box(capture_send):
+    """Regression: an all-singleton shape like (1, 1, 1) squeezes straight
+    to 0-D, which used to fail the ndim assert instead of rendering one box
+    with one observation."""
+    sent = capture_send(lambda v: v.boxplot(np.array([[[7.0]]])))
+    assert len(sent["payload"]["data"]) == 1
+    assert sent["payload"]["data"][0]["y"] == [7.0]
+
+
+@pytest.mark.parametrize("shape", [(1, 3, 1), (3, 1, 1), (1, 1, 3)])
+def test_boxplot_non_singleton_3d_shape_raises(offline_client, shape):
+    """Regression: a >2D shape with more than one real value used to be
+    silently squeezed down to whichever axis survived, so (1, 3, 1) and
+    (3, 1, 1) -- the same three numbers -- disagreed on box count purely
+    because of which axes happened to be 1. Only a shape with exactly one
+    value is unambiguous enough to collapse automatically; anything else
+    with more than two dimensions is rejected instead of guessed at.
+
+    Matching the specific message, not just AssertionError: offline_client
+    also raises AssertionError for any call that reaches the network, so a
+    bare ``pytest.raises(AssertionError)`` would pass even if the old,
+    buggy squeeze let the call through to ``_send``.
+    """
+    with pytest.raises(AssertionError, match="one or two-dimensional"):
+        offline_client.boxplot(np.array([1.0, 2.0, 3.0]).reshape(shape))
+
+
+def test_boxplot_masked_array_excludes_masked_observations(capture_send):
+    """Regression: np.asarray() used to silently drop a masked array's mask,
+    so masked-out observations were serialized as if they were real data."""
+    X = np.ma.MaskedArray(
+        np.array([[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]]),
+        mask=[[False, True], [False, False], [True, False]],
+    )
+    sent = capture_send(lambda v: v.boxplot(X))
+    assert sent["payload"]["data"][0]["y"] == [1.0, 2.0]
+    assert sent["payload"]["data"][1]["y"] == [20.0, 30.0]
+
+
 # ---------------------------------------------------------------------- surf ----
 
 
@@ -882,6 +1273,42 @@ def test_surf_1d_x_raises(offline_client):
     """1D X raises on the two-dimensional check."""
     with pytest.raises(AssertionError):
         offline_client.surf(np.array([1.0, 2.0, 3.0]))
+
+
+@pytest.mark.parametrize("method", ["surf", "contour"])
+@pytest.mark.parametrize("shape", [(0, 3), (3, 0)])
+@pytest.mark.parametrize("opts", [None, {"xmin": 0.0}])
+def test_surface_rejects_empty_matrix(offline_client, method, shape, opts):
+    """Empty 2D matrices fail with AssertionError before np.nanmin/nanmax."""
+    with pytest.raises(AssertionError, match="X must not be empty"):
+        getattr(offline_client, method)(np.zeros(shape), opts=opts)
+
+
+def test_surface_rejects_empty_matrix_under_optimize():
+    """Empty-matrix guard still rejects surf/contour under python -O."""
+    script = (
+        "import os, numpy as np, visdom\n"
+        "sent = []\n"
+        "v = visdom.Visdom(offline=True, log_to_filename=os.devnull)\n"
+        "v._send = lambda *args, **kwargs: sent.append((args, kwargs))\n"
+        "for method in ('surf', 'contour'):\n"
+        "    for opts in (None, {'xmin': 0.0}):\n"
+        "        try:\n"
+        "            getattr(v, method)(np.empty((0, 2)), opts=opts)\n"
+        "        except AssertionError as exc:\n"
+        "            if 'X must not be empty' not in str(exc):\n"
+        "                raise SystemExit(f'{method} raised unexpected message: {exc}')\n"
+        "        else:\n"
+        "            raise SystemExit(f'{method} did not raise under -O')\n"
+        "if sent:\n"
+        "    raise SystemExit(f'unexpected requests sent under -O: {len(sent)}')\n"
+    )
+    subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_surf_type_is_surface(capture_send):
@@ -981,6 +1408,145 @@ def test_contour_layout_is_flat(capture_send):
     """contour renders flat, without the 3D scene surf builds."""
     sent = capture_send(lambda v: v.contour(np.ones((2, 2))))
     assert "scene" not in sent["payload"]["layout"]
+
+
+@pytest.mark.parametrize("method", ["surf", "contour"])
+def test_surface_masked_values_are_sent_as_gaps(capture_send, method):
+    """Regression: np.asarray() used to drop a masked array's mask, so the
+    hidden values were drawn as if they were real data."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: getattr(v, method)(X))
+    assert sent["payload"]["data"][0]["z"] == [[1.0, None], [3.0, 4.0]]
+
+
+class UnitArray(np.ndarray):
+    """Acts like an Astropy array, which refuses to drop its unit silently."""
+
+    def __float__(self):
+        raise TypeError("cannot drop the unit")
+
+    def tolist(self):
+        raise NotImplementedError("cannot drop the unit")
+
+
+@pytest.mark.parametrize("method", ["surf", "contour"])
+def test_surface_accepts_other_array_subclasses(capture_send, method):
+    """Only a mask is kept; any other subclass is sent as a plain array."""
+    X = np.array([[1.0, 2.0], [3.0, 4.0]]).view(UnitArray)
+    sent = capture_send(lambda v: getattr(v, method)(X, opts={"xmin": 0.0}))
+    trace = sent["payload"]["data"][0]
+    assert trace["z"] == [[1.0, 2.0], [3.0, 4.0]]
+    assert trace["cmax" if method == "surf" else "zmax"] == 4.0
+
+
+def test_surf_masked_values_ignored_in_range(capture_send):
+    """Masked values do not leak into the default color range."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 4.0
+
+
+def test_contour_masked_values_ignored_in_missing_bound(capture_send):
+    """A bound filled in from the data skips masked values too."""
+    X = np.ma.array([[1.0, 999.0], [3.0, 4.0]], mask=[[False, True], [False, False]])
+    sent = capture_send(lambda v: v.contour(X, opts={"xmin": 0.0}))
+    assert sent["payload"]["data"][0]["zmin"] == 0.0
+    assert sent["payload"]["data"][0]["zmax"] == 4.0
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_fully_masked_input_is_all_gaps(capture_send, method, opts):
+    """Input with every value masked is sent as gaps, without a warning."""
+    X = np.ma.masked_all((2, 2))
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    assert sent["payload"]["data"][0]["z"] == [[None, None], [None, None]]
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_masked_input_with_only_nan_visible(capture_send, method, opts):
+    """A masked array whose visible values are all NaN is sent without a warning."""
+    X = np.ma.array([[np.nan, 999.0]], mask=[[False, True]])
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    nan_cell, masked_cell = sent["payload"]["data"][0]["z"][0]
+    assert np.isnan(nan_cell)
+    assert masked_cell is None
+
+
+@pytest.mark.parametrize(
+    "X, z",
+    [
+        (np.array([[1, 2], [3, 4]], dtype=object), [[1, 2], [3, 4]]),
+        (
+            np.ma.array([[1, 999], [3, 4]], mask=[[0, 1], [0, 0]], dtype=object),
+            [[1, None], [3, 4]],
+        ),
+    ],
+    ids=["plain", "masked"],
+)
+def test_surf_object_array_renders(capture_send, X, z):
+    """Numbers stored with dtype=object still get a color range."""
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["z"] == z
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 4.0
+
+
+def test_surf_ignores_infinities_in_auto_bounds(capture_send):
+    """Infinite values do not replace finite color bounds in surf()."""
+    X = np.array([[1.0, np.inf], [-np.inf, 3.0]])
+    sent = capture_send(lambda v: v.surf(X))
+    assert sent["payload"]["data"][0]["cmin"] == 1.0
+    assert sent["payload"]["data"][0]["cmax"] == 3.0
+
+
+def test_contour_ignores_infinities_in_missing_bound(capture_send):
+    """A missing contour bound filled from data ignores infinite entries."""
+    X = np.array([[1.0, np.inf], [2.0, 3.0]])
+    sent = capture_send(lambda v: v.contour(X, opts={"xmin": 0.0}))
+    assert sent["payload"]["data"][0]["zmin"] == 0.0
+    assert sent["payload"]["data"][0]["zmax"] == 3.0
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "X",
+    [
+        np.full((2, 2), np.nan),
+        np.full((2, 2), np.inf),
+        np.array([[np.inf, -np.inf], [np.nan, np.inf]]),
+    ],
+    ids=["all-nan", "all-inf", "mixed-nonfinite"],
+)
+@pytest.mark.parametrize("method, opts", [("surf", {}), ("contour", {"xmin": 0.0})])
+def test_surface_all_nonfinite_input_has_no_warning(capture_send, X, method, opts):
+    """Unmasked matrices with no finite values fall back to NaN without warning."""
+    sent = capture_send(lambda v: getattr(v, method)(X, opts=opts))
+    trace = sent["payload"]["data"][0]
+    upper_key = "cmax" if method == "surf" else "zmax"
+    assert np.isnan(trace[upper_key])
+    if method == "surf":
+        assert np.isnan(trace["cmin"])
+    else:
+        assert trace["zmin"] == 0.0
+
+
+def test_surf_masked_and_object_arrays_ignore_infinities(capture_send):
+    """Masked and object-dtype matrices also compute finite bounds."""
+    masked = np.ma.array(
+        [[1.0, np.inf], [999.0, 3.0]],
+        mask=[[False, False], [True, False]],
+    )
+    sent_masked = capture_send(lambda v: v.surf(masked))
+    assert sent_masked["payload"]["data"][0]["cmin"] == 1.0
+    assert sent_masked["payload"]["data"][0]["cmax"] == 3.0
+
+    obj = np.array([[1.0, np.inf], [np.nan, 3.0]], dtype=object)
+    sent_obj = capture_send(lambda v: v.surf(obj))
+    assert sent_obj["payload"]["data"][0]["cmin"] == 1.0
+    assert sent_obj["payload"]["data"][0]["cmax"] == 3.0
 
 
 # ---------------------------------------------------------------------- mesh ----
@@ -1101,6 +1667,65 @@ def test_stem_multi_value_x_renders(capture_send):
     assert sent["payload"]["data"] is not None
 
 
+def test_stem_preserves_masked_x_and_y(capture_send):
+    """Regression test for #2545: masked X and Y entries must serialize as null."""
+    X_data = np.array([1.0, 999.0, 3.0])
+    X_mask = np.array([False, True, False])
+    Y_data = np.array([10.0, 999.0, 30.0])
+    Y_mask = np.array([False, True, False])
+    X = np.ma.masked_array(X_data.copy(), mask=X_mask.copy())
+    Y = np.ma.masked_array(Y_data.copy(), mask=Y_mask.copy())
+
+    sent = capture_send(lambda v: v.stem(X=X, Y=Y))
+    payload = json.loads(json.dumps(sent["payload"], cls=visdom.NanSafeEncoder))
+    trace = payload["data"][0]
+
+    assert trace["x"] == [10.0, 10.0, None, None, None, None, 30.0, 30.0, None]
+    assert trace["y"] == [0.0, 1.0, None, 0.0, None, None, 0.0, 3.0, None]
+    np.testing.assert_array_equal(X.data, X_data)
+    np.testing.assert_array_equal(X.mask, X_mask)
+    np.testing.assert_array_equal(Y.data, Y_data)
+    np.testing.assert_array_equal(Y.mask, Y_mask)
+
+
+def test_stem_all_masked_uses_finite_sentinels(capture_send):
+    """All-masked inputs with finite sentinels serialize masked tips as null."""
+    all_masked = np.ma.masked_array([999.0, 999.0, 999.0], mask=[True, True, True])
+    sent_all = capture_send(lambda v: v.stem(X=all_masked))
+    trace_all = json.loads(json.dumps(sent_all["payload"], cls=visdom.NanSafeEncoder))[
+        "data"
+    ][0]
+    assert trace_all["y"] == [0.0, None, None, 0.0, None, None, 0.0, None, None]
+
+
+def test_stem_masked_nonfinite_values_serialize_as_null(capture_send):
+    """Masked NaN/inf values do not raise or leak and serialize as null."""
+    hidden_nonfinite = np.ma.masked_array(
+        [1.0, np.inf, np.nan], mask=[False, True, True]
+    )
+    sent_nf = capture_send(lambda v: v.stem(X=hidden_nonfinite))
+    trace_nf = json.loads(json.dumps(sent_nf["payload"], cls=visdom.NanSafeEncoder))[
+        "data"
+    ][0]
+    assert trace_nf["y"] == [0.0, 1.0, None, 0.0, None, None, 0.0, None, None]
+
+
+def test_stem_multi_series_masked_x_and_shared_masked_y(capture_send):
+    """2D masked X and shared 1D masked Y preserve independent masks per series."""
+    X = np.ma.masked_array(
+        [[1.0, 2.0], [999.0, 4.0]], mask=[[False, False], [True, False]]
+    )
+    Y = np.ma.masked_array([10.0, 999.0], mask=[False, True])
+
+    sent = capture_send(lambda v: v.stem(X=X, Y=Y))
+    traces = json.loads(json.dumps(sent["payload"], cls=visdom.NanSafeEncoder))["data"]
+
+    assert traces[0]["x"] == [10.0, 10.0, None, None, None, None]
+    assert traces[0]["y"] == [0.0, 1.0, None, 0.0, None, None]
+    assert traces[1]["x"] == [10.0, 10.0, None, None, None, None]
+    assert traces[1]["y"] == [0.0, 2.0, None, 0.0, 4.0, None]
+
+
 # --------------------------------------------------------------- histogram2d ----
 
 
@@ -1120,6 +1745,40 @@ def test_histogram2d_multi_value_xy_renders(capture_send):
         lambda v: v.histogram2d(np.array([1.0, 2.0, 3.0]), np.array([4.0, 5.0, 6.0]))
     )
     assert sent["payload"]["data"][0]["type"] == "histogram2d"
+
+
+@pytest.mark.parametrize("mask_middle", [False, True])
+def test_histogram2d_accepts_matrix_vectors(capture_send, mask_middle):
+    X = np.matrix([[1], [2], [3]])
+    Y = np.matrix([[10, 20, 30]])
+    if mask_middle:
+        X = np.ma.array(X, mask=[[False], [True], [False]])
+
+    sent = capture_send(lambda v: v.histogram2d(X, Y))
+
+    data = sent["payload"]["data"][0]
+    expected = ([1, 3], [10, 30]) if mask_middle else ([1, 2, 3], [10, 20, 30])
+    assert (data["x"], data["y"]) == expected
+
+
+def test_histogram2d_omits_pairs_masked_on_either_axis(capture_send):
+    X = np.ma.array([1, 999, 3, 4], mask=[False, True, False, False])
+    Y = np.ma.array([10, 20, 888, 40], mask=[False, False, True, False])
+
+    sent = capture_send(lambda v: v.histogram2d(X, Y))
+
+    data = sent["payload"]["data"][0]
+    assert (data["x"], data["y"]) == ([1, 4], [10, 40])
+
+
+def test_histogram2d_sends_empty_coordinates_when_all_pairs_are_masked(capture_send):
+    X = np.array([1, 2])
+    Y = np.ma.array([10, 20], mask=True)
+
+    sent = capture_send(lambda v: v.histogram2d(X, Y))
+
+    data = sent["payload"]["data"][0]
+    assert (data["x"], data["y"]) == ([], [])
 
 
 # --------------------------------------------------- parallel_coordinates ----
@@ -1264,6 +1923,50 @@ def test_contour_skips_unused_data_bounds(capture_send, opts):
     np.testing.assert_equal(trace["z"], X)
 
 
+@pytest.mark.parametrize(
+    "opts,expected",
+    [
+        ({"xmin": None}, (-2.0, 9.0)),
+        ({"xmax": None}, (-2.0, 9.0)),
+        ({"xmin": None, "xmax": None}, (-2.0, 9.0)),
+        ({"xmin": None, "xmax": 4.0}, (-2.0, 4.0)),
+        ({"xmin": 0.0, "xmax": None}, (0.0, 9.0)),
+    ],
+)
+def test_surface_treats_none_bounds_as_unset(capture_send, opts, expected):
+    X = np.array([[-2.0, 5.0], [3.0, 9.0]])
+    original = opts.copy()
+
+    sent_surf = capture_send(lambda v: v.surf(X, opts=opts))
+    surf_trace = sent_surf["payload"]["data"][0]
+    assert (surf_trace["cmin"], surf_trace["cmax"]) == expected
+    assert opts == original
+
+    sent_contour = capture_send(lambda v: v.contour(X, opts=opts))
+    contour_trace = sent_contour["payload"]["data"][0]
+    if any(value is not None for value in original.values()):
+        assert (contour_trace["zmin"], contour_trace["zmax"]) == expected
+    else:
+        assert "zmin" not in contour_trace
+        assert "zmax" not in contour_trace
+    assert opts == original
+
+
+@pytest.mark.parametrize(
+    "opts", [{"xmin": None}, {"xmax": None}, {"xmin": None, "xmax": None}]
+)
+def test_contour_none_bounds_skip_unused_data_bounds(capture_send, opts):
+    X = np.full((2, 2), np.nan)
+    with patch.object(
+        np, "nanmin", side_effect=AssertionError("unused minimum")
+    ), patch.object(np, "nanmax", side_effect=AssertionError("unused maximum")):
+        sent = capture_send(lambda v: v.contour(X, opts=opts))
+    trace = sent["payload"]["data"][0]
+    assert "zmin" not in trace
+    assert "zmax" not in trace
+    np.testing.assert_equal(trace["z"], X)
+
+
 # ------------------------------------------------- per-label trace grouping ----
 
 
@@ -1364,3 +2067,130 @@ def test_dual_axis_lines_accepts_matching_column_vectors(capture_send):
     assert first["x"] == [0.0, 1.0, 2.0]
     assert first["y"] == [0.0, 1.0, 2.0]
     assert second["y"] == [0.0, 2.0, 4.0]
+
+
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_keeps_independent_gaps_for_masked_values(capture_send, shape):
+    X = np.arange(3).reshape(shape)
+    Y1 = np.ma.array([1, 999, 3], mask=[False, True, False]).reshape(shape)
+    Y2 = np.ma.array([888, 5, 6], mask=[True, False, False]).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y1, Y2=Y2))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == [0.0, 1.0, 2.0]
+    assert first["y"] == [1.0, None, 3.0]
+    assert second["y"] == [None, 5.0, 6.0]
+
+
+def test_dual_axis_lines_skips_conversion_of_masked_sample(capture_send):
+    Y1 = np.ma.array(["1", "missing", "3"], mask=[False, True, False])
+
+    sent = capture_send(
+        lambda v: v.dual_axis_lines(X=np.arange(3), Y1=Y1, Y2=[4, 5, 6])
+    )
+
+    assert sent["payload"]["data"][0]["y"] == [1.0, None, 3.0]
+
+
+@pytest.mark.parametrize(
+    "values, expected, xtype",
+    [
+        ([1.0, 999.0, 3.0], [1.0, None, 3.0], None),
+        (["a", "hidden", "c"], ["a", None, "c"], "category"),
+        (
+            np.array(["2024-01-01", "1999-01-01", "2024-01-03"], dtype="M8[D]"),
+            ["2024-01-01", None, "2024-01-03"],
+            "date",
+        ),
+        (np.array([1, "hidden", 3], dtype=object), [1.0, None, 3.0], None),
+    ],
+)
+@pytest.mark.parametrize("shape", [(3,), (3, 1)])
+def test_dual_axis_lines_leaves_a_gap_for_masked_x(
+    capture_send, shape, values, expected, xtype
+):
+    X = np.ma.array(values, mask=[False, True, False]).reshape(shape)
+    Y = np.arange(3).reshape(shape)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=Y, Y2=Y))
+
+    first, second = sent["payload"]["data"]
+    assert first["x"] == second["x"] == expected
+    assert first["y"] == second["y"] == [0.0, 1.0, 2.0]
+    assert sent["payload"]["layout"].get("xaxis", {}).get("type") == xtype
+
+
+def test_dual_axis_lines_accepts_a_fully_masked_x(capture_send):
+    X = np.ma.masked_all(3)
+
+    sent = capture_send(lambda v: v.dual_axis_lines(X=X, Y1=[1, 2, 3], Y2=[4, 5, 6]))
+
+    assert sent["payload"]["data"][0]["x"] == [None, None, None]
+
+
+def test_confusion_matrix_puts_numeric_labels_on_category_axes(capture_send):
+    sent = capture_send(
+        lambda v: v.confusion_matrix(y_true=[3, 7, 9], y_pred=[3, 9, 9])
+    )
+    layout = sent["payload"]["layout"]
+    assert sent["payload"]["data"][0]["x"] == ["3", "7", "9"]
+    assert layout["xaxis"]["type"] == "category"
+    assert layout["yaxis"]["type"] == "category"
+
+
+def test_confusion_matrix_keeps_an_explicit_axis_type(capture_send):
+    sent = capture_send(
+        lambda v: v.confusion_matrix(cm=[[1, 0], [0, 1]], opts={"xtype": "linear"})
+    )
+    assert sent["payload"]["layout"]["xaxis"]["type"] == "linear"
+    assert sent["payload"]["layout"]["yaxis"]["type"] == "category"
+
+
+def test_confusion_matrix_keeps_an_axis_type_given_beside_layoutopts(capture_send):
+    axis = {"tickangle": 45}
+    opts = {
+        "xtype": "linear",
+        "ytype": "linear",
+        "layoutopts": {"plotly": {"xaxis": dict(axis), "yaxis": dict(axis)}},
+    }
+    sent = capture_send(lambda v: v.confusion_matrix(cm=[[1, 0], [0, 1]], opts=opts))
+    for name in ("xaxis", "yaxis"):
+        assert sent["payload"]["layout"][name]["type"] == "linear"
+        assert sent["payload"]["layout"][name]["tickangle"] == 45
+
+
+def test_confusion_matrix_leaves_the_type_of_a_ranged_x_axis_to_plotly(capture_send):
+    # on a category axis the range 3..9 would be positions, past the three cells
+    sent = capture_send(
+        lambda v: v.confusion_matrix(
+            y_true=[3, 7, 9], y_pred=[3, 9, 9], opts={"xtickmin": 3, "xtickmax": 9}
+        )
+    )
+    layout = sent["payload"]["layout"]
+    assert layout["xaxis"]["range"] == [3, 9]
+    assert "type" not in layout["xaxis"]
+    assert layout["yaxis"]["type"] == "category"
+
+
+@pytest.mark.parametrize(
+    "plot, opts, explicit",
+    [
+        ("scatter", {}, None),
+        ("scatter", {"markersize": 10}, ["markersize"]),
+        ("scatter", {"mode": "text", "markersize": 3}, ["mode", "markersize"]),
+        ("scatter", {"mode": "text", "markers": False}, ["mode"]),
+        ("line", {"markers": True}, None),
+        ("line", {"mode": "markers"}, None),
+        ("line", {"markersize": 3}, ["markersize"]),
+    ],
+)
+def test_an_update_names_the_opts_the_caller_chose(capture_send, plot, opts, explicit):
+    points = np.ones((2, 2)) if plot == "scatter" else np.ones(2)
+    extra = {} if plot == "scatter" else {"X": np.arange(2)}
+    sent = capture_send(
+        lambda v: getattr(v, plot)(
+            points, win="w", update="replace", opts=opts, **extra
+        )
+    )
+    assert sent["payload"].get("explicit_opts") == explicit

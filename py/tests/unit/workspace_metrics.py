@@ -8,14 +8,17 @@
 
 """What a scrape of one instance says about its workspaces."""
 
+import os
 import tempfile
 import types
 import unittest
+from pathlib import Path
 
 import pytest
 
 from visdom.server import metrics
 from visdom.server.app import Application
+from visdom.server.history_store import ScalarHistoryStore
 from visdom.utils.server_utils import broadcast
 
 pytestmark = pytest.mark.unit
@@ -204,6 +207,43 @@ class TestWorkspacesOnlyOnDisk(unittest.TestCase):
         # a restarted instance sees. The disk scan is lazy and has not run yet,
         # so nothing has to be invalidated.
         self.app.workspace_env_manager._states.pop("ws-a")
+
+    def test_disk_usage_includes_archives_only_in_their_own_workspace(self):
+        manager = self.app.workspace_env_manager
+        root = Path(self._tmp.name) / "workspaces" / "ws-a"
+        root.mkdir(parents=True)
+        (root / "main.json").write_bytes(b"{}")
+        store = ScalarHistoryStore(root)
+        store.append("expt", "loss", "", range(500), range(500))
+        archive = Path(store._window_path("expt", "loss"))
+        newest = archive.stat().st_mtime + 60
+        os.utime(archive, (newest, newest))
+        other = ScalarHistoryStore(root.parent / "ws-b")
+        other.append("expt", "loss", "", [1], [2])
+        disk = manager.stored_workspaces()
+        assert disk["ws-a"] == {
+            "bytes": 2 + archive.stat().st_size,
+            "last_active_at": archive.stat().st_mtime,
+        }
+        assert (
+            disk["ws-b"]["bytes"]
+            == Path(other._window_path("expt", "loss")).stat().st_size
+        )
+
+    def test_disk_usage_ignores_symlinks_to_other_files_and_directories(self):
+        manager = self.app.workspace_env_manager
+        root = Path(self._tmp.name) / "workspaces" / "ws-a"
+        root.mkdir(parents=True)
+        (root / "main.json").write_bytes(b"{}")
+        external = Path(self._tmp.name) / "outside"
+        external.mkdir()
+        (external / "data").write_bytes(b"outside")
+        try:
+            (root / "history").symlink_to(external, target_is_directory=True)
+            (root / "other").symlink_to(external / "data")
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        assert manager.stored_workspaces()["ws-a"]["bytes"] == 2
 
     def test_an_untouched_workspace_reports_no_work_rather_than_no_answer(self):
         self.stored_only()
