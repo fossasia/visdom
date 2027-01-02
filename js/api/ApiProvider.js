@@ -212,9 +212,11 @@ const ApiProvider = ({ children }) => {
       case 'pane':
       case 'window':
       case 'window_update':
-        if (cmd.has_compare === true && cmd.eid === undefined) {
-          envRequests.current.receivePane(cmd);
-        } else if (!envRequests.current.obsolete) {
+        envRequests.current.receivePane(cmd);
+        if (
+          !(cmd.has_compare === true && cmd.eid === undefined) &&
+          !envRequests.current.obsolete
+        ) {
           apiHandlers.current.onWindowMessage({
             cmd,
             update: cmd.command === 'window_update',
@@ -222,6 +224,7 @@ const ApiProvider = ({ children }) => {
         }
         break;
       case 'reload':
+        envRequests.current.receiveReload();
         if (!envRequests.current.obsolete) {
           apiHandlers.current.onReloadMessage(cmd.data);
         }
@@ -302,6 +305,7 @@ const ApiProvider = ({ children }) => {
       {
         key,
         compare,
+        eid: envIDs[0],
         selectionKey: JSON.stringify(envIDs),
         reconnect: () => {
           disconnect();

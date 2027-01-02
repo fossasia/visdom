@@ -265,10 +265,10 @@ test('a handled malformed comparison releases a healthy selection', () => {
         sent[0](true);
       }
       expect(sent).toHaveLength(2);
-      scheduler.receivePane({ id: 'healthy-pane' });
+      scheduler.receivePane({ id: 'healthy-pane', has_compare: true });
       scheduler.receiveLayout((panes) => applied.push(panes));
       sent[1](true);
-      expect(applied).toEqual([[{ id: 'healthy-pane' }]]);
+      expect(applied).toEqual([[{ id: 'healthy-pane', has_compare: true }]]);
     } finally {
       scheduler.reset();
     }
@@ -287,7 +287,7 @@ test('a layout received before a gateway failure is discarded', () => {
   });
   try {
     scheduler.request(target('comparison'), false);
-    scheduler.receivePane({ id: 'failed-pane' });
+    scheduler.receivePane({ id: 'failed-pane', has_compare: true });
     scheduler.receiveLayout((panes) => applied.push(panes));
     sent[0](false);
     expect(applied).toEqual([]);
@@ -311,7 +311,7 @@ test('selection changes discard obsolete snapshots in either delivery order', ()
   });
   try {
     scheduler.request(target('compare'), false);
-    scheduler.receivePane({ id: 'obsolete' });
+    scheduler.receivePane({ id: 'obsolete', has_compare: true });
     scheduler.request(target('single', false), false);
     scheduler.receiveLayout(apply);
     expect(applied).toEqual([]);
@@ -326,10 +326,10 @@ test('selection changes discard obsolete snapshots in either delivery order', ()
     expect(applied).toEqual([]);
     expect(sent.map(({ key }) => key)).toEqual(['compare', 'single', 'next']);
 
-    scheduler.receivePane({ id: 'next' });
+    scheduler.receivePane({ id: 'next', has_compare: true });
     scheduler.receiveLayout(apply);
     sent[2].settle(true);
-    expect(applied).toEqual([[{ id: 'next' }]]);
+    expect(applied).toEqual([[{ id: 'next', has_compare: true }]]);
   } finally {
     scheduler.reset();
   }
@@ -351,11 +351,71 @@ test('reconnect discards pending refreshes and ignores an old HTTP completion', 
     scheduler.request(target('new-session'), false);
     expect(sent[0].settle(false, true)).toBe(false);
     expect(sent.map(({ key }) => key)).toEqual(['old-session', 'new-session']);
-    scheduler.receivePane({ id: 'new' });
-    scheduler.receiveLayout((panes) => expect(panes).toEqual([{ id: 'new' }]));
+    scheduler.receivePane({ id: 'new', has_compare: true });
+    scheduler.receiveLayout((panes) =>
+      expect(panes).toEqual([{ id: 'new', has_compare: true }])
+    );
     sent[1].settle(true);
     expect(sent).toHaveLength(2);
   } finally {
     scheduler.reset();
+  }
+});
+
+test('snapshot progress extends the inactivity deadline', () => {
+  const { mock } = require('node:test');
+  const EnvRequests = require('../../js/api/EnvRequests').default;
+  const scheduler = new EnvRequests();
+  let settle;
+  const timeout = mock.fn();
+  const apply = mock.fn();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scheduler.request(
+      {
+        compare: true,
+        send: (callback) => (settle = callback),
+        timeout,
+      },
+      false
+    );
+    const panes = [
+      { id: 'one', has_compare: true },
+      { id: 'two', has_compare: true },
+    ];
+    for (const pane of panes) {
+      mock.timers.tick(45000);
+      scheduler.receivePane(pane);
+    }
+    mock.timers.tick(45000);
+    scheduler.receiveLayout(apply);
+    mock.timers.tick(45000);
+    settle(true);
+    expect(apply.mock.calls[0].arguments).toEqual([panes]);
+    mock.timers.tick(60000);
+    expect(timeout.mock.callCount()).toBe(0);
+  } finally {
+    scheduler.reset();
+    mock.timers.reset();
+  }
+});
+
+test('unrelated panes cannot keep a stalled snapshot alive', () => {
+  const { mock } = require('node:test');
+  const EnvRequests = require('../../js/api/EnvRequests').default;
+  const scheduler = new EnvRequests();
+  const timeout = mock.fn();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scheduler.request({ compare: true, send: () => {}, timeout }, false);
+    mock.timers.tick(45000);
+    scheduler.receivePane({ command: 'window_update', eid: 'selected' });
+    scheduler.receivePane({ command: 'window', eid: 'other' });
+    mock.timers.tick(15000);
+    expect(timeout.mock.callCount()).toBe(1);
+    expect(scheduler.active).toBeNull();
+  } finally {
+    scheduler.reset();
+    mock.timers.reset();
   }
 });

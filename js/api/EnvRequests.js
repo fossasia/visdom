@@ -2,7 +2,7 @@
 // https://www.apache.org/licenses/LICENSE-2.0
 
 const REFRESH_INTERVAL = 250;
-const RESPONSE_TIMEOUT = 60000;
+const SNAPSHOT_IDLE_TIMEOUT = 60000;
 const INVALID_ENV =
   'Could not load environment: invalid environment JSON format';
 const INVALID_COMPARISON =
@@ -69,13 +69,10 @@ export default class EnvRequests {
       layout: false,
       failed: false,
       http: false,
-      timeout: setTimeout(() => {
-        // Without the boundary, late frames cannot be correlated safely.
-        this.reset();
-        target.timeout();
-      }, RESPONSE_TIMEOUT),
+      reloaded: false,
     };
     this.active = active;
+    this.restartIdleTimer();
     target.send((ok, lost = false) => {
       if (this.active !== active) return false;
       const current = !this.obsolete;
@@ -84,7 +81,10 @@ export default class EnvRequests {
         active.http = true;
         if (!ok) active.failed = true;
         if (active.layout) this.finish();
-        else if (active.failed) this.schedule();
+        else {
+          this.restartIdleTimer();
+          if (active.failed) this.schedule();
+        }
       }
       return lost || current;
     });
@@ -94,14 +94,34 @@ export default class EnvRequests {
     return !!this.active && this.active.target !== this.desired;
   }
 
+  restartIdleTimer() {
+    const active = this.active;
+    clearTimeout(active.timeout);
+    active.timeout = setTimeout(() => {
+      // Without completion, late frames cannot be correlated safely.
+      this.reset();
+      active.target.timeout();
+    }, SNAPSHOT_IDLE_TIMEOUT);
+  }
+
+  receiveReload() {
+    const active = this.active;
+    if (!active || active.layout || active.reloaded) return;
+    active.reloaded = true;
+    this.restartIdleTimer();
+  }
+
   receivePane(pane) {
-    if (
-      !this.obsolete &&
-      this.active?.target.compare &&
-      !this.active.layout &&
-      !this.active.failed
-    ) {
-      this.active.panes.push(pane);
+    const active = this.active;
+    if (!active || active.layout || pane.command === 'window_update') return;
+    if (active.target.compare) {
+      if (pane.has_compare !== true || pane.eid !== undefined) return;
+      this.restartIdleTimer();
+      if (!this.obsolete && !active.failed) active.panes.push(pane);
+    } else if (active.reloaded && pane.eid === active.target.eid) {
+      // Single-environment snapshots send reload before their full panes.
+      // Live panes before this marker cannot be attributed to the snapshot.
+      this.restartIdleTimer();
     }
   }
 
@@ -121,6 +141,7 @@ export default class EnvRequests {
     active.layout = true;
     active.apply = apply;
     if (active.http) this.finish();
+    else this.restartIdleTimer();
   }
 
   finish() {
