@@ -27,6 +27,7 @@ import tornado.ioloop
 
 from visdom.data_model.base import EnvSaveError
 from visdom.server.defaults import MAX_SOCKET_WAIT, MIN_ENV_IDLE_SECONDS
+from visdom.server.webhooks import WebhookPolicy
 from visdom.utils.server_utils import (
     LazyEnvData,
     rewind_provisional,
@@ -80,6 +81,14 @@ class StateAccessorsMixin:
     @property
     def readonly(self):
         return self.server_state.readonly
+
+    @property
+    def webhook_policy(self):
+        return self.server_state.webhook_policy
+
+    @property
+    def pending_webhooks(self):
+        return self.server_state.pending_webhooks
 
     @property
     def wrap_socket(self):
@@ -174,6 +183,8 @@ class ServerState:
         env_idle_seconds=0,
         max_poll_queue_bytes=0,
         max_poll_queue_messages=0,
+        webhook_policy=None,
+        pending_webhooks=None,
     ):
         # Shared mutable containers (passed by reference, never rebound here).
         self.state = state
@@ -196,6 +207,13 @@ class ServerState:
         self.max_plot_history = max_plot_history
         self.save_interval = save_interval
         self.save_threshold = save_threshold
+        # Without a policy, every webhook is refused.
+        self.webhook_policy = (
+            WebhookPolicy() if webhook_policy is None else webhook_policy
+        )
+        # Webhook deliveries in flight, held so they are not garbage-collected.
+        # Workspaces share their server's set, so one drain covers them all.
+        self.pending_webhooks = set() if pending_webhooks is None else pending_webhooks
         if env_idle_seconds < 0 or 0 < env_idle_seconds < MIN_ENV_IDLE_SECONDS:
             raise ValueError(
                 "env_idle_seconds must be 0 (off) or at least %d seconds"

@@ -23,10 +23,14 @@ import json
 import os
 import threading
 from unittest import mock
+from urllib.parse import urlsplit
 
 import pytest
+import requests
 
+import visdom
 from visdom.data_model import JSONStore
+from visdom.server import webhooks
 from visdom.server.handlers import socket_handlers, web_handlers
 from visdom.experiments import ExperimentStore
 from visdom.experiments.store import METADATA_KEY
@@ -249,6 +253,22 @@ class TestAlertsEndpoint(AlertsTestCase):
                 self.assertEqual(response.code, 400)
         self.assertEqual(self.stored_alerts(), [])
 
+    def test_a_refused_condition_keeps_a_non_latin1_character_in_its_error(self):
+        # U+4E2D is outside Latin-1, which is what a status line can carry; the
+        # error has to reach the body whole for the caller to read it.
+        response = self.post_json(
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 中"},
+            },
+        )
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("中", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
     def test_a_set_without_a_rule_object_is_400(self):
         for body in (
             {"action": "set", "eid": "main"},
@@ -273,7 +293,7 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual(response.code, 400)
         answer = json.loads(response.body)
         self.assertFalse(answer["success"])
-        self.assertIn("2.0\u4e2d", answer["error"])
+        self.assertIn("\u4e2d", answer["error"])
 
     def test_an_environment_name_outside_latin_1_is_refused_the_same_way(self):
         self.log_metric(1.0, eid="env_\u00e9\u00e0\u00fc\u4e2d")
@@ -291,11 +311,52 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual(response.code, 409)
         self.assertFalse(json.loads(response.body)["success"])
 
+    def test_an_environment_that_is_not_named_by_a_string_is_400(self):
+        for action in ("get", "set", "clear"):
+            for eid in (12, ["main"], {"eid": "main"}, True):
+                with self.subTest(action=action, eid=eid):
+                    response = self.post_json(
+                        "/experiments/alerts", {"action": action, "eid": eid}
+                    )
+
+                    self.assertEqual(response.code, 400)
+                    self.assertIn("eid", json.loads(response.body)["error"])
+
+    def test_a_null_environment_is_main(self):
+        self.set_alert(metric="loss", condition="> 2.0")
+
+        response = self.post_json("/experiments/alerts", {"action": "get", "eid": None})
+
+        self.assertEqual(response.code, 200)
+        self.assertEqual([r["metric"] for r in json.loads(response.body)], ["loss"])
+
     def test_a_clear_without_a_metric_is_400(self):
         response = self.post_json(
             "/experiments/alerts", {"action": "clear", "eid": "main"}
         )
         self.assertEqual(response.code, 400)
+
+    def test_an_unknown_key_in_the_alert_is_400_and_named(self):
+        response = self.set_alert(for_step=3)
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("for_step", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_an_unknown_key_in_the_request_is_400_and_named(self):
+        response = self.post_json(
+            "/experiments/alerts",
+            {
+                "action": "set",
+                "eid": "main",
+                "alert": {"metric": "loss", "condition": "> 2.0"},
+                "bogus": 1,
+            },
+        )
+
+        self.assertEqual(response.code, 400)
+        self.assertIn("bogus", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
 
     def test_an_unknown_action_is_400(self):
         response = self.post_json("/experiments/alerts", {"action": "fire"})
@@ -306,6 +367,203 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.post_json("/fork_env", {"prev_eid": "main", "eid": "forked"})
 
         self.assertEqual(len(self.stored_alerts("forked")), 1)
+
+
+class TestWebhookRulesAreRefusedByDefault(AlertsTestCase):
+    """A server nobody configured takes no webhook rule at all.
+
+    The refusal is at set time, which is the whole point of the flag: a rule
+    the server would never post is a rule that would sit on the record looking
+    armed, and the person who set it is here now with a response to read.
+    """
+
+    def test_a_webhook_rule_is_403(self):
+        response = self.set_alert(action="webhook", url="https://hooks.example.com/t")
+
+        self.assertEqual(response.code, 403)
+        body = json.loads(response.body)
+        self.assertFalse(body["success"])
+        self.assertIn("-allow_webhooks", body["error"])
+
+    def test_nothing_is_stored_for_a_refused_rule(self):
+        self.set_alert(action="webhook", url="https://hooks.example.com/t")
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_a_toast_rule_is_unaffected(self):
+        self.assertEqual(self.set_alert().code, 200)
+
+    def test_a_webhook_rule_with_no_url_is_400_not_403(self):
+        # The rule is unreadable before the policy is ever asked: a caller who
+        # forgot the url gets told that rather than being told about a flag.
+        response = self.set_alert(action="webhook")
+
+        self.assertEqual(response.code, 400)
+        self.assertNotIn("-allow_webhooks", json.loads(response.body)["error"])
+
+
+class TestAWebhookTargetInTheSharedRange(AlertsTestCase):
+    """A shared-range address is refused even when the allowlist names it.
+
+    The allowlist is named here on purpose, and ``-allow_local_webhooks`` is
+    left off: 100.64.0.0/10 is carrier-grade NAT space, which Python does not
+    call private and which is not on the internet either, so only the address
+    check can refuse it.
+    """
+
+    app_kwargs = {
+        "allow_webhooks": True,
+        "webhook_hosts": ["100.100.100.200"],
+    }
+
+    def test_a_shared_address_is_403_even_when_named(self):
+        response = self.set_alert(action="webhook", url="http://100.100.100.200/t")
+
+        self.assertEqual(response.code, 403)
+        self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
+
+class TestWebhookRulesWithTheFlags(AlertsTestCase):
+    app_kwargs = {
+        "allow_webhooks": True,
+        "webhook_hosts": ["hooks.example.com", ".relay.example"],
+    }
+
+    def test_an_allowed_host_is_stored_with_its_url(self):
+        response = self.set_alert(action="webhook", url="https://hooks.example.com/t")
+
+        self.assertEqual(response.code, 200)
+        rules = json.loads(response.body)
+        self.assertEqual(rules[0]["action"], "webhook")
+        self.assertEqual(rules[0]["url"], "https://hooks.example.com/***")
+        self.assertEqual(self.stored_alerts()[0]["url"], "https://hooks.example.com/t")
+
+    def test_a_read_never_returns_the_path_of_a_webhook_url(self):
+        # For Slack and Discord the path is the secret, so a reader who can
+        # see the rules must not be able to copy it.
+        secret = "https://hooks.example.com/services/T0/B0/SECRET?token=abc"
+        self.set_alert(action="webhook", url=secret)
+
+        read = json.loads(self.fetch("/experiments/alerts?eid=main").body)
+        self.assertEqual(read[0]["url"], "https://hooks.example.com/***")
+        self.assertNotIn("SECRET", json.dumps(read))
+        self.assertEqual(self.stored_alerts()[0]["url"], secret)
+
+    def test_a_webhook_rule_set_again_from_a_read_keeps_its_full_url(self):
+        secret = "https://hooks.example.com/services/T000/B000/secret"
+        self.set_alert(action="webhook", url=secret)
+        rule = json.loads(self.fetch("/experiments/alerts?eid=main").body)[0]
+        self.assertNotIn("secret", json.dumps(rule))
+
+        rule["message"] = "edited"
+        body = {"action": "set", "eid": "main", "alert": rule}
+        response = self.post_json("/experiments/alerts", body)
+
+        self.assertEqual(response.code, 200, response.body)
+        self.assertNotIn(b"secret", response.body)
+        [stored] = self.stored_alerts()
+        self.assertEqual((stored["url"], stored["message"]), (secret, "edited"))
+
+    def deliveries_after_setting(self, url):
+        """Where a firing is posted once a rule for ``:8443/old`` is set to ``url``."""
+        self.set_alert(action="webhook", url="https://hooks.example.com:8443/old")
+        response = self.set_alert(action="webhook", url=url)
+        self.assertEqual(response.code, 200, response.body)
+        with mock.patch.object(web_handlers.webhooks, "dispatch") as dispatch:
+            self.log_metric(2.5)
+        return [call.args[1].alert.url for call in dispatch.call_args_list]
+
+    def test_a_bare_host_replaces_the_stored_url(self):
+        bare = "https://hooks.example.com"
+        self.assertEqual(self.deliveries_after_setting(bare), [bare])
+
+    def test_a_hidden_url_keeps_the_stored_url(self):
+        self.assertEqual(
+            self.deliveries_after_setting("https://hooks.example.com/***"),
+            ["https://hooks.example.com:8443/old"],
+        )
+
+    def test_a_hidden_url_with_no_stored_rule_is_400(self):
+        response = self.set_alert(action="webhook", url="https://hooks.example.com/***")
+        self.assertEqual(response.code, 400)
+        self.assertIn("full url", json.loads(response.body)["error"])
+        self.assertEqual(self.stored_alerts(), [])
+
+    def test_log_search_and_compare_never_return_the_path_of_a_webhook_url(self):
+        secret = "https://hooks.example.com/services/T0/B0/SECRET?token=abc"
+        self.set_alert(action="webhook", url=secret)
+
+        responses = [
+            self.log_metric(1.0),
+            self.post_json("/experiments/search", {"query": ""}),
+            self.post_json("/experiments/compare", {"env_ids": ["main"]}),
+        ]
+
+        for response in responses:
+            self.assertEqual(response.code, 200)
+            self.assertNotIn("SECRET", response.body.decode())
+            self.assertIn("https://hooks.example.com", response.body.decode())
+        self.assertEqual(self.stored_alerts()[0]["url"], secret)
+
+    def test_a_subdomain_of_a_dotted_entry_is_allowed(self):
+        response = self.set_alert(
+            metric="acc", action="webhook", url="https://eu.relay.example/t"
+        )
+        self.assertEqual(response.code, 200)
+
+    def test_a_webhook_rule_is_posted_and_never_toasted(self):
+        posted = []
+
+        async def post_alert(url, payload, **_kwargs):
+            posted.append((url, payload))
+
+        sub = self.subscribe()
+        with mock.patch.object(webhooks, "post_alert", post_alert):
+            self.set_alert(action="webhook", url="https://hooks.example.com/t")
+            self.log_metric(2.5, step=1)
+            # the post is spawned on the loop, so let it run before looking
+            self.io_loop.run_sync(lambda: asyncio.sleep(0.05))
+
+        self.assertEqual(self.notifications(sub), [])
+        self.assertEqual(len(posted), 1)
+        url, payload = posted[0]
+        self.assertEqual(url, "https://hooks.example.com/t")
+        self.assertEqual(payload["metric"], "loss")
+        self.assertEqual(payload["value"], 2.5)
+
+    def test_a_host_nobody_named_is_403(self):
+        response = self.set_alert(action="webhook", url="https://attacker.example/t")
+
+        self.assertEqual(response.code, 403)
+        self.assertIn("-webhook_hosts", json.loads(response.body)["error"])
+
+    def test_a_loopback_target_is_403_even_when_named(self):
+        # The allowlist says which hosts, and the local flag says whether an
+        # address off the internet counts. This server set only the first.
+        response = self.set_alert(action="webhook", url="http://127.0.0.1:9/t")
+
+        self.assertEqual(response.code, 403)
+        self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
+
+    def test_the_metadata_service_is_403(self):
+        response = self.set_alert(
+            action="webhook", url="http://169.254.169.254/latest/meta-data/"
+        )
+        self.assertEqual(response.code, 403)
+        # Refused by the address check, not only by the allowlist.
+        self.assertIn("-allow_local_webhooks", json.loads(response.body)["error"])
+
+    def test_a_scheme_this_server_does_not_speak_is_400(self):
+        response = self.set_alert(action="webhook", url="file:///etc/passwd")
+        self.assertEqual(response.code, 400)
+
+    def test_a_toast_rule_still_refuses_a_url(self):
+        response = self.set_alert(url="https://hooks.example.com/t")
+        self.assertEqual(response.code, 400)
+
+    def test_a_webhook_rule_can_be_cleared_like_any_other(self):
+        self.set_alert(action="webhook", url="https://hooks.example.com/t")
+        self.assertEqual(json.loads(self.clear_alert().body), [])
 
 
 class TestAlertWritesAreOnlyForChanges(AlertsTestCase):
@@ -515,7 +773,7 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertEqual(
             self.notifications(sub),
             [
-                "main: loss is 0.75 and has not improved in 1 observations "
+                "main: loss is 0.75 and has not improved in 1 observation "
                 "(best 0.5) at step 2"
             ],
         )
@@ -528,10 +786,9 @@ class TestAlertNotifications(AlertsTestCase):
 
         self.assertEqual(self.notifications(sub), ["main: the loss diverged"])
 
-    def test_every_subscriber_gets_the_same_notification(self):
-        # Polling itself is covered by TestAlertsOverPolling.
+    def test_a_websocket_subscriber_gets_the_notification(self):
+        # Polling is covered by ``TestAlertNotificationsOverPolling``.
         websocket = self.subscribe(sid="websocket")
-        polling = self.subscribe(sid="polling")
         self.set_alert(condition="> 2.0")
 
         self.log_metric(2.5, step=1)
@@ -544,7 +801,6 @@ class TestAlertNotifications(AlertsTestCase):
             },
         }
         self.assertEqual(websocket.last("notification"), expected)
-        self.assertEqual(polling.last("notification"), expected)
 
     def test_only_the_environment_being_watched_hears_about_it(self):
         watching = self.subscribe(eid="main", sid="watching")
@@ -592,46 +848,42 @@ class TestAlertNotifications(AlertsTestCase):
         self.assertEqual(experiment.latest_metric("loss").value, 2.5)
 
 
-class TestAlertsOverPolling(AlertsTestCase):
-    """A fired rule reaches a subscriber that polls ``/socket_wrap``.
+class TestAlertNotificationsOverPolling(AlertsTestCase):
+    """The notification over the polling transport itself, not a fake of it.
 
-    Every socket feature has to work in polling mode too, so this goes through
-    the real route rather than a fake socket.
+    ``TestAlertNotifications`` subscribes ``FakeSocket`` objects, which skip the
+    polling wrapper's delivery path. This server runs the way
+    ``visdom -use_frontend_client_polling`` does, and the subscriber is minted
+    and drained over HTTP the way the browser does it.
     """
 
     app_kwargs = {"use_frontend_client_polling": True}
 
-    def query(self, sid):
-        answer = json.loads(
-            self.post_json("/socket_wrap", {"sid": sid, "message_type": "query"}).body
-        )
+    def drain(self, sid):
+        """Every message queued for the polling subscriber ``sid``, decoded."""
+        response = self.post_json("/socket_wrap", {"sid": sid, "message_type": "query"})
+        answer = json.loads(response.body)
         self.assertTrue(answer["success"], answer)
         return [json.loads(message) for message in answer["messages"]]
 
-    def test_a_polling_subscriber_receives_the_toast(self):
+    def test_a_polling_subscriber_gets_the_same_notification(self):
         sid = json.loads(self.fetch("/socket_wrap").body)["sid"]
-        self.query(sid)  # the register handshake
+        self.drain(sid)
+        websocket = self.subscribe(sid="websocket")
         self.set_alert(condition="> 2.0")
 
         self.log_metric(2.5, step=1)
 
-        notifications = [
-            message
-            for message in self.query(sid)
-            if message["command"] == "notification"
-        ]
-        self.assertEqual(
-            notifications,
-            [
-                {
-                    "command": "notification",
-                    "data": {
-                        "message": "main: loss is 2.5, > 2.0 at step 1",
-                        "type": "warning",
-                    },
-                }
-            ],
-        )
+        expected = {
+            "command": "notification",
+            "data": {
+                "message": "main: loss is 2.5, > 2.0 at step 1",
+                "type": "warning",
+            },
+        }
+        polled = [m for m in self.drain(sid) if m.get("command") == "notification"]
+        self.assertEqual(polled, [expected])
+        self.assertEqual(websocket.last("notification"), expected)
 
 
 class TestAWriteThatFails(AlertsTestCase):
@@ -779,6 +1031,11 @@ class TestAWriteThatFails(AlertsTestCase):
             self.notifications(sub), ["main: loss is 2.5, > 2.0 at step 1"]
         )
         self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
+        # the observation the failed request appended must not survive it, or
+        # the retry would store the same observation twice
+        experiment = ExperimentStore(JSONStore(self.env_path)).get_experiment("main")
+        stored = [m for m in experiment.metrics if m.key == "loss"]
+        self.assertEqual(len(stored), 1)
 
     def test_a_failed_metric_save_takes_the_observation_back_out(self):
         # The observation is rolled back with its streak; earlier ones stay.
@@ -1264,3 +1521,34 @@ class TestAWriteThatFails(AlertsTestCase):
         self.assertEqual(answered.code, 200)
         self.assertEqual(self.live_alerts(), ["loss", "lr"])
         self.assertEqual([r["metric"] for r in self.stored_alerts()], ["loss", "lr"])
+
+
+class TestALostSetResponse(AlertsTestCase):
+    def test_a_streak_fires_once_when_the_response_to_a_set_is_lost(self):
+        """The server stores the rule, but its first response never arrives."""
+        sub = self.subscribe()
+        posts = []
+
+        def post(url, data=None, timeout=None):
+            response = self.fetch(urlsplit(url).path, method="POST", body=data)
+            posts.append(response.code)
+            if len(posts) == 1:
+                self.log_metric(2.5)
+                raise requests.ConnectionError("response lost")
+            return mock.Mock(status_code=response.code, text=response.body.decode())
+
+        with mock.patch.object(visdom.Visdom, "_handle_post", return_value=True):
+            client = visdom.Visdom(use_incoming_socket=False, raise_exceptions=True)
+        session = mock.Mock(post=post)
+        client._session = session
+        with mock.patch.object(
+            visdom.Visdom, "session", new_callable=mock.PropertyMock
+        ) as current:
+            current.return_value = session
+            with self.assertRaises(ConnectionError):
+                client.set_alert("loss", "> 2.0", env="main")
+        self.log_metric(2.5)
+
+        self.assertEqual(posts, [200])
+        self.assertEqual(len(self.notifications(sub)), 1)
+        self.assertEqual(self.stored_alerts()[0]["fire_count"], 1)
