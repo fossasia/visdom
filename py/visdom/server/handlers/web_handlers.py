@@ -142,6 +142,24 @@ class ExistsHandler(BaseHandler):
         self.wrap_func(self, args)
 
 
+# A slider update moves the selected frame of a history pane, so each kind
+# only makes sense on its own pane type.
+SLIDER_PANE_TYPES = {
+    "image_update_selected": "image_history",
+    "plot_update_selected": "plot_history",
+}
+
+
+def _slider_pane_type(data):
+    """Return the pane type a slider update needs, or None if it isn't one."""
+    if not isinstance(data, list):
+        return None
+    for entry in data:
+        if isinstance(entry, dict) and entry.get("type") in SLIDER_PANE_TYPES:
+            return SLIDER_PANE_TYPES[entry["type"]]
+    return None
+
+
 def _heatmap_labels_overlap(existing, incoming):
     """Check batch labels in linear time, retaining legacy unhashable labels."""
     if len(incoming) > 1:
@@ -796,7 +814,7 @@ class UpdateHandler(BaseHandler):
             elif utype == "image_update_selected":
                 if not p["content"]:
                     return p
-                selected = _coerce_image_slider_index(args["data"][0]["selected"])
+                selected = _coerce_image_slider_index(args["data"][0].get("selected"))
                 selected = min(max(0, selected), len(p["content"]) - 1)
                 p["selected"] = selected
             return p
@@ -811,10 +829,17 @@ class UpdateHandler(BaseHandler):
                     p["content"] = p["content"][-max_plot_history:]
                 p["selected"] = len(p["content"]) - 1
             elif utype == "plot_update_selected":
-                selected = args["data"][0]["selected"]
-                selected_not_neg = max(0, selected)
-                selected_exists = min(len(p["content"]) - 1, selected_not_neg)
-                p["selected"] = selected_exists
+                # Same checks as the image slider above: nothing to select in
+                # an empty history, the index must be a whole number (a bad
+                # one raises, which update() turns into a 400), and it is
+                # clamped to the frames that exist.
+                if not p["content"]:
+                    return p
+                selected = _coerce_image_slider_index(
+                    args["data"][0].get("selected"), what="plot slider index"
+                )
+                last_frame = len(p["content"]) - 1
+                p["selected"] = min(max(0, selected), last_frame)
             return p
         if p["type"] == "table":
             logging.warning(
@@ -1166,14 +1191,12 @@ class UpdateHandler(BaseHandler):
         p = handler.state[eid]["jsons"][args["win"]]
         args = UpdateHandler.existing_window_args(args)
         data = args.get("data")
-        is_image_slider_update = isinstance(data, list) and any(
-            isinstance(entry, dict) and entry.get("type") == "image_update_selected"
-            for entry in data
-        )
+        slider_pane_type = _slider_pane_type(data)
+        is_slider_update = slider_pane_type is not None
 
-        if is_image_slider_update and p["type"] != "image_history":
+        if is_slider_update and p["type"] != slider_pane_type:
             handler.set_status(400)
-            handler.write("win is not image_history; was {}".format(p["type"]))
+            handler.write("win is not {}; was {}".format(slider_pane_type, p["type"]))
             return
 
         is_content_update = (
@@ -1234,7 +1257,7 @@ class UpdateHandler(BaseHandler):
                 handler.max_plot_history,
             )
         except (TypeError, ValueError) as exc:
-            if is_image_slider_update:
+            if is_slider_update:
                 handler.set_status(400)
                 handler.write(str(exc))
                 return
