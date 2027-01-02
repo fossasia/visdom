@@ -603,7 +603,8 @@ def main(print_func=None):
 
 
 def download_scripts_and_run():
-    download_scripts()
+    if not {"-h", "--help"}.intersection(sys.argv[1:]):
+        download_scripts()
     main()
 
 
