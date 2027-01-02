@@ -32,9 +32,12 @@ Two behaviours pinned here are current, not desired:
   the common offline case the failing one.
 """
 
+import codecs
 import json
 import math
+from collections import UserDict
 from contextlib import contextmanager
+from types import MappingProxyType
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -1508,9 +1511,120 @@ def test_management_routes(capture_send, call, endpoint, expected):
 
 
 def test_set_window_data_carries_the_payload(capture_send):
-    sent = capture_send(lambda v: v.set_window_data({"jsons": {}}, win="w1", env="e1"))
+    payload = {"content": "edited", "id": "w1"}
+    sent = capture_send(lambda v: v.set_window_data(payload, win="w1", env="e1"))
     assert sent["endpoint"] == "win_data"
-    assert sent["payload"]["data"] == {"jsons": {}}
+    assert isinstance(sent["payload"]["data"], str)
+    assert json.loads(sent["payload"]["data"]) == payload
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"content": "raw"}',
+        b'{"content": "bytes"}',
+        bytearray(b'{"content": "bytearray"}'),
+        codecs.BOM_UTF8 + b'{"content": "bom_bytes"}',
+        bytearray(codecs.BOM_UTF8 + b'{"content": "bom_bytearray"}'),
+    ],
+    ids=["str", "bytes", "bytearray", "bom_bytes", "bom_bytearray"],
+)
+def test_set_window_data_passes_json_text_through_without_double_encoding(
+    capture_send, raw
+):
+    sent = capture_send(lambda v: v.set_window_data(raw, win="w1", env="e1"))
+    assert isinstance(sent["payload"]["data"], str)
+    assert not sent["payload"]["data"].startswith("\ufeff")
+    expected_text = (
+        raw.decode("utf-8-sig") if isinstance(raw, (bytes, bytearray)) else raw
+    )
+    assert json.loads(sent["payload"]["data"]) == json.loads(expected_text)
+
+
+@pytest.mark.parametrize(
+    "data, win, expected",
+    [
+        (MappingProxyType({"content": "proxy"}), "w1", {"content": "proxy"}),
+        (
+            {
+                "content": "nested",
+                "opts": MappingProxyType({"title": "t"}),
+                "rows": [MappingProxyType({"x": 1})],
+            },
+            "w1",
+            {"content": "nested", "opts": {"title": "t"}, "rows": [{"x": 1}]},
+        ),
+        (
+            {"w1": MappingProxyType({"content": "whole_env", "id": "w1"})},
+            None,
+            {"w1": {"content": "whole_env", "id": "w1"}},
+        ),
+        (
+            {"w": UserDict({"id": "w"})},
+            None,
+            {"w": {"id": "w"}},
+        ),
+    ],
+    ids=[
+        "mapping_proxy",
+        "nested_mapping_proxy",
+        "whole_env_nested_mapping_proxy",
+        "whole_env_user_dict",
+    ],
+)
+def test_set_window_data_encodes_mappings_recursively(
+    capture_send, data, win, expected
+):
+    sent = capture_send(lambda v: v.set_window_data(data, win=win, env="e1"))
+    assert isinstance(sent["payload"]["data"], str)
+    assert json.loads(sent["payload"]["data"]) == expected
+
+
+@pytest.mark.parametrize(
+    "data, win",
+    [
+        ([1, 2, 3], "w1"),
+        (5, "w1"),
+        (None, "w1"),
+        ({"w1": 5}, None),
+        ([1, 2, 3], None),
+    ],
+    ids=["list", "int", "none", "whole_env_non_mapping_pane", "whole_env_list"],
+)
+def test_set_window_data_rejects_non_mapping_python_values_before_sending(
+    offline_client, data, win
+):
+    with patch.object(offline_client, "_send") as send, pytest.raises(TypeError):
+        offline_client.set_window_data(data, win=win, env="e1")
+    send.assert_not_called()
+
+
+def test_set_window_data_rejects_circular_mapping_before_sending(offline_client):
+    circular = {}
+    circular["self"] = circular
+    with patch.object(offline_client, "_send") as send, pytest.raises(ValueError):
+        offline_client.set_window_data(circular, win="w1", env="e1")
+    send.assert_not_called()
+
+
+def test_set_window_data_sanitizes_non_finite_and_numpy_values_without_mutating(
+    capture_send,
+):
+    pane = {"count": np.int64(3), "score": float("nan"), "limit": float("inf")}
+    sent = capture_send(lambda v: v.set_window_data(pane, win="w1", env="e1"))
+    assert json.loads(sent["payload"]["data"]) == {
+        "count": 3,
+        "score": None,
+        "limit": None,
+    }
+    assert math.isnan(pane["score"])
+    assert math.isinf(pane["limit"])
+
+
+def test_set_window_data_rejects_unserializable_data_before_sending(offline_client):
+    with patch.object(offline_client, "_send") as send, pytest.raises(TypeError):
+        offline_client.set_window_data(object(), win="w1", env="e1")
+    send.assert_not_called()
 
 
 def test_save_accepts_an_empty_list(capture_send):

@@ -447,6 +447,7 @@ vis._send({'data': [trace], 'layout': layout, 'win': 'mywin'})
 - [`vis.get_env_list`](#visget_env_list) : get a list of all of the environments on your server
 - [`vis.get_window_data`](#visget_window_data): get current data for a window
 - [`vis.get_window_history`](#visget_window_history) reads archived scalar points in pages
+- [`vis.set_window_data`](#visset_window_data): set data for a window or environment
 - [`vis.set_tags`](#visset_tags): replace or append environment tags
 - [`vis.get_tags`](#visget_tags): read environment tags
 - [`vis.save_plotly_figure`](#visplotlyplot): save a Plotly figure to an image file from code (no browser click)
@@ -1839,6 +1840,14 @@ in arrival order. The offset counts points from zero and the page limit must
 be between 1 and 10,000. The environment defaults to the client's current
 environment. Offline clients return `None`. With `AsyncVisdom`, await the
 same call.
+
+#### vis.set_window_data
+This function sets the window data for a specified window in an environment, or for all windows in an environment when `win` is `None`.
+
+Arguments:
+- `data`: Window state payload — either a JSON-encoded `str` / UTF-8 `bytes` (as returned by `get_window_data`), a `Mapping` for a single window (`win` set), or a `Mapping` of `{win_id: pane_mapping}` for a whole environment (`win=None`).
+- `win`: Target window ID, or `None` to replace all windows in `env`.
+- `env`: Target environment; defaults to the client's current environment (`main`).
 
 #### vis.set_tags
 
