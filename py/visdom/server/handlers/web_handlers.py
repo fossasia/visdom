@@ -79,6 +79,9 @@ from visdom.utils.server_utils import (
     with_default_colorscale,
 )
 from visdom.server import internal, metrics, scalar_history
+from visdom.experiments.read_views import VERSION_HEADER, VERSION
+from visdom.server.handlers import compact_reads
+from visdom.server.handlers.compact_reads import CompactReadHandler
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -1439,7 +1442,7 @@ class DeleteEnvHandler(BaseHandler):
             await removal
 
 
-class EnvStateHandler(BaseHandler):
+class EnvStateHandler(CompactReadHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = args.get("eid")
@@ -1456,9 +1459,9 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        if self.arguments.get("view") == "summary":
+            return await self.compact_environment()
+        args = self.arguments
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))
@@ -2532,7 +2535,7 @@ class ExperimentLogHandler(BaseHandler):
         await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
-class ExperimentSearchHandler(BaseHandler):
+class ExperimentSearchHandler(CompactReadHandler):
     """POST ``/experiments/search`` — find experiments across all environments.
 
     The JSON body carries a ``query`` in the syntax of
@@ -2691,10 +2694,12 @@ class ExperimentSearchHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.search, self.MAX_WINDOW)
+        await self.wrap_func(self, self.arguments)
 
 
-class ExperimentCompareHandler(BaseHandler):
+class ExperimentCompareHandler(CompactReadHandler):
     """POST ``/experiments/compare`` — diff the named experiments field by field.
 
     The JSON body names the runs to compare::
@@ -2782,7 +2787,9 @@ class ExperimentCompareHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.compare)
+        await self.wrap_func(self, self.arguments)
 
 
 class ExperimentSuggestHandler(BaseHandler):
@@ -3203,6 +3210,7 @@ class AlertsHandler(BaseHandler):
 
 class HealthHandler(BaseHandler):
     def get(self):
+        self.set_header(VERSION_HEADER, VERSION)
         self.write({"status": "ok"})
 
 
