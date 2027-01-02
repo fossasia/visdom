@@ -168,7 +168,8 @@ function buildPdfParts(jpegBytes, info, captureDpi) {
 export function downloadImageAsPdf(
   dataUrl,
   filename,
-  captureDpi = DEFAULT_CAPTURE_DPI
+  captureDpi = DEFAULT_CAPTURE_DPI,
+  { silent = false, rethrow = false } = {}
 ) {
   try {
     const jpegBytes = dataUrlToBytes(dataUrl);
@@ -183,9 +184,16 @@ export function downloadImageAsPdf(
     link.click();
     document.body.removeChild(link);
     setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    return true;
   } catch (err) {
-    showToast('Failed to build PDF', 'error', { duration: 4000 });
+    if (!silent) {
+      showToast('Failed to build PDF', 'error', { duration: 4000 });
+    }
     // eslint-disable-next-line no-console
     console.error('downloadImageAsPdf: failed to build PDF -', err);
+    if (rethrow) {
+      throw err;
+    }
+    return false;
   }
 }

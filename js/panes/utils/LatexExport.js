@@ -188,7 +188,8 @@ export function buildLatexSnippet(style, meta = {}) {
     return COMPARE_TEMPLATES[style]({ images, caption, label });
   }
 
-  const filename = buildFilename(meta.contentID, fallbackId, meta.ext);
+  const filename =
+    meta.filename || buildFilename(meta.contentID, fallbackId, meta.ext);
   return SINGLE_TEMPLATES[style]({ filename, caption, label });
 }
 

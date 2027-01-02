@@ -290,52 +290,45 @@ function setPngDpi(pngBytes, dpi) {
   return out;
 }
 
-export function downloadJpegWithDpi(dataUrl, filename, dpi) {
+function downloadWithDpi(dataUrl, filename, dpi, mimeType, setDpiFn, label) {
   let bytes;
   try {
     bytes = dataUrlToBytes(dataUrl);
-    const stamped = setJpegDpi(bytes, dpi);
-    triggerBlobDownload(stamped, 'image/jpeg', filename);
+    const stamped = setDpiFn(bytes, dpi);
+    triggerBlobDownload(stamped, mimeType, filename);
+    return true;
   } catch (err) {
     // eslint-disable-next-line no-console
-    console.error('downloadJpegWithDpi: failed to embed DPI metadata -', err);
+    console.error(`${label}: failed to embed DPI metadata -`, err);
     try {
-      triggerBlobDownload(
-        bytes || dataUrlToBytes(dataUrl),
-        'image/jpeg',
-        filename
-      );
+      triggerBlobDownload(bytes || dataUrlToBytes(dataUrl), mimeType, filename);
+      return true;
     } catch (fallbackErr) {
       // eslint-disable-next-line no-console
-      console.error(
-        'downloadJpegWithDpi: fallback download also failed -',
-        fallbackErr
-      );
+      console.error(`${label}: fallback download also failed -`, fallbackErr);
+      return false;
     }
   }
 }
 
+export function downloadJpegWithDpi(dataUrl, filename, dpi) {
+  return downloadWithDpi(
+    dataUrl,
+    filename,
+    dpi,
+    'image/jpeg',
+    setJpegDpi,
+    'downloadJpegWithDpi'
+  );
+}
+
 export function downloadPngWithDpi(dataUrl, filename, dpi) {
-  let bytes;
-  try {
-    bytes = dataUrlToBytes(dataUrl);
-    const stamped = setPngDpi(bytes, dpi);
-    triggerBlobDownload(stamped, 'image/png', filename);
-  } catch (err) {
-    // eslint-disable-next-line no-console
-    console.error('downloadPngWithDpi: failed to embed DPI metadata -', err);
-    try {
-      triggerBlobDownload(
-        bytes || dataUrlToBytes(dataUrl),
-        'image/png',
-        filename
-      );
-    } catch (fallbackErr) {
-      // eslint-disable-next-line no-console
-      console.error(
-        'downloadPngWithDpi: fallback download also failed -',
-        fallbackErr
-      );
-    }
-  }
+  return downloadWithDpi(
+    dataUrl,
+    filename,
+    dpi,
+    'image/png',
+    setPngDpi,
+    'downloadPngWithDpi'
+  );
 }

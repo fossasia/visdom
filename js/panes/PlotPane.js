@@ -10,9 +10,11 @@
 import './PlotPane.css';
 
 import React, {
+  forwardRef,
   useCallback,
   useContext,
   useEffect,
+  useImperativeHandle,
   useRef,
   useState,
 } from 'react';
@@ -186,6 +188,12 @@ const mergeAxisZoom = (
     : oldAxis;
 };
 
+const sanitizeFilename = (name) =>
+  String(name || '')
+    .trim()
+    .replace(/[/\\:*?"<>|%#{}]+/g, '_')
+    .replace(/^\.+$/, '');
+
 function disposePlot(plotElement) {
   // Purge removes the canvases. Keep their contexts so rapid closes can
   // release the WebGL slots without waiting for garbage collection.
@@ -235,8 +243,8 @@ const keepCameras = (fullLayout, newContent, isUserCamera) => {
   }
 };
 
-var PlotPane = (props) => {
-  const { contentID, type, selected } = props;
+var PlotPane = forwardRef(function PlotPane(props, ref) {
+  const { contentID, type, selected, title } = props;
   const isHistory = type === 'plot_history';
 
   // state variables
@@ -321,53 +329,143 @@ var PlotPane = (props) => {
   const dpiToScale = (dpi) => (dpi ? dpi / 96 : 1);
   const PDF_CAPTURE_DPI = 300;
 
-  const handleExport = (format, dpi) => {
-    if (format === 'pdf') {
-      Plotly.toImage(plotlyRef.current, {
-        format: 'jpeg',
-        scale: dpiToScale(PDF_CAPTURE_DPI),
-      })
+  const downloadSvgDataUrl = (dataUrl, filename) => {
+    const commaIdx = dataUrl.indexOf(',');
+    const payload = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+    const svgText = dataUrl.includes(';base64,')
+      ? atob(payload)
+      : decodeURIComponent(payload);
+    const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+  };
+
+  const rawLayoutTitle = content?.layout?.title;
+  const fallbackTitle =
+    typeof rawLayoutTitle === 'string' ? rawLayoutTitle : rawLayoutTitle?.text;
+  const baseFilename =
+    sanitizeFilename(title) ||
+    sanitizeFilename(fallbackTitle) ||
+    contentID ||
+    'plot';
+
+  const handleExport = useCallback(
+    (format, dpi, options = {}) => {
+      const { silent = false, signal } = options;
+      const isAborted = () => Boolean(signal && signal.aborted);
+
+      if (isAborted()) {
+        return Promise.resolve({ ok: false, aborted: true });
+      }
+      if (!plotlyRef.current) {
+        return Promise.resolve({
+          ok: false,
+          error: new Error('Plot graph element is not mounted'),
+        });
+      }
+
+      if (format === 'pdf') {
+        const exportPromise = Plotly.toImage(plotlyRef.current, {
+          format: 'jpeg',
+          scale: dpiToScale(PDF_CAPTURE_DPI),
+        });
+        trackOperation(exportPromise);
+        return exportPromise
+          .then((dataUrl) => {
+            if (isAborted()) {
+              return { ok: false, aborted: true };
+            }
+            const exported = downloadImageAsPdf(
+              dataUrl,
+              `${baseFilename}.pdf`,
+              PDF_CAPTURE_DPI,
+              { silent, rethrow: silent }
+            );
+            if (exported === false) {
+              return { ok: false, error: new Error('PDF export failed') };
+            }
+            return { ok: true };
+          })
+          .catch((err) => {
+            if (!silent) {
+              showToast('Failed to Export PDF', 'error', { duration: 4000 });
+            }
+            // eslint-disable-next-line no-console
+            console.error('PlotPane PDF export failed:', err);
+            return { ok: false, error: err };
+          });
+      }
+
+      if (format === 'svg') {
+        const rect = plotlyRef.current.getBoundingClientRect();
+        const svgOpts = { format: 'svg' };
+        if (rect.width > 0 && rect.height > 0) {
+          svgOpts.width = Math.round(rect.width);
+          svgOpts.height = Math.round(rect.height);
+        }
+        const exportPromise = Plotly.toImage(plotlyRef.current, svgOpts);
+        trackOperation(exportPromise);
+        return exportPromise
+          .then((dataUrl) => {
+            if (isAborted()) {
+              return { ok: false, aborted: true };
+            }
+            downloadSvgDataUrl(dataUrl, `${baseFilename}.svg`);
+            return { ok: true };
+          })
+          .catch((err) => {
+            // eslint-disable-next-line no-console
+            console.error('PlotPane SVG export failed:', err);
+            return { ok: false, error: err };
+          });
+      }
+
+      const dpiToEmbed = dpi || 96;
+      const exportPromise = Plotly.toImage(plotlyRef.current, {
+        format: format === 'jpg' ? 'jpeg' : 'png',
+        scale: dpiToScale(dpiToEmbed),
+      });
+      trackOperation(exportPromise);
+      return exportPromise
         .then((dataUrl) => {
-          downloadImageAsPdf(
-            dataUrl,
-            `${contentID || 'plot'}.pdf`,
-            PDF_CAPTURE_DPI
-          );
+          if (isAborted()) {
+            return { ok: false, aborted: true };
+          }
+          const filename = `${baseFilename}.${format}`;
+          const exported =
+            format === 'jpg'
+              ? downloadJpegWithDpi(dataUrl, filename, dpiToEmbed)
+              : downloadPngWithDpi(dataUrl, filename, dpiToEmbed);
+          if (exported === false) {
+            return {
+              ok: false,
+              error: new Error(`${format.toUpperCase()} export failed`),
+            };
+          }
+          return { ok: true };
         })
         .catch((err) => {
-          showToast('Failed to Export PDF', 'error', { duration: 4000 });
           // eslint-disable-next-line no-console
-          console.error('PlotPane PDF export failed:', err);
+          console.error(`PlotPane ${format.toUpperCase()} export failed:`, err);
+          return { ok: false, error: err };
         });
-      return;
-    }
+    },
+    [baseFilename]
+  );
 
-    if (format === 'svg') {
-      Plotly.downloadImage(plotlyRef.current, {
-        format: 'svg',
-        filename: contentID || 'plot',
-      });
-      return;
-    }
-
-    const dpiToEmbed = dpi || 96;
-    Plotly.toImage(plotlyRef.current, {
-      format: format === 'jpg' ? 'jpeg' : 'png',
-      scale: dpiToScale(dpiToEmbed),
-    })
-      .then((dataUrl) => {
-        const filename = `${contentID || 'plot'}.${format}`;
-        if (format === 'jpg') {
-          downloadJpegWithDpi(dataUrl, filename, dpiToEmbed);
-        } else {
-          downloadPngWithDpi(dataUrl, filename, dpiToEmbed);
-        }
-      })
-      .catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error(`PlotPane ${format.toUpperCase()} export failed:`, err);
-      });
-  };
+  useImperativeHandle(
+    ref,
+    () => ({
+      exportPlot: (format, options) => handleExport(format, undefined, options),
+    }),
+    [handleExport]
+  );
 
   const handleMetadataExport = () => {
     const graph = plotlyRef.current;
@@ -380,7 +478,7 @@ var PlotPane = (props) => {
     const url = window.URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${contentID || 'plot'}_metadata.json`;
+    link.download = `${baseFilename}_metadata.json`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -393,6 +491,7 @@ var PlotPane = (props) => {
     copyLatexToClipboard(style, {
       contentID,
       id: props.id,
+      filename: `${baseFilename}.png`,
       caption: content?.caption || plotTitle,
     })
       .then(() =>
@@ -813,7 +912,7 @@ var PlotPane = (props) => {
       {annotations.editor}
     </Pane>
   );
-};
+});
 
 // prevent rerender unless we know we need one
 // (previously known as shouldComponentUpdate)
