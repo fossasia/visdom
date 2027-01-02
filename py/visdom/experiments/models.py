@@ -84,8 +84,8 @@ class Metric:
     """One logged metric observation, optionally at a training ``step``."""
 
     key: str
-    value: float
-    step: Optional[int] = None
+    value: Optional[float]
+    step: Optional[float] = None
     timestamp: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict:

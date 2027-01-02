@@ -1124,6 +1124,26 @@ def _stackable_dates(*columns):
     return [None if text is None else _booleans_to_numbers(text) for text in texts]
 
 
+def _plain_number(value, what, finite=False):
+    """Like ``_plain_scalar``, but raise unless the result is a number or None."""
+    if isinstance(getattr(value, "dtype", None), np.dtype) and value.dtype.kind in "mM":
+        raise TypeError("{} must be a number, got {!r}".format(what, value))
+    value = _plain_scalar(value, what)
+    if value is None:
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError("{} must be a number, got {!r}".format(what, value))
+    if not finite:
+        return value
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("{} is too large for a float".format(what)) from None
+    if not math.isfinite(number):
+        raise ValueError("{} must be finite, got {}".format(what, value))
+    return value
+
+
 def _plain_scalar(value, what):
     """Turn a one-element tensor or numpy value into a plain Python number.
 
@@ -2743,6 +2763,9 @@ class Visdom(object):
             raise TypeError("params must be a dict of {name: value}")
         if tags is not None and not isinstance(tags, dict):
             raise TypeError("tags must be a dict of {name: value}")
+        for field, value in (("name", name), ("description", description)):
+            if value is not None and not isinstance(value, str):
+                raise TypeError("{} must be a string".format(field))
         if params is not None:
             params = {
                 k: _plain_scalar(v, "param {!r}".format(k)) for k, v in params.items()
@@ -2770,10 +2793,14 @@ class Visdom(object):
         """
         if not isinstance(metrics, dict) or not metrics:
             raise TypeError("metrics must be a non-empty dict of {name: value}")
+        if any(not isinstance(k, str) for k in metrics):
+            raise TypeError("metric names must be strings")
+        if any(not k.strip() for k in metrics):
+            raise ValueError("metric names must not be blank")
         metrics = {
-            k: _plain_scalar(v, "metric {!r}".format(k)) for k, v in metrics.items()
+            k: _plain_number(v, "metric {!r}".format(k)) for k, v in metrics.items()
         }
-        step = _plain_scalar(step, "step")
+        step = _plain_number(step, "step", finite=True)
         return self._experiment_send(
             {"action": "metrics", "metrics": metrics, "step": step}, env
         )
