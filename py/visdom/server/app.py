@@ -44,6 +44,7 @@ from visdom.server.ownership import (
     WS_TRY_AGAIN_LATER,
     local_addresses,
 )
+from visdom.server.handlers.base_handlers import VisdomStaticFileHandler
 from visdom.server.handlers.socket_handlers import (
     SocketHandler,
     SocketWrap,
@@ -112,6 +113,7 @@ tornado_settings = {
     "autoescape": None,
     "debug": "/dbg/" in __file__,
     "static_path": get_visdom_path("static"),
+    "static_handler_class": VisdomStaticFileHandler,
     "template_path": get_visdom_path("static"),
 }
 
