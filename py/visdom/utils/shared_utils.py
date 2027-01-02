@@ -101,6 +101,9 @@ def _coerce_image_slider_index(index):
     elif isinstance(index, np.ndarray):
         if index.size != 1:
             raise TypeError("image slider index must be a single integer value")
+        # A masked entry is missing; item() would return its hidden value.
+        if np.ma.is_masked(index):
+            raise ValueError("image slider index must not be masked")
         index = index.item()
     elif isinstance(index, np.generic):
         index = index.item()
