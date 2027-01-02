@@ -621,7 +621,12 @@ class UpdateHandler(BaseHandler):
             # case no earlier adds to that array survive, so don't build a
             # JSON Patch operation for each discarded sample.
             trims = []
-            trim_plot_points(p, trims)
+            # The first append index is the number of old values, even
+            # if the window was only partly full before this update.
+            starts = {}
+            for path, start, _ in appends:
+                starts.setdefault(path, start)
+            trim_plot_points(p, trims, append_starts=starts)
             replaced = {op["path"] for op in trims if op["op"] == "replace"}
             ops = [
                 {"op": "add", "path": f"{path}/{at}", "value": value}

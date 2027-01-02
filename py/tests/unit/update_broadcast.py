@@ -1508,6 +1508,25 @@ def test_oversized_rolling_batch_then_empty_batch():
         assert bool(ops) == bool(batch)
 
 
+@pytest.mark.parametrize(
+    "existing, added, expected_ops", [(999, 1000, 4), (1000, 1, 6)]
+)
+def test_rolling_patch_depends_on_whether_old_points_survive(
+    existing, added, expected_ops
+):
+    pane = plot_pane(n_points=existing)
+    pane["max_points"] = 1000
+    before = copy.deepcopy(pane)
+    args = trace_append_args(n_points=added)
+    pane, ops = UpdateHandler.update_packet(pane, args, *CAPS)
+    assert len(ops) == expected_ops
+    for axis in ("x", "y"):
+        previous = before["content"]["data"][0][axis]
+        expected = (previous + args["data"][0][axis])[-1000:]
+        assert pane["content"]["data"][0][axis] == expected
+    assert jsonpatch.apply_patch(before, ops) == pane
+
+
 @pytest.mark.parametrize("batch_size", [2, 10000])
 def test_bulk_rolling_append_only_replaces_trimmed_arrays(batch_size):
     class CountedBatch(list):
@@ -1541,6 +1560,7 @@ def test_bulk_rolling_append_only_replaces_trimmed_arrays(batch_size):
     assert len(bulk) == 5
     assert all(op["op"] == "replace" for op in bulk)
     assert first["x"] == batch["x"][-2:]
+    assert first["y"] == [200.0 + i for i in range(batch_size - 2, batch_size)]
     assert first["text"] == ["new", "new"]
     assert first["marker"]["size"] == [4, 4]
     assert {"op": "add", "path": "/content/data/1/x/2", "value": 100.0} in ops
