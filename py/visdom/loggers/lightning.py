@@ -9,6 +9,7 @@ import datetime
 import warnings
 
 from visdom.tracking.graphs import _send_accepted
+from visdom.utils.shared_utils import get_rand_id
 
 try:
     from lightning.pytorch.loggers import Logger
@@ -87,7 +88,11 @@ class VisdomLightningLogger(Logger):
         self.env = (
             env
             or (_viz_env if _viz_env and _viz_env != "main" else None)
-            or "lightning_{}".format(datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+            # Runs created in the same second must not share an environment.
+            or "lightning_{}_{}".format(
+                datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+                get_rand_id()[:8],
+            )
         )
         self._wins = {}
         self._hparam_win = None
