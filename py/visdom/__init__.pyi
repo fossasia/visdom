@@ -540,6 +540,8 @@ class Visdom:
         win: _OptStr = ...,
         env: _OptStr = ...,
         opts: _OptOps = ...,
+        *,
+        ids: Optional[Tensor] = ...,
     ) -> _SendReturn: ...
     def dual_axis_lines(
         self,
