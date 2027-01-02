@@ -340,8 +340,31 @@ class AnySocketHandlerOrWrapper(BaseWebSocketHandler):
 
         elif cmd == "save_layouts":
             if "data" in msg:
-                self.server_state.set_layouts(msg.get("data"))
-                await save_layouts_off_loop(self)
+                layouts = msg.get("data")
+                if not isinstance(layouts, str):
+                    logging.warning(
+                        f"save_layouts: expected str payload, got"
+                        f" {type(layouts).__name__!r}, dropping save"
+                    )
+                    notify(
+                        self,
+                        "Layouts were not saved: layout data must be a string.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
+                try:
+                    await save_layouts_off_loop(self, layouts)
+                except Exception as exc:
+                    logging.error(f"save_layouts: failed to save layouts: {exc}")
+                    notify(
+                        self,
+                        "Layouts could not be saved due to a storage error.",
+                        type="error",
+                        target_subs=[self],
+                    )
+                    return
+                self.server_state.set_layouts(layouts)
                 self.broadcast_layouts()
 
         elif cmd == "forward_to_vis":

@@ -526,6 +526,22 @@ class TestPollingCommandParity(PollingTestCase):
         self.assertTrue(json.loads(resp.body)["success"])
         self.assertEqual(self._app.layouts, layouts)
 
+    def test_save_layouts_rejects_non_string_data_without_500(self):
+        sid = self.sub_sid()
+        self.query(sid)
+        before = '[["view keep", {}]]'
+        self._app.layouts = before
+
+        resp = self.send(sid, {"cmd": "save_layouts", "data": None})
+
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self._app.layouts, before)
+        messages = self.query(sid)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["command"], "notification")
+        self.assertEqual(messages[0]["data"]["type"], "error")
+        self.assertIn("string", messages[0]["data"]["message"])
+
     def test_update_comment_lands_on_the_pane(self):
         win = self.create_text_window(content="polled")
         sid = self.sub_sid()
