@@ -725,4 +725,87 @@ test.describe('Saved view when the environment changes', () => {
     await expect(page.locator(currentView)).toHaveText('current');
     await expectRepackKeepsPanes(page, alpha);
   });
+
+  test('Saving a view still works when a layout update omits the env', async ({
+    page,
+  }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+
+    const originalLayoutsRaw = await page.evaluate(
+      () =>
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://${window.location.host}/socket`);
+          ws.onmessage = (ev) => {
+            const msg = JSON.parse(ev.data);
+            if (msg.command === 'layout_update') {
+              ws.close();
+              resolve(msg.data || '');
+            }
+          };
+          ws.onerror = reject;
+        })
+    );
+    const originalLayouts = originalLayoutsRaw
+      ? JSON.parse(originalLayoutsRaw)
+      : {};
+
+    const saveServerLayouts = (rawLayouts) =>
+      page.evaluate(
+        (payload) =>
+          new Promise((resolve, reject) => {
+            const ws = new WebSocket(`ws://${window.location.host}/socket`);
+            let sent = false;
+            ws.onopen = () => {
+              sent = true;
+              ws.send(JSON.stringify({ cmd: 'save_layouts', data: payload }));
+            };
+            ws.onmessage = (ev) => {
+              if (!sent) return;
+              const msg = JSON.parse(ev.data);
+              if (msg.command === 'layout_update' && msg.data === payload) {
+                ws.close();
+                resolve();
+              }
+            };
+            ws.onerror = reject;
+          }),
+        rawLayouts
+      );
+
+    const updatedLayouts = { ...originalLayouts };
+    delete updatedLayouts[beta];
+    updatedLayouts[alpha] = {
+      ...(updatedLayouts[alpha] || {}),
+      sync_marker: {},
+    };
+
+    try {
+      await saveServerLayouts(JSON.stringify(updatedLayouts));
+
+      // Wait until the page has processed the update that omitted `beta`
+      await page.locator(currentView).click();
+      await expect(
+        page.locator(viewselect + "a[href='#sync_marker']")
+      ).toHaveCount(1);
+      await page.keyboard.press('Escape');
+
+      // Switch to `beta` and save a view; without a default entry in
+      // layoutLists, onLayoutSave throws a TypeError.
+      await page.getByTitle('Next Environment').click();
+      await expect(
+        page.getByText(`two ${beta}`, { exact: true })
+      ).toBeVisible();
+      await expect(page.locator(currentView)).toHaveText('current');
+
+      await page.locator(viewbutton).click();
+      await page.locator(viewmodal + 'input').fill('beta_view');
+      await page.locator(viewmodal + 'button', { hasText: 'fork' }).click();
+      await page.locator(viewmodal).press('Escape');
+      await expect(page.locator(currentView)).toHaveText('beta_view');
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await saveServerLayouts(originalLayoutsRaw);
+    }
+  });
 });

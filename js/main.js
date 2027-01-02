@@ -967,10 +967,18 @@ const App = () => {
       // If the current view was deleted by someone else (eek)
       layoutID = DEFAULT_LAYOUT;
     }
-    setStoreMeta((prev) => ({
-      ...prev,
-      layoutLists: layoutLists,
-    }));
+    setStoreMeta((prev) => {
+      const nextLayoutLists = new Map(layoutLists);
+      prev.envList.forEach((env) => {
+        if (!nextLayoutLists.has(env)) {
+          nextLayoutLists.set(env, new Map([[DEFAULT_LAYOUT, new Map()]]));
+        }
+      });
+      return {
+        ...prev,
+        layoutLists: nextLayoutLists,
+      };
+    });
     setSelection((prev) => ({
       ...prev,
       layoutID: layoutID,
