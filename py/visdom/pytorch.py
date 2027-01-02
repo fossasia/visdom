@@ -11,6 +11,7 @@ import warnings
 from visdom.tracking.core import RunAlreadyFinishedError
 from visdom.tracking.graphs import _send_accepted
 from visdom.utils import rank_utils
+from visdom.utils.shared_utils import get_rand_id
 
 
 class VisdomLogger:
@@ -28,6 +29,9 @@ class VisdomLogger:
     Without params, VisdomLogger only ever calls viz.line() — same as
     before this existed. status is "failed" if the with-block raised,
     "finished" otherwise.
+    When env is omitted and params is set, a random suffix is appended to
+    the default timestamped env name so runs created in the same second do
+    not collide in ExperimentStore.
 
     Under distributed training (torchrun, SLURM, mp.spawn) only the main
     process, global rank 0, plots and tracks; every other rank only
@@ -79,6 +83,7 @@ class VisdomLogger:
         self, viz, env=None, log_every=1, params=None, is_main_process=None, run=None
     ):
         self.viz = viz
+
         if is_main_process is not None and not isinstance(is_main_process, bool):
             raise TypeError(
                 "is_main_process must be True, False or None, got {!r}".format(
@@ -86,9 +91,15 @@ class VisdomLogger:
                 )
             )
         self._main_override = is_main_process
-        self.env = env or "run_{}".format(
-            datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        )
+
+        if env:
+            self.env = env
+        else:
+            self.env = datetime.datetime.now().strftime("run_%Y%m%d_%H%M%S")
+            if params is not None:
+                # Runs created in the same second must not share an experiment.
+                self.env += f"_{get_rand_id()}"
+
         self.log_every = int(log_every)
         if self.log_every < 1:
             raise ValueError("log_every must be >= 1, got {}".format(log_every))
