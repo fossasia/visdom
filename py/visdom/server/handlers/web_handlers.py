@@ -38,6 +38,7 @@ from visdom.utils.shared_utils import (
     NanSafeEncoder,
 )
 from visdom.utils.server_utils import (
+    CONTENT_PANE_TYPES,
     check_auth,
     check_readonly,
     create_args_for_append,
@@ -79,6 +80,9 @@ from visdom.utils.server_utils import (
     with_default_colorscale,
 )
 from visdom.server import internal, metrics, scalar_history
+from visdom.experiments.read_views import VERSION_HEADER, VERSION
+from visdom.server.handlers import compact_reads
+from visdom.server.handlers.compact_reads import CompactReadHandler
 from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
@@ -98,13 +102,25 @@ logger = logging.getLogger(__name__)
 
 # TODO move the logic that actually parses environments and layouts to
 # new classes in the data_model folder.
+def _validated_create_traces(args):
+    data = args.get("data")
+    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
+        raise tornado.web.HTTPError(
+            400, reason="'data' must be a non-empty list of traces"
+        )
+    if not isinstance(data[0], Mapping) or not isinstance(data[0].get("type"), str):
+        raise tornado.web.HTTPError(
+            400,
+            reason="the first entry of 'data' must be an object with a string 'type'",
+        )
+    return data
+
+
 class PostHandler(BaseHandler):
     @check_auth
     @check_readonly
     async def post(self):
-        req = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        req = _decode_json_body(self.request.body)
 
         if req.get("func") is not None:
             raise Exception(
@@ -114,7 +130,29 @@ class PostHandler(BaseHandler):
                 "but it is no longer officially supported."
             )
 
-        eid = extract_eid(req)
+        data = _validated_create_traces(req)
+        if "opts" in req and not isinstance(req["opts"], Mapping):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
+
+        is_visdom_content_pane = (
+            data[0]["type"] in CONTENT_PANE_TYPES and "content" in data[0]
+        )
+        if (
+            data[0]["type"] == "embeddings"
+            and "content" in data[0]
+            and not isinstance(data[0]["content"], Mapping)
+        ):
+            raise tornado.web.HTTPError(
+                400, reason="'content' must be an object for embeddings requests"
+            )
+        if not is_visdom_content_pane:
+            layout = req.get("layout")
+            if layout is not None and not isinstance(layout, Mapping):
+                raise tornado.web.HTTPError(
+                    400, reason="'layout' must be an object for plot requests"
+                )
+
+        eid = _validated_eid(req)
         await ensure_env_loaded(self, eid)
 
         await self.dispatch(self, req, eid)
@@ -433,6 +471,139 @@ class UpdateHandler(BaseHandler):
         return [i for i in range(len(pdata)) if pdata[i].get("name") == name]
 
     @staticmethod
+    def _heatmap_background_index(traces):
+        """Recognize the two-layer shape emitted by Visdom.heatmap.
+
+        A hidden colorbar alone says nothing about a trace's role. The client
+        draws an all-zero, flat-color layer before the data, with the same
+        name, matrix shape and axis labels. Reject ambiguous pairs instead
+        of treating an independent heatmap as a disposable background.
+        """
+        if len(traces) != 2 or any(t.get("type") != "heatmap" for t in traces):
+            return None
+        background, data = traces
+        if any(background.get(key) != data.get(key) for key in ("name", "x", "y")):
+            return None
+
+        bg_z, data_z = background.get("z"), data.get("z")
+        if not isinstance(bg_z, list) or not isinstance(data_z, list):
+            return None
+        if len(bg_z) != len(data_z) or any(
+            not isinstance(bg_row, list)
+            or not isinstance(data_row, list)
+            or len(bg_row) != len(data_row)
+            for bg_row, data_row in zip(bg_z, data_z)
+        ):
+            return None
+
+        def is_background(trace):
+            scale = trace.get("colorscale")
+            return (
+                trace.get("showscale") is False
+                and isinstance(scale, list)
+                and len(scale) == 2
+                and all(isinstance(stop, list) and len(stop) == 2 for stop in scale)
+                and scale[0][0] == 0
+                and scale[1][0] == 1
+                and scale[0][1] == scale[1][1]
+                and all(value == 0 for row in trace["z"] for value in row)
+            )
+
+        # The client always places the background first. If both traces
+        # resemble a background, there is no reliable way to choose one.
+        if is_background(background) and not is_background(data):
+            return 0
+        return None
+
+    @staticmethod
+    def _validate_heatmap_update(plot, new_data, updateDir):
+        """Check one heatmap trace's update is consistent with its plot.
+
+        Returns ``(True, updateNames)`` if the update may proceed --
+        ``updateNames`` says whether the axis labels should be carried over
+        -- or ``(False, None)`` after logging why it was rejected.
+        """
+        if updateDir == "replace":
+            return True, False
+
+        dz = new_data["z"]
+        if updateDir in ("appendRow", "prependRow"):
+            checkdir = "y"
+            if len(plot["z"][0]) != len(dz[0]):
+                logging.error(
+                    "ERROR: There is a mismatch between the number of columns in existing plot ('%i') and new data ('%i')."
+                    % (len(plot["z"][0]), len(dz[0]))
+                )
+                return False, None
+        else:
+            checkdir = "x"
+            if len(plot["z"]) != len(dz):
+                logging.error(
+                    "ERROR: There is a mismatch between the number of rows in existing plot ('%i') and new data ('%i')."
+                    % (len(plot["z"]), len(dz))
+                )
+                return False, None
+
+        if plot[checkdir] is not None and new_data[checkdir] is not None:
+            if _heatmap_labels_overlap(plot[checkdir], new_data[checkdir]):
+                logging.error(
+                    "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
+                )
+                return False, None
+            return True, True
+        elif plot[checkdir] is not None:
+            logging.error(
+                "ERROR: The column names have been specified in plot, however the requested update does not specify column names."
+            )
+            return False, None
+        elif new_data[checkdir] is not None:
+            logging.error(
+                "ERROR: The column names have been specified for update, however the plot to update does not specify column names."
+            )
+            return False, None
+        return True, False
+
+    @staticmethod
+    def _apply_heatmap_update(plot, new_data, updateDir, updateNames, append):
+        """Apply one already-validated heatmap trace update in place."""
+        dz = new_data["z"]
+        if updateDir != "replace":
+            del new_data["z"]
+
+            if updateDir == "appendRow":
+                plot["z"] += dz
+                if updateNames:
+                    plot["y"] += new_data["y"]
+
+            elif updateDir == "prependRow":
+                plot["z"] = dz + plot["z"]
+                if updateNames:
+                    plot["y"] = new_data["y"] + plot["y"]
+
+            elif updateDir == "appendColumn":
+                for i, dzi in enumerate(dz):
+                    plot["z"][i] += dzi
+                if updateNames:
+                    plot["x"] += new_data["x"]
+
+            elif updateDir == "prependColumn":
+                for i, dzi in enumerate(dz):
+                    plot["z"][i] = dzi + plot["z"][i]
+                if updateNames:
+                    plot["x"] = new_data["x"] + plot["x"]
+
+        # update opts
+        # note: if we are appending, we do not want to modify the labels, as they have already been altered above
+        if append:
+            if "x" in new_data:
+                del new_data["x"]
+            if "y" in new_data:
+                del new_data["y"]
+        for k in new_data:
+            if new_data[k] is not None or not append:
+                plot[k] = new_data[k]
+
+    @staticmethod
     def window_args_are_noops(p, args):
         """Whether ``update_window`` would leave the pane exactly as it is.
 
@@ -705,9 +876,17 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="embeddings update data must be an object"
             )
+        if "update_type" not in data:
+            raise tornado.web.HTTPError(
+                400, reason="embeddings update data must include update_type"
+            )
         update_type = data["update_type"]
-        content_id = get_rand_id()
         if update_type == "EntitySelected":
+            if "selected" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="EntitySelected update must include selected"
+                )
+            content_id = get_rand_id()
             selected = data["selected"]
             p["content"]["selected"] = selected
             p["contentID"] = content_id
@@ -720,6 +899,11 @@ class UpdateHandler(BaseHandler):
                 {"op": "replace", "path": "/version", "value": version},
             ]
         if update_type == "RegionSelected":
+            if "points" not in data:
+                raise tornado.web.HTTPError(
+                    400, reason="RegionSelected update must include points"
+                )
+            content_id = get_rand_id()
             old_data = p["content"]["data"]
             new_data = data["points"]
             p["old_content"].append(old_data)
@@ -782,7 +966,7 @@ class UpdateHandler(BaseHandler):
         # Update text in window, separated by a line break
         if p["type"] == "text":
             p["content"] += "<br>" + args["data"][0]["content"]
-            lines = p["content"].split("<br>")
+            lines = p["content"].rsplit("<br>", max_text_lines)
             if len(lines) > max_text_lines:
                 p["content"] = "<br>".join(lines[-max_text_lines:])
             return p
@@ -830,20 +1014,60 @@ class UpdateHandler(BaseHandler):
         new_data = args.get("data")
         name = args.get("name")
         delete = args.get("delete")
-        if name is not None and not delete and len(new_data) != 1:
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        heatmap_update = False
+        old_background = new_background = None
+        if not delete and new_data:
+            new_background = UpdateHandler._heatmap_background_index(new_data)
+            heatmap_update = bool(idxs) and all(
+                pdata[i].get("type") == "heatmap" for i in idxs
+            )
+            if new_background is not None and idxs and not heatmap_update:
+                raise tornado.web.HTTPError(
+                    400, reason="a nancolor update must select only heatmap layers"
+                )
+            if heatmap_update:
+                if any(t.get("type") != "heatmap" for t in new_data):
+                    raise tornado.web.HTTPError(
+                        400, reason="cannot update a heatmap with non-heatmap data"
+                    )
+                old_background = UpdateHandler._heatmap_background_index(
+                    [pdata[i] for i in idxs]
+                )
+                if (len(idxs) != 1 and old_background is None) or (
+                    len(new_data) != 1 and new_background is None
+                ):
+                    raise tornado.web.HTTPError(
+                        400,
+                        reason="heatmap update requires a data trace and optional background",
+                    )
+            elif any(pdata[i].get("type") == "heatmap" for i in idxs) and (
+                any(t.get("type") == "heatmap" for t in new_data)
+                or any(
+                    pdata[i].get("type") == "heatmap" for i, _ in zip(idxs, new_data)
+                )
+            ):
+                # A positional update must not fall through to the scatter
+                # path and modify the axes of an unrelated heatmap.
+                raise tornado.web.HTTPError(
+                    400, reason="a heatmap update must select only its own layers"
+                )
+
+        if (
+            name is not None
+            and not delete
+            and (not new_data or len(new_data) != 1)
+            and new_background is None
+        ):
             raise tornado.web.HTTPError(
                 400, reason="a named trace update takes exactly one data entry"
             )
-        # Resolve target traces before update_window() so any legend rename in
-        # opts does not hide the existing trace from this update's own lookup.
-        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
-        p = update_window(p, args)
-        # An unnamed delete carries no name and no data, which this shortcut used
-        # to read as "opts-only update" and return early, silently dropping the
-        # deletion. Ask about the delete flag first. ``not new_data`` also covers
-        # an empty list, which a layout-only update sends in place of None.
-        if not delete and name is None and not new_data:
-            return p  # we only updated the opts or layout
+
+        # Resolve and validate against the original names before update_window
+        # can rename traces through the legend. Heatmaps validate both layers
+        # before applying any window options.
+        if not heatmap_update:
+            p = update_window(p, args)
         append = args.get("append")
 
         # Delete a trace
@@ -852,101 +1076,108 @@ class UpdateHandler(BaseHandler):
             p["content"]["data"] = [e for i, e in enumerate(pdata) if i not in idxs_set]
             return p
 
-        # add new heatmap data if plot has been deleted previously
-        if len(idxs) == 0 and new_data[0]["type"] == "heatmap":
-            # ``opts.nancolor`` sends a background trace ahead of the values.
-            for trace in new_data:
-                trace = dict(with_default_colorscale(trace))
+        # Restore both layers after a delete, or add them under a new name.
+        if not idxs and new_data[0]["type"] == "heatmap":
+            for entry in new_data:
+                trace = dict(with_default_colorscale(entry))
                 if name is not None:
                     trace["name"] = name
                 pdata.append(trace)
             return p
 
-        # update heatmap
-        if len(idxs) == 1 and pdata[idxs[0]]["type"] == "heatmap":
-            plot = pdata[idxs[0]]
-            new_data = new_data[0]
-            dz = new_data["z"]
+        # Match the data and optional nancolor background by role.
+        if heatmap_update:
+            data_plot_idx = (
+                idxs[0] if old_background is None else idxs[1 - old_background]
+            )
+            background_plot_idx = (
+                None if old_background is None else idxs[old_background]
+            )
+            data_new = new_data[0 if new_background is None else 1 - new_background]
+            background_new = (
+                None if new_background is None else new_data[new_background]
+            )
             updateDir = args["updateDir"]
 
-            # first check if operation is valid
-            if updateDir != "replace":
-                del new_data["z"]
+            # Keep the existing background for directional updates, but remove
+            # it when a replacement no longer requests nancolor.
+            remove_background = (
+                background_plot_idx is not None
+                and background_new is None
+                and updateDir == "replace"
+            )
+            background_to_add = None
+            if background_plot_idx is not None and background_new is None:
+                if not remove_background:
+                    # Copy labels so the two layers never share mutable axes.
+                    background_new = {
+                        "z": [[0] * len(row) for row in data_new["z"]],
+                        "x": (
+                            list(data_new["x"])
+                            if data_new.get("x") is not None
+                            else None
+                        ),
+                        "y": (
+                            list(data_new["y"])
+                            if data_new.get("y") is not None
+                            else None
+                        ),
+                    }
+            elif background_plot_idx is None and background_new is not None:
+                # Initialize a new background from the current data shape.
+                existing = pdata[data_plot_idx]
+                background_to_add = {
+                    "type": "heatmap",
+                    "showscale": False,
+                    "colorscale": background_new.get("colorscale"),
+                    "z": [[0] * len(row) for row in existing["z"]],
+                    "x": (
+                        list(existing["x"]) if existing.get("x") is not None else None
+                    ),
+                    "y": (
+                        list(existing["y"]) if existing.get("y") is not None else None
+                    ),
+                }
 
-                if updateDir in ["appendRow", "prependRow"]:
-                    checkdir = "y"
-                    if len(plot["z"][0]) != len(dz[0]):
-                        logging.error(
-                            "ERROR: There is a mismatch between the number of columns in existing plot ('%i') and new data ('%i')."
-                            % (len(plot["z"][0]), len(dz[0]))
-                        )
-                        return p
+            data_plot = pdata[data_plot_idx]
+            pairs = [(data_plot, data_new)]
+            if background_plot_idx is not None and background_new is not None:
+                pairs.append((pdata[background_plot_idx], background_new))
+            elif background_to_add is not None:
+                pairs.append((background_to_add, background_new))
+
+            # Validate both layers before changing either one.
+            validations = []
+            for plot, new_trace in pairs:
+                ok, updateNames = UpdateHandler._validate_heatmap_update(
+                    plot, new_trace, updateDir
+                )
+                if not ok:
+                    return p
+                validations.append(updateNames)
+
+            p = update_window(p, args)
+            for (plot, new_trace), updateNames in zip(pairs, validations):
+                UpdateHandler._apply_heatmap_update(
+                    plot, new_trace, updateDir, updateNames, append
+                )
+                # The explicit request name takes precedence over payload names.
+                if name is not None:
+                    plot["name"] = name
+
+            # An unnamed update can add a background to an already named
+            # heatmap. Keep both layers in the same logical trace group.
+            if len(pairs) == 2:
+                background = pairs[1][0]
+                if "name" in data_plot:
+                    background["name"] = data_plot["name"]
                 else:
-                    checkdir = "x"
-                    if len(plot["z"]) != len(dz):
-                        logging.error(
-                            "ERROR: There is a mismatch between the number of rows in existing plot ('%i') and new data ('%i')."
-                            % (len(plot["z"]), len(dz))
-                        )
-                        return p
-                updateNames = False
-                if plot[checkdir] is not None and new_data[checkdir] is not None:
-                    updateNames = True
-                    if _heatmap_labels_overlap(plot[checkdir], new_data[checkdir]):
-                        logging.error(
-                            "ERROR: The new column names appear already in the plot. Please make sure to specify unique column names."
-                        )
-                        return p
-                elif plot[checkdir] is not None:
-                    logging.error(
-                        "ERROR: The column names have been specified in plot, however the requested update does not specify column names."
-                    )
-                    return p
-                elif new_data[checkdir] is not None:
-                    logging.error(
-                        "ERROR: The column names have been specified for update, however the plot to update does not specify column names."
-                    )
-                    return p
+                    background.pop("name", None)
 
-            # append according to direction
-            if updateDir == "appendRow":
-                plot["z"] += dz
-                if updateNames:
-                    plot["y"] += new_data["y"]
-
-            elif updateDir == "prependRow":
-                plot["z"] = dz + plot["z"]
-                if updateNames:
-                    plot["y"] = new_data["y"] + plot["y"]
-
-            elif updateDir == "appendColumn":
-                for i, dzi in enumerate(dz):
-                    plot["z"][i] += dzi
-                if updateNames:
-                    plot["x"] += new_data["x"]
-
-            elif updateDir == "prependColumn":
-                for i, dzi in enumerate(dz):
-                    plot["z"][i] = dzi + plot["z"][i]
-                if updateNames:
-                    plot["x"] = new_data["x"] + plot["x"]
-
-            # update opts
-            # note: if we are appending, we do not want to modify the labels, as they have already been altered above
-            if append:
-                if "x" in new_data:
-                    del new_data["x"]
-                if "y" in new_data:
-                    del new_data["y"]
-            for k in new_data:
-                if new_data[k] is not None or not append:
-                    plot[k] = new_data[k]
-            # The loop above copies the payload's own "name" too, which would
-            # drop the requested name and make the next named update add a
-            # duplicate heatmap. Keep the trace under the name it was asked by.
-            if name is not None:
-                plot["name"] = name
-
+            if remove_background:
+                del pdata[background_plot_idx]
+            elif background_to_add is not None:
+                pdata.insert(data_plot_idx, background_to_add)
             return p
 
         # Inject a new trace. This used to clone ``pdata[0]`` before overwriting
@@ -1131,14 +1362,33 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def validate_request(args):
-        if "win" not in args:
-            raise tornado.web.HTTPError(400, reason="missing required field: win")
+        _validated_win(args, required=True)
         if "data" not in args and args.get("append"):
             raise tornado.web.HTTPError(400, reason="missing required field: data")
         if "data" not in args and "layout" not in args and "opts" not in args:
             raise tornado.web.HTTPError(
                 400, reason="request must include one of: data, layout, or opts"
             )
+        if "data" in args and args["data"] is not None:
+            is_valid_list = isinstance(args["data"], Sequence) and not isinstance(
+                args["data"], (str, bytes)
+            )
+            if not (is_valid_list or isinstance(args["data"], Mapping)):
+                raise tornado.web.HTTPError(
+                    400, reason="'data' must be a list of traces or an object"
+                )
+        if (
+            "layout" in args
+            and args["layout"] is not None
+            and not isinstance(args["layout"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'layout' must be an object")
+        if (
+            "opts" in args
+            and args["opts"] is not None
+            and not isinstance(args["opts"], Mapping)
+        ):
+            raise tornado.web.HTTPError(400, reason="'opts' must be an object")
         if not isinstance(args.get("layout_create", {}), dict):
             raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         if not isinstance(args.get("opts_create", {}), dict):
@@ -1147,19 +1397,37 @@ class UpdateHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
         UpdateHandler.validate_request(args)
-        eid = extract_eid(args)
+        win = args["win"]
+        eid = _validated_eid(args)
+        env_exists = eid in handler.state
+        win_exists = env_exists and win in handler.state[eid]["jsons"]
 
-        if eid not in handler.state:
-            handler.state[eid] = {"jsons": {}, "reload": {}}
-
-        if args["win"] not in handler.state[eid]["jsons"]:
+        if not win_exists:
             # Append to a window that doesn't exist attempts to create
             # that window
-            append = args.get("append")
-            if append:
-                p = window(create_args_for_append(args))
+            if args.get("append"):
+                _validated_create_traces(args)
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
+                created = create_args_for_append(args)
+                name = args.get("name")
+                traces = created.get("data")
+                if (
+                    name is not None
+                    and traces
+                    and all(t.get("type") == "heatmap" for t in traces)
+                    and (
+                        len(traces) == 1
+                        or UpdateHandler._heatmap_background_index(traces) is not None
+                    )
+                ):
+                    # Repeated named updates must find both created layers.
+                    created["data"] = [dict(trace, name=name) for trace in traces]
+                p = window(created)
                 register_window(handler, p, eid)
             else:
+                if not env_exists:
+                    handler.state[eid] = {"jsons": {}, "reload": {}}
                 handler.write("win does not exist")
             return
 
@@ -1208,7 +1476,7 @@ class UpdateHandler(BaseHandler):
             )
             return
 
-        if p["type"] == "embeddings" and args.get("data"):
+        if p["type"] == "embeddings" and args.get("data") not in (None, []):
             diff_packet = UpdateHandler.update_embeddings_packet(
                 p, args, handler.max_old_content
             )
@@ -1273,10 +1541,8 @@ class UpdateHandler(BaseHandler):
         if self.login_enabled and not self.current_user:
             self.set_status(400)
             return
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        eid = extract_eid(args)
+        args = _decode_json_body(self.request.body)
+        eid = _validated_eid(args)
         await ensure_env_loaded(self, eid)
         await self.dispatch(self, args, eid)
 
@@ -1441,7 +1707,7 @@ class DeleteEnvHandler(BaseHandler):
             await removal
 
 
-class EnvStateHandler(BaseHandler):
+class EnvStateHandler(CompactReadHandler):
     @staticmethod
     def wrap_func(handler, args):
         eid = args.get("eid")
@@ -1458,9 +1724,9 @@ class EnvStateHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+        if self.arguments.get("view") == "summary":
+            return await self.compact_environment()
+        args = self.arguments
         eid = args.get("eid")
         if eid is not None:
             await ensure_env_loaded(self, escape_eid(str(eid)))
@@ -2569,7 +2835,7 @@ class ExperimentLogHandler(BaseHandler):
         await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
-class ExperimentSearchHandler(BaseHandler):
+class ExperimentSearchHandler(CompactReadHandler):
     """POST ``/experiments/search`` — find experiments across all environments.
 
     The JSON body carries a ``query`` in the syntax of
@@ -2728,10 +2994,12 @@ class ExperimentSearchHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.search, self.MAX_WINDOW)
+        await self.wrap_func(self, self.arguments)
 
 
-class ExperimentCompareHandler(BaseHandler):
+class ExperimentCompareHandler(CompactReadHandler):
     """POST ``/experiments/compare`` — diff the named experiments field by field.
 
     The JSON body names the runs to compare::
@@ -2819,7 +3087,9 @@ class ExperimentCompareHandler(BaseHandler):
 
     @check_auth
     async def post(self):
-        await self.wrap_func(self, _decode_json_body(self.request.body))
+        if self.arguments.get("view") == "summary":
+            return await self.compact_result(compact_reads.compare)
+        await self.wrap_func(self, self.arguments)
 
 
 class ExperimentSuggestHandler(BaseHandler):
@@ -3240,6 +3510,7 @@ class AlertsHandler(BaseHandler):
 
 class HealthHandler(BaseHandler):
     def get(self):
+        self.set_header(VERSION_HEADER, VERSION)
         self.write({"status": "ok"})
 
 
