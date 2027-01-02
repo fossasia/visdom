@@ -71,44 +71,26 @@ const isMissingCell = (value) =>
   (typeof value === 'string' && value.trim() === '');
 
 const parseExactNumeric = (value) => {
-  let raw = null;
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    raw = String(value);
-  } else if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed !== '' && NUMERIC.test(trimmed)) {
-      raw = trimmed;
-    }
-  }
+  const raw =
+    typeof value === 'number' && Number.isFinite(value)
+      ? String(value)
+      : typeof value === 'string' && NUMERIC.test(value.trim())
+        ? value.trim()
+        : null;
   if (raw === null) return null;
 
-  let negative = false;
-  let body = raw;
-  if (body[0] === '-') {
-    negative = true;
-    body = body.slice(1);
-  } else if (body[0] === '+') {
-    body = body.slice(1);
-  }
-
-  let exp = 0;
-  const eIdx = body.search(/[eE]/);
-  if (eIdx !== -1) {
-    exp = parseInt(body.slice(eIdx + 1), 10);
-    body = body.slice(0, eIdx);
-  }
-
-  const dotIdx = body.indexOf('.');
-  let intPart = dotIdx === -1 ? body : body.slice(0, dotIdx);
-  let fracPart = dotIdx === -1 ? '' : body.slice(dotIdx + 1);
-
+  const negative = raw[0] === '-';
+  const unsigned = raw[0] === '-' || raw[0] === '+' ? raw.slice(1) : raw;
+  const [mantissa, expPart] = unsigned.split(/[eE]/);
+  const [intPart, fracPart = ''] = mantissa.split('.');
   const combined = intPart + fracPart;
   const firstNonZero = combined.search(/[1-9]/);
   if (firstNonZero === -1) {
     return { zero: true, negative: false, digits: '0', exponent: 0 };
   }
 
-  const exponent = intPart.length - firstNonZero - 1 + exp;
+  const exp = expPart ? window.BigInt(expPart) : window.BigInt(0);
+  const exponent = window.BigInt(intPart.length - firstNonZero - 1) + exp;
   const digits = combined.slice(firstNonZero).replace(/0+$/, '');
   return { zero: false, negative, digits, exponent };
 };
@@ -171,14 +153,10 @@ var TablePane = function (props) {
   const [locked, setLocked] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [sort, setSort] = useState(NO_SORT);
-  const pendingFocusColRef = useRef(null);
+  const sortBtnRefs = useRef({});
+  const refocusColRef = useRef(null);
 
   const headersKey = headers.map(headerText).join('\0');
-
-  useEffect(() => {
-    setSearchQuery('');
-    setSort(NO_SORT);
-  }, [id, contentID]);
 
   useEffect(() => {
     setSort((prev) => {
@@ -359,29 +337,17 @@ var TablePane = function (props) {
   };
 
   useEffect(() => {
-    const colToFocus = pendingFocusColRef.current;
-    if (colToFocus === null || !tableRef.current) return;
-    pendingFocusColRef.current = null;
-    const btn = tableRef.current.querySelector(
-      `th.table-header-cell[data-col-index="${colToFocus}"] .table-sort-btn`
-    );
-    if (btn && typeof btn.focus === 'function') {
-      btn.focus();
-    }
+    const col = refocusColRef.current;
+    if (col === null) return;
+    refocusColRef.current = null;
+    sortBtnRefs.current[col]?.focus();
   }, [editable, activeSort.col, activeSort.dir]);
 
   const handleSort = (col) => {
-    const active = document.activeElement;
-    const sortBtnWasFocused = Boolean(
-      tableRef.current &&
-      active &&
-      tableRef.current.contains(active) &&
-      active.classList.contains('table-sort-btn')
-    );
-    blurActiveCell();
-    if (sortBtnWasFocused) {
-      pendingFocusColRef.current = col;
+    if (document.activeElement === sortBtnRefs.current[col]) {
+      refocusColRef.current = col;
     }
+    blurActiveCell();
     const key = headerText(headers[col]);
     setSort((prev) => {
       const current =
@@ -544,7 +510,6 @@ var TablePane = function (props) {
                     <th
                       key={c}
                       scope="col"
-                      data-col-index={c}
                       aria-sort={ariaSort(activeSort, c)}
                       className={
                         isColSorted
@@ -564,6 +529,9 @@ var TablePane = function (props) {
                             />
                             <button
                               type="button"
+                              ref={(el) => {
+                                sortBtnRefs.current[c] = el;
+                              }}
                               className="table-sort-btn"
                               title={sortLabel}
                               aria-label={sortLabel}
@@ -588,6 +556,9 @@ var TablePane = function (props) {
                         ) : (
                           <button
                             type="button"
+                            ref={(el) => {
+                              sortBtnRefs.current[c] = el;
+                            }}
                             className="table-sort-btn table-sort-btn-full"
                             title={sortLabel}
                             onClick={() => handleSort(c)}

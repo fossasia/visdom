@@ -7,11 +7,12 @@
  *
  */
 
+const { spawnSync } = require('child_process');
 const fs = require('fs');
 
 const { test, expect } = require('@playwright/test');
 
-const { runDemo } = require('../support/helpers');
+const { getPythonExecutable, runDemo } = require('../support/helpers');
 
 test.describe('Table Pane', () => {
   test.beforeEach(async ({ page }) => {
@@ -242,5 +243,64 @@ test.describe('Table Pane', () => {
       .click({ force: true });
     await expect(firstColInputs).toHaveCount(2);
     await expect(firstColInputs.nth(0)).toHaveValue('charlie');
+  });
+
+  test('preserves active sort and search when table is updated in place', async ({
+    page,
+  }) => {
+    const env = `table_live_${Date.now()}`;
+    const py = getPythonExecutable();
+    const pushTable = (rows) => {
+      const script = [
+        'import json, sys, visdom',
+        'viz = visdom.Visdom(port=8098, env=sys.argv[1])',
+        'viz.table(data=json.loads(sys.argv[2]), headers=["Model", "Score", "Status"], win="live_tbl", env=sys.argv[1], opts={"title": "Live metrics"})',
+      ].join('\n');
+      const res = spawnSync(py, ['-c', script, env, JSON.stringify(rows)], {
+        encoding: 'utf8',
+      });
+      expect(res.status, res.stderr).toBe(0);
+    };
+
+    pushTable([
+      ['resnet50', 92, 'ok'],
+      ['vit-base', 95, 'ok'],
+      ['resnet18', 84, 'fail'],
+    ]);
+
+    await page.goto(`/env/${env}`);
+    const pane = page.locator('.layout .react-grid-item').first();
+    await expect(pane.locator('.content-table')).toBeVisible();
+
+    const scoreHeader = pane.locator('th.table-header-cell').nth(1);
+    const searchInput = pane.getByLabel('Search rows');
+
+    await searchInput.fill('ok');
+    await scoreHeader.locator('.table-sort-btn').click(); // ascending
+    await expect(scoreHeader).toHaveAttribute('aria-sort', 'ascending');
+    await expect(pane.locator('tbody tr td:nth-child(1)')).toHaveText([
+      'resnet50',
+      'vit-base',
+    ]);
+
+    // Update the same window with new rows via viz.table(win=...)
+    pushTable([
+      ['resnet50', 92, 'ok'],
+      ['vit-base', 95, 'ok'],
+      ['convnext', 93, 'ok'],
+      ['resnet18', 84, 'fail'],
+    ]);
+
+    // Search filter and sort order must remain active and include the new row
+    await expect(searchInput).toHaveValue('ok');
+    await expect(scoreHeader).toHaveAttribute('aria-sort', 'ascending');
+    await expect(pane.locator('.table-toolbar-count')).toHaveText(
+      '3 of 4 rows'
+    );
+    await expect(pane.locator('tbody tr td:nth-child(1)')).toHaveText([
+      'resnet50',
+      'convnext',
+      'vit-base',
+    ]);
   });
 });
