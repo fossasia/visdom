@@ -48,8 +48,8 @@ def flatten_experiments(experiments):
             param_keys.add(key)
         metrics = {}
         for metric in exp.get("metrics", []) or []:
-            key = metric.get("key")
-            if key is None:
+            key = metric.get("key") if isinstance(metric, dict) else None
+            if not isinstance(key, str):
                 continue
             metrics[key] = metric.get("value")
             metric_keys.add(key)

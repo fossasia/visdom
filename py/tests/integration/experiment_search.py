@@ -237,6 +237,14 @@ class TestSearchEndpoint(tornado.testing.AsyncHTTPTestCase):
         self.assertEqual(resp.code, 200)
         return json.loads(resp.body)
 
+    def test_unreadable_experiment_does_not_affect_pages_or_total(self):
+        JSONStore(self._tmp_dir).save_env(
+            "bad", {"jsons": {}, "reload": {}, "experiment": {"name": "missing id"}}
+        )
+        body = self.search_ok({"limit": 1, "offset": 1})
+        self.assertEqual(body["total"], 3)
+        self.assertEqual([e["env_id"] for e in body["experiments"]], ["run-b"])
+
     def test_empty_body_returns_everything(self):
         """A search with no query returns all experiments, newest first."""
         body = self.search_ok({})

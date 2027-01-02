@@ -93,6 +93,20 @@ def test_a_refusal_is_warned_about_and_the_body_still_comes_back(status, caplog)
     assert _warnings(caplog) == [MESSAGE.replace("401", str(status))]
 
 
+def test_experiment_conflict_warns_once_and_preserves_the_response(caplog):
+    body = "<html><body>409 Conflict</body></html>"
+    client = _client(409, body, raise_exceptions=True)
+
+    with caplog.at_level(logging.WARNING, logger="visdom"):
+        for _ in range(2):
+            assert client._handle_post("http://x/experiments/log", "{}") == body
+
+    assert client._last_response_status == 409
+    assert _warnings(caplog) == [
+        "The visdom server refused this request (409): Conflict. The update was not applied."
+    ]
+
+
 def test_it_never_raises_even_when_exceptions_were_asked_for(caplog):
     client = _client(403, BAD_KEY, raise_exceptions=True)
 

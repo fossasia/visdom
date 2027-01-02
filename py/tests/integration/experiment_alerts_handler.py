@@ -96,6 +96,21 @@ class TestAlertsEndpoint(AlertsTestCase):
         self.assertEqual(rules[0]["fire_count"], 0)
         self.assertEqual(self.stored_alerts(), rules)
 
+    def test_unreadable_live_experiment_does_not_restore_or_replace_stored_alerts(self):
+        self.assertEqual(self.set_alert().code, 200)
+        saved = self.stored_alerts()
+        broken = {"name": "missing id"}
+        self._app.state["main"][METADATA_KEY] = broken
+
+        response = self.fetch("/experiments/alerts?eid=main")
+        self.assertEqual(response.code, 200)
+        self.assertEqual(json.loads(response.body), [])
+
+        for write in (self.set_alert, self.clear_alert):
+            self.assertEqual(write().code, 409)
+            self.assertIs(self._app.state["main"][METADATA_KEY], broken)
+            self.assertEqual(self.stored_alerts(), saved)
+
     def test_a_rule_needs_no_experiment_to_exist_first(self):
         # The order that makes the feature useful: the rule goes on before the
         # run has logged anything for it to judge.

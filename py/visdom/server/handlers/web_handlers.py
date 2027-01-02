@@ -83,7 +83,6 @@ from visdom.server.handlers.base_handlers import BaseHandler, _decode_json_body
 from visdom.experiments import alerts as alert_rules
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
-    Experiment,
     ExperimentStore,
     ExperimentFinishedError,
     METADATA_KEY,
@@ -92,6 +91,7 @@ from visdom.experiments import (
     STATUS_FINISHED,
     tags_to_mapping,
 )
+from visdom.experiments.store import UnreadableExperimentError, read_experiment_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -2472,7 +2472,7 @@ class ExperimentLogHandler(BaseHandler):
                         eid, args.get("status", STATUS_FINISHED)
                     ),
                 )
-        except ExperimentFinishedError as e:
+        except (ExperimentFinishedError, UnreadableExperimentError) as e:
             raise tornado.web.HTTPError(409, reason=str(e))
         except KeyError:
             raise tornado.web.HTTPError(
@@ -2828,16 +2828,6 @@ class ExperimentSuggestHandler(BaseHandler):
         self.wrap_func(self, _decode_json_body(self.request.body))
 
 
-def _experiment_from_env(eid, env):
-    """Return an experiment from one materialized in-memory environment."""
-    blob = env.get("experiment")
-    if not isinstance(blob, Mapping):
-        return None
-    experiment = Experiment.from_dict(blob)
-    experiment.env_id = eid
-    return experiment
-
-
 async def _read_one_experiment(handler, eid):
     """Read one experiment without materializing unrelated environments.
 
@@ -2852,9 +2842,9 @@ async def _read_one_experiment(handler, eid):
     """
     env = handler.state.get(eid)
     if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
-        experiment = _experiment_from_env(eid, env)
-        if experiment is not None:
-            return experiment
+        blob = env.get(METADATA_KEY)
+        if blob is not None:
+            return read_experiment_metadata(eid, blob)
     return await run_on_storage_executor(
         handler, _read_stored_experiment, handler.storage, eid
     )
@@ -2880,8 +2870,13 @@ class TagsHandler(BaseHandler):
         for eid, env in handler.state.items():
             if isinstance(env, LazyEnvData) and not env.is_loaded:
                 continue
-            experiment = _experiment_from_env(eid, env)
-            if experiment is not None:
+            blob = env.get(METADATA_KEY)
+            if blob is None:
+                continue
+            experiment = read_experiment_metadata(eid, blob)
+            if experiment is None:
+                experiments.pop(eid, None)
+            else:
                 experiments[eid] = experiment
         return experiments
 
@@ -2945,6 +2940,8 @@ class TagsHandler(BaseHandler):
                 eid,
                 lambda store: store.update_tags(eid, args["tags"], append=append),
             )
+        except UnreadableExperimentError as error:
+            raise tornado.web.HTTPError(409, reason=str(error)) from error
         except (TypeError, ValueError) as error:
             raise tornado.web.HTTPError(400, reason=str(error))
 
@@ -3171,7 +3168,7 @@ class AlertsHandler(BaseHandler):
             experiment, is_new_env, _ = await _write_experiment_metadata(
                 handler, eid, mutate
             )
-        except ExperimentFinishedError as error:
+        except (ExperimentFinishedError, UnreadableExperimentError) as error:
             AlertsHandler._refuse(handler, 409, error)
             return
         except KeyError:

@@ -281,8 +281,8 @@ class LazyMetricList(Sequence):
         data = self._effective_data()
         latest: dict = {}
         for entry in reversed(data):
-            key = entry.get("key")
-            if key is None:
+            key = entry.get("key") if isinstance(entry, dict) else None
+            if not isinstance(key, str):
                 continue
             latest.setdefault(key, entry.get("value"))
         return latest
@@ -297,6 +297,8 @@ class LazyMetricList(Sequence):
         edits = self._edits()
         for index in range(len(self._data) - 1, -1, -1):
             metric = edits.get(index)
+            if metric is None and not isinstance(self._data[index], dict):
+                continue
             stored = metric.key if metric is not None else self._data[index].get("key")
             if stored == key:
                 return self[index]

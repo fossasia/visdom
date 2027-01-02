@@ -54,6 +54,20 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
             headers={"Content-Type": "application/json"},
         )
 
+    def test_logging_to_an_unreadable_experiment_preserves_it(self):
+        eid = "試行"
+        broken = {"env_id": eid, "status": "unknown"}
+        self._app.state[eid] = {"jsons": {}, "reload": {}, "experiment": broken}
+        for payload in [
+            {"action": "log", "name": "new"},
+            {"action": "metrics", "metrics": {"loss": 0.1}},
+            {"action": "finish"},
+        ]:
+            with self.subTest(payload=payload):
+                response = self.post_json("/experiments/log", {"eid": eid, **payload})
+                self.assertEqual(response.code, 409)
+                self.assertIs(self._app.state[eid]["experiment"], broken)
+
     def test_log_creates_and_persists_experiment(self):
         resp = self.post_json(
             "/experiments/log",
