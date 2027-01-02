@@ -1126,6 +1126,8 @@ def _stackable_dates(*columns):
 
 def _plain_number(value, what, finite=False):
     """Like ``_plain_scalar``, but raise unless the result is a number or None."""
+    if isinstance(getattr(value, "dtype", None), np.dtype) and value.dtype.kind in "mM":
+        raise TypeError("{} must be a number, got {!r}".format(what, value))
     value = _plain_scalar(value, what)
     if value is None:
         return value

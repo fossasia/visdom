@@ -408,6 +408,9 @@ class TestExperimentLogEndpoint(VisdomHTTPTestCase):
             },
         )
         self.assertEqual(resp.code, 200)
+        stored = {m.key: m for m in self.read_experiment("main").metrics}
+        self.assertEqual(stored["acc"].step, 0.5)
+        self.assertIsNone(stored["acc"].value)
 
     def test_non_mapping_params_is_400(self):
         resp = self.post_json("/experiments/log", {"eid": "main", "params": [1, 2, 3]})
