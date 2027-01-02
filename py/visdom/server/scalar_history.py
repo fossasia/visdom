@@ -53,12 +53,19 @@ def detach(panes):
                 pane.pop("archive_history", None)
 
 
+def _lock_sort_key(lock_key):
+    """Total order for (eid, win) lock keys across mixed int/float/str IDs."""
+    return (type(lock_key[1]).__name__, repr(lock_key[1]))
+
+
 async def settled_env(handler, eid, win=None):
     """Wait for archive writes before closing, copying or editing a pane.
 
     A close must put the published pane on the undo stack, not the one from
     before its points reached disk. For an entire environment take the locks
-    in insertion order, including any new panes started while we waited.
+    in canonical ``_lock_sort_key`` order; if a newly discovered key sorts
+    before a lock already held, release and retry so acquisition never
+    deadlocks with multi-key writers such as ``write_if_archived``.
     The caller can use the result until its next await on the same event loop.
     """
     env = await ensure_env_loaded(handler, eid)
@@ -66,21 +73,36 @@ async def settled_env(handler, eid, win=None):
     if env is None or not locks:
         return env
     with hold_envs(handler, [eid]):
-        async with AsyncExitStack() as stack:
-            held = set()
-            while True:
-                pending = [
-                    lock
-                    for (other, window_id), lock in locks.items()
-                    if other == eid
-                    and (win is None or window_id == win)
-                    and lock not in held
-                ]
-                if not pending:
-                    break
-                for lock in pending:
-                    await stack.enter_async_context(lock)
-                    held.add(lock)
+        while True:
+            restart = False
+            async with AsyncExitStack() as stack:
+                held_keys = set()
+                max_order = None
+                while True:
+                    pending = sorted(
+                        (
+                            (lk, lock)
+                            for lk, lock in list(locks.items())
+                            if lk[0] == eid
+                            and (win is None or lk[1] == win)
+                            and lk not in held_keys
+                        ),
+                        key=lambda item: _lock_sort_key(item[0]),
+                    )
+                    if not pending:
+                        break
+                    if (
+                        max_order is not None
+                        and _lock_sort_key(pending[0][0]) < max_order
+                    ):
+                        restart = True
+                        break
+                    for lk, lock in pending:
+                        await stack.enter_async_context(lock)
+                        held_keys.add(lk)
+                        max_order = _lock_sort_key(lk)
+            if not restart:
+                break
     if handler.state.get(eid) is env:
         return env
 
@@ -164,19 +186,12 @@ async def write_if_archived(
     env_jsons = handler.state.get(eid, {}).get("jsons", {})
     lookup_key = (
         target_key
-        if creating
-        and target_key is not None
-        and target_key != win
-        and win not in env_jsons
+        if target_key is not None and target_key != win and win not in env_jsons
         else win
     )
     lock_keys = [key]
     if lookup_key != win:
-        legacy_lock_key = (eid, lookup_key)
-        lock_keys = sorted(
-            (key, legacy_lock_key),
-            key=lambda item: (type(item[1]).__name__, repr(item[1])),
-        )
+        lock_keys = sorted((key, (eid, lookup_key)), key=_lock_sort_key)
     if not requested and all(lk not in locks for lk in lock_keys):
         current = _pane(handler, eid, lookup_key)
         if not (current and current.get("archive_history") is True) and not (
@@ -202,10 +217,7 @@ async def write_if_archived(
             env_jsons = handler.state.get(eid, {}).get("jsons", {})
             lookup_key = (
                 target_key
-                if creating
-                and target_key is not None
-                and target_key != win
-                and win not in env_jsons
+                if target_key is not None and target_key != win and win not in env_jsons
                 else win
             )
             old = _pane(handler, eid, lookup_key)
@@ -300,7 +312,15 @@ async def write_if_archived(
             await run_on_storage_executor(
                 handler, _append, handler.env_path, eid, pane["history_id"], name, trace
             )
-            if watch.deleted or _pane(handler, eid, lookup_key) is not old:
+            target_win = pane["id"] if creating else win
+            if (
+                watch.deleted
+                or _pane(handler, eid, lookup_key) is not old
+                or (
+                    lookup_key != target_win
+                    and target_win in handler.state.get(eid, {}).get("jsons", {})
+                )
+            ):
                 raise HTTPError(409, reason="window changed while archiving")
             if creating:
                 if (
@@ -320,7 +340,19 @@ async def write_if_archived(
                     env_jsons[pane["id"]] = existing
                 await _publish_replot(handler, eid, pane, old)
             else:
-                handler.state[eid]["jsons"][win] = pane
+                env_jsons = handler.state[eid]["jsons"]
+                if lookup_key != win and lookup_key in env_jsons:
+                    env_jsons.pop(lookup_key, None)
+                    pane["id"] = win
+                    if "i" not in pane:
+                        pane["i"] = (
+                            max(
+                                (w.get("i", -1) for w in env_jsons.values()),
+                                default=-1,
+                            )
+                            + 1
+                        )
+                env_jsons[win] = pane
                 update_handler.publish_update(handler, args, eid, pane, patch)
             return True
 

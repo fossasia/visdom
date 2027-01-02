@@ -1602,8 +1602,8 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
         self.assertEqual(reloaded["jsons"]["77"]["content"], "from-str")
         self.assertEqual(reloaded["jsons"]["88"]["content"], "from-int")
 
-        # Pre-existing integer key with numeric id still resolves via int and "99",
-        # never creating a colliding "99" key on /win_data or 500 on /update.
+        # Pre-existing integer key with numeric id still resolves via int (keeping 99)
+        # on /update(win=99) and migrates 99 -> "99" when updated via string win "99".
         self._app.state[eid]["jsons"][99] = {
             "id": 99,
             "type": "text",
@@ -1630,14 +1630,18 @@ class TestWinExistsEndpoint(VisdomHTTPTestCase):
                 "eid": eid,
                 "win": "99",
                 "data": json.dumps(
-                    {"id": 99, "type": "text", "content": "updated-via-str"}
+                    {"id": "99", "type": "text", "content": "updated-via-str"}
                 ),
             },
         )
         self.assertEqual(resp_legacy_str.code, 200)
-        self.assertIn(99, self.panes(eid))
-        self.assertNotIn("99", self.panes(eid))
-        self.assertEqual(self.panes(eid)[99]["content"], "updated-via-str")
+        self.assertIn("99", self.panes(eid))
+        self.assertNotIn(99, self.panes(eid))
+        self.assertEqual(self.panes(eid)["99"]["content"], "updated-via-str")
+        self.assertEqual(
+            self.post_json("/win_exists", {"eid": eid, "win": "99"}).body.decode(),
+            "true",
+        )
 
         # Embeddings branch with numeric p["id"] also returns 200 with canonical str id.
         self._app.state[eid]["jsons"]["55"] = {
@@ -2146,6 +2150,9 @@ class TestArchivedHistoryNumericWinCompat(VisdomHTTPTestCase):
     def test_win_data_normalized_pane_without_index_replaced_by_events(self):
         """Replacing an already-normalized /win_data pane missing 'i' succeeds."""
         eid = "normalized_no_index"
+        self.create_text_window(eid=eid, content="first", win="other")
+        self.assertEqual(self.panes(eid)["other"]["i"], 0)
+
         resp_wd = self.post_json(
             "/win_data",
             {
@@ -2157,35 +2164,49 @@ class TestArchivedHistoryNumericWinCompat(VisdomHTTPTestCase):
         self.assertEqual(resp_wd.code, 200)
         self.assertNotIn("i", self.panes(eid)["77"])
 
-        resp_ev = self.post_json(
+        for req_win, content in ((77.0, "replaced-float"), ("77", "replaced-str")):
+            resp_ev = self.post_json(
+                "/events",
+                {
+                    "eid": eid,
+                    "win": req_win,
+                    "data": [{"type": "text", "content": content}],
+                },
+            )
+            self.assertEqual(resp_ev.code, 200)
+            self.assertEqual(resp_ev.body.decode(), "77")
+            pane = self.panes(eid)["77"]
+            self.assertEqual(pane["content"], content)
+            self.assertEqual(pane["i"], 1)
+            self.assertEqual(
+                self.post_json(
+                    "/win_exists", {"eid": eid, "win": req_win}
+                ).body.decode(),
+                "true",
+            )
+
+        # Replacing an existing pane with i=0 preserves i=0.
+        resp_zero = self.post_json(
             "/events",
-            {
-                "eid": eid,
-                "win": 77.0,
-                "data": [{"type": "text", "content": "replaced"}],
-            },
+            {"eid": eid, "win": "other", "data": [{"type": "text", "content": "new"}]},
         )
-        self.assertEqual(resp_ev.code, 200)
-        self.assertEqual(resp_ev.body.decode(), "77")
-        pane = self.panes(eid)["77"]
-        self.assertEqual(pane["content"], "replaced")
-        self.assertIsInstance(pane["i"], int)
-        self.assertEqual(
-            self.post_json("/win_exists", {"eid": eid, "win": 77.0}).body.decode(),
-            "true",
-        )
+        self.assertEqual(resp_zero.code, 200)
+        self.assertEqual(self.panes(eid)["other"]["i"], 0)
 
     def test_win_data_whole_env_import_rejects_whitespace_keys(self):
         """Whole-env import rejects whitespace-only keys before mutating state."""
         eid = "whole_env_ws_keys"
-        for bad_key in ("   ", "\t\n"):
+        for bad_key in ("   ", "\t\n", "\u00a0"):
             resp_bad = self.post_json(
                 "/win_data",
                 {
                     "eid": eid,
                     "win": None,
                     "data": json.dumps(
-                        {bad_key: {"id": bad_key, "type": "text", "content": "bad"}}
+                        {
+                            "ok": {"id": "ok", "type": "text", "content": "keep"},
+                            bad_key: {"id": bad_key, "type": "text", "content": "bad"},
+                        }
                     ),
                 },
             )
@@ -2207,6 +2228,25 @@ class TestArchivedHistoryNumericWinCompat(VisdomHTTPTestCase):
             },
         )
         self.assertEqual(resp_ok.code, 200)
+
+        # Rejecting whitespace keys on an existing populated env leaves it intact.
+        before = json.dumps(self.panes(eid), sort_keys=True)
+        resp_existing_bad = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": None,
+                "data": json.dumps(
+                    {
+                        "ok": {"id": "ok", "type": "text", "content": "overwrite"},
+                        "\u00a0": {"id": "\u00a0", "type": "text", "content": "bad"},
+                    }
+                ),
+            },
+        )
+        self.assertEqual(resp_existing_bad.code, 400)
+        self.assertEqual(json.dumps(self.panes(eid), sort_keys=True), before)
+
         for key in ("", "ok"):
             self.assertEqual(
                 self.post_json("/win_exists", {"eid": eid, "win": key}).body.decode(),
@@ -2219,6 +2259,299 @@ class TestArchivedHistoryNumericWinCompat(VisdomHTTPTestCase):
                 self.post_json("/win_exists", {"eid": eid, "win": key}).body.decode(),
                 "false",
             )
+
+    def test_win_data_and_update_migrate_legacy_numeric_keys_for_string_win(self):
+        """String win writes migrate legacy int/float keys to canonical string keys."""
+        eid = "migrate_str_win"
+        self._app.state[eid] = {
+            "jsons": {
+                19: {"id": 19, "type": "text", "content": "old-19", "i": 0},
+                20: {"id": 20, "type": "text", "content": "old-20", "i": 1},
+                21: {
+                    "id": 21,
+                    "type": "plot",
+                    "content": {"data": [{"type": "bar", "x": [1], "y": [2]}]},
+                    "i": 2,
+                },
+                19.5: {"id": 19.5, "type": "text", "content": "old-19.5", "i": 3},
+            },
+            "reload": {},
+        }
+        # Rejected /update(append=True) leaves legacy int key untouched.
+        resp_bad_upd = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": "21",
+                "append": True,
+                "data": [{"type": "scatter", "x": [1], "y": [2]}],
+            },
+        )
+        self.assertEqual(resp_bad_upd.code, 400)
+        self.assertIn(21, self.panes(eid))
+        self.assertNotIn("21", self.panes(eid))
+
+        resp_wd = self.post_json(
+            "/win_data",
+            {
+                "eid": eid,
+                "win": "19",
+                "data": json.dumps({"id": "19", "type": "text", "content": "new-19"}),
+            },
+        )
+        self.assertEqual(resp_wd.code, 200)
+        self.assertIn("19", self.panes(eid))
+        self.assertNotIn(19, self.panes(eid))
+        self.assertEqual(self.panes(eid)["19"]["content"], "new-19")
+
+        resp_upd = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": "20",
+                "append": True,
+                "data": [{"type": "text", "content": " +tail"}],
+            },
+        )
+        self.assertEqual(resp_upd.code, 200)
+        self.assertEqual(resp_upd.body.decode(), "20")
+        self.assertIn("20", self.panes(eid))
+        self.assertNotIn(20, self.panes(eid))
+        self.assertEqual(self.panes(eid)["20"]["id"], "20")
+        self.assertIn("+tail", self.panes(eid)["20"]["content"])
+
+        resp_ev = self.post_json(
+            "/events",
+            {
+                "eid": eid,
+                "win": "19.5",
+                "data": [{"type": "text", "content": "new-19.5"}],
+            },
+        )
+        self.assertEqual(resp_ev.code, 200)
+        self.assertIn("19.5", self.panes(eid))
+        self.assertNotIn(19.5, self.panes(eid))
+        self.assertEqual(self.panes(eid)["19.5"]["content"], "new-19.5")
+
+        # Archived legacy int key updated via string win migrates, keeps history_id,
+        # and appends new points to the existing disk history (with or without opts_create).
+        for win_int, win_str, extra_opts in (
+            (30, "30", {}),
+            (31, "31", {"opts_create": {"archive_history": True, "max_points": 2}}),
+        ):
+            resp_arch_create = self.post_json(
+                "/events",
+                {
+                    "eid": eid,
+                    "win": win_str,
+                    "opts": {"archive_history": True, "max_points": 2},
+                    "data": [{"type": "scatter", "x": [1], "y": [10], "name": "s"}],
+                },
+            )
+            self.assertEqual(resp_arch_create.code, 200)
+            arch_pane = self._app.state[eid]["jsons"].pop(win_str)
+            orig_history_id = arch_pane["history_id"]
+            arch_pane["id"] = win_int
+            self._app.state[eid]["jsons"][win_int] = arch_pane
+            resp_arch_upd = self.post_json(
+                "/update",
+                {
+                    "eid": eid,
+                    "win": win_str,
+                    "append": True,
+                    "data": [{"type": "scatter", "x": [2], "y": [20], "name": "s"}],
+                    **extra_opts,
+                },
+            )
+            self.assertEqual(resp_arch_upd.code, 200)
+            self.assertEqual(resp_arch_upd.body.decode(), win_str)
+            self.assertIn(win_str, self.panes(eid))
+            self.assertNotIn(win_int, self.panes(eid))
+            self.assertEqual(self.panes(eid)[win_str]["id"], win_str)
+            self.assertEqual(self.panes(eid)[win_str]["history_id"], orig_history_id)
+            resp_hist = self.post_json(
+                "/win_data",
+                {"eid": eid, "win": win_str, "history": {"offset": 0, "limit": 10}},
+            )
+            self.assertEqual(resp_hist.code, 200)
+            self.assertEqual(
+                json.loads(resp_hist.body)["points"],
+                [{"trace": "s", "x": 1, "y": 10}, {"trace": "s", "x": 2, "y": 20}],
+            )
+
+        # Non-archived legacy int key with opts_create updates existing pane instead
+        # of treating it as missing and creating a duplicate archived pane.
+        self._app.state[eid]["jsons"][32] = {
+            "id": 32,
+            "type": "text",
+            "content": "plain-32",
+            "i": 9,
+        }
+        resp_non_arch_opts_create = self.post_json(
+            "/update",
+            {
+                "eid": eid,
+                "win": "32",
+                "append": True,
+                "opts_create": {"archive_history": True, "max_points": 2},
+                "data": [{"type": "text", "content": " +tail"}],
+            },
+        )
+        self.assertEqual(resp_non_arch_opts_create.code, 200)
+        self.assertEqual(resp_non_arch_opts_create.body.decode(), "32")
+        self.assertIn("32", self.panes(eid))
+        self.assertNotIn(32, self.panes(eid))
+        self.assertEqual(self.panes(eid)["32"]["id"], "32")
+        self.assertEqual(self.panes(eid)["32"]["type"], "text")
+        self.assertNotIn("archive_history", self.panes(eid)["32"])
+        self.assertIn("+tail", self.panes(eid)["32"]["content"])
+
+        for key in ("19", "20", "19.5", "30", "31", "32"):
+            self.assertEqual(
+                self.post_json("/win_exists", {"eid": eid, "win": key}).body.decode(),
+                "true",
+            )
+            self.assertEqual(
+                self.post_json("/win_data", {"eid": eid, "win": key}).code, 200
+            )
+            self.assertEqual(
+                self.post_json("/close", {"eid": eid, "win": key}).code, 200
+            )
+            self.assertEqual(
+                self.post_json("/win_exists", {"eid": eid, "win": key}).body.decode(),
+                "false",
+            )
+
+    def test_settled_env_restarts_in_canonical_lock_order_without_deadlock(self):
+        """settled_env(eid, None) releases higher-order locks if a lower-order key appears."""
+        import asyncio
+        import types
+        from visdom.server import scalar_history
+        from visdom.server.handlers.web_handlers import PostHandler
+
+        eid = "lock_order_env"
+        self._app.state[eid] = {"jsons": {}, "reload": {}}
+
+        async def _run():
+            locks = self._app.server_state.history_locks
+            lock_str = asyncio.Lock()
+            await lock_str.acquire()
+            locks[(eid, "19")] = lock_str
+            handler = types.SimpleNamespace(
+                state=self._app.state,
+                storage=self._app.storage,
+                subs=self._app.subs,
+                sources=self._app.sources,
+                env_path=self._app.env_path,
+                history_locks=locks,
+                deleting_envs={},
+                env_delete_watches={},
+                storage_executor=None,
+                dirty_envs={},
+                mark_dirty=lambda _e: None,
+                write_text=lambda _t: None,
+            )
+            settled_task = asyncio.create_task(
+                scalar_history.settled_env(handler, eid, None)
+            )
+            await asyncio.sleep(0.03)
+            # Lower-order key (eid, 19) appears before (eid, "19") is released.
+            self._app.state[eid]["jsons"][19] = {
+                "id": 19,
+                "type": "plot",
+                "archive_history": True,
+                "history_id": "h19",
+                "content": {"data": [], "layout": {}},
+            }
+            post_task = asyncio.create_task(
+                PostHandler.dispatch(
+                    handler,
+                    {
+                        "eid": eid,
+                        "win": "19",
+                        "data": [{"type": "text", "content": "replaced"}],
+                    },
+                    eid,
+                    target_key=19,
+                )
+            )
+            await asyncio.sleep(0.03)
+            lock_str.release()
+            await asyncio.wait_for(asyncio.gather(settled_task, post_task), timeout=2.0)
+            self.assertIn("19", self._app.state[eid]["jsons"])
+            self.assertNotIn(19, self._app.state[eid]["jsons"])
+
+        asyncio.run(_run())
+
+    def test_post_append_conflict_when_canonical_key_inserted_during_write(self):
+        """Migrating legacy 19.5 returns 409 instead of overwriting concurrent '19.5'."""
+        import asyncio
+        import types
+        from unittest.mock import patch
+        from tornado.web import HTTPError
+        from visdom.server import scalar_history
+
+        eid = "archive_float_conflict"
+        self._app.state[eid] = {
+            "jsons": {
+                19.5: {
+                    "id": 19.5,
+                    "type": "plot",
+                    "archive_history": True,
+                    "history_id": "h195",
+                    "i": 1,
+                    "content": {"data": [], "layout": {}},
+                }
+            },
+            "reload": {},
+        }
+
+        async def _fake_run(handler, fn, *args, **kwargs):
+            # Simulate concurrent /win_data inserting string "19.5" during disk await.
+            handler.state[eid]["jsons"]["19.5"] = {
+                "id": "19.5",
+                "type": "text",
+                "content": "concurrent",
+            }
+            return None
+
+        async def _run():
+            handler = types.SimpleNamespace(
+                state=self._app.state,
+                storage=self._app.storage,
+                subs=self._app.subs,
+                sources=self._app.sources,
+                env_path=self._app.env_path,
+                history_locks=self._app.server_state.history_locks,
+                deleting_envs={},
+                env_delete_watches={},
+                dirty_envs={},
+                mark_dirty=lambda _e: None,
+                write_text=lambda _t: None,
+            )
+            with patch.object(scalar_history, "run_on_storage_executor", _fake_run):
+                with self.assertRaises(HTTPError) as ctx:
+                    await scalar_history.write_if_archived(
+                        handler,
+                        {
+                            "eid": eid,
+                            "win": "19.5",
+                            "opts": {"archive_history": True, "max_points": 2},
+                            "layout": {},
+                            "data": [
+                                {"type": "scatter", "x": [1], "y": [2], "name": "s"}
+                            ],
+                        },
+                        eid,
+                        target_key=19.5,
+                    )
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertIn(19.5, self._app.state[eid]["jsons"])
+            self.assertEqual(
+                self._app.state[eid]["jsons"]["19.5"]["content"], "concurrent"
+            )
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

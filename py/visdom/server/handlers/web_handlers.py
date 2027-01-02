@@ -168,12 +168,27 @@ def _canonical_win_key(win):
     return str(win)
 
 
-def _existing_canonical_int_key(env_jsons, win):
-    """If win is a canonical int string matching a legacy int key, return that key."""
-    if isinstance(win, str) and _CANONICAL_INT_STR.fullmatch(win) and len(win) <= 4300:
+def _existing_legacy_numeric_key(env_jsons, win):
+    """If win is a canonical numeric string matching a legacy int/float key, return it."""
+    if not isinstance(win, str):
+        return None
+    if _CANONICAL_INT_STR.fullmatch(win) and len(win) <= 4300:
         int_val = int(win)
         if int_val in env_jsons:
             return int_val
+    elif "." in win or "e" in win.lower():
+        try:
+            flt_val = float(win)
+        except ValueError:
+            return None
+        if (
+            math.isfinite(flt_val)
+            and abs(flt_val) <= _MAX_SAFE_FLOAT_INT
+            and not flt_val.is_integer()
+            and str(flt_val) == win
+            and flt_val in env_jsons
+        ):
+            return flt_val
     return None
 
 
@@ -283,7 +298,7 @@ class PostHandler(BaseHandler):
             if win_key in env_jsons:
                 target_key = win_key
             else:
-                legacy_key = _existing_canonical_int_key(env_jsons, win_key)
+                legacy_key = _existing_legacy_numeric_key(env_jsons, win_key)
                 if legacy_key is not None:
                     target_key = legacy_key
             req = dict(
@@ -1394,12 +1409,18 @@ class UpdateHandler(BaseHandler):
         env_exists = eid in handler.state
         env_jsons = handler.state[eid]["jsons"] if env_exists else {}
         win_key = _resolve_win_key(env_jsons, win, allow_empty=True)
+        migrate_from = None
+        target_win = None
         if win_key not in env_jsons and args.get("append"):
-            legacy_key = _existing_canonical_int_key(env_jsons, win_key)
+            legacy_key = _existing_legacy_numeric_key(env_jsons, win_key)
             if legacy_key is not None:
+                canonical_key = _canonical_win_key(win)
+                if canonical_key != legacy_key and canonical_key not in env_jsons:
+                    migrate_from = legacy_key
+                    target_win = canonical_key
                 win_key = legacy_key
         if win_key in env_jsons:
-            args["win"] = win_key
+            args = dict(args, win=win_key)
         else:
             # Append to a window that doesn't exist attempts to create
             # that window
@@ -1470,6 +1491,23 @@ class UpdateHandler(BaseHandler):
             # client cannot reconcile, costing it a full environment reload for a
             # no-op.
             if diff_packet:
+                if (
+                    migrate_from is not None
+                    and target_win not in env_jsons
+                    and migrate_from in env_jsons
+                ):
+                    env_jsons.pop(migrate_from, None)
+                    p["id"] = target_win
+                    if "i" not in p:
+                        p["i"] = (
+                            max(
+                                (w.get("i", -1) for w in env_jsons.values()),
+                                default=-1,
+                            )
+                            + 1
+                        )
+                    env_jsons[target_win] = p
+                    args = dict(args, win=target_win)
                 UpdateHandler.broadcast_window_update(
                     handler, args, eid, p, diff_packet
                 )
@@ -1492,6 +1530,20 @@ class UpdateHandler(BaseHandler):
                 handler.write(str(exc))
                 return
             raise
+        if (
+            diff_packet
+            and migrate_from is not None
+            and target_win not in env_jsons
+            and migrate_from in env_jsons
+        ):
+            env_jsons.pop(migrate_from, None)
+            p["id"] = target_win
+            if "i" not in p:
+                p["i"] = (
+                    max((w.get("i", -1) for w in env_jsons.values()), default=-1) + 1
+                )
+            env_jsons[target_win] = p
+            args = dict(args, win=target_win)
         UpdateHandler.publish_update(handler, args, eid, p, diff_packet)
 
     @staticmethod
@@ -1537,18 +1589,24 @@ class UpdateHandler(BaseHandler):
         UpdateHandler.validate_request(args)
         env_jsons = handler.state.get(eid, {}).get("jsons", {})
         win_key = _resolve_win_key(env_jsons, args["win"], allow_empty=True)
+        target_key = None
         if win_key not in env_jsons and args.get("append"):
-            legacy_key = _existing_canonical_int_key(env_jsons, win_key)
+            legacy_key = _existing_legacy_numeric_key(env_jsons, win_key)
             if legacy_key is not None:
-                win_key = legacy_key
-        if win_key in env_jsons:
+                target_key = legacy_key
+                win_key = _canonical_win_key(args["win"])
+        if target_key is not None or win_key in env_jsons:
             resolved_args = dict(args, win=win_key)
         elif args.get("append"):
             resolved_args = dict(args, win=_canonical_win_key(args["win"]))
         else:
             resolved_args = args
         if not await scalar_history.write_if_archived(
-            handler, resolved_args, eid, update_handler=UpdateHandler
+            handler,
+            resolved_args,
+            eid,
+            update_handler=UpdateHandler,
+            target_key=target_key,
         ):
             UpdateHandler.wrap_func(handler, args)
 
@@ -2073,12 +2131,11 @@ class DataHandler(BaseHandler):
                 env_jsons = handler.state[eid]["jsons"]
                 win_key = _resolve_win_key(env_jsons, win, allow_empty=True)
                 if win_key not in env_jsons:
-                    legacy_key = _existing_canonical_int_key(env_jsons, win_key)
-                    win_key = (
-                        legacy_key
-                        if legacy_key is not None
-                        else _canonical_win_key(win_key)
-                    )
+                    legacy_key = _existing_legacy_numeric_key(env_jsons, win_key)
+                    canonical_key = _canonical_win_key(win_key)
+                    if legacy_key is not None and legacy_key != canonical_key:
+                        env_jsons.pop(legacy_key, None)
+                    win_key = canonical_key
                 env_jsons[win_key] = data
 
             handler.mark_dirty(eid)
