@@ -138,13 +138,32 @@ def check_readonly_message(message):
     return _decorate
 
 
+def restrict_to_owner(path):
+    """Take away other users' access to ``path``, if it exists.
+
+    A refusal is only logged: the file may belong to another user or be on a
+    read-only disk, and that must not keep the server from starting.
+    """
+    try:
+        if os.stat(path).st_mode & 0o077:
+            os.chmod(path, 0o600)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logging.warning("Other users may be able to read a private file: %s", e)
+
+
 def set_cookie(value=None):
-    """Create cookie secret key for authentication"""
+    """Create cookie secret key for authentication, readable by its owner only"""
     if value is not None:
         cookie_secret = value
     else:
         cookie_secret = input("Please input your cookie secret key here: ")
-    with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "w") as cookie_file:
+    path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+    # The mode below only applies to a new file, so tighten an old one first.
+    restrict_to_owner(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with open(fd, "w") as cookie_file:
         cookie_file.write(cookie_secret)
 
 
@@ -562,7 +581,10 @@ def purge_env(store, eid):
     Both files go in the one visit to the worker, so nothing the loop schedules
     in between can land between them.
     """
+    from visdom.server.scalar_history import delete_history
+
     clear_deleted(store, eid)
+    delete_history(getattr(store, "env_path", None), eid)
     store.delete_env(eid)
 
 
@@ -583,6 +605,24 @@ class EnvDeleteWatch:
     def __init__(self, deleted=False):
         self.deleted = deleted
 
+    def note_delete(self, eid):
+        self.deleted = True
+
+
+_ALL_ENVIRONMENTS = object()
+
+
+@contextlib.contextmanager
+def _watch_deletes(handler, key, notify):
+    watches = handler.env_delete_watches.setdefault(key, [])
+    watches.append(notify)
+    try:
+        yield
+    finally:
+        watches.remove(notify)
+        if not watches:
+            del handler.env_delete_watches[key]
+
 
 @contextlib.contextmanager
 def watch_env_deletes(handler, eid):
@@ -594,15 +634,16 @@ def watch_env_deletes(handler, eid):
     holder looks.
     """
     watch = EnvDeleteWatch(env_is_deleting(handler, eid))
-    handler.env_delete_watches.setdefault(eid, []).append(watch)
-    try:
+    with _watch_deletes(handler, eid, watch.note_delete):
         yield watch
-    finally:
-        watches = handler.env_delete_watches.get(eid)
-        if watches is not None and watch in watches:
-            watches.remove(watch)
-            if not watches:
-                handler.env_delete_watches.pop(eid, None)
+
+
+@contextlib.contextmanager
+def watch_env_list_deletes(handler):
+    """Collect IDs whose deletion overlaps a directory listing."""
+    deleted = set(handler.deleting_envs)
+    with _watch_deletes(handler, _ALL_ENVIRONMENTS, deleted.add):
+        yield deleted
 
 
 def _note_env_deleting(handler, eid):
@@ -610,8 +651,9 @@ def _note_env_deleting(handler, eid):
     handler.deleting_envs[eid] = handler.deleting_envs.get(eid, 0) + 1
     # tell everyone holding this env off the loop, before the delete settles
     # and the record above is dropped again.
-    for watch in handler.env_delete_watches.get(eid, ()):
-        watch.deleted = True
+    for key in (eid, _ALL_ENVIRONMENTS):
+        for notify in handler.env_delete_watches.get(key, ()):
+            notify(eid)
 
 
 def _note_env_deleted(handler, eid):
@@ -726,6 +768,8 @@ async def warm_env(handler, eid):
 
     A malformed env still raises ``ValueError`` here, as reading it through
     ``LazyEnvData`` did, so callers keep reporting it the way they always have.
+    A cold ``LazyEnvData`` deleted or replaced while the read is in flight is
+    not primed, matching ``ensure_env_loaded``.
     """
     env = handler.state.get(eid)
     cold = env is None or (isinstance(env, LazyEnvData) and not env.is_loaded)
@@ -737,7 +781,7 @@ async def warm_env(handler, eid):
     if env is None:
         if raw and not env_is_deleting(handler, eid):
             handler.state[eid] = raw
-    else:
+    elif handler.state.get(eid) is env:
         env.prime(raw)
     return undo_count
 
@@ -801,7 +845,7 @@ def count_deleted_off_loop(handler, eid):
     return run_on_storage_executor(handler, count_deleted, handler.storage, eid)
 
 
-def save_layouts_off_loop(handler):
+def save_layouts_off_loop(handler, layouts=None):
     """Persist the app's layouts off the loop, snapshotting them first.
 
     The blob is read here, on the loop, and travels to the worker as an
@@ -809,7 +853,8 @@ def save_layouts_off_loop(handler):
     saves landing in the order the disk happened to finish them.
     """
     state = handler.server_state
-    return run_on_storage_executor(handler, state.save_layouts, state.get_layouts())
+    snapshot = state.get_layouts() if layouts is None else layouts
+    return run_on_storage_executor(handler, state.save_layouts, snapshot)
 
 
 def _log_storage_failure(future):
@@ -1233,7 +1278,7 @@ def update_window(p, args):
     """
     content = p["content"]
     has_layout = isinstance(content, dict) and isinstance(content.get("layout"), dict)
-    layout_update = args.get("layout", {})
+    layout_update = args.get("layout") or {}
     if has_layout:
         options_only = (
             not args.get("data") and not args.get("delete") and args.get("name") is None
@@ -1254,7 +1299,7 @@ def update_window(p, args):
                 _merge_scene(content, layout_val, args.get("opts"))
             else:
                 content["layout"][layout_name] = layout_val
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
     for opt_name, opt_val in opts.items():
         if opt_val is not None:
             if opt_name == "legend" and not is_legend(opt_val):
@@ -1331,6 +1376,21 @@ def create_args_for_append(args):
     return created
 
 
+CONTENT_PANE_TYPES = frozenset(
+    (
+        "image_history",
+        "plot_history",
+        "image",
+        "text",
+        "properties",
+        "hparams",
+        "table",
+        "network",
+        "embeddings",
+    )
+)
+
+
 def with_default_colorscale(trace):
     """Fill in the null ``colorscale`` of a heatmap trace.
 
@@ -1353,7 +1413,7 @@ def window(args):
     version = args.get("version", 1)
     if uid is None:
         uid = get_new_window_id()
-    opts = args.get("opts", {})
+    opts = args.get("opts") or {}
 
     ptype = args["data"][0]["type"]
     is_visdom_type = "content" in args["data"][0]
@@ -1411,7 +1471,7 @@ def window(args):
     else:
         p["content"] = {
             "data": args["data"],
-            "layout": args["layout"],
+            "layout": args.get("layout") or {},
             "caption": opts.get("caption"),
         }
         p["type"] = "plot"
@@ -2000,6 +2060,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
 
 def register_window(self, p, eid):
+    publish_window(self, p, eid)
+    self.write_text(p["id"])
+
+
+def publish_window(self, p, eid):
+    """Register and broadcast a pane without finishing the HTTP response."""
     # in case env doesn't exist
     is_new_env = False
     if eid not in self.state:
@@ -2024,7 +2090,6 @@ def register_window(self, p, eid):
     broadcast(self, json.dumps(broadcast_msg, cls=NanSafeEncoder), eid)
     if is_new_env:
         broadcast_envs(self)
-    self.write(p["id"])
 
 
 # ----- Json patch helpers ---------- #

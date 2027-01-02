@@ -30,9 +30,11 @@ from visdom.utils.server_utils import (
     delete_env_off_loop,
     env_is_valid,
     purge_env,
+    restrict_to_owner,
     session_token,
 )
 from visdom.data_model.json_store import JSONStore
+from visdom.server.handlers.compact_reads import ExperimentHistoryHandler
 from visdom.server.workspace_manager import WorkspaceManager
 from visdom.server.workspace_env_manager import WorkspaceEnvManager, remove_directory
 from visdom.server.ownership import (
@@ -42,6 +44,7 @@ from visdom.server.ownership import (
     WS_TRY_AGAIN_LATER,
     local_addresses,
 )
+from visdom.server.handlers.base_handlers import VisdomStaticFileHandler
 from visdom.server.handlers.socket_handlers import (
     SocketHandler,
     SocketWrap,
@@ -110,6 +113,7 @@ tornado_settings = {
     "autoescape": None,
     "debug": "/dbg/" in __file__,
     "static_path": get_visdom_path("static"),
+    "static_handler_class": VisdomStaticFileHandler,
     "template_path": get_visdom_path("static"),
 }
 
@@ -225,7 +229,9 @@ class Application(tornado.web.Application):
 
         if user_credential:
             self.login_enabled = True
-            with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "r") as fn:
+            cookie_path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+            restrict_to_owner(cookie_path)
+            with open(cookie_path, "r") as fn:
                 settings["cookie_secret"] = fn.read()
             self.session_token = session_token(
                 settings["cookie_secret"], user_credential
@@ -303,6 +309,11 @@ class Application(tornado.web.Application):
             (r"%s/fork_env" % self.base_url, ForkEnvHandler, server_state_args),
             (r"%s/restore_run" % self.base_url, RestoreRunHandler, server_state_args),
             (r"%s/log" % experiments_url, ExperimentLogHandler, server_state_args),
+            (
+                r"%s/history" % experiments_url,
+                ExperimentHistoryHandler,
+                server_state_args,
+            ),
             (
                 r"%s/search" % experiments_url,
                 ExperimentSearchHandler,
