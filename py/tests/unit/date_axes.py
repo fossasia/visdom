@@ -100,6 +100,35 @@ def test_times_with_a_time_zone_are_sent_in_utc(capture_send, method):
     ]
 
 
+@pytest.mark.parametrize(
+    "times, expected",
+    [
+        (
+            [_at(10, 2), _at(9, 0)],
+            ["2026-01-01T08:00:00+00:00", "2026-01-01T09:00:00+00:00"],
+        ),
+        (np.array(["2026", "NaT"], dtype="datetime64[Y]"), ["2026-01-01", None]),
+        ([datetime.date(2026, 1, 1), None], ["2026-01-01", None]),
+    ],
+)
+def test_dual_axis_lines_uses_the_same_dates_for_both_traces(
+    capture_send, times, expected
+):
+    first, second = _traces(
+        capture_send, lambda v: v.dual_axis_lines(X=times, Y1=Y[:2], Y2=Y[1:])
+    )
+    assert first["x"] == second["x"] == expected
+
+
+def test_dual_axis_lines_keeps_gaps_when_the_only_date_is_masked(capture_send):
+    times = np.ma.array([datetime.date(2026, 1, 1), None], mask=[True, False])
+    sent = _sent(capture_send, lambda v: v.dual_axis_lines(X=times, Y1=Y[:2], Y2=Y[1:]))
+
+    first, second = sent["data"]
+    assert first["x"] == second["x"] == [None, None]
+    assert "xaxis" not in sent["layout"]
+
+
 def test_appended_times_are_sent_in_utc(capture_send):
     (trace,) = _traces(
         capture_send,
