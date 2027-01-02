@@ -20,6 +20,7 @@ local inside ``post()``, so proving it would mean pushing an actual 100 MB body
 through the in-process server for one assertion.
 """
 
+import copy
 import json
 import os
 import uuid
@@ -116,6 +117,11 @@ class TestUploadEnvNaming(UploadTestCase):
         _, body = self.upload_json("resnet.txt", self.exported_env())
         self.assertEqual(len(self._uid(body["eid"], "uploaded_")), 8)
 
+    def test_a_colon_in_the_filename_becomes_an_underscore(self):
+        _, body = self.upload_json("a:b.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
+        self.assertNotIn(":", body["eid"])
+
     def test_an_export_named_main_does_not_become_main(self):
         """``main`` is the server's own env; an upload must never land on it."""
         _, body = self.upload_json("main.json", self.exported_env())
@@ -129,6 +135,12 @@ class TestUploadEnvNaming(UploadTestCase):
     def test_separators_in_the_name_are_escaped(self):
         _, body = self.upload_json("a\\b.json", self.exported_env())
         self.assertTrue(body["eid"].startswith("uploaded_a_b_"))
+        self.assertNotIn("\\", body["eid"])
+
+    def test_a_windows_path_keeps_every_segment(self):
+        _, body = self.upload_json("C:\\foo\\bar.json", self.exported_env())
+        self.assertTrue(body["eid"].startswith("uploaded_C__foo_bar_"))
+        self.assertNotIn(":", body["eid"])
         self.assertNotIn("\\", body["eid"])
 
     def test_two_uploads_of_one_file_do_not_overwrite_each_other(self):
@@ -245,6 +257,20 @@ class TestSaveEnvTransfer(VisdomHTTPTestCase):
 
 
 class TestEnvStateTransfer(VisdomHTTPTestCase):
+    def test_empty_body_lists_environments(self):
+        self.create_text_window(eid="one")
+        for body in (b"", b" \r\n\t"):
+            with self.subTest(body=body):
+                response = self.fetch("/env_state", method="POST", body=body)
+                self.assertEqual(response.code, 200)
+                self.assertEqual(sorted(json.loads(response.body)), ["main", "one"])
+
+    def test_invalid_body_returns_bad_request(self):
+        for body in (b"{", b"[]", b"null", b"\xff", b"[" * 2000 + b"]" * 2000):
+            with self.subTest(body=body):
+                response = self.fetch("/env_state", method="POST", body=body)
+                self.assertEqual(response.code, 400)
+
     def test_an_unknown_env_is_a_not_found(self):
         resp = self.post_json("/env_state", {"eid": "ghost"})
         self.assertEqual(resp.code, 404)
@@ -302,11 +328,21 @@ class TestEnvPostValidation(VisdomHTTPTestCase):
         self.assertEqual(sorted(self._app.state), ["main"])
 
     def test_a_sid_that_is_not_a_string_is_a_bad_request(self):
-        for sid in [5, None, ["sub_0"], {"a": 1}]:
+        for sid in [5, ["sub_0"], {"a": 1}]:
             with self.subTest(sid=sid):
                 resp = self.post_json("/env/main", {"sid": sid})
                 self.assertEqual(resp.code, 400)
                 self.assertIn("sid must be a string", resp.reason)
+
+    def test_a_null_sid_changes_nothing(self):
+        """The dashboard sends this when it asks before its socket registers."""
+        socket = self.subscribe()
+        self._app.state["main"]["jsons"]["w1"] = {"id": "w1", "content": "hello"}
+        before = copy.deepcopy(self._app.state)
+        resp = self.post_json("/env/main", {"sid": None})
+        self.assertEqual(resp.code, 200)
+        self.assertEqual(self._app.state, before)
+        self.assertEqual(socket.messages, [])
 
     def test_a_null_sid_is_rejected_before_an_eid_is_created(self):
         resp = self.post_json("/env/main", {"sid": None, "eid": "fresh"})
