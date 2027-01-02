@@ -2015,6 +2015,12 @@ class SaveHandler(BaseHandler):
         await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
+def _pane_version(pane):
+    """Return the version of a pane, or 1 if it has none that can be counted up."""
+    version = pane.get("version")
+    return version if type(version) is int else 1
+
+
 class DataHandler(BaseHandler):
     @staticmethod
     def wrap_func(handler, args):
@@ -2060,13 +2066,35 @@ class DataHandler(BaseHandler):
             if eid not in handler.state:
                 handler.state[eid] = {"jsons": {}, "reload": {}}
 
-            scalar_history.detach(data if win is None else {win: data})
+            env = handler.state[eid]
+            written = data if win is None else {win: data}
+            closed = [key for key in env["jsons"] if win is None and key not in data]
+            for key, pane in written.items():
+                # Pages find a pane by its id, updates name it by its key.
+                pane["id"] = key
+                if key in env["jsons"]:
+                    # Pages redraw a pane they already show only if these change.
+                    pane["version"] = _pane_version(env["jsons"][key]) + 1
+                    pane["contentID"] = get_rand_id()
+                else:
+                    # The patch of a later update replaces both.
+                    pane["version"] = _pane_version(pane)
+                    pane.setdefault("contentID", get_rand_id())
+            scalar_history.detach(written)
             if win is None:
-                handler.state[eid]["jsons"] = data
+                env["jsons"] = data
             else:
-                handler.state[eid]["jsons"][win] = data
+                env["jsons"][win] = data
 
             handler.mark_dirty(eid)
+            # Open pages apply later updates to the panes they hold, so they
+            # need the ones written here.
+            for key in closed:
+                broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
+            for pane in written.values():
+                broadcast(
+                    handler, json.dumps(dict(pane, eid=eid), cls=NanSafeEncoder), eid
+                )
             broadcast_envs(handler)
         else:
             # Dump data to client
