@@ -837,6 +837,37 @@ class UpdateHandler(BaseHandler):
         # Resolve target traces before update_window() so any legend rename in
         # opts does not hide the existing trace from this update's own lookup.
         idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        update_dir = args.get("updateDir")
+        if not delete and update_dir in (
+            "appendRow",
+            "prependRow",
+            "appendColumn",
+            "prependColumn",
+        ):
+            # Check every addressed heatmap layer before applying pane options.
+            unchanged_axis = "x" if update_dir.endswith("Row") else "y"
+            for idx, incoming in zip(idxs, new_data or []):
+                plot = pdata[idx]
+                if plot.get("type") != "heatmap" or incoming.get("type") != "heatmap":
+                    continue
+                stored = plot.get(unchanged_axis)
+                supplied = incoming.get(unchanged_axis)
+                if (
+                    stored is not None
+                    and supplied is not None
+                    and (
+                        stored != supplied
+                        or any(
+                            isinstance(a, bool) != isinstance(b, bool)
+                            for a, b in zip(stored, supplied)
+                        )
+                    )
+                ):
+                    logging.error(
+                        "ERROR: The unchanged heatmap axis labels must match."
+                    )
+                    return p
+
         p = update_window(p, args)
         # An unnamed delete carries no name and no data, which this shortcut used
         # to read as "opts-only update" and return early, silently dropping the

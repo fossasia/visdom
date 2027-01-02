@@ -16,10 +16,13 @@ update. Every one of those branches is driven here over HTTP.
 """
 
 import unittest
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from testutils.http import VisdomHTTPTestCase
+from visdom import Visdom
 
 pytestmark = pytest.mark.integration
 
@@ -166,6 +169,86 @@ class TestHeatmapMismatch(PlotUpdateTestCase):
         win = self.create_heatmap()
         self.update_heatmap(win, [[5, 6]], "appendRow", y=None)
         self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4]])
+
+    def test_conflicting_unchanged_axis_labels_are_a_no_op(self):
+        for direction, z, x, y in (
+            ("appendRow", [[5, 6]], ["b", "a"], ["e"]),
+            ("prependRow", [[5, 6]], ["b", "a"], ["e"]),
+            ("appendColumn", [[5], [6]], ["e"], ["d", "c"]),
+            ("prependColumn", [[5], [6]], ["e"], ["d", "c"]),
+        ):
+            with self.subTest(direction=direction):
+                win = self.create_heatmap()
+                before = self.get_win_data(win)
+                resp = self.update_heatmap(win, z, direction, x=x, y=y)
+                self.assertEqual(resp.code, 200)
+                self.assertEqual(resp.body.decode(), win)
+                self.assertEqual(self.get_win_data(win), before)
+
+    def test_equal_numeric_labels_are_accepted(self):
+        for existing, incoming in (([0, 1], [0.0, 1.0]), ([0.0, 1.0], [0, 1])):
+            with self.subTest(existing=existing, incoming=incoming):
+                win = self.create_heatmap(x=existing, y=existing)
+                resp = self.update_heatmap(
+                    win, [[5, 6]], "appendRow", x=incoming, y=[2]
+                )
+                self.assertEqual(resp.body.decode(), win)
+                self.assertEqual(self.heatmap_z(win), [[1, 2], [3, 4], [5, 6]])
+                self.assertEqual(self.traces(win)[0]["x"], existing)
+
+    def test_client_conflicting_labels_leave_entire_pane_unchanged(self):
+        def send(message, endpoint="events", **kwargs):
+            message["eid"] = "main"
+            return self.post_json("/" + endpoint, message).body.decode()
+
+        with patch.object(Visdom, "_send", side_effect=send):
+            vis = Visdom(use_incoming_socket=False)
+            self.addCleanup(vis._stop_session_reaper)
+            for direction in (
+                "appendRow",
+                "prependRow",
+                "appendColumn",
+                "prependColumn",
+            ):
+                for existing, incoming in (
+                    (["a", "b"], ["b", "a"]),
+                    ([False, True], [0, 1]),
+                    ([0, 1], [False, True]),
+                ):
+                    for nancolor in (None, "red"):
+                        with self.subTest(
+                            direction=direction,
+                            existing=existing,
+                            incoming=incoming,
+                            nancolor=nancolor,
+                        ):
+                            row = direction.endswith("Row")
+                            opts = {
+                                "columnnames": existing if row else ["c", "d"],
+                                "rownames": ["c", "d"] if row else existing,
+                                "nancolor": nancolor,
+                                "caption": "original",
+                            }
+                            win = vis.heatmap(
+                                np.array([[1.0, 2.0], [3.0, 4.0]]), opts=opts
+                            )
+                            before = self.get_win_data(win)
+                            opts = {
+                                "columnnames": incoming if row else ["e"],
+                                "rownames": ["e"] if row else incoming,
+                                "nancolor": nancolor,
+                                "caption": "rejected",
+                            }
+                            z = (
+                                np.array([[5.0, 6.0]])
+                                if row
+                                else np.array([[5.0], [6.0]])
+                            )
+                            self.assertEqual(
+                                vis.heatmap(z, win=win, update=direction, opts=opts),
+                                win,
+                            )
+                            self.assertEqual(self.get_win_data(win), before)
 
 
 class TestTraceUpdates(PlotUpdateTestCase):
