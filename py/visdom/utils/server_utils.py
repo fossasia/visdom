@@ -138,13 +138,32 @@ def check_readonly_message(message):
     return _decorate
 
 
+def restrict_to_owner(path):
+    """Take away other users' access to ``path``, if it exists.
+
+    A refusal is only logged: the file may belong to another user or be on a
+    read-only disk, and that must not keep the server from starting.
+    """
+    try:
+        if os.stat(path).st_mode & 0o077:
+            os.chmod(path, 0o600)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logging.warning("Other users may be able to read a private file: %s", e)
+
+
 def set_cookie(value=None):
-    """Create cookie secret key for authentication"""
+    """Create cookie secret key for authentication, readable by its owner only"""
     if value is not None:
         cookie_secret = value
     else:
         cookie_secret = input("Please input your cookie secret key here: ")
-    with open(DEFAULT_ENV_PATH + "COOKIE_SECRET", "w") as cookie_file:
+    path = DEFAULT_ENV_PATH + "COOKIE_SECRET"
+    # The mode below only applies to a new file, so tighten an old one first.
+    restrict_to_owner(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with open(fd, "w") as cookie_file:
         cookie_file.write(cookie_secret)
 
 
@@ -562,7 +581,10 @@ def purge_env(store, eid):
     Both files go in the one visit to the worker, so nothing the loop schedules
     in between can land between them.
     """
+    from visdom.server.scalar_history import delete_history
+
     clear_deleted(store, eid)
+    delete_history(getattr(store, "env_path", None), eid)
     store.delete_env(eid)
 
 
@@ -583,6 +605,24 @@ class EnvDeleteWatch:
     def __init__(self, deleted=False):
         self.deleted = deleted
 
+    def note_delete(self, eid):
+        self.deleted = True
+
+
+_ALL_ENVIRONMENTS = object()
+
+
+@contextlib.contextmanager
+def _watch_deletes(handler, key, notify):
+    watches = handler.env_delete_watches.setdefault(key, [])
+    watches.append(notify)
+    try:
+        yield
+    finally:
+        watches.remove(notify)
+        if not watches:
+            del handler.env_delete_watches[key]
+
 
 @contextlib.contextmanager
 def watch_env_deletes(handler, eid):
@@ -594,15 +634,16 @@ def watch_env_deletes(handler, eid):
     holder looks.
     """
     watch = EnvDeleteWatch(env_is_deleting(handler, eid))
-    handler.env_delete_watches.setdefault(eid, []).append(watch)
-    try:
+    with _watch_deletes(handler, eid, watch.note_delete):
         yield watch
-    finally:
-        watches = handler.env_delete_watches.get(eid)
-        if watches is not None and watch in watches:
-            watches.remove(watch)
-            if not watches:
-                handler.env_delete_watches.pop(eid, None)
+
+
+@contextlib.contextmanager
+def watch_env_list_deletes(handler):
+    """Collect IDs whose deletion overlaps a directory listing."""
+    deleted = set(handler.deleting_envs)
+    with _watch_deletes(handler, _ALL_ENVIRONMENTS, deleted.add):
+        yield deleted
 
 
 def _note_env_deleting(handler, eid):
@@ -610,8 +651,9 @@ def _note_env_deleting(handler, eid):
     handler.deleting_envs[eid] = handler.deleting_envs.get(eid, 0) + 1
     # tell everyone holding this env off the loop, before the delete settles
     # and the record above is dropped again.
-    for watch in handler.env_delete_watches.get(eid, ()):
-        watch.deleted = True
+    for key in (eid, _ALL_ENVIRONMENTS):
+        for notify in handler.env_delete_watches.get(key, ()):
+            notify(eid)
 
 
 def _note_env_deleted(handler, eid):
@@ -801,7 +843,7 @@ def count_deleted_off_loop(handler, eid):
     return run_on_storage_executor(handler, count_deleted, handler.storage, eid)
 
 
-def save_layouts_off_loop(handler):
+def save_layouts_off_loop(handler, layouts=None):
     """Persist the app's layouts off the loop, snapshotting them first.
 
     The blob is read here, on the loop, and travels to the worker as an
@@ -809,7 +851,8 @@ def save_layouts_off_loop(handler):
     saves landing in the order the disk happened to finish them.
     """
     state = handler.server_state
-    return run_on_storage_executor(handler, state.save_layouts, state.get_layouts())
+    snapshot = state.get_layouts() if layouts is None else layouts
+    return run_on_storage_executor(handler, state.save_layouts, snapshot)
 
 
 def _log_storage_failure(future):
@@ -1443,10 +1486,12 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
     user just deleted, back on the loop.
     """
     logging.info("comparing envs")
-    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in eids)
-    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(eids)}
+    # Preserve the requested eids for socket subscriptions, but merge each env once.
+    compare_eids = list(dict.fromkeys(eids))
+    use_env_names = all(len(str(eid)) <= MAX_ENV_NAME_LEN for eid in compare_eids)
+    eidNums = {e: e if use_env_names else str(i) for i, e in enumerate(compare_eids)}
     envs = {}
-    for eid in eids:
+    for eid in compare_eids:
         if eid in state:
             envs[eid] = state.get(eid)
         elif not warmed:
@@ -1459,7 +1504,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         if not env_is_valid(env):
             raise ValueError("environment {!r} is not a valid environment".format(eid))
 
-    valid_eids = [eid for eid in eids if eid in envs]
+    valid_eids = [eid for eid in compare_eids if eid in envs]
     if not valid_eids:
         socket.write_message(json.dumps({"command": "layout"}, cls=NanSafeEncoder))
         socket.eid = eids
@@ -1478,6 +1523,7 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
         res["jsons"][wid] = None
         res["jsons"].pop(wid)
     seen_dest_wids = set()
+    named_plot_data = {}
     seed_wids = set(name2Wid.values())
     for ix, eid in enumerate(valid_eids):
         env = envs[eid]
@@ -1554,7 +1600,13 @@ def compare_envs(state, eids, socket, store, show_all=False, warmed=False):
                 base_data = destWidJson["content"].get("data")
                 if not isinstance(base_data, list) or not base_data:
                     continue  # Skip windows with no usable data
-                if not all(_is_named_trace(trace) for trace in base_data):
+                if destWid not in named_plot_data:
+                    # Only named incoming traces are appended below. Rechecking
+                    # the growing merged list for every env is quadratic work.
+                    named_plot_data[destWid] = all(
+                        _is_named_trace(trace) for trace in base_data
+                    )
+                if not named_plot_data[destWid]:
                     continue  # Skip windows with unnamed data
                 if is_seed:
                     destWidJson["has_compare"] = False
@@ -1991,6 +2043,12 @@ def notify(handler, message, type="info", duration=None, eid=None, target_subs=N
 
 
 def register_window(self, p, eid):
+    publish_window(self, p, eid)
+    self.write_text(p["id"])
+
+
+def publish_window(self, p, eid):
+    """Register and broadcast a pane without finishing the HTTP response."""
     # in case env doesn't exist
     is_new_env = False
     if eid not in self.state:
@@ -2015,7 +2073,6 @@ def register_window(self, p, eid):
     broadcast(self, json.dumps(broadcast_msg, cls=NanSafeEncoder), eid)
     if is_new_env:
         broadcast_envs(self)
-    self.write(p["id"])
 
 
 # ----- Json patch helpers ---------- #
